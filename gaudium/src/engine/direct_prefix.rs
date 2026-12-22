@@ -115,8 +115,19 @@ pub(super) fn park_plan(
         .min(rows.chunks)
         .checked_mul(rows.chunk_rows)
         .ok_or("park rows overflow")?;
-    let cfg = crate::prefix_park::Config { rows: whole, ..*cfg };
-    Ok(park_tier::plan(&cfg, &g, 1, kept, base_planned, usable)?)
+    let asked = *cfg;
+    let cfg = crate::prefix_park::Config { rows: whole, ..asked };
+    park_tier::plan(&cfg, &g, 1, kept, base_planned, usable).map_err(|e| {
+        format!(
+            "{} {:.2} with {} {} ({whole} rows in whole chunks of {}): {e}",
+            crate::prefix_park::FLAG_GB,
+            asked.bytes as f64 / (1u64 << 30) as f64,
+            crate::prefix_park::FLAG_ROWS,
+            asked.rows,
+            rows.chunk_rows,
+        )
+        .into()
+    })
 }
 
 /// Parking on a Direct engine: the tier, and its copies, prepared at load.

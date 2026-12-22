@@ -438,7 +438,7 @@ fn print_usage() {
          \x20                       and only delays the end\n\
          \x20 --circuit-breaker-snapshot <file>\n\
          \x20                       Append one JSON line per trip or nudge to <file>\n\
-         \x20 --prefix-park-gb <GiB>\n\
+         \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane\n\
          \x20                       keeps up to <GiB> of device memory for prompts another\n\
          \x20                       conversation pushed off the lane: before a request overwrites\n\
@@ -447,18 +447,23 @@ fn print_usage() {
          \x20                       drafter's context, and a later request of that conversation gets\n\
          \x20                       them copied back, not restored from host memory (--cache-ram) or\n\
          \x20                       prefilled again. The answer is the one a full prefill gives.\n\
-         \x20                       The value is a ceiling: parking is planned after the context\n\
-         \x20                       and everything else and takes what is left, down to nothing\n\
-         \x20                       (the start log says how many slots a load got). More than 0, at\n\
-         \x20                       most 64. Needs prefix reuse (--prefix-cache); off for an engine\n\
-         \x20                       with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8\n\
-         \x20                       graph engine and on Muse Glimmer Direct (whole 16,384-row\n\
-         \x20                       chunks, copied by eDMA programs prepared at load); the other\n\
-         \x20                       Direct engines do not park yet (see docs/prefix-park.md)\n\
-         \x20 --prefix-park-rows <N>\n\
+         \x20                       id=GiB sets it for one model (given again for another); a plain\n\
+         \x20                       value is for every model without its own. The value is a\n\
+         \x20                       ceiling: parking is planned after the context and everything\n\
+         \x20                       else and takes what is left (the start log says how many slots\n\
+         \x20                       a load got); the graph engine parks nothing when nothing is\n\
+         \x20                       left, a Direct engine refuses the load with the numbers when not\n\
+         \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
+         \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
+         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
+         \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       chunks, copied by eDMA programs prepared at load); Qwen4 Direct\n\
+         \x20                       does not park yet (see docs/prefix-park.md)\n\
+         \x20 --prefix-park-rows <N|id=N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
-         \x20                       to 1048576). A longer prompt is parked up to its last kept\n\
-         \x20                       position inside that; needs --prefix-park-gb\n\
+         \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
+         \x20                       prompt is parked up to its last kept position inside that; needs\n\
+         \x20 --prefix-park-gb for the same model\n\
          \x20 --prefix-park-copy <d2d|edma>\n\
          \x20                       How parked rows are copied on the card (default: d2d, the\n\
          \x20                       runtime's device-to-device copies). edma: the card's idle\n\
@@ -6599,8 +6604,8 @@ fn main() {
             process::exit(2);
         }
     }
-    if let Some(cfg) = park {
-        gaudium::prefix_park::configure(cfg);
+    if let Some(opts) = park {
+        gaudium::prefix_park::configure(opts);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

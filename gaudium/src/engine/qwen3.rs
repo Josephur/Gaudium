@@ -193,6 +193,9 @@ pub struct Qwen3Config {
     /// [Direct] The prefix parking a worker process was told to plan, `(slots, rows per slot)`:
     /// the process that plans the HBM decides it from `--prefix-park-gb` (`None` there).
     pub park_told: Option<(u64, u64)>,
+    /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
+    /// park): its own values, else the plain ones (`prefix_park::config_for`).
+    pub park: Option<crate::prefix_park::Config>,
     /// The host-RAM tier of prefix reuse: the server's store (`cache_ram.rs`). `None`: this
     /// engine keeps nothing in host memory.
     pub host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
@@ -267,6 +270,7 @@ impl Qwen3Config {
             prefix_slots: 0,
             prefix_cache_asked: false,
             park_told: None,
+            park: crate::prefix_park::config_for(None),
             host_cache: None,
             cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,
@@ -3268,7 +3272,7 @@ impl Qwen3Engine {
             crate::verified::ln_lane_pfx_bytes(pfx_granted, pfx_slot_bytes, lanes_u);
         // Prefix parking (`--prefix-park-gb`): planned after everything else, in an arena of its
         // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
-        let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
+        let park_plan: Option<park_tier::ParkPlan> = match cfg.park {
             None => None,
             Some(_) if specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) => {
                 eprintln!(
@@ -4281,7 +4285,7 @@ impl Qwen3Engine {
                 "[gaudium] host-RAM tier of prefix reuse: off for an engine with {n_lanes} lanes (each lane keeps its prefixes on the card)"
             );
         }
-        if let (Some(pp), Some(base), Some(pc)) = (park_plan, park_base, crate::prefix_park::config()) {
+        if let (Some(pp), Some(base), Some(pc)) = (park_plan, park_base, cfg.park) {
             eng.park = park_tier::attach(&mut eng, pp, base, &pc)?;
         }
         crate::hostmem::trim_allocator_heap();

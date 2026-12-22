@@ -50,12 +50,31 @@ pub struct Config {
     pub copy: CopyPath,
 }
 
-/// The front options as they are taken (any order, before the mode).
+/// The front options as they are taken (any order, before the mode). `--prefix-park-gb` and
+/// `--prefix-park-rows` take a plain value, for every model, or `<model id>=<value>` for one
+/// (given again for another); a model's own value wins over the plain one.
 #[derive(Default, Debug)]
 pub struct FrontOptions {
     bytes: Option<u64>,
     rows: Option<u64>,
     copy: Option<CopyPath>,
+    bytes_by: Vec<(String, u64)>,
+    rows_by: Vec<(String, u64)>,
+}
+
+/// `value` or `<model id>=<value>`.
+fn split_model(value: &str) -> (Option<&str>, &str) {
+    match value.split_once('=') {
+        Some((id, v)) => (Some(id), v),
+        None => (None, value),
+    }
+}
+
+fn set_for(by: &mut Vec<(String, u64)>, id: &str, n: u64) {
+    match by.iter_mut().find(|(m, _)| m == id) {
+        Some(slot) => slot.1 = n,
+        None => by.push((id.to_string(), n)),
+    }
 }
 
 impl FrontOptions {
@@ -71,24 +90,35 @@ impl FrontOptions {
         let Some(value) = args.get(2).cloned() else {
             return Err(format!("{name} needs a value"));
         };
+        let (id, raw) = split_model(&value);
+        if id.is_some_and(str::is_empty) || (id.is_some() && name == FLAG_COPY) {
+            return Err(format!("{name} {value}: expected <value> or <model id>=<value>"));
+        }
         match name.as_str() {
             FLAG_GB => {
-                let gb: f64 = value
+                let gb: f64 = raw
                     .parse()
-                    .map_err(|_| format!("{FLAG_GB} expects GiB, got '{value}'"))?;
+                    .map_err(|_| format!("{FLAG_GB} expects GiB or <model id>=<GiB>, got '{value}'"))?;
                 if !(gb.is_finite() && gb > 0.0 && gb <= MAX_GB) {
                     return Err(format!("{FLAG_GB} {value}: more than 0, at most {MAX_GB}"));
                 }
-                self.bytes = Some((gb * (1u64 << 30) as f64) as u64);
+                let bytes = (gb * (1u64 << 30) as f64) as u64;
+                match id {
+                    Some(id) => set_for(&mut self.bytes_by, id, bytes),
+                    None => self.bytes = Some(bytes),
+                }
             }
             FLAG_ROWS => {
-                let rows: u64 = value
-                    .parse()
-                    .map_err(|_| format!("{FLAG_ROWS} expects a number of rows, got '{value}'"))?;
+                let rows: u64 = raw.parse().map_err(|_| {
+                    format!("{FLAG_ROWS} expects a number of rows or <model id>=<rows>, got '{value}'")
+                })?;
                 if rows == 0 || rows > MAX_ROWS {
-                    return Err(format!("{FLAG_ROWS} {rows}: from 1 to {MAX_ROWS}"));
+                    return Err(format!("{FLAG_ROWS} {value}: from 1 to {MAX_ROWS}"));
                 }
-                self.rows = Some(rows);
+                match id {
+                    Some(id) => set_for(&mut self.rows_by, id, rows),
+                    None => self.rows = Some(rows),
+                }
             }
             _ => {
                 self.copy = Some(match value.as_str() {
@@ -102,40 +132,83 @@ impl FrontOptions {
         Ok(true)
     }
 
-    /// The configuration, or `None` when parking was not asked for. A knob without the size is
-    /// refused.
-    pub fn finish(self) -> Result<Option<Config>, String> {
-        match self.bytes {
-            None if self.rows.is_some() || self.copy.is_some() => {
-                Err(format!("{FLAG_ROWS} and {FLAG_COPY} need {FLAG_GB} <GiB>"))
+    /// The configuration, or `None` when parking was not asked for. A knob without a size for
+    /// the same models is refused.
+    pub fn finish(self) -> Result<Option<Options>, String> {
+        if self.bytes.is_none() && self.bytes_by.is_empty() {
+            if self.rows.is_some() || self.copy.is_some() || !self.rows_by.is_empty() {
+                return Err(format!("{FLAG_ROWS} and {FLAG_COPY} need {FLAG_GB} <GiB>"));
             }
-            None => Ok(None),
-            Some(bytes) => Ok(Some(Config {
-                bytes,
-                rows: self.rows.unwrap_or(DEFAULT_ROWS),
-                copy: self.copy.unwrap_or_default(),
-            })),
+            return Ok(None);
         }
+        let copy = self.copy.unwrap_or_default();
+        let plain_rows = self.rows.unwrap_or(DEFAULT_ROWS);
+        let mut by_model = Vec::new();
+        for (id, bytes) in &self.bytes_by {
+            let rows = self.rows_by.iter().find(|(m, _)| m == id).map_or(plain_rows, |&(_, r)| r);
+            by_model.push((id.clone(), Config { bytes: *bytes, rows, copy }));
+        }
+        for (id, rows) in &self.rows_by {
+            if by_model.iter().any(|(m, _)| m == id) {
+                continue;
+            }
+            let bytes = self
+                .bytes
+                .ok_or_else(|| format!("{FLAG_ROWS} {id}={rows} needs {FLAG_GB} <GiB> or {FLAG_GB} {id}=<GiB>"))?;
+            by_model.push((id.clone(), Config { bytes, rows: *rows, copy }));
+        }
+        Ok(Some(Options {
+            plain: self.bytes.map(|bytes| Config { bytes, rows: plain_rows, copy }),
+            by_model,
+        }))
     }
 }
 
-static CONFIG: OnceLock<Config> = OnceLock::new();
-
-/// Turns parking on for every engine this process loads that can use it. Called once from
-/// `main`.
-pub fn configure(cfg: Config) {
-    eprintln!(
-        "[gaudium] prefix parking on ({FLAG_GB}): up to {:.2} GiB of device memory, slots of {} rows, copies by {}",
-        cfg.bytes as f64 / (1u64 << 30) as f64,
-        cfg.rows,
-        cfg.copy.name()
-    );
-    let _ = CONFIG.set(cfg);
+/// What the options ask for, per model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// For every model without one of its own (`None`: those do not park).
+    pub plain: Option<Config>,
+    pub by_model: Vec<(String, Config)>,
 }
 
-/// What `main` configured (`None`: parking is off).
-pub fn config() -> Option<Config> {
-    CONFIG.get().copied()
+impl Options {
+    /// What model `id` is asked to park (`None` for `id`: a model loaded without a server id,
+    /// as by `--generate`): its own value, else the plain one.
+    pub fn for_model(&self, id: Option<&str>) -> Option<Config> {
+        id.and_then(|id| self.by_model.iter().find(|(m, _)| m == id).map(|&(_, c)| c))
+            .or(self.plain)
+    }
+}
+
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+
+/// Turns parking on for the engines this process loads that can use it. Called once from
+/// `main`.
+pub fn configure(opts: Options) {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    if let Some(c) = opts.plain {
+        eprintln!(
+            "[gaudium] prefix parking on ({FLAG_GB}): up to {:.2} GiB of device memory, slots of {} rows, copies by {}",
+            gib(c.bytes),
+            c.rows,
+            c.copy.name()
+        );
+    }
+    for (id, c) in &opts.by_model {
+        eprintln!(
+            "[gaudium] prefix parking for {id}: up to {:.2} GiB of device memory, slots of {} rows",
+            gib(c.bytes),
+            c.rows
+        );
+    }
+    let _ = OPTIONS.set(opts);
+}
+
+/// What `main` configured for model `id` (`None`: parking is off for it). An engine reads the
+/// value its configuration was given (`EngineConfig::park`), which this fills.
+pub fn config_for(id: Option<&str>) -> Option<Config> {
+    OPTIONS.get().and_then(|o| o.for_model(id))
 }
 
 #[cfg(test)]
@@ -146,10 +219,38 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    fn take_all(args: &mut Vec<String>) -> Result<Option<Config>, String> {
+    fn take_opts(args: &mut Vec<String>) -> Result<Option<Options>, String> {
         let mut f = FrontOptions::default();
         while f.take_one(args)? {}
         f.finish()
+    }
+
+    fn take_all(args: &mut Vec<String>) -> Result<Option<Config>, String> {
+        Ok(take_opts(args)?.and_then(|o| o.for_model(None)))
+    }
+
+    #[test]
+    fn a_model_takes_its_own_size_and_rows_and_else_the_plain_ones() {
+        let mut a = v(&[
+            "gaudium", FLAG_GB, "2.7", FLAG_ROWS, "2048", FLAG_GB, "big=15", FLAG_ROWS, "big=114688",
+            FLAG_ROWS, "wide=131072", FLAG_GB, "solo=4", "--serve",
+        ]);
+        let o = take_opts(&mut a).unwrap().unwrap();
+        assert_eq!(a, v(&["gaudium", "--serve"]));
+        let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        let at = |id| o.for_model(id).map(|c| (c.bytes, c.rows));
+        assert_eq!(at(None), Some((gib(2.7), 2048)));
+        assert_eq!(at(Some("other")), Some((gib(2.7), 2048)));
+        assert_eq!(at(Some("big")), Some((gib(15.0), 114_688)));
+        assert_eq!(at(Some("wide")), Some((gib(2.7), 131_072)));
+        assert_eq!(at(Some("solo")), Some((gib(4.0), 2048)));
+        // a size for one model only: the others do not park
+        let o = take_opts(&mut v(&["gaudium", FLAG_GB, "m=3"])).unwrap().unwrap();
+        assert_eq!(o.for_model(Some("m")).map(|c| (c.bytes, c.rows)), Some((3 << 30, DEFAULT_ROWS)));
+        assert_eq!((o.for_model(Some("n")), o.for_model(None)), (None, None));
+        // the last value given for a model wins
+        let o = take_opts(&mut v(&["gaudium", FLAG_GB, "m=3", FLAG_GB, "m=5"])).unwrap().unwrap();
+        assert_eq!(o.for_model(Some("m")).map(|c| c.bytes), Some(5 << 30));
     }
 
     #[test]
@@ -181,6 +282,12 @@ mod tests {
             &["gaudium", FLAG_GB, "1", FLAG_COPY, "nic"],
             &["gaudium", FLAG_ROWS, "4096"],
             &["gaudium", FLAG_COPY, "edma"],
+            &["gaudium", FLAG_GB, "=1"],
+            &["gaudium", FLAG_GB, "m="],
+            &["gaudium", FLAG_GB, "m=0"],
+            &["gaudium", FLAG_GB, "1", FLAG_ROWS, "m=0"],
+            &["gaudium", FLAG_GB, "1", FLAG_COPY, "m=edma"],
+            &["gaudium", FLAG_GB, "m=1", FLAG_ROWS, "n=4096"],
         ] {
             assert!(take_all(&mut v(bad)).is_err(), "{bad:?}");
         }

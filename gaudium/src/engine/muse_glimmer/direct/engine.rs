@@ -203,9 +203,10 @@ pub(crate) fn plan_report_for(
 /// worker plans what its parent told it (`cfg.park_told`). The process that plans the HBM
 /// decides: as many slots as the size asked holds and as fit beside the rest of the plan in the
 /// card's HBM (the figure the start checks the plan against; what is asked when no card is
-/// visible), and none, with a log line, when nothing fits or nothing is kept to park.
+/// visible). It refuses the load, with the numbers, when not even one slot fits, and parks nothing,
+/// with a log line, when the load keeps no position to park.
 pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
-    let ask = crate::prefix_park::config();
+    let ask = cfg.park;
     let slots = prompt::slots(cfg);
     if cfg.park_told.is_none() && (ask.is_none() || cfg.lanes != 1) {
         return Ok(None);
@@ -231,14 +232,10 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
             .map(|p| p.dram_size_bytes)
             .filter(|&b| b > 0),
     };
-    match prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable) {
-        Ok(p) => Ok(p),
-        Err(e) if cfg.park_told.is_none() => {
-            eprintln!("[mg-direct] prefix park: off ({e})");
-            Ok(None)
-        }
-        Err(e) => Err(format!("Muse Glimmer prefix park: {e}")),
-    }
+    // asked and not even one slot fits: the load is refused with the numbers, not served
+    // without the parking it was asked for
+    prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable)
+        .map_err(|e| format!("Muse Glimmer prefix park: {e}"))
 }
 
 /// The on-card vision encoder a load of `cfg` runs, if it takes images and they are not encoded
@@ -1762,6 +1759,12 @@ mod tests {
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
         let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
         assert_eq!(fewer.unwrap().map(|p| p.slots), Some(1));
+        // Not even one slot: refused with the numbers, not rounded to nothing.
+        let small = crate::prefix_park::Config { bytes: slot / 2, ..ask };
+        let e = prompt::park(&l, 4, None, Some(&small), 0, None).unwrap_err().to_string();
+        assert!(e.contains("--prefix-park-gb") && e.contains("100000") && e.contains("114688"), "{e}");
+        let e = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot / 2)).unwrap_err().to_string();
+        assert!(e.contains("fits beside the rest of the plan"), "{e}");
         // The HBM plan names the arena and counts it in the total.
         let (off, total_off) = plan_report_for(Drafter::Absent, false, None, None, 4, None, ctx).unwrap();
         let (on, total_on) = plan_report_for(Drafter::Absent, false, None, None, 4, Some(&plan), ctx).unwrap();
