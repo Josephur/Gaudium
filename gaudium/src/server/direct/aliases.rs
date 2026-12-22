@@ -234,6 +234,57 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
     Ok(())
 }
 
+/// How one routed Qwen4 Direct alias treats the process-wide prefill commit switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillCommit {
+    /// One lane at 4,096 positions with a DFlash2 drafter: commits prompt tiles.
+    DFlash2,
+    /// One lane at 4,096 positions without a drafter: keeps plain replay.
+    Plain,
+    /// A batch or long-context owner, which cannot honor the switch.
+    Unsupported,
+}
+
+impl PrefillCommit {
+    fn of(draft: bool, lanes: u64, ctx: u64) -> Self {
+        match (lanes == 1 && ctx == KV_CHUNK, draft) {
+            (true, true) => Self::DFlash2,
+            (true, false) => Self::Plain,
+            (false, _) => Self::Unsupported,
+        }
+    }
+}
+
+// The switch is process-wide. A successful startup must also permit
+// switching to every other Qwen4 Direct alias in the same server, so an
+// alias whose worker would refuse or ignore it fails before loading.
+// TODO(rusty-bends-overhaul): with the switch on, every routed Qwen4 Direct
+// alias is a one-lane 4096-position owner and at least one has DFlash2.
+fn validate_prefill_aliases<'a>(
+    enabled: bool,
+    aliases: impl IntoIterator<Item = (&'a str, PrefillCommit)>,
+) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let mut found = false;
+    for (id, kind) in aliases {
+        match kind {
+            PrefillCommit::DFlash2 => found = true,
+            PrefillCommit::Plain => {}
+            PrefillCommit::Unsupported => {
+                return Err(format!(
+                    "Direct alias {id} needs one lane at {KV_CHUNK} positions when GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1"
+                ));
+            }
+        }
+    }
+    if !found {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct DFlash2 alias".into());
+    }
+    Ok(())
+}
+
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::verified::IkMoeForm;
     crate::engine::fp8_graph::require_bf16(cfg, "Direct Qwen4")?;
@@ -410,6 +461,18 @@ pub fn run_routed_server(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use crate::engine::qwen4::direct;
+        validate_prefill_aliases(
+            direct::prefill_commit_env()?,
+            q4.iter().flat_map(|a| a.ids).map(|id| {
+                let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+                let kind = PrefillCommit::of(
+                    own.is_some_and(|o| o.draft_model.is_some()),
+                    own.and_then(|o| o.parallel).unwrap_or(cfg.parallel),
+                    own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),
+                );
+                (id.as_str(), kind)
+            }),
+        )?;
         let mut routes = Routes::new();
         crate::nic::options::set_several_models(cfg.models.len() > 1);
         if let Some(DirectAliases { ids, h6, profile }) = q3 {
@@ -657,6 +720,25 @@ pub fn run_routed_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_commit_refuses_aliases_that_cannot_commit() {
+        use PrefillCommit::*;
+        assert_eq!(PrefillCommit::of(true, 1, KV_CHUNK), DFlash2);
+        assert_eq!(PrefillCommit::of(false, 1, KV_CHUNK), Plain);
+        for (draft, lanes, ctx) in [(true, 2, KV_CHUNK), (false, 4, KV_CHUNK), (true, 1, 2 * KV_CHUNK), (false, 1, 2 * KV_CHUNK)] {
+            assert_eq!(PrefillCommit::of(draft, lanes, ctx), Unsupported);
+        }
+        let (plain, draft, batch) = (("plain", Plain), ("draft", DFlash2), ("batch", Unsupported));
+        assert!(validate_prefill_aliases(false, []).is_ok());
+        assert!(validate_prefill_aliases(false, [plain, batch]).is_ok());
+        assert!(validate_prefill_aliases(true, []).is_err());
+        assert!(validate_prefill_aliases(true, [plain]).is_err());
+        assert!(validate_prefill_aliases(true, [plain, draft, ("second", DFlash2)]).is_ok());
+        for routes in [[draft, batch], [batch, draft]] {
+            assert!(validate_prefill_aliases(true, routes).unwrap_err().contains("batch"));
+        }
+    }
 
     #[test]
     fn aliases_select_exactly_one_owner_and_leave_wave_available() {

@@ -27,6 +27,21 @@ use std::{
 pub(crate) type Reply<T> = Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
+// The batch worker link carries prompts, sampler settings, stop ids and
+// forced tokens only. Speculation and host callbacks never reach the worker,
+// so refuse them before a header is sent or a lane is occupied.
+// TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 and
+// has no steering, ghost draft or insight callback the worker would drop.
+pub(crate) fn untransmitted(p: &GenParams) -> Option<&'static str> {
+    if p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some() {
+        Some("speculative decoding (only K=0)")
+    } else if p.steer.is_some() || p.ghost.is_some() || p.insight.is_some() {
+        Some("steering, ghost drafts or insight taps")
+    } else {
+        None
+    }
+}
+
 const READY: u8 = 2;
 const GENERATE: u8 = 3;
 const TOKEN: u8 = 4;
@@ -276,6 +291,9 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
+        if let Some(what) = untransmitted(p) {
+            return Err(format!("{} does not support {what}", self.profile.long_name));
+        }
         let mut control = Control::new(p, prompt.len());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
@@ -412,14 +430,19 @@ impl GenEngine for Proxy {
                                 break;
                             }
                             let Some(mut job) = feed.take() else { break };
+                            let refused = untransmitted(&job.params);
                             if job.has_images()
                                 || job.prompt.is_empty()
                                 || job.prompt.len() >= self.max_ctx as usize
+                                || refused.is_some()
                             {
                                 (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Err(format!(
-                                        "invalid prompt or vision request for batched {short} Direct"
-                                    )),
+                                    report: Err(match refused {
+                                        Some(what) => format!("batched {short} Direct does not support {what}"),
+                                        None => format!(
+                                            "invalid prompt or vision request for batched {short} Direct"
+                                        ),
+                                    }),
                                     vision: None,
                                     prefix: None,
                                     host_tier: None,
@@ -817,6 +840,22 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_requests_refuse_what_the_link_cannot_carry() {
+        let plain = || GenParams { max_new: 1, ..Default::default() };
+        assert_eq!(untransmitted(&plain()), None);
+        assert_eq!(untransmitted(&GenParams { spec_k: Some(0), ..plain() }), None);
+        for p in [
+            GenParams { spec_k: Some(1), ..plain() },
+            GenParams { force_draft_k: Some(0), ..plain() },
+            GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() },
+            GenParams { ghost: Some(crate::ghost::GhostTap::new(|_| {})), ..plain() },
+            GenParams { insight: Some(crate::nic::insight::InsightTap::new()), ..plain() },
+        ] {
+            assert!(untransmitted(&p).is_some());
+        }
+    }
 
     #[test]
     fn batch_wire_preserves_draw_settings() -> io::Result<()> {

@@ -1208,6 +1208,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
+         \x20                       A routed server needs one DFlash2 Qwen4 Direct alias and\n\
+         \x20                       refuses batch and long-context Qwen4 Direct aliases.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -2994,6 +2996,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
     {
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if gaudium::engine::qwen4::direct::prefill_commit_env()?
+        && (direct_h6.is_none() || draft_model.is_none())
+    {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires Qwen4 Direct DFlash2".into());
     }
     // Check the parsed selector too. A prompt or system message can itself
     // be spelled like a flag, so the pre-staging scan is insufficient here.
@@ -5558,6 +5566,14 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             }
         }
     }
+    // Standalone Direct serving is K=0. A routed server checks each
+    // selected Qwen4 alias against its own drafter before loading.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if gaudium::engine::qwen4::direct::prefill_commit_env()?
+        && (direct_h6.is_none() || direct_models.is_empty())
+    {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires routed Qwen4 Direct DFlash2".into());
+    }
     if direct_h6.is_none() && (!direct_models.is_empty() || direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require --q4-direct".into());
     }
@@ -6218,20 +6234,6 @@ fn main() {
     // Reject any other front option before staging a Wave image or controls.
     let direct_front = args.len() + direct_tap_args == original_count;
     let mode = args.get(1).map(String::as_str);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if matches!(mode, Some("--serve" | "--generate")) {
-        match gaudium::engine::qwen4::direct::prefill_commit_env() {
-            Ok(false) => {}
-            Ok(true) if args.iter().any(|a| a == "--q4-direct")
-                && args.iter().any(|a| a == "--draft-model") => {}
-            other => {
-                let why = other.err().unwrap_or_else(||
-                    "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires Qwen4 Direct DFlash2".into());
-                eprintln!("FAIL: {why}");
-                process::exit(2);
-            }
-        }
-    }
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
