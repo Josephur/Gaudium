@@ -177,8 +177,10 @@ What `--prefix-park-gb` holds beside the live plan (BF16 with the vision tower: 
 `--prefix-park-rows` is rounded up to whole chunks. When parking is asked and not one slot
 fits (in the size asked, or beside the rest of the plan), the load is refused with the numbers,
 for example `no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB
-usable)`. For a long conversation to survive a short side request, give at least two slots:
-the side request parks the long prompt and the long one comes back from its slot.
+usable)`. One slot that holds the long conversation is enough for it to survive short side
+requests: a side request parks the long prompt, and when the long one comes back it is restored
+from its slot (a request never evicts the slot it restores from). A second slot keeps a second
+long conversation.
 
 The copies are eDMA programs prepared at load, four commands a chunk each way and six for the
 state. A BF16 load keeps every command set it prepares beside them. An FP8 load with two
