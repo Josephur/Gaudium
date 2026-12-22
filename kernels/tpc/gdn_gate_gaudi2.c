@@ -90,7 +90,13 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor slot, tensor gb, int T
 // G = G of the last real row of that chunk and beta = 0 (identity rows: they contribute nothing to the chunk).
 // index space = NCH chunks (was 1 point for all Tp rows): the cumsum restarts every C rows, so one point per
 // chunk computes exactly the same values (bit-identical) on NCH TPCs instead of one.
+// -DVALID (+ int32 slot {2} = [slot, valid rows] after dt_bias): rows t >= valid are pad rows too (a prompt's last tile padded
+// to a ladder width): the state after the tile is the state after its valid rows.
+#ifdef VALID
+void main(tensor ba, tensor A_log, tensor dt_bias, tensor slot, tensor gb, int T, int C)
+#else
 void main(tensor ba, tensor A_log, tensor dt_bias, tensor gb, int T, int C)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -98,13 +104,19 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor gb, int T, int C)
     float64 A = v_f32_ld_tnsr_b(c, A_log);
     float64 dtb = v_f32_ld_tnsr_b(c, dt_bias);
     float64 negA = -EXPA(A);
+#ifdef VALID
+    int Te = T;
+    { int5 c1 = {1, 0, 0, 0, 0}; const int nv = s_i32_ld_g(gen_addr(c1, slot)); if (nv < Te) Te = nv; }
+#else
+    const int Te = T;
+#endif
     for (int j = idx[0]; j < idx[0] + isz[0]; ++j) {
     float64 G = 0.f;
     for (int t = j * C; t < (j + 1) * C; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float64 be = 0.f;
         if (t % C == 0) G = 0.f;
-        if (t < T) {
+        if (t < Te) {
             float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
             float64 b = f.v1, a = f.v2;
             be = v_sigmoid_f32(b);

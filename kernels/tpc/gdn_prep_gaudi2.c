@@ -9,7 +9,7 @@
 //  out4 cs_ckpt f32 {10240, 3, T}: the conv state after each row (for rollback to an accepted prefix)
 //  scalar: T, flags (bit0: add conv bias, bit1: write cs_ckpt, bit4: skip the cs_out store,
 //          bit5: chunked layout for the MME prefill path: q/k/v are {128, C, 48, NCH} with C = flags >> 16, row t at
-//          {., t % C, head, t / C}; rows T..NCH*C-1 are written as zeros)
+//          {., t % C, head, t / C}; rows T..NCH*C-1, and with -DSLOT the rows from the valid count on, are written as zeros)
 //  Built twice: plain, and -DSLOT with cs_in {10240, 3, NS} + int32 `slot` input (conv state read from slot slot[0]).
 // Head counts are compile-time parameters (issue #7): GDN_HK key heads (q and k blocks), GDN_REP value heads per key head (the GQA
 // repeat), so HV = GDN_HK * GDN_REP and the index space is 2 * GDN_HK + HV blocks. The defaults are Qwen3.8-27B's 16 / 3 (16 -> 48);
@@ -143,7 +143,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
                 kc[1] = 2; kc[0] = c0; v_f32_st_tnsr(kc, cs_ckpt, x1a); kc[0] = c0 + 64; v_f32_st_tnsr(kc, cs_ckpt, x1b);
             }
         }
-        for (int t = T; t < Tp; ++t) {        // chunked layout: zero the pad rows of the last chunk
+        for (int t = chunked ? Te : T; t < Tp; ++t) {   // chunked layout: zero the pad rows (and the rows past the valid ones)
             const float64 z = 0.f; const int tr = t % CH, tc = t / CH;
             if (kind == 2) { int5 oc = {0, tr, head, tc, 0}; v_f32_st_tnsr(oc, v, z); oc[0] = 64; v_f32_st_tnsr(oc, v, z); }
             else for (int rep = 0; rep < GDN_REP; ++rep) { int5 oc = {0, tr, GDN_REP * head + rep, tc, 0};

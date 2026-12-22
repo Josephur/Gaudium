@@ -1266,8 +1266,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
-         \x20                       A routed server needs one DFlash2 Qwen4 Direct alias and\n\
-         \x20                       refuses batch and long-context Qwen4 Direct aliases.\n\
+         \x20                       On a routed server it applies to the one-lane aliases at\n\
+         \x20                       4096 positions with a drafter and changes no other alias.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1770,8 +1770,8 @@ fn print_usage() {
          \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
          \x20                       end it splits into such pieces), and the build compiles every\n\
          \x20                       width at every chunk count, so a text prompt of any length\n\
-         \x20                       compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
-         \x20                       4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and\n\
+         \x20                       compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8\n\
+         \x20                       hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;\n\
          \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
          \x20                       steps of every context bucket and what the given images launch\n\
          \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
@@ -5770,7 +5770,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         }
     }
     // Standalone Direct serving is K=0. A routed server checks each
-    // selected Qwen4 alias against its own drafter before loading.
+    // selected Qwen4 alias itself. The switch needs a Direct Qwen4 alias to act on.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if gaudium::engine::qwen4::direct::prefill_commit_env()?
         && (direct_h6.is_none() || direct_models.is_empty())
