@@ -3,7 +3,7 @@
 //! Only a drained prompt creates readable slots. Generation never writes them.
 use super::*;
 use crate::engine::{
-    direct_prefix::{Snapshots, MAX_SLOTS},
+    direct_prefix::{Linear, Snapshots, MAX_SLOTS},
     qwen3::prefix_cache::{Plan, PrefixCache, PrefixStats},
 };
 use g2cf_exec::arena::{Span, CACHE_LINE};
@@ -55,7 +55,7 @@ impl Layout {
         }
         let table = PrefixCache::single_row(self.count, self.bytes);
         let live = self.live(model.span(), weights)?;
-        Ok(Cache(Snapshots::prepare(session, table, &[live], &|| lease.verify())?))
+        Ok(Cache(Snapshots::prepare(session, table, &Linear(&[live]), &|| lease.verify())?))
     }
 }
 

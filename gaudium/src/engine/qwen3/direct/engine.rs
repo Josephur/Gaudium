@@ -326,7 +326,7 @@ pub(super) fn report(
         } else {
             (
                 CatScratch,
-                if name == super::snapshot::BACKUP {
+                if name == super::reuse::BACKUP {
                     "resident prefix"
                 } else if draft {
                     "DSpine workspace"
@@ -421,6 +421,13 @@ pub(crate) fn serving_plans(
 ) -> Reply<Vec<MemReport>> {
     let (source, _, model) = proposals(cfg)?;
     runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string())
+}
+/// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
+/// for its worker (`(0, 0)`: nothing is parked).
+pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
+    let (source, _, model) = proposals(cfg)?;
+    let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
+    Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     // Reserve the largest admissible plan for queue admission. The child

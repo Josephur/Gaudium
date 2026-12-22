@@ -114,7 +114,15 @@ pub(super) struct Profile {
     pub images: bool,
     /// Layers and patch slots of the on-card vision encoder; none with a host one.
     pub encoder: Option<[usize; 2]>,
+    /// Command pages of the prefix parking copies (`reuse::pages`).
+    pub park: usize,
 }
+
+/// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions: the
+/// measured pages of the earlier copies, which kept three positions. The kept position and the
+/// exact end of both banks take fewer (`reuse::pages`: 52 and 40 with a drafter, 28 and 16 for
+/// a seed), so every load keeps the command sets it was measured with.
+pub(super) const PREFIX_PAGES: [usize; 2] = [126, 62];
 
 /// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
 /// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
@@ -151,7 +159,9 @@ impl Profile {
             (false, false) => 12202,
         };
         CommandFootprint {
-            command_pages: commands + if self.prefix { 126 } else { 0 } + self.encoder_pages().command_pages,
+            command_pages: commands
+                + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
+                + self.encoder_pages().command_pages,
             kernel_windows: if self.fp8 { 31 } else { 30 } + self.encoder_pages().kernel_windows,
         }
     }
@@ -245,7 +255,7 @@ impl Profile {
                 + tall
                 + split
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
-                + if self.prefix { 62 } else { 0 }
+                + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
             kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
@@ -328,6 +338,7 @@ mod tests {
             prefix: mask & 2 != 0,
             images: mask & 4 != 0,
             encoder: None,
+            park: 0,
         })
     }
 

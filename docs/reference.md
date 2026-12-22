@@ -433,7 +433,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         and only delays the end
   --circuit-breaker-snapshot <file>
                         Append one JSON line per trip or nudge to <file>
-  --prefix-park-gb <GiB>
+  --prefix-park-gb <GiB|id=GiB>
                         Prefix parking, opt-in (default: off). An engine with one lane
                         keeps up to <GiB> of device memory for prompts another
                         conversation pushed off the lane: before a request overwrites
@@ -442,18 +442,23 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         drafter's context, and a later request of that conversation gets
                         them copied back, not restored from host memory (--cache-ram) or
                         prefilled again. The answer is the one a full prefill gives.
-                        The value is a ceiling: parking is planned after the context
-                        and everything else and takes what is left, down to nothing
-                        (the start log says how many slots a load got). More than 0, at
-                        most 64. Needs prefix reuse (--prefix-cache); off for an engine
-                        with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8
-                        graph engine and on Muse Glimmer Direct (whole 16,384-row
-                        chunks, copied by eDMA programs prepared at load); the other
-                        Direct engines do not park yet (see docs/prefix-park.md)
-  --prefix-park-rows <N>
+                        id=GiB sets it for one model (given again for another); a plain
+                        value is for every model without its own. The value is a
+                        ceiling: parking is planned after the context and everything
+                        else and takes what is left (the start log says how many slots
+                        a load got); the graph engine parks nothing when nothing is
+                        left, a Direct engine refuses the load with the numbers when not
+                        even one slot fits. More than 0, at most 64. Needs prefix reuse
+                        (--prefix-cache); off for an engine with several lanes. Parks on
+                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
+                        and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        chunks, copied by eDMA programs prepared at load); Qwen4 Direct
+                        does not park yet (see docs/prefix-park.md)
+  --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
-                        to 1048576). A longer prompt is parked up to its last kept
-                        position inside that; needs --prefix-park-gb
+                        to 1048576); id=N for one model, as --prefix-park-gb. A longer
+                        prompt is parked up to its last kept position inside that; needs
+  --prefix-park-gb for the same model
   --prefix-park-copy <d2d|edma>
                         How parked rows are copied on the card (default: d2d, the
                         runtime's device-to-device copies). edma: the card's idle

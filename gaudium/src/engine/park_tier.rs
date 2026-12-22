@@ -491,6 +491,11 @@ impl ParkTier {
     /// prompt would resume the request from on the card (0: none would). Nothing is copied back
     /// yet: a host tier runs first (it may still save what the lane holds, and restores only
     /// what lies past that position), then [`Self::restore_request`].
+    /// A request whose held prompt is not to be parked: what parking did is reported afresh.
+    pub fn skip_park(&mut self) {
+        self.last = ParkReport::default();
+    }
+
     pub fn begin_request(
         &mut self,
         site: &mut dyn ParkSite,

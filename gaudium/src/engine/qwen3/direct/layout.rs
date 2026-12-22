@@ -522,10 +522,10 @@ impl Layout {
             )?;
         }
         if cache {
-            let bytes = super::snapshot::size(&a)?;
+            let bytes = super::reuse::size(&a)?;
             if a.fields
                 .insert(
-                    super::snapshot::BACKUP.into(),
+                    super::reuse::BACKUP.into(),
                     Field {
                         offset: a.bytes,
                         bytes,

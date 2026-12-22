@@ -25,6 +25,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             prefix: true,
             images: true,
             encoder: None,
+            park: 0,
         }
         .choices()
         .unwrap()
@@ -33,9 +34,9 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
         .plan;
         let uncached = layout::Layout::plan(&gs, false)?;
         let mut l = layout::Layout::plan(&gs, true)?;
-        let saved = &l.fields[snapshot::BACKUP];
+        let saved = &l.fields[reuse::BACKUP];
         assert_eq!(saved.offset.next_multiple_of(4096), uncached.bytes);
-        assert_eq!(saved.bytes, l.state_end - l.weight_bytes + s.hidden * 2);
+        assert_eq!(saved.bytes, reuse::size(&l)?);
         assert_eq!(l.bytes, (saved.offset + saved.bytes).next_multiple_of(4096));
         for (name, f) in &uncached.fields {
             let same = &l.fields[name];
@@ -49,7 +50,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
         assert_eq!(clear::reset_end(&l, l.bytes)?, saved.offset);
         assert_eq!(clear::reset_end(&uncached, uncached.bytes)?, uncached.bytes);
         assert!(clear::reset_end(&l, uncached.bytes).is_err());
-        l.fields.get_mut(snapshot::BACKUP).unwrap().bytes -= CACHE_LINE;
+        l.fields.get_mut(reuse::BACKUP).unwrap().bytes -= CACHE_LINE;
         assert!(clear::reset_end(&l, l.bytes).is_err());
     }
     Ok(())
@@ -65,6 +66,7 @@ fn slab_owns_all_views_in_both_precisions() {
             prefix: true,
             images: true,
             encoder: None,
+            park: 0,
         }
         .choices()
         .unwrap()
@@ -605,7 +607,7 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.pinned_kv, 16 << 30);
-        assert!(l.fields[snapshot::BACKUP].bytes < 2 << 30);
+        assert!(l.fields[reuse::BACKUP].bytes < 2 << 30);
         assert_eq!(l.fields["L63_vcache"].bytes, 512 << 20);
         assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
         assert_eq!(l.fields["D4_kcache"].bytes, RING * 2048);
@@ -640,7 +642,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None }.for_context(long)?.last().unwrap();
+        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(long)?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -1126,6 +1128,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         prefix: cache,
                         images,
                         encoder: None,
+                        park: 0,
                     };
                     for choice in profile.for_context(ctx == LONG)? {
                         for extra in [0, 1_918_976] {
@@ -1143,7 +1146,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                             assert!(report.part_bytes("target KV") > 0);
                             assert_eq!(
                                 report.part_bytes("resident prefix"),
-                                l.fields.get(snapshot::BACKUP).map_or(0, |f| f.bytes)
+                                l.fields.get(reuse::BACKUP).map_or(0, |f| f.bytes)
                             );
                             let mut wrong = ledger;
                             wrong[0] += 1;
@@ -1151,7 +1154,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         }
                     }
                 }
-                let end = l.fields.get(snapshot::BACKUP).map_or(l.bytes, |f| f.offset);
+                let end = l.fields.get(reuse::BACKUP).map_or(l.bytes, |f| f.offset);
                 assert_eq!(clear::reset_end(&l, l.bytes)?, end);
                 // Every tapped layer output keeps a 16-row decode plane.
                 let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
@@ -1180,6 +1183,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         prefix,
         images: true,
         encoder: None,
+        park: 0,
     }
     .choices()
     .unwrap()
