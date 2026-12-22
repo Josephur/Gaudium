@@ -71,20 +71,33 @@ pub(super) fn sample(
     vocab: usize,
     requests: &[impl Row],
 ) -> Result<Vec<(usize, u32)>, String> {
+    sample_from(0, raw, stride, vocab, requests)
+}
+
+/// As [sample], with a transfer whose first row belongs to lane `first`.
+pub(super) fn sample_from(
+    first: usize,
+    raw: &[u8],
+    stride: usize,
+    vocab: usize,
+    requests: &[impl Row],
+) -> Result<Vec<(usize, u32)>, String> {
     let bytes = stride
         .checked_mul(2)
         .ok_or("Direct sample stride overflow")?;
     if vocab == 0
         || vocab > stride
         || !raw.len().is_multiple_of(bytes)
-        || requests.iter().any(|r| r.lane() >= raw.len() / bytes)
+        || requests
+            .iter()
+            .any(|r| r.lane().checked_sub(first).is_none_or(|i| i >= raw.len() / bytes))
     {
         return Err("invalid Direct batch logit rows".into());
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(requests.len());
         for request in requests {
-            let start = request.lane() * bytes;
+            let start = (request.lane() - first) * bytes;
             let row = &raw[start..start + vocab * 2];
             handles.push(scope.spawn(move || request.pick(row)));
         }

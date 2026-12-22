@@ -17,8 +17,10 @@ mod point;
 pub(super) mod prefix;
 mod resident;
 mod sequence;
+pub(crate) mod shortlist;
 mod v5;
 mod weights;
+mod wide_prompt;
 pub mod batch_worker;
 pub(crate) mod worker;
 #[doc(hidden)]
@@ -32,6 +34,7 @@ pub(super) struct Program {
     pub scalars: &'static [u32],
     pub space: g2cf_exec::tpc::IndexSpace,
 }
+pub use replay::prefill_commit_env;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
 pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};

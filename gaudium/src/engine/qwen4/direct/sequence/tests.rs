@@ -254,3 +254,60 @@ fn every_legal_context_scores_the_full_indexer_with_one_compact_query() {
         assert!(contract_ctx("gaudium_qsa_score", ctx).is_none());
     }
 }
+
+#[test]
+fn every_replay_grid_fits_and_covers_each_real_query_and_history_chunk() {
+    for rows in [1, 2, 4, 8, 16, 32, 64] {
+        for chunks in 2..=MAX_CHUNKS {
+            let ctx = u64::from(CHUNK) * u64::from(chunks);
+            let program = replay_ctx("gaudium_qsa_score", rows, ctx).unwrap();
+            let s = program.space;
+            assert_eq!(s.grid, [chunks, rows as u32, 1, 1, 1]);
+            let count = s.grid[0].div_ceil(s.box_size[0]) * s.grid[1].div_ceil(s.box_size[1]);
+            assert!((1..=24).contains(&count));
+        }
+    }
+    for rows in [0, 3, 15, 17, 65] {
+        assert!(replay_ctx("gaudium_qsa_score", rows, 12288).is_none());
+    }
+    // Verify multi-chunk validation across all five QSA/attention contracts at 16 rows.
+    for chunks in [1u32, 2, 8, 33, 65, 256] {
+        let ctx = u64::from(CHUNK) * u64::from(chunks);
+        let blocks = chunks * BLOCKS;
+        let score = replay_ctx("gaudium_qsa_score", 16, ctx).unwrap();
+        assert_eq!(score.space.grid, [chunks, 16, 1, 1, 1]);
+        assert_eq!(score.space.box_size, [chunks, 1, 1, 1, 1]);
+        let mut arena = Arena::hbm(MODEL, 1 << 30).unwrap();
+        let make = |arena: &mut Arena, bytes_per: u64, dims: &[u32]| {
+            let total = bytes_per * dims.iter().copied().map(u64::from).product::<u64>();
+            Tensor::dense(arena.persistent(total, 128).unwrap(), dims).unwrap()
+        };
+        let cursor = make(&mut arena, 4, &[1]);
+        let args = [
+            make(&mut arena, 4, &[blocks, 64]),
+            cursor,
+            cursor,
+            make(&mut arena, 4, &[blocks, 16]),
+        ];
+        (score.spec.validate)(&args, score.scalars, &score.space).unwrap();
+        let mut bad = args;
+        bad[3].size[1] = 32;
+        assert!((score.spec.validate)(&bad, score.scalars, &score.space).is_err());
+        for guid in [
+            "gaudium_attn_prep",
+            "gaudium_qsa_prep",
+            "gaudium_qsa_select",
+            "gaudium_qsa_gather",
+        ] {
+            let p = replay_ctx(guid, 16, ctx).unwrap();
+            let count: u32 = p
+                .space
+                .grid
+                .into_iter()
+                .zip(p.space.box_size)
+                .map(|(g, b)| g.div_ceil(b))
+                .product();
+            assert!((1..=24).contains(&count), "{guid} chunks={chunks}");
+        }
+    }
+}

@@ -106,8 +106,8 @@ fn row_programs_accept_only_the_batched_graph_operands() {
 
             // One complete round. No TPC receives more than one box.
             let (members, width) = match (n.kind, r) {
-                (Kind::Mix, 32 | 64) => (8, 8),
-                (_, 32 | 64) => (4, 4),
+                (Kind::Mix, 16 | 32 | 64) => (8, 8),
+                (_, 16 | 32 | 64) => (4, 4),
                 (Kind::Mix, 8) => (8, 4),
                 (Kind::Mix, 4) => (8, 2),
                 (Kind::Mix, _) => (8, 1),

@@ -51,8 +51,23 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
     const int5 zc = {0, 0, 0, 0, 0};
     const int a_in = s_i32_ld_g(gen_addr(zc, slot));
     const int cur = s_i32_ld_g(gen_addr(zc, cursor));
+#ifdef DIRECT_PREFILL_COMMIT
+    // The high seven bits carry the known real prompt length. Zero
+    // keeps speculative replay, including the initial state checkpoint.
+    const int first_raw = s_i32_ld_g(gen_addr(zc, cur0));
+    const int valid_pack = (first_raw >= 0);
+    const unsigned int first_u = (unsigned int)first_raw;
+    const int first = valid_pack ? (int)(first_u & 0x00FFFFFFu) : first_raw;
+    const int raw_commit = valid_pack ? (int)((first_u >> 24) & 0x7Fu) : 0;
+    const int commit_n = (raw_commit > 0 && raw_commit <= T) ? raw_commit : 0;
+#else
     const int first = s_i32_ld_g(gen_addr(zc, cur0));
+#endif
     const int NR = (cur == first || no_replay) ? 0 : a_in + 1;
+#ifdef DIRECT_PREFILL_COMMIT
+    const int write_dr = (commit_n == 0);
+    const int t_split = no_compute ? 0 : commit_n;
+#endif
 
     for (int h = h0; h < h1; ++h) {
         int5 sc = {0, 0, h, 0, 0};
@@ -103,6 +118,15 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
             }
         }
 
+#ifdef DIRECT_PREFILL_COMMIT
+        // Split at the last real row so padding cannot change S_out.
+        // Both phases use the very same FP32 recurrence and readout.
+#pragma nounroll
+        for (int phase = 0; phase < 2; ++phase) {
+            const int t_beg = (phase == 0) ? 0 : t_split;
+            const int t_end = no_compute ? 0 : ((phase == 0) ? t_split : T);
+            for (int t = t_beg; t < t_end; ++t) {
+#else
         // ---- commit: the state this step starts from (nothing below reads S_out) ----
         for (int n = 0; n < 256; n += 8) {
             sc[1] = n;     v_f32_st_tnsr(sc, S_out, S[n]);
@@ -117,6 +141,7 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
 
         // ---- this step's rows (gaudium_gdn_f32's row, with the d vectors stored in place of the state) ----
         for (int t = 0; t < T && !no_compute; ++t) {
+#endif
             int5 hc = {h, t, 0, 0, 0};
             const float64 g = BC0(v_f32_ld_tnsr_b(hc, eg));
             const float64 b = BC0(v_f32_ld_tnsr_b(hc, beta));
@@ -179,7 +204,10 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
                 o7 = v_f32_mac_b(u6, qb0, o7); o7 = v_f32_mac_b(u7, qb1, o7);
                 S[n + 8] = u0; S[n + 9] = u1; S[n + 10] = u2; S[n + 11] = u3; S[n + 12] = u4; S[n + 13] = u5; S[n + 14] = u6; S[n + 15] = u7;
             }
-            // ---- the row's update, for the next step's replay ----
+            // Committed prompt rows never need replay data.
+#ifdef DIRECT_PREFILL_COMMIT
+            if (write_dr)
+#endif
             {
                 int5 dc = {0, 0, h, t, 0};
                 v_f32_st_tnsr(dc, dr, d0); dc[1] = 1;
@@ -204,5 +232,22 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
             oc[0] = 64;
             v_f32_st_tnsr(oc, o, out1);
         }
+#ifdef DIRECT_PREFILL_COMMIT
+            if (phase == 0) {
+                // Single FP32 state commit: S_base if commit_n == 0, else S_{cur + commit_n}.
+                int5 so = {0, 0, h, 0, 0};
+                for (int n = 0; n < 256; n += 8) {
+                    so[1] = n;     v_f32_st_tnsr(so, S_out, S[n]);
+                    so[1] = n + 1; v_f32_st_tnsr(so, S_out, S[n + 1]);
+                    so[1] = n + 2; v_f32_st_tnsr(so, S_out, S[n + 2]);
+                    so[1] = n + 3; v_f32_st_tnsr(so, S_out, S[n + 3]);
+                    so[1] = n + 4; v_f32_st_tnsr(so, S_out, S[n + 4]);
+                    so[1] = n + 5; v_f32_st_tnsr(so, S_out, S[n + 5]);
+                    so[1] = n + 6; v_f32_st_tnsr(so, S_out, S[n + 6]);
+                    so[1] = n + 7; v_f32_st_tnsr(so, S_out, S[n + 7]);
+                }
+            }
+        }
+#endif
     }
 }

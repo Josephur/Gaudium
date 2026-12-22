@@ -101,13 +101,25 @@ impl HostRows<'_> {
         vocab: usize,
         stride: usize,
     ) -> io::Result<Option<i32>> {
+        self.pick_row(lane, lane, raw, vocab, stride)
+    }
+
+    /// The row of a lane inside a transfer that need not start at lane zero.
+    fn pick_row(
+        &mut self,
+        lane: usize,
+        row: usize,
+        raw: &[u8],
+        vocab: usize,
+        stride: usize,
+    ) -> io::Result<Option<i32>> {
         if stride < vocab {
             return Err(bad("invalid host row stride"));
         }
         let bytes = vocab
             .checked_mul(2)
             .ok_or_else(|| bad("vocabulary overflow"))?;
-        let start = lane
+        let start = row
             .checked_mul(stride)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("lane overflow"))?;
@@ -252,15 +264,39 @@ impl Picks {
         host: &mut HostRows<'_>,
         picked: &mut [i32],
     ) -> Result<Vec<usize>, String> {
+        self.resolve_from(0, raw, stride, vocab, host, picked)
+    }
+
+    /// The lanes whose logits must leave the card.
+    pub(super) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        let samples = self.samples.iter().map(super::direct_sampling::Row::lane);
+        samples.chain(self.host.iter().copied())
+    }
+
+    // TODO(rusty-bends-overhaul): `raw` starts at the row of lane `first`,
+    // which is at or below every lane that needs one.
+    pub(super) fn resolve_from(
+        self,
+        first: usize,
+        raw: &[u8],
+        stride: usize,
+        vocab: usize,
+        host: &mut HostRows<'_>,
+        picked: &mut [i32],
+    ) -> Result<Vec<usize>, String> {
+        if self.rows().any(|lane| lane < first) {
+            return Err("Direct batch row before its transfer".into());
+        }
         if !self.samples.is_empty() {
-            for (lane, tok) in super::direct_sampling::sample(raw, stride, vocab, &self.samples)? {
+            let drawn = super::direct_sampling::sample_from(first, raw, stride, vocab, &self.samples)?;
+            for (lane, tok) in drawn {
                 picked[lane] = tok as i32;
             }
         }
         let mut rejected = Vec::new();
         for lane in self.host {
             match host
-                .pick_strided(lane, raw, vocab, stride)
+                .pick_row(lane, lane - first, raw, vocab, stride)
                 .map_err(|e| e.to_string())?
             {
                 Some(token) => picked[lane] = token,

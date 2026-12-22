@@ -1262,6 +1262,70 @@ pub(crate) fn append_moe_sublayer_with(
     keep_cal: bool,
     layer_node_start: Option<usize>,
 ) -> TensorId {
+    append_moe_sublayer_inner(
+        gb,
+        spec,
+        h2,
+        wpfx,
+        lpfx,
+        t,
+        include_routed,
+        routed_group,
+        intermediates,
+        moe_mode,
+        keep_cal,
+        layer_node_start,
+        false,
+    )
+}
+
+/// Direct-SCAL opt-in wide prompt (`T = 128` or `256`) BF16 routed MoE sublayer using `C = 8`
+/// (`6` lists / `S = 384` for `T = 128`, `8` lists / `S = 512` for `T = 256`) without altering
+/// Synapse `WAVE_BF16_MAX_T = 64` eligibility.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_moe_sublayer_direct_grouped(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    routed_group: u64,
+    layer_node_start: Option<usize>,
+) -> TensorId {
+    append_moe_sublayer_inner(
+        gb,
+        spec,
+        h2,
+        wpfx,
+        lpfx,
+        t,
+        true,
+        routed_group,
+        true,
+        crate::verified::Q4MoeMode::Q4MoeBf16,
+        false,
+        layer_node_start,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_moe_sublayer_inner(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    include_routed: bool,
+    routed_group: u64,
+    intermediates: bool,
+    moe_mode: crate::verified::Q4MoeMode,
+    keep_cal: bool,
+    layer_node_start: Option<usize>,
+    direct_grouped: bool,
+) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
@@ -1470,6 +1534,32 @@ pub(crate) fn append_moe_sublayer_with(
             return sr;
         }
         let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
+        if direct_grouped {
+            assert!(
+                !fp8_routed && !keep_cal && wpfx.starts_with('L'),
+                "direct grouped BF16 MoE requires plain BF16 trunk layer"
+            );
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
+            let dense_mme_before = layer_node_start
+                .map(|start| gb.mme_nodes_since(start))
+                .unwrap_or_default();
+            crate::engine::mme_moe::append_wave_moe_bf16_direct_grouped(
+                gb,
+                spec,
+                h2,
+                rid,
+                rw,
+                mo,
+                sr,
+                wpfx,
+                lpfx,
+                t,
+                meta_idx,
+                &dense_mme_before,
+            );
+            return sr;
+        }
         if use_mme_wave_bf16 || use_mme_wave_fp8 {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;

@@ -394,8 +394,30 @@ fn search_round(
     trunc_active: bool,
     bm: &[f32],
 ) -> SearchState {
+    search_step(round, prev, dev, trunc_active, |tv, phase_b| {
+        let mut tot = [0.0f32; NTH];
+        for (b, &bmax) in bm.iter().enumerate() {
+            if bmax >= tv[0] || bmax.is_nan() {
+                let p16 = block_partial(logits_bf16, b, tv, phase_b, prev.max_logit, dev.f[0]);
+                for (t_slot, &p_val) in tot.iter_mut().zip(p16.iter()) {
+                    *t_slot += p_val;
+                }
+            }
+        }
+        tot
+    })
+}
+
+/// The dense sampler and a complete top-k support must use the same bracket
+/// updates, including the transition between the count and mass searches.
+pub(crate) fn search_step(
+    round: usize,
+    prev: SearchState,
+    dev: &DevSampleParams,
+    trunc_active: bool,
+    totals: impl FnOnce(&[f32; NTH], bool) -> [f32; NTH],
+) -> SearchState {
     let m = prev.max_logit;
-    let inv_t = dev.f[0];
     let (lo, hi, done) = if round == 0 {
         (
             key_ceil(m - dev.f[1]),
@@ -424,15 +446,7 @@ fn search_round(
     }
     let phase_b = round >= NIT;
     let (tk, tv) = round_thresholds(lo, hi);
-    let mut tot = [0.0f32; NTH];
-    for (b, &bmax) in bm.iter().enumerate() {
-        if bmax >= tv[0] || bmax.is_nan() {
-            let p16 = block_partial(logits_bf16, b, &tv, phase_b, m, inv_t);
-            for (t_slot, &p_val) in tot.iter_mut().zip(p16.iter()) {
-                *t_slot += p_val;
-            }
-        }
-    }
+    let tot = totals(&tv, phase_b);
     let target = if round == NIT {
         dev.f[2] * tot[0]
     } else {
@@ -554,13 +568,27 @@ pub fn sample_row(
     searched: bool,
 ) -> SampleResult {
     let sup = row_support(logits_bf16, dev, role, searched);
-    let (m, tau, noise, st, bm) = (
-        sup.max_logit,
-        sup.tau_key,
-        sup.noise,
-        sup.state,
-        sup.block_max,
-    );
+    let blocks = logits_bf16.chunks(BLK).zip(sup.block_max.iter()).enumerate();
+    let candidates = blocks
+        .filter(|(_, (_, max))| !(**max < sup.thr))
+        .flat_map(|(b, (block, _))| {
+            block.iter().enumerate()
+                .map(move |(i, &bits)| (b * BLK + i, bf16_to_f32(bits)))
+        });
+    draw_candidates(candidates, dev, seq_pos, sup.noise, sup.state, sup.tau_key)
+}
+
+/// Candidates arrive in ascending vocabulary order. Keep the original IDs
+/// for both the position-keyed draw and deterministic tie breaking.
+pub(crate) fn draw_candidates(
+    candidates: impl IntoIterator<Item = (usize, f32)>,
+    dev: &DevSampleParams,
+    seq_pos: u32,
+    noise: bool,
+    st: SearchState,
+    tau: i32,
+) -> SampleResult {
+    let m = st.max_logit;
     let inv_t = dev.f[0];
     let thr = val_of_key(tau);
     let rk = row_key(dev.i[1] as u32, dev.i[2] as u32, seq_pos);
@@ -569,31 +597,22 @@ pub fn sample_row(
     let mut best2 = NEG;
     let mut bi2 = None;
 
-    for (b, &bmax) in bm.iter().enumerate() {
-        if bmax < thr {
+    for (v, l) in candidates {
+        if l.is_nan() || l < thr {
             continue;
         }
-        let start = b * BLK;
-        let end = logits_bf16.len().min(start + BLK);
-        for (offset, &bits) in logits_bf16[start..end].iter().enumerate() {
-            let v = start + offset;
-            let l = bf16_to_f32(bits);
-            if l.is_nan() || l < thr {
-                continue;
+        let x = (l - m) * inv_t;
+        let z = if noise { x + gumbel(rk, v as u32) } else { x };
+        if z > best {
+            if best > NEG {
+                best2 = best;
+                bi2 = Some(bi);
             }
-            let x = (l - m) * inv_t;
-            let z = if noise { x + gumbel(rk, v as u32) } else { x };
-            if z > best {
-                if best > NEG {
-                    best2 = best;
-                    bi2 = Some(bi);
-                }
-                best = z;
-                bi = v;
-            } else if z > best2 {
-                best2 = z;
-                bi2 = Some(v);
-            }
+            best = z;
+            bi = v;
+        } else if z > best2 {
+            best2 = z;
+            bi2 = Some(v);
         }
     }
 

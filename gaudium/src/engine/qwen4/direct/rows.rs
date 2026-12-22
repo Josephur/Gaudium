@@ -257,6 +257,33 @@ pub(super) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> b
         && patched.is_multiple_of(2)
 }
 
+/// Exact counter bounds for a trimmed single-user T=64 section (`5` 64-slot lists/layer)
+/// when only `1 <= active_rows <= 64` valid prompt rows are routed.
+// TODO(rusty-bends-overhaul): Every routed WD is either patched or skipped, both W12 and W3
+// patch identically, and per-layer active slots lie in `[max(8, active_rows), d + (8*active_rows - d)/8]`
+// with `d = min(256, 8*active_rows)`.
+#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
+pub(super) fn trimmed_t64_counters(
+    section_layers: u32,
+    active_rows: usize,
+    patched: u64,
+    skipped: u64,
+) -> bool {
+    if section_layers == 0 || !(1..=64).contains(&active_rows) {
+        return false;
+    }
+    let layers = u64::from(section_layers);
+    let routed = layers * 5 * 128;
+    let assigns = u64::from(TOP) * active_rows as u64;
+    let min_slots = (active_rows as u64).max(u64::from(TOP));
+    let max_distinct = assigns.min(u64::from(BANK));
+    let max_slots = max_distinct + (assigns - max_distinct) / 8;
+    patched + skipped == routed
+        && patched.is_multiple_of(2)
+        && patched >= layers * 2 * min_slots
+        && patched <= layers * 2 * max_slots
+}
+
 pub(super) fn dense(tensor: &Tensor, dims: &[u32], bytes: u64) -> Result<(), PacketError> {
     if !tensor.buffer.address().is_multiple_of(CACHE_LINE)
         || *tensor != Tensor::dense(tensor.buffer, dims)?

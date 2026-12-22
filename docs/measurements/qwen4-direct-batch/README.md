@@ -1,0 +1,301 @@
+# Qwen4 Direct batch qualification
+
+See [batch capacity and latency](capacity.md) for the 8, 16, 32 and 64-lane runs.
+
+## Sparse attention over multiple KV chunks
+
+The pinned score kernel processes 1,024 block keys per index point and four tokens per block. A one-point grid covered only the first 4,096 positions. The selector could then read scores that the current query had never produced. Each lane now dispatches one point per KV chunk, packed into at most 24 boxes. The last box can be partial. The query itself still has two KV groups, independent of how many chunks the cache holds. Only the K and V writes use the chunk derived from the cursor.
+
+The host tests cover every context multiple from 4,096 through 1,048,576. They check the index grid and reject invalid strides, cursor aliases and scalar words. Both state parities also bind the real two-lane graph for three, 33 and 65 chunks. The context limit in the contract does not imply enough device memory for every configuration.
+
+### Initial card screen
+
+Single HL-225, Qwen4-35B-A3B Direct, BF16 weights, head and KV, FP32 recurrent state, greedy K=0, one active lane in a two-row program. Each request starts with fresh state and exactly 8,192 prompt tokens, with a 32-token reply budget in a 12,288-token allocation. Each prompt asks for a different five-digit key among distractors. The matching key starts at position 782, 4,053 or 7,321. No prefix hits.
+
+| Measurement | Original score grid | Corrected grid and compact query |
+|---|---:|---:|
+| Correct number as the sole numeric answer | 2/3 | 3/3 |
+| Correct number alone or in one Markdown wrapper | 1/3 | 3/3 |
+| Bare digits only | 1/3 | 0/3 |
+| Median time to first token | 69.62 s | 69.52 s |
+| Median prefill rate | 117.7 tok/s | 117.8 tok/s |
+| Mean complete step | 8.50 ms | 8.49 ms |
+| Planned model and scratch | 66.59 GiB | 66.59 GiB |
+| Peak host RSS | 1,213,436 KiB | 1,232,836 KiB |
+
+The control used the original numerical path with device ownership and live reporting repaired. The corrected build also stops at the chat terminator. It returned each key in bold and stopped after eight tokens. Two control replies exhausted their 32-token budgets, and the third continued two tokens past the chat terminator. These different reply lengths make the short decode and wall rates unsuitable for a performance claim. This screen checks correctness. It does not qualify longer contexts or measure physical HBM traffic.
+
+## One active lane with consecutive prompt rows
+
+The original single-request batch path reserved a second lane and advanced
+one input token per submission. With `--q4-direct-batch --lanes 1`, the
+new path binds a one-row decode program and prompt programs to one set of
+weights and persistent state. It selects the widest complete tile still
+needed, then uses smaller tiles for the remainder. The usual widths are
+64, 8 and 1. A tighter budget can select 32 in place of 64 or omit a
+width. A step advances the state parity once and passes the final real
+row as the next replay slot. Only that row can predict the next token.
+Two or more lanes retain their independent cursors.
+
+A wide prompt also has to fit the runtime's completion window. Memory
+alone admitted a 64-row panel at the native context, but its single
+indexer product needed 256 descriptor tiles. Preparation failed before
+generation. With the standard BF16 descriptor geometry, the product
+plus its outgoing signal must stay below 128 increments. The planner now
+screens this before allocation. On 4,096-token context boundaries, 64
+rows fit through 507,904 positions, and 32 rows through 1,032,192.
+Eight rows fit this check at 1,048,576 positions. The memory check
+still applies independently.
+
+Every width must have the same persistent layout and packed weight
+catalog. The peak workspace is the maximum across widths. The grouped
+expert staging uses the actual 64 slots of eight rows per list. Unused
+graph views never receive device addresses. At 8,192 input tokens this
+reduced the plan from 78.43 to 70.91 GiB, with all 24 output IDs unchanged.
+
+### Card results
+
+One HL-225, Qwen4-35B-A3B Direct, BF16 dense, routed, output and cache
+tensors, FP32 recurrence, greedy K=0, AL 1, no drafter. The control is
+the corrected score grid above with one active lane in a two-row
+program. Three fresh prompts at each length put the key near 10%, 50%
+and 90%. Each had 32 reply positions reserved, rounded up to a multiple
+of 4,096 for allocation. No prefix cache. TTFT and input rate are medians.
+Decode excludes the first output per request and combines the remaining
+rows. Wall rate divides all output IDs by the whole generation loop,
+including prefill and excluding model load. The short answers make these
+decode figures sensitive to a single slow step.
+
+| Input | Program | TTFT (s) | Input tok/s | Decode tok/s | Decode ms/step | Wall output tok/s | Plan (GiB) | Peak RSS (KiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | Control | 69.517 | 117.8 | 67.84 | 14.741 | 0.115 | 66.59 | 1,232,836 |
+| 8,192 | Packed | 7.120 | 1,150.5 | 78.78 | 12.694 | 1.100 | 70.91 | 1,336,656 |
+| 32,768 | Control | 290.266 | 112.9 | 71.58 | 13.971 | 0.023 | 67.70 | 1,252,156 |
+| 32,768 | Packed | 27.800 | 1,178.7 | 120.71 | 8.284 | 0.240 | 71.55 | 1,363,520 |
+| 131,072 | Packed | 116.182 | 1,128.2 | 120.18 | 8.321 | 0.052 | 74.12 | 1,464,444 |
+| 262,144 | Packed | 247.474 | 1,059.3 | 43.85 | 22.806 | 0.024 | 77.53 | 1,600,184 |
+
+All twelve packed requests retrieved the correct key and stopped at the
+terminator. Bare digit counts were 0/3, 2/3, 3/3 and 3/3, respectively.
+The other four responses used one Markdown wrapper. At 8,192 and 32,768,
+all 44 output IDs matched the corrected control. The two longest runs
+are retrieval screens without paired controls. All three 262,144-token
+requests used a 266,240-token allocation and emitted five digits and EOS.
+Their decode times were 83, 77 and 182 ms. Separately, the eight short
+coding, math, JSON and tool cases matched all 348 IDs of the single-row
+BF16 target. Both scored 5/8 strict and 6/8 for content. The two missing
+answers were a math case and a tool call. One more answer failed formatting.
+
+### Full vocabulary comparison
+
+A diagnostic build read the complete BF16 output plane after each prompt
+submission. The 1,723 input IDs comprised a 16-token prefix and all but
+the final target ID of a fixed 1,708-token continuation. The program
+consumed 26 panels of 64 rows, seven of eight and three of one. We checked
+the submitted token IDs against the original ID sequence, aligned row 15 with
+the first target and checked a digest of every saved row before scoring.
+
+All 1,708 rows matched the teacher-forced single-token Direct K=0 run,
+including all 424,130,560 BF16 logits. Both arms had mean NLL 1.293488868
+nats per token, perplexity 3.645483 and 1,176 correct top predictions.
+The perplexity ratio was 1.0 and both KL directions were zero. The
+diagnostic downloads are excluded from the timing table.
+
+### Where the time went
+
+A separate instrumented 8,192 run reproduced the 24 output IDs. Prompt
+steps 32 through 127, excluding one instrumented queue trace at step 120,
+gave a median 54.076 ms per 64 rows. Input work took 1.780 ms, the runtime
+52.292 ms including 50.757 ms to drain, and output work under 0.001 ms.
+Medians are independent. Count 3 MiB for each of the 9,934 active routed
+descriptors and count each distinct byte of other weights once
+(4,638,015,488 bytes). This gives 35.89 GB per step, or 664 GB/s
+(27.1% of 2,450). The separate operand census below counts repeated
+views as well.
+
+Across both sequential sections at step 120, queue timestamps covered
+51.314 ms. Of that, 1.294 ms had neither queue, 1.481 ms MME alone,
+7.216 ms TPC alone and 41.323 ms both. Queue intervals include waits.
+Physical engine utilization and HBM transaction counters were unavailable.
+
+## Optional 128-row prompt steps
+
+Use `--q4-direct-batch --lanes 1 --q4-prompt-128` and the matching
+`direct_rows_group128_gaudi2.o` object. This is a greedy BF16 target
+path for Qwen4-35B-A3B. It runs 128 consecutive real positions, commits
+the FP32 GDN and convolution state at the exact final position, then
+uses eight-row and single-row replay steps for the tail. It never adds
+padding tokens to the state. Decode remains one row per step.
+Other lane counts refuse the option.
+
+A panel partitions 40 layers into four synchronous programs. Each
+layer routes 1,024 assignments. With up to 256 distinct experts, at
+most 352 slots of eight rows are needed. Six lists of 64 slots cover
+the bound. The simulator checked seven routing patterns including
+the maximum and rejected invalid IDs at both ends. The on-card tests
+used the authenticated object. A direct join of all 128 embedding
+writers exceeded the dependency bound in the first experiment.
+Four writers per chain now leave a maximum of 32 predecessors at
+the join. A first attempt to retain a 64-row replay panel alongside
+the 128-row panel exhausted command pages at 135,168 positions. The
+opt-in configuration keeps only the two smaller replay widths.
+
+### Fresh retrieval
+
+The configuration and three key depths match the 64-row measurements
+above. Each request has 32 reply positions. Time to first token (TTFT)
+and input throughput are medians. The last two columns give the
+full planned footprint and maximum host resident set for the 128-row
+run. Context capacity is rounded up to the next 4,096 positions.
+
+| Input | Capacity | 64-row TTFT (s) | 128-row TTFT (s) | Input tok/s | HBM (GiB) | RSS (KiB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 12,288 | 7.120 | 5.345 | 1,532.6 | 77.20 | 1,366,436 |
+| 32,768 | 36,864 | 27.800 | 22.055 | 1,485.7 | 77.92 | 1,387,200 |
+| 131,072 | 135,168 | 116.182 | 91.196 | 1,437.2 | 80.78 | 1,486,448 |
+| 262,144 | 266,240 | 247.474 | 197.923 | 1,324.5 | 84.60 | 1,627,180 |
+
+| Input | Weights (GiB) | KV (GiB) | State (GiB) | Scratch (MiB) | Decode ms/token | Decode tok/s | Output tok/s with prefill |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 65.28 | 0.27 | 0.86 | 8,259.6 | 6.990 | 143.06 | 1.4829 |
+| 32,768 | 65.31 | 0.81 | 0.86 | 8,414.3 | 11.904 | 84.00 | 0.3009 |
+| 131,072 | 65.40 | 2.98 | 0.86 | 9,033.0 | 8.009 | 124.87 | 0.0658 |
+| 262,144 | 65.53 | 5.87 | 0.86 | 9,858.0 | 12.728 | 78.57 | 0.0303 |
+
+The footprint includes additional layout and runtime allocations.
+Decoding excludes the first token of each reply. Only 15 to 21 tokens
+per length follow the first tokens, so these rates do not establish
+a decode speedup. All 12 requests retrieved the correct key, including
+four with Markdown emphasis. All 80 output IDs and stop conditions matched
+the 64-row control. All 348 IDs on the eight short tasks also matched
+the one-row control, including its existing math and tool-call errors.
+The same teacher-forced test as above reproduced all 424,130,560 BF16
+logits exactly with 13 full 128-row panels followed by seven eight-row
+panels and three single rows. Perplexity ratio was 1, with zero KL and
+zero change in mean negative log likelihood.
+
+### Timing breakdown
+
+A separate trace at 8,192 tokens matched all 24 output IDs. The median
+over 176 prompt steps was 82.284 ms per 128 rows. Input preparation
+took 2.386 ms and runtime submission and completion 79.913 ms, including
+78.911 ms waiting for completion. Setup took 0.488 ms, checking 0.224 ms
+and gaps 0.222 ms. Medians are independent. The 15,635 active routed
+descriptors at 3 MiB apiece plus 4,638,015,488 distinct bytes of other
+weights give 53.82 GB per step, 654.1 GB/s or 26.7% of nominal bandwidth.
+
+One traced step covered 647 dispatches across the four sections.
+The 79.767 ms span comprised 1.128 ms with neither queue covered,
+1.337 ms MME only, 10.887 ms TPC only and 66.416 ms with both.
+Intervals attributable solely to the routed expert work spanned
+32.160 ms. A further 9.999 ms mixed expert and other operations.
+Queue timestamps include waits. Physical HBM transactions and engine
+active cycles were unavailable.
+
+### Repeated matrix operands
+
+At 12,288 positions the two traces above can also be compared by summing
+the byte lengths of all bound matrix B views, including repeated use of
+the same storage. Both state parities gave the same counts. The first
+column of byte totals covers non-routed weights in BF16-output products
+and paired reductions. The second covers B views in FP32-output products,
+including attention inputs. The total adds the active routing estimate
+from the corresponding trace.
+
+| Rows | Weight views (bytes) | FP32 product B views (bytes) | Total (GB/step) | GB/s | Share of 2,450 GB/s |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 7,668,400,128 | 2,859,991,040 | 41.78 | 772.6 | 31.5% |
+| 128 | 15,336,800,256 | 5,767,168,000 | 70.29 | 854.2 | 34.9% |
+
+These are logical operand rates. They omit A and C, TPC reads and writes,
+cache effects and any internal rereads of a bound view. Neither accounting
+method measures the physical HBM transaction rate.
+
+## Reusing scratch between prompt sections
+
+The single-lane batch owner runs one program at a time. The one-row and
+eight-row programs can gather keys and values into their working space.
+This removes a persistent reservation sized for 64 rows. The 128-row
+program can also release local buffers at the end of each ten-layer
+section. A tensor crossing a section boundary keeps its backing storage
+through its last consumer. Views of one allocation share the union of
+their lifetimes. Host inputs and outputs stay live for the whole step.
+The request reset still clears IDs and state when there is no persistent
+gather region.
+
+The 36,864-position Qwen4-35B-A3B Direct run used the same BF16 weights,
+head and KV, FP32 recurrent state, greedy decoding and one lane as above.
+The full plan fell from 77.92 to **69.44 GiB**. Scratch fell from 8,414.3
+to 2,451.2 MiB. The rest of the saving comes from dropping the fixed
+gather reservation. The layout still used 65.31 GiB of weights, 0.81 GiB
+of KV and 0.86 GiB of state. Peak host RSS was 1,388,272 KiB.
+
+Three fresh 32,768-token prompts with a 32-token reply budget retrieved
+all three keys and matched all 20 output IDs and stop flags. Median time
+to first token was 21.859 s versus 22.055 s above. Aggregate prefill was
+1,495.7 tok/s. The 17 subsequent decode steps averaged 8.48 ms, or
+117.9 tok/s, with one emitted token per step. Including prefill, output
+averaged 0.304 tok/s. These short replies establish recall and footprint.
+
+Two passes over 20 shorter held-out prompts in that process matched
+the single-row reference on all 1,904 generated IDs and stop flags,
+including existing errors. Median first token was 220.7 ms. Aggregate
+rates were 832.0 input tok/s, 136.5 decode tok/s (7.32 ms/step) and
+78.8 output tok/s including prefill. These are per-request timings,
+excluding model load. The run did not measure physical HBM traffic.
+
+## 256 committed prompt rows
+
+Select `--q4-prompt-256` on the single-lane Qwen4 Direct batch path.
+It requires the separately authenticated 256-row grouping program and
+a capacity of at most 49,152 positions. The 128-row and 256-row options
+are mutually exclusive. Complete 256-row steps commit recurrent state.
+The remaining real inputs run in groups of eight or one. The first
+replay step starts immediately after the last committed position.
+
+The router assigns 2,048 entries. With D distinct experts, at most
+D + floor((2,048 − D) / 8) output slots are needed. The maximum is 480
+at D = 256. Eight lists of 64 slots hold both projections in each
+layer. The program runs ten consecutive sections of four layers. Each
+section finishes before the owner can reuse its workspace.
+
+### Fresh prompts and held-out responses
+
+Single HL-225, Qwen4-35B-A3B, BF16 target, head and KV, FP32 recurrent
+state, one lane, greedy, no speculation or prefix hits. Each input
+length uses three fresh retrievals with a 32-token reply budget.
+The 8,192-token control used the earlier 128-row layout. Both 32,768
+runs used section-local allocation and identical request bytes,
+including the following held-out cases.
+
+| Input | Rows | Capacity | Median first token (s) | Aggregate input tok/s | Decode ms/step | Decode tok/s | Output tok/s with prefill | Plan (GiB) | RSS (KiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 128 | 12,288 | 5.345 | 1,532.3 | 6.99 | 143.1 | 1.483 | 77.20 | 1,366,436 |
+| 8,192 | 256 | 12,288 | 4.714 | 1,740.0 | 10.10 | 99.0 | 1.674 | 68.15 | 1,405,312 |
+| 32,768 | 128 | 36,864 | 21.859 | 1,495.7 | 8.48 | 117.9 | 0.304 | 69.44 | 1,388,272 |
+| 32,768 | 256 | 36,864 | 18.765 | 1,722.4 | 7.25 | 137.9 | 0.350 | 68.75 | 1,445,716 |
+
+All six retrievals returned the correct key and matched all 44 IDs
+and stops. Only 21 and 17 decode steps follow the first tokens.
+The 256-row run at 36,864 reserved 65.31 GiB for weights, 0.81 GiB
+for KV, 0.86 GiB for recurrent state and 1,744.2 MiB for scratch,
+with 3,277 command pages free before reset preparation.
+
+The identical 32K jobs continued with two passes through 20 short
+tasks. All 1,904 IDs and stop flags matched the single-row reference.
+These responses include the same mistakes as the reference.
+
+| Rows | Median first token (ms) | Input tok/s | Decode ms/step | Decode tok/s | Output tok/s with prefill |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 220.7 | 832.0 | 7.32 | 136.5 | 78.8 |
+| 256 | 208.8 | 895.9 | 7.02 | 142.5 | 83.4 |
+
+All decode steps emit one token. Rates use summed request times
+excluding weight upload. The prefill improvement at 32K was 15.2%.
+The short decode measurements do not establish a sustained gain.
+Physical HBM traffic was unavailable.
+
+A separate forced-input check at 36,864 positions reproduced every
+BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
+Perplexity ratio was 1, KL and mean negative log likelihood change
+were zero. The check uses a short input in a larger allocation.

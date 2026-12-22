@@ -241,6 +241,13 @@ fn reject_unbounded_frames_invalid_offsets_and_unowned_tokens() {
 fn profile_and_filters_are_process_local() {
     let before = std::env::var_os("SCAL_CFG_OVERRIDE_PATH");
     let profile = Path::new("/private/mock-profile");
+    // The isolated worker must make the same prompt plan as its parent.
+    for selected in [None, Some(profile)] {
+        let key = crate::engine::qwen4::direct::replay::PREFILL_COMMIT_ENV;
+        let child = command(selected);
+        let inherited = child.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
+        assert_eq!(inherited, std::env::var_os(key).as_deref());
+    }
     let plain = command(None);
     for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
         let selected = plain

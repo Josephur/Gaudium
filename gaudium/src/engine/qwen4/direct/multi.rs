@@ -28,14 +28,35 @@ use std::{
 
 const LAYERS: usize = 40;
 pub(super) const ROUTES: u64 = 128 << 10;
+const WIDE_ROUTES: u64 = 256 << 10;
 const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
 
 const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
+
+/// Compact route storage bytes per panel inside the SDK's 1 MiB route arena.
+/// T <= 64 keeps the 128 KiB reservation; T = 128 (~39K WDs) and T = 256 (~57K..60K WDs,
+/// strictly <= G2CF_MME_ROUTER_MAX_ENTRIES = 65,536) use 256 KiB.
+// TODO(rusty-bends-overhaul): sum of route_bytes across active panels <= 1 MiB (COMPACT_ROUTE_BYTES).
+pub(super) const fn route_bytes(t: u64) -> u64 {
+    if t > 64 {
+        WIDE_ROUTES
+    } else {
+        ROUTES
+    }
+}
+
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
-const fn route_batches(t: u64) -> u64 {
-    // TODO(rusty-bends-overhaul): 512 assignments across D <= 256 experts
-    // need at most D + (512-D)/8 slots. Five lists cover the 288-slot peak.
-    if t == 64 {
+pub(super) const fn route_batches(t: u64) -> u64 {
+    // TODO(rusty-bends-overhaul): 8*T assignments across D <= 256 experts
+    // need at most D + floor((8*T - D) / 8) slots:
+    //   T = 64  -> peak 288 slots -> 5 lists of 64 (S = 320);
+    //   T = 128 -> peak 352 slots -> 6 lists of 64 (S = 384);
+    //   T = 256 -> peak 480 slots -> 8 lists of 64 (S = 512).
+    if t == 256 {
+        8
+    } else if t == 128 {
+        6
+    } else if t == 64 {
         5
     } else {
         t.div_ceil(8)
@@ -98,13 +119,14 @@ fn route(t: u64) -> Option<Program> {
         2 => Some(row!(2)),
         4 => Some(row!(4)),
         8 => Some(row!(8)),
+        16 => Some(row!(16)),
         32 => Some(row!(32)),
         64 => Some(row!(64)),
         _ => None,
     }
 }
-fn contract(guid: &str, t: u64) -> Option<Program> {
-    if let Some(p) = replay::contract(guid, t) {
+fn contract(guid: &str, t: u64, prefill_commit: bool) -> Option<Program> {
+    if let Some(p) = replay::contract_with_mode(guid, t, prefill_commit) {
         return Some(p);
     }
     if guid == "gaudium_moe_route" {
@@ -231,6 +253,7 @@ pub(super) struct Bound<'a> {
     b: RowsBindings<'a>,
     odd: bool,
     id_lines: Span,
+    prefill_commit: bool,
 }
 
 impl Bound<'_> {
@@ -253,15 +276,20 @@ impl Bound<'_> {
         Ok(Tensor::dense(s, &dims)?)
     }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
-        let replay = !self.p.batched
+        let replay = !self.p.prompt_only && !self.p.batched
             && crate::core::lanes::slot_bound(n.name).is_none()
             && replay::contract(n.guid, self.p.rows).is_some();
-        let p = if crate::core::lanes::slot_bound(n.name).is_some() {
+        let p = if self.p.prompt_only {
+            super::wide_prompt::contract(n.guid, self.p.rows, self.p.max_ctx)
+        } else if crate::core::lanes::slot_bound(n.name).is_some() {
             super::sequence::contract_ctx(n.guid, self.p.max_ctx)
-        } else if replay {
+        } else if self.p.max_ctx > crate::engine::qwen4::KV_CHUNK
+            && !self.p.batched
+            && replay::contract(n.guid, self.p.rows).is_some()
+        {
             replay::contract_ctx(n.guid, self.p.rows, self.p.max_ctx)
         } else {
-            contract(n.guid, self.p.rows)
+            contract(n.guid, self.p.rows, self.prefill_commit)
         }
         .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
         let args = n
@@ -293,6 +321,16 @@ impl Bound<'_> {
                 ],
                 None,
             )?);
+        } else if self.p.prompt_only {
+            let (p, views) = super::wide_prompt::embed(
+                self.p.rows,
+                table,
+                self.id_lines.subspan(0, self.p.rows * CACHE_LINE)?,
+                residual,
+            )?;
+            for args in views {
+                out.push(Work::kernel(p, args.into(), None)?);
+            }
         } else {
             let count = point::rows::Rows::new(self.p.rows)?;
             let (p, views) = point::rows::embed(
@@ -411,7 +449,7 @@ impl Bound<'_> {
     fn lower(&self, storage: Span) -> Result<Sequence> {
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
-        if storage.bytes() != ROUTES
+        if storage.bytes() != route_bytes(t)
             || self.id_lines.bytes() != line_bytes(t)
             || !storage.address().is_multiple_of(CACHE_LINE)
         {
@@ -559,13 +597,19 @@ impl Bound<'_> {
                         return Err("unknown injection form".into());
                     }
                     for (key, n) in [("dn", 256), ("inj", 4)] {
-                        ops.push(self.project(
-                            a,
-                            &format!("{prefix}_W_{key}"),
-                            &format!("{prefix}_{key}"),
-                            8192,
-                            n,
-                        )?);
+                        let w_name = format!("{prefix}_W_{key}");
+                        let c_name = format!("{prefix}_{key}");
+                        if t > 64 && t.is_multiple_of(64) {
+                            // TODO(rusty-bends-overhaul): split rows into disjoint M=64 slices
+                            // so every BF16 Kn dense GEMM remains eligible for SDK mixed_tiles.
+                            for j in 0..t / 64 {
+                                let a_s = self.t(a)?.subspan(j * 64 * 8192 * 2, 64 * 8192 * 2)?;
+                                let c_s = self.t(&c_name)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
+                                ops.push(Self::projection(a_s, self.b.bank(&w_name)?, c_s, 64, 8192, n)?);
+                            }
+                        } else {
+                            ops.push(self.project(a, &w_name, &c_name, 8192, n)?);
+                        }
                     }
                     expected_split = Some(format!("{prefix}_joint_split"));
                 } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
@@ -576,13 +620,24 @@ impl Bound<'_> {
                         let c = self.t(c)?.subspan(j * 16 * 2048 * 2, 16 * 2048 * 2)?;
                         ops.push(Self::projection(a, self.b.bank(b)?, c, 16, 4096, 2048)?);
                     }
-                } else if (t, d.shape.k, d.shape.n) == (64, 2048, 248320) {
-                    // TODO(rusty-bends-overhaul): two disjoint sets of 32
-                    // rows each keep the readout within a single 64-WD list.
-                    for j in 0..2 {
+                } else if t >= 64 && t.is_multiple_of(32) && (d.shape.k, d.shape.n) == (2048, 248320)
+                {
+                    // TODO(rusty-bends-overhaul): disjoint sets of 32 rows each keep
+                    // every readout slice within one 64-WD list (61 tiles) and m <= 64.
+                    for j in 0..t / 32 {
                         let a = self.t(a)?.subspan(j * 32 * 2048 * 2, 32 * 2048 * 2)?;
                         let c = self.t(c)?.subspan(j * 32 * 248320 * 2, 32 * 248320 * 2)?;
                         ops.push(Self::projection(a, self.b.bank(b)?, c, 32, 2048, 248320)?);
+                    }
+                } else if t > 64 && t.is_multiple_of(64) {
+                    // TODO(rusty-bends-overhaul): split M > 64 dense BF16 Kn products into
+                    // disjoint M = 64 row halves so every multi-tile product stays eligible
+                    // for SDK prepare_tiled_mixed_pipeline (mixed_tiles requires m <= 64).
+                    let (k, n) = (d.shape.k, d.shape.n);
+                    for j in 0..t / 64 {
+                        let a_s = self.t(a)?.subspan(j * 64 * k * 2, 64 * k * 2)?;
+                        let c_s = self.t(c)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
+                        ops.push(Self::projection(a_s, self.b.bank(b)?, c_s, 64, k, n)?);
                     }
                 } else {
                     ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
@@ -656,10 +711,23 @@ impl Sequence {
     // section owns complete expert groups and preserves shared route offsets.
     fn sections(&self, plan: &RowsPlan) -> Result<Vec<Section<'_>>> {
         let n = self.ops.len();
+        if self.labels.len() != n {
+            return Err("target operation label count mismatch".into());
+        }
         let mut splits: Vec<(usize, usize)> = Vec::new();
         let split_batch = plan.batched && n > 2048;
-        if split_batch || plan.rows == 64 {
-            let target_parts = if split_batch { (n / 1500).max(2) } else { 2 };
+        if split_batch || plan.rows == 64 || plan.prompt_only {
+            let target_parts = if plan.prompt_only {
+                // T = 128: 4 ten-layer sections (~2,385 nodes, 131 runs, 3 table pages/section).
+                // T = 256: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping
+                // every section well below MAX_WINDOWED_NODES = 4096 and live gather scratch
+                // bounded to one attention layer).
+                super::planner::prompt_sections(plan.rows)
+            } else if split_batch {
+                (n / 1500).max(2)
+            } else {
+                2
+            };
             let step_l = LAYERS.div_ceil(target_parts).max(1);
             let mut cur_l = step_l;
             while cur_l < LAYERS {
@@ -683,6 +751,15 @@ impl Sequence {
             if end <= start || end - start > 4096 {
                 return Err("invalid target section size".into());
             }
+            // TODO(rusty-bends-overhaul): layer-local scratch may be reused
+            // beyond this interval only after all operations here have drained.
+            if plan.prompt_only
+                && self.labels[start..end].iter().any(|label| {
+                    split_layer(label).is_some_and(|(l, _)| !(prev_l..end_l).contains(&l))
+                })
+            {
+                return Err("wide prompt operation outside its layer section".into());
+            }
             let ops = &self.ops[start..end];
             let mut routed = 0;
             let launches = route_batches(plan.rows) * 2;
@@ -700,7 +777,11 @@ impl Sequence {
             }
             let layers = end_l - prev_l;
             if routed != layers as u64 * launches {
-                return Err(format!("incomplete target section: routed={routed} want {} (layers {prev_l}..{end_l})", layers as u64 * launches).into());
+                return Err(format!(
+                    "incomplete target section: routed={routed} want {} (layers {prev_l}..{end_l})",
+                    layers as u64 * launches
+                )
+                .into());
             }
             groups.push(Section {
                 ops,
@@ -726,18 +807,17 @@ impl Section<'_> {
                 deps.clear();
             }
         }
-        // TODO(rusty-bends-overhaul): 128 independent planes feed a single
-        // reader. Chain waves of 32 to keep the reader's direct predecessors
-        // within the DAG limit of 64, without changing any reduction.
+        // TODO(rusty-bends-overhaul): cap the direct predecessor set of a
+        // consumer of >64 independent writes (128/256 embedding rows or
+        // 128/256/512 attention planes). The 32 chains cover every writer
+        // without changing reduction order, keeping fan-in <= 32 <= 64.
         let mut start = 0;
-        for g in self.ops.chunk_by(|a, b| {
-            matches!(
-                (a, b),
-                (
-                    Work::Matrix(Operation::Fp32(_)),
-                    Work::Matrix(Operation::Fp32(_))
-                )
-            )
+        for g in self.ops.chunk_by(|a, b| match (a, b) {
+            (Work::Matrix(Operation::Fp32(_)), Work::Matrix(Operation::Fp32(_))) => true,
+            (Work::Kernel(a, ..), Work::Kernel(b, ..)) => {
+                a.file == "direct_embed_gaudi2.o" && a.file == b.file
+            }
+            _ => false,
         }) {
             if g.len() > 64 {
                 for i in start + 32..start + g.len() {
@@ -771,12 +851,11 @@ fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
         a.persistent(p.layout.bytes(), CACHE_LINE)?,
         a.persistent(p.scratch_bytes, CACHE_LINE)?,
         a.persistent(line_bytes(p.rows), CACHE_LINE)?,
-        a.persistent(ROUTES, CACHE_LINE)?,
+        a.persistent(route_bytes(p.rows), route_bytes(p.rows))?,
     ])
 }
 
-fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
-    // The proof needs no device memory: any disjoint spans show the schedule.
+fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
     let [model, scratch, id_lines, storage] = storage(p)?;
     let build = |odd| {
         Bound {
@@ -784,6 +863,7 @@ fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
             b: p.bind(model, scratch)?,
             odd,
             id_lines,
+            prefill_commit,
         }
         .lower(storage)
     };
@@ -804,6 +884,50 @@ fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
 mod tests {
     use super::*;
     #[test]
+    fn long_prompt_and_one_row_decode_share_all_persistent_views() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        // Exercise a partial final score box and a grouped multi-section pass.
+        let ctx = 33 * 4096;
+        let reference = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
+        let banks = packed::catalog(&reference).unwrap();
+        let p = RowsPlan::build_replay_ctx(&spec, 64, ctx).unwrap();
+        assert_eq!(p.layout, reference.layout);
+        assert_eq!(packed::catalog(&p).unwrap(), banks);
+        assert!(p.scratch_bytes < 8 << 30);
+        for plan in [&reference, &p] {
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 93 << 30).unwrap();
+            let model = arena.persistent(plan.layout.bytes(), CACHE_LINE).unwrap();
+            let scratch = arena.persistent(plan.scratch_bytes, CACHE_LINE).unwrap();
+            let id_lines = arena.persistent(line_bytes(plan.rows), CACHE_LINE).unwrap();
+            let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
+            for odd in [false, true] {
+                let bound = Bound {
+                    p: plan,
+                    b: plan.bind(model, scratch).unwrap(),
+                    odd,
+                    prefill_commit: false,
+                    id_lines,
+                };
+                let sequence = bound.lower(storage).unwrap();
+                let mut scores = 0;
+                for work in &sequence.ops {
+                    let Work::Kernel(k, args, _) = work else {
+                        continue;
+                    };
+                    if k.file == "qsa_score_gaudi2.o" {
+                        scores += 1;
+                        let grid = k.space.grid;
+                        assert_eq!([grid[0] as u64 * 4096, grid[1] as u64], [ctx, plan.rows]);
+                        assert_eq!(args[0].size[0] as u64, ctx / 4);
+                        assert_eq!(args[0].size[1] as u64, plan.rows * 4);
+                    }
+                }
+                assert_eq!(scores, 10);
+            }
+        }
+    }
+
+    #[test]
     fn batched_sparse_attention_binds_every_chunk_on_both_parities() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         for ctx in [12288, 33 * 4096, 65 * 4096] {
@@ -815,17 +939,31 @@ mod tests {
             let id_lines = arena.persistent(line_bytes(2), CACHE_LINE).unwrap();
             let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
             for odd in [false, true] {
-                let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines };
+                let bound = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    prefill_commit: false,
+                    id_lines,
+                };
                 let sequence = bound.lower(storage).unwrap();
                 let mut count = 0;
                 for work in &sequence.ops {
-                    let Work::Kernel(k, args, scalars) = work else { continue };
+                    let Work::Kernel(k, args, scalars) = work else {
+                        continue;
+                    };
                     if k.file == "qsa_score_gaudi2.o" {
                         count += 1;
                         assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
                     }
-                    if matches!(k.file, "attn_prep_g2q8_gaudi2.o" | "qsa_prep_gaudi2.o"
-                        | "qsa_score_gaudi2.o" | "qsa_selectb_gaudi2.o" | "qsa_gather_gaudi2.o") {
+                    if matches!(
+                        k.file,
+                        "attn_prep_g2q8_gaudi2.o"
+                            | "qsa_prep_gaudi2.o"
+                            | "qsa_score_gaudi2.o"
+                            | "qsa_selectb_gaudi2.o"
+                            | "qsa_gather_gaudi2.o"
+                    ) {
                         let check = k.spec.validate;
                         check(args, scalars, &k.space).unwrap();
                         for idx in 0..args.len() {
@@ -858,6 +996,7 @@ mod tests {
                     b: p.bind(model, scratch).unwrap(),
                     odd,
                     id_lines,
+                    prefill_commit: false,
                 };
                 let sequence = bound.lower(storage).unwrap();
                 let sections = sequence.sections(&p).unwrap();
@@ -971,6 +1110,7 @@ mod tests {
                 let mut schedule = None;
                 for odd in [false, true] {
                     let bound = Bound {
+                        prefill_commit: false,
                         p: &p,
                         b: p.bind(model, scratch).unwrap(),
                         odd,
@@ -1075,6 +1215,80 @@ mod tests {
         }
     }
     #[test]
+    fn prefill_commit_lowering_swaps_only_t32_and_t64_gdn_and_preserves_schedule() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+            .unwrap()
+            .backing();
+        for t in [1u64, 2, 4, 8, 32, 64] {
+            let p = RowsPlan::build(&spec, t).unwrap();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(t)).unwrap();
+            let storage = arena.subspan(99 << 30, ROUTES).unwrap();
+            for odd in [false, true] {
+                let classic = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: false,
+                }
+                .lower(storage)
+                .unwrap();
+                let fast = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: true,
+                }
+                .lower(storage)
+                .unwrap();
+                assert_eq!(classic.labels, fast.labels);
+                assert_eq!(classic.published, fast.published);
+                assert_eq!(classic.stock, fast.stock);
+                assert_eq!(edges(&classic.ops), edges(&fast.ops));
+                let classic_secs = classic.sections(&p).unwrap();
+                let fast_secs = fast.sections(&p).unwrap();
+                assert_eq!(classic_secs.len(), fast_secs.len());
+                for (cs, fs) in classic_secs.iter().zip(&fast_secs) {
+                    assert_eq!(cs.layers, fs.layers);
+                    assert_eq!(cs.controls(), fs.controls());
+                }
+                let count_file = |seq: &Sequence, file: &str| {
+                    seq.ops
+                        .iter()
+                        .filter(|w| matches!(w, Work::Kernel(pr, _, _) if pr.file == file))
+                        .count()
+                };
+                assert_eq!(count_file(&classic, "gdn_f32r_gaudi2.o"), 30);
+                assert_eq!(count_file(&classic, replay::GDN_F32RC_FILE), 0);
+                if matches!(t, 32 | 64) {
+                    assert_eq!(count_file(&fast, "gdn_f32r_gaudi2.o"), 0);
+                    assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 30);
+                    // A truncated object must fail authentication before opening the card.
+                    let gdn_prog = fast
+                        .ops
+                        .iter()
+                        .find_map(|w| match w {
+                            Work::Kernel(pr, _, _) if pr.file == replay::GDN_F32RC_FILE => Some(*pr),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let mut map = BTreeMap::new();
+                    map.insert(replay::GDN_F32RC_FILE, Image(gdn_prog, vec![0u8; 64]));
+                    let lib = Library(map);
+                    assert!(lib.authenticate(rows::Rows::new(t.min(8) as u32).unwrap()).is_err());
+                } else {
+                    assert_eq!(count_file(&fast, "gdn_f32r_gaudi2.o"), 30);
+                    assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn all_widths_and_both_parities_bind() {
         let spec = crate::engine::qwen4::tests::spec_35b();
@@ -1084,7 +1298,10 @@ mod tests {
         for t in [1, 2, 4, 8, 32, 64] {
             let p = RowsPlan::build(&spec, t).unwrap();
             assert_eq!(p.layout, one.layout);
-            let res = proof(&p, Path::new(&r));
+            if matches!(t, 32 | 64) {
+                proof(&p, Path::new(&r), true).unwrap();
+            }
+            let res = proof(&p, Path::new(&r), false);
             if let Err(e) = res {
                 eprintln!("ERROR T{t}: {e}");
                 results.push(t);
@@ -1097,17 +1314,1250 @@ mod tests {
         });
         for p in narrow.into_iter().chain([RowsPlan::build_ctx(&spec, 64, 33 * 4096)]) {
             let p = p.unwrap();
-            if let Err(e) = proof(&p, Path::new(&r)) {
+            if let Err(e) = proof(&p, Path::new(&r), false) {
                 eprintln!("ERROR T{} at {}: {e}", p.rows, p.max_ctx);
                 results.push(p.rows);
             }
         }
         assert!(results.is_empty(), "{results:?}");
     }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn authenticate_wide_t128_with_dynamic_qsa() -> Result<()> {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let path = std::env::var("GAUDIUM_KERNELS")?;
+        for pages in [3, 65] {
+            let p = RowsPlan::build_wide_prompt_ctx(&spec, 128, pages * 4096)?;
+            proof(&p, Path::new(&path), false)?;
+        }
+        Ok(())
+    }
+
+
+    // A full-tensor reader sees the same 128 producers as the first
+    // normalization. Use a plain BF16 projection here so the offline check
+    // needs no device-owned special-function tables.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn wide_sdk_bounds_embedding_dependencies() -> Result<()> {
+        for rows in [128,256] {
+            check_embedding_dependencies(rows)?;
+        }
+        Ok(())
+    }
+
+    fn check_embedding_dependencies(t:u64) -> Result<()> {
+        use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let path = std::env::var("GAUDIUM_KERNELS")?;
+        let plan = RowsPlan::build_wide_prompt_ctx(&spec, t, 12288)?;
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 96 << 30)?;
+        let model = a.persistent(plan.layout.bytes(), CACHE_LINE)?;
+        let scratch = a.persistent(plan.scratch_bytes, CACHE_LINE)?;
+        let lines = a.persistent(line_bytes(t), CACHE_LINE)?;
+        let storage = a.persistent(route_bytes(t), CACHE_LINE)?;
+        let bindings = plan.bind(model, scratch)?;
+        let r0 = bindings.tensor("R0", false)?;
+        let seq = Bound { p: &plan, b: bindings, odd: false, id_lines: lines, prefill_commit: false }.lower(storage)?;
+        let section = seq.sections(&plan)?.remove(0);
+        let lib = Library::load(&section.ops[..t as usize], Path::new(&path))?;
+        let kernels = lib.authenticate(rows::Rows::new(8)?)?;
+        let code = a.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
+        let buffers = [a.backing()];
+        let mut nodes = vec![];
+        for (work, after) in section.ops[..t as usize].iter().zip(section.controls()) {
+            let Work::Kernel(p, args, scalars) = work else { panic!("expected embedding") };
+            assert_eq!(p.file, "direct_embed_gaudi2.o");
+            let op = Operation::Tpc(kernels[p.file].launch(
+                &buffers, code, args, scalars, p.space, Cache::Prefetch,
+            )?);
+            nodes.push(Node { op, after });
+        }
+        let weights = a.persistent(2 * 8192 * 128, CACHE_LINE)?;
+        let out = a.persistent(2 * t * 128, CACHE_LINE)?;
+        let Work::Matrix(op) = Bound::projection(r0, weights, out, t, 8192, 128)? else {
+            panic!("expected a dense projection")
+        };
+        nodes.push(Node { op, after: vec![] });
+        let mut unbounded = nodes.clone();
+        for n in &mut unbounded {
+            n.after.clear();
+        }
+        assert!(matches!(
+            Dag::with_tiled_dependencies(unbounded, &buffers),
+            Err(g2cf_exec::packets::PacketError::Length)
+        ));
+        let ready = Dag::with_tiled_dependencies(nodes, &buffers)?;
+        assert_eq!(ready.last().unwrap().after.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_t128_prompt_panel_lowers_sections_and_validates_views() {
+        use g2cf_proto::mme_indirect::{
+            COMPACT_MAX_RUNS, G2CF_MME_ROUTER_MAX_ENTRIES,
+        };
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        // Public decode / replay / batched contracts remain strictly unwidened.
+        assert_eq!(super::super::planner::WIDTHS, [1, 2, 4, 8, 32, 64]);
+        assert_eq!(super::super::planner::RING, 64);
+        assert!(RowsPlan::build(&spec, 128).is_err());
+        assert!(RowsPlan::build_replay_ctx(&spec, 128, 4096).is_err());
+        assert!(RowsPlan::build_batched_ctx(&spec, 128, 4096).is_err());
+        assert!(RowsPlan::build_wide_prompt_ctx(&spec, 64, 4096).is_err());
+        assert!(RowsPlan::build_wide_prompt_ctx(&spec, 512, 4096).is_err());
+        assert!(super::replay::contract("gaudium_gdn_f32r", 128).is_none());
+        assert!(super::point::rows::Rows::new(128).is_err());
+
+        for ctx in [4096u64, 8192, 32768, 131_072, 262_144] {
+            let reference = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
+            let p = RowsPlan::build_wide_prompt_ctx(&spec, 128, ctx).unwrap();
+            assert!(p.prompt_only);
+            assert_eq!(p.rows, 128);
+            // Shared persistent Layout byte-identical to T=1 decode (RING=64 unchanged).
+            assert_eq!(p.layout, reference.layout);
+            assert_eq!(
+                packed::catalog(&p).unwrap(),
+                packed::catalog(&reference).unwrap()
+            );
+            let total_hbm = p.layout.bytes()
+                + p.scratch_bytes
+                + line_bytes(128)
+                + live::reset::BYTES
+                + (160 << 20);
+            assert!(
+                total_hbm <= (93 << 30),
+                "ctx={ctx}: HBM {:.2} GiB exceeds 93 GiB",
+                total_hbm as f64 / (1u64 << 30) as f64
+            );
+
+            let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+                .unwrap()
+                .backing();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(128)).unwrap();
+            let storage = arena.subspan(99 << 30, route_bytes(128)).unwrap();
+
+            // Calling tensor("ids", ...) fails closed because T=128 uses id_lines, not 64-row Layout ids.
+            let b0 = p.bind(model, scratch).unwrap();
+            assert!(b0.tensor("ids", false).is_err());
+            // Committed GDN/PLE state pairs swap cleanly across parities at slot 0.
+            assert_eq!(b0.tensor("L0_S_in", false).unwrap(), b0.tensor("L0_S_out", true).unwrap());
+            assert_eq!(b0.tensor("L0_S_out", false).unwrap(), b0.tensor("L0_S_in", true).unwrap());
+            assert_eq!(b0.tensor("L0_cs_in", false).unwrap(), b0.tensor("L0_cs_out", true).unwrap());
+            assert_eq!(b0.tensor("L0_cs_out", false).unwrap(), b0.tensor("L0_cs_in", true).unwrap());
+            assert_eq!(b0.tensor("L1_ps_in", false).unwrap(), b0.tensor("L1_ps_out", true).unwrap());
+            assert_eq!(b0.tensor("L1_ps_out", false).unwrap(), b0.tensor("L1_ps_in", true).unwrap());
+
+            let first = Bound {
+                p: &p,
+                b: p.bind(model, scratch).unwrap(),
+                odd: false,
+                prefill_commit: false,
+                id_lines,
+            }
+            .lower(storage)
+            .unwrap();
+            let second = Bound {
+                p: &p,
+                b: p.bind(model, scratch).unwrap(),
+                odd: true,
+                prefill_commit: false,
+                id_lines,
+            }
+            .lower(storage)
+            .unwrap();
+
+            assert_eq!(first.published, second.published);
+            assert_eq!(first.stock, second.stock);
+            assert_eq!(edges(&first.ops), edges(&second.ops));
+            let mut invalid = second;
+            let i = invalid.labels.iter().position(|x| x.starts_with("L0_")).unwrap();
+            invalid.labels[i] = "L39_out_of_section".into();
+            assert!(invalid.sections(&p).is_err());
+            invalid.labels.pop();
+            assert!(invalid.sections(&p).is_err());
+
+
+            let total_wds: u32 = first.ops.iter().map(Work::wds).sum();
+            let routed_wds: u32 = first
+                .ops
+                .iter()
+                .filter_map(|w| match w {
+                    Work::Routed(_, n) => Some(*n),
+                    _ => None,
+                })
+                .sum();
+            assert_eq!(routed_wds, 40 * 6 * 2 * 64);
+            assert!(
+                u64::from(total_wds) * 4 <= route_bytes(128),
+                "ctx={ctx}: total_wds={total_wds} exceeds route_bytes(128)"
+            );
+            assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
+
+            // Check kernel inventory and every MME tile eligibility for SDK prepare_tiled_mixed_pipeline.
+            let mut gdn_f32v = 0usize;
+            let mut gdn_postdp = 0usize;
+            let mut group128 = 0usize;
+            let mut qsa_scores = 0usize;
+            let mut hc_comb = 0usize;
+            for work in &first.ops {
+                match work {
+                    Work::Matrix(Operation::Gemm(g)) => {
+                        let [m, _, _] = g.dimensions();
+                        assert!(m <= 64, "dense BF16 Gemm M={m} > 64 misses SDK mixed_tiles");
+                        assert!(
+                            g.tile_count() <= 64,
+                            "dense BF16 Gemm tile_count {} > 64",
+                            g.tile_count()
+                        );
+                    }
+                    Work::Matrix(Operation::Fp32(g)) => {
+                        assert!(
+                            g.tile_count() <= 64,
+                            "ctx={ctx}: Fp32Gemm tile_count {} > 64",
+                            g.tile_count()
+                        );
+                    }
+                    Work::Matrix(Operation::Reduction(r)) => {
+                        assert_eq!(r.dimensions(), [16, 4096, 2048]);
+                    }
+                    Work::Routed(t, n) => {
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 8, 64));
+                    }
+                    Work::Kernel(k, args, scalars) => {
+                        // Every kernel launch grid fits <= 24 TPC boxes.
+                        let boxes: u32 = k
+                            .space
+                            .grid
+                            .into_iter()
+                            .zip(k.space.box_size)
+                            .map(|(g, b)| g.div_ceil(b))
+                            .product();
+                        assert!((1..=24).contains(&boxes), "{} boxes={boxes}", k.file);
+                        // Negative view checks on representative kernels at ctx == 32K.
+                        if ctx == 32768
+                            && matches!(
+                                k.file,
+                                "gdn_f32v_gaudi2.o"
+                                    | "gdn_postdp_k16r2s_gaudi2.o"
+                                    | "direct_rows_group128_gaudi2.o"
+                                    | "qsa_score_gaudi2.o"
+                                    | "qsa_selectb_gaudi2.o"
+                                    | "qsa_gather_gaudi2.o"
+                                    | "hc_comb_norm_gaudi2.o"
+                            )
+                        {
+                            (k.spec.validate)(args, scalars, &k.space).unwrap();
+                            let mut bad_dim = args.clone();
+                            bad_dim[0].size[0] += 1;
+                            assert!((k.spec.validate)(&bad_dim, scalars, &k.space).is_err());
+                            let mut bad_grid = k.space;
+                            bad_grid.grid[0] += 1;
+                            assert!((k.spec.validate)(args, scalars, &bad_grid).is_err());
+                        }
+                        match k.file {
+                            "gdn_f32r_gaudi2.o" => panic!("T=128 prompt_only must not use replay gdn_f32r"),
+                            "gdn_f32v_gaudi2.o" => {
+                                assert_eq!(scalars.as_slice(), &[128, 0]);
+                                gdn_f32v += 1;
+                            }
+                            "gdn_postdp_k16r2s_gaudi2.o" => {
+                                assert_eq!(scalars.as_slice(), &[128, 1 << 10]);
+                                gdn_postdp += 1;
+                            }
+                            "direct_rows_group128_gaudi2.o" => group128 += 1,
+                            "qsa_score_gaudi2.o" => qsa_scores += 1,
+                            "hc_comb_norm_gaudi2.o" => hc_comb += 1,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((gdn_f32v, gdn_postdp, group128, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
+
+            // Check 4 sections against every SDK DAG / Compact limit.
+            let sections = first.sections(&p).unwrap();
+            assert_eq!(sections.len(), 4);
+            assert_eq!(sections.iter().map(|s| s.ops.len()).sum::<usize>(), first.ops.len());
+            let mut total_table_pages = 0usize;
+            let mut max_sec_nodes = 0usize;
+            let mut max_sec_runs = 0usize;
+            let mut max_sec_wds = 0u32;
+            for (si, s) in sections.iter().enumerate() {
+                assert!(s.ops.len() <= 4096, "ctx={ctx} sec={si} nodes={}", s.ops.len());
+                max_sec_nodes = max_sec_nodes.max(s.ops.len());
+                let deps = s.controls();
+                assert!(deps.iter().all(|d| d.len() <= 64), "ctx={ctx} sec={si} fan-in > 64");
+                // Verify 256-plane QK/PV Fp32 chains enforce the 32-stride wave chaining.
+                for (i, g) in s.ops.iter().enumerate() {
+                    if !matches!(g, Work::Matrix(Operation::Fp32(_))) {
+                        continue;
+                    }
+                    if i >= 32
+                        && s.ops[i - 32..i]
+                            .iter()
+                            .all(|x| matches!(x, Work::Matrix(Operation::Fp32(_))))
+                    {
+                        assert!(deps[i].contains(&(i - 32)));
+                    }
+                }
+                // Count exact Compact runs (contiguous stock MME runs coalesce into 1 passthrough run).
+                let mut runs = 0usize;
+                let mut in_passthrough = false;
+                let mut sec_wds = 0u32;
+                for op in s.ops {
+                    match op {
+                        Work::Matrix(_) => {
+                            if !in_passthrough {
+                                runs += 1;
+                                in_passthrough = true;
+                            }
+                        }
+                        Work::Routed(_, _) => {
+                            runs += 1;
+                            in_passthrough = false;
+                        }
+                        Work::Kernel(..) => {}
+                    }
+                    sec_wds += op.wds();
+                }
+                assert!(runs <= COMPACT_MAX_RUNS as usize, "ctx={ctx} sec={si} runs={runs}");
+                assert!(sec_wds <= G2CF_MME_ROUTER_MAX_ENTRIES, "ctx={ctx} sec={si} wds={sec_wds}");
+                max_sec_runs = max_sec_runs.max(runs);
+                max_sec_wds = max_sec_wds.max(sec_wds);
+                total_table_pages += runs.div_ceil(64);
+            }
+            assert!(total_table_pages <= 12, "ctx={ctx} table_pages={total_table_pages}");
+            eprintln!(
+                "Q4WIDE128 ctx={ctx} model={} scratch={} gathers={} total_hbm={} ops={} max_sec_nodes={} stock_wds={} routed_wds={} total_wds={} route_bytes={} max_sec_wds={} max_sec_runs={} table_pages={}",
+                p.layout.bytes(),
+                p.scratch_bytes,
+                p.gather_bytes,
+                total_hbm,
+                first.ops.len(),
+                max_sec_nodes,
+                first.stock,
+                routed_wds,
+                total_wds,
+                u64::from(total_wds) * 4,
+                max_sec_wds,
+                max_sec_runs,
+                total_table_pages,
+            );
+
+            // Corrupt program text must fail authentication before SCAL.
+            let group_prog = first.ops.iter().find_map(|w| match w {
+                Work::Kernel(prog, _, _) if prog.file == group::GROUP128 => Some(*prog),
+                _ => None,
+            }).unwrap();
+            let fake = Library(BTreeMap::from([(
+                group::GROUP128,
+                Image(group_prog, vec![0u8; 64]),
+            )]));
+            assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_t256_prompt_panel_lowers_sections_and_validates_views() {
+        use g2cf_proto::mme_indirect::{COMPACT_MAX_RUNS, G2CF_MME_ROUTER_MAX_ENTRIES};
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        // Public decode / replay / batched contracts remain strictly unwidened.
+        assert_eq!(super::super::planner::WIDTHS, [1, 2, 4, 8, 32, 64]);
+        assert_eq!(super::super::planner::RING, 64);
+        assert!(RowsPlan::build(&spec, 256).is_err());
+        assert!(RowsPlan::build_replay_ctx(&spec, 256, 4096).is_err());
+        assert!(RowsPlan::build_batched_ctx(&spec, 256, 4096).is_err());
+        assert!(super::replay::contract("gaudium_gdn_f32r", 256).is_none());
+        assert!(super::point::rows::Rows::new(256).is_err());
+
+        for ctx in [4096u64, 12_288, 36_864, 49_152] {
+            let reference = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
+            let p = RowsPlan::build_wide_prompt_ctx(&spec, 256, ctx).unwrap();
+            assert!(p.prompt_only);
+            assert_eq!(p.rows, 256);
+            assert_eq!(p.layout, reference.layout);
+            assert_eq!(
+                packed::catalog(&p).unwrap(),
+                packed::catalog(&reference).unwrap()
+            );
+            let total_hbm = p.layout.bytes()
+                + p.scratch_bytes
+                + line_bytes(256)
+                + live::reset::BYTES
+                + (160 << 20);
+            assert!(
+                total_hbm <= (93 << 30),
+                "ctx={ctx}: HBM {:.2} GiB exceeds 93 GiB",
+                total_hbm as f64 / (1u64 << 30) as f64
+            );
+
+            let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+                .unwrap()
+                .backing();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(256)).unwrap();
+            let storage = arena.subspan(99 << 30, route_bytes(256)).unwrap();
+
+            let b0 = p.bind(model, scratch).unwrap();
+            assert!(b0.tensor("ids", false).is_err());
+            assert_eq!(b0.tensor("L0_S_in", false).unwrap(), b0.tensor("L0_S_out", true).unwrap());
+            assert_eq!(b0.tensor("L0_S_out", false).unwrap(), b0.tensor("L0_S_in", true).unwrap());
+            assert_eq!(b0.tensor("L0_cs_in", false).unwrap(), b0.tensor("L0_cs_out", true).unwrap());
+            assert_eq!(b0.tensor("L0_cs_out", false).unwrap(), b0.tensor("L0_cs_in", true).unwrap());
+            assert_eq!(b0.tensor("L1_ps_in", false).unwrap(), b0.tensor("L1_ps_out", true).unwrap());
+            assert_eq!(b0.tensor("L1_ps_out", false).unwrap(), b0.tensor("L1_ps_in", true).unwrap());
+
+            let first = Bound {
+                p: &p,
+                b: p.bind(model, scratch).unwrap(),
+                odd: false,
+                prefill_commit: false,
+                id_lines,
+            }
+            .lower(storage)
+            .unwrap();
+            let second = Bound {
+                p: &p,
+                b: p.bind(model, scratch).unwrap(),
+                odd: true,
+                prefill_commit: false,
+                id_lines,
+            }
+            .lower(storage)
+            .unwrap();
+
+            assert_eq!(first.published, second.published);
+            assert_eq!(first.stock, second.stock);
+            assert_eq!(edges(&first.ops), edges(&second.ops));
+            let mut invalid = second;
+            let i = invalid.labels.iter().position(|x| x.starts_with("L0_")).unwrap();
+            invalid.labels[i] = "L39_out_of_section".into();
+            assert!(invalid.sections(&p).is_err());
+            invalid.labels.pop();
+            assert!(invalid.sections(&p).is_err());
+
+            let total_wds: u32 = first.ops.iter().map(Work::wds).sum();
+            let routed_wds: u32 = first
+                .ops
+                .iter()
+                .filter_map(|w| match w {
+                    Work::Routed(_, n) => Some(*n),
+                    _ => None,
+                })
+                .sum();
+            assert_eq!(routed_wds, 40 * 8 * 2 * 64);
+            assert!(u64::from(total_wds) * 4 <= route_bytes(256));
+            assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
+
+            let mut gdn_f32v = 0usize;
+            let mut gdn_postdp = 0usize;
+            let mut group256 = 0usize;
+            let mut qsa_scores = 0usize;
+            let mut hc_comb = 0usize;
+            let mut embeds = 0usize;
+            let mut lm_heads = 0usize;
+            for (work, label) in first.ops.iter().zip(&first.labels) {
+                match work {
+                    Work::Matrix(Operation::Gemm(g)) => {
+                        let [m, _, n] = g.dimensions();
+                        assert!(m <= 64, "{label}: dense BF16 Gemm M={m} > 64");
+                        assert!(g.tile_count() <= 64, "{label}: tile_count {} > 64", g.tile_count());
+                        if n == 248_320 {
+                            assert_eq!(m, 32);
+                            assert_eq!(g.tile_count(), 61);
+                            lm_heads += 1;
+                        }
+                    }
+                    Work::Matrix(Operation::Fp32(g)) => {
+                        assert!(g.tile_count() <= 64, "{label}: Fp32 tile_count {} > 64", g.tile_count());
+                    }
+                    Work::Matrix(Operation::Reduction(r)) => {
+                        assert_eq!(r.dimensions(), [16, 4096, 2048]);
+                    }
+                    Work::Routed(t, n) => {
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 8, 64));
+                    }
+                    Work::Kernel(k, args, scalars) => {
+                        let boxes: u32 = k
+                            .space
+                            .grid
+                            .into_iter()
+                            .zip(k.space.box_size)
+                            .map(|(g, b)| g.div_ceil(b))
+                            .product();
+                        assert!((1..=24).contains(&boxes), "{} boxes={boxes}", k.file);
+                        if ctx == 36_864
+                            && matches!(
+                                k.file,
+                                "gdn_f32v_gaudi2.o"
+                                    | "gdn_postdp_k16r2s_gaudi2.o"
+                                    | "direct_rows_group256_gaudi2.o"
+                                    | "qsa_score_gaudi2.o"
+                                    | "qsa_selectb_gaudi2.o"
+                                    | "qsa_gather_gaudi2.o"
+                                    | "hc_comb_norm_gaudi2.o"
+                            )
+                        {
+                            (k.spec.validate)(args, scalars, &k.space).unwrap();
+                            let mut bad_dim = args.clone();
+                            bad_dim[0].size[0] += 1;
+                            assert!((k.spec.validate)(&bad_dim, scalars, &k.space).is_err());
+                            let mut bad_grid = k.space;
+                            bad_grid.grid[0] += 1;
+                            assert!((k.spec.validate)(args, scalars, &bad_grid).is_err());
+                        }
+                        match k.file {
+                            "gdn_f32r_gaudi2.o" => panic!("T=256 prompt_only must not use replay gdn_f32r"),
+                            "direct_embed_gaudi2.o" => embeds += 1,
+                            "gdn_f32v_gaudi2.o" => {
+                                assert_eq!(scalars.as_slice(), &[256, 0]);
+                                gdn_f32v += 1;
+                            }
+                            "gdn_postdp_k16r2s_gaudi2.o" => {
+                                assert_eq!(scalars.as_slice(), &[256, 1 << 10]);
+                                gdn_postdp += 1;
+                            }
+                            "direct_rows_group256_gaudi2.o" => group256 += 1,
+                            "qsa_score_gaudi2.o" => qsa_scores += 1,
+                            "hc_comb_norm_gaudi2.o" => hc_comb += 1,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (embeds, gdn_f32v, gdn_postdp, group256, qsa_scores, hc_comb, lm_heads),
+                (256, 30, 30, 40, 10, 80, 8)
+            );
+
+            // Check all 10 four-layer sections against every SDK DAG / Compact limit.
+            let sections = first.sections(&p).unwrap();
+            assert_eq!(sections.len(), 10);
+            assert_eq!(sections.iter().map(|s| s.ops.len()).sum::<usize>(), first.ops.len());
+            let mut total_table_pages = 0usize;
+            let mut max_sec_nodes = 0usize;
+            let mut max_sec_runs = 0usize;
+            let mut max_sec_wds = 0u32;
+            for (si, s) in sections.iter().enumerate() {
+                assert!(s.ops.len() <= 4096, "ctx={ctx} sec={si} nodes={}", s.ops.len());
+                max_sec_nodes = max_sec_nodes.max(s.ops.len());
+                let deps = s.controls();
+                assert!(deps.iter().all(|d| d.len() <= 64));
+                // Verify 256-row embed and 512-plane QK/PV wave-chaining at stride 32.
+                if si == 0 {
+                    for i in 32..256 {
+                        assert!(deps[i].contains(&(i - 32)));
+                    }
+                }
+                for (i, g) in s.ops.iter().enumerate() {
+                    if !matches!(g, Work::Matrix(Operation::Fp32(_))) {
+                        continue;
+                    }
+                    if i >= 32
+                        && s.ops[i - 32..i]
+                            .iter()
+                            .all(|x| matches!(x, Work::Matrix(Operation::Fp32(_))))
+                    {
+                        assert!(deps[i].contains(&(i - 32)));
+                    }
+                }
+                assert!(deps.iter().enumerate().all(|(i,pred)| {
+                    pred.len() <= 64 && pred.iter().all(|&p| p < i)
+                }));
+                let mut runs = 0usize;
+                let mut in_passthrough = false;
+                let mut sec_wds = 0u32;
+                for op in s.ops {
+                    match op {
+                        Work::Matrix(_) => {
+                            if !in_passthrough {
+                                runs += 1;
+                                in_passthrough = true;
+                            }
+                        }
+                        Work::Routed(_, _) => {
+                            runs += 1;
+                            in_passthrough = false;
+                        }
+                        Work::Kernel(..) => {}
+                    }
+                    sec_wds += op.wds();
+                }
+                assert!(runs <= COMPACT_MAX_RUNS as usize);
+                assert!(sec_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
+                max_sec_runs = max_sec_runs.max(runs);
+                max_sec_wds = max_sec_wds.max(sec_wds);
+                total_table_pages += runs.div_ceil(64);
+            }
+            assert_eq!(total_table_pages, 20);
+            eprintln!(
+                "Q4WIDE256 ctx={ctx} model={} scratch={} gathers={} total_hbm={} ops={} max_sec_nodes={} stock_wds={} routed_wds={} total_wds={} route_bytes={} max_sec_wds={} max_sec_runs={} table_pages={}",
+                p.layout.bytes(),
+                p.scratch_bytes,
+                p.gather_bytes,
+                total_hbm,
+                first.ops.len(),
+                max_sec_nodes,
+                first.stock,
+                routed_wds,
+                total_wds,
+                u64::from(total_wds) * 4,
+                max_sec_wds,
+                max_sec_runs,
+                total_table_pages,
+            );
+
+            // Corrupt GROUP256 bytes must fail authentication before SCAL.
+            let group_prog = first
+                .ops
+                .iter()
+                .find_map(|w| match w {
+                    Work::Kernel(prog, _, _) if prog.file == group::GROUP256 => Some(*prog),
+                    _ => None,
+                })
+                .unwrap();
+            let fake = Library(BTreeMap::from([(
+                group::GROUP256,
+                Image(group_prog, vec![0u8; 64]),
+            )]));
+            assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
+        }
+
+        // Quantified native 1M ceiling: T=256 requires 67,340 WDs > G2CF_MME_ROUTER_MAX_ENTRIES (65,536),
+        // so Bound::lower fails closed against the 256 KiB router bound even before HBM or command pages.
+        let p_1m = RowsPlan::build_wide_prompt_ctx(&spec, 256, 1_048_576).unwrap();
+        let arena_1m = Arena::hbm(0x1001_6000_0000_0000, 112 << 30)
+            .unwrap()
+            .backing();
+        let model_1m = arena_1m.subspan(0, p_1m.layout.bytes()).unwrap();
+        let scratch_1m = arena_1m.subspan(96 << 30, p_1m.scratch_bytes).unwrap();
+        let lines_1m = arena_1m.subspan(110 << 30, line_bytes(256)).unwrap();
+        let storage_1m = arena_1m.subspan(111 << 30, route_bytes(256)).unwrap();
+        assert!(Bound {
+            p: &p_1m,
+            b: p_1m.bind(model_1m, scratch_1m).unwrap(),
+            odd: false,
+            prefill_commit: false,
+            id_lines: lines_1m,
+        }
+        .lower(storage_1m)
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn authenticate_wide_t256_with_dynamic_qsa() -> Result<()> {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let path = std::env::var("GAUDIUM_KERNELS")?;
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)?
+            .backing();
+        for pages in [3u64, 9, 12] {
+            let ctx = pages * 4096;
+            let p = RowsPlan::build_wide_prompt_ctx(&spec, 256, ctx)?;
+            let lib = proof(&p, Path::new(&path), false)?;
+            let auth = lib.authenticate(rows::Rows::new(8)?)?;
+            assert!(auth.contains_key(group::GROUP256));
+            let model = arena.subspan(0, p.layout.bytes())?;
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
+            let id_lines = arena.subspan(98 << 30, line_bytes(256))?;
+            let storage = arena.subspan(99 << 30, route_bytes(256))?;
+            for odd in [false, true] {
+                let seq = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch)?,
+                    odd,
+                    prefill_commit: false,
+                    id_lines,
+                }
+                .lower(storage)?;
+                let plan = window::pack(&seq.ops, &auth)?;
+                let map = window::entries(&plan, &auth)?;
+                let standalone_count = auth.len() - map.len();
+                let total_windows = plan.len() + standalone_count;
+                eprintln!(
+                    "Q4WIDE256_AUTH ctx={ctx} odd={odd} kernels={} packed={}/{} windows={} standalone={} total_windows={} ({} pages)",
+                    auth.len(),
+                    map.len(),
+                    auth.len(),
+                    plan.len(),
+                    standalone_count,
+                    total_windows,
+                    total_windows * 16,
+                );
+                assert!(
+                    total_windows <= 16,
+                    "T256 ctx={ctx} odd={odd} unexpected kernel windows={total_windows}"
+                );
+            }
+        }
+        // Also measure real kernel-window counts for T1 and T8 at 36,864 ctx so command-page budgets use exact counts.
+        for t in [1u64, 8] {
+            let p = RowsPlan::build_replay_ctx(&spec, t, 36_864)?;
+            let lib = proof(&p, Path::new(&path), false)?;
+            let auth = lib.authenticate(rows::Rows::new(t as u32)?)?;
+            let model = arena.subspan(0, p.layout.bytes())?;
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
+            let id_lines = arena.subspan(98 << 30, line_bytes(t))?;
+            let storage = arena.subspan(99 << 30, route_bytes(t))?;
+            let seq = Bound {
+                p: &p,
+                b: p.bind(model, scratch)?,
+                odd: false,
+                prefill_commit: false,
+                id_lines,
+            }
+            .lower(storage)?;
+            let plan = window::pack(&seq.ops, &auth)?;
+            let map = window::entries(&plan, &auth)?;
+            let standalone_count = auth.len() - map.len();
+            let total_windows = plan.len() + standalone_count;
+            eprintln!(
+                "Q4WIDE256_AUTH_TAIL T={t} kernels={} packed={}/{} windows={} standalone={} total_windows={} ({} pages)",
+                auth.len(),
+                map.len(),
+                auth.len(),
+                plan.len(),
+                standalone_count,
+                total_windows,
+                total_windows * 16,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn wide_t256_sdk_bounds_embedding_and_attention_dependencies() -> Result<()> {
+        use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let path = std::env::var("GAUDIUM_KERNELS")?;
+        let plan = RowsPlan::build_wide_prompt_ctx(&spec, 256, 36_864)?;
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 96 << 30)?;
+        let model = a.persistent(plan.layout.bytes(), CACHE_LINE)?;
+        let scratch = a.persistent(plan.scratch_bytes, CACHE_LINE)?;
+        let lines = a.persistent(line_bytes(256), CACHE_LINE)?;
+        let storage = a.persistent(route_bytes(256), route_bytes(256))?;
+        let bindings = plan.bind(model, scratch)?;
+        let r0 = bindings.tensor("R0", false)?;
+        let l3_scores = bindings.tensor("L3_scores", false)?;
+        let l3_ao_part = bindings.tensor("L3_ao_part", false)?;
+        let seq = Bound {
+            p: &plan,
+            b: bindings,
+            odd: false,
+            prefill_commit: false,
+            id_lines: lines,
+        }
+        .lower(storage)
+        .map_err(|e| format!("lower: {e}"))?;
+        let section = seq.sections(&plan)?.remove(0);
+        let controls = section.controls();
+        let lib = Library::load(section.ops, Path::new(&path))?;
+        let kernels = lib.authenticate(rows::Rows::new(8)?)?;
+        let code = a.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
+        let buffers = [a.backing()];
+
+        // 1. All 256 direct_embed launches -> full-R0 reader (unbounded fails > 64; chained = 32).
+        {
+            let mut nodes = Vec::with_capacity(257);
+            for (work, after) in section.ops[..256].iter().zip(controls[..256].iter().cloned()) {
+                let Work::Kernel(p, args, scalars) = work else {
+                    panic!("expected embedding");
+                };
+                assert_eq!(p.file, "direct_embed_gaudi2.o");
+                let op = Operation::Tpc(
+                    kernels[p.file]
+                        .launch(&buffers, code, args, scalars, p.space, Cache::Prefetch)
+                        .map_err(|e| format!("embed launch: {e}"))?,
+                );
+                nodes.push(Node { op, after });
+            }
+            let weights = a.persistent(2 * 8192 * 64, CACHE_LINE)?;
+            let out = a.persistent(2 * 256 * 64, CACHE_LINE)?;
+            let Work::Matrix(op) = Bound::projection(r0, weights, out, 256, 8192, 64)? else {
+                panic!("expected dense projection");
+            };
+            nodes.push(Node { op, after: vec![] });
+            let mut unbounded = nodes.clone();
+            for n in &mut unbounded {
+                n.after.clear();
+            }
+            assert!(matches!(
+                Dag::with_tiled_dependencies(unbounded, &buffers),
+                Err(g2cf_exec::packets::PacketError::Length)
+            ));
+            let ready = Dag::with_tiled_dependencies(nodes, &buffers)
+                .map_err(|e| format!("embed dag: {e}"))?;
+            assert_eq!(ready.last().unwrap().after.len(), 32);
+        }
+
+        // 2. All 512 QK and 512 PV Fp32Gemm planes -> full-tensor F32 reader (unbounded fails > 64; chained = 32).
+        for (prefix, span) in [("L3_qk_", l3_scores), ("L3_pv_", l3_ao_part)] {
+            let indices: Vec<usize> = section
+                .labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.starts_with(prefix).then_some(i))
+                .collect();
+            assert_eq!(indices.len(), 512, "{prefix}");
+            let base = indices[0];
+            let mut nodes = Vec::with_capacity(513);
+            for &idx in &indices {
+                let Work::Matrix(op) = &section.ops[idx] else {
+                    panic!("expected Fp32Gemm at {prefix}");
+                };
+                let after: Vec<usize> = controls[idx]
+                    .iter()
+                    .filter_map(|&d| d.checked_sub(base))
+                    .collect();
+                nodes.push(Node { op: op.clone(), after });
+            }
+            let out = a.persistent(span.bytes(), CACHE_LINE)?;
+            let op = Operation::Edma(g2cf_exec::packets::dag::EdmaTransfer::linear(
+                span,
+                out,
+                u32::try_from(span.bytes())?,
+                g2cf_exec::tpc::Element::F32,
+            )?);
+            nodes.push(Node { op, after: vec![] });
+            let mut unbounded = nodes.clone();
+            for n in &mut unbounded {
+                n.after.clear();
+            }
+            assert!(matches!(
+                Dag::with_tiled_dependencies(unbounded, &buffers),
+                Err(g2cf_exec::packets::PacketError::Length)
+            ));
+            let ready = Dag::with_tiled_dependencies(nodes, &buffers)
+                .map_err(|e| format!("{prefix} dag: {e}"))?;
+            assert_eq!(ready.last().unwrap().after.len(), 32, "{prefix}");
+        }
+
+        // 3. All 16 L3_qsa_dot (3 tiles each at 36,864 ctx) -> real authenticated qsa_score -> qsa_selectb -> qsa_gather.
+        {
+            let mut nodes = Vec::new();
+            for (work, label) in section.ops.iter().zip(section.labels) {
+                if label.starts_with("L3_qsa_dot_") {
+                    let Work::Matrix(op) = work else { panic!("expected qsa_dot") };
+                    nodes.push(Node { op: op.clone(), after: vec![] });
+                } else if matches!(label.as_str(), "L3_qsa_score" | "L3_qsa_select" | "L3_qsa_gather") {
+                    let Work::Kernel(p, args, scalars) = work else { panic!("expected qsa kernel") };
+                    let op = Operation::Tpc(
+                        kernels[p.file]
+                            .launch(&buffers, code, args, scalars, p.space, Cache::Prefetch)
+                            .map_err(|e| format!("{label} launch: {e}"))?,
+                    );
+                    nodes.push(Node { op, after: vec![] });
+                }
+            }
+            assert_eq!(nodes.len(), 19); // 16 qsa_dot + score + select + gather
+            let ready = Dag::with_tiled_dependencies(nodes, &buffers)
+                .map_err(|e| format!("qsa dag: {e}"))?;
+            assert_eq!(ready[16].after.len(), 16); // qsa_score depends on all 16 qsa_dot chunks
+            assert_eq!(ready[17].after, vec![16]); // qsa_select depends on qsa_score
+            assert_eq!(ready[18].after, vec![17]); // qsa_gather depends on qsa_select
+        }
+
+        // 4. Real authenticated L0 grouped MoE (`direct_rows_group256` -> `gather`, 16 `copy`, 8 `W12`, 8 `W3` -> `combine`).
+        {
+            let mut nodes = Vec::new();
+            for (work, label) in section.ops.iter().zip(section.labels) {
+                if !label.starts_with("L0_mw_") || label.ends_with("_swiglu") {
+                    continue;
+                }
+                let op = match work {
+                    Work::Kernel(p, args, scalars) => Operation::Tpc(
+                        kernels[p.file]
+                            .launch(&buffers, code, args, scalars, p.space, Cache::Prefetch)
+                            .map_err(|e| format!("{label} launch: {e}"))?,
+                    ),
+                    Work::Routed(t, _) => Operation::CompactMme(t.clone()),
+                    _ => panic!("unexpected L0_mw op {label}"),
+                };
+                nodes.push(Node { op, after: vec![] });
+            }
+            // group256(1) + gather(1) + 8 * (pa + pb + W12 + W3) + combine(1) = 35 ops.
+            assert_eq!(nodes.len(), 35);
+            let ready = Dag::with_tiled_dependencies(nodes, &buffers)
+                .map_err(|e| format!("moe dag: {e}"))?;
+            // combine waits on all 8 W3 trains (group256 -> pb -> W3 transitively covers pos).
+            assert_eq!(ready.last().unwrap().after.len(), 8);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn batched_sixteen_lanes_lower_every_row_partition_and_chunk_within_24_tpcs() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        // Keep DFlash2/replay WIDTHS untouched.
+        assert_eq!(super::super::planner::WIDTHS, [1, 2, 4, 8, 32, 64]);
+        assert!(RowsPlan::build(&spec, 16).is_err());
+        assert!(RowsPlan::build_batched_ctx(&spec, 15, 4096).is_err());
+        assert!(RowsPlan::build_batched_ctx(&spec, 17, 4096).is_err());
+
+        for ctx in [4096u64, 12288, 32768] {
+            let p = RowsPlan::build_batched_ctx(&spec, 16, ctx).unwrap();
+            let catalog = packed::catalog(&p).unwrap();
+            assert!(!catalog.is_empty());
+            let total = p.layout.bytes() + p.scratch_bytes + line_bytes(16) + ROUTES + (1 << 20);
+            assert!(total <= 96 << 30, "ctx={ctx} exceeded proof arena");
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, total).unwrap();
+            let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
+            let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
+            let id_lines = arena.persistent(line_bytes(16), CACHE_LINE).unwrap();
+            let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
+            let mut first_meta = None;
+            for odd in [false, true] {
+                let bound = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: false,
+                };
+                let sequence = bound.lower(storage).unwrap();
+                let meta = (sequence.stock, sequence.published.clone(), edges(&sequence.ops));
+                if let Some(prev) = &first_meta {
+                    assert_eq!(*prev, meta, "parity drift at ctx={ctx}");
+                } else {
+                    first_meta = Some(meta);
+                }
+                let sections = sequence.sections(&p).unwrap();
+                assert!(sections.len() >= 2);
+                assert_eq!(
+                    sections.iter().map(|s| s.ops.len()).sum::<usize>(),
+                    sequence.ops.len()
+                );
+                assert_eq!(
+                    sections.iter().map(|s| s.layers).sum::<u32>(),
+                    LAYERS as u32
+                );
+                for s in &sections {
+                    assert!(s.ops.len() <= 4096);
+                    assert!(s.controls().iter().all(|v| v.len() <= 64));
+                }
+
+                let mut embeds = 0usize;
+                let mut ple_gates = 0usize;
+                let mut ple_convs = 0usize;
+                let mut gdn_f32v = 0usize;
+                let mut qsa_scores = 0usize;
+                let mut routed_groups = 0usize;
+                let mut routed_trains = 0usize;
+                let mut argmaxes = 0usize;
+                let mut attn_reductions = 0usize;
+                let mut lm_heads = 0usize;
+                for (op, label) in sequence.ops.iter().zip(&sequence.labels) {
+                    match op {
+                        Work::Kernel(k, args, scalars) => {
+                            (k.spec.validate)(args, scalars, &k.space)
+                                .unwrap_or_else(|e| panic!("{label} ({}): {e}", k.file));
+                            assert_eq!(k.space.first_tpc, 0, "{label}");
+                            let boxes: u32 = k
+                                .space
+                                .grid
+                                .into_iter()
+                                .zip(k.space.box_size)
+                                .map(|(g, b)| {
+                                    assert!(b > 0 && g >= b, "{label}: invalid box");
+                                    g.div_ceil(b)
+                                })
+                                .product();
+                            assert!(
+                                (1..=24).contains(&boxes),
+                                "{label} ({}) launched {boxes} > 24 TPC boxes",
+                                k.file
+                            );
+                            match k.file {
+                                "direct_embed_gaudi2.o" => embeds += 1,
+                                "ple_gate_gaudi2.o" => {
+                                    ple_gates += 1;
+                                    assert_eq!(k.space.grid, [4, 16, 1, 1, 1]);
+                                    assert_eq!(k.space.box_size, [4, 1, 1, 1, 1]);
+                                    assert_eq!(boxes, 16);
+                                }
+                                "ple_conv_gaudi2.o" => ple_convs += 1,
+                                "gdn_f32v_gaudi2.o" => gdn_f32v += 1,
+                                "qsa_score_gaudi2.o" => {
+                                    qsa_scores += 1;
+                                    assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
+                                    assert_eq!(k.space.grid[1], 1);
+                                }
+                                "direct_rows_group_gaudi2.o" => {
+                                    routed_groups += 1;
+                                    assert_eq!(args[0].size[..2], [8, 16]);
+                                    assert_eq!(args[2].size[0], 128);
+                                }
+                                "ga_argmax_gaudi2.o" => {
+                                    argmaxes += 1;
+                                    assert_eq!(args[0].size[..2], [248320, 16]);
+                                    assert_eq!(args[1].size[..2], [1, 16]);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Work::Routed(train, slots) => {
+                            routed_trains += 1;
+                            assert_eq!((*slots, train.rows(), train.slots()), (64, 8, 64));
+                        }
+                        Work::Matrix(Operation::Reduction(r)) => {
+                            if label.ends_with("_attn_gemm") {
+                                attn_reductions += 1;
+                                assert_eq!(r.dimensions(), [16, 4096, 2048]);
+                            }
+                        }
+                        Work::Matrix(Operation::Gemm(g)) => {
+                            if label == "logits_gemm" {
+                                lm_heads += 1;
+                                assert_eq!(g.dimensions(), [16, 2048, 248320]);
+                                assert_eq!(g.tile_count(), 61);
+                            }
+                        }
+                        Work::Matrix(_) => {}
+                    }
+                }
+                assert_eq!(embeds, 16);
+                assert_eq!(ple_gates, 1);
+                assert_eq!(ple_convs, 16);
+                assert_eq!(gdn_f32v, 30 * 16);
+                assert_eq!(qsa_scores, 10 * 16);
+                assert_eq!(routed_groups, LAYERS);
+                assert_eq!(routed_trains, LAYERS * 4);
+                assert_eq!(argmaxes, 1);
+                assert_eq!(attn_reductions, LAYERS);
+                assert_eq!(lm_heads, 1);
+                let sec_info: Vec<(usize, u32, u32)> = sections
+                    .iter()
+                    .map(|s| (s.ops.len(), s.layers, s.ops.iter().map(Work::stock).sum()))
+                    .collect();
+                eprintln!(
+                    "batched T16 ctx={ctx} odd={odd} ops={} stock={} sections={sec_info:?}",
+                    sequence.ops.len(),
+                    sequence.stock,
+                );
+            }
+        }
+        // Confirm grouped_workspace in build_batched_ctx also lowers cleanly at T32.
+        let p32 = RowsPlan::build_batched_ctx(&spec, 32, 4096).unwrap();
+        let total32 = p32.layout.bytes() + p32.scratch_bytes + line_bytes(32) + ROUTES + (1 << 20);
+        let mut arena32 = Arena::hbm(0x1001_6000_0000_0000, total32).unwrap();
+        let model32 = arena32.persistent(p32.layout.bytes(), CACHE_LINE).unwrap();
+        let scratch32 = arena32.persistent(p32.scratch_bytes, CACHE_LINE).unwrap();
+        let id_lines32 = arena32.persistent(line_bytes(32), CACHE_LINE).unwrap();
+        let storage32 = arena32.persistent(ROUTES, CACHE_LINE).unwrap();
+        let seq32 = Bound {
+            p: &p32,
+            b: p32.bind(model32, scratch32).unwrap(),
+            odd: false,
+            id_lines: id_lines32,
+            prefill_commit: false,
+        }
+        .lower(storage32)
+        .unwrap();
+        let sec32 = seq32.sections(&p32).unwrap();
+        eprintln!(
+            "batched T32 ctx=4096 odd=false ops={} stock={} routed_trains={} sections={}",
+            seq32.ops.len(),
+            seq32.stock,
+            LAYERS * 8,
+            sec32.len(),
+        );
+    }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn batched_sixteen_lanes_authenticate_and_pack_windows_on_both_parities() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let dir = Path::new(std::env::var_os("GAUDIUM_KERNELS").unwrap().to_str().unwrap())
+            .to_path_buf();
+        for ctx in [4096u64, 12288, 32768] {
+            let p = RowsPlan::build_batched_ctx(&spec, 16, ctx).unwrap();
+            let lib = proof(&p, &dir, false).unwrap();
+            let auth = lib.authenticate(rows::Rows::new(8).unwrap()).unwrap();
+            let total = p.layout.bytes() + p.scratch_bytes + line_bytes(16) + ROUTES + (1 << 20);
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, total).unwrap();
+            let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
+            let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
+            let id_lines = arena.persistent(line_bytes(16), CACHE_LINE).unwrap();
+            let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
+            let mut prev = None;
+            for odd in [false, true] {
+                let mut seq = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: false,
+                }
+                .lower(storage)
+                .unwrap();
+                let plan = window::pack(&seq.ops, &auth).unwrap();
+                let map = window::entries(&plan, &auth).unwrap();
+                assert!(!plan.is_empty());
+                assert!(map.len() > plan.len() + 8);
+                for op in &seq.ops {
+                    if let Work::Kernel(k, _, _) = op {
+                        assert!(auth.contains_key(k.file), "unauthenticated {}", k.file);
+                    }
+                }
+                let members: Vec<_> = plan
+                    .iter()
+                    .map(|pl| pl.members.clone())
+                    .collect();
+                if let Some(last) = prev.replace(members.clone()) {
+                    assert_eq!(last, members);
+                }
+                eprintln!(
+                    "batched T16 ctx={ctx} odd={odd} ops={} stock={} routed_trains={} sections={} packed={}/{} windows={}",
+                    seq.ops.len(),
+                    seq.stock,
+                    LAYERS * 4,
+                    seq.sections(&p).unwrap().len(),
+                    map.len(),
+                    auth.len(),
+                    plan.len()
+                );
+                if let Some(Work::Kernel(k, _, _)) =
+                    seq.ops.iter_mut().find(|x| matches!(x, Work::Kernel(..)))
+                {
+                    k.spec.text_sha384[0] ^= 255;
+                }
+                assert!(window::pack(&seq.ops, &auth).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn t64_route_trim_lowering_only_swaps_single_user_t64_commit_and_keeps_concurrent_untouched() {
+        use crate::engine::qwen4::direct::combine;
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+            .unwrap()
+            .backing();
+        let count_file = |seq: &Sequence, file: &str| {
+            seq.ops
+                .iter()
+                .filter(|w| matches!(w, Work::Kernel(pr, _, _) if pr.file == file))
+                .count()
+        };
+
+        // 1. Single-user replay widths T=1, 2, 4, 8, 32, 64 with prefill_commit = false and true.
+        for t in [1u64, 2, 4, 8, 32, 64] {
+            let p = RowsPlan::build(&spec, t).unwrap();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(t)).unwrap();
+            let storage = arena.subspan(99 << 30, ROUTES).unwrap();
+            for odd in [false, true] {
+                let classic = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: false,
+                }
+                .lower(storage)
+                .unwrap();
+                let fast = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                    prefill_commit: true,
+                }
+                .lower(storage)
+                .unwrap();
+
+                // Non-commit never uses trimmed objects.
+                assert_eq!(count_file(&classic, group::GROUP_TRIM), 0);
+                assert_eq!(count_file(&classic, group::COMB_PAD), 0);
+
+                if t == 64 && cfg!(feature = "q4-direct-t64-trim") {
+                    assert_eq!(count_file(&fast, group::GROUP), 0);
+                    assert_eq!(count_file(&fast, group::GROUP_TRIM), LAYERS);
+                    assert_eq!(count_file(&fast, combine::NAME), 0);
+                    assert_eq!(count_file(&fast, group::COMB_PAD), LAYERS);
+                    // Unmodified gather, copy, and swiglu stay pinned.
+                    assert_eq!(count_file(&fast, "moe_mgather_gaudi2.o"), LAYERS);
+                    assert_eq!(count_file(&fast, group::COPY), LAYERS * 10);
+                    assert_eq!(count_file(&fast, "moe_wave_swiglu_gaudi2.o"), LAYERS * 5);
+                    // Every trimmed group node binds sp_rp_first as operand 1.
+                    let rp_span = p.bind(model, scratch).unwrap().tensor("sp_rp_first", odd).unwrap();
+                    assert_eq!(rp_span.bytes(), 4);
+                    assert!(rp_span.address().is_multiple_of(CACHE_LINE));
+                    for w in &fast.ops {
+                        if let Work::Kernel(pr, args, _) = w {
+                            if pr.file == group::GROUP_TRIM {
+                                assert_eq!(args.len(), 5);
+                                assert_eq!(args[1].buffer, rp_span);
+                            }
+                        }
+                    }
+                } else {
+                    assert_eq!(count_file(&fast, group::GROUP_TRIM), 0);
+                    assert_eq!(count_file(&fast, group::COMB_PAD), 0);
+                    if t >= 32 {
+                        assert_eq!(count_file(&fast, group::GROUP), LAYERS);
+                        assert_eq!(count_file(&fast, combine::NAME), LAYERS);
+                    }
+                }
+            }
+        }
+
+        // 2. Wide prompt-only (T=128) and batched concurrent (T=16, T=64) NEVER activate trim,
+        // even if prefill_commit were true.
+        let wide = RowsPlan::build_wide_prompt_ctx(&spec, 128, 4096).unwrap();
+        let w_model = arena.subspan(0, wide.layout.bytes()).unwrap();
+        let w_scratch = arena.subspan(80 << 30, wide.scratch_bytes).unwrap();
+        let w_ids = arena.subspan(98 << 30, line_bytes(128)).unwrap();
+        let w_store = arena.subspan(99 << 30, route_bytes(128)).unwrap();
+        let w_seq = Bound {
+            p: &wide,
+            b: wide.bind(w_model, w_scratch).unwrap(),
+            odd: false,
+            id_lines: w_ids,
+            prefill_commit: true,
+        }
+        .lower(w_store)
+        .unwrap();
+        assert_eq!(count_file(&w_seq, group::GROUP_TRIM), 0);
+        assert_eq!(count_file(&w_seq, group::COMB_PAD), 0);
+        assert_eq!(count_file(&w_seq, group::GROUP128), LAYERS);
+
+        // Batched T=64 plan stays on stock GROUP and combine even with prefill_commit=true.
+        let mut batched_t64 = RowsPlan::build(&spec, 64).unwrap();
+        batched_t64.batched = true;
+        let b_model = arena.subspan(0, batched_t64.layout.bytes()).unwrap();
+        let b_scratch = arena.subspan(80 << 30, batched_t64.scratch_bytes).unwrap();
+        let b_ids = arena.subspan(98 << 30, line_bytes(64)).unwrap();
+        let b_store = arena.subspan(99 << 30, ROUTES).unwrap();
+        let b_seq = Bound {
+            p: &batched_t64,
+            b: batched_t64.bind(b_model, b_scratch).unwrap(),
+            odd: false,
+            id_lines: b_ids,
+            prefill_commit: true,
+        }
+        .lower(b_store)
+        .unwrap();
+        assert_eq!(count_file(&b_seq, group::GROUP_TRIM), 0);
+        assert_eq!(count_file(&b_seq, group::COMB_PAD), 0);
+        assert_eq!(count_file(&b_seq, group::GROUP), LAYERS);
+        assert_eq!(count_file(&b_seq, combine::NAME), LAYERS);
+    }
 }
 
+pub mod batch;
+mod cleanup;
 mod drafter;
 mod group;
-pub mod batch;
 pub(super) mod live;
 mod window;

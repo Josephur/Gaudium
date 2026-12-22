@@ -289,8 +289,19 @@ impl Owner {
     }
 
     pub fn clear(&mut self) {
+        if self.lanes.iter().any(|l| l.busy) {
+            self.ended("cancelled");
+        }
         self.lanes.fill(LaneView::default());
         self.completed();
+    }
+
+    /// Close the running request with its real outcome instead of a normal end.
+    // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
+    pub fn ended(&mut self, status: &str) {
+        if std::mem::take(&mut self.active) {
+            self.live.end_request_with(status);
+        }
     }
 }
 

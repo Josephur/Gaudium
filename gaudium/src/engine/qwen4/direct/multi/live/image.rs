@@ -240,6 +240,7 @@ mod tests {
         let [model, scratch, id_lines, routes] = super::super::super::storage(&plan)?;
         for odd in [false, true] {
             let bound = Bound {
+                prefill_commit: false,
                 p: &plan,
                 b: plan.bind(model, scratch)?,
                 odd,

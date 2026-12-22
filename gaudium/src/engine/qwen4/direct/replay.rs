@@ -20,6 +20,118 @@ use g2cf_exec::{
     },
 };
 
+/// Opt-in environment variable enabling exact Direct T32/T64 prefill GDN state commit
+/// (`direct_gdn_f32rc_gaudi2.o`). The default keeps the original replay contract.
+pub(super) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
+/// Dedicated T32/T64 prefill-commit kernel object (preserves `gdn_f32r_gaudi2.o` and its pin).
+pub(super) const GDN_F32RC_FILE: &str = "direct_gdn_f32rc_gaudi2.o";
+pub(super) const GDN_F32RC_PIN: &str = "a67a658dfbf2f42a4bf41935f84b9dff740e0ab295a099c9b973c712610c6e7970a14ed1a7b65010ba1b2bca7c55aa9e";
+
+/// Bit mask of the 24-bit `first_cursor` field in `sp_rp_first` (`cur0`).
+pub(super) const RP_FIRST_MASK: u32 = 0x00FF_FFFF;
+/// Bit shift of the 7-bit `commit_rows` field (`0..=127`) in `sp_rp_first` (`cur0`).
+pub(super) const RP_COMMIT_SHIFT: u32 = 24;
+/// Maximum packed `commit_rows` matching the 64-row Direct replay ring.
+pub(super) const RP_COMMIT_MAX: usize = 64;
+
+/// Parse `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT` (`None` or `"0"` = off, `"1"` = on, else error).
+// TODO(rusty-bends-overhaul): Reject unknown flag values instead of silently falling back.
+pub(super) fn parse_prefill_commit(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{PREFILL_COMMIT_ENV} expects 0 or 1, got {other:?}"
+        )),
+    }
+}
+
+pub fn prefill_commit_env() -> Result<bool, String> {
+    match std::env::var(PREFILL_COMMIT_ENV) {
+        Ok(v) => parse_prefill_commit(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{PREFILL_COMMIT_ENV} must be valid UTF-8 (0 or 1)"))
+        }
+    }
+}
+
+/// Only the wide prompt panels (`T=32` and `T=64`) use `direct_gdn_f32rc_gaudi2.o`.
+/// `T=1, 2, 4, 8` stay on unmodified `gdn_f32r_gaudi2.o` to preserve decode/speculative pins.
+pub(super) const fn prefill_commit_width(rows: u64) -> bool {
+    matches!(rows, 32 | 64)
+}
+
+pub(super) fn prompt_width(left: usize) -> usize {
+    // Two 8-row passes cost less than one 32-row pass on a short tail.
+    // A 32-row tile and one remaining pass also beat a padded 64-row
+    // tile. Beyond 40 rows that tail would take at least two passes.
+    // The smallest plan with a drafter context pass covers two rows.
+    match left {
+        1..=2 => 2,
+        3..=4 => 4,
+        5..=16 => 8,
+        17..=40 => 32,
+        _ => super::planner::RING as usize,
+    }
+}
+
+/// Encode `(first_cursor, commit_rows)` into the `sp_rp_first` (`i32`) control word.
+///
+/// - `commit_rows == 0` produces plain `first_cursor as i32` (100% compatible with unmodified
+///   `gdn_f32r_gaudi2.o` and zero-reset state).
+/// - `1 <= commit_rows <= step_rows` is permitted only on commit-capable `T=32`/`T=64` widths
+///   and packs `(commit_rows << 24) | first_cursor` with bit 31 strictly zero.
+// TODO(rusty-bends-overhaul): `first_cursor <= 0x00FF_FFFF`, `commit_rows <= step_rows <= 64`,
+// bit 31 is always 0, and non-commit widths only ever receive plain `commit_rows == 0`.
+pub(super) fn encode_rp_control(
+    first_cursor: usize,
+    commit_rows: usize,
+    step_rows: usize,
+    commit_capable: bool,
+) -> Result<i32, String> {
+    if first_cursor > RP_FIRST_MASK as usize {
+        return Err(format!(
+            "sp_rp_first cursor {first_cursor} exceeds 24-bit limit"
+        ));
+    }
+    if commit_rows == 0 {
+        return Ok(first_cursor as i32);
+    }
+    if !commit_capable || !prefill_commit_width(step_rows as u64) {
+        return Err(format!(
+            "prefill GDN commit requested on non-commit width T={step_rows} (capable={commit_capable})"
+        ));
+    }
+    if commit_rows > step_rows || commit_rows > RP_COMMIT_MAX {
+        return Err(format!(
+            "prefill GDN commit_rows {commit_rows} out of range 1..={step_rows}"
+        ));
+    }
+    let word = ((commit_rows as u32) << RP_COMMIT_SHIFT) | (first_cursor as u32);
+    debug_assert_eq!(word & 0x8000_0000, 0);
+    Ok(word as i32)
+}
+
+/// Mirror of the `DIRECT_PREFILL_COMMIT` variant's fail-safe `cur0` scalar decode.
+/// Returns `(first_cursor, commit_rows)`. Any negative word or `commit_rows > step_rows`
+/// falls back to `commit_rows = 0` without masking a negative cursor into a false match.
+#[cfg(test)]
+pub(super) fn decode_rp_control(raw: i32, step_rows: usize) -> (i32, usize) {
+    if raw < 0 {
+        return (raw, 0);
+    }
+    let u = raw as u32;
+    let first = (u & RP_FIRST_MASK) as i32;
+    let commit = ((u >> RP_COMMIT_SHIFT) & 0x7F) as usize;
+    let commit_n = if commit > 0 && commit <= step_rows {
+        commit
+    } else {
+        0
+    };
+    (first, commit_n)
+}
+
 // TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
 pub(super) const fn boxes([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
     assert!(w > 0 && h > 0 && x.is_multiple_of(w) && y.is_multiple_of(h));
@@ -102,7 +214,7 @@ macro_rules! width {
                 ),
                 // TODO(rusty-bends-overhaul): the inverse RMS scratch has 32 entries.
                 // Only the prompt build splits a full head into two such panels.
-                "gaudium_gdn_post" if $rows == 64 => program!(
+                "gaudium_gdn_post" if $rows >= 64 => program!(
                     "gdn_postdp_k16r2s_gaudi2.o",
                     "d97bb140807e126f0216296389550e8299ec1b4e4a15046e50a042dd97f38f94236c5415f73086c28b4e44ec2b35f6a3",
                     boxes([32, 1], [2, 1]), [$rows, 1 << 10], // sigmoid gate
@@ -122,10 +234,11 @@ macro_rules! width {
                     Output(Bf16) => [4096, $rows],
                 ),
                 // One stream of one row per point.
+                // TODO(rusty-bends-overhaul): box width keeps (4 / w) * (rows / h) <= 24 cores across all admitted widths.
                 "gaudium_ple_gate" => program!(
                     "ple_gate_gaudi2.o",
                     "eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6",
-                    boxes([4, $rows], [if $rows>=32 {4} else if $rows==8 {2} else {1}, ($rows as u32).div_ceil(16)]), [2048, 0x3cb5_04f3], // HID, 1/sqrtf(HID)
+                    boxes([4, $rows], [if $rows >= 16 { 4 } else if $rows == 8 { 2 } else { 1 }, ($rows as u32).div_ceil(16)]), [2048, 0x3cb5_04f3], // HID, 1/sqrtf(HID)
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [2048, $rows],
@@ -261,6 +374,29 @@ macro_rules! width {
     };
 }
 
+/// These programs have no dependency on the 64-entry replay ring.
+/// TODO(rusty-bends-overhaul): never admit acceptance or per-row state writes here.
+pub(super) fn wide_prompt_kernel(guid: &str, rows: u64) -> Option<Program> {
+    match guid {
+        "gaudium_gdn_gate"
+        | "gaudium_gdn_post"
+        | "gaudium_ple_gate"
+        | "gaudium_attn_prep"
+        | "gaudium_qsa_prep"
+        | "gaudium_qsa_score"
+        | "gaudium_qsa_select"
+        | "gaudium_qsa_gather"
+        | "gaudium_qsa_sp_softmax"
+        | "gaudium_qsa_sp_out"
+        | "gaudium_attn_post_f32" => match rows {
+            128 => width!(128)(guid),
+            256 => width!(256)(guid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The pinned program of a sequence node in a step of `rows` packed rows.
 // TODO(rusty-bends-overhaul): Only the planned widths have a contract, and each
 // one names the row count in its scalars and in every row-shaped view.
@@ -270,6 +406,7 @@ pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
         2 => width!(2)(guid),
         4 => width!(4)(guid),
         8 => width!(8)(guid),
+        16 => width!(16)(guid),
         32 => width!(32)(guid),
         64 => width!(64)(guid),
         _ => None,
@@ -492,10 +629,23 @@ pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64) -> Option<Progra
         2 => extend::<2>(guid, chunks, p),
         4 => extend::<4>(guid, chunks, p),
         8 => extend::<8>(guid, chunks, p),
+        16 => extend::<16>(guid, chunks, p),
         32 => extend::<32>(guid, chunks, p),
         64 => extend::<64>(guid, chunks, p),
         _ => return None,
     })
+}
+
+// Both builds have the same operands, grid and scalar arguments. The
+// second pin authorizes interpretation of the packed cursor on wide tiles.
+// TODO(rusty-bends-overhaul): no other program receives a packed cursor.
+pub(super) fn contract_with_mode(guid: &str, rows: u64, prefill_commit: bool) -> Option<Program> {
+    let mut p = contract(guid, rows)?;
+    if prefill_commit && prefill_commit_width(rows) && guid == "gaudium_gdn_f32r" {
+        p.file = GDN_F32RC_FILE;
+        p.spec.text_sha384 = const { super::abi::pin(GDN_F32RC_PIN) };
+    }
+    Some(p)
 }
 
 #[cfg(test)]

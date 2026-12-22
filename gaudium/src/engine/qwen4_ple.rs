@@ -712,6 +712,18 @@ impl Qwen4Ple {
         tokens: &[i32],
         out: &mut [u8],
     ) -> Result<(), String> {
+        self.lookup_with_worker_limit(ctx, tokens, out, 64)
+    }
+
+    /// Cap the number of workers without changing the read order, row
+    /// deduplication, or precision. All work finishes in this call.
+    pub(super) fn lookup_with_worker_limit(
+        &self,
+        ctx: &PleContext,
+        tokens: &[i32],
+        out: &mut [u8],
+        worker_limit: usize,
+    ) -> Result<(), String> {
         let dim = self.cfg.ple_embed_dim as usize;
         let want = tokens.len() * dim * 2;
         if out.len() != want {
@@ -779,7 +791,7 @@ impl Qwen4Ple {
         let mut read_order: Vec<usize> = (0..uniq.len()).collect();
         read_order.sort_unstable_by_key(|&i| (uniq[i].2, uniq[i].3));
         let mut uniq_buf = vec![0u8; uniq.len() * head_bytes];
-        let n_threads = 64usize.min(uniq.len().div_ceil(16).max(1));
+        let n_threads = worker_limit.clamp(1, 64).min(uniq.len().div_ceil(16).max(1));
         let chunk_items = uniq.len().div_ceil(n_threads);
         // Materialize in read_order so each thread writes a disjoint contiguous slice of `ordered_buf`.
         let mut ordered_buf = vec![0u8; uniq.len() * head_bytes];
@@ -1520,6 +1532,32 @@ mod tests {
         let (_, _, total) = head_layout(10_000_000, 0, 16);
         let padded = total.div_ceil(512) * 512;
         assert_eq!(padded % 128, 0);
+    }
+
+    #[test]
+    fn bounded_workers_match_default_reads_with_history_and_padding() {
+        for dtype in [RowDtype::Bf16, RowDtype::F32] {
+            let cfg = tiny_cfg();
+            let dir = temp_dir("bounded-ple");
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let mut ctx = PleContext::new(&cfg);
+            ctx.advance(&[454, 39]);
+            for n in [16, 32, 64] {
+                let mut tokens = stream(n - 5, 37);
+                tokens.resize(n, tokens[n - 6]);
+                let mut expected = vec![0; n * cfg.ple_embed_dim as usize * 2];
+                let mut got = vec![0; expected.len()];
+                table.lookup_bf16_bytes(&ctx, &tokens, &mut expected).unwrap();
+                for limit in [1, 8] {
+                    got.fill(0);
+                    table.lookup_with_worker_limit(&ctx, &tokens, &mut got, limit).unwrap();
+                    assert_eq!(got, expected);
+                }
+                assert!(table.lookup_with_worker_limit(&ctx, &tokens, &mut got[1..], 8).is_err());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

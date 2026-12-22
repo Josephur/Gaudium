@@ -3005,6 +3005,65 @@ fn chat_image_reaches_the_engine_with_its_pad_run() {
     assert!(h.images.lock().unwrap().last().unwrap().is_empty());
 }
 
+#[test]
+fn planned_q4_dflash_method_follows_the_alias_and_request() {
+    // The scripted engine has no cached RunFacts, so admission uses the
+    // same plan as a lazy first request without loading a Direct worker.
+    let mut h = harness();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    state.models[0].spec.family = ModelFamily::Qwen4Moe;
+    let id = state.models[0].id.clone();
+    let opts = ModelRunOptions {
+        draft_model: Some("test-dflash2".into()),
+        ..Default::default()
+    };
+    state.cfg.per_model = vec![(id.clone(), opts)];
+    let route = |name| {
+        let worker = direct::Route::Qwen4 {
+            dflash: true,
+            h6: "unused".into(),
+            profile: Some("unused".into()),
+            bytes: 1,
+        };
+        direct::Comparison::Aliases([(name, worker)].into())
+    };
+    state.comparison = Some(route("another-alias".into()));
+    let wave = json::parse_json(&state.model_entry_json(0)).unwrap();
+    assert_eq!(s(&wave, &["meta", "greedy"]), "df-ap");
+    assert_eq!(s(&wave, &["meta", "sampled"]), "0");
+    state.comparison = Some(route(id));
+    assert!(!state.run_facts(0).from_engine);
+    let direct = json::parse_json(&state.model_entry_json(0)).unwrap();
+    assert_eq!(s(&direct, &["meta", "sampled"]), "df-ap");
+
+    for (extra, expected) in [
+        (r#","temperature":0.7"#, "df-ap"),
+        (r#","temperature":0.7,"gaudium_method":"df-ap""#, "df-ap"),
+        (r#","temperature":0"#, "df-ap"),
+        (r#","temperature":0.7,"gaudium_method":"0""#, "0"),
+        (r#","temperature":0.7,"presence_penalty":0.5"#, "0"),
+        (
+            r#","temperature":0.7,"response_format":{"type":"json_object"}"#,
+            "0",
+        ),
+        (r#","temperature":0.7,"logprobs":true"#, "0"),
+    ] {
+        h.script("Hm.\n</think>\n\n{\"city\": \"Oslo\"}");
+        let (status, reply) = h.chat(extra);
+        assert_eq!(status, 200, "{extra}: {}", reply.dump());
+        assert_eq!(s(&reply, &["gaudium", "method"]), expected, "{extra}");
+        assert_eq!(s(&reply, &["gaudium", "engine_method"]), "scripted");
+        let slot = h.state.slot.lock().unwrap();
+        let request = json::parse_json(slot.last_request_json.as_deref().unwrap()).unwrap();
+        let live = json::parse_json(slot.last_live_json.as_deref().unwrap()).unwrap();
+        assert_eq!(s(&request, &["method"]), expected, "{extra}");
+        assert_eq!(s(&live, &["record", "method"]), expected, "{extra}");
+    }
+    let (status, reply) =
+        h.chat(r#","temperature":0.7,"presence_penalty":0.5,"gaudium_method":"df-ap""#);
+    assert_eq!(status, 400, "{}", reply.dump());
+}
+
 /// `gaudium_method: "0"` runs a request of a model with a drafter without speculation: the server
 /// lists it among the selectable methods, accepts it, and hands the engine the opt-out; a method
 /// the engine does not run is still refused.

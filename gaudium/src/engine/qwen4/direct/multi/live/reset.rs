@@ -2,9 +2,9 @@
 use super::*;
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
-pub(super) const BYTES: u64 = 64 << 20;
+pub(in super::super) const BYTES: u64 = 64 << 20;
 
-pub(super) struct Reset {
+pub(in super::super) struct Reset {
     dags: Vec<PreparedDag>,
     regular: usize,
     zero: ResidentBuffer,
@@ -12,22 +12,34 @@ pub(super) struct Reset {
 
 // The initial clear also covers the target workspace and all fixed gather
 // outputs. Every later request starts with the mutable prefix, fresh input
-// IDs and any external drafter regions. A host seed owns no device memory.
-fn ranges<const N: usize>(buffers: Buffers, weights: u64, offset: u64, draft: [Span; N]) -> Result<Vec<Span>> {
-    let model = buffers.model.span();
+// IDs and any external drafter regions. A host seed has none.
+// TODO(rusty-bends-overhaul): the reset boundary includes all replay
+// state, IDs and drafter ranges with or without fixed gather planes.
+fn ranges(
+    model: Span,
+    ids: Span,
+    scratch: Span,
+    weights: u64,
+    offset: u64,
+    draft: &[Span],
+) -> Result<(Vec<Span>, usize)> {
     if weights == 0
         || weights >= offset
-        || offset >= model.bytes()
+        || offset > model.bytes()
         || !weights.is_multiple_of(CACHE_LINE)
+        || !offset.is_multiple_of(CACHE_LINE)
     {
         return Err("invalid target reset boundary".into());
     }
     let state = model.subspan(weights, offset - weights)?;
-    let gathers = model.subspan(offset, model.bytes() - offset)?;
-    let mut spans = vec![state, buffers.ids.span()];
+    let mut spans = vec![state, ids];
     spans.extend(draft);
-    spans.extend([buffers.scratch.span(), gathers]);
-    Ok(spans)
+    let once = spans.len();
+    spans.push(scratch);
+    if offset < model.bytes() {
+        spans.push(model.subspan(offset, model.bytes() - offset)?);
+    }
+    Ok((spans, once))
 }
 
 // TODO(rusty-bends-overhaul): the destination ranges are disjoint aligned
@@ -89,68 +101,107 @@ impl Reset {
         draft: [Span; N],
         areas: [ResidentBuffer; N],
     ) -> Result<Self> {
-        for (u, b) in draft.into_iter().zip(areas) {
+        Self::build(s.s, s.lease, s.buf, s.pairs[0].plan, &draft, &areas)
+    }
+    pub(in super::super) fn target(
+        session: &mut DagSession,
+        lease: &Lease,
+        buf: Buffers,
+        plan: &RowsPlan,
+    ) -> Result<Self> {
+        Self::build(session, lease, buf, plan, &[], &[])
+    }
+    fn build<const N: usize>(
+        session: &mut DagSession,
+        lease: &Lease,
+        buf: Buffers,
+        target: &RowsPlan,
+        draft: &[Span; N],
+        areas: &[ResidentBuffer; N],
+    ) -> Result<Self> {
+        let layout = &target.layout;
+        for (u, b) in draft.iter().copied().zip(areas) {
             if !b.span().contains(u) {
                 return Err("unowned draft reset region".into());
             }
         }
-        let layout = &s.pairs[0].plan.layout;
-        let spans = ranges(s.buf, layout.weights, layout.gather_offset, draft)?;
-        s.lease.verify()?;
-        let zero = s.s.alloc_hbm(BYTES)?;
-        if s.buf.model.span().overlaps(zero.span())
+        let (spans, once) = ranges(
+            buf.model.span(),
+            buf.ids.span(),
+            buf.scratch.span(),
+            layout.weights,
+            layout.gather_offset,
+            draft,
+        )?;
+        lease.before_program()?;
+        let zero = session.alloc_hbm(BYTES)?;
+        if buf.model.span().overlaps(zero.span())
             || areas.iter().any(|m| m.span().overlaps(zero.span()))
         {
             return Err("reset source overlaps persistent storage".into());
         }
         let plan = split(zero.span(), &spans)?;
-        let regular = partition(&plan, &spans[spans.len() - 2..])?;
-        let mut dags = Vec::with_capacity(plan.len());
-        for &(src, dst) in &plan {
-            let copy = EdmaTransfer::linear(src, dst, dst.bytes().try_into()?, Element::U32)?;
-            let dag =
-                s.s.prepare_edma_pipeline_host_clear(|_| {
-                    Ok(vec![Node {
-                        op: Operation::Edma(copy),
-                        after: vec![],
-                    }])
-                })
-                .map_err(|e| {
-                    format!(
-                        "prepare reset #{} ({}) failed: {e}",
-                        dags.len(),
-                        dst.bytes()
-                    )
-                })?;
-            if dag.uses_compact_mme() || dag.edma_workers() == 0 || dag.increments() == 0 {
-                return Err("reset missing eDMA".into());
+        let regular = partition(&plan, &spans[once..])?;
+        // TODO(rusty-bends-overhaul): a rejected readback or clear owns the
+        // current transfer as well as all previously verified transfers.
+        let mut init = Self { zero, dags: Vec::with_capacity(plan.len()), regular };
+        let prepared = (|| -> Result<()> {
+            for &(src, dst) in &plan {
+                let copy = EdmaTransfer::linear(src, dst, dst.bytes().try_into()?, Element::U32)?;
+                let dag = session
+                    .prepare_edma_pipeline_host_clear(|_| {
+                        Ok(vec![Node {
+                            op: Operation::Edma(copy),
+                            after: vec![],
+                        }])
+                    })
+                    .map_err(|e| {
+                        format!(
+                            "prepare reset #{} ({}) failed: {e}",
+                            init.dags.len(),
+                            dst.bytes()
+                        )
+                    })?;
+                init.dags.push(dag);
+                let dag = init.dags.last().ok_or("missing reset program")?;
+                if dag.uses_compact_mme() || dag.edma_workers() == 0 || dag.increments() == 0 {
+                    return Err("reset missing eDMA".into());
+                }
+                session.verify_program(dag)?;
             }
-            s.s.verify_program(&dag)?;
-            dags.push(dag);
-        }
-        let init = Self {
-            zero,
-            dags,
-            regular,
-        };
-        let page = vec![0u8; 8 << 20];
-        for offset in (0..BYTES).step_by(page.len()) {
-            s.lease.verify()?;
-            s.s.upload_range(zero, offset, &page)?;
-            if s.s.download_range(zero, offset, page.len() as u64)? != page {
-                return Err("nonzero reset source".into());
+            let page = vec![0u8; 8 << 20];
+            for offset in (0..BYTES).step_by(page.len()) {
+                lease.before_program()?;
+                session.upload_range(zero, offset, &page)?;
+                if session.download_range(zero, offset, page.len() as u64)? != page {
+                    return Err("nonzero reset source".into());
+                }
             }
+            init.clear(session, lease, init.dags.len())?;
+            Ok(())
+        })();
+        if let Err(e) = prepared {
+            return super::super::cleanup::finish(
+                Err(e),
+                "release incomplete reset",
+                init.release(session),
+            );
         }
-        init.clear(s, init.dags.len())?;
         Ok(init)
     }
     pub(super) fn run(&self, s: &mut Session<'_, '_>) -> Result<()> {
-        self.clear(s, self.regular)
+        self.reset(s.s, s.lease)
     }
-    fn clear(&self, s: &mut Session<'_, '_>, copies: usize) -> Result<()> {
-        s.lease.verify()?;
+    pub(in super::super) fn reset(&self, session: &mut DagSession, lease: &Lease) -> Result<()> {
+        self.clear(session, lease, self.regular)
+    }
+    pub(in super::super) fn release(self, session: &mut DagSession) -> Result<()> {
+        super::super::cleanup::release_all(self.dags, |dag| session.release(dag))
+    }
+    fn clear(&self, session: &mut DagSession, lease: &Lease, copies: usize) -> Result<()> {
+        lease.before_program()?;
         let seq = self.dags[..copies].iter().collect::<Vec<_>>();
-        let reports = s.s.run_sequence(&seq)?;
+        let reports = session.run_sequence(&seq)?;
         if reports.len() != seq.len() {
             return Err("missing eDMA report".into());
         }
@@ -197,6 +248,31 @@ mod tests {
             vec![whole.subspan(769, 128).unwrap()],
         ] {
             assert!(split(zero, &bounds).is_err());
+        }
+    }
+
+    #[test]
+    fn scratch_only_gathers_keep_ids_in_the_request_reset() {
+        let all = Arena::hbm(0x1001_6000_0000_0000, 8192).unwrap().backing();
+        let zero = all.subspan(0, 512).unwrap();
+        let model = all.subspan(512, 2048).unwrap();
+        let ids = all.subspan(2560, 128).unwrap();
+        let draft = [all.subspan(2688, 256).unwrap()];
+        let scratch = all.subspan(3072, 4096).unwrap();
+        for offset in [1536, model.bytes()] {
+            for extra in [&[][..], &draft[..]] {
+                let (spans, once) = ranges(model, ids, scratch, 512, offset, extra).unwrap();
+                let plan = split(zero, &spans).unwrap();
+                let regular = partition(&plan, &spans[once..]).unwrap();
+                let mut every = vec![model.subspan(512, offset - 512).unwrap(), ids];
+                every.extend(extra);
+                assert_eq!(plan[..regular], split(zero, &every).unwrap());
+                assert_eq!(spans[once], scratch);
+                assert_eq!(spans.len() - once, 1 + usize::from(offset < model.bytes()));
+            }
+        }
+        for offset in [0, 512, 1025, 2176] {
+            assert!(ranges(model, ids, scratch, 512, offset, &[]).is_err());
         }
     }
 

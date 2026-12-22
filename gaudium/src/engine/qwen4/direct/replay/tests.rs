@@ -224,7 +224,9 @@ fn points(space: &IndexSpace) -> Vec<[u32; 2]> {
 
 #[test]
 fn the_score_grid_covers_each_chunk_and_row_once() {
-    for rows in WIDTHS.map(|r| r as u32) {
+    // T16 is a kernel contract for grouped rows, independent of the
+    // single-lane DFlash2 schedule. Exercise its full grid here too.
+    for rows in WIDTHS.map(|r| r as u32).into_iter().chain([16]) {
         let pinned = contract("gaudium_qsa_score", rows.into()).unwrap();
         assert_eq!(score_space(1, rows), pinned.space);
         for chunks in 1..=MAX_CHUNKS {
@@ -239,12 +241,15 @@ fn the_score_grid_covers_each_chunk_and_row_once() {
             assert_eq!(seen, want, "T{rows} chunks {chunks}");
         }
     }
+    assert!(RowsPlan::build_ctx(&spec_35b(), 16, 8192).is_err());
     for guid in ["gaudium_qsa_score", "gaudium_attn_prep", "gaudium_gdn_f32r"] {
         for ctx in [0, 1, 4095, 4097, 6144, 257 * 4096, u64::MAX] {
             assert!(contract_ctx(guid, 8, ctx).is_none());
         }
         assert!(contract_ctx(guid, 3, 8192).is_none());
-        assert!(contract_ctx(guid, 16, 8192).is_none());
+        assert!(contract_ctx(guid, 15, 8192).is_none());
+        assert!(contract_ctx(guid, 16, 8192).is_some());
+        assert!(contract_ctx(guid, 17, 8192).is_none());
     }
 }
 
@@ -321,7 +326,8 @@ fn long_contexts_keep_the_pinned_objects_and_bind_every_chunk() {
 #[test]
 fn replay_contracts_match_the_graph_at_every_width_and_parity() {
     assert!(contract("gaudium_gdn_f32r", 3).is_none());
-    assert!(contract("gaudium_gdn_f32r", 16).is_none());
+    assert!(contract("gaudium_gdn_f32r", 15).is_none());
+    assert!(contract("gaudium_gdn_f32r", 17).is_none());
     assert!(contract("gaudium_gdn_f32v", 2).is_none());
     for plan in plans() {
         let rows = plan.rows as u32;
@@ -505,10 +511,6 @@ fn delta(s: u64, k: u64, x: u64) -> u64 {
 fn update(s: u64, k: u64, d: u64, g: u64) -> u64 {
     mix(mix(mix(s, g), k), d)
 }
-fn attend(seen: &[u64]) -> u64 {
-    seen.iter().fold(5, |acc, &v| mix(acc, v))
-}
-
 fn read(m: &Memory, at: Span, row: u64) -> u64 {
     // An unwritten row is noise, never a usable default.
     *m.get(&(at.address(), row))
@@ -547,6 +549,7 @@ struct Reference {
     order: Vec<Stage>,
     state: Vec<u64>,
     caches: Vec<Vec<u64>>,
+    sums: Vec<u64>,
     /// First recurrent state before each position.
     base: Vec<u64>,
     out: Vec<u64>,
@@ -557,6 +560,7 @@ impl Reference {
         Self {
             state: (0..order.len() as u64).map(|i| mix(i, 7)).collect(),
             caches: vec![vec![]; order.len()],
+            sums: vec![5; order.len()],
             order: order.to_vec(),
             base: vec![],
             out: vec![],
@@ -586,8 +590,10 @@ impl Reference {
                     h = mix(*s, h);
                 }
                 Stage::Attention => {
-                    self.caches[i].push(mix(h, pos));
-                    h = mix(h, attend(&self.caches[i]));
+                    let value = mix(h, pos);
+                    self.caches[i].push(value);
+                    self.sums[i] = mix(self.sums[i], value);
+                    h = mix(h, self.sums[i]);
                 }
             }
         }
@@ -627,9 +633,21 @@ impl Step {
 
     /// The reference arithmetic over the bound operands of one packed step.
     fn launch(&self, parity: bool, m: &mut Memory, ids: &[u64]) -> Vec<u64> {
+        self.launch_with_commit(parity, m, ids, false).0
+    }
+
+    // Also report the number of replayed rows and delta stores per layer.
+    fn launch_with_commit(
+        &self,
+        parity: bool,
+        m: &mut Memory,
+        ids: &[u64],
+        commit_capable: bool,
+    ) -> (Vec<u64>, u64, u64) {
         let rows = self.rows;
         assert_eq!(ids.len() as u64, rows);
         let mut h = ids.to_vec();
+        let mut first_gdn_stats = None;
         for (stage, at) in &self.nodes {
             let (input, output) = &at[usize::from(parity)];
             match stage {
@@ -660,11 +678,14 @@ impl Step {
                 }
                 Stage::Recurrence => {
                     let slot = read(m, input[9], 0);
-                    let replayed = if read(m, input[10], 0) == read(m, input[11], 0) {
-                        0
+                    let cur = read(m, input[10], 0) as i32;
+                    let raw_first = read(m, input[11], 0) as i32;
+                    let (first, commit_n) = if commit_capable {
+                        decode_rp_control(raw_first, rows as usize)
                     } else {
-                        slot + 1
+                        (raw_first, 0)
                     };
+                    let replayed = if cur == first { 0 } else { slot + 1 };
                     assert!(replayed <= RING);
                     let mut s = read(m, input[0], 0);
                     for r in 0..replayed {
@@ -675,14 +696,31 @@ impl Step {
                         );
                         s = update(s, k, d, g);
                     }
-                    m.insert((output[1].address(), 0), s);
+                    let write_dr = commit_n == 0;
+                    let mut dr_writes = 0u64;
+                    if commit_n == 0 {
+                        m.insert((output[1].address(), 0), s);
+                    }
                     for (t, h) in h.iter_mut().enumerate() {
                         let (k, g) = (read(m, input[2], t as u64), read(m, input[4], t as u64));
                         let d = delta(s, k, *h);
                         s = update(s, k, d, g);
-                        m.insert((output[2].address(), t as u64), d);
+                        if write_dr {
+                            m.insert((output[2].address(), t as u64), d);
+                            dr_writes += 1;
+                        } else {
+                            // Poison unwritten deltas to detect stale replays.
+                            m.insert(
+                                (output[2].address(), t as u64),
+                                mix(0xbad0_d00d, output[2].address() ^ t as u64),
+                            );
+                        }
+                        if commit_n > 0 && t + 1 == commit_n {
+                            m.insert((output[1].address(), 0), s);
+                        }
                         *h = mix(s, *h);
                     }
+                    first_gdn_stats.get_or_insert((replayed, dr_writes));
                 }
                 Stage::Attention => {
                     let cursor = read(m, input[7], 0);
@@ -692,15 +730,16 @@ impl Step {
                         let pos = cursor + t as u64;
                         m.insert((cache, pos), mix(h, pos));
                     }
-                    let mut seen: Vec<_> = (0..cursor).map(|p| m[&(cache, p)]).collect();
+                    let mut acc = (0..cursor).fold(5u64, |a, p| mix(a, m[&(cache, p)]));
                     for (t, h) in h.iter_mut().enumerate() {
-                        seen.push(m[&(cache, cursor + t as u64)]);
-                        *h = mix(*h, attend(&seen));
+                        acc = mix(acc, m[&(cache, cursor + t as u64)]);
+                        *h = mix(*h, acc);
                     }
                 }
             }
         }
-        h
+        let (replayed, dr_writes) = first_gdn_stats.unwrap();
+        (h, replayed, dr_writes)
     }
 }
 
@@ -894,6 +933,23 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         .map(|(rows, chunks)| RowsPlan::build_ctx(&spec_35b(), rows, chunks * 4096).unwrap());
     for plan in plans().into_iter().chain(long) {
         for (guid, (p, args)) in cases(&plan) {
+            if guid == "gaudium_gdn_f32r" && prefill_commit_width(plan.rows) {
+                let commit = contract_with_mode(&guid, plan.rows, true).unwrap();
+                let elf = experts::object(&dir, commit.file).unwrap();
+                let k = experts::checked(&elf, commit.file, commit.spec).unwrap();
+                assert!(!k.needs_h6() && !k.small_vlm());
+                assert!(!k
+                    .launch(
+                        &owned,
+                        code,
+                        &args,
+                        commit.scalars,
+                        commit.space,
+                        Cache::Prefetch
+                    )
+                    .unwrap()
+                    .small_vlm());
+            }
             let data = experts::object(&dir, p.file).unwrap();
             let program = experts::checked(&data, p.file, p.spec).unwrap();
             let h6 = !matches!(
@@ -919,7 +975,7 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
 
 #[test]
 fn only_full_prompt_uses_the_two_panel_post_kernel() {
-    for t in [1, 2, 4, 8, 32, 64] {
+    for t in [1, 2, 4, 8, 16, 32, 64] {
         let p = super::contract("gaudium_gdn_post", t).unwrap();
         assert_eq!(
             p.file,
@@ -929,5 +985,108 @@ fn only_full_prompt_uses_the_two_panel_post_kernel() {
                 "gdn_postd_k16r2s_gaudi2.o"
             }
         );
+    }
+}
+
+mod commit;
+
+#[test]
+fn sixteen_row_replay_contracts_fit_24_cores_and_keep_widths_unchanged() {
+    // WIDTHS stays unchanged so DFlash2 does not gain a 16-row panel.
+    assert!(!WIDTHS.contains(&16));
+    assert!(RowsPlan::build(&spec_35b(), 16).is_err());
+
+    let guids = [
+        ("gaudium_gdn_prep", [64, 1], [4, 1], 16u32),
+        ("gaudium_gdn_gate", [1, 1], [1, 1], 1),
+        ("gaudium_gdn_f32r", [32, 1], [2, 1], 16),
+        ("gaudium_gdn_post", [32, 1], [2, 1], 16),
+        ("gaudium_ple_gate", [4, 16], [4, 1], 16),
+        ("gaudium_ple_conv", [64, 1], [4, 1], 16),
+        ("gaudium_attn_prep", [18, 1], [1, 1], 18),
+        ("gaudium_qsa_prep", [16, 1], [1, 1], 16),
+        ("gaudium_qsa_score", [1, 16], [1, 1], 16),
+        ("gaudium_qsa_select", [16, 1], [1, 1], 16),
+        ("gaudium_qsa_gather", [16, 3], [2, 1], 24),
+        ("gaudium_qsa_sp_softmax", [256, 1], [16, 1], 16),
+        ("gaudium_qsa_sp_out", [128, 2], [16, 1], 16),
+        ("gaudium_attn_post_f32", [16, 1], [1, 1], 16),
+        ("gaudium_accept_t", [1, 1], [1, 1], 1),
+    ];
+    for (guid, grid, bx, want_boxes) in guids {
+        let p = contract(guid, 16).unwrap();
+        assert_eq!(p.space.grid, [grid[0], grid[1], 1, 1, 1], "{guid}");
+        assert_eq!(p.space.box_size, [bx[0], bx[1], 1, 1, 1], "{guid}");
+        assert_eq!(p.space.base, [0; 5], "{guid}");
+        assert_eq!(p.space.first_tpc, 0, "{guid}");
+        let mut count = 1u32;
+        for (dim, width) in p.space.grid.into_iter().zip(p.space.box_size) {
+            assert_eq!(dim % width, 0, "{guid}");
+            count *= dim / width;
+        }
+        assert_eq!(count, want_boxes, "{guid}");
+        assert!((1..=24).contains(&count), "{guid}");
+    }
+    assert_eq!(contract("gaudium_qsa_gather", 16).unwrap().scalars, [16, 0, 512, 3, 12]);
+    assert_eq!(contract("gaudium_ple_gate", 16).unwrap().scalars, [2048, 0x3cb5_04f3]);
+
+    // Check ple_gate exact operand validation at 16 rows and rejection of bad views/grids.
+    let ple = contract("gaudium_ple_gate", 16).unwrap();
+    let mut arena = Arena::hbm(MODEL, 1 << 24).unwrap();
+    let make = |arena: &mut Arena, dims: &[u32]| {
+        let bytes = 2 * dims.iter().copied().map(u64::from).product::<u64>();
+        Tensor::dense(arena.persistent(bytes, 128).unwrap(), dims).unwrap()
+    };
+    let args = vec![
+        make(&mut arena, &[8192, 16]),
+        make(&mut arena, &[8192, 16]),
+        make(&mut arena, &[2048, 16]),
+        make(&mut arena, &[8192, 16]),
+    ];
+    (ple.spec.validate)(&args, ple.scalars, &ple.space).unwrap();
+    let mut bad_space = ple.space;
+    bad_space.box_size[0] = 1;
+    assert!((ple.spec.validate)(&args, ple.scalars, &bad_space).is_err());
+    let mut bad_args = args.clone();
+    bad_args[0].size[1] = 32;
+    assert!((ple.spec.validate)(&bad_args, ple.scalars, &ple.space).is_err());
+}
+
+#[test]
+#[ignore = "host only, requires GAUDIUM_KERNELS with the release objects"]
+fn sixteen_row_release_objects_authenticate_and_match_vlm_mode() {
+    let dir = PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").unwrap());
+    let guids = [
+        "gaudium_gdn_prep",
+        "gaudium_gdn_gate",
+        "gaudium_gdn_f32r",
+        "gaudium_gdn_post",
+        "gaudium_ple_gate",
+        "gaudium_ple_conv",
+        "gaudium_attn_prep",
+        "gaudium_qsa_prep",
+        "gaudium_qsa_score",
+        "gaudium_qsa_select",
+        "gaudium_qsa_gather",
+        "gaudium_qsa_sp_softmax",
+        "gaudium_qsa_sp_out",
+        "gaudium_attn_post_f32",
+        "gaudium_accept_t",
+    ];
+    for guid in guids {
+        let p = contract(guid, 16).unwrap();
+        let data = experts::object(&dir, p.file).unwrap();
+        let program = experts::checked(&data, p.file, p.spec).unwrap();
+        let h6 = !matches!(
+            guid,
+            "gaudium_gdn_f32r"
+                | "gaudium_qsa_score"
+                | "gaudium_qsa_select"
+                | "gaudium_qsa_gather"
+                | "gaudium_qsa_sp_softmax"
+                | "gaudium_accept_t"
+        );
+        assert_eq!(program.needs_h6(), h6, "{guid}");
+        assert_eq!(program.small_vlm(), h6, "{guid}");
     }
 }

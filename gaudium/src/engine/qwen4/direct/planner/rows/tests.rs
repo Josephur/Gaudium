@@ -502,3 +502,97 @@ fn a_narrow_owner_reserves_narrow_gather_planes() {
         assert!(plane.address() >= model.address() + eight.layout.gather_offset);
     }
 }
+
+#[test]
+fn prompt_buffers_keep_every_live_view_disjoint() {
+    let spec = spec_35b();
+    for ctx in [12_288, 266_240, 1_048_576] {
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, 128, ctx).unwrap();
+        for (a, b) in [
+            ("L3_kg", "L3_vg"),
+            ("L3_isc", "L3_iss"),
+            ("L3_kg", "L7_kg"),
+            ("L3_isc", "L7_isc"),
+            ("L9_R_out", "L10_R_out"),
+            ("L1_ple_emb", "L3_qsel"),
+        ] {
+            let x = p.activations[a];
+            let y = p.activations[b];
+            assert!(x.offset + x.bytes <= y.offset || y.offset + y.bytes <= x.offset, "{a} {b}");
+        }
+        for region in p.activations.values() {
+            assert!(region.offset.checked_add(region.bytes).unwrap() <= p.scratch_bytes);
+        }
+        assert!(p.scratch_bytes < p.gather_bytes);
+    }
+
+    // T = 256 uses 10 four-layer sections (3 GDN + 1 QSA layer per section), keeping
+    // live gather scratch bounded to one QSA layer at a time while preserving strict
+    // disjointness within each section and across section handoff residuals.
+    for ctx in [4096u64, 12_288, 36_864, 49_152] {
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, 256, ctx).unwrap();
+        assert_eq!(prompt_sections(256), 10);
+        for (a, b) in [
+            ("L3_kg", "L3_vg"),
+            ("L3_isc", "L3_iss"),
+            ("L3_R_out", "L4_R_out"),
+            ("L7_R_out", "L8_R_out"),
+            ("L35_R_out", "L36_R_out"),
+            ("L1_ple_emb", "L3_qsel"),
+            ("L3_kg", "L3_R_out"),
+        ] {
+            let x = p.activations[a];
+            let y = p.activations[b];
+            assert!(
+                x.offset + x.bytes <= y.offset || y.offset + y.bytes <= x.offset,
+                "T256 ctx={ctx}: {a} overlaps {b}"
+            );
+        }
+        for region in p.activations.values() {
+            assert!(region.offset.checked_add(region.bytes).unwrap() <= p.scratch_bytes);
+        }
+        assert!(p.scratch_bytes < p.gather_bytes);
+        assert!(
+            p.scratch_bytes < (3u64 << 30),
+            "T256 ctx={ctx}: 10-section scratch {} exceeded 3 GiB",
+            p.scratch_bytes
+        );
+    }
+}
+
+#[test]
+fn prompt_lifetimes_include_aliased_readers_and_host_access() {
+    use super::super::Block;
+    let spec = spec_35b();
+    let graph = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 128);
+    let mut nodes = graph.node_io_views();
+    let block = |members| Block { first: 0, last: 0, bytes: 256, members, offset: 0 };
+    let mut blocks = [
+        block(vec![("L3_kg", 0, 128), ("L23_vg", 128, 128)]),
+        block(vec![("L9_R_out", 0, 128)]),
+        block(vec![("L1_ple_emb", 0, 128)]),
+        block(vec![("logits", 0, 128)]),
+    ];
+    prompt_lifetimes(&nodes, &mut blocks, PROMPT_SECTIONS).unwrap();
+    assert_eq!(blocks.map(|b| (b.first, b.last)), [(0, 2), (0, 1), (0, 3), (0, 3)]);
+    let graph256 = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 256);
+    let nodes256 = graph256.node_io_views();
+    let mut blocks256 = [
+        block(vec![("L3_kg", 0, 128), ("L23_vg", 128, 128)]),
+        block(vec![("L3_R_out", 0, 128)]),
+        block(vec![("L1_ple_emb", 0, 128)]),
+        block(vec![("logits", 0, 128)]),
+    ];
+    prompt_lifetimes(&nodes256, &mut blocks256, prompt_sections(256)).unwrap();
+    assert_eq!(
+        blocks256.map(|b| (b.first, b.last)),
+        [(0, 5), (0, 1), (0, 9), (0, 9)]
+    );
+    assert!(prompt_lifetimes(&nodes, &mut [block(vec![("L2_unknown", 0, 128)])], PROMPT_SECTIONS).is_err());
+    let mut empty = [block(vec![])];
+    assert!(prompt_lifetimes(&nodes, &mut empty, PROMPT_SECTIONS).is_err());
+    assert!(prompt_lifetimes(&nodes, &mut [], 0).is_err());
+    assert!(prompt_lifetimes(&nodes, &mut [], 41).is_err());
+    nodes[0].name = "L40_invalid";
+    assert!(prompt_lifetimes(&nodes, &mut [], PROMPT_SECTIONS).is_err());
+}

@@ -7,6 +7,84 @@ use crate::{
     engine::{GenParams, GenReport},
 };
 
+mod lookup;
+use crate::engine::qwen4::KV_CHUNK;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Proposal {
+    Empty,
+    Drafter(Vec<i32>),
+    Lookup(lookup::LookupHit),
+    // Only constructed after a full draft pass, so the scores are current.
+    Competing(Vec<i32>, lookup::LookupHit),
+}
+
+use lookup::{StepOrigin, SuffixLookup};
+
+// TODO(rusty-bends-overhaul): every scheduled verify block begins at the
+// last committed anchor, fits inside KV_CHUNK, honors pinned k, and never
+// invokes confidence::choose on a context-only lookup proposal.
+fn prepare_step(
+    k: usize,
+    adaptive: bool,
+    pos: usize,
+    prompt_len: usize,
+    generated: &[i32],
+    proposal: Proposal,
+    choose_width: impl FnOnce() -> Result<usize>,
+) -> Result<(Vec<i32>, StepOrigin)> {
+    let max = width(k, pos);
+    let anchor = *generated.last().ok_or("no verified anchor")?;
+    if pos + 1 != prompt_len + generated.len() {
+        return Err("invalid DFlash2 anchor or cursor".into());
+    }
+    if max == 1 {
+        return Ok((vec![anchor], StepOrigin::Plain));
+    }
+    let use_hit = |hit: lookup::LookupHit| -> Result<_> {
+        let t = hit.tokens.len();
+        if t > max
+            || !matches!(t, 2 | 4 | 8)
+            || (!adaptive && t != max)
+            || pos + t > KV_CHUNK as usize
+            || hit.tokens.first() != Some(&anchor)
+            || hit
+                .tokens
+                .iter()
+                .any(|&id| !(0..VOCAB as i32).contains(&id))
+        {
+            return Err("invalid Direct lookup proposal".into());
+        }
+        Ok((hit.tokens, StepOrigin::Lookup(hit.meta)))
+    };
+    let (mut tokens, alternative) = match proposal {
+        Proposal::Lookup(hit) => return use_hit(hit),
+        Proposal::Drafter(tokens) => (tokens, None),
+        Proposal::Competing(tokens, hit) if adaptive => (tokens, Some(hit)),
+        _ => return Err("invalid DFlash2 anchor or cursor".into()),
+    };
+    let t = if adaptive { choose_width()? } else { max };
+    if t > max || !matches!(t, 1 | 2 | 4 | 8) {
+        return Err("invalid scheduled verify width".into());
+    }
+    if t == 1 {
+        return Ok((vec![anchor], StepOrigin::Plain));
+    }
+    if tokens.first() != Some(&anchor) || tokens.len() < t {
+        return Err("invalid DFlash2 anchor or cursor".into());
+    }
+    // A self-match may repeat a delimiter but change the value after it.
+    // Prefer the model unless the match can extend its chosen horizon.
+    if let Some(hit) = alternative.filter(|hit| hit.tokens.len() > t) {
+        return use_hit(hit);
+    }
+    tokens.truncate(t);
+    Ok((tokens, StepOrigin::Drafter))
+}
+
+fn width(k: usize, pos: usize) -> usize {
+    width_for_ctx(k, pos, KV_CHUNK as usize)
+}
+
 fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
     p.stop_on_eos && (spec.eos_token_ids.contains(&id) || p.extra_eos_ids.contains(&id))
 }
@@ -18,17 +96,7 @@ fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Res
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
-    // Two 8-row passes cost less than one 32-row pass on a short tail.
-    // A 32-row tile and one remaining pass also beat a padded 64-row
-    // tile. Beyond 40 rows that tail would take at least two passes.
-    // The smallest plan with a drafter context pass covers two rows.
-    let rows = match left {
-        1..=2 => 2,
-        3..=4 => 4,
-        5..=16 => 8,
-        17..=40 => 32,
-        _ => super::super::super::planner::RING as usize,
-    }.min(largest);
+    let rows = replay::prompt_width(left).min(largest);
     // After an image tile the cursor can be only 8-aligned, even on
     // engines supporting 64-row prefill. Never pad past the last chunk.
     let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
@@ -43,7 +111,7 @@ fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Res
 
 // The one-row replay form consumes the previous verify checkpoint even at
 // the final positions of a full context. Do not transition to the plain kernel.
-fn width(k: usize, pos: usize, limit: usize) -> usize {
+fn width_for_ctx(k: usize, pos: usize, limit: usize) -> usize {
     if pos.checked_add(k).is_some_and(|end| end < limit) {
         k + 1
     } else {
@@ -198,6 +266,10 @@ impl Resident<'_, '_> {
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
         let largest = s.pairs.last().ok_or("missing Direct replay plan")?.plan.rows as usize;
+        // Keep the release DFusion and vision proposal protocols independent
+        // of the 4K text suffix index. Both use the same target verifier.
+        let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
+            && fusion.is_none() && images.is_empty() && largest == 64;
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
@@ -213,7 +285,7 @@ impl Resident<'_, '_> {
                 } else {
                     k.to_string()
                 };
-                let source = if flash.is_some() { "dflash2" } else { "dfusion" };
+                let source = if use_lookup { "dflash2+lookup" } else if flash.is_some() { "dflash2" } else { "dfusion" };
                 format!("{source} K={widths} BF16 Direct-SCAL {mode}")
             },
             ..GenReport::default()
@@ -244,9 +316,48 @@ impl Resident<'_, '_> {
             return Err(PickRejected("Direct vision is disabled".into()).into());
         }
         let mut lane = self.draft.fresh(s)?;
-        let mut next = Vec::new();
+        let mut lookup =
+            use_lookup.then(|| SuffixLookup::new(host));
+        let single = cfg!(feature = "q4-direct-single") && adaptive && !host && use_lookup;
+        let mut pending_proposal = Proposal::Empty;
         let mut hits = vec![0u64; k];
         let mut attempts = vec![0u64; k];
+        let propose_next = |s: &mut Session<'_, '_>,
+                            lane: &Lane,
+                            r: &Reply,
+                            n: usize,
+                            prime: bool,
+                            anchor: i32,
+                            next_pos: usize,
+                            remaining: u64,
+                            lookup: &mut Option<SuffixLookup>|
+         -> Result<Proposal> {
+            let Some(draft) = flash else { return Ok(Proposal::Empty); };
+            if single && remaining == 1 {
+                // Only the target's next token can be emitted. There is no
+                // subsequent proposal that could read the draft KV.
+                return Ok(Proposal::Empty);
+            }
+            if let Some(index) = lookup {
+                if let Some(hit) =
+                    index.propose_block(anchor, next_pos, k, adaptive, remaining, |id| {
+                        eos(params, self.spec, id)
+                    })?
+                {
+                    if single && hit.meta.match_end + hit.tokens.len() > prompt.len() {
+                        let draft = draft.propose(s, lane, r, n, prime, false)?;
+                        return Ok(Proposal::Competing(draft, hit));
+                    }
+                    // Refresh the drafter KV from committed rows. A lookup hit
+                    // supplies its own width and never reads the stale scores.
+                    draft.propose(s, lane, r, n, prime, true)?;
+                    return Ok(Proposal::Lookup(hit));
+                }
+            }
+            Ok(Proposal::Drafter(
+                draft.propose(s, lane, r, n, prime, false)?,
+            ))
+        };
         while lane.pos < prompt.len() {
             if cancelled() {
                 report.stopped_by_cancel = true;
@@ -263,7 +374,8 @@ impl Resident<'_, '_> {
                 }
             }
             let last = lane.pos + n == prompt.len();
-            let mut r = s.step_with(&lane, &input, residual.as_deref())?;
+            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n))?;
+            if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
             if cancelled() || progress(committed)? {
@@ -276,16 +388,23 @@ impl Resident<'_, '_> {
                 r.tokens[n - 1]
             };
             r.replace(n - 1, anchor);
+            if last && !budget.is_exhausted() {
+                if let Some(index) = &mut lookup { index.push_committed(&[anchor])?; }
+            }
             if let Some(draft) = flash.filter(|_| k > 0
                 && (!last
                     || (budget.remaining() > 1
                         && !eos(params, self.spec, anchor)
-                        && width(k, committed, lane.limit) > 1
+                        && width_for_ctx(k, committed, lane.limit) > 1
                         && !cancelled())))
             {
-                next = draft.propose(s, &lane, &r, n, true, !last)?;
+                if !last {
+                    draft.propose(s, &lane, &r, n, true, true)?;
+                } else {
+                    pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
+                }
             }
-            lane.advance(&input, n)?;
+            lane.advance(&input, n, committed_gdn)?;
             if last && !budget.is_exhausted() {
                 // TODO(rusty-bends-overhaul): a successful host ROW needs one
                 // matching BLOCK before DONE, even if shutdown intervenes.
@@ -320,11 +439,22 @@ impl Resident<'_, '_> {
         }
         let prepare = |s: &mut Session<'_, '_>,
                        lane: &Lane,
-                       next: &mut Vec<i32>,
+                       proposal: Proposal,
                        report: &GenReport,
                        remaining: u64|
-         -> Result<()> {
-            let max = width(k, lane.pos, lane.limit);
+         -> Result<(Vec<i32>, StepOrigin)> {
+            if use_lookup {
+                return prepare_step(if single && remaining == 1 { 0 } else { k }, adaptive, lane.pos,
+                    prompt.len(), &report.generated_tokens, proposal,
+                    || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?));
+            }
+            let mut inputs = match proposal {
+                Proposal::Empty => Vec::new(),
+                Proposal::Drafter(v) => v,
+                _ => return Err("unexpected lookup outside 4K text replay".into()),
+            };
+            let next = &mut inputs;
+            let max = width_for_ctx(k, lane.pos, lane.limit);
             let mut t = if adaptive && max > 1 {
                 flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?
             } else {
@@ -370,8 +500,11 @@ impl Resident<'_, '_> {
             {
                 return Err("invalid Direct proposal, anchor or cursor".into());
             }
-            Ok(())
+            Ok((inputs, StepOrigin::Plain))
         };
+        let mut next = Vec::new();
+        let mut active_origin = StepOrigin::Plain;
+
         let mut ready = None;
         while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
             if cancelled() {
@@ -381,11 +514,19 @@ impl Resident<'_, '_> {
             let mut r = match ready.take() {
                 Some(verified) => verified,
                 None => {
-                    prepare(s, &lane, &mut next, &report, budget.remaining())?;
+                    let (inputs, origin) = prepare(
+                        s,
+                        &lane,
+                        std::mem::replace(&mut pending_proposal, Proposal::Empty),
+                        &report,
+                        budget.remaining(),
+                    )?;
+                    next = inputs;
+                    active_origin = origin;
                     if let Some(host) = remote.filter(|_| next.len() > 1) {
                         host.preview(&next.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
                     }
-                    s.step(&lane, &next)?
+                    s.step(&mut lane, &next)?
                 }
             };
             let block = next.as_slice();
@@ -420,6 +561,10 @@ impl Resident<'_, '_> {
             }
             let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
             let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
+            if let Some(index) = &mut lookup {
+                index.observe_step(active_origin, t, n, last)?;
+                index.push_committed(ids)?;
+            }
             let drafted = (t - 1) as u64;
             if let Some(tap) = fusion.filter(|_| remote.is_none()) {
                 if flash.is_some() {
@@ -437,21 +582,37 @@ impl Resident<'_, '_> {
                 None
             };
             s.live.step(n as u64, drafted, (n - 1) as u64);
-            let advance = |s: &mut Session<'_, '_>, lane: &mut Lane| -> Result<Vec<i32>> {
-                let proposed = if let Some(draft) = flash.filter(|_| width(k, lane.pos + n, lane.limit) > 1) {
-                    draft.propose(s, lane, &r, n, false, false)?
+            let advance = |s: &mut Session<'_, '_>,
+                           lane: &mut Lane,
+                           lookup: &mut Option<SuffixLookup>|
+             -> Result<Proposal> {
+                let next_pos = lane.pos + n;
+                let proposed = if width_for_ctx(k, next_pos, lane.limit) > 1 {
+                    let anchor = *report.generated_tokens.last().ok_or("no verified anchor")?;
+                    propose_next(
+                        s,
+                        lane,
+                        &r,
+                        n,
+                        false,
+                        anchor,
+                        next_pos,
+                        budget.remaining(),
+                        lookup,
+                    )?
                 } else {
-                    Vec::new()
+                    Proposal::Empty
                 };
-                lane.advance(block, n)?;
+                lane.advance(block, n, false)?;
                 Ok(proposed)
             };
             if let Some(pending) = work {
                 let host = remote.ok_or("missing readout owner")?;
                 let computed =
                     host.while_delivering(pending, ids, drafted, insight, |preview| {
-                        let mut inputs = advance(s, &mut lane)?;
-                        prepare(s, &lane, &mut inputs, &report, budget.remaining())?;
+                        let proposal = advance(s, &mut lane, &mut lookup)?;
+                        let (inputs, origin) =
+                            prepare(s, &lane, proposal, &report, budget.remaining())?;
                         if inputs.len() > 1 {
                             // A dropped receiver means the parent stopped.
                             if preview
@@ -461,14 +622,15 @@ impl Resident<'_, '_> {
                                 return Ok(None);
                             }
                         }
-                        let verified = s.step(&lane, &inputs)?;
-                        Ok(Some((inputs, verified)))
+                        let verified = s.step(&mut lane, &inputs)?;
+                        Ok(Some((inputs, verified, origin)))
                     })?;
-                let Some((inputs, verified)) = computed.flatten() else {
+                let Some((inputs, verified, origin)) = computed.flatten() else {
                     report.stopped_by_cancel = true;
                     break;
                 };
                 next = inputs;
+                active_origin = origin;
                 ready = Some(verified);
             } else {
                 if let Some(host) = remote {
@@ -481,7 +643,7 @@ impl Resident<'_, '_> {
                     report.stopped_by_cancel = true;
                     break;
                 }
-                next = advance(s, &mut lane)?;
+                pending_proposal = advance(s, &mut lane, &mut lookup)?;
             }
         }
         let steps = report.launches as f64;
@@ -626,13 +788,13 @@ mod tests {
                 assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
                 assert!(tile.len() <= 8);
                 for k in [1, 3, 7] {
-                    let t = width(k, limit - count, limit);
+                    let t = width_for_ctx(k, limit - count, limit);
                     assert_eq!(t, if count > k { k + 1 } else { 1 });
                 }
             }
             assert!(prompt_block(&ids, 0, limit-1, 8).is_err());
         }
-        assert_eq!(width(usize::MAX, 1, 4096), 1);
+        assert_eq!(width_for_ctx(usize::MAX, 1, 4096), 1);
     }
 
     #[test]
@@ -666,10 +828,13 @@ mod tests {
         assert!(prompt_block(&[0; 4097], 0, 4096, 64).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
-                let w = width(k, p, 4096);
+                let w = width_for_ctx(k, p, 4096);
                 assert!(p + w <= 4096);
                 assert_eq!(w, if p + k >= 4096 { 1 } else { 1 + k });
             }
         }
     }
 }
+
+#[cfg(test)]
+mod lookup_tests;
