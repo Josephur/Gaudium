@@ -57,6 +57,7 @@ use crate::engine::direct_batch_pick::Control;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
+        park_tier::ParkReport,
         prefix_cache::PrefixStats,
         spec::{SpecConfig, SpecMethod},
     },
@@ -120,7 +121,7 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERB");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERC");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -330,6 +331,10 @@ impl Link {
         self.send_u64(report.draft_accepted)?;
         self.send_u64(report.reused_tokens)?;
         self.send_u64(report.prefix_common)?;
+        self.tag(u8::from(report.park.is_some()))?;
+        for v in report.park.iter().flat_map(ParkReport::words) {
+            self.send_u64(v)?;
+        }
         let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
         self.send_u64(rows as u64)?;
         for &rate in &report.accept_per_pos[..rows] {
@@ -368,6 +373,13 @@ impl Link {
             || report.prefix_common > report.prompt_tokens as u64
         {
             return Err(bad("worker prompt reuse out of range"));
+        }
+        if self.code()? != 0 {
+            let mut words = [0; 11];
+            for v in &mut words {
+                *v = self.recv_u64()?;
+            }
+            report.park = Some(ParkReport::of_words(words));
         }
         let rows = self.recv_u64()? as usize;
         if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
@@ -432,6 +444,7 @@ pub(crate) fn start_with_grant(
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
+    let park = super::engine::park_for(cfg, nic.is_some())?;
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
         super::engine::plan_report_for(
             drafter,
@@ -439,6 +452,7 @@ pub(crate) fn start_with_grant(
             plan.as_ref(),
             super::engine::vision_tower(cfg)?.as_ref(),
             super::prompt::slots(cfg),
+            park.as_ref(),
             cfg.max_ctx.min(u64::from(super::MAX_CTX)) as u32,
         )?;
     if !mem_report.matches_plan(planned_total) {
@@ -494,6 +508,8 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(cfg.vision_max_tokens)?;
         proxy.link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
         proxy.link.send_u64(cfg.prefix_slots)?;
+        proxy.link.send_u64(park.map_or(0, |p| p.slots))?;
+        proxy.link.send_u64(park.map_or(0, |p| p.slot_rows()))?;
         proxy.link.tag(mode.code())?;
         proxy.link.send_u64(u64::from(drafter == Drafter::Fp8))?;
         match &draft_dir {
@@ -906,6 +922,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             _ => return Err(bad("unknown Muse Glimmer Direct vision device")),
         };
         let prefix_slots = link.recv_u64()?;
+        let park = (link.recv_u64()?, link.recv_u64()?);
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_fp8 = match link.recv_u64()? {
@@ -928,6 +945,8 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.vision_max_tokens = tokens;
         cfg.vision_device = device;
         cfg.prefix_slots = prefix_slots;
+        // (what the parent planned and admitted: nothing else is parked here)
+        cfg.park_told = Some(park);
         cfg.step.draft_fp8 = Some(draft_fp8);
         cfg.spec = match (mode, draft_dir.is_empty()) {
             (Mode::Plain, true) => None,

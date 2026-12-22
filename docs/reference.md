@@ -446,7 +446,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         and everything else and takes what is left, down to nothing
                         (the start log says how many slots a load got). More than 0, at
                         most 64. Needs prefix reuse (--prefix-cache); off for an engine
-                        with several lanes (see docs/prefix-park.md)
+                        with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8
+                        graph engine and on Muse Glimmer Direct (whole 16,384-row
+                        chunks, copied by eDMA programs prepared at load); the other
+                        Direct engines do not park yet (see docs/prefix-park.md)
   --prefix-park-rows <N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576). A longer prompt is parked up to its last kept
@@ -457,6 +460,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         network DMA engines, several times faster; experimental, used
                         only with --no-comm-layer and after trial copies at load were
                         read back right, else the load says why and copies by d2d;
+                        Muse Glimmer Direct always copies by its own eDMA programs;
                         needs --prefix-park-gb
 
 Serve options:

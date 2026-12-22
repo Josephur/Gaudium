@@ -451,7 +451,10 @@ fn print_usage() {
          \x20                       and everything else and takes what is left, down to nothing\n\
          \x20                       (the start log says how many slots a load got). More than 0, at\n\
          \x20                       most 64. Needs prefix reuse (--prefix-cache); off for an engine\n\
-         \x20                       with several lanes (see docs/prefix-park.md)\n\
+         \x20                       with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8\n\
+         \x20                       graph engine and on Muse Glimmer Direct (whole 16,384-row\n\
+         \x20                       chunks, copied by eDMA programs prepared at load); the other\n\
+         \x20                       Direct engines do not park yet (see docs/prefix-park.md)\n\
          \x20 --prefix-park-rows <N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
          \x20                       to 1048576). A longer prompt is parked up to its last kept\n\
@@ -462,6 +465,7 @@ fn print_usage() {
          \x20                       network DMA engines, several times faster; experimental, used\n\
          \x20                       only with --no-comm-layer and after trial copies at load were\n\
          \x20                       read back right, else the load says why and copies by d2d;\n\
+         \x20                       Muse Glimmer Direct always copies by its own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
          \n\
          Serve options:\n\
