@@ -1,19 +1,29 @@
-//! Load-time transfers every Direct family shares: checkpoint bytes into a resident buffer, and
-//! spans zeroed on the card with eDMA copies of a zero tile in SRAM.
+//! Loading helpers every Direct family uses: the verified H6 tables, weight uploads that stream
+//! from a mapped checkpoint, and zeroing device state with eDMA copies of an SRAM zero tile.
+
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
     runtime::dag::{DagSession, ResidentBuffer},
-    tpc::Element,
+    tpc::{Coefficients, Element, H6_VERSION},
 };
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Bytes of one host-to-device copy.
+/// Bytes of one host-to-device upload.
 pub(crate) const UPLOAD_CHUNK: usize = 16 << 20;
 
-/// Copy `src` into `dst`, a span of `hbm` whose first byte is at `base`. A checkpoint mapped from
-/// a file is read in parallel into aligned staging first.
+/// The H6 tables at `path`, verified against the version this SDK runs.
+pub(crate) fn load_h6(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read H6 {}: {e}", path.display()))?;
+    let _ = Coefficients::verify(H6_VERSION, &bytes)
+        .map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+/// Upload `src` to `dst`, a span of `hbm` (whose arena starts at `base`), streaming from the
+/// checkpoint file when `src` is a cold mapping of one.
 pub(crate) fn upload_chunked(
     session: &mut DagSession,
     hbm: ResidentBuffer,

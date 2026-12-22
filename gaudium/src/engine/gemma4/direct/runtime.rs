@@ -7,7 +7,7 @@ use super::kernels::{Kernels, KERNELS};
 use super::plan::{self, Layout, Mat, CHUNK, STEP_ROWS, TILE};
 use super::program::{segments, Emit, Prog};
 use crate::engine::direct_abi::TableTexts;
-use crate::engine::direct_load::{upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
@@ -18,9 +18,8 @@ use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
-    tpc::{Coefficients, H6_BYTES, H6_VERSION},
+    tpc::{Coefficients, H6_VERSION},
 };
-use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
@@ -56,16 +55,6 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::
         plan::check_fit(&l, card)?;
     }
     Ok((l, r, total))
-}
-
-fn read_h6(path: &Path) -> Result<Vec<u8>> {
-    let mut h = vec![];
-    std::fs::File::open(path)
-        .map_err(|e| format!("read H6 {}: {e}", path.display()))?
-        .take(H6_BYTES as u64 + 1)
-        .read_to_end(&mut h)?;
-    Coefficients::verify(H6_VERSION, &h).map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
-    Ok(h)
 }
 
 /// A prompt tile's program for one layer: whole, or a global layer's front end and tail around
@@ -309,7 +298,7 @@ impl Resident {
     /// Opens the session, uploads the weights and prepares every program. `live` reports the
     /// load; the caller already holds the card's grant.
     pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, live: &LiveReporter, lease: &Lease) -> Result<Self> {
-        let h6_bytes = read_h6(h6)?;
+        let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;

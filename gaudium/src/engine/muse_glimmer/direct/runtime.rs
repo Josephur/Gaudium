@@ -35,9 +35,9 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
-use std::path::Path;
-pub(super) use crate::engine::direct_load::{upload_chunked, zero_spans, ZERO_TILE};
+pub(super) use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::direct_load::UPLOAD_CHUNK;
+use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
 const MG_GRID: PageGrid = PageGrid {
@@ -136,13 +136,6 @@ pub(super) fn build_rope_tables_len(max_ctx: u32) -> (Vec<u8>, Vec<u8>) {
         }
     }
     (cos_bytes, sin_bytes)
-}
-
-pub(super) fn load_h6(path: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read H6 {}: {e}", path.display()))?;
-    let _ = Coefficients::verify(H6_VERSION, &bytes)
-        .map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
-    Ok(bytes)
 }
 
 pub(super) fn upload_padded_vocab(

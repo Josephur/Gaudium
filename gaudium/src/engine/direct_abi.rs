@@ -544,8 +544,7 @@ impl TableKernels<'_> {
         self.launch_tensors(b, kernel, &tensors, scalars, space)
     }
 
-    /// Bind one launch over views the caller built, strided ones included. The kernel's
-    /// contract still checks every view, and the launch checks each against its buffer.
+    /// [`Self::launch`] with the kernel's tensors already built.
     pub(crate) fn launch_tensors(
         &self,
         b: &DagBinder<'_>,
