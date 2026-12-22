@@ -95,7 +95,8 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         };
         // the compile phase of `Qwen3Engine::load`, in its order
         one(build_head_t1_graph(&spec))?;
-        for nch in 1..=max_chunks {
+        let chunk_counts = crate::core::chunks::recipe_chunk_counts(max_chunks);
+        for &nch in &chunk_counts {
             one(build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes))?;
         }
         if prefill_tile > 1 {
@@ -117,7 +118,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         }
         // the attention prefill recipe of every later chunk count (first use is inside a request)
         if prefill_tile > 1 {
-            for nch in 2..=max_chunks {
+            for &nch in &chunk_counts[1..] {
                 one(build_prefill_attn_layer_graph(
                     &spec,
                     prefill_tile,
@@ -181,9 +182,18 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             true,
         )?;
         for &nch in spec_chunks {
-            if nch == 0 || nch > max_chunks {
+            if !chunk_counts.contains(&nch) {
                 return Err(format!(
-                    "--build-cache-chunks {nch}: this context has 1..={max_chunks} chunks"
+                    "--build-cache-chunks {nch}: this context has recipes for 1..={max_chunks} chunks{}",
+                    if chunk_counts.len() as u64 == max_chunks {
+                        String::new()
+                    } else {
+                        format!(
+                            " (every count up to {}, then {:?})",
+                            crate::core::chunks::FINE_CHUNKS,
+                            &chunk_counts[crate::core::chunks::FINE_CHUNKS as usize..]
+                        )
+                    }
                 ));
             }
         }
@@ -232,7 +242,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
                 // with the image forms when the load plans a vision tower
                 let image = cfg.vision_plan_patches() > 0;
-                for nch in 1..=max_chunks {
+                for &nch in &chunk_counts {
                     for gb in rt.lazy_drafter_graphs(&spec, prefill_tile, nch, image) {
                         one(gb)?;
                     }
@@ -282,8 +292,9 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             let has_rope = build_decode_step_graph(&spec, max_ctx, 1, &elf_hashes)
                 .find_persistent_tensor("rope_c")
                 .is_some();
+            let two_forms = crate::engine::rope::RopePlan::new(&spec.rope_facts(), cfg.rope_scaling)?.two_forms(max_ctx);
             let per_lane_rope =
-                crate::engine::qwen3::use_per_lane_rope(n_lanes, has_vision, has_rope);
+                crate::engine::qwen3::use_per_lane_rope(n_lanes, has_vision || two_forms, has_rope);
             let (family, lane_sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),

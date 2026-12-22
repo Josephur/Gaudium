@@ -27,6 +27,7 @@ use std::time::Instant;
 use crate::core::budget::SequenceBudget;
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3_traffic;
+use crate::engine::rope;
 use crate::kernels::KernelEnv;
 use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -59,6 +60,13 @@ mod vision_hooks;
 /// KV cache chunk length (matches `CHUNK = 4096` in `attn_prep_gaudi2.c`).
 pub const KV_CHUNK: u64 = 4096;
 
+/// The chunk count of the recipe a step takes that reaches `rows` cache rows, in a context of
+/// `max_chunks` chunks: the chunks the rows need, past 64 of them rounded up to a count the
+/// context has recipes for (`core::chunks`).
+pub(crate) fn chunks_for(rows: u64, max_chunks: u64) -> u64 {
+    crate::core::chunks::recipe_chunks(rows.div_ceil(KV_CHUNK), max_chunks)
+}
+
 /// The two Direct layouts have different pinned tensor and draft-cache shapes.
 /// Keep this admission check available to server preflight on every platform.
 pub(crate) const DIRECT_LONG_CTX: u64 = 262_144;
@@ -90,7 +98,7 @@ pub(crate) fn q3_tile_at(
 ) -> (u64, u64, u64) {
     let (rows, t) =
         crate::engine::prefill_shapes::ladder_tile(left, tile, max_ctx.saturating_sub(pos), pad);
-    (rows, t, (pos + t).div_ceil(KV_CHUNK).clamp(1, max_chunks))
+    (rows, t, chunks_for(pos + t, max_chunks))
 }
 
 /// Whether a load's prefill pads its last tiles up the ladder: not under calibration (whose
@@ -284,6 +292,8 @@ pub struct Qwen3Config {
     pub cache_ram_asked: bool,
     /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
     pub kv_dtype: crate::verified::KvDtype,
+    /// Positions past the model's own context (`--rope-scaling`).
+    pub rope_scaling: rope::RopeScaling,
     /// [kv8] The K/V calibration an FP8 load builds its scale tables from (`--kv-scales`);
     /// `None`: `<model_dir>-gaudium-pc/kv_scales.txt`.
     pub kv_scales: Option<PathBuf>,
@@ -354,6 +364,7 @@ impl Qwen3Config {
             host_cache: None,
             cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            rope_scaling: rope::RopeScaling::Auto,
             kv_scales: None,
             kv_calibrate: false,
 
@@ -2406,7 +2417,7 @@ pub struct Qwen3Engine {
 
     // Recipes (must drop before `dev`)
     head_t1: CompiledRecipe,
-    step_recipes: HashMap<u64, CompiledRecipe>, // keyed by nch (1..=max_chunks)
+    step_recipes: HashMap<u64, CompiledRecipe>, // keyed by nch (`core::chunks::recipe_chunk_counts`)
     embed_recipes: HashMap<u64, CompiledRecipe>,
     attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe>, // (T, nch)
     lin_layer_recipes: HashMap<u64, CompiledRecipe>,         // T
@@ -2420,6 +2431,9 @@ pub struct Qwen3Engine {
 
     // Reusable pinned host staging buffers (must drop before `dev`)
     stage_io: PinnedBuf, // small scalar + logits D2H/H2D
+    /// What the rows of the trunk's position tables hold, and the memory they are rewritten
+    /// through (must drop before `dev`).
+    rope: rope::RopeTables,
     /// Host ring of the log-probability readout (allocated at load, sized for the widest launch).
     lp_ring: lp_rt::LpRing,
 
@@ -2536,13 +2550,14 @@ impl Drop for Qwen3Engine {
 /// Minimum lane count before multi-lane vision engines allocate private decoder M-RoPE tables.
 pub(super) const PER_LANE_ROPE_MIN_LANES: u64 = 2;
 
-/// Whether a load with `n_lanes`, `has_vision`, and `has_rope` allocates private per-lane RoPE
-/// tables via the verified `ln_use_per_lane_rope` gate.
-pub(super) fn use_per_lane_rope(n_lanes: usize, has_vision: bool, has_rope: bool) -> bool {
+/// Whether a load with `n_lanes` and `has_rope` allocates private per-lane RoPE tables via the
+/// verified `ln_use_per_lane_rope` gate. `rows_change`: requests rewrite rows (pictures, or two
+/// forms of positions side by side).
+pub(super) fn use_per_lane_rope(n_lanes: usize, rows_change: bool, has_rope: bool) -> bool {
     crate::verified::ln_use_per_lane_rope(
         n_lanes as u64,
         PER_LANE_ROPE_MIN_LANES,
-        has_vision,
+        rows_change,
         has_rope,
     )
 }
@@ -2640,6 +2655,8 @@ impl Qwen3Engine {
         }
         let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let max_chunks = max_ctx / KV_CHUNK;
+        let rope_plan = rope::RopePlan::new(&spec.rope_facts(), cfg.rope_scaling)?;
+        rope_plan.check_ctx(max_ctx, KV_CHUNK)?;
         let pf_opts = prefill::PrefillOpts::from_config(cfg)?;
         // [moe] the routed-expert slot cache (`--moe-cache-mb`) or mixed-precision AutoRound plan,
         // before any graph is built
@@ -2678,7 +2695,7 @@ impl Qwen3Engine {
         let elf_hashes = kenv.fingerprint_hashes(&required_elfs)?;
         // [prefill] the tile forms of this model; `prefill_tile` is the widest candidate until
         // the HBM plan below settles the width
-        let mut pf = prefill::TileRt::new(pf_opts, &spec, &kenv, &elf_hashes)?;
+        let mut pf = prefill::TileRt::new(pf_opts, &spec, max_ctx, &kenv, &elf_hashes)?;
         let prefill_tile = pf.tile();
         let super_tile = prefill_tile; // [moe hook] the tile the super-tile buffers are sized for
 
@@ -2774,7 +2791,10 @@ impl Qwen3Engine {
         // Eager plain decode-step chunks: decided by the verified core (`step_chunk_eager`),
         // which guarantees chunk 1, `max_chunks` (exact HBM layout and max workspace), and all
         // chunks when `plan_only` is set; intermediate chunks load lazily on first use.
-        let step_eager: Vec<u64> = (1..=max_chunks)
+        let chunk_counts = crate::core::chunks::recipe_chunk_counts(max_chunks);
+        let step_eager: Vec<u64> = chunk_counts
+            .iter()
+            .copied()
             .filter(|&nch| {
                 crate::verified::step_chunk_eager(nch, max_chunks, plan_only, cfg.spec.is_none())
             })
@@ -2865,7 +2885,9 @@ impl Qwen3Engine {
         max_ws = max_ws.max(moe_rx.max_ws());
         // Sampled recipe families (separate from the greedy ones above, which stay as they are).
         // Decided by the same verified `step_chunk_eager` rule.
-        let samp_eager: Vec<u64> = (1..=max_chunks)
+        let samp_eager: Vec<u64> = chunk_counts
+            .iter()
+            .copied()
             .filter(|&nch| {
                 crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none())
             })
@@ -2886,7 +2908,7 @@ impl Qwen3Engine {
             if plan_only {
                 // The resident load only needs the sizing recipes in memory. Compile the
                 // remaining sampled steps for disk and release each handle here.
-                for nch in (1..=max_chunks).filter(|nch| !samp_eager.contains(nch)) {
+                for &nch in chunk_counts.iter().filter(|nch| !samp_eager.contains(nch)) {
                     s.step_graph(&spec, max_ctx, nch)
                         .compile(Arc::clone(&api), &cache, &driver_version)
                         .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
@@ -2935,7 +2957,7 @@ impl Qwen3Engine {
             bound_head.merge(sd.bound_head());
             max_ws = max_ws.max(sd.max_ws());
             if plan_only {
-                for nch in (1..=max_chunks).filter(|&nch| sd.needs_draft_graph(nch)) {
+                for &nch in chunk_counts.iter().filter(|&&nch| sd.needs_draft_graph(nch)) {
                     sd.draft_graph(&spec, nch).unwrap()
                         .compile(Arc::clone(&api), &cache, &driver_version)
                         .map_err(|e| format!("compile drafter first block C={nch}: {e}"))?;
@@ -2962,7 +2984,7 @@ impl Qwen3Engine {
         }
         let rope_table_bytes = weight_specs.get("rope_c").copied().unwrap_or(0);
         let per_lane_rope =
-            use_per_lane_rope(n_lanes, vision.is_some(), rope_table_bytes > 0);
+            use_per_lane_rope(n_lanes, vision.is_some() || rope_plan.two_forms(max_ctx), rope_table_bytes > 0);
 
         if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
             return Err(
@@ -3283,7 +3305,9 @@ impl Qwen3Engine {
             if let Some(sd) = specdec.as_ref() {
                 let image = cfg.vision_plan_patches() > 0;
                 let mut all = tile_keys.clone();
-                all.extend((1..=max_chunks).map(|c| (prefill_tile, c)));
+                all.extend(
+                    crate::core::chunks::recipe_chunk_counts(max_chunks).into_iter().map(|c| (prefill_tile, c)),
+                );
                 let mut n_ctx = 0u64;
                 for &(t, nch) in &all {
                     for gb in sd.prefill_ctx_graphs(&spec, prefill_tile, t, nch, image) {
@@ -3882,6 +3906,7 @@ impl Qwen3Engine {
         let mut packer = WeightPacker::new(&store, &spec);
         packer.ext = Some(&ext_packer);
         packer.kv8 = kv8_cal.as_ref(); // [kv8] the layers' scale tables
+        packer.rope_gain = rope_plan.gain(max_ctx);
 
         // [moe] the slot cache: host store and books (its copies start after the upload)
         let mut moe_slots = match moe_plan {
@@ -3899,7 +3924,8 @@ impl Qwen3Engine {
             .map_err(|e| format!("alloc pinned upload stage: {e}"))?;
 
         let t_rope = Instant::now();
-        let (rope_c_bytes, rope_s_bytes) = packer.build_rope_tables(max_ctx as usize);
+        let (rope_c_bytes, rope_s_bytes) =
+            crate::engine::packer::rope_tables(rope_plan.rope(rope::Positions::Native), max_ctx as usize);
         let rope_build_s = t_rope.elapsed().as_secs_f64();
         if let Some(&addr) = weights_addr.get("rope_c") {
             dev.upload_h2d_chunked(&rope_c_bytes, addr, &mut stage_upload)
@@ -3912,11 +3938,12 @@ impl Qwen3Engine {
 
         let mut uploaded_bytes = (rope_c_bytes.len() + rope_s_bytes.len()) as u64;
         if per_lane_rope {
-            for b in &other_lanes {
+            for b in &mut other_lanes {
                 dev.upload_h2d_chunked(&rope_c_bytes, b.rope_c, &mut stage_upload)
                     .map_err(|e| format!("upload lane rope_c: {e}"))?;
                 dev.upload_h2d_chunked(&rope_s_bytes, b.rope_s, &mut stage_upload)
                     .map_err(|e| format!("upload lane rope_s: {e}"))?;
+                b.rope_rows = rope::RopeRows::loaded(max_ctx);
                 uploaded_bytes += (rope_c_bytes.len() + rope_s_bytes.len()) as u64;
             }
         }
@@ -4170,6 +4197,7 @@ impl Qwen3Engine {
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
+        let rope = rope::RopeTables::new(&dev, rope_plan, max_ctx, vision.is_some())?;
         // the readout ring: every launch of this engine fits a slot (one row without a drafter)
         let lp_ring = lp_rt::LpRing::alloc(
             &dev,
@@ -4355,6 +4383,7 @@ impl Qwen3Engine {
             moe_rx,
             moe_slots,
             stage_io,
+            rope,
             lp_ring,
             weights_addr,
             kv_addr,
@@ -4531,6 +4560,7 @@ impl Qwen3Engine {
         self.dev.mark_undrained();
         self.lp_ring.leak_for_device_teardown();
         self.stage_io.leak_for_device_teardown();
+        self.rope.preserve_for_teardown();
         if let Some(rt) = self.moe_slots.as_mut() {
             rt.preserve_for_teardown();
         }
@@ -4640,7 +4670,8 @@ impl Qwen3Engine {
     pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         use super::DecodeRecipe::*;
         let mut jobs = Vec::new();
-        for nch in 1..=self.max_chunks {
+        let counts = crate::core::chunks::recipe_chunk_counts(self.max_chunks);
+        for &nch in &counts {
             if !self.step_recipes.contains_key(&nch) {
                 jobs.push(Plain(nch));
             }
@@ -4650,7 +4681,7 @@ impl Qwen3Engine {
         }
         if let Some(rt) = &self.specdec {
             jobs.extend(rt.deferred_steps(self.max_chunks));
-            jobs.extend((1..=self.max_chunks).filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
+            jobs.extend(counts.iter().copied().filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
         }
         if let Some(rt) = &self.lanes {
             jobs.extend(rt.deferred_steps(self.max_chunks));
@@ -5062,9 +5093,10 @@ impl Qwen3Engine {
             params.temperature,
         )?;
 
-        let mut budget =
-            SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
-                .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
+        let mut budget = self
+            .rope
+            .admit(prompt_ids.len() as u64, params.max_new)
+            .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
 
         let mut eos_ids = self.spec.eos_token_ids.clone();
         for &id in &params.extra_eos_ids {
@@ -5324,10 +5356,10 @@ impl Qwen3Engine {
         };
         // Prefix reuse: where this prefill starts and which kept positions it reads and writes
         // (`engine/prefix_cache.rs`); a cold plan launches exactly what the engine always did.
-        self.prefix_images = vis_prepared
-            .as_ref()
-            .map(|(images, layout)| prefix_cache::image_ids(images, layout))
-            .unwrap_or_default();
+        self.prefix_images = rope::positions_id(self.rope.form).into_iter().collect();
+        if let Some((images, layout)) = vis_prepared.as_ref() {
+            self.prefix_images.extend(prefix_cache::image_ids(images, layout));
+        }
         let reuse_wanted = params.cache_prompt
             && self.calib.is_none()
             && !self.pf.opts.profile
@@ -6198,9 +6230,7 @@ impl Qwen3Engine {
                 break;
             }
             let cursor_val = (prompt_ids.len() + decode_steps) as u64;
-            let nch = (cursor_val + 1)
-                .div_ceil(KV_CHUNK)
-                .clamp(1, self.max_chunks) as usize;
+            let nch = chunks_for(cursor_val + 1, self.max_chunks) as usize;
             prof_rt::before_launch(self, decode_steps as u64, 0)?;
 
             self.write_step_inputs(cur_tok, cursor_val as i32)?;
@@ -7020,7 +7050,7 @@ fn hbm_plan_report_with(
     if prefill_tile < prefill::TILE_MAX {
         pf_opts.tile = prefill_tile.max(1);
     }
-    let mut pf = prefill::TileRt::for_plan(pf_opts, spec);
+    let mut pf = prefill::TileRt::for_plan(pf_opts, spec, max_ctx);
     let prefill_tile = pf.tile();
     pf.set_wave_taps(if spec.is_moe() { None } else { Some(0) });
 
@@ -7032,8 +7062,9 @@ fn hbm_plan_report_with(
         (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
     let rope_table_bytes = base_specs.weight_specs.get("rope_c").copied().unwrap_or(0);
+    let two_forms = rope::RopePlan::new(&spec.rope_facts(), rope::RopeScaling::Auto)?.two_forms(max_ctx);
     let per_lane_rope =
-        use_per_lane_rope(n_lanes, vision.is_some(), rope_table_bytes > 0);
+        use_per_lane_rope(n_lanes, vision.is_some() || two_forms, rope_table_bytes > 0);
     let lane_plan = (n_lanes > 1).then(|| {
         lanes_rt::LanePlan::host_plan(
             n_lanes,
@@ -7239,7 +7270,8 @@ mod tests {
             let tails = q3_tail_widths(&keys, tile, true);
             // `settle`: the full tile at every chunk count; the load: each tail at chunk 1; the
             // plan-only pass: the tails' later chunk counts; the routed experts at each width
-            let mut attn: BTreeSet<(u64, u64)> = (1..=max_chunks).map(|c| (tile, c)).collect();
+            let mut attn: BTreeSet<(u64, u64)> =
+                crate::core::chunks::recipe_chunk_counts(max_chunks).into_iter().map(|c| (tile, c)).collect();
             attn.extend(tails.iter().map(|&t| (t, 1)));
             attn.extend(q3_later_attn_keys(&keys, tile, max_chunks, true, &tails));
             let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).collect();

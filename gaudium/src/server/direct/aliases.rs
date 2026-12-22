@@ -304,6 +304,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
@@ -369,6 +370,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {

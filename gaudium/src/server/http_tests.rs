@@ -417,6 +417,7 @@ fn harness_with(
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train: None,
+            n_ctx_max: None,
             audio: None,
             lanes: 1,
             text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -1256,6 +1257,7 @@ fn model_harness_edit(
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -1413,6 +1415,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             VisionServe::new(vs, max_patches, max_tokens, MediaLimits::default()).unwrap(),
         ),
         n_ctx_train: None,
+        n_ctx_max: None,
         audio,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -3836,7 +3839,7 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         let budget = super::ctx_budget::CtxBudget::of(&cfg, id);
         assert_eq!((budget.total, budget.slots), (524_288, lanes), "{id}");
         let served = served_max_ctx(&cfg, id, mdir);
-        assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir), "{id}: admission and the advertised context");
+        assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir, crate::engine::rope::RopeScaling::Auto), "{id}: admission and the advertised context");
         let (engine, _) = engine_config_of(&cfg, id, mdir, served);
         assert_eq!(engine.max_ctx, served, "{id}: the memory plan");
         if !id.starts_with("direct") {
@@ -4409,6 +4412,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: n,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -4803,6 +4807,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -4932,6 +4937,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -5611,6 +5617,7 @@ fn two_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -6534,6 +6541,7 @@ fn three_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -8637,6 +8645,7 @@ fn qwen4_model() -> RegisteredModel {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),

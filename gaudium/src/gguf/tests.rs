@@ -1186,6 +1186,30 @@ fn qwen35_metadata_gives_the_model_description() {
 }
 
 #[test]
+fn a_file_set_up_for_longer_texts_says_so_in_the_model_description() {
+    use super::qwen35;
+    use crate::engine::rope::Yarn;
+    let dir = temp_dir("qwen35yarn");
+    let read = |scaling: Option<&str>| {
+        let mut b = tiny_qwen35(2, 1, 4, true);
+        if let Some(kind) = scaling {
+            b.kv_str("qwen35.rope.scaling.type", kind)
+                .kv_raw("qwen35.rope.scaling.factor", 6, &4.0f32.to_le_bytes())
+                .kv_u32("qwen35.rope.scaling.original_context_length", 1024);
+        }
+        let p = dir.join("m.gguf");
+        fs::write(&p, b.build()).unwrap();
+        crate::model_spec::ModelSpec::from_config_json(&qwen35::config_json(&Gguf::open(&p).unwrap()).unwrap())
+    };
+    assert_eq!(read(None).unwrap().rope_yarn, None);
+    assert_eq!(read(Some("none")).unwrap().rope_yarn, None);
+    assert_eq!(read(Some("yarn")).unwrap().rope_yarn, Some(Yarn::new(4.0, 1024)));
+    // a form without positions here is refused, not run with the wrong ones
+    assert!(read(Some("linear")).unwrap_err().to_string().contains("linear"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn qwen35_mtp_head_comes_from_the_model_or_a_matching_file_beside_it() {
     use super::qwen35;
     use crate::verified::QgHead;
