@@ -276,6 +276,22 @@ pub(super) fn qsa_shift_coff(coff: u32, rows: u64) -> Result<u32, String> {
         })
 }
 
+/// How a gathered-QSA core sizes its serialized sub-tiles
+/// (`verified::q4_qsa_gather_plan_row_bytes`, `verified::q4_qsa_gather_subtile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QsaPlan {
+    /// A graph of a build whose sealed shared workspace was planned with the gathered-QSA graph
+    /// at this active context: sub-tiles are sized from at least that graph's row bytes, so a
+    /// narrower context bucket never takes wider sub-tiles than the plan.
+    Planned(u64),
+    /// A step graph (decode, lanes, MTP, DFlash2) whose rows fit one sub-tile at its own context.
+    /// No plan bounds its workspace, so a step graph that would need sub-tiles records a build
+    /// error ([`GraphBuilder::fail`]) instead of splitting unprotected.
+    // TODO(rusty-bends-overhaul): an Unsplit gathered-QSA core is built only when
+    // q4_qsa_gather_subtile(t, row_bytes(ctx), budget) >= t.
+    Unsplit,
+}
+
 /// One slot (lane) inside a batched Qwen4 decode or speculative verify step.
 #[derive(Clone, Debug)]
 pub struct Q4StepSlot {
@@ -1391,60 +1407,6 @@ fn append_q4_gdn_slots_cal_mode(
     }
 }
 
-/// Appends the Qwen Sparse Attention (QSA) sublayer for Qwen4 using the unified gathered sparse
-/// core (`gaudium_qsa_prep` -> MME indexer dot -> `gaudium_qsa_score` -> `gaudium_qsa_select`
-/// `-DBITMAP` -> `gaudium_qsa_gather` -> MME QK/PV -> `gaudium_qsa_sp_softmax` ->
-/// `gaudium_qsa_sp_out` -> `gaudium_attn_post_f32` -> `W_o`).
-#[allow(clippy::too_many_arguments)]
-pub fn append_q4_qsa_sublayer(
-    gb: &mut GraphBuilder,
-    spec: &ModelSpec,
-    x: TensorId,
-    cursor: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    wpfx: &str,
-    spfx: &str,
-    t: u64,
-    nch: u64,
-    lmax: u64,
-) -> TensorId {
-    let one = [Q4StepSlot {
-        pfx: String::new(),
-        t,
-        cursor,
-        slot: cursor,
-        rp_first: None,
-        ns: 1,
-    }];
-    let plan_ctx = q4_active_ctx(nch, lmax);
-    append_q4_qsa_slots_cal(
-        gb, spec, x, &one, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false, false,
-    )
-}
-
-/// Multi-slot Qwen Sparse Attention (QSA) sublayer: runs `W_qg`, `W_k`, `W_v`, `W_iqk`, and `W_o`
-/// once over all `total_rows`, while splitting KV/indexer prep and chunked sparse attention
-/// (`q4_active_ctx(nch, lmax)`) across each slot's `kcache`/`vcache`/`ikcache`/`ibcache`.
-#[allow(clippy::too_many_arguments)]
-pub fn append_q4_qsa_slots(
-    gb: &mut GraphBuilder,
-    spec: &ModelSpec,
-    x: TensorId,
-    slots: &[Q4StepSlot],
-    rope_c: TensorId,
-    rope_s: TensorId,
-    wpfx: &str,
-    spfx: &str,
-    nch: u64,
-    lmax: u64,
-) -> TensorId {
-    let plan_ctx = q4_active_ctx(nch, lmax);
-    append_q4_qsa_slots_cal(
-        gb, spec, x, slots, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false, false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_slots_cal(
     gb: &mut GraphBuilder,
@@ -1457,7 +1419,7 @@ fn append_q4_qsa_slots_cal(
     spfx: &str,
     nch: u64,
     lmax: u64,
-    plan_ctx: u64,
+    plan: QsaPlan,
     chunked_qsa: bool,
     keep_cal: bool,
     raw_wo: bool,
@@ -1632,7 +1594,7 @@ fn append_q4_qsa_slots_cal(
         }
         cores.push(append_q4_qsa_core_pre_wo_cal(
             gb, spec, qb, qi, qgs[j], kcache, vcache, ibcache, sl.cursor, 0, &ssp, st, nch, lmax,
-            plan_ctx, keep_cal, core_cs,
+            plan, keep_cal, core_cs,
         ));
     }
 
@@ -1927,10 +1889,9 @@ pub(super) fn append_q4_qsa_core_pre_wo(
     nch: u64,
     lmax: u64,
 ) -> TensorId {
-    let plan_ctx = q4_active_ctx(nch, lmax);
     append_q4_qsa_core_pre_wo_cal(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax, plan_ctx,
-        false, None,
+        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax,
+        QsaPlan::Unsplit, false, None,
     )
 }
 
@@ -1950,7 +1911,7 @@ fn append_q4_qsa_core_pre_wo_cal(
     t: u64,
     nch: u64,
     lmax: u64,
-    plan_ctx: u64,
+    plan: QsaPlan,
     keep_cal: bool,
     fp8_cs: Option<TensorId>,
 ) -> TensorId {
@@ -1965,7 +1926,18 @@ fn append_q4_qsa_core_pre_wo_cal(
     let nb = crate::core::qwen4::qsa_partition(act_ctx, q4.indexer_compress_ratio).0;
     let nw = act_ctx.div_ceil(2048);
     let nbw = nb.div_ceil(2048);
-    let sub_t = qsa_gather_subtile_rows(spec, t, act_ctx, plan_ctx);
+    let sub_t = match plan {
+        QsaPlan::Planned(plan_ctx) => qsa_gather_subtile_rows(spec, t, act_ctx, plan_ctx),
+        QsaPlan::Unsplit => {
+            let sub_t = qsa_gather_subtile_rows(spec, t, act_ctx, act_ctx);
+            if sub_t < t {
+                gb.fail(format!(
+                    "qwen4: a {t}-row step graph at context {act_ctx} needs gathered-QSA sub-tiles of {sub_t} rows, but no planned workspace bounds them"
+                ));
+            }
+            sub_t
+        }
+    };
     if sub_t >= t {
         return append_q4_qsa_core_block(
             gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nblk, g_slots,
@@ -2044,7 +2016,10 @@ fn append_q4_qsa_core_pre_wo_cal(
     let mut prev_end = None;
     for (s, &(row_off, w)) in spans.iter().enumerate() {
         let sub_spfx = format!("{spfx}gs{s}_");
-        let sub_coff = qsa_shift_coff(coff, row_off).unwrap_or_else(|e| panic!("{e}"));
+        let sub_coff = qsa_shift_coff(coff, row_off).unwrap_or_else(|e| {
+            gb.fail(e);
+            coff
+        });
         let (core_s, end_node) = append_q4_qsa_core_block(
             gb,
             spec,
@@ -2278,7 +2253,7 @@ fn append_q4_decoder_layer(
     t: u64,
     nch: u64,
     lmax: u64,
-    plan_ctx: u64,
+    plan: QsaPlan,
     ns: u64,
     write_ckpt: bool,
     gdn_fast: bool,
@@ -2310,7 +2285,7 @@ fn append_q4_decoder_layer(
         out_persistent,
         nch,
         lmax,
-        plan_ctx,
+        plan,
         write_ckpt,
         gdn_fast,
         routed_group,
@@ -2338,7 +2313,7 @@ fn append_q4_decoder_slots(
     out_persistent: bool,
     nch: u64,
     lmax: u64,
-    plan_ctx: u64,
+    plan: QsaPlan,
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
@@ -2361,7 +2336,7 @@ fn append_q4_decoder_slots(
         out_persistent,
         nch,
         lmax,
-        plan_ctx,
+        plan,
         write_ckpt,
         gdn_fast,
         routed_group,
@@ -2388,7 +2363,7 @@ fn append_q4_decoder_slots_mode(
     out_persistent: bool,
     nch: u64,
     lmax: u64,
-    plan_ctx: u64,
+    plan: QsaPlan,
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
@@ -2458,7 +2433,7 @@ fn append_q4_decoder_slots_mode(
             spfx,
             nch,
             lmax,
-            plan_ctx,
+            plan,
             chunked_qsa,
             keep_cal,
             fuse_wo_scale,
@@ -2820,7 +2795,7 @@ pub fn build_q4_prefill_gdn_layer_graph_mode(
         t,
         1,
         KV_CHUNK,
-        q4_active_ctx(1, KV_CHUNK),
+        QsaPlan::Unsplit,
         1,
         false,
         false,
@@ -2929,7 +2904,7 @@ pub fn build_q4_prefill_qsa_layer_graph_mode(
         t,
         nch,
         lmax,
-        plan_ctx,
+        QsaPlan::Planned(plan_ctx),
         1,
         false,
         false,
@@ -3073,6 +3048,13 @@ fn append_q4_decoder_trunk_slots_mode(
     gdn_fast: bool,
     direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
 ) -> (Vec<TensorId>, Option<TensorId>) {
+    // The Direct wide prompt step is the graph its Direct scratch is planned from
+    // (`planner::rows`), so its own context is the plan; every other step graph stays unsplit.
+    let qsa_plan = if direct_prompt.is_some() {
+        QsaPlan::Planned(q4_active_ctx(nch, lmax))
+    } else {
+        QsaPlan::Unsplit
+    };
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
@@ -3140,7 +3122,7 @@ fn append_q4_decoder_trunk_slots_mode(
             false,
             nch,
             lmax,
-            q4_active_ctx(nch, lmax),
+            qsa_plan,
             write_ckpt,
             gdn_fast,
             MOE_GROUP_ROWS,
@@ -4149,6 +4131,56 @@ mod tests {
     use std::collections::BTreeMap;
 
     const LMAX: u64 = 4096;
+
+    /// A gathered-QSA core over placeholder inputs (`append_q4_qsa_core_pre_wo_cal` reads only
+    /// their ids) at `t` rows, active context `lmax`, cursor offset `coff` and `plan`.
+    fn qsa_core_graph(t: u64, lmax: u64, coff: u32, plan: QsaPlan) -> GraphBuilder {
+        let spec = spec_35b();
+        let mut gb = GraphBuilder::new("qsa_core_probe");
+        let i = |gb: &mut GraphBuilder, n: &str| gb.add_persistent_tensor(n, SynDataType::Bf16, &[1]);
+        let (qb, qi, qg) = (i(&mut gb, "qb"), i(&mut gb, "qi"), i(&mut gb, "qg"));
+        let (k, v, ib) = (i(&mut gb, "k"), i(&mut gb, "v"), i(&mut gb, "ib"));
+        let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+        let nch = lmax / KV_CHUNK;
+        let _ = append_q4_qsa_core_pre_wo_cal(
+            &mut gb, &spec, qb, qi, qg, k, v, ib, cursor, coff, "L_", t, nch, lmax, plan, false, None,
+        );
+        gb
+    }
+
+    /// A step graph has no planned workspace, so a step graph wide enough to need gathered-QSA
+    /// sub-tiles is a build error, not an unprotected split; a planned graph splits. Step widths
+    /// in use (at most a few dozen rows) stay unsplit at 512K context.
+    #[test]
+    fn an_unplanned_qsa_core_that_would_split_is_a_build_error() {
+        let lmax = 524_288;
+        let ctx = q4_active_ctx(lmax / KV_CHUNK, lmax);
+        for t in [1u64, 8, 16, 64, 128] {
+            let g = qsa_core_graph(t, lmax, 0, QsaPlan::Unsplit);
+            assert_eq!(g.build_error(), None, "t={t}");
+        }
+        let g = qsa_core_graph(512, lmax, 0, QsaPlan::Unsplit);
+        let e = g.build_error().expect("a 512-row unplanned core at 512K must be refused");
+        assert!(e.contains("512-row step graph") && e.contains("128 rows"), "{e}");
+        assert!(g.checked_node_io_views().is_err());
+        assert!(g.direct_dependencies().is_err());
+        let g = qsa_core_graph(512, lmax, 0, QsaPlan::Planned(ctx));
+        assert_eq!(g.build_error(), None);
+        assert!(g.node_io_views().iter().any(|n| n.name.starts_with("L_gs3_")));
+    }
+
+    /// A sub-tile cursor offset past the kernel's `i32` range is a build error the compile
+    /// returns, not a panic in the middle of a request.
+    #[test]
+    fn a_subtile_cursor_offset_past_i32_is_a_build_error_not_a_panic() {
+        let lmax = 524_288;
+        let ctx = q4_active_ctx(lmax / KV_CHUNK, lmax);
+        let g = qsa_core_graph(512, lmax, 0, QsaPlan::Planned(ctx));
+        assert_eq!(g.build_error(), None);
+        let g = qsa_core_graph(512, lmax, (i32::MAX - 10) as u32, QsaPlan::Planned(ctx));
+        let e = g.build_error().expect("the shifted offset leaves i32");
+        assert!(e.contains("leaves the kernel's i32 range"), "{e}");
+    }
 
     fn replay_hashes() -> Vec<(String, String)> {
         vec![(spec_replay::GDNR_ELF.to_owned(), "r".to_owned())]

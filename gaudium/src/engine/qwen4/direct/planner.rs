@@ -468,7 +468,7 @@ fn resident_schedule(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Sched
 const TOKEN_GATHER_FIRST: usize = 15;
 
 fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> {
-    let nodes = g.node_io_views();
+    let nodes = g.checked_node_io_views()?;
 
     let mut links = Links::new();
     let mut views = BTreeSet::new();

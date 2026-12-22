@@ -451,7 +451,7 @@ impl RowsPlan {
         // Inherit the exact T=1..64 persistent Layout (RING=64 unchanged).
         let base = Self::replay_layout(spec, 1, max_ctx, true, RING)?;
         let g = graphs::build_q4_direct_prompt_step_graph(spec, max_ctx, max_ctx / KV_CHUNK, rows)?;
-        let nodes = g.node_io_views();
+        let nodes = g.checked_node_io_views()?;
 
         let mut links = Links::new();
         let mut views = BTreeSet::new();
@@ -643,7 +643,7 @@ impl RowsPlan {
             }
         }
         let g = own.ok_or("missing replay graph")?;
-        let nodes = g.node_io_views();
+        let nodes = g.checked_node_io_views()?;
 
         let mut links = Links::new();
         let mut views = BTreeSet::new();
@@ -874,7 +874,7 @@ impl RowsPlan {
                 *v = (*v).max(rope_bytes);
             }
         }
-        let nodes = g.node_io_views();
+        let nodes = g.checked_node_io_views()?;
         let mut links = Links::new();
         let mut views = BTreeSet::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -1113,7 +1113,7 @@ impl RowsPlan {
             }
         }
         let g = own.ok_or("missing two-slot replay graph")?;
-        let nodes = g.node_io_views();
+        let nodes = g.checked_node_io_views()?;
 
         let mut links = Links::new();
         let mut views = BTreeSet::new();

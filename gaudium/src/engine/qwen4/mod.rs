@@ -131,6 +131,23 @@ fn offcard_tail_buckets(max_ctx: u64, nch: u64) -> (u64, Option<u64>) {
     (first, (last != first).then_some(last))
 }
 
+/// Gathered-QSA buckets (past the chunked-QSA limit) the tile that ends a prompt of at most
+/// `max_ctx` rows can run in, by `verified::q4_qsa_active_chunks`, ascending: `8` and `nch` on
+/// today's bucket ladder. `--build-cache` prepares the narrow tail tiles for each of them so the
+/// first long prompt does not compile them on the card.
+// TODO(rusty-bends-overhaul): every listed bucket is reachable within max_ctx, lies in
+// (Q4_QSA_CHUNKED_MAX_CHUNKS, nch], and every reachable gathered bucket is listed.
+fn offcard_gathered_tail_buckets(max_ctx: u64, nch: u64) -> Vec<u64> {
+    let last = max_ctx.div_ceil(KV_CHUNK);
+    let mut out: Vec<u64> = (1..=last)
+        .map(|c| crate::verified::q4_qsa_active_chunks(c * KV_CHUNK, KV_CHUNK, nch))
+        .filter(|&b| b > Q4_QSA_CHUNKED_MAX_CHUNKS)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
 /// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and up to
 /// `max_tile` rows past it as well — outer tiles stay wide so MoE, GDN, PLE, and dense
@@ -142,6 +159,13 @@ pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String
     let mut pos = 0u64;
     let mut left = n;
     while left > 0 {
+        // The `gather_tile` argument is `max_tile`, so `q4_prefill_step_gather_bounded` only says
+        // a tile past the chunked limit is at most the planned tile. What keeps gathered-QSA
+        // workspace within the plan is the sub-tile cap (`core::qwen4::qsa_gather_subtile` from
+        // the planned row bytes, `graphs::QsaPlan::Planned`), which holds for any width up to it.
+        // TODO(rusty-bends-overhaul): reword the promise of q4_prefill_step_gather_bounded to
+        // "past chunked_limit every prefill tile is at most gather_tile (the planned tile)", and
+        // prove qsa_gather_subtile(t, max(rb, prb)) <= qsa_gather_subtile(planned, prb) for t <= planned.
         let t = crate::verified::q4_prefill_step(
             pos,
             left,
@@ -3384,6 +3408,8 @@ impl Qwen4Engine {
                 }
             }
             let (first, extra) = offcard_tail_buckets(max_ctx, nch);
+            // The tail tiles of a long prompt run in a gathered bucket (`8`, `nch`).
+            let gathered = offcard_gathered_tail_buckets(max_ctx, nch);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
                 let r = TileGraphs::build_mode(
                     &spec,
@@ -3402,6 +3428,9 @@ impl Qwen4Engine {
                 .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
                 max_ws = max_ws.max(r.max_ws());
                 if let Some(bkt) = extra {
+                    max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
+                }
+                for &bkt in &gathered {
                     max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
                 }
                 if let Some(d) = df2.as_ref() {
@@ -6444,6 +6473,61 @@ mod tests {
         assert_eq!(offcard_tail_buckets(62 * KV_CHUNK, 63), (1, Some(4)));
     }
 
+    /// What protects the gathered-QSA workspace of a long prompt: every tile past the chunked
+    /// limit is at most the planned tile, and its gathered sub-tile in the bucket it runs in is no
+    /// wider than the planned graph's (the review of #329, item 5).
+    #[test]
+    fn every_long_prompt_tile_takes_sub_tiles_within_the_planned_graph() {
+        let spec = spec_35b();
+        let lmax = 524_288u64;
+        let nch = lmax / KV_CHUNK;
+        let plan_ctx = graphs::q4_active_ctx(nch, lmax);
+        let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
+        for max_tile in [512u64, 1024, 2048] {
+            let sub_plan = graphs::qsa_gather_subtile_rows(&spec, max_tile, plan_ctx, plan_ctx);
+            for n in [chunked_limit + 1, 20_000, 65_536, 100_003, 253_952, 524_288] {
+                let mut pos = 0u64;
+                for t in decompose_prefill_tiles(n, max_tile).unwrap() {
+                    assert!(t <= max_tile);
+                    let end = pos + t;
+                    let bkt = crate::verified::q4_qsa_active_chunks(end, KV_CHUNK, nch);
+                    if bkt > Q4_QSA_CHUNKED_MAX_CHUNKS {
+                        let act = graphs::q4_active_ctx(bkt, bkt * KV_CHUNK);
+                        let sub = graphs::qsa_gather_subtile_rows(&spec, t, act, plan_ctx);
+                        assert!(sub <= sub_plan, "n {n} tile {t} at {pos}: {sub} > {sub_plan}");
+                    }
+                    pos = end;
+                }
+                assert_eq!(pos, n);
+            }
+        }
+    }
+
+    #[test]
+    fn offcard_gathered_tail_buckets_are_every_long_prompt_bucket() {
+        use crate::verified::q4_qsa_active_chunks as active;
+        assert_eq!(offcard_gathered_tail_buckets(4 * KV_CHUNK, 4), Vec::<u64>::new());
+        assert_eq!(offcard_gathered_tail_buckets(4 * KV_CHUNK, 62), Vec::<u64>::new());
+        assert_eq!(offcard_gathered_tail_buckets(5 * KV_CHUNK, 62), vec![8]);
+        assert_eq!(offcard_gathered_tail_buckets(253_952, 62), vec![8, 62]);
+        assert_eq!(offcard_gathered_tail_buckets(524_288, 128), vec![8, 128]);
+        assert_eq!(offcard_gathered_tail_buckets(6 * KV_CHUNK, 6), vec![6]);
+        for chunks in 1..=70u64 {
+            for nch in [chunks, chunks + 1, chunks + 3] {
+                let got = offcard_gathered_tail_buckets(chunks * KV_CHUNK, nch);
+                for end in 1..=chunks * KV_CHUNK / 512 {
+                    let b = active(end * 512, KV_CHUNK, nch);
+                    assert_eq!(
+                        b > Q4_QSA_CHUNKED_MAX_CHUNKS,
+                        got.contains(&b),
+                        "chunks {chunks} nch {nch} end {end}: {b} vs {got:?}"
+                    );
+                }
+                assert!(got.iter().all(|&b| b > Q4_QSA_CHUNKED_MAX_CHUNKS && b <= nch));
+            }
+        }
+    }
+
     /// A one-chunk prompt with MTP has two chunks of positions. Its cache
     /// entries must match the graphs that `ensure_tile` builds on demand.
     #[test]
@@ -8757,6 +8841,12 @@ mod tests {
                 let sub_p = graphs::qsa_gather_subtile_rows(&spec, t, plan_ctx, plan_ctx);
                 assert!(sub_c <= sub_p, "T={t} C={c}: sub-tile {sub_c} > planned {sub_p}");
             }
+            // Any width up to the planned 2048-row tile, ladder or not, stays within the planned
+            // graph's sub-tile (#330: the cap held only at ladder widths before).
+            for t in 1..=2048u64 {
+                let sub_c = graphs::qsa_gather_subtile_rows(&spec, t, act, plan_ctx);
+                assert!(sub_c <= sub_plan, "T={t} C={c}: sub-tile {sub_c} > planned {sub_plan}");
+            }
         }
         for c in [8u64, 16, 64, nch] {
             let g = graphs::build_q4_prefill_qsa_layer_graph_planned(
@@ -8774,6 +8864,44 @@ mod tests {
             for s in 0..rows.len() {
                 let bytes = qsa_subtile_intermediate_bytes(&g, &format!("L_gs{s}_"));
                 assert!(bytes <= plan_bytes, "C={c} s={s}: {bytes} > planned {plan_bytes}");
+            }
+        }
+    }
+
+    /// The precondition behind the planned sub-tile cap: a running bucket's per-row bytes never
+    /// exceed the planned graph's. That needs `q4_qsa_gather_row_bytes` monotone in each of its
+    /// counts and a bucket's active context no larger than the planned one.
+    // TODO(rusty-bends-overhaul): q4_qsa_gather_row_bytes is monotone in each argument, and
+    // q4_active_ctx(c, c * KV_CHUNK) <= q4_active_ctx(nch, lmax) for every bucket c <= nch.
+    #[test]
+    fn qsa_gather_row_bytes_grow_with_every_count_and_buckets_stay_below_the_plan() {
+        let rb = |a: [u64; 8]| {
+            crate::core::qwen4::qsa_gather_row_bytes_checked(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+                .unwrap()
+        };
+        let base = [128u64, 288, 8, 2, 1984, 16, 125, 1];
+        for arg in 0..8 {
+            let mut prev = 0;
+            for v in [0u64, 1, 2, 3, 7, 64, 255, 1024, 4096, 65_536] {
+                let mut a = base;
+                a[arg] = v;
+                let r = rb(a);
+                assert!(r >= prev, "argument {arg} = {v}: {r} < {prev}");
+                prev = r;
+            }
+        }
+        let spec = spec_35b();
+        for lmax in [65_536u64, 253_952, 524_288] {
+            let nch = lmax / KV_CHUNK;
+            let plan_ctx = graphs::q4_active_ctx(nch, lmax);
+            let rb_plan = graphs::qsa_gather_row_bytes_at(&spec, plan_ctx);
+            let mut prev = 0;
+            for c in 1..=nch {
+                let act = graphs::q4_active_ctx(c, c * KV_CHUNK);
+                assert!(act <= plan_ctx, "lmax {lmax} C={c}");
+                let r = graphs::qsa_gather_row_bytes_at(&spec, act);
+                assert!(r >= prev && r <= rb_plan, "lmax {lmax} C={c}: {r}");
+                prev = r;
             }
         }
     }

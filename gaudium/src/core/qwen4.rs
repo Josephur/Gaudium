@@ -16,10 +16,10 @@ use crate::verified::{
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
     q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
-    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows,
+    q4_qsa_gather_span, q4_qsa_qb_row, q4_qsa_qb_rows,
     q4_qsa_qb_view_inner, q4_qsa_qb_view_outer, q4_qsa_span_cols, q4_qsa_coff_fits,
     q4_qsa_proj_dim, q4_qsa_sub_coff, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok,
-    q4_vision_rope_hi,
+    q4_tile_take, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
 
@@ -98,10 +98,26 @@ pub fn qsa_gather_row_bytes_checked(
     q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw)
 }
 
-/// Verified row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
-/// intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte workspace budget.
+/// Row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
+/// intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte workspace budget:
+/// `min(t, cap)`, where `cap` is the largest tile-ladder width (`verified::q4_tile_take`) that
+/// fits the budget (at least one row). It equals `verified::q4_qsa_gather_subtile` for every
+/// ladder width `t` and never exceeds it, and unlike that function it is monotone in `t` (and
+/// antitone in `row_bytes`): with `fit = 300` rows, `t = 300` takes 256-row sub-tiles like
+/// `t = 2048`, not one 300-row sub-tile that the planned graph's workspace never held. So a
+/// graph of at most the planned width and at least the planned row bytes never takes wider
+/// sub-tiles than the planned graph, whatever its width.
+// TODO(rusty-bends-overhaul): qsa_gather_subtile(t, rb, b) <= qsa_gather_subtile(t', rb', b)
+// whenever t <= t' and rb >= rb'; qsa_gather_subtile(t, rb, b) * rb <= b when it is above 1 row.
 pub fn qsa_gather_subtile(t: u64, row_bytes: u64, ws_budget: u64) -> u64 {
-    q4_qsa_gather_subtile(t, row_bytes, ws_budget)
+    if t == 0 || row_bytes == 0 {
+        return t;
+    }
+    let fit = ws_budget / row_bytes;
+    if fit == 0 {
+        return 1;
+    }
+    t.min(q4_tile_take(fit, fit))
 }
 
 /// Verified per-row bytes a gathered-QSA graph sizes its sub-tiles from: its own `row_bytes`,
@@ -528,6 +544,49 @@ pub fn active_ctx_rows(nch: u64, chunk: u64, lmax: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qsa_gather_subtile_is_monotone_and_matches_the_verified_cap_at_ladder_widths() {
+        const LADDER: [u64; 11] = [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+        let budget = 3 << 29;
+        // The case from the review: a 300-row fit. The verified function gives a 300-row
+        // tile one 300-row sub-tile but the planned 2048-row tile 256-row sub-tiles.
+        let rb300 = budget / 300;
+        assert_eq!(crate::verified::q4_qsa_gather_subtile(300, rb300, budget), 300);
+        assert_eq!(crate::verified::q4_qsa_gather_subtile(2048, rb300, budget), 256);
+        assert_eq!(qsa_gather_subtile(300, rb300, budget), 256);
+        assert_eq!(qsa_gather_subtile(2048, rb300, budget), 256);
+        for fit in (0..=2100u64).chain([4095, 4096, 1 << 20]) {
+            let rb = if fit == 0 { budget + 1 } else { budget / fit };
+            let mut prev = 0;
+            for t in 0..=2048u64 {
+                let sub = qsa_gather_subtile(t, rb, budget);
+                assert!(sub >= prev, "fit {fit}: sub({t}) = {sub} < {prev}");
+                assert!(sub <= t);
+                assert!(sub <= 1 || sub * rb <= budget, "fit {fit}, t {t}: {sub} rows overflow");
+                assert!(sub <= crate::verified::q4_qsa_gather_subtile(t, rb, budget));
+                prev = sub;
+            }
+            for t in LADDER {
+                assert_eq!(
+                    qsa_gather_subtile(t, rb, budget),
+                    crate::verified::q4_qsa_gather_subtile(t, rb, budget),
+                    "fit {fit}, ladder t {t}"
+                );
+            }
+        }
+        // Wider row bytes never take wider sub-tiles.
+        for t in [3u64, 300, 2048] {
+            let mut prev = u64::MAX;
+            for rb in (1..=40).map(|k| k * (budget / 2048)) {
+                let sub = qsa_gather_subtile(t, rb, budget);
+                assert!(sub <= prev);
+                prev = sub;
+            }
+        }
+        assert_eq!(qsa_gather_subtile(0, 7, budget), 0);
+        assert_eq!(qsa_gather_subtile(5, 0, budget), 5);
+    }
 
     #[test]
     fn q4_active_ctx_rows_bounds_and_overflow_safety() {
