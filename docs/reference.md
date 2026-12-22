@@ -1308,8 +1308,9 @@ Generate options:
   --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.
   --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.
                         Plain --generate uses text at context 4096 by default.
-                        One-lane DFlash2 and DFusion runs support host vision
-                        and multiples of 4096 through 1048576, subject to HBM.
+                        One-lane DFlash2 and DFusion runs take images (encoded on the
+                        card, or on the host with --model-vision id=host) and
+                        multiples of 4096 through 1048576, subject to HBM.
                         With --dfusion-file, omit --draft-model to learn a seed.
                         The verifier uses --q4-direct-g2r1 reports and
                         --q4-direct-plan token (both default with DFusion).

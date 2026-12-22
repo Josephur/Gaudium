@@ -17,6 +17,7 @@ fn towers() -> [Tower; 2] {
         adapter: vec![6144, 4096, 4096, 6656],
         adapter_tanh: false,
         activations: 2,
+        routed: false,
     };
     let b = Tower {
         width: 1152,
@@ -96,7 +97,8 @@ fn accesses_to_one_buffer_run_in_order() {
 
 #[test]
 fn both_towers_have_a_layout_and_admissible_products() {
-    for t in towers() {
+    for (t, routed) in towers().iter().flat_map(|t| [(t, false), (t, true)]) {
+        let t = Tower { routed, ..t.clone() };
         let bytes = DirectVit::hbm_bytes(&t).unwrap();
         let [weights, scratch] = DirectVit::hbm_split(&t).unwrap();
         assert_eq!(weights + scratch, bytes);
@@ -112,12 +114,13 @@ fn both_towers_have_a_layout_and_admissible_products() {
         }
         assert!(copies(l.whole, l.live.block).is_err());
         let mut g = Graph::default();
-        let (n, wide) = (t.slots, t.heads * LANES);
-        let w = &l.live;
-        g.project([n, t.width, wide], l.h, w.qkv[0].0, l.flat[0]).unwrap();
-        g.project([n, wide, t.width], l.joined, w.out.0, l.attended).unwrap();
-        g.project([n, t.width, t.inner()], l.h2, w.up.0, l.up).unwrap();
-        g.project([n, t.inner(), t.width], l.active, w.down.0, l.down).unwrap();
+        let wide = t.heads * LANES;
+        let (w, r) = (&l.live, &l.rows);
+        assert_eq!(r.n, if routed { BLOCK_ROWS } else { t.slots });
+        g.project([r.n, t.width, wide], r.h, w.qkv[0].0, r.flat[0]).unwrap();
+        g.project([r.n, wide, t.width], r.joined, w.out.0, r.attended).unwrap();
+        g.project([r.n, t.width, t.inner()], r.h2, w.up.0, r.up).unwrap();
+        g.project([r.n, t.inner(), t.width], r.active, w.down.0, r.down).unwrap();
         for (i, a) in l.adapter.iter().enumerate() {
             let [k, out] = t.adapter_step(i);
             g.project([t.tokens(), k, out], l.merged.subspan(0, u64::from(t.tokens() * k) * 2).unwrap(), a.weight, a.out).unwrap();
@@ -127,15 +130,21 @@ fn both_towers_have_a_layout_and_admissible_products() {
             let Operation::Gemm(op) = &node.op else { panic!("not a product") };
             assert!(op.tile_count() <= 64, "{:?}: {} tiles", op.dimensions(), op.tile_count());
         }
-        let q = rows_of(l.heads[0], LANES, 2, 0, SCORE_ROWS).unwrap();
-        let keys = rows_of(l.heads[1], LANES, 2, 0, n).unwrap();
+        let (n, score) = (t.slots, t.score_rows());
+        let [queries, all_keys, _, mixed] = l.head.unwrap_or([l.heads[0], l.heads[1], l.heads[2], l.mixed]);
+        let q = rows_of(queries, LANES, 2, 0, score).unwrap();
+        let keys = rows_of(all_keys, LANES, 2, 0, n).unwrap();
         let to = Fp32Matrix::new(l.scores[0].address(), l.scores[0].bytes(), n);
-        let scores = Fp32Gemm::new(SCORE_ROWS, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to).unwrap();
+        let scores = Fp32Gemm::new(score, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to).unwrap();
         assert!(scores.tile_count() <= 64);
-        let out = rows_of(l.mixed, LANES, 2, 0, SCORE_ROWS).unwrap();
-        Gemm::bf16(SCORE_ROWS, n, LANES, bf(l.weights[0], n), bf(keys, LANES), bf(out, LANES)).unwrap();
+        let out = rows_of(mixed, LANES, 2, 0, score).unwrap();
+        Gemm::bf16(score, n, LANES, bf(l.weights[0], n), bf(keys, LANES), bf(out, LANES)).unwrap();
         // the buffers a layer works on are all distinct
-        let all = [l.stream[0], l.stream[1], l.input, l.h, l.h2, l.flat[0], l.heads[2], l.mixed, l.up, l.active, l.scores[2], l.weights[2], l.merged];
+        let mut all = vec![l.stream, r.stream[1], l.input, l.h, r.h2, r.flat[0], l.heads[2], l.mixed, r.up, r.active, l.scores[2], l.weights[2], l.merged];
+        if routed {
+            all.extend([r.h, r.next_h, r.turn, r.stream[0], r.stream[2], r.mixed, queries, mixed]);
+            all.extend(r.heads);
+        }
         for (i, a) in all.iter().enumerate() {
             assert!(a.address().is_multiple_of(128) && all[..i].iter().all(|b| !a.overlaps(*b)));
         }
@@ -144,6 +153,33 @@ fn both_towers_have_a_layout_and_admissible_products() {
     odd.slots = 4000;
     assert!(DirectVit::hbm_bytes(&odd).is_err());
     assert_eq!((Tower::slots_for(1), Tower::slots_for(4097), Tower::slots_for(1 << 20)), (4096, 8192, 8192));
+}
+
+/// The copies of all blocks move every element of every head once, and the work of a layer runs
+/// between its copies.
+#[test]
+fn blocks_of_rows_cover_every_head_once() {
+    let t = Tower { routed: true, ..towers()[1].clone() };
+    let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(&t).unwrap()).unwrap();
+    let l = Layout::build(arena.backing(), &t).unwrap();
+    let (whole, block) = (l.heads[0], l.rows.heads[0]);
+    let mut bytes = 0;
+    for i in 0..t.slots / BLOCK_ROWS {
+        for out in [false, true] {
+            let node = block_of(whole, block, [BLOCK_ROWS, t.slots, t.heads, i], out).unwrap();
+            let Operation::Edma(op) = &node.op else { panic!("not a copy") };
+            bytes += op.bytes();
+        }
+    }
+    assert_eq!(bytes, 2 * whole.bytes());
+    assert!(block_of(whole, block, [BLOCK_ROWS, t.slots, t.heads, t.slots / BLOCK_ROWS], false).is_err());
+
+    let stage = |by_rows| Stage { moves: vec![100, 101, 102, 103], run: vec![1, 2], pieces: 3, by_rows };
+    let order = |s: Stage<i32>, patches| s.sequence(patches).into_iter().copied().collect::<Vec<_>>();
+    assert_eq!(order(stage(true), 3072), [100, 1, 2, 101, 1, 2, 102, 1, 2, 103]);
+    assert_eq!(order(stage(true), 1025), [100, 1, 2, 101, 1, 2, 102], "a block without patches is left out");
+    assert_eq!(order(stage(false), 1), [100, 1, 2, 101, 1, 2, 102, 1, 2, 103]);
+    assert_eq!(order(Stage { moves: vec![], run: vec![7], pieces: 1, by_rows: false }, 1), [7]);
 }
 
 #[test]
@@ -162,4 +198,56 @@ fn images_share_a_run_without_sharing_keys() {
     let mut long = Ranges::new(4);
     long.push(5);
     assert!(long.bytes(4).is_err());
+}
+
+/// A session that takes no tiled windows gets the same graph in programs that write every byte
+/// once and stay below a completion group's credits.
+#[test]
+fn a_cut_graph_runs_every_node_once_in_order() {
+    let t = &towers()[0];
+    let arena = Arena::hbm(0x1001_6000_8000_0000, 1 << 30).unwrap();
+    let l = |at: u64| arena.backing().subspan(at << 24, 1 << 24).unwrap();
+    let (w, x) = (l(0), l(1));
+    let mut g = Graph { mode: Mode::Cut, ..Graph::default() };
+    for i in 0..40u64 {
+        let slot = rows_of(l(2 + i % 3), 1024, 2, 0, 512).unwrap();
+        g.project([512, t.width, 1024], x, w, slot).unwrap();
+        g.project([512, 1024, 512], slot, w, l(5 + i)).unwrap();
+    }
+    let (mut from, mut programs) = (0, 0);
+    while from < g.nodes.len() {
+        let end = g.cut(from);
+        assert!(end > from);
+        let nodes = &g.nodes[from..end];
+        assert!(nodes.iter().map(|n| credits_of(&n.op)).sum::<u32>() <= CREDITS);
+        let writes: Vec<Span> = g.seen.iter().filter(|a| a.2 && (from..end).contains(&a.0)).map(|a| a.1).collect();
+        for (i, a) in writes.iter().enumerate() {
+            assert!(writes[..i].iter().all(|b| !a.overlaps(*b)));
+        }
+        // the slots hold three rounds
+        assert!(end - from <= 6);
+        (from, programs) = (end, programs + 1);
+    }
+    assert_eq!((from, programs), (80, 14));
+}
+
+/// A read of a whole buffer does not share a program with only some of its writers.
+#[test]
+fn a_cut_leaves_no_read_partly_written() {
+    let t = &towers()[0];
+    let arena = Arena::hbm(0x1001_6000_8000_0000, 1 << 30).unwrap();
+    let l = |at: u64| arena.backing().subspan(at << 25, 1 << 25).unwrap();
+    let mut g = Graph { mode: Mode::Cut, ..Graph::default() };
+    let whole = rows_of(l(2), 1024, 2, 0, 4096).unwrap();
+    for i in 0..8 {
+        let (to, x) = (rows_of(whole, 1024, 2, i * 512, 512).unwrap(), rows_of(l(1), t.width, 2, 0, 512).unwrap());
+        g.project([512, t.width, 1024], x, l(0), to).unwrap();
+    }
+    let writers = g.nodes.iter().map(|n| credits_of(&n.op)).sum::<u32>();
+    let op = g.nodes[0].op.clone();
+    g.push(op, &[whole], &[l(3)]);
+    assert!(writers < CREDITS);
+    assert_eq!(g.cut(0), 9, "all writers and the reader");
+    assert_eq!(g.cut(3), 8, "the reader waits for the next program");
+    assert_eq!(g.cut(8), 9);
 }

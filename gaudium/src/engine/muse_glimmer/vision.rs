@@ -695,6 +695,7 @@ pub(super) mod card {
             adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
             adapter_tanh: false,
             activations: 2,
+            routed: false,
         })
     }
 

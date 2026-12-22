@@ -1313,8 +1313,9 @@ fn print_usage() {
          \x20 --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.\n\
          \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.\n\
          \x20                       Plain --generate uses text at context 4096 by default.\n\
-         \x20                       One-lane DFlash2 and DFusion runs support host vision\n\
-         \x20                       and multiples of 4096 through 1048576, subject to HBM.\n\
+         \x20                       One-lane DFlash2 and DFusion runs take images (encoded on the\n\
+         \x20                       card, or on the host with --model-vision id=host) and\n\
+         \x20                       multiples of 4096 through 1048576, subject to HBM.\n\
          \x20                       With --dfusion-file, omit --draft-model to learn a seed.\n\
          \x20                       The verifier uses --q4-direct-g2r1 reports and\n\
          \x20                       --q4-direct-plan token (both default with DFusion).\n\
