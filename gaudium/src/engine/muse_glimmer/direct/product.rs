@@ -282,29 +282,9 @@ impl Dense {
                         && (4096..=32768).contains(&self.k)
                         && self.k.is_multiple_of(128);
                     let g = if long {
-                        if self.m == PREFILL_ROWS {
-                            let panel = Gemm::bf16_panel_nk(
-                                self.m,
-                                self.k,
-                                self.n,
-                                bf(a, self.k),
-                                bf(b, self.k),
-                                bf(c, self.n),
-                            )?;
-                            let width = self.n.clamp(512, 32768);
-                            panel.with_panel_walk(PREFILL_ROWS, width, false).unwrap_or(panel)
-                        } else {
-                            let g = Gemm::bf16_long_nk(
-                                self.m,
-                                self.k,
-                                self.n,
-                                bf(a, self.k),
-                                bf(b, self.k),
-                                bf(c, self.n),
-                            )?;
-                            // Preserve the existing BF16 batch walk above sixteen lanes.
-                            if self.m <= 16 { g.with_repeated_nk(32768).unwrap_or(g) } else { g }
-                        }
+                        // The shared walk: the panel for PREFILL_ROWS, the long walk (repeated
+                        // up to sixteen lanes) for the batch rows.
+                        crate::engine::direct_dense::bf16_nk(self.m, self.k, self.n, [a, b, c])?
                     } else {
                         Gemm::bf16(
                             self.m,

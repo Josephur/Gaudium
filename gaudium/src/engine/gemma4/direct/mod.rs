@@ -19,4 +19,5 @@
 //! The matrix engine's packed full-K walk needs K in `4096..=32768` and N a multiple of 512, so
 //! hidden widths outside that (3,840 for 12B) run zero-padded: see [`plan::pad_k`].
 
+pub(crate) mod kernels;
 pub(crate) mod plan;

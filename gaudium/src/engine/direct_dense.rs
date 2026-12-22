@@ -1,0 +1,72 @@
+//! Dense BF16 projections of the Direct engines, shared by the model families:
+//! `C[M, N] = A[M, K] B[N, K]^T` with the weight B in the checkpoint's `[N, K]` order, each
+//! output reduced over the whole K once and stored once, on the matrix engine's packed walks.
+//!
+//! The walk depends on the row count only: whole 256-row panels up to 1,024 rows take the
+//! panel walk, other counts up to 256 the long walk, repeated across up to 32,768 columns for
+//! 16 rows or fewer. A row's result does not depend on how many rows share the product.
+use g2cf_exec::arena::Span;
+use g2cf_mme_desc::{Bf16Matrix, Gemm, LayoutError};
+
+/// Widest column group of the repeated long walk.
+const REPEAT_COLUMNS: u32 = 32768;
+
+/// Whether the packed walks take K and N: K in `4096..=32768` by 128, N a positive multiple
+/// of 512. A width outside that runs zero-padded or on another walk.
+// TODO(rusty-bends-overhaul): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
+// m in 1..=256 and every m in {256, 512, 768, 1024} on dense aligned views.
+pub(crate) const fn fits(k: u32, n: u32) -> bool {
+    k >= 4096 && k <= 32768 && k.is_multiple_of(128) && n > 0 && n.is_multiple_of(512)
+}
+
+/// Whether `m` rows take the panel walk.
+pub(crate) const fn panel(m: u32) -> bool {
+    m >= 256 && m <= 1024 && m.is_multiple_of(256)
+}
+
+fn view(s: Span, pitch: u32) -> Bf16Matrix {
+    Bf16Matrix::new(s.address(), s.bytes(), pitch)
+}
+
+/// Plans one product over dense views: A `[m][k]`, B `[n][k]`, C `[m][n]`.
+pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
+    let (a, b, c) = (view(a, k), view(b, k), view(c, n));
+    if panel(m) {
+        let g = Gemm::bf16_panel_nk(m, k, n, a, b, c)?;
+        let height = if m.is_multiple_of(512) { 512 } else { 256 };
+        Ok(g.with_panel_walk(height, n.clamp(512, REPEAT_COLUMNS), false).unwrap_or(g))
+    } else {
+        let g = Gemm::bf16_long_nk(m, k, n, a, b, c)?;
+        Ok(if m <= 16 { g.with_repeated_nk(REPEAT_COLUMNS).unwrap_or(g) } else { g })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+
+    fn spans(m: u32, k: u32, n: u32) -> [Span; 3] {
+        let a = u64::from(m) * u64::from(k) * 2;
+        let b = u64::from(n) * u64::from(k) * 2;
+        let c = u64::from(m) * u64::from(n) * 2;
+        let s = Arena::hbm(0x1001_6000_8000_0000, (a + b + c).next_multiple_of(4096)).unwrap().backing();
+        [s.subspan(0, a).unwrap(), s.subspan(a, b).unwrap(), s.subspan(a + b, c).unwrap()]
+    }
+
+    #[test]
+    fn every_row_count_of_a_step_and_a_tile_plans() {
+        for (k, n) in [(4096, 4096), (4096, 15360), (15360, 4096), (4096, 262_144), (5376, 21504)] {
+            assert!(fits(k, n));
+            for m in [1, 2, 16, 17, 64, 256, 512, 1024] {
+                if panel(m) && n > 32768 {
+                    // The panel walk takes N up to 32,768: a readout runs on the step's rows.
+                    assert!(bf16_nk(m, k, n, spans(m, k, n)).is_err());
+                    continue;
+                }
+                bf16_nk(m, k, n, spans(m, k, n)).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));
+            }
+        }
+        assert!(!fits(3840, 4096) && !fits(4096, 3840) && !fits(4096, 0));
+    }
+}

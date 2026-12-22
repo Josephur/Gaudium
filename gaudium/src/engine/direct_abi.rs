@@ -541,7 +541,21 @@ impl TableKernels<'_> {
             .map(|&(span, dims)| Tensor::dense(span, dims))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| format!("{file}: {e}"))?;
-        b.tpc_launch(self.handles[kernel], &self.code[kernel], &tensors, scalars, space, Cache::Prefetch)
+        self.launch_tensors(b, kernel, &tensors, scalars, space)
+    }
+
+    /// Bind one launch over views the caller built, strided ones included. The kernel's
+    /// contract still checks every view, and the launch checks each against its buffer.
+    pub(crate) fn launch_tensors(
+        &self,
+        b: &DagBinder<'_>,
+        kernel: usize,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+    ) -> Result<Launch> {
+        let file = self.defs[kernel].file;
+        b.tpc_launch(self.handles[kernel], &self.code[kernel], tensors, scalars, space, Cache::Prefetch)
             .map_err(|e| format!("bind {file}: {e}").into())
     }
 }
