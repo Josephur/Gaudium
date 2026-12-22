@@ -519,13 +519,36 @@ impl IkKind {
     }
 }
 
-/// A server cache build has no prompt from which to infer the padded tail widths.
-// TODO(rusty-bends-overhaul): enumerate all padded tail widths below the planned tile.
-fn ik_tail_tiles(prefill_tile: u64) -> std::collections::BTreeSet<u64> {
-    (1..prefill_tile)
-        .map(|rows| ik_tile_rows(rows, prefill_tile, IK_CHUNK))
-        .filter(|&t| t < prefill_tile)
-        .collect()
+/// The prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
+/// prompt rows it takes, its width (padded up the ladder when the padding fits in the context)
+/// and the KV-chunk bucket its global layers read. It sees `left` only through
+/// `left.min(tile)`.
+fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> (u64, u64, u64) {
+    let tv = ik_tile_take(left, tile);
+    let t = ik_tile_rows(tv, tile, max_ctx.saturating_sub(pos));
+    (tv, t, step_bucket((pos + t).div_ceil(IK_CHUNK), max_chunks))
+}
+
+/// Every `(tile width, KV-chunk bucket)` a prefill of a prompt of up to `max_ctx` rows asks for,
+/// from any row prefix reuse leaves it at.
+fn ik_prefill_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> std::collections::BTreeSet<(u64, u64)> {
+    crate::engine::prefill_shapes::every_prompt(
+        max_ctx,
+        crate::engine::prefill_shapes::Starts::Any { cap: tile },
+        |pos, left| {
+            let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
+            (tv, (t, nch))
+        },
+    )
+}
+
+/// Whether `t` is a width the ladder pads tiles to. The others are tails that run unpadded
+/// because the padded rows would pass the end of the context; they are reached only by a prompt
+/// that ends within one tile of the context.
+// TODO(rusty-bends-overhaul): every tile `ik_tile_at` returns with room for its padding has a
+// padded width.
+fn ik_padded_width(t: u64, tile: u64) -> bool {
+    ik_tile_rows(t, tile, u64::MAX) == t
 }
 
 // ============================================================================
@@ -3085,17 +3108,21 @@ impl Inkling2Engine {
                     )?;
                 }
                 let reqs = build_requests.unwrap_or(&[]);
-                let mut tiles = std::collections::BTreeSet::from([prefill_tile]);
+                // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
+                // start, by the prefill's own tile picker (`ik_tile_at`); the unpadded tails at
+                // the context's end are left to their first use (reported below), except the
+                // ones a requested prompt runs.
+                let every = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
+                let (mut keys, unpadded): (std::collections::BTreeSet<(u64, u64)>, std::collections::BTreeSet<(u64, u64)>) = every
+                    .into_iter()
+                    .partition(|&(t, _)| ik_padded_width(t, prefill_tile));
                 let mut vis_tok_counts = Vec::new();
                 for req in reqs {
-                    let mut pos = 0usize;
-                    while pos < req.prompt.len() {
-                        let tv = ik_tile_take((req.prompt.len() - pos) as u64, prefill_tile);
-                        let t =
-                            ik_tile_rows(tv, prefill_tile, max_ctx.saturating_sub(pos as u64));
-                        tiles.insert(t);
-                        pos += tv as usize;
-                    }
+                    let len = req.prompt.len() as u64;
+                    keys.extend(crate::engine::prefill_shapes::walk(0, len, &|pos, left| {
+                        let (tv, t, nch) = ik_tile_at(pos, left, prefill_tile, max_ctx, max_chunks);
+                        (tv, (t, nch))
+                    }));
                     for im in req.images {
                         if let Some(v) = vision.as_ref() {
                             let m = v.merge();
@@ -3103,20 +3130,11 @@ impl Inkling2Engine {
                         }
                     }
                 }
+                let unpadded_left = unpadded.iter().filter(|k| !keys.contains(k)).count();
+                let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
                 let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
                 let kinds = dims.kinds();
-                // Add first-chunk text tails only to a prompt-free build. Vision uses the
-                // original tiles. Prompt-specific builds still cover their actual widths.
-                if reqs.is_empty() {
-                    tiles.extend(ik_tail_tiles(prefill_tile));
-                }
-                let first = step_bucket(1, max_chunks);
                 for &t in &tiles {
-                    let active = if reqs.is_empty() && t < prefill_tile {
-                        std::slice::from_ref(&first)
-                    } else {
-                        &buckets[..]
-                    };
                     compile_only(
                         build_embed_graph(&dims, t, &elf_hashes),
                         &format!("embed T={t}"),
@@ -3125,22 +3143,32 @@ impl Inkling2Engine {
                         build_final_graph(&dims, t, &elf_hashes),
                         &format!("final T={t}"),
                     )?;
-                    for &kind in &kinds {
-                        if kind.sliding {
-                            compile_only(
-                                try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
-                                &format!("prefill {} T={t}", kind.tag()),
-                            )?;
-                        } else {
-                            for &b in active {
-                                compile_only(
-                                    try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
-                                    &format!("prefill {} T={t} C={b}", kind.tag()),
-                                )?;
-                            }
-                        }
+                    for &kind in kinds.iter().filter(|k| k.sliding) {
+                        compile_only(
+                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
+                            &format!("prefill {} T={t}", kind.tag()),
+                        )?;
                     }
                 }
+                for &(t, b) in &keys {
+                    for &kind in kinds.iter().filter(|k| !k.sliding) {
+                        compile_only(
+                            try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
+                            &format!("prefill {} T={t} C={b}", kind.tag()),
+                        )?;
+                    }
+                }
+                crate::engine::prefill_shapes::report(
+                    "inkling2",
+                    max_ctx,
+                    keys.len(),
+                    &[(
+                        unpadded_left,
+                        format!(
+                            "unpadded tail tiles of a prompt that ends within {prefill_tile} rows of the context (their padding would pass its end)"
+                        ),
+                    )],
+                );
                 if let Some(v) = vision.as_ref() {
                     vis_ws_off = v.compile_offcard(
                         &api,
@@ -5373,10 +5401,14 @@ impl Inkling2Engine {
             }
             // `tv` prompt rows run as a tile of `t` rows (a ladder of sizes: the rows past the prompt
             // are computed, written past the cursor and never read; the next pass writes them again)
-            let tv = ik_tile_take((prompt_ids.len() - pos) as u64, self.prefill_tile);
-            let t = ik_tile_rows(tv, self.prefill_tile, self.max_ctx.saturating_sub(pos as u64));
+            let (tv, t, nch) = ik_tile_at(
+                pos as u64,
+                (prompt_ids.len() - pos) as u64,
+                self.prefill_tile,
+                self.max_ctx,
+                self.max_chunks,
+            );
             let end_pos = pos as u64 + t;
-            let nch = step_bucket(end_pos.div_ceil(IK_CHUNK), self.max_chunks);
             self.reuse.will_write(end_pos);
             last_tile = t;
             last_valid = tv;
@@ -5857,23 +5889,41 @@ mod tests {
     use super::*;
 
 
+    /// The build's key set holds every `(tile width, bucket)` a prefill launches, for every
+    /// prompt length up to the context and every row prefix reuse can start it at, with and
+    /// without the drafter's rows (they do not move the context's end). Lanes run the same
+    /// `prefill_tiles` of the one engine.
     #[test]
-    fn prompt_free_build_covers_the_padded_inkling_tail_widths() {
-        for tile in [IK_MIN_PREFILL_TILE, 16, 32, 64, 128, IK_MAX_PREFILL_TILE] {
-            let tails = ik_tail_tiles(tile);
-            assert!(tails.iter().all(|&t| t >= IK_MIN_PREFILL_TILE && t < tile));
-            for left in 1..=2 * tile {
-                let t = ik_tile_rows(ik_tile_take(left, tile), tile, IK_CHUNK);
-                assert!(
-                    t == tile || tails.contains(&t),
-                    "tile={tile} left={left} t={t}"
-                );
+    fn build_cache_keys_are_every_key_a_prompt_launches() {
+        for (max_ctx, tile) in [(IK_CHUNK, 64u64), (2 * IK_CHUNK, IK_MAX_PREFILL_TILE)] {
+            let max_chunks = max_ctx / IK_CHUNK;
+            let keys = ik_prefill_keys(max_ctx, tile, max_chunks);
+            let step = |pos, left| {
+                let (tv, t, nch) = ik_tile_at(pos, left, tile, max_ctx, max_chunks);
+                (tv, (t, nch))
+            };
+            let mut launched = std::collections::BTreeSet::new();
+            // every start on a coarse grid and near the end, every length from it
+            let starts = (0..max_ctx).step_by(331).chain(max_ctx - 2 * tile..max_ctx);
+            for start in starts {
+                for len in start + 1..=max_ctx {
+                    for k in crate::engine::prefill_shapes::walk(start, len, &step) {
+                        assert!(keys.contains(&k), "ctx {max_ctx} tile {tile} {start}..{len}: {k:?}");
+                        launched.insert(k);
+                    }
+                }
+            }
+            assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
+            // the padded widths are the ladder, in every bucket; the rest only at the end
+            let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
+            for &(t, b) in &keys {
+                if ik_padded_width(t, tile) {
+                    assert!(t >= IK_MIN_PREFILL_TILE && t <= tile && (t == tile || t.is_power_of_two()));
+                } else {
+                    assert_eq!(b, *buckets.last().unwrap(), "T={t}");
+                }
             }
         }
-        assert_eq!(
-            ik_tail_tiles(128).into_iter().collect::<Vec<_>>(),
-            [8, 16, 32, 64]
-        );
     }
 
     #[test]
@@ -5884,19 +5934,14 @@ mod tests {
             assert_eq!(buckets[0], step_bucket(1, max_chunks));
         }
         let max_ctx = 2 * IK_CHUNK;
-        for t in ik_tail_tiles(128) {
+        let keys = ik_prefill_keys(max_ctx, 128, 2);
+        // what the build compiles for a narrow tile (a sliding layer once, at bucket 0) is what
+        // `ensure_app` compiles at the bucket the tile runs in
+        for &(t, b) in keys.iter().filter(|k| k.0 < 128) {
             for kind in dims.kinds() {
-                let b = if kind.sliding { 0 } else { 1 };
-                let built = try_build_app_graph(&dims, kind, t, max_ctx, b, &[]).unwrap();
-                let run = try_build_app_graph(
-                    &dims,
-                    kind,
-                    t,
-                    max_ctx,
-                    step_bucket(t.div_ceil(IK_CHUNK), 2),
-                    &[],
-                )
-                .unwrap();
+                let built_b = if kind.sliding { 0 } else { b };
+                let built = try_build_app_graph(&dims, kind, t, max_ctx, built_b, &[]).unwrap();
+                let run = try_build_app_graph(&dims, kind, t, max_ctx, b, &[]).unwrap();
                 assert_eq!(built.recipe_name(), run.recipe_name());
                 assert_eq!(built.fingerprint("test"), run.fingerprint("test"));
             }

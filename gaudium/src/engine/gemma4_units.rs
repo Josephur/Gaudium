@@ -120,11 +120,17 @@ pub(super) fn split_tiles(len: u64, tile: u64) -> Vec<Tile> {
     let mut tiles = Vec::new();
     let mut pos = 0u64;
     while pos < len {
-        let t = (len - pos).min(tile);
+        let t = tile_rows(len - pos, tile);
         tiles.push(Tile { pos, t });
         pos += t;
     }
     tiles
+}
+
+/// The rows of the prefill tile with `left` prompt rows to go: a full tile, or the prompt's last
+/// rows unpadded.
+pub(super) fn tile_rows(left: u64, tile: u64) -> u64 {
+    left.min(tile)
 }
 
 /// The largest end of the image blocks (`(first row, rows)`) over the rows `[a, b)` (0: none).

@@ -67,6 +67,30 @@ pub(crate) fn direct_context_supported(n: u64) -> bool {
 }
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
+
+/// The prefill tile at row `pos` with `left` prompt rows to go: its rows (a full tile, or the
+/// prompt's last rows unpadded) and the KV chunks its attention reads. A prefix reuse resumes
+/// on a tile boundary, so a prompt's tiles are the ones from row 0.
+pub(crate) fn q3_tile_at(pos: u64, left: u64, tile: u64, max_chunks: u64) -> (u64, u64) {
+    let t = left.min(tile);
+    (t, (pos + t).div_ceil(KV_CHUNK).clamp(1, max_chunks))
+}
+
+/// Every `(tile rows, chunks)` a prefill of a prompt of up to `max_prompt` rows runs.
+pub(crate) fn q3_tile_keys(
+    max_prompt: u64,
+    tile: u64,
+    max_chunks: u64,
+) -> std::collections::BTreeSet<(u64, u64)> {
+    crate::engine::prefill_shapes::every_prompt(
+        max_prompt,
+        crate::engine::prefill_shapes::Starts::Zero { cap: tile },
+        |pos, left| {
+            let k = q3_tile_at(pos, left, tile, max_chunks);
+            (k.0, k)
+        },
+    )
+}
 /// Minimum pre-planned shared workspace bytes so lazily compiled remainder tiles never need HBM allocs.
 pub(crate) const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable host pinned staging buffer size for chunked weight uploads.
@@ -3038,6 +3062,26 @@ impl Qwen3Engine {
                     }
                 );
             }
+            if plan_only {
+                // the attention recipe of a last tile reads the chunks it ends in: those between
+                // the first and the last chunk count are left to their first use
+                let later = q3_tile_keys(max_ctx, prefill_tile, max_chunks)
+                    .into_iter()
+                    .filter(|&(t, nch)| t < prefill_tile && nch > 1 && nch < max_chunks)
+                    .count();
+                crate::engine::prefill_shapes::report(
+                    "qwen3",
+                    max_ctx,
+                    q3_tile_keys(max_ctx, prefill_tile, max_chunks).len() - later,
+                    &[(
+                        later,
+                        format!(
+                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (a prompt's last rows run unpadded)",
+                            max_chunks.saturating_sub(1)
+                        ),
+                    )],
+                );
+            }
         }
         let base_plan = fixed_plan.with_prefill_and_ws(raw_pf_scratch_bytes, max_ws, prof_bytes);
         let base_total = base_plan.base_total;
@@ -5200,9 +5244,13 @@ impl Qwen3Engine {
                     break;
                 }
                 wave_final_x = None;
-                let tile_len = (prompt_ids.len() - pos).min(self.prefill_tile as usize) as u64;
+                let (tile_len, nch) = q3_tile_at(
+                    pos as u64,
+                    (prompt_ids.len() - pos) as u64,
+                    self.prefill_tile,
+                    self.max_chunks,
+                );
                 let end_pos = (pos as u64) + tile_len;
-                let nch = end_pos.div_ceil(KV_CHUNK).clamp(1, self.max_chunks);
                 last_tile_len = tile_len;
 
                 let t_recipes = Instant::now();
@@ -6755,6 +6803,29 @@ pub(crate) fn is_generic_layer_weight(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key set is every `(rows, chunks)` a prefill runs, for every prompt length up to the
+    /// context, from row 0 or from any tile boundary a prefix reuse resumes at.
+    #[test]
+    fn q3_tile_keys_are_every_tile_a_prompt_runs() {
+        for (max_ctx, tile) in [(KV_CHUNK, 512u64), (3 * KV_CHUNK, 256)] {
+            let max_chunks = max_ctx / KV_CHUNK;
+            let keys = q3_tile_keys(max_ctx, tile, max_chunks);
+            let mut run = std::collections::BTreeSet::new();
+            for len in 1..=max_ctx {
+                for resume in (0..len).step_by(tile as usize).step_by(3) {
+                    let mut pos = resume;
+                    while pos < len {
+                        let k = q3_tile_at(pos, len - pos, tile, max_chunks);
+                        assert!(keys.contains(&k), "len {len} from {resume}: {k:?}");
+                        run.insert(k);
+                        pos += k.0;
+                    }
+                }
+            }
+            assert_eq!(keys, run);
+        }
+    }
 
     #[test]
     fn forced_replay_bypasses_the_recipe_verifier_even_with_a_logprob_readout() {
