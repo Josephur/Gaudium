@@ -700,9 +700,10 @@ impl HostTier {
     pub fn calibrate(&mut self, copier: &mut dyn Copier) -> Result<(), String> {
         let (dev, cache_bytes) = self.rows.a_cache();
         let bytes = hc_calibrate_bytes(CALIBRATE_BYTES, cache_bytes);
-        let mut leave = self
-            .cache
-            .admit_beside("the buffer of its first copies", crate::hostmem::AnonMap::mapped_len(bytes))?;
+        let mut leave = self.cache.admit_beside(
+            "the buffer of its first copies",
+            crate::hostmem::AnonMap::mapped_len(bytes),
+        )?;
         let mut map = crate::hostmem::AnonMap::stored(bytes, &mut leave)?;
         let pieces = [Piece {
             dev,
@@ -1459,7 +1460,10 @@ pub(crate) fn build(
     // does not fit is refused, with the numbers, before a page of it exists.
     let ring_leave = cache.admit_beside(
         "its pinned transfer ring",
-        XferRing::planned_bytes(crate::synapse::xfer::RING_BUFS, crate::synapse::xfer::RING_BUF_BYTES),
+        XferRing::planned_bytes(
+            crate::synapse::xfer::RING_BUFS,
+            crate::synapse::xfer::RING_BUF_BYTES,
+        ),
     );
     let ring_leave = match ring_leave {
         Ok(leave) => leave,

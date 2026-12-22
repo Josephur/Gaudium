@@ -11,7 +11,8 @@
 //! not express), and the one layout the reference fails on itself (`Animation::advance`).
 //!
 //! Every frame equals, byte for byte, what the reference image library shows for it after a
-//! conversion to RGB. For the first frame, a transparent index also gives `Still::alpha`. The rules that make it so:
+//! conversion to RGB. For the first frame, a transparent index also gives `Still::alpha`.
+//! The rules that make it so:
 //!
 //! * The canvas is the logical screen, enlarged to hold the first frame.
 //! * A colour table whose every entry `i` is the grey `(i, i, i)` counts as no table, and a

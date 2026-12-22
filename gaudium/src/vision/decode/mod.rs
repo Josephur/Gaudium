@@ -560,11 +560,12 @@ mod tests {
         })
     }
 
-    /// The image fixtures of the decoders (frame 0 of an animation) the reference image library
-    /// reports transparency data for, through the Inkling 2 rule, against the RGB the reference image processor
-    /// feeds its tower (`tests/data/vision/inkling2/make_alpha_refs.py`): the file, its size
-    /// and the FNV-1a hash of the RGB. Every other fixture has no alpha, so the rule
-    /// leaves it as the plain decode (whose pixels each decoder's own tests check).
+    /// The image fixtures of the decoders (frame 0 of an animation) the reference image
+    /// library reports transparency data for, through the Inkling 2 rule, against the RGB the
+    /// reference image processor feeds its tower (`tests/data/vision/inkling2/
+    /// make_alpha_refs.py`): the file, its size and the FNV-1a hash of the RGB. Every other
+    /// fixture has no alpha, so the rule leaves it as the plain decode (whose pixels each
+    /// decoder's own tests check).
     #[test]
     fn transparent_stills_match_the_reference_composite() {
         const REFS: &[(&str, usize, usize, u64)] = &[

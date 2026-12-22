@@ -1923,7 +1923,10 @@ mod tests {
         // more than the host has with every entry gone: the load is refused with the numbers,
         // and the entries stay
         let e = store(Some(&shared), 21 * MIB).unwrap_err();
-        assert!(e.contains("the MoE expert store needs") && e.contains("the cache could give back"), "{e}");
+        assert!(
+            e.contains("the MoE expert store needs") && e.contains("the cache could give back"),
+            "{e}"
+        );
         assert!(shared.inner.lock().unwrap().contains(b));
         // the other way round: with the experts' memory taken, a save that finds no room on the
         // host is not made, and no expert memory is given back for it

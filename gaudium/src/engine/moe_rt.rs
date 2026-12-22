@@ -971,17 +971,23 @@ mod tests {
                 let mut sup = Vec::new();
                 for (start, n, p0) in [(first, 4u64, parity0), (first + 4, 3, parity0 ^ (4 % 2))] {
                     for t in 0..n {
-                        sup.push(super_tile_state(&st, &slots, plan, (T, 0), start + t, t, p0).unwrap());
+                        let io = super_tile_state(&st, &slots, plan, (T, 0), start + t, t, p0);
+                        sup.push(io.unwrap());
                     }
                 }
                 assert_eq!(sup, lp, "first {first} parity {parity0}");
                 // every tile reads the state the tile before it wrote, across both super tiles
                 for w in sup.windows(2) {
-                    assert_eq!((w[1].s_in, w[1].cs_in), (w[0].s_out, w[0].cs_out), "first {first} parity {parity0}");
+                    assert_eq!(
+                        (w[1].s_in, w[1].cs_in),
+                        (w[0].s_out, w[0].cs_out),
+                        "first {first} parity {parity0}"
+                    );
                 }
                 // the kept positions are written by the tile that ends there
                 for &(tiles, slot) in &plan.captures {
-                    if let Some(io) = tiles.checked_sub(first + 1).and_then(|i| sup.get(i as usize)) {
+                    let at = tiles.checked_sub(first + 1);
+                    if let Some(io) = at.and_then(|i| sup.get(i as usize)) {
                         assert_eq!((io.s_out, io.cs_out), (1000 + slot as u64, 2000 + slot as u64));
                     }
                 }

@@ -391,7 +391,10 @@ impl HostExperts {
 /// leaves for it. The prefix store never makes the expert store give way: a save asks the host
 /// for what is left beside it, and is not made when that is short.
 // TODO(rusty-bends-overhaul): the expert store takes room from the prefix store, never the reverse.
-pub(crate) fn store_leave(cache: Option<&crate::cache_ram::SharedCache>, need: u64) -> Result<crate::hostmem::Admitted, String> {
+pub(crate) fn store_leave(
+    cache: Option<&crate::cache_ram::SharedCache>,
+    need: u64,
+) -> Result<crate::hostmem::Admitted, String> {
     const WHAT: &str = "the MoE expert store";
     match cache {
         Some(c) => c.admit_beside(WHAT, need),
