@@ -3738,6 +3738,7 @@ fn write_json(stream: &mut Conn, status: u16, json: &str) {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        429 => "Too Many Requests",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
         529 => "Overloaded",

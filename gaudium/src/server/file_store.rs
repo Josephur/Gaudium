@@ -11,9 +11,11 @@
 //! verified ledger (`verified/file_store.bend`):
 //! - `fs_restore` counts the files found at start and `fs_start` refuses to start when they hold
 //!   more than the configured quota (a quota lowered since);
-//! - `fs_hold` reserves an upload's room before its bytes are read (its declared size, or the
-//!   per-file cap, at most the free bytes), so uploads in progress never stage more than the
-//!   quota; the reservation counts as used and its ticket is given back once (`fs_delete`, then
+//! - `fs_hold` reserves an upload's room before its bytes are read (its declared size, at most
+//!   the free bytes), so uploads in progress never stage more than the quota; an upload of
+//!   unknown size reserves [`UPLOAD_STEP_BYTES`] and grows its reservation as its bytes arrive
+//!   (the old one given back with `fs_delete` and a larger one taken with `fs_hold` under one
+//!   lock), so a slow upload holds about what it sent, not the per-file cap; the reservation counts as used and its ticket is given back once (`fs_delete`, then
 //!   `fs_kill`), at commit or when the upload is dropped;
 //! - `fs_commit` decides a staged upload: refused past its reservation or the id limit, else as
 //!   `fs_upload` decides it against the per-file cap and the free bytes, handing out the id;
@@ -61,6 +63,14 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 16 << 30;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 512 << 20;
 /// The default most files the store holds (`--files-max-count`), uploads in progress included.
 pub const DEFAULT_MAX_FILES: u64 = 10_000;
+/// The default most uploads in progress at once (`--files-max-uploads`).
+pub const DEFAULT_MAX_UPLOADS: u64 = 16;
+/// The default slowest an upload may arrive once its grace period is over (`--files-min-rate-kb`),
+/// in bytes per second.
+pub const DEFAULT_MIN_RATE_BYTES: u64 = 32 << 10;
+/// The first reservation of an upload of unknown size (a chunked body); it grows (at least
+/// doubling) as the bytes arrive.
+pub const UPLOAD_STEP_BYTES: u64 = 4 << 20;
 /// Ids are 12 hexadecimal digits of the counter: values from `ID_LIMIT - 1` on are not handed out
 /// (`fs_commit`'s id limit) and not read back.
 const ID_LIMIT: u64 = 1 << 48;
@@ -82,6 +92,11 @@ pub struct FileStoreOptions {
     pub max_file_bytes: u64,
     /// The most files the store holds, whatever their size (uploads in progress included).
     pub max_files: u64,
+    /// The most uploads in progress at once; past it an upload is refused with 429.
+    pub max_uploads: u64,
+    /// After the grace period, an upload that has arrived slower than this (bytes per second,
+    /// averaged from the end of the grace period) is cut off; 0: no minimum.
+    pub min_rate_bytes: u64,
 }
 
 impl Default for FileStoreOptions {
@@ -91,6 +106,8 @@ impl Default for FileStoreOptions {
             quota_bytes: DEFAULT_QUOTA_BYTES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_files: DEFAULT_MAX_FILES,
+            max_uploads: DEFAULT_MAX_UPLOADS,
+            min_rate_bytes: DEFAULT_MIN_RATE_BYTES,
         }
     }
 }
@@ -259,6 +276,15 @@ impl Drop for Staged<'_> {
     }
 }
 
+/// One upload in progress, admitted by [`FileStore::begin_upload`].
+pub struct UploadGuard<'a>(&'a FileStore);
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.uploads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Held {
     meta: FileMeta,
     /// The ledger's view of the file. A delete gives its bytes back (`fs_delete`) and its slot
@@ -294,6 +320,10 @@ pub struct FileStore {
     max_files: u64,
     inner: Mutex<Inner>,
     staging: AtomicU64,
+    /// Uploads in progress over HTTP (`begin_upload`).
+    uploads: AtomicU64,
+    /// The id counter last written to disk (`persist_next`).
+    next_written: Mutex<u64>,
     /// Files found at start whose metadata could not be read: (count, bytes). Their bytes stay
     /// counted; reported at start.
     unreadable: (u64, u64),
@@ -506,9 +536,17 @@ impl FileStore {
             let Some(id) = name.strip_suffix(".json") else {
                 continue;
             };
-            let Some(num) = id_num(id).filter(|&n| n < ID_LIMIT - 1) else {
+            let Some(num) = id_num(id) else {
                 continue;
             };
+            if num >= ID_LIMIT - 1 {
+                // never handed out: placed by hand. Counting it would retire every id; skipping
+                // it would leave its bytes on disk outside the quota.
+                return Err(format!(
+                    "--files-dir {}: '{name}' has an id at or past the id limit, which this server                      never hands out; stop the server and remove {id}.json and {id}.data",
+                    dir.display()
+                ));
+            }
             let data = dir.join(format!("{id}.data"));
             let Ok(size) = fs::metadata(&data).map(|m| m.len()) else {
                 // a file whose data was removed by hand: nothing to serve or count
@@ -588,6 +626,8 @@ impl FileStore {
                 files,
             }),
             staging: AtomicU64::new(0),
+            uploads: AtomicU64::new(0),
+            next_written: Mutex::new(saved_next),
             unreadable,
         })
     }
@@ -630,9 +670,10 @@ impl FileStore {
     }
 
     /// Takes a slot of the file count (refused when the store holds its most files), reserves
-    /// room for an upload of `want` bytes (`None`: the size is not known; the per-file cap is
-    /// reserved), at most the free bytes, and streams `src` to a staging file: up to the
-    /// reservation, plus one byte to tell that the source has more (that byte is not written).
+    /// room for an upload of `want` bytes (`None`: the size is not known; [`UPLOAD_STEP_BYTES`]
+    /// is reserved first and the reservation grows as the bytes arrive, up to the per-file cap),
+    /// at most the free bytes, and streams `src` to a staging file: up to the reservation, plus
+    /// one byte to tell that the source has more (that byte is not written).
     pub fn stage(&self, want: Option<u64>, src: &mut dyn Read) -> Result<Staged<'_>, FileError> {
         let ticket = {
             let mut g = self.lock();
@@ -643,7 +684,7 @@ impl FileStore {
             if let FsTake::FsTooMany(live, max) = t {
                 return Err(FileError::TooManyFiles { live, max });
             }
-            let h = fs_hold(g.ledger, self.cap, want.unwrap_or(self.cap));
+            let h = fs_hold(g.ledger, self.cap, want.unwrap_or(UPLOAD_STEP_BYTES));
             g.ledger = fs_hold_ledger(h);
             fs_hold_ticket(h)
         };
@@ -661,17 +702,34 @@ impl FileStore {
             partial: false,
             head: Vec::new(),
         };
-        let room = fs_size(ticket);
         let mut f = fs::File::create(&staged.path).map_err(|e| io_err("staging file", e))?;
-        let mut limited = src.take(room.saturating_add(1));
+        // an upload of unknown size may grow its reservation while it is below the cap
+        let mut growing = want.is_none() && fs_size(ticket) < self.cap;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = match limited.read(&mut buf) {
+            let room = fs_size(staged.ticket);
+            // past a reservation that cannot grow, one byte more only tells there are more
+            let limit = if growing {
+                buf.len()
+            } else {
+                room.saturating_add(1)
+                    .saturating_sub(staged.size)
+                    .min(buf.len() as u64) as usize
+            };
+            if limit == 0 {
+                break;
+            }
+            let n = match src.read(&mut buf[..limit]) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(FileError::BadUpload(e.to_string())),
             };
+            let need = staged.size + n as u64;
+            if growing && need > room {
+                growing = self.grow(&mut staged.ticket, need);
+            }
+            let room = fs_size(staged.ticket);
             if staged.head.len() < SNIFF_BYTES {
                 let take = (SNIFF_BYTES - staged.head.len()).min(n);
                 staged.head.extend_from_slice(&buf[..take]);
@@ -681,10 +739,48 @@ impl FileStore {
             f.write_all(&buf[..keep])
                 .map_err(|e| io_err("staging file", e))?;
             staged.partial |= keep < n;
-            staged.size += n as u64;
+            staged.size = need.min(room.saturating_add(1));
         }
         f.sync_all().map_err(|e| io_err("staging file", e))?;
         Ok(staged)
+    }
+
+    /// Writes the id counter `next` to disk unless a larger value is there already: commits
+    /// write it without the store lock, so a later commit's counter may land first, and the file
+    /// must never go back (ids are not handed out again across restarts).
+    // TODO(rusty-bends-overhaul): the id counter on disk never decreases, and after a commit it is above the committed id.
+    fn persist_next(&self, next: u64) -> Result<(), FileError> {
+        let mut written = self.next_written.lock().unwrap_or_else(|e| e.into_inner());
+        if next > *written {
+            write_atomic(&self.dir.join(NEXT_FILE), format!("{next}\n").as_bytes())
+                .map_err(|e| io_err("id counter", e))?;
+            *written = next;
+        }
+        Ok(())
+    }
+
+    /// Grows the reservation `ticket` of an upload of unknown size to cover `need` bytes (at
+    /// least doubling it, at most the cap and the free bytes). Whether it may grow again: it
+    /// covers `need` and is still below the cap.
+    // TODO(rusty-bends-overhaul): a grown reservation is the old one given back (fs_delete) and a new fs_hold taken under one lock, so reservations never exceed the free bytes, the new room is at least the old one, and the old ticket is never given back twice.
+    fn grow(&self, ticket: &mut FsEntry, need: u64) -> bool {
+        let mut g = self.lock();
+        let want = need.max(fs_size(*ticket).saturating_mul(2));
+        let h = fs_hold(fs_delete(g.ledger, *ticket), self.cap, want);
+        g.ledger = fs_hold_ledger(h);
+        *ticket = fs_hold_ticket(h);
+        let room = fs_size(*ticket);
+        room >= need && room < self.cap
+    }
+
+    /// Admits one more upload in progress when fewer than `max` are (`--files-max-uploads`); the
+    /// admission ends when the guard drops. `None`: `max` uploads are already in progress.
+    // TODO(rusty-bends-overhaul): uploads in progress never exceed max, and each admission is given back exactly once.
+    pub fn begin_upload(&self, max: u64) -> Option<UploadGuard<'_>> {
+        self.uploads
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .ok()
+            .map(|_| UploadGuard(self))
     }
 
     fn refusal(&self, r: FsUpload, l: FsLedger, staged: &Staged) -> FileError {
@@ -755,12 +851,14 @@ impl FileStore {
             owner: owner.0.clone(),
             num,
         };
-        let written = (|| {
-            write_atomic(
-                &self.dir.join(NEXT_FILE),
-                format!("{}\n", fs_next(after)).as_bytes(),
-            )
-            .map_err(|e| io_err("id counter", e))?;
+        // The disk writes (two of them synced) run without the store lock, so lists, reads and
+        // other uploads go on meanwhile; the file is not in the index until they are done, so
+        // nothing else sees or deletes it. A panic in them is taken as a failed write, so its
+        // bytes and slot are given back below rather than staying counted until a restart.
+        drop(g);
+        let next = fs_next(after);
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.persist_next(next)?;
             let data = self.dir.join(format!("{id}.data"));
             fs::rename(&staged.path, &data).map_err(|e| io_err("file data", e))?;
             if let Err(e) = write_atomic(
@@ -771,7 +869,9 @@ impl FileStore {
                 return Err(io_err("file metadata", e));
             }
             Ok(())
-        })();
+        }))
+        .unwrap_or_else(|_| Err(FileError::Io("the file write panicked".into())));
+        let mut g = self.lock();
         if let Err(e) = written {
             g.ledger = fs_delete(g.ledger, entry);
             g.count = fs_count_give(g.count, true);
@@ -1206,5 +1306,137 @@ mod tests {
         assert_eq!(id_num("file-00000000002a0123456789ab"), Some(42));
         assert_eq!(id_num("file-xyz"), None);
         assert_eq!(id_num("file_00000000002a0123456789ab"), None);
+    }
+
+    /// A chunked body that sends `first` bytes, then waits until its channel closes.
+    struct Trickle {
+        first: usize,
+        rx: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.first > 0 {
+                let n = self.first.min(buf.len());
+                buf[..n].fill(b'x');
+                self.first -= n;
+                return Ok(n);
+            }
+            let _ = self.rx.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn slow_chunked_uploads_hold_what_they_sent_and_a_sized_upload_still_fits() {
+        let d = tmp("slow-chunked");
+        let quota = 16 << 20;
+        let s = FileStore::open(&d, quota, quota, DEFAULT_MAX_FILES).unwrap();
+        let me = Owner::of_key("k");
+        std::thread::scope(|scope| {
+            let mut senders = Vec::new();
+            let mut slow = Vec::new();
+            for _ in 0..2 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                senders.push(tx);
+                let s = &s;
+                slow.push(scope.spawn(move || {
+                    s.stage(None, &mut Trickle { first: 1024, rx }).map(|st| st.size())
+                }));
+            }
+            let t0 = std::time::Instant::now();
+            while s.usage().0 < 2 * UPLOAD_STEP_BYTES {
+                assert!(t0.elapsed().as_secs() < 10, "{:?}", s.usage());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // each slow upload holds its first step, not the per-file cap (the whole quota)
+            assert_eq!(s.usage().0, 2 * UPLOAD_STEP_BYTES);
+            let sized = vec![b'y'; (quota - 2 * UPLOAD_STEP_BYTES) as usize];
+            let m = s.create(&me, "sized", None, "batch", false, &sized).unwrap();
+            assert_eq!(m.bytes, sized.len() as u64);
+            drop(senders);
+            for t in slow {
+                assert_eq!(t.join().unwrap().unwrap(), 1024);
+            }
+        });
+        // the slow uploads' reservations are given back when they drop
+        assert_eq!(s.usage().0, quota - 2 * UPLOAD_STEP_BYTES);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_chunked_upload_grows_to_its_size_and_stops_at_the_cap_or_the_free_bytes() {
+        let d = tmp("grow");
+        let cap = 3 * UPLOAD_STEP_BYTES;
+        let s = FileStore::open(&d, 8 * UPLOAD_STEP_BYTES, cap, DEFAULT_MAX_FILES).unwrap();
+        let me = Owner::of_key("k");
+        let body: Vec<u8> = (0..cap as usize - 5).map(|i| (i % 251) as u8).collect();
+        let st = s.stage(None, &mut &body[..]).unwrap();
+        assert_eq!(st.size(), body.len() as u64);
+        let m = s.commit(st, &me, "grown", None, "batch", false).unwrap();
+        let (_, mut f) = s.open_content(&me, &m.id).unwrap();
+        let mut back = Vec::new();
+        f.read_to_end(&mut back).unwrap();
+        assert!(back == body, "content differs");
+        assert_eq!(s.usage().0, body.len() as u64);
+        // past the cap: refused as too large, read one byte past it
+        let big = vec![0u8; cap as usize + 100];
+        let st = s.stage(None, &mut &big[..]).unwrap();
+        assert_eq!(st.size(), cap + 1);
+        assert_eq!(s.precheck(&st), Err(FileError::TooLarge { cap }));
+        drop(st);
+        // past the free bytes (fewer than the cap now): refused over quota, partial
+        let fill = vec![0u8; 2 * UPLOAD_STEP_BYTES as usize];
+        for _ in 0..2 {
+            s.create(&me, "fill", None, "batch", false, &fill).unwrap();
+        }
+        let free = s.usage().1;
+        assert!(free < cap);
+        let st = s.stage(None, &mut &big[..free as usize + 10]).unwrap();
+        assert_eq!(st.size(), free + 1);
+        assert!(matches!(s.precheck(&st), Err(FileError::OverQuota { partial: true, .. })));
+        drop(st);
+        assert_eq!(s.usage().0, (body.len() + 2 * fill.len()) as u64);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn uploads_in_progress_are_bounded_and_given_back_once() {
+        let d = tmp("uploads");
+        let s = FileStore::open(&d, 100, 60, DEFAULT_MAX_FILES).unwrap();
+        let a = s.begin_upload(2).unwrap();
+        let b = s.begin_upload(2).unwrap();
+        assert!(s.begin_upload(2).is_none());
+        drop(a);
+        let c = s.begin_upload(2).unwrap();
+        assert!(s.begin_upload(2).is_none());
+        drop((b, c));
+        assert!(s.begin_upload(1).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_id_counter_on_disk_never_goes_back() {
+        let d = tmp("next");
+        let s = FileStore::open(&d, 100, 60, DEFAULT_MAX_FILES).unwrap();
+        let read = || fs::read_to_string(d.join(NEXT_FILE)).unwrap();
+        s.persist_next(7).unwrap();
+        s.persist_next(5).unwrap();
+        assert_eq!(read(), "7\n");
+        s.persist_next(9).unwrap();
+        assert_eq!(read(), "9\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_with_an_id_at_the_limit_refuses_the_start() {
+        let d = tmp("id-limit");
+        fs::create_dir_all(&d).unwrap();
+        let id = format!("file-{:012x}{:012x}", ID_LIMIT - 1, 0);
+        fs::write(d.join(format!("{id}.data")), b"abc").unwrap();
+        fs::write(d.join(format!("{id}.json")), b"{}").unwrap();
+        let e = FileStore::open(&d, 100, 60, DEFAULT_MAX_FILES).err().expect("refused");
+        assert!(e.contains("id limit") && e.contains(&id), "{e}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

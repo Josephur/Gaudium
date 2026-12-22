@@ -16,17 +16,26 @@ Ids are `file-<12 hex digits of the counter><12 random hex digits>`.
 ## The quota
 
 - `--files-quota-gb` is the total the files may hold. Uploads in progress reserve their room
-  before their bytes are read: the declared body size, or the per-file cap (`--files-max-mb`) for
-  a chunked upload, at most the free bytes. The status line and the refusals count those
-  reservations as in use. An upload larger than what it could reserve is refused as soon as it
-  passes it.
+  before their bytes are read: the declared body size, at most the free bytes. A chunked upload
+  (no declared size) reserves 4 MiB first and grows its reservation, at least doubling it, as its
+  bytes arrive, up to the per-file cap (`--files-max-mb`) and the free bytes, so a slow upload
+  holds about what it has sent. The status line and the refusals count those reservations as in
+  use. An upload larger than what it could reserve is refused as soon as it passes it.
+
+## Slow and concurrent uploads
+
+- `--files-min-rate-kb` (default 32 KiB/s; 0 = no minimum): from 30 s after an upload began, it
+  must average at least this rate since then, or it is cut off (400) and its reservation and
+  file-count slot are given back. Each read may also wait at most 60 s.
+- `--files-max-uploads` (default 16): uploads in progress at once. One past it is refused (429)
+  before its bytes are stored.
 - At start the files in the directory are counted. If they hold more than the quota (the quota
   was lowered since), the server does not start and says how many bytes they hold. Raise the
   quota, or stop the server and remove files as below.
 
 ## The file count
 
-- `--files-max-count` (default 10000) bounds the number of files, whatever their size, so that
+- `--files-max-count` (default 10000, at least 1) bounds the number of files, whatever their size, so that
   files of no bytes cannot grow the index and the directory without end. Stored files, files
   found at start (also those not served) and uploads in progress each count. An upload past the
   bound is refused before its bytes are read (400), and its slot is given back when an upload is
