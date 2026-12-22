@@ -190,6 +190,9 @@ pub struct Qwen3Config {
     /// `prefix_slots` was asked for on the command line (a server's default prefix cache is
     /// not): an engine that keeps no prefix refuses or reports it (`option_support`).
     pub prefix_cache_asked: bool,
+    /// [Direct] The prefix parking a worker process was told to plan, `(slots, rows per slot)`:
+    /// the process that plans the HBM decides it from `--prefix-park-gb` (`None` there).
+    pub park_told: Option<(u64, u64)>,
     /// The host-RAM tier of prefix reuse: the server's store (`cache_ram.rs`). `None`: this
     /// engine keeps nothing in host memory.
     pub host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
@@ -263,6 +266,7 @@ impl Qwen3Config {
             step: crate::engine::step_opts::StepOpts::from_env(),
             prefix_slots: 0,
             prefix_cache_asked: false,
+            park_told: None,
             host_cache: None,
             cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,

@@ -27,7 +27,8 @@ use crate::{
         insight::direct::DirectPlan,
         lm_head::LmHeadPrecision,
         qwen3::{
-            prefix_cache::{pixel_digest, ImageId, Plan, PrefixStats},
+            park_tier::ParkPlan,
+            prefix_cache::{pixel_digest, ImageId, PrefixStats},
             samp_rt::dev_params, spec::SpecMethod, ForkRecord,
         },
         qwen4::direct::device::Lease,
@@ -57,6 +58,8 @@ type Stats = Arc<Mutex<Option<PrefixStats>>>;
 
 /// The memory report's line of the kept prompt positions.
 const PREFIX_PART: &str = "kv-prefix";
+/// The memory report's line of the parked prompts.
+const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 
@@ -65,6 +68,7 @@ use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 fn layout_report(
     layout: &super::layout::ModelLayout,
     prefix_slots: u64,
+    park: Option<&ParkPlan>,
     tap_bytes: u64,
     vit: Option<[u64; 2]>,
 ) -> crate::engine::mem_report::MemReport {
@@ -127,6 +131,14 @@ fn layout_report(
             prompt::slots_bytes(layout, prefix_slots),
         );
     }
+    if let Some(p) = park {
+        mem_report.add(
+            crate::verified::HbmCat::CatKv,
+            PARK_PART,
+            "prompts parked beside the held one (--prefix-park-gb)",
+            p.bytes(),
+        );
+    }
     if layout.total_bytes > accounted {
         mem_report.add(
             crate::verified::HbmCat::CatOther,
@@ -171,6 +183,7 @@ pub(crate) fn plan_report_for(
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
     prefix_slots: u64,
+    park: Option<&ParkPlan>,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
@@ -180,9 +193,52 @@ pub(crate) fn plan_report_for(
         .map_err(|e| e.to_string())?;
     let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let vit_bytes = split.map_or(0, |s| s.iter().sum());
-    let report = layout_report(&layout, prefix_slots, tap_bytes, split);
+    let report = layout_report(&layout, prefix_slots, park, tap_bytes, split);
     let prefix = prompt::slots_bytes(&layout, prefix_slots);
-    Ok((report, req + prefix + tap_bytes + vit_bytes + SESSION_BYTES))
+    let parked = park.map_or(0, ParkPlan::bytes);
+    Ok((report, req + prefix + parked + tap_bytes + vit_bytes + SESSION_BYTES))
+}
+
+/// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
+/// worker plans what its parent told it (`cfg.park_told`). The process that plans the HBM
+/// decides: as many slots as the size asked holds and as fit beside the rest of the plan in the
+/// card's HBM (the figure the start checks the plan against; what is asked when no card is
+/// visible), and none, with a log line, when nothing fits or nothing is kept to park.
+pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
+    let ask = crate::prefix_park::config();
+    let slots = prompt::slots(cfg);
+    if cfg.park_told.is_none() && (ask.is_none() || cfg.lanes != 1) {
+        return Ok(None);
+    }
+    if slots == 0 {
+        eprintln!("[mg-direct] prefix park: off (it parks the positions prefix reuse keeps, and this load keeps none)");
+        return Ok(None);
+    }
+    let (mode, _) = mode_of(cfg)?;
+    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    let drafter = drafter_of(cfg, mode, fp8);
+    let taps = tap_plan(cfg, profile)?;
+    let vit = vision_tower(cfg)?;
+    let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
+    let (_, base) = plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), slots, None, max_ctx)?;
+    let retain = taps.as_ref().map(super::taps::retain);
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx(drafter, fp8, retain, max_ctx);
+    let layout = super::layout::ModelLayout::build_for_ctx(PLAN_BASE, req, drafter, fp8, retain, max_ctx)
+        .map_err(|e| e.to_string())?;
+    let usable = match cfg.park_told {
+        Some(_) => None,
+        None => crate::media::probe::probe_hw_media()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&b| b > 0),
+    };
+    match prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable) {
+        Ok(p) => Ok(p),
+        Err(e) if cfg.park_told.is_none() => {
+            eprintln!("[mg-direct] prefix park: off ({e})");
+            Ok(None)
+        }
+        Err(e) => Err(format!("Muse Glimmer prefix park: {e}")),
+    }
 }
 
 /// The on-card vision encoder a load of `cfg` runs, if it takes images and they are not encoded
@@ -217,6 +273,8 @@ struct Load {
     vit: Option<Tower>,
     /// Prompt positions kept for later requests.
     prefix: u64,
+    /// Prompts parked beside the held one (`--prefix-park-gb`).
+    park: Option<ParkPlan>,
     prefix_stats: Stats,
     parent: Option<u32>,
     teardown: Teardown,
@@ -618,8 +676,10 @@ fn encode_request_images(
     Ok(out)
 }
 
-fn prefill_report(req: &Request, plan: &Plan, prefill_ms: f64, method: &str) -> GenReport {
+fn prefill_report(req: &Request, ran: &Ran, prefill_ms: f64, method: &str) -> GenReport {
+    let plan = &ran.plan;
     GenReport {
+        park: ran.park,
         prompt_tokens: req.prompt.len(),
         reused_tokens: plan.resume,
         prefix_common: plan.lcp,
@@ -771,7 +831,7 @@ fn serve_k0(
     }
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
 
-    let mut report = prefill_report(req, &ran.plan, prefill_ms, "Direct-SCAL BF16 greedy");
+    let mut report = prefill_report(req, &ran, prefill_ms, "Direct-SCAL BF16 greedy");
     report.teacher_nll_sum = teacher_nll_sum;
     report.teacher_nll_count = teacher_nll_count;
     report.forks = forks;
@@ -854,7 +914,7 @@ fn serve_block(
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
-    let mut report = prefill_report(req, &ran.plan, prefill_ms, method);
+    let mut report = prefill_report(req, &ran, prefill_ms, method);
     let Some(first) = first else {
         report.stopped_by_cancel = req.stop.load(Ordering::Relaxed);
         return Ok(report);
@@ -937,6 +997,7 @@ fn owner_loop(
         plan.as_ref(),
         load.vit.as_ref(),
         load.prefix,
+        load.park.as_ref(),
         max_ctx_u32,
     )?;
     let prefix_bytes = planned.part_bytes(PREFIX_PART);
@@ -970,7 +1031,7 @@ fn owner_loop(
             profile: load.nic.as_deref(),
             lease: Some(&lease),
         },
-        vit_split.map_or(0, |s| s.iter().sum::<u64>()) + prefix_bytes,
+        vit_split.map_or(0, |s| s.iter().sum::<u64>()) + prefix_bytes + load.park.map_or(0, |p| p.bytes()),
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
@@ -1010,7 +1071,7 @@ fn owner_loop(
         _ => None,
     };
 
-    let mut kept = match prompt::snapshots(&mut resident, load.prefix, &|| lease.verify()) {
+    let mut kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.verify()) {
         Ok(kept) => kept,
         Err(e) => {
             let _ = resident.close();
@@ -1019,7 +1080,7 @@ fn owner_loop(
     };
 
     // Publish the same totals that the proxy admitted before opening.
-    let mem_report = layout_report(&resident.layout, load.prefix, tap_bytes, vit_split);
+    let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
@@ -1236,6 +1297,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
         prompt::slots(cfg),
+        park_for(cfg, profile)?.as_ref(),
         cfg.max_ctx.min(u64::from(MAX_CTX)) as u32,
     )?.1)
 }
@@ -1319,6 +1381,7 @@ pub(super) fn load_owner(
         vision: cfg.vision_max_patches > 0,
         vit: vision_tower(cfg)?,
         prefix: prompt::slots(cfg),
+        park: park_for(cfg, nic.is_some())?,
         prefix_stats: prefix_stats.clone(),
         parent,
         teardown: teardown.clone(),
@@ -1674,6 +1737,39 @@ mod tests {
         assert!(!super::fits_context(1, usize::MAX, ctx));
     }
 
+    #[test]
+    fn parked_prompts_are_whole_chunks_of_every_full_attention_cache_and_are_planned() {
+        use super::super::layout::ModelLayout;
+        let ctx = 131_072;
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, ctx);
+        let l = ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, false, None, ctx).unwrap();
+        let rows = prompt::rows(&l);
+        // 13 full-attention layers, K and V each: 2 heads of 128 BF16 values a row.
+        assert_eq!(rows.caches.len(), 26);
+        assert_eq!(rows.chunks * rows.chunk_rows, u64::from(l.max_kv_tokens()));
+        assert_eq!(rows.chunk_bytes().unwrap(), (8 << 20, 512));
+        let state = prompt::slots_bytes(&l, 1);
+        let slot = 7 * 26 * (8 << 20) + state;
+        // 100,000 rows asked: seven whole chunks a slot; two slots' bytes asked hold two.
+        let ask = crate::prefix_park::Config { bytes: 2 * slot, rows: 100_000, copy: Default::default() };
+        let plan = prompt::park(&l, 4, None, Some(&ask), 0, None).unwrap().unwrap();
+        assert_eq!((plan.slots, plan.slot_rows(), plan.slot_bytes), (2, 7 * 16_384, slot));
+        // A worker told the plan rebuilds the same one, and refuses one its layout cannot hold.
+        let told = prompt::park(&l, 4, Some((plan.slots, plan.slot_rows())), None, 0, None).unwrap();
+        assert_eq!(told.map(|p| (p.slots, p.slot_bytes, p.cap_tiles)), Some((2, slot, plan.cap_tiles)));
+        assert!(prompt::park(&l, 4, Some((2, 100_000)), None, 0, None).is_err());
+        assert!(prompt::park(&l, 4, Some((0, 0)), None, 0, None).unwrap().is_none());
+        // A card too small for the asked arena beside the rest of the plan gets fewer slots.
+        let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
+        assert_eq!(fewer.unwrap().map(|p| p.slots), Some(1));
+        // The HBM plan names the arena and counts it in the total.
+        let (off, total_off) = plan_report_for(Drafter::Absent, false, None, None, 4, None, ctx).unwrap();
+        let (on, total_on) = plan_report_for(Drafter::Absent, false, None, None, 4, Some(&plan), ctx).unwrap();
+        assert_eq!((off.part_bytes(PARK_PART), on.part_bytes(PARK_PART)), (0, 2 * slot));
+        assert_eq!(total_on - total_off, 2 * slot);
+        assert_eq!(on.total_bytes() - off.total_bytes(), 2 * slot);
+    }
+
     use super::super::DRAFT_K;
     use super::*;
     use crate::engine::qwen3::spec::SpecConfig;
@@ -1825,15 +1921,15 @@ mod tests {
         for draft in [false, true] {
             for fp8 in [false, true] {
                 let drafter = Drafter::resolve(draft, fp8, None);
-                let (report, total) = plan_report_for(drafter, fp8, None, None, 0, MAX_CTX).unwrap();
+                let (report, total) = plan_report_for(drafter, fp8, None, None, 0, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(drafter, fp8, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(Drafter::Absent, false, None, None, 0, MAX_CTX).unwrap();
-        let (draft_plan, _) = plan_report_for(Drafter::Bf16, false, None, None, 0, MAX_CTX).unwrap();
+        let (plain_plan, _) = plan_report_for(Drafter::Absent, false, None, None, 0, None, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(Drafter::Bf16, false, None, None, 0, None, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
@@ -1897,10 +1993,10 @@ mod tests {
         let model = super::super::taps::model;
         for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
             let draft = Drafter::resolve(draft, fp8, None);
-            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 0, 262_144).unwrap();
+            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 0, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
-                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 0, 262_144).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 0, None, 262_144).unwrap();
                 assert!(report.matches_plan(total));
                 let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
                 assert_eq!(work == 0, !radar && !hidden);

@@ -93,6 +93,43 @@ model: prefix-shaped range sets against `d2d`, odd offsets and sizes, a range la
 command, and enough commands to wrap the command ring several times. Every copy is read back
 whole and compared.
 
+## Muse Glimmer Direct
+
+Muse Glimmer's Direct engine parks too (one lane, prefix reuse on). Its full-attention K/V
+only grows; its sliding-window layers and the drafter keep rings, which the prefix table
+already copies at kept positions (`engine/direct_prefix.rs`). So a parked conversation is:
+
+- the full-attention rows of its 13 layers (K and V: 26 caches of 512 bytes a row, 13,312
+  bytes a token), in whole 16,384-row chunks, the unit the caches are allocated in;
+- the copy of the rings at its last kept position (the kept-position slot, about 150 MB with
+  the drafter).
+
+`--prefix-park-rows` is rounded up to whole chunks and capped at the context the load
+allocates. Rounding is safe: rows below the point a copy starts from are the ones both
+prompts share, and rows past the parked prompt's end are written again before they are read.
+
+Every copy is an eDMA program prepared and checked at load, per slot, chunk and direction
+(at most 32 linear copies of at most 32 MiB each), and run synchronously; a program that
+would run MME work is refused. Nothing is allocated after load: the arena is part of the HBM
+plan (`kv-park` in the plan report), sized from what was asked, clamped to what fits beside
+the rest of the plan in the card's HBM. The parent decides and tells the worker the same
+plan over the worker protocol; a worker that cannot rebuild it from its own layout fails its
+load. `--prefix-park-copy` does not apply: the response reports `copy: "edma"`.
+
+A request that is about to overwrite the held prompt parks it (rows, then rings); a later
+request whose prompt starts like a parked one gets it back (rows, then rings, then the kept
+position slot) before the table plans its prefill. A failed copy fails the request and frees
+the parking slot it was writing or reading; a failed restore also drops the held prompt, so
+no request resumes from a partial state: the next one reads its prompt again.
+Images are keyed as for the prefix table, and `cache_prompt: false` neither parks nor
+restores.
+
+| Family | Bytes a parked token | Fixed per parked prompt | Parks today |
+|---|---|---|---|
+| Muse Glimmer Direct | 13,312 | rings at the kept position (~150 MB with the drafter) | yes |
+| Qwen4 Direct (4,096 context) | 20,480 | recurrent state (part of a ~219 MiB slot) | no |
+| Qwen3.8 Direct | 65,536 | recurrent state | no |
+
 ### Evidence
 
 | Claim | Source |
