@@ -142,8 +142,8 @@ fn print_usage() {
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
          \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
          \x20                                           the recipe cache and print its exact HBM plan,\n\
-         \x20                                           without opening the card (Qwen and Gemma 4\n\
-         \x20                                           engines)\n\
+         \x20                                           without opening the card (every engine with an\n\
+         \x20                                           off-card build; others say so)\n\
          \x20 gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server\n\
          \x20 gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)\n\
          \x20 gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)\n\
@@ -3335,6 +3335,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
+    cfg.prefix_cache_asked = prefix_slots > 0;
     cfg.embed_mode = embed_mode;
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = embed_pooling;

@@ -438,6 +438,14 @@ pub struct G4Vision {
 }
 
 impl G4Vision {
+    /// Keeps the staging buffer mapped (no `synHostFree`) when teardown cannot prove the streams
+    /// drained.
+    pub fn leak_pinned_for_device_teardown(&mut self) {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.leak_for_device_teardown();
+        }
+    }
+
     pub fn new(geo: G4vGeo, elf: Vec<(String, String)>) -> Self {
         Self {
             geo,

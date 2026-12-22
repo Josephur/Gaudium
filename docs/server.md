@@ -392,9 +392,12 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 - `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
   (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
-  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`,
-  and which optional features the server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts,
-  `cors_proxy_enabled`).
+  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
+  (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
+  server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts, `cors_proxy_enabled`). After the
+  model's first load, `options_off` lists each load option asked for that its engine does not honour
+  (`{"flag", "why"}`): a server of several models serves that model without it, and a process that
+  serves one model refuses the option at the start instead.
 - `POST /models/load` loads the named model on the card and answers when it is ready (503 when the load
   fails); `POST /models/unload` parks the engine (409 while a request runs).
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
