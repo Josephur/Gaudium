@@ -1,10 +1,9 @@
 import { html } from './h.js';
 import { useEffect, useState } from 'preact/hooks';
 import { engineAction, getEngine, getDFusion, setDFusion, manage } from '../lib/api.js';
-import { choose, profiles } from '../lib/setup.js';
+import { choose, features, profiles } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
-const taps = [[1, 'Context radar'], [2, 'Observatory'], [4, 'Mind reader']];
 const unique = values => [...new Set(values)];
 
 const modeEnabled = info => !!info?.state && info.state.modes !== 'disabled';
@@ -100,7 +99,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const row = rows.find(r => r.id === (id || engine.switching_to || engine.resident)) || rows[0];
   const family = rows.filter(r => r.name === row.name);
   const disabled = (masks[row.id] ?? row.disabled ?? 0) & row.taps;
-  const count = taps.filter(([bit]) => row.taps & ~disabled & bit).length;
+  const offered = features(row, disabled, catalog?.spareNic);
+  const count = offered.filter(f => f.on).length;
   const busy = pending || engine.switching_to || ['loading', 'queued', 'stopping'].includes(engine.state);
   const supported = catalog?.storage && !row.embedding && (row.direct || row.fusion || ['DFlash2','DSpine'].includes(row.draft));
   useEffect(() => {
@@ -219,7 +219,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${field('Quantization', 'quant', ['BF16', 'FP8', 'Q8_0'])}
       ${field('Backend', 'backend', ['Direct', 'Wave'])}
     </div>
-    <nav aria-label="Model options">${['Drafter', 'NIC engines · ' + count, 'DFusion'].map((title, i) =>
+    <nav aria-label="Model options">${['Drafter', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>
     ${tab === 0 && html`<div class="setup-fields">
       <div class="setup-draft">
@@ -232,12 +232,13 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${pathField('Drafter path', 'draftPath')}
 
     </div>`}
-    ${tab === 1 && html`<div class="setup-fields">${taps.map(([bit, label]) => html`
-      <label class="setup-check"><input type="checkbox" disabled=${!(row.taps & bit)}
-        checked=${!!(row.taps & bit & ~disabled)}
-        onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ bit })} />${label}
-        ${!(row.taps & bit) && html`<small>Unavailable for this profile</small>`}</label>`)}
-      <small>Changing NIC engines reloads the model.</small></div>`}
+    ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
+      <label class="setup-check"><input type="checkbox" disabled=${!f.available} checked=${f.on}
+        onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ f.bit })} />${f.label}
+        ${f.spareNic && html`<span class="badge">Needs a spare NIC engine</span>`}
+        ${!f.available && html`<small>Unavailable for this profile</small>`}</label>`)}
+      ${offered.some(f => f.spareNic) && html`<small>Marked features run on a network (NIC) engine that nothing else is using. A server that links several cards may have none to spare.</small>`}
+      <small>Changing features reloads the model.</small></div>`}
     ${tab === 2 && html`<div class="setup-fields">
       <label class="setup-fusion">Use DFusion<input type="checkbox" class="setup-switch" role="switch"
         disabled=${!access || !supported || !list?.heads || !!pending || (row.fusion && !info)}

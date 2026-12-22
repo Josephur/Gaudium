@@ -20,3 +20,13 @@ export function choose(rows, current, key, value) {
   }
   return pool[0];
 }
+
+// The features a model can load with, by their bit in a profile's `taps`.
+const FEATURES = [[1, 'Context radar'], [2, 'Observatory'], [4, 'Mind reader']];
+
+// One row per feature. `spareNic` is the server's mask of the features that run only on a NIC
+// engine the machine leaves free (a server that links its cards may have none to spare).
+export function features(row, disabled = 0, spareNic = 0) {
+  return FEATURES.map(([bit, label]) => ({ bit, label, available: !!(row.taps & bit),
+    on: !!(row.taps & bit & ~disabled), spareNic: !!(spareNic & bit) }));
+}

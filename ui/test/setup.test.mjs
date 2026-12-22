@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { choose, profiles } from '../js/lib/setup.js';
+import { choose, features, profiles } from '../js/lib/setup.js';
 
 const ids = ['Base', 'Base-DFlash2', 'Base-Long', 'Base-FP8', 'Other'];
 const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16' })),
@@ -17,4 +17,13 @@ test('path selection disambiguates equal quant and backend without accepting unk
   const options = [rows[0], {...rows[0], id:'second', path:'/second'}];
   assert.equal(choose(options,rows[0],'path','/second'),options[1]);
   assert.equal(choose(options,rows[0],'path','/missing'),undefined);
+});
+test('features carry the server\'s spare NIC mark, whether or not the profile offers them', () => {
+  const list = features({ taps:5 }, 4, 3);
+  assert.deepEqual(list.map(f => [f.label, f.available, f.on, f.spareNic]), [
+    ['Context radar', true, true, true],
+    ['Observatory', false, false, true],
+    ['Mind reader', true, false, false],
+  ]);
+  assert.ok(features({ taps:7 }).every(f => f.on && !f.spareNic), 'an older server sends no mark');
 });

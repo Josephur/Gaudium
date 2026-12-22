@@ -27,6 +27,19 @@ fn asked(o: &crate::nic::options::Options, id: &str, direct: bool, hidden: u64, 
     o.radar as u8 | ((o.observatory && direct) as u8) << 1 | (mind as u8) << 2
 }
 
+/// The features that run on a NIC engine the machine leaves free. In a server whose cards are
+/// linked to each other the links use those engines, so the model screen marks these features.
+/// A feature that gains a path without a NIC engine leaves this list.
+const SPARE_NIC_FLAGS: [&str; 3] = {
+    use crate::nic::options as n;
+    [n::RADAR_FLAG, n::OBSERVATORY_FLAG, n::PROBES_FLAG]
+};
+
+/// [`SPARE_NIC_FLAGS`] as the bits of `taps`.
+fn spare_nic_bits() -> u8 {
+    SPARE_NIC_FLAGS.iter().fold(0, |bits, flag| bits | tap_bit(flag))
+}
+
 fn tap_bit(flag: &str) -> u8 {
     use crate::nic::options as n;
     match flag {
@@ -50,6 +63,7 @@ fn a_tap_is_offered_where_the_options_and_the_engine_give_it() {
     assert_eq!(asked(&named, "m", false, 64, Some(32)), 0, "probes of another width");
     assert_eq!(asked(&Options::default(), "m", true, 64, None), 0);
     assert_eq!(["--context-radar", "--observatory", "--mind-reader", "--steer"].map(tap_bit), [1, 2, 4, 0]);
+    assert_eq!(spare_nic_bits(), 7, "each of the three runs on a NIC engine");
 }
 
 pub(super) fn catalog(state: &AppState) -> String {
@@ -62,5 +76,5 @@ pub(super) fn catalog(state: &AppState) -> String {
             jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
             m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps)
     }).collect::<Vec<_>>();
-    format!(r#"{{"profiles":[{}],"management":{},"storage":{},"instance":{}}}"#, rows.join(","), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), std::process::id())
+    format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), std::process::id())
 }
