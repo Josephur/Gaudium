@@ -63,7 +63,7 @@ const PER_THREAD_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
 /// Number of worker threads for host vision compute.
 /// On wide SMT hosts (> 24 logical CPUs) dense FMA-bound GEMMs run fastest near physical core
 /// count (avoiding L1/L2 cache contention between sibling hardware threads).
-fn host_vision_threads() -> usize {
+pub(crate) fn host_vision_threads() -> usize {
     let n = std::thread::available_parallelism().map_or(1, |p| p.get());
     if n > 24 {
         (n / 2).max(24).min(n)
@@ -159,6 +159,22 @@ pub fn host_encode_need_bytes(
 /// Diagnostic estimate of the largest patch count (multiple of `patches_per_token`) whose exact
 /// verified working memory fits inside `budget_bytes` (used only for error message reporting).
 pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
+    max_patches_within(vs, budget_bytes, |tokens| tokens)
+}
+
+/// Largest image (patches) that can be encoded now within a request of `request_image_tokens`
+/// image tokens, under the budget [`check_host_vision_admit`] applies.
+pub fn host_max_patches_now(
+    vs: &VisionSpec,
+    request_image_tokens: u64,
+    configured_budget_bytes: u64,
+    mem: &HostMemory,
+) -> u64 {
+    let budget = vis_host_budget(configured_budget_bytes, mem.available(), HOST_VISION_RESERVE_BYTES);
+    max_patches_within(vs, budget, |tokens| tokens.max(request_image_tokens))
+}
+
+fn max_patches_within(vs: &VisionSpec, budget_bytes: u64, request_tokens: impl Fn(u64) -> u64) -> u64 {
     let ppt = vs.patches_per_token();
     if ppt == 0 || budget_bytes == 0 {
         return 0;
@@ -166,7 +182,7 @@ pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
     let fits = |tokens: u64| -> bool {
         tokens
             .checked_mul(ppt)
-            .and_then(|n| host_encode_need_bytes(vs, n, tokens))
+            .and_then(|n| host_encode_need_bytes(vs, n, request_tokens(tokens)))
             .is_some_and(|need| need <= budget_bytes)
     };
     if !fits(1) {
@@ -234,9 +250,9 @@ pub fn check_host_vision_admit(
 /// Packing once at load adds zero memory overhead for dimensions divisible by 16 and lets the
 /// AVX2+FMA microkernel stream weights sequentially without transposing.
 #[derive(Clone)]
-struct PackedLinear {
-    out_dim: usize,
-    in_dim: usize,
+pub(crate) struct PackedLinear {
+    pub(crate) out_dim: usize,
+    pub(crate) in_dim: usize,
     n_panels: usize,
     /// Layout: `panel * (in_dim * NR) + k * NR + j` for `j in 0..NR`.
     w_packed: Vec<u16>,
@@ -245,7 +261,7 @@ struct PackedLinear {
 
 impl PackedLinear {
     /// Packs row-major BF16 bytes `[out_dim, in_dim]` and BF16 bias `[out_dim]`.
-    fn from_bf16_bytes(w_bytes: &[u8], b_bytes: &[u8], out_dim: usize, in_dim: usize) -> Self {
+    pub(crate) fn from_bf16_bytes(w_bytes: &[u8], b_bytes: &[u8], out_dim: usize, in_dim: usize) -> Self {
         debug_assert_eq!(w_bytes.len(), out_dim * in_dim * 2);
         debug_assert_eq!(b_bytes.len(), out_dim * 2);
         let n_panels = out_dim.div_ceil(NR);
@@ -282,9 +298,10 @@ impl PackedLinear {
 }
 
 #[derive(Clone)]
-struct LayerNormWeights {
-    w: Vec<f32>,
-    b: Vec<f32>,
+pub(crate) struct LayerNormWeights {
+    pub(crate) w: Vec<f32>,
+    pub(crate) b: Vec<f32>,
+    pub(crate) eps: f32,
 }
 
 impl LayerNormWeights {
@@ -300,6 +317,7 @@ impl LayerNormWeights {
         Self {
             w: decode(w_bytes),
             b: decode(b_bytes),
+            eps: LAYER_NORM_EPS,
         }
     }
 
@@ -1003,7 +1021,7 @@ fn build_compact_rope(
     }
 }
 
-fn layer_norm_rows(
+pub(crate) fn layer_norm_rows(
     x: &[f32],
     out: &mut [f32],
     ln: &LayerNormWeights,
@@ -1038,7 +1056,7 @@ fn layer_norm_rows(
                         let d = v - mean;
                         var += d * d;
                     }
-                    let rstd = 1.0f32 / (var * inv_dim + LAYER_NORM_EPS).sqrt();
+                    let rstd = 1.0f32 / (var * inv_dim + ln.eps).sqrt();
                     for c in 0..dim {
                         yr[c] = (xr[c] - mean) * rstd * w[c] + b[c];
                     }
@@ -1154,7 +1172,7 @@ fn gelu_scalar(x: f32, tanh_approx: bool) -> f32 {
     }
 }
 
-fn apply_gelu_inplace(
+pub(crate) fn apply_gelu_inplace(
     buf: &mut [f32],
     tanh_approx: bool,
     threads: usize,
@@ -1417,7 +1435,7 @@ fn has_avx2_fma() -> bool {
 
 /// Computes `y[m, n] = (add_to_y ? y[m, n] : 0) + a[m, k] @ w^T + bias[n]` across `threads`
 /// workers using dynamic `(m_tile, n_tile)` work stealing.
-fn gemm_bf16_linear(
+pub(crate) fn gemm_bf16_linear(
     a: &[f32],
     w: &PackedLinear,
     y: &mut [f32],
@@ -1574,7 +1592,7 @@ fn gemm_bf16_linear(
 /// softmax, writing unheaded `[N, nh * dh]` directly into `out`.
 /// `q_h` is already scaled by `1 / sqrt(dh)` and both `q_h` and `k_h` already have 2-D RoPE.
 #[allow(clippy::too_many_arguments)]
-fn tiled_attention(
+pub(crate) fn tiled_attention(
     q_h: &[f32],
     k_h: &[f32],
     v_h: &[f32],
@@ -1986,6 +2004,7 @@ mod tests {
             PackedLinear::from_bf16_bytes(&wb, &bb, o, i)
         };
         let mk_ln = |seed: u64, d: usize| LayerNormWeights {
+            eps: LAYER_NORM_EPS,
             w: det_f32(seed, d, 0.2).into_iter().map(|v| 1.0 + v).collect(),
             b: det_f32(seed + 100, d, 0.05),
         };

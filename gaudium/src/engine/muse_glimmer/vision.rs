@@ -17,6 +17,10 @@ use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use crate::vision::preprocess::{PreparedImage, RgbImage};
+use crate::vision::host_vit::{
+    apply_gelu_inplace, gemm_bf16_linear, host_vision_threads, layer_norm_rows, tiled_attention,
+    LayerNormWeights, PackedLinear,
+};
 use crate::vision::{ImageProcessor, VideoSpec, VisionSpec};
 use std::path::Path;
 
@@ -35,6 +39,8 @@ pub const PROJ_HIDDEN: usize = 4096;
 pub const TEXT_HIDDEN: usize = 6656;
 const EPS: f32 = 1e-5;
 const MAX_IMAGE_TOKENS: usize = 4096;
+/// Patches the MLP takes at a time.
+const MLP_STRIP: usize = 1024;
 
 /// The shared `VisionSpec` view of the Glimmer tower (image/video plumbing in
 /// `crate::vision` is generic over this).
@@ -78,9 +84,21 @@ pub fn vision_spec(spec: &ModelSpec) -> Option<VisionSpec> {
 }
 
 /// HF `smart_resize` for Glimmer: integer grid of `patch*merge` cells closest to the
-/// source aspect with at most `max_tokens` cells. Returns pixel `(height, width)`.
-pub fn glimmer_target_size(width: usize, height: usize) -> Result<(usize, usize), String> {
-    glimmer_target_size_capped(width, height, MAX_IMAGE_TOKENS)
+/// source aspect with at most as many cells as `max_pixels` holds (the processor's own maximum,
+/// or less for a smaller tower). Returns pixel `(height, width)`.
+// TODO(rusty-bends-overhaul): height * width <= max(max_pixels, one cell) for every image.
+pub fn glimmer_target_size(
+    width: usize,
+    height: usize,
+    max_pixels: u64,
+) -> Result<(usize, usize), String> {
+    glimmer_target_size_capped(width, height, max_image_tokens(max_pixels))
+}
+
+/// Merged tokens an image of `max_pixels` pixels may take.
+pub fn max_image_tokens(max_pixels: u64) -> usize {
+    let cell = (PATCH * MERGE) as u64;
+    (max_pixels / (cell * cell)).clamp(1, MAX_IMAGE_TOKENS as u64) as usize
 }
 
 /// `glimmer_target_size` with an explicit merged-token cap (256 per video frame).
@@ -125,8 +143,16 @@ pub fn glimmer_target_size_capped(
             })
             .unwrap()
     };
-    let cell = (PATCH * MERGE) as usize;
-    Ok(((ph.max(1) as usize) * cell, (pw.max(1) as usize) * cell))
+    // a very long image has a one-cell side: its other side ends at the cap
+    let max = max_tokens.max(1) as i64;
+    let (ph, pw) = (ph.clamp(1, max), pw.clamp(1, max));
+    let (ph, pw) = if ph >= pw {
+        (ph.min(max / pw), pw)
+    } else {
+        (ph, pw.min(max / ph))
+    };
+    let cell = PATCH * MERGE;
+    Ok((ph as usize * cell, pw as usize * cell))
 }
 
 /// Normalised f32 patch rows of one temporal group from its resized RGB frames
@@ -178,8 +204,8 @@ pub fn glimmer_prepare(
 
 /// One still image, resized per the Glimmer processor and patchified (the single
 /// frame repeated over the temporal slots, as the HF processor expands it).
-pub fn glimmer_prepare_image(img: &RgbImage) -> Result<PreparedImage, String> {
-    let (rh, rw) = glimmer_target_size(img.width, img.height)?;
+pub fn glimmer_prepare_image(img: &RgbImage, max_pixels: u64) -> Result<PreparedImage, String> {
+    let (rh, rw) = glimmer_target_size(img.width, img.height, max_pixels)?;
     let resized = crate::vision::preprocess::resize_rgb(&img.data, img.width, img.height, rw, rh);
     let frames: Vec<&[u8]> = vec![resized.as_slice(); TEMPORAL];
     Ok(glimmer_prepare(&frames, rw, rh, (img.width, img.height)))
@@ -189,36 +215,33 @@ pub fn glimmer_prepare_image(img: &RgbImage) -> Result<PreparedImage, String> {
 // Weights and GEMM
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut f32);
-unsafe impl Send for SendMutPtr {}
-unsafe impl Sync for SendMutPtr {}
-
-/// A linear layer stored transposed (`[in][out]` f32) for axpy-style GEMMs.
-struct Linear {
-    wt: Vec<f32>,
-    bias: Option<Vec<f32>>,
-    in_dim: usize,
-    out_dim: usize,
-}
-
-impl Linear {
-    fn load(store: &SafetensorsStore, name: &str, bias: bool) -> Result<Self, String> {
-        let w = tensor_f32(store, &format!("{name}.weight"))?;
-        let (out_dim, in_dim) = shape2(store, &format!("{name}.weight"))?;
-        let mut wt = vec![0f32; in_dim * out_dim];
-        for o in 0..out_dim {
-            for i in 0..in_dim {
-                wt[i * out_dim + o] = w[o * in_dim + i];
-            }
+/// Loads a BF16 linear layer into the shared host kernel's packed form.
+fn linear(store: &SafetensorsStore, name: &str, bias: bool) -> Result<PackedLinear, String> {
+    let bytes = |name: &str| -> Result<_, String> {
+        let meta = store.get(name).map_err(|e| e.to_string())?;
+        if meta.dtype.as_str() != "BF16" {
+            return Err(format!("vision weight {name} has dtype {}, not BF16", meta.dtype.as_str()));
         }
-        let bias = if bias {
-            Some(tensor_f32(store, &format!("{name}.bias"))?)
-        } else {
-            None
-        };
-        Ok(Self { wt, bias, in_dim, out_dim })
+        store
+            .tensor_bytes(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("vision weight {name} missing"))
+    };
+    let weight = format!("{name}.weight");
+    let (out_dim, in_dim) = shape2(store, &weight)?;
+    let w = bytes(&weight)?;
+    let none = vec![0u8; if bias { 0 } else { out_dim * 2 }];
+    let held;
+    let b: &[u8] = if bias {
+        held = bytes(&format!("{name}.bias"))?;
+        &held
+    } else {
+        &none
+    };
+    if w.len() != out_dim * in_dim * 2 || b.len() != out_dim * 2 {
+        return Err(format!("vision weight {name} has the wrong size"));
     }
+    Ok(PackedLinear::from_bf16_bytes(&w, b, out_dim, in_dim))
 }
 
 fn shape2(store: &SafetensorsStore, name: &str) -> Result<(usize, usize), String> {
@@ -248,57 +271,37 @@ fn tensor_f32(store: &SafetensorsStore, name: &str) -> Result<Vec<f32>, String> 
     }
 }
 
-/// `y[m][out] = x[m][in] @ w + bias`, parallel over row blocks.
-fn gemm(x: &[f32], w: &Linear, y: &mut [f32], rows: usize) {
-    assert_eq!(x.len(), rows * w.in_dim);
-    assert_eq!(y.len(), rows * w.out_dim);
-    let threads = std::thread::available_parallelism().map_or(1, |p| p.get());
-    let block = rows.div_ceil(threads.max(1)).max(1);
-    let wt = &w.wt;
-    let (in_dim, out_dim) = (w.in_dim, w.out_dim);
-    std::thread::scope(|sc| {
-        let mut rest = y;
-        let mut m0 = 0usize;
-        while m0 < rows {
-            let mc = block.min(rows - m0);
-            let (chunk, tail) = rest.split_at_mut(mc * out_dim);
-            rest = tail;
-            let xm = &x[m0 * in_dim..(m0 + mc) * in_dim];
-            sc.spawn(move || {
-                for m in 0..mc {
-                    let xr = &xm[m * in_dim..(m + 1) * in_dim];
-                    let yr = &mut chunk[m * out_dim..(m + 1) * out_dim];
-                    if let Some(b) = &w.bias {
-                        yr.copy_from_slice(b);
-                    } else {
-                        yr.fill(0.0);
-                    }
-                    for k in 0..in_dim {
-                        let xv = xr[k];
-                        if xv != 0.0 {
-                            let wr = &wt[k * out_dim..(k + 1) * out_dim];
-                            for n in 0..out_dim {
-                                yr[n] += xv * wr[n];
-                            }
-                        }
-                    }
-                }
-            });
-            m0 += mc;
-        }
-    });
+/// How one encode runs: its worker threads and the request's cancellation.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    threads: usize,
+    stop: &'a (dyn Fn() -> bool + Sync),
 }
 
-fn layernorm(x: &mut [f32], rows: usize, dim: usize, w: &[f32], b: &[f32], eps: f32) {
-    for r in 0..rows {
-        let row = &mut x[r * dim..(r + 1) * dim];
-        let mean = row.iter().sum::<f32>() / dim as f32;
-        let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        for c in 0..dim {
-            row[c] = (row[c] - mean) * inv * w[c] + b[c];
+/// `x[rows][in] @ w + bias`.
+fn gemm(x: &[f32], w: &PackedLinear, rows: usize, run: Run) -> Vec<f32> {
+    assert_eq!(x.len(), rows * w.in_dim);
+    let mut y = vec![0f32; rows * w.out_dim];
+    gemm_bf16_linear(x, w, &mut y, rows, false, run.threads, run.stop);
+    y
+}
+
+fn layernorm(x: &[f32], ln: &LayerNormWeights, rows: usize, run: Run) -> Vec<f32> {
+    let mut y = vec![0f32; x.len()];
+    layer_norm_rows(x, &mut y, ln, rows, V_HIDDEN, run.threads, run.stop);
+    y
+}
+
+fn norm(store: &SafetensorsStore, name: &str) -> Result<LayerNormWeights, String> {
+    let get = |part: &str| {
+        let t = tensor_f32(store, &format!("{name}.{part}"))?;
+        if t.len() == V_HIDDEN {
+            Ok(t)
+        } else {
+            Err(format!("vision weight {name}.{part} has {} values", t.len()))
         }
-    }
+    };
+    Ok(LayerNormWeights { w: get("weight")?, b: get("bias")?, eps: EPS })
 }
 
 fn rmsnorm_weightless(x: &mut [f32], rows: usize, dim: usize, eps: f32) {
@@ -310,21 +313,6 @@ fn rmsnorm_weightless(x: &mut [f32], rows: usize, dim: usize, eps: f32) {
             *v *= inv;
         }
     }
-}
-
-/// Abramowitz & Stegun 7.1.26 erf (max error < 1.5e-7), as in the Qwen host tower.
-fn erf(x: f32) -> f32 {
-    let x = x as f64;
-    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    (sign * (1.0 - poly * (-x * x).exp())) as f32
-}
-
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
 // ---------------------------------------------------------------------------
@@ -438,26 +426,37 @@ fn rope_tables(grid_h: usize, grid_w: usize) -> (Vec<f32>, Vec<f32>) {
     (cos, sin)
 }
 
-/// Apply axial RoPE to `q`/`k` rows (`[rows][heads][head_dim]`, rotate_half).
-fn apply_rope(x: &mut [f32], rows: usize, cos: &[f32], sin: &[f32], order: &[usize]) {
+/// `[rows][heads * head_dim]` as `[heads][rows][head_dim]`, the shared attention's layout, times
+/// `scale` and turned by the axial RoPE (rotate_half) when tables are given. Row `r` sits at patch
+/// `order[r]`.
+fn to_heads(
+    x: &[f32],
+    rows: usize,
+    rope: Option<(&[f32], &[f32], &[usize])>,
+    scale: f32,
+) -> Vec<f32> {
     let half = V_HEAD_DIM / 2;
-    for r in 0..rows {
-        let src = order[r];
-        for head in 0..V_HEADS {
-            let base = (r * V_HEADS + head) * V_HEAD_DIM;
-            let cbase = src * V_HEAD_DIM;
-            let mut orig = [0f32; V_HEAD_DIM];
-            orig.copy_from_slice(&x[base..base + V_HEAD_DIM]);
-            for d in 0..V_HEAD_DIM {
-                let rot = if d < half {
-                    -orig[d + half]
-                } else {
-                    orig[d - half]
-                };
-                x[base + d] = orig[d] * cos[cbase + d] + rot * sin[cbase + d];
-            }
+    let mut out = vec![0f32; rows * V_HIDDEN];
+    std::thread::scope(|sc| {
+        for (head, dst) in out.chunks_mut((rows * V_HEAD_DIM).max(1)).enumerate() {
+            sc.spawn(move || {
+                for (r, d) in dst.chunks_exact_mut(V_HEAD_DIM).enumerate() {
+                    let s = &x[r * V_HIDDEN + head * V_HEAD_DIM..][..V_HEAD_DIM];
+                    let Some((cos, sin, order)) = rope else {
+                        d.copy_from_slice(s);
+                        continue;
+                    };
+                    let at = order[r] * V_HEAD_DIM;
+                    let (c, n) = (&cos[at..at + V_HEAD_DIM], &sin[at..at + V_HEAD_DIM]);
+                    for i in 0..half {
+                        d[i] = (s[i] * c[i] - s[i + half] * n[i]) * scale;
+                        d[i + half] = (s[i + half] * c[i + half] + s[i] * n[i + half]) * scale;
+                    }
+                }
+            });
         }
-    }
+    });
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -465,31 +464,27 @@ fn apply_rope(x: &mut [f32], rows: usize, cos: &[f32], sin: &[f32], order: &[usi
 // ---------------------------------------------------------------------------
 
 struct Layer {
-    norm1_w: Vec<f32>,
-    norm1_b: Vec<f32>,
-    norm2_w: Vec<f32>,
-    norm2_b: Vec<f32>,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    proj: Linear,
-    fc1: Linear,
-    fc2: Linear,
+    norm1: LayerNormWeights,
+    norm2: LayerNormWeights,
+    q: PackedLinear,
+    k: PackedLinear,
+    v: PackedLinear,
+    proj: PackedLinear,
+    fc1: PackedLinear,
+    fc2: PackedLinear,
     full: bool,
 }
 
-/// The loaded Glimmer vision tower + adapter (host f32 weights, ~7.4 GiB).
+/// The loaded Glimmer vision tower + adapter (host BF16 weights, ~3.7 GiB, on the shared host-vision kernels).
 pub struct GlimmerVision {
-    patch: Linear,
+    patch: PackedLinear,
     pos_table: Vec<f32>,
-    ln_pre_w: Vec<f32>,
-    ln_pre_b: Vec<f32>,
-    ln_post_w: Vec<f32>,
-    ln_post_b: Vec<f32>,
+    ln_pre: LayerNormWeights,
+    ln_post: LayerNormWeights,
     layers: Vec<Layer>,
-    adapter_fc1: Linear,
-    adapter_fc2: Linear,
-    projection: Linear,
+    adapter_fc1: PackedLinear,
+    adapter_fc2: PackedLinear,
+    projection: PackedLinear,
 }
 
 impl GlimmerVision {
@@ -500,37 +495,38 @@ impl GlimmerVision {
         for i in 0..V_LAYERS {
             let p = format!("{t}.layers.{i}");
             layers.push(Layer {
-                norm1_w: tensor_f32(&store, &format!("{p}.norm1.weight"))?,
-                norm1_b: tensor_f32(&store, &format!("{p}.norm1.bias"))?,
-                norm2_w: tensor_f32(&store, &format!("{p}.norm2.weight"))?,
-                norm2_b: tensor_f32(&store, &format!("{p}.norm2.bias"))?,
-                q: Linear::load(&store, &format!("{p}.attn.q_proj"), true)?,
-                k: Linear::load(&store, &format!("{p}.attn.k_proj"), true)?,
-                v: Linear::load(&store, &format!("{p}.attn.v_proj"), true)?,
-                proj: Linear::load(&store, &format!("{p}.attn.proj"), true)?,
-                fc1: Linear::load(&store, &format!("{p}.mlp.fc1"), true)?,
-                fc2: Linear::load(&store, &format!("{p}.mlp.fc2"), true)?,
+                norm1: norm(&store, &format!("{p}.norm1"))?,
+                norm2: norm(&store, &format!("{p}.norm2"))?,
+                q: linear(&store, &format!("{p}.attn.q_proj"), true)?,
+                k: linear(&store, &format!("{p}.attn.k_proj"), true)?,
+                v: linear(&store, &format!("{p}.attn.v_proj"), true)?,
+                proj: linear(&store, &format!("{p}.attn.proj"), true)?,
+                fc1: linear(&store, &format!("{p}.mlp.fc1"), true)?,
+                fc2: linear(&store, &format!("{p}.mlp.fc2"), true)?,
                 full: i % 4 == 3 || i == V_LAYERS - 1,
             });
         }
         Ok(Self {
-            patch: Linear::load(&store, &format!("{t}.patch_embedder.patch_embedding"), false)?,
+            patch: linear(&store, &format!("{t}.patch_embedder.patch_embedding"), false)?,
             pos_table: tensor_f32(&store, &format!("{t}.patch_embedder.position_embedding_table.weight"))?,
-            ln_pre_w: tensor_f32(&store, &format!("{t}.ln_pre.weight"))?,
-            ln_pre_b: tensor_f32(&store, &format!("{t}.ln_pre.bias"))?,
-            ln_post_w: tensor_f32(&store, &format!("{t}.ln_post.weight"))?,
-            ln_post_b: tensor_f32(&store, &format!("{t}.ln_post.bias"))?,
+            ln_pre: norm(&store, &format!("{t}.ln_pre"))?,
+            ln_post: norm(&store, &format!("{t}.ln_post"))?,
             layers,
-            adapter_fc1: Linear::load(&store, "model.vision_adapter.fc1", false)?,
-            adapter_fc2: Linear::load(&store, "model.vision_adapter.fc2", false)?,
-            projection: Linear::load(&store, "model.vision_projection", false)?,
+            adapter_fc1: linear(&store, "model.vision_adapter.fc1", false)?,
+            adapter_fc2: linear(&store, "model.vision_adapter.fc2", false)?,
+            projection: linear(&store, "model.vision_projection", false)?,
         })
     }
 
     /// Encode one tower input (a still image or one video temporal patch) into
     /// BF16 decoder embedding rows `[n_tokens][6656]`.
     // TODO(rusty-bends-overhaul): prove encoded row count equals grid_tokens(grid_h, grid_w, 2).
-    pub fn encode(&self, img: &PreparedImage) -> Result<Vec<u16>, String> {
+    pub fn encode(
+        &self,
+        img: &PreparedImage,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u16>, String> {
+        let run = Run { threads: host_vision_threads(), stop };
         if img.row_len != PATCH_ROW || img.pixels.len() != img.n_patches() * PATCH_ROW {
             return Err("prepared image does not match the Muse Glimmer patch layout".into());
         }
@@ -544,13 +540,12 @@ impl GlimmerVision {
             .iter()
             .map(|&b| bf16_to_f32(b))
             .collect();
-        let mut x = vec![0f32; n * V_HIDDEN];
-        gemm(&rows, &self.patch, &mut x, n);
+        let mut x = gemm(&rows, &self.patch, n, run);
         let pos = position_embeds(&self.pos_table, gh, gw);
         for i in 0..n * V_HIDDEN {
             x[i] += pos[i];
         }
-        layernorm(&mut x, n, V_HIDDEN, &self.ln_pre_w, &self.ln_pre_b, EPS);
+        let x = layernorm(&x, &self.ln_pre, n, run);
 
         let (order, window_lens) = window_index(gh, gw);
         let mut xr = vec![0f32; n * V_HIDDEN];
@@ -561,7 +556,10 @@ impl GlimmerVision {
         let (cos, sin) = rope_tables(gh, gw);
         let full_lens = vec![n];
         for layer in &self.layers {
-            self.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, &order, &cos, &sin);
+            if stop() {
+                return Err("the request was cancelled during image encoding".into());
+            }
+            self.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
         }
         // Undo the window reorder.
         let mut back = vec![0f32; n * V_HIDDEN];
@@ -569,9 +567,8 @@ impl GlimmerVision {
             back[src * V_HIDDEN..(src + 1) * V_HIDDEN]
                 .copy_from_slice(&xr[dst * V_HIDDEN..(dst + 1) * V_HIDDEN]);
         }
-        layernorm(&mut back, n, V_HIDDEN, &self.ln_post_w, &self.ln_post_b, EPS);
+        let back = layernorm(&back, &self.ln_post, n, run);
 
-        // Pixel-shuffle merge: token (bh, bw) = 4 patches x 1536 channels.
         // Pixel-shuffle merge: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),
         // so merged[token, c * 4 + j] is patch j's channel c of the 2x2 block.
         let tokens = n / (MERGE * MERGE);
@@ -588,18 +585,14 @@ impl GlimmerVision {
                 tok += 1;
             }
         }
-        let mut a = vec![0f32; tokens * PROJ_HIDDEN];
-        gemm(&merged, &self.adapter_fc1, &mut a, tokens);
-        for v in a.iter_mut() {
-            *v = gelu(*v);
+        let mut a = gemm(&merged, &self.adapter_fc1, tokens, run);
+        apply_gelu_inplace(&mut a, false, run.threads, stop);
+        let mut b = gemm(&a, &self.adapter_fc2, tokens, run);
+        apply_gelu_inplace(&mut b, false, run.threads, stop);
+        let mut out = gemm(&b, &self.projection, tokens, run);
+        if stop() {
+            return Err("the request was cancelled during image encoding".into());
         }
-        let mut b = vec![0f32; tokens * PROJ_HIDDEN];
-        gemm(&a, &self.adapter_fc2, &mut b, tokens);
-        for v in b.iter_mut() {
-            *v = gelu(*v);
-        }
-        let mut out = vec![0f32; tokens * TEXT_HIDDEN];
-        gemm(&b, &self.projection, &mut out, tokens);
         rmsnorm_weightless(&mut out, tokens, TEXT_HIDDEN, EPS);
         Ok(out.iter().map(|&v| f32_to_bf16_rne(v)).collect())
     }
@@ -610,130 +603,41 @@ impl GlimmerVision {
         x: &mut [f32],
         rows: usize,
         seqlens: &[usize],
-        order: &[usize],
-        cos: &[f32],
-        sin: &[f32],
+        rope: (&[f32], &[f32], &[usize]),
+        run: Run,
     ) {
-        let mut h = x.to_vec();
-        layernorm(&mut h, rows, V_HIDDEN, &layer.norm1_w, &layer.norm1_b, EPS);
-        let mut q = vec![0f32; rows * V_HIDDEN];
-        let mut k = vec![0f32; rows * V_HIDDEN];
-        let mut v = vec![0f32; rows * V_HIDDEN];
-        gemm(&h, &layer.q, &mut q, rows);
-        gemm(&h, &layer.k, &mut k, rows);
-        gemm(&h, &layer.v, &mut v, rows);
-        apply_rope(&mut q, rows, cos, sin, order);
-        apply_rope(&mut k, rows, cos, sin, order);
-        let attn = attention(&q, &k, &v, rows, seqlens);
-        let mut o = vec![0f32; rows * V_HIDDEN];
-        gemm(&attn, &layer.proj, &mut o, rows);
-        for i in 0..rows * V_HIDDEN {
-            x[i] += o[i];
+        let h = layernorm(x, &layer.norm1, rows, run);
+        let scale = (V_HEAD_DIM as f32).sqrt().recip();
+        let q = gemm(&h, &layer.q, rows, run);
+        let k = gemm(&h, &layer.k, rows, run);
+        let v = gemm(&h, &layer.v, rows, run);
+        // bidirectional attention inside each consecutive segment (a window, or the whole frame)
+        let mut attn = vec![0f32; rows * V_HIDDEN];
+        let mut start = 0usize;
+        for &len in seqlens {
+            let at = start * V_HIDDEN..(start + len) * V_HIDDEN;
+            let seg = (rope.0, rope.1, &rope.2[start..start + len]);
+            tiled_attention(
+                &to_heads(&q[at.clone()], len, Some(seg), scale),
+                &to_heads(&k[at.clone()], len, Some(seg), 1.0),
+                &to_heads(&v[at.clone()], len, None, 1.0),
+                &mut attn[at],
+                len,
+                V_HEADS,
+                V_HEAD_DIM,
+                run.threads,
+                run.stop,
+            );
+            start += len;
         }
-        let mut h2 = x.to_vec();
-        layernorm(&mut h2, rows, V_HIDDEN, &layer.norm2_w, &layer.norm2_b, EPS);
-        let mut m = vec![0f32; rows * V_INTER];
-        gemm(&h2, &layer.fc1, &mut m, rows);
-        for val in m.iter_mut() {
-            *val = gelu(*val);
-        }
-        let mut mo = vec![0f32; rows * V_HIDDEN];
-        gemm(&m, &layer.fc2, &mut mo, rows);
-        for i in 0..rows * V_HIDDEN {
-            x[i] += mo[i];
-        }
-    }
-}
-
-/// Non-causal multi-head attention over consecutive segments (f32, row-blocked
-/// softmax so a 16384-patch frame never materialises a full score matrix).
-fn attention(q: &[f32], k: &[f32], v: &[f32], rows: usize, seqlens: &[usize]) -> Vec<f32> {
-    // Parallel over (segment, head) tasks; each writes disjoint output rows.
-    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    for &len in seqlens {
-        for head in 0..V_HEADS {
-            tasks.push((start, len, head));
-        }
-        start += len;
-    }
-    let out = vec![0f32; rows * V_HIDDEN];
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |p| p.get());
-    let out_ptr = SendMutPtr(out.as_ptr() as *mut f32);
-    let tasks = &tasks;
-    std::thread::scope(|sc| {
-        for _ in 0..threads.min(tasks.len()).max(1) {
-            let next = &next;
-            let out_ptr = out_ptr;
-            sc.spawn(move || loop {
-                let ti = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(start, len, head)) = tasks.get(ti) else { break };
-                attention_task(q, k, v, start, len, head, out_ptr);
-            });
-        }
-    });
-    out
-}
-
-/// One (segment, head) attention task writing into `out` (disjoint rows).
-#[allow(clippy::too_many_arguments)]
-fn attention_task(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    start: usize,
-    len: usize,
-    head: usize,
-    out: SendMutPtr,
-) {
-    let out = unsafe { std::slice::from_raw_parts_mut(out.0, (start + len) * V_HIDDEN) };
-    let scale = (V_HEAD_DIM as f32).sqrt().recip();
-    let end = start + len;
-    {
-        let mut r0 = start;
-        while r0 < end {
-                let r1 = (r0 + 256).min(end);
-                let nr = r1 - r0;
-                let mut scores = vec![0f32; nr * len];
-                for (ri, r) in (r0..r1).enumerate() {
-                    let qb = (r * V_HEADS + head) * V_HEAD_DIM;
-                    for c in 0..len {
-                        let kb = ((start + c) * V_HEADS + head) * V_HEAD_DIM;
-                        let mut s = 0f32;
-                        for d in 0..V_HEAD_DIM {
-                            s += q[qb + d] * k[kb + d];
-                        }
-                        scores[ri * len + c] = s * scale;
-                    }
-                }
-                for ri in 0..nr {
-                    let row = &mut scores[ri * len..(ri + 1) * len];
-                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0f32;
-                    for val in row.iter_mut() {
-                        *val = (*val - max).exp();
-                        sum += *val;
-                    }
-                    let inv = 1.0 / sum;
-                    for val in row.iter_mut() {
-                        *val *= inv;
-                    }
-                }
-                for (ri, r) in (r0..r1).enumerate() {
-                    let ob = (r * V_HEADS + head) * V_HEAD_DIM;
-                    for c in 0..len {
-                        let p = scores[ri * len + c];
-                        if p == 0.0 {
-                            continue;
-                        }
-                        let vb = ((start + c) * V_HEADS + head) * V_HEAD_DIM;
-                        for d in 0..V_HEAD_DIM {
-                            out[ob + d] += p * v[vb + d];
-                        }
-                    }
-                }
-                r0 = r1;
+        gemm_bf16_linear(&attn, &layer.proj, x, rows, true, run.threads, run.stop);
+        let h2 = layernorm(x, &layer.norm2, rows, run);
+        // the MLP in strips, so its wide activations do not grow with the image
+        for (h2, x) in h2.chunks(MLP_STRIP * V_HIDDEN).zip(x.chunks_mut(MLP_STRIP * V_HIDDEN)) {
+            let rows = h2.len() / V_HIDDEN;
+            let mut m = gemm(h2, &layer.fc1, rows, run);
+            apply_gelu_inplace(&mut m, false, run.threads, run.stop);
+            gemm_bf16_linear(&m, &layer.fc2, x, rows, true, run.threads, run.stop);
         }
     }
 }
@@ -773,8 +677,8 @@ mod tests {
         let ref_path = std::env::var("GAUDIUM_MG_VISION_REF").unwrap();
         let vision = GlimmerVision::load(Path::new(&model)).unwrap();
         let img = RgbImage::load_ppm(Path::new(&ppm)).unwrap();
-        let prepared = glimmer_prepare_image(&img).unwrap();
-        let out = vision.encode(&prepared).unwrap();
+        let prepared = glimmer_prepare_image(&img, u64::MAX).unwrap();
+        let out = vision.encode(&prepared, &|| false).unwrap();
         let ref_bytes = std::fs::read(ref_path).unwrap();
         let expected: Vec<f32> = ref_bytes
             .chunks_exact(4)
@@ -824,21 +728,21 @@ mod tests {
         let prefix = std::env::var("GAUDIUM_MG_STAGE_PREFIX").unwrap();
         let vision = GlimmerVision::load(Path::new(&model)).unwrap();
         let img = RgbImage::load_ppm(Path::new(&ppm)).unwrap();
-        let prepared = glimmer_prepare_image(&img).unwrap();
+        let prepared = glimmer_prepare_image(&img, u64::MAX).unwrap();
         let (gh, gw) = (prepared.grid_h, prepared.grid_w);
         let n = gh * gw;
         let rows: Vec<f32> = prepared.pixels.iter().map(|&b| bf16_to_f32(b)).collect();
         let href_rows = read_npy_f32(&format!("{prefix}_rows.npy"));
         eprintln!("rows cos={:.6}", cos_of(&rows, &href_rows));
-        let mut x = vec![0f32; n * V_HIDDEN];
-        gemm(&rows, &vision.patch, &mut x, n);
+        let run = Run { threads: host_vision_threads(), stop: &|| false };
+        let mut x = gemm(&rows, &vision.patch, n, run);
         let pos = position_embeds(&vision.pos_table, gh, gw);
         for i in 0..n * V_HIDDEN {
             x[i] += pos[i];
         }
         let href = read_npy_f32(&format!("{prefix}_patchpos.npy"));
         eprintln!("patchpos cos={:.6}", cos_of(&x, &href));
-        layernorm(&mut x, n, V_HIDDEN, &vision.ln_pre_w, &vision.ln_pre_b, EPS);
+        let x = layernorm(&x, &vision.ln_pre, n, run);
         let href = read_npy_f32(&format!("{prefix}_lnpre.npy"));
         eprintln!("lnpre cos={:.6}", cos_of(&x, &href));
         let (order, window_lens) = window_index(gh, gw);
@@ -858,7 +762,7 @@ mod tests {
         eprintln!("cos cos={:.6}", cos_of(&cos_w, &href_cos));
         let full_lens = vec![n];
         for (i, layer) in vision.layers.iter().enumerate() {
-            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, &order, &cos, &sin);
+            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
             if [0usize, 1, 3].contains(&i) {
                 let href = read_npy_f32(&format!("{prefix}_layer{i}.npy"));
                 eprintln!("layer{i} cos={:.6}", cos_of(&xr, &href));
@@ -869,7 +773,7 @@ mod tests {
             back[src * V_HIDDEN..(src + 1) * V_HIDDEN]
                 .copy_from_slice(&xr[dst * V_HIDDEN..(dst + 1) * V_HIDDEN]);
         }
-        layernorm(&mut back, n, V_HIDDEN, &vision.ln_post_w, &vision.ln_post_b, EPS);
+        let back = layernorm(&back, &vision.ln_post, n, run);
         let href = read_npy_f32(&format!("{prefix}_lnpost.npy"));
         eprintln!("lnpost cos={:.6}", cos_of(&back, &href));
         // Pixel-shuffle merge: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),
@@ -894,11 +798,11 @@ mod tests {
 
     #[test]
     fn glimmer_resize_caps_at_4096_tokens() {
-        let (h, w) = glimmer_target_size(4000, 3000).unwrap();
+        let (h, w) = glimmer_target_size(4000, 3000, u64::MAX).unwrap();
         assert_eq!(h % 28, 0);
         assert_eq!(w % 28, 0);
         assert!((h / 28) * (w / 28) <= 4096);
-        let (h, w) = glimmer_target_size(448, 448).unwrap();
+        let (h, w) = glimmer_target_size(448, 448, u64::MAX).unwrap();
         assert_eq!((h, w), (448, 448));
     }
 }

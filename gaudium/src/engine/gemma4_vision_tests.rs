@@ -140,6 +140,38 @@ fn target_sizes_match_the_reference_processor() {
     assert!(image_tokens(rh, rw, &small) <= 70);
 }
 
+/// The server's media path of both Gemma 4 image paths: any shape fits the planned tower, and an
+/// image over a limit leaves a note where the template put its placeholder.
+#[test]
+fn the_server_path_fits_any_image_or_leaves_a_note() {
+    use crate::core::vision::MediaLimits;
+    use crate::vision::media::{base64_encode, MediaRef, RequestMedia, VisionServe};
+    let ppm = |w: usize, h: usize| {
+        let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
+        f.resize(f.len() + w * h * 3, 7);
+        MediaRef::Image(format!("data:image/x-portable-pixmap;base64,{}", base64_encode(&f)))
+    };
+    for cfg in [TOWER_31B, UNIFIED_12B] {
+        for tower in [70 * 9u64, 280 * 9, 4095] {
+            let serve = VisionServe::new(spec(cfg), tower, 16_384, MediaLimits::default()).unwrap();
+            for (w, h) in [(1288, 728), (728, 1288), (4000, 3000), (40_000, 1), (20, 20)] {
+                let refs = [ppm(w, h)];
+                let sized = RequestMedia::prepare(&refs, &serve, false).unwrap();
+                let c = sized.counts();
+                assert!(c.images == 1 && c.tokens <= tower / 9, "{w}x{h} in {tower}: {c:?}");
+                if tower == 70 * 9 {
+                    assert!(sized.matches_pixels(&RequestMedia::prepare(&refs, &serve, true).unwrap()));
+                }
+            }
+        }
+        let limits = MediaLimits { max_pixels: 1000, ..MediaLimits::default() };
+        let serve = VisionServe::new(spec(cfg), 280 * 9, 16_384, limits).unwrap();
+        let m = RequestMedia::prepare(&[ppm(64, 64)], &serve, true).unwrap();
+        let text = m.expand_text("a<|image|>b").unwrap();
+        assert!(text.starts_with("a[Image 1 is not shown: ") && text.ends_with("]b"), "{text}");
+    }
+}
+
 #[test]
 fn the_position_tables_refuse_grids_past_their_rows() {
     // a table of 4 rows per axis: a grid of 4 columns or rows fits, a fifth is refused on

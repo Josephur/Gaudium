@@ -497,8 +497,22 @@ fn server_media_path_expands_one_placeholder_per_tile() {
     }
     // the reference prompt: the placeholder run of the image is its 144 tokens
     let small = VisionServe::new(spec(), 4 * 100, 16_384, MediaLimits::default()).unwrap();
-    let e = RequestMedia::prepare(&refs, &small, false).unwrap_err();
-    assert!(e.contains("576 patches") && e.contains("400"), "{e}");
+    // an image beyond the tower (576 patches) is scaled down into it, 10 x 10 tiles here
+    for with_pixels in [false, true] {
+        let c = RequestMedia::prepare(&refs, &small, with_pixels).unwrap().counts();
+        assert_eq!((c.images, c.patches, c.tokens), (1, 400, 100));
+    }
+    // a part that is left out becomes a text part of the template
+    let none = VisionServe {
+        limits: MediaLimits { max_bytes: 10, ..MediaLimits::default() },
+        ..small
+    };
+    let media = RequestMedia::prepare(&refs, &none, true).unwrap();
+    let text = media
+        .expand_text("<|message_user|><|content_image|><|unused_200054|><|end_message|>")
+        .unwrap();
+    assert!(text.starts_with("<|message_user|><|content_text|>[Image 1 is not shown: "), "{text}");
+    assert!(text.ends_with("]<|end_message|>"), "{text}");
 }
 
 #[test]

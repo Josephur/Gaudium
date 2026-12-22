@@ -407,14 +407,49 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Ok(model)
 }
 
+/// The tower inputs of the last request with images and their embedding rows. A conversation sends
+/// its earlier images again with every turn; an input with the same pixels is not encoded again.
+#[derive(Default)]
+struct EncodedImages(Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)>);
+
+impl EncodedImages {
+    /// The rows of every input, encoding the ones the last request did not hold. The inputs of
+    /// this request (bounded by its image-token budget) replace the kept ones.
+    // TODO(rusty-bends-overhaul): rows are reused only for an equal input, and at most one
+    // request's inputs are kept.
+    fn rows(
+        &mut self,
+        images: Vec<PreparedImage>,
+        mut encode: impl FnMut(&PreparedImage) -> Reply<Vec<u16>>,
+    ) -> Reply<(Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)>, usize)> {
+        let mut reused = 0usize;
+        let mut now: Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)> = Vec::with_capacity(images.len());
+        for img in images {
+            let held = self.0.iter().chain(&now).find(|(k, _)| *k == img).map(|(_, r)| r.clone());
+            let rows = match held {
+                Some(rows) => {
+                    reused += 1;
+                    rows
+                }
+                None => std::sync::Arc::new(encode(&img)?),
+            };
+            now.push((img, rows));
+        }
+        self.0 = now.clone();
+        Ok((now, reused))
+    }
+}
+
 /// Encode a request's images and map their rows onto the prompt's pad-token runs
 /// (image/video placeholders in prompt order, one run per tower input).
 // TODO(rusty-bends-overhaul): prove run lengths equal each input's token count.
 fn encode_request_images(
     vision: &Option<GlimmerVision>,
-    images: &[PreparedImage],
+    encoded: &mut EncodedImages,
+    images: Vec<PreparedImage>,
     prompt: &[u32],
     spec: &ModelSpec,
+    stop: &AtomicBool,
 ) -> Reply<EmbedRows> {
     let mut out = EmbedRows {
         positions: Vec::new(),
@@ -451,21 +486,30 @@ fn encode_request_images(
             images.len()
         ));
     }
-    for (img, &(start, len)) in images.iter().zip(&runs) {
+    for (img, &(_, len)) in images.iter().zip(&runs) {
         if img.n_tokens() != len {
             return Err(format!(
                 "image placeholder run of {len} tokens does not match its {} encoded tokens",
                 img.n_tokens()
             ));
         }
-        let rows = vision.encode(img)?;
+    }
+    let t0 = Instant::now();
+    let (rows, reused) =
+        encoded.rows(images, |img| vision.encode(img, &|| stop.load(Ordering::Relaxed)))?;
+    eprintln!(
+        "[mg-direct] images: {} encoded in {:.0} ms, {reused} reused",
+        rows.len() - reused,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    for ((_, rows), &(start, len)) in rows.iter().zip(&runs) {
         if rows.len() != len * HIDDEN as usize {
             return Err("vision encoder produced the wrong number of rows".into());
         }
         for r in 0..len {
             out.positions.push((start + r) as u32);
         }
-        out.rows.extend_from_slice(&rows);
+        out.rows.extend_from_slice(rows);
     }
     Ok(out)
 }
@@ -968,16 +1012,33 @@ fn owner_loop(
         return Ok(());
     }
 
-    while let Ok(req) = rx.recv() {
+    let mut encoded = EncodedImages::default();
+    while let Ok(mut req) = rx.recv() {
         if let Err(e) = lease.before_program() {
             let _ = req.reply.send(Err(e));
             break;
         }
         let prompt_len = req.prompt.len();
-        let embeds = match encode_request_images(&vision, &req.images, &req.prompt, &load.spec) {
+        let images = std::mem::take(&mut req.images);
+        let had_images = !images.is_empty();
+        if had_images {
+            live.set_phase("prefill", "encoding images (host)");
+        }
+        let embeds = match encode_request_images(
+            &vision,
+            &mut encoded,
+            images,
+            &req.prompt,
+            &load.spec,
+            &req.stop,
+        ) {
             Ok(e) => e,
             Err(e) => {
-                let _ = req.reply.send(Err(format!("Muse Glimmer vision: {e}")));
+                // host work only: nothing reached the card, so the engine stays up
+                if had_images {
+                    live.set_phase("idle", "ready");
+                }
+                let _ = req.reply.send(Ok(Event::Rejected(format!("Muse Glimmer vision: {e}"))));
                 continue;
             }
         };
@@ -1901,6 +1962,42 @@ mod tests {
         };
         owner.join().unwrap();
         assert!(report.stopped_by_cancel && host.tokens.len() >= 3);
+    }
+
+    #[test]
+    fn a_repeated_image_is_encoded_once() {
+        let img = |v: u16| PreparedImage {
+            src_width: 28,
+            src_height: 28,
+            width: 28,
+            height: 28,
+            grid_h: 2,
+            grid_w: 2,
+            row_len: 1,
+            merge: 2,
+            pixels: vec![v; 4],
+        };
+        let mut kept = EncodedImages::default();
+        let mut ran = Vec::new();
+        let mut turn = |kept: &mut EncodedImages, images: Vec<PreparedImage>| {
+            let (rows, reused) = kept
+                .rows(images, |i| {
+                    ran.push(i.pixels[0]);
+                    Ok(vec![i.pixels[0]; 2])
+                })
+                .unwrap();
+            (rows.iter().map(|(_, r)| r[0]).collect::<Vec<_>>(), reused)
+        };
+        assert_eq!(turn(&mut kept, vec![img(1)]), (vec![1], 0));
+        // the next turn repeats it, and shows a new one twice
+        assert_eq!(turn(&mut kept, vec![img(1), img(2), img(2)]), (vec![1, 2, 2], 2));
+        // only the last request's inputs are kept
+        assert_eq!(turn(&mut kept, vec![img(2)]), (vec![2], 1));
+        assert_eq!(turn(&mut kept, vec![img(1)]), (vec![1], 0));
+        assert_eq!(ran, [1, 2, 1]);
+        // a failed encode keeps what was there
+        assert!(kept.rows(vec![img(3)], |_| Err("cancelled".into())).is_err());
+        assert_eq!(kept.0.len(), 1);
     }
 
     #[test]
