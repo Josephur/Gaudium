@@ -177,6 +177,9 @@ pub struct IdleLimits {
     /// Idle time after which the card is released with nobody waiting (`--idle-release`; 0:
     /// never).
     pub release_s: u64,
+    /// How long the oldest waiter waits before the card goes back between two requests, whatever
+    /// the pause (`--card-fair-max-wait`; 0: off).
+    pub max_wait_s: u64,
 }
 
 impl IdleLimits {
@@ -188,6 +191,7 @@ impl IdleLimits {
             pause_s: idle_park_s,
             fair_s: 0,
             release_s: idle_park_s,
+            max_wait_s: 0,
         }
     }
 }
@@ -197,6 +201,9 @@ impl IdleLimits {
 pub struct IdleFacts {
     /// Requests running.
     pub active: u64,
+    /// Admitted requests that wait for their turn: busy like `active`, except once the max wait
+    /// is due.
+    pub queued: u64,
     /// The hold switch.
     pub hold: bool,
     /// An explicit park is asked for.
@@ -209,11 +216,33 @@ pub struct IdleFacts {
     pub waited_s: u64,
 }
 
+/// The oldest waiting job has waited `--card-fair-max-wait`: no request starts until the card has
+/// gone back, which it does as soon as nothing runs, whatever the pause and the requests that wait.
+// TODO(rusty-bends-overhaul): max_wait_due only for a holder without hold, with a waiter, a max wait
+// set (> 0) and reached; then idle_releases is true iff nothing runs (active == 0) or a park is due.
+pub fn max_wait_due(st: CsState, f: &IdleFacts, l: &IdleLimits) -> bool {
+    st == CsState::CsHeld && !f.hold && f.waiters > 0 && l.max_wait_s > 0 && f.waited_s >= l.max_wait_s
+}
+
 /// The idle rules say: release the card now.
 pub fn idle_releases(st: CsState, f: &IdleFacts, l: &IdleLimits) -> bool {
+    if max_wait_due(st, f, l) {
+        // the verified rules with no pause needed: a fair wait that is due (waited_s >= 1 here)
+        // and a pause of 0; the requests that wait for their turn do not count
+        let now = IdleLimits {
+            pause_s: 0,
+            fair_s: 1,
+            ..*l
+        };
+        return idle_action(st, f.active, f, &now);
+    }
+    idle_action(st, f.active.saturating_add(f.queued), f, l)
+}
+
+fn idle_action(st: CsState, active: u64, f: &IdleFacts, l: &IdleLimits) -> bool {
     cs_idle_action(
         st,
-        f.active,
+        active,
         f.hold,
         f.park,
         f.waiters,
@@ -394,6 +423,7 @@ mod tests {
             pause_s: 10,
             fair_s: 600,
             release_s: 1800,
+            max_wait_s: 0,
         };
         let held = CsState::CsHeld;
         let f = |idle_s, waiters, waited_s| IdleFacts {
@@ -423,6 +453,44 @@ mod tests {
         };
         assert!(idle_releases(held, &parked, &l));
         assert!(!idle_releases(CsState::CsOpening, &parked, &l));
+    }
+
+    // #263: under unbroken traffic the card goes back between two requests once the oldest job
+    // has waited the max wait
+    #[test]
+    fn the_max_wait_yields_between_two_requests_whatever_the_pause() {
+        let l = IdleLimits {
+            yield_s: 60,
+            pause_s: 10,
+            fair_s: 600,
+            release_s: 1800,
+            max_wait_s: 1800,
+        };
+        let held = CsState::CsHeld;
+        // nothing has been idle, and a request waits for its turn
+        let f = |active, waited_s| IdleFacts {
+            active,
+            queued: 1,
+            waiters: 1,
+            waited_s,
+            idle_s: 0,
+            ..Default::default()
+        };
+        assert!(!max_wait_due(held, &f(0, 1799), &l));
+        assert!(!idle_releases(held, &f(0, 1799), &l), "the waiting request is busy until then");
+        assert!(max_wait_due(held, &f(1, 1800), &l));
+        assert!(!idle_releases(held, &f(1, 1800), &l), "never while a request runs");
+        assert!(idle_releases(held, &f(0, 1800), &l), "between two requests");
+        // hold beats it, off is off, nobody waiting is nothing to yield to
+        let hold = IdleFacts { hold: true, ..f(0, 1 << 20) };
+        assert!(!max_wait_due(held, &hold, &l) && !idle_releases(held, &hold, &l));
+        let off = IdleLimits { max_wait_s: 0, ..l };
+        assert!(!max_wait_due(held, &f(0, 1 << 20), &off));
+        assert!(!idle_releases(held, &f(0, 1 << 20), &off));
+        let alone = IdleFacts { waiters: 0, ..f(0, 1 << 20) };
+        assert!(!max_wait_due(held, &alone, &l));
+        // only a holder yields
+        assert!(!max_wait_due(CsState::CsOpening, &f(0, 1 << 20), &l));
     }
 
     #[test]

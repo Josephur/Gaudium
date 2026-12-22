@@ -13,6 +13,22 @@ export function queueLine(engine) {
   return `${place}${eta}.${job}`;
 }
 
+// The card's power, temperature and utilization (`telemetry` of the engine record or event, sampled
+// by `--card-telemetry`): { text, title }, or null when no source is set. The management library's
+// utilization is derived from power and can exceed 100%; a source that cannot be read gives its reason.
+export function telemetryLine(t) {
+  if (!t || typeof t !== 'object') return null;
+  const parts = [];
+  if (t.power_w != null) parts.push(`${Math.round(t.power_w)} W`);
+  if (t.temp_c != null) parts.push(`${t.temp_c} °C`);
+  if (t.util_pct != null) parts.push(`${t.util_pct}% util`);
+  const why = t.error ? `${parts.length ? 'partly unread' : 'no card readings'}: ${t.error}` : '';
+  const text = parts.length ? `card ${parts.join(' · ')}${t.error ? ' (partly unread)' : ''}` : 'card readings unavailable';
+  const age = t.age_s != null ? `, read ${Math.round(t.age_s)} s before this update` : '';
+  const util = t.util_pct != null ? ' Utilization is the management library\'s figure, derived from power: it can exceed 100%.' : '';
+  return { text, title: `From the ${t.source || 'card telemetry source'}${age}.${util}${why ? ` ${why[0].toUpperCase()}${why.slice(1)}.` : ''}`, ok: !t.error };
+}
+
 function fmtWait(s) { return s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`; }
 
 // Long host operation currently running in the engine process (`busy` / `busy_for_s` of the engine

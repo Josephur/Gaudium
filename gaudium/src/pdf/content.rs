@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use super::doc::Doc;
 use super::font::{Font, FontParts, MAX_SIMPLE_WIDTHS};
-use super::lex::{is_white, Dict, Lexer, Obj, Token};
+use super::lex::{is_white, Dict, Lexer, Obj, Stream, Token};
 use super::{Budget, Fail, MAX_FORM_DEPTH, MAX_GSTATE_DEPTH};
 use crate::verified as v;
 
@@ -139,6 +139,9 @@ pub(crate) struct Page<'d, 'a> {
     /// Form XObjects the document may still draw.
     pub forms: &'d mut Budget,
     pub out: String,
+    /// The image XObjects the page draws, each once, in the order they are first drawn (`None`:
+    /// not collected). At most [`MAX_PAGE_IMAGES`] are kept.
+    pub images: Option<Vec<Rc<Stream>>>,
     /// Where the last text shown ended, in page space, the height of its font, and the
     /// direction of its baseline.
     last: Option<Last>,
@@ -178,6 +181,7 @@ impl<'d, 'a> Page<'d, 'a> {
             text_budget,
             forms,
             out: String::new(),
+            images: None,
             last: None,
         }
     }
@@ -593,8 +597,17 @@ impl<'d, 'a> Page<'d, 'a> {
         let Obj::Stream(s) = soft(self.doc.get(&entry))? else {
             return Ok(());
         };
-        if soft(self.doc.entry(&s.dict, b"Subtype"))?.as_name() != Some(b"Form") {
-            return Ok(());
+        match soft(self.doc.entry(&s.dict, b"Subtype"))?.as_name() {
+            Some(b"Form") => {}
+            Some(b"Image") => {
+                if let Some(list) = self.images.as_mut() {
+                    if list.len() < MAX_PAGE_IMAGES && !list.iter().any(|x| x.start == s.start && x.end == s.end) {
+                        list.push(s);
+                    }
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         self.forms.take(1)?;
         let Some(data) = soft(self.doc.decode(&s, 0).map(Some))? else {
@@ -614,6 +627,10 @@ impl<'d, 'a> Page<'d, 'a> {
         self.run(&data, &own, Start(start), depth + 1)
     }
 }
+
+/// Most distinct image XObjects kept of one page (a page that tiles more draws a pattern, not a
+/// scan).
+pub(crate) const MAX_PAGE_IMAGES: usize = 16;
 
 /// The graphics state a content stream starts in.
 pub(crate) struct Start(GState);

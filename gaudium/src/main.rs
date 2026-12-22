@@ -142,8 +142,8 @@ fn print_usage() {
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
          \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
          \x20                                           the recipe cache and print its exact HBM plan,\n\
-         \x20                                           without opening the card (Qwen and Gemma 4\n\
-         \x20                                           engines)\n\
+         \x20                                           without opening the card (every engine with an\n\
+         \x20                                           off-card build; others say so)\n\
          \x20 gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server\n\
          \x20 gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)\n\
          \x20 gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)\n\
@@ -472,7 +472,10 @@ fn print_usage() {
          \x20                       chat template, context limit and sampling defaults from its metadata\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --ui-dir <dir>        Gaudium Web UI bundle directory (or GAUDIUM_UI_DIR)\n\
-         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
+         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total\n\
+         \x20                       of a model's --parallel slots, each of which gets an equal\n\
+         \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
+         \x20                       262144 per slot); an embedding model's input limit is not split\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the\n\
@@ -550,9 +553,11 @@ fn print_usage() {
          \x20                       arrival order; a request with images runs alone; one with\n\
          \x20                       sampling penalties, logit_bias, structured output or logprobs\n\
          \x20                       decodes in its lane at K = 0 alongside other K = 0 lanes.\n\
-         \x20                       Each lane holds the full\n\
-         \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
-         \x20                       lanes of it is refused with the numbers. A request goes to the\n\
+         \x20                       The lanes share the\n\
+         \x20                       context (--max-ctx / --model-ctx is their total; each lane gets\n\
+         \x20                       an equal share in whole chunks of 4096, and a total below 4096\n\
+         \x20                       per lane is refused): a load that cannot plan N lanes of their\n\
+         \x20                       share is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
          \x20                       Qwen3.5 / Qwen3.8 models and Qwen3.5-MoE (dense or routed,\n\
@@ -665,6 +670,18 @@ fn print_usage() {
          \x20                       --card-fair-pause seconds is enough to yield (default 600; 0 =\n\
          \x20                       off)\n\
          \x20 --card-fair-pause <secs> See --card-fair-wait (default 10)\n\
+         \x20 --card-fair-max-wait <secs> Once the oldest waiting job has waited this long, no\n\
+         \x20                       request starts until the card has gone back: it goes as soon\n\
+         \x20                       as the running ones end, whatever the pause, and the chats\n\
+         \x20                       that wait queue again behind that job (default 0 = off)\n\
+         \x20 --card-telemetry <src> Card power, temperature and utilization in the readout,\n\
+         \x20                       sampled every 2 s off the request path (default off). src:\n\
+         \x20                       hlml or hlml:<library> (the vendor management library,\n\
+         \x20                       loaded at run time; its utilization is derived from power\n\
+         \x20                       and can exceed 100%), or mW:<path> / uW:<path> (a power\n\
+         \x20                       sensor file, power only). A failing source shows why in\n\
+         \x20                       the readout and is tried again\n\
+         \x20 --card-telemetry-device <n> The management library's device index (default 0)\n\
          \x20 --idle-release <secs> With --card-queue: give the card back after this many idle\n\
          \x20                       seconds when nobody waits (default 1800; 0 = keep it). hold\n\
          \x20                       (POST /gaudium/engine) beats every idle rule\n\
@@ -711,7 +728,8 @@ fn print_usage() {
          \x20                       request waits for them: run --serve --build-cache\n\
          \x20                       with the same options first. Several streams gain with K=0\n\
          \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
-         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx. A context\n\
+         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of\n\
+         \x20                       its --parallel slots, as for --max-ctx. A context\n\
          \x20                       that no load of the model can run refuses the start, with the\n\
          \x20                       numbers (a Qwen4-MoE model: one past what its block selection\n\
          \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
@@ -924,9 +942,11 @@ fn print_usage() {
          \x20                       chat file parts (file_data) and as Responses input_file parts\n\
          \x20                       (file_data, or a file_url fetched as a document url is), each\n\
          \x20                       also as an uploaded file (file_id); the model reads their text\n\
-         \x20                       layer, page by page. A PDF without one (scanned pages), an\n\
-         \x20                       encrypted one, or one over a limit is refused with a 400 that\n\
-         \x20                       says why\n\
+         \x20                       layer, page by page. On a model that takes images, a page\n\
+         \x20                       without text (a scan) is read as the images it draws, within\n\
+         \x20                       the model's media limits. A PDF that gives neither text nor\n\
+         \x20                       an image, an encrypted one, or one over a limit is refused\n\
+         \x20                       with a 400 that says why\n\
          \x20 --pdf-max-pages <N>   Most pages read from one PDF (default: 500)\n\
          \x20 --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every\n\
          \x20                       read of a stream counted, filtered or not (default: 256).\n\
@@ -1303,8 +1323,9 @@ fn print_usage() {
          \x20 --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.\n\
          \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.\n\
          \x20                       Plain --generate uses text at context 4096 by default.\n\
-         \x20                       One-lane DFlash2 and DFusion runs support host vision\n\
-         \x20                       and multiples of 4096 through 1048576, subject to HBM.\n\
+         \x20                       One-lane DFlash2 and DFusion runs take images (encoded on the\n\
+         \x20                       card, or on the host with --model-vision id=host) and\n\
+         \x20                       multiples of 4096 through 1048576, subject to HBM.\n\
          \x20                       With --dfusion-file, omit --draft-model to learn a seed.\n\
          \x20                       The verifier uses --q4-direct-g2r1 reports and\n\
          \x20                       --q4-direct-plan token (both default with DFusion).\n\
@@ -3339,6 +3360,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
+    cfg.prefix_cache_asked = prefix_slots > 0;
     cfg.embed_mode = embed_mode;
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = embed_pooling;
@@ -4863,6 +4885,9 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut idle_release = gaudium::server::CardQueueConfig::DEFAULT_RELEASE_S;
     let mut card_fair_wait = gaudium::server::CardQueueConfig::DEFAULT_FAIR_WAIT_S;
     let mut card_fair_pause = gaudium::server::CardQueueConfig::DEFAULT_FAIR_PAUSE_S;
+    let mut card_fair_max_wait = gaudium::server::CardQueueConfig::DEFAULT_MAX_WAIT_S;
+    let mut card_telemetry: Option<String> = None;
+    let mut card_telemetry_device: Option<u32> = None;
     // the card-queue settings file: flag, then env, then `queue.conf` in the card-lock state directory
     let mut queue_config: Option<PathBuf> = env::var_os("GAUDIUM_QUEUE_CONFIG")
         .filter(|s| !s.is_empty())
@@ -5371,7 +5396,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 card_lane = gaudium::server::CardLane::parse(&next_val(&mut i, "--card-lane")?)?
             }
             f @ ("--card-lease" | "--idle-yield" | "--idle-release" | "--card-fair-wait"
-            | "--card-fair-pause") => {
+            | "--card-fair-pause" | "--card-fair-max-wait") => {
                 let s = next_val(&mut i, f)?;
                 let v: u64 = s.parse().map_err(|_| format!("invalid {f} '{s}'"))?;
                 match f {
@@ -5382,8 +5407,16 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     "--idle-yield" => idle_yield = v,
                     "--idle-release" => idle_release = v,
                     "--card-fair-wait" => card_fair_wait = v,
+                    "--card-fair-max-wait" => card_fair_max_wait = v,
                     _ => card_fair_pause = v,
                 }
+            }
+            "--card-telemetry" => card_telemetry = Some(next_val(&mut i, "--card-telemetry")?),
+            "--card-telemetry-device" => {
+                let s = next_val(&mut i, "--card-telemetry-device")?;
+                card_telemetry_device = Some(
+                    s.parse().map_err(|_| format!("invalid --card-telemetry-device '{s}'"))?,
+                );
             }
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -5833,6 +5866,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             pause_s: card_fair_pause,
             fair_s: card_fair_wait,
             release_s: idle_release,
+            max_wait_s: card_fair_max_wait,
         },
         control: gaudium::server::CardControl::from_env(),
         beat_s: 30,
@@ -5908,6 +5942,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
     ])?;
+    match (card_telemetry, card_telemetry_device) {
+        (Some(v), dev) => gaudium::server::telemetry::configure(
+            gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?,
+        ),
+        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
+        (None, None) => {}
+    }
     // The standalone DFusion spelling selects the same isolated owner and
     // request protocol as an explicitly routed alias, even without NIC taps.
     if cfg.dfusion.is_some() && cfg.models.len() == 1

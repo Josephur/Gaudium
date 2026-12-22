@@ -92,7 +92,13 @@ waits in the card's turn queue while the server parks the resident model and loa
 `presence_penalty`, `frequency_penalty`, `logit_bias`). Message content may hold text, images
 (`image_url` with a data URL) and videos for a model with a vision tower, and `file` parts (a text file
 or a PDF, inline, as a Files API `file_id`, or by URL through the MCP proxy's outbound rules). A PDF is
-reduced to its text layer (`server/documents.rs`).
+reduced to its text layer (`server/documents.rs`). On a model that takes images, a page without
+text (a scanned page) is read as the images it draws: a JPEG as it is stored, other bitmaps
+(Flate, LZW or unfiltered samples in grey, RGB, CMYK, ICC-based or indexed colour) converted to
+RGB, reduced by a whole factor when larger than the media limits allow. The images follow the
+document, and its text says which image shows which page. Pages are not rendered: vector
+drawings and text drawn as outlines are not seen, and JPEG 2000, CCITT fax and JBIG2 images are
+not decoded (the page's note names the filter). A page with text stays text.
 
 On Qwen4-MoE, a request with penalties, `logit_bias`, structured output, strict tools
 or `logprobs` runs at K = 0. Other lanes can keep using their drafter. Each request
@@ -388,19 +394,23 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
   `display_name`, `owned_by`, `context_length`, `architecture.input_modalities` (the inputs it takes),
   and `meta` (`n_ctx_train`, `speculative`, `precision`, the greedy and sampled method labels, `family`,
-  `layers`, `hidden`, `drafter`); with several models served also `status.value` and `resident`.
+  `layers`, `hidden`, `drafter`, and for a generation model `context_budget`, see 8.3); with several
+  models served also `status.value` and `resident`.
 - `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
   (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
-  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`,
-  and which optional features the server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts,
-  `cors_proxy_enabled`).
+  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
+  (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
+  server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts, `cors_proxy_enabled`). After the
+  model's first load, `options_off` lists each load option asked for that its engine does not honour
+  (`{"flag", "why"}`): a server of several models serves that model without it, and a process that
+  serves one model refuses the option at the start instead.
 - `POST /models/load` loads the named model on the card and answers when it is ready (503 when the load
   fails); `POST /models/unload` parks the engine (409 while a request runs).
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
   (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
   the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
-  model's run facts and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
+  model's run facts, `context_budget` and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
   old model starts releasing the card until the new one is ready (null otherwise). The `hello` names
   the model the card holds until the switch releases it, then the new one. A server started with `--card-queue` (8.1) adds the states
   `queued` (waiting for the card) and `stuck`, and the object `card_queue`.
@@ -413,7 +423,8 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 
 With `--card-queue <tool>` the server is an ordinary member of the site's card queue
 (`card-sharing.md`, the protocol): it opens the card only after the queue granted it, and gives it back
-by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--idle-release`). Without
+by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--card-fair-max-wait`,
+`--idle-release`). Without
 the flag nothing changes (`--idle-park`).
 
 A request that finds the card with another job queues for it in the user lane: next after the running
@@ -435,6 +446,53 @@ back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the 
 A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
 waiter, and the queue reaps its lock once the device is free.
 
+### 8.2 Card power, temperature and utilization (`--card-telemetry`)
+
+With `--card-telemetry` a thread samples the card every 2 s, apart from requests and the card's
+command path, and the readout and the card dialog show the readings. It is off by default.
+
+| Source | Readings |
+|---|---|
+| `hlml`, or `hlml:LIBRARY` | the vendor management library, loaded when the server starts sampling (no link-time dependency); `--card-telemetry-device N` picks its device index (default 0). Power, the on-chip temperature and utilization. |
+| `mW:PATH`, `uW:PATH` | a power sensor file in milliwatts or microwatts (the `--dfusion` power cap reads the same format). Power only. |
+
+The `telemetry` object (in `GET /gaudium/engine` and the `telemetry` event) holds `source`, `power_w`,
+`temp_c`, `util_pct`, `age_s` (seconds since the reading) and `error`. A reading the source does not
+give is `null`.
+
+- `util_pct` is the library's own figure. It is derived from power, not from engine activity, and can
+  exceed 100%. It is not the MME and TPC busy time that the `live` profile reports.
+- The library reads the card through its management interface, and so it does not open the compute
+  device or join the card queue. Its device index counts the cards that the library sees, which can
+  differ from the order of the compute devices.
+- A source that cannot be read leaves serving alone. `error` gives the reason and the readout shows it.
+  A library that fails to load or open is tried again after 30 s.
+
+### 8.3 Context and parallel slots
+
+`--max-ctx` (or a model's own `--model-ctx <id>=N`) is the **total** context of a model, shared by its
+`--parallel` slots. Each slot gets an even share in whole chunks of 4,096 tokens: `--max-ctx 1048576
+--parallel 4` serves four slots of 262,144 tokens, and one request may use up to one slot's share. One
+slot keeps the whole budget. The slots are the lanes the model is really served with: a model that
+falls back to one lane (its engine or drafter has no batched steps; the start log says why) keeps the
+whole budget, and a Direct alias serves the lanes asked or refuses to start. The server splits the budget once, before memory planning, and plans,
+admits and reports with the per-slot figure; the slots together never exceed the total. A split that
+leaves part of the budget unused (whole chunks per slot) is logged at start with the nearest totals that
+split exactly. A total below one chunk per slot is refused at start with the smallest total that works.
+An embedding model's context is its input limit and is not split.
+
+The API reports the split: `context_length` in `GET /v1/models` and `n_ctx` elsewhere are one slot's
+share, and `meta.context_budget` (also in `info` of `GET /gaudium/engine`) is
+`{"total", "slots", "per_slot"}`. The Web UI's model registration form takes the total and the number
+of slots, and shows the per-slot figure as either is edited, before anything loads.
+
+**Migrating a deployment that gave the context per lane.** Until this change each lane received the
+whole `--max-ctx` / `--model-ctx`, so `--max-ctx 262144 --parallel 2` planned two lanes of 262,144
+tokens. The same flags now plan two lanes of 131,072. To keep the old per-lane context, multiply the
+configured value by the lane count (`--max-ctx 524288 --parallel 2`); the memory plan is then the same
+as before. A server with one lane, and a model registered from the Web UI before this change (saved with
+one slot), is unaffected.
+
 ## 9. The live protocol
 
 `GET /gaudium/events` is a server-sent event stream of JSON objects, each with a `type`. On connect it
@@ -449,6 +507,7 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
 | `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (per-launch time split and HBM traffic) |
 | `waterfall` | while a source fills the launch waterfall | the new frames (as `GET /gaudium/waterfall`) |
+| `telemetry` | every 2 s, with `--card-telemetry` | the card readings (8.2); the `engine` object carries the latest as `telemetry` |
 
 `GET /gaudium/live` answers the latest snapshot (the last `hello`, `engine`, `request` and `live`) in one
 object, for a client that polls instead. `GET /models/sse` sends the model list (as `GET /v1/models`) on

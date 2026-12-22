@@ -163,9 +163,14 @@ pub struct Qwen3Config {
     /// kept on the device so that a later request resumes there (`engine/prefix_cache.rs`).
     /// 0 = off. A load keeps as many as fit beside the rest of its plan.
     pub prefix_slots: u64,
+    /// `prefix_slots` was asked for on the command line (a server's default prefix cache is
+    /// not): an engine that keeps no prefix refuses or reports it (`option_support`).
+    pub prefix_cache_asked: bool,
     /// The host-RAM tier of prefix reuse: the server's store (`cache_ram.rs`). `None`: this
     /// engine keeps nothing in host memory.
     pub host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
+    /// `--cache-ram` was given (the store's default share is not asked).
+    pub cache_ram_asked: bool,
     /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
     pub kv_dtype: crate::verified::KvDtype,
     /// [kv8] The K/V calibration an FP8 load builds its scale tables from (`--kv-scales`);
@@ -233,7 +238,9 @@ impl Qwen3Config {
             request_reset: None,
             step: crate::engine::step_opts::StepOpts::from_env(),
             prefix_slots: 0,
+            prefix_cache_asked: false,
             host_cache: None,
+            cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,
             kv_scales: None,
             kv_calibrate: false,
@@ -4776,6 +4783,11 @@ impl Qwen3Engine {
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
+        crate::engine::teacher_force::check_forced_tokens(
+            params.force_tokens.as_deref(),
+            self.spec.vocab,
+            params.temperature,
+        )?;
 
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)

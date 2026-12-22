@@ -38,7 +38,7 @@ export const store = createStore({
   settings: settings0, props: null, propsError: null, needKey: false, keyError: '',
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
-  hello: null, engine: null, engineAt: 0, live: null, waterfall: null, events: 'connecting',
+  hello: null, engine: null, engineAt: 0, telemetry: null, live: null, waterfall: null, events: 'connecting',
   query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
@@ -687,7 +687,8 @@ function onEvent(ev) {
       if (prev && ev.state === 'ready' && !(prev.state === 'ready' && prev.model === ev.model)) loadProps();
       break;
     }
-    case 'engine': set({ engine: ev, engineAt: Date.now() }); break;
+    case 'engine': set({ engine: ev, engineAt: Date.now(), ...(ev.telemetry ? { telemetry: ev.telemetry } : {}) }); break;
+    case 'telemetry': set({ telemetry: ev }); break;
     case 'live':
       set({ live: ev });
       // a record counts for a reply only when it carries the decode profile (HBM flow, step split): the prefill-phase record, and the
@@ -822,7 +823,7 @@ export function App() {
   const limits = useMemo(() => { setVisionLimits(s.props); setAudioLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
   const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
-  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall } : view;
+  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall, telemetry: s.telemetry } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
   const glide = streamedHere.current && !st; streamedHere.current = !!st;
@@ -933,7 +934,7 @@ export function App() {
         greedyOnlyList=${ei.greedyOnly}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
-    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
+    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
         onEngine=${status => set({ engine:status, engineAt:Date.now() })}
         onAction=${async (a, m) => { try { const r = await api.engineAction(a, m); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
     ${s.dialog === 'shortcuts' ? html`<${ShortcutsDialog} onClose=${() => set({ dialog: null })} />` : null}

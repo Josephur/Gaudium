@@ -9,9 +9,12 @@
 //! bytes show the PDF header, else UTF-8 text. A `url` source's type is its response's
 //! `Content-Type`, an uploaded file's the type the file store recorded.
 //!
-//! A PDF is reduced to its text layer (`crate::pdf`), page by page; a PDF without one is
-//! refused with a 400 that says so. Rendering pages to images for a vision model would plug in
-//! here, beside the text: it is not done yet (it needs a font rasteriser).
+//! A PDF is reduced to its text layer (`crate::pdf`), page by page. For a model that takes
+//! images, a page without text (a scanned page) is read as the images it draws
+//! (`crate::pdf::extract`): they follow the document as image blocks (image parts), within the
+//! model's media limits, and the document's text says which image shows which page. A page with
+//! text stays text. A PDF that gives neither text nor an image is refused with a 400 that says
+//! so. Pages are not rendered: vector drawings and text drawn as outlines are not seen.
 //!
 //! A `url` source (and a Responses `file_url`) is fetched only through the MCP proxy's
 //! outbound rules (`McpProxy::fetch_document`, a request of the server's own decided by the
@@ -39,6 +42,9 @@ pub(super) type Fetch<'a> = &'a dyn Fn(&str, u64) -> Result<(Vec<u8>, Option<Str
 pub(super) struct Ctx<'a> {
     pub limits: pdf::Limits,
     pub fetch: Option<Fetch<'a>>,
+    /// The media limits of the request's model when it takes images: scanned pages are read as
+    /// images within them (`None`: a text-only model, a scanned page is refused).
+    pub page_images: Option<pdf::ImageLimits>,
 }
 
 type R<T> = Result<T, String>;
@@ -113,23 +119,40 @@ fn read_as(media: &str) -> Read {
 }
 
 /// The text of a document's bytes: a PDF's text layer, or UTF-8 text, charged to the
-/// request's text budget before it is kept. The media type decides which (`read_as`).
+/// request's text budget before it is kept, and the images of a PDF's scanned pages (on a model
+/// that takes images), charged to its image budget. The media type decides how it is read
+/// (`read_as`).
 fn bytes_text(
     bytes: &[u8],
     media: &str,
     ctx: &Ctx,
     req: &mut pdf::Request,
     path: &str,
-) -> R<String> {
+) -> R<(String, Vec<pdf::PageImage>)> {
     let how = match read_as(media) {
         Read::Sniff if pdf::is_pdf(bytes) => Read::Pdf,
         Read::Sniff => Read::Text,
         r => r,
     };
+    let mut images = Vec::new();
     let text = match how {
-        Read::Pdf => pdf::extract_text(bytes, &ctx.limits)
-            .map(|e| e.text())
-            .map_err(|e| format!("{path}: {e}"))?,
+        Read::Pdf => {
+            let mut e = pdf::extract(bytes, &ctx.limits, ctx.page_images.as_ref())
+                .map_err(|e| format!("{path}: {e}"))?;
+            images = std::mem::take(&mut e.images);
+            let n: usize = images.iter().map(|im| im.bytes.len()).sum();
+            req.keep_images(n as u64).map_err(|e| format!("{path}: {e}"))?;
+            // the text says which image shows which page
+            e.images = images
+                .iter()
+                .map(|im| pdf::PageImage {
+                    page: im.page,
+                    media: im.media,
+                    bytes: Vec::new(),
+                })
+                .collect();
+            e.text()
+        }
         Read::Text => match std::str::from_utf8(bytes) {
             Ok(t) => t,
             Err(_) => return Err(not_utf8(&essence(media), path)),
@@ -138,7 +161,43 @@ fn bytes_text(
         Read::Sniff | Read::Other => return Err(unsupported(&essence(media), path)),
     };
     keep(req, text.len(), path)?;
-    Ok(text)
+    Ok((text, images))
+}
+
+/// A page image as a data URL.
+fn data_url(im: &pdf::PageImage) -> String {
+    format!(
+        "data:{};base64,{}",
+        im.media,
+        crate::vision::media::base64_encode(&im.bytes)
+    )
+}
+
+/// A page image as a Messages image block.
+fn image_block(im: &pdf::PageImage) -> JsonValue {
+    obj(vec![
+        ("type", s("image")),
+        (
+            "source",
+            obj(vec![
+                ("type", s("base64")),
+                ("media_type", s(im.media)),
+                (
+                    "data",
+                    JsonValue::Str(crate::vision::media::base64_encode(&im.bytes)),
+                ),
+            ]),
+        ),
+    ])
+}
+
+/// Puts each `(index, items)` of `extra` right after the element at that index (ascending
+/// indices).
+fn insert_after(list: &mut Vec<JsonValue>, extra: Vec<(usize, Vec<JsonValue>)>) {
+    for (at, items) in extra.into_iter().rev() {
+        let at = (at + 1).min(list.len());
+        list.splice(at..at, items);
+    }
 }
 
 fn unsupported(media: &str, path: &str) -> String {
@@ -171,34 +230,48 @@ pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>>
         let Some(JsonValue::Array(blocks)) = field_mut(m, "content") else {
             continue;
         };
+        // the images of a document's scanned pages follow it
+        let mut extra = Vec::new();
         for (j, b) in blocks.iter_mut().enumerate() {
             let p = format!("messages.{i}.content.{j}");
             match kind(b) {
-                "document" => document(b, &p, ctx, req, &mut ignored)?,
+                "document" => {
+                    let images = document(b, &p, ctx, req, &mut ignored)?;
+                    if !images.is_empty() {
+                        extra.push((j, images.iter().map(image_block).collect()));
+                    }
+                }
                 "tool_result" => {
                     if let Some(JsonValue::Array(inner)) = field_mut(b, "content") {
+                        let mut inner_extra = Vec::new();
                         for (k, x) in inner.iter_mut().enumerate() {
                             if kind(x) == "document" {
                                 let p = format!("{p}.content.{k}");
-                                document(x, &p, ctx, req, &mut ignored)?;
+                                let images = document(x, &p, ctx, req, &mut ignored)?;
+                                if !images.is_empty() {
+                                    inner_extra.push((k, images.iter().map(image_block).collect()));
+                                }
                             }
                         }
+                        insert_after(inner, inner_extra);
                     }
                 }
                 _ => {}
             }
         }
+        insert_after(blocks, extra);
     }
     Ok(ignored)
 }
 
+/// Rewrites one document block's source into text; returns the images of its scanned pages.
 fn document(
     b: &mut JsonValue,
     path: &str,
     ctx: &Ctx,
     req: &mut pdf::Request,
     ignored: &mut Vec<String>,
-) -> R<()> {
+) -> R<Vec<pdf::PageImage>> {
     if b.get("citations")
         .and_then(|c| c.get("enabled"))
         .and_then(JsonValue::as_bool)
@@ -207,10 +280,10 @@ fn document(
         ignored.push(format!("{path}.citations (citations are not served)"));
     }
     let Some(src) = b.get("source").filter(|x| x.as_object().is_some()) else {
-        return Ok(()); // the translation reports the missing source
+        return Ok(Vec::new()); // the translation reports the missing source
     };
     let sp = format!("{path}.source");
-    let text = match kind(src) {
+    let (text, images) = match kind(src) {
         "base64" => {
             let media = src
                 .get("media_type")
@@ -220,7 +293,7 @@ fn document(
             // of other types stays for the translation, which decodes nothing
             let how = read_as(media);
             if how == Read::Other {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let Some(data) = src.get("data").and_then(JsonValue::as_str) else {
                 return Err(format!("{sp}.data: Field required (a string)"));
@@ -228,7 +301,7 @@ fn document(
             admit(req, path)?;
             let bytes = decode_base64(data, &format!("{sp}.data"))?;
             if how == Read::Sniff && !pdf::is_pdf(&bytes) {
-                return Ok(());
+                return Ok(Vec::new());
             }
             bytes_text(&bytes, media, ctx, req, path)?
         }
@@ -239,7 +312,7 @@ fn document(
             if let Some(t) = src.get("data").and_then(JsonValue::as_str) {
                 keep(req, t.len(), path)?;
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
         "content" => {
             admit(req, path)?;
@@ -253,7 +326,7 @@ fn document(
                 _ => 0,
             };
             keep(req, n, path)?;
-            return Ok(());
+            return Ok(Vec::new());
         }
         "url" => {
             let Some(url) = src.get("url").and_then(JsonValue::as_str) else {
@@ -269,7 +342,7 @@ fn document(
                 fetch(url, ctx.limits.max_bytes).map_err(|e| format!("{sp}: {e}"))?;
             bytes_text(&bytes, ctype.as_deref().unwrap_or(""), ctx, req, path)?
         }
-        _ => return Ok(()),
+        _ => return Ok(Vec::new()),
     };
     if let Some(slot) = field_mut(b, "source") {
         *slot = obj(vec![
@@ -278,7 +351,7 @@ fn document(
             ("data", JsonValue::Str(text)),
         ]);
     }
-    Ok(())
+    Ok(images)
 }
 
 /// Rewrites the chat request's `file` content parts that carry their data
@@ -294,6 +367,7 @@ pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
         let Some(JsonValue::Array(parts)) = field_mut(m, "content") else {
             continue;
         };
+        let mut extra = Vec::new();
         for (j, part) in parts.iter_mut().enumerate() {
             if kind(part) != "file" {
                 continue;
@@ -305,17 +379,32 @@ pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
             let Some(data) = file.get("file_data").and_then(JsonValue::as_str) else {
                 continue;
             };
-            let text = file_data_text(data, ctx, req, &path)?;
+            let (text, images) = file_data_text(data, ctx, req, &path)?;
             let text = named(file, text);
             *part = obj(vec![("type", s("text")), ("text", JsonValue::Str(text))]);
+            if !images.is_empty() {
+                let parts = images.iter().map(|im| {
+                    obj(vec![
+                        ("type", s("image_url")),
+                        ("image_url", obj(vec![("url", JsonValue::Str(data_url(im)))])),
+                    ])
+                });
+                extra.push((j, parts.collect()));
+            }
         }
+        insert_after(parts, extra);
     }
     Ok(())
 }
 
 /// The text of a part's `file_data`: a base64 data URL (`data:<type>;base64,...`), or bare
 /// base64 without a type. The document is counted before it is decoded.
-fn file_data_text(data: &str, ctx: &Ctx, req: &mut pdf::Request, path: &str) -> R<String> {
+fn file_data_text(
+    data: &str,
+    ctx: &Ctx,
+    req: &mut pdf::Request,
+    path: &str,
+) -> R<(String, Vec<pdf::PageImage>)> {
     let (media, b64) = match data.strip_prefix("data:") {
         Some(rest) => match rest.split_once(',') {
             Some((head, b64)) if head.ends_with(";base64") => {
@@ -360,12 +449,13 @@ pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
         let Some(JsonValue::Array(parts)) = field_mut(item, "content") else {
             continue;
         };
+        let mut extra = Vec::new();
         for (j, part) in parts.iter_mut().enumerate() {
             if kind(part) != "input_file" {
                 continue;
             }
             let path = format!("input[{i}].content[{j}]");
-            let text = if let Some(data) = part.get("file_data").and_then(JsonValue::as_str) {
+            let (text, images) = if let Some(data) = part.get("file_data").and_then(JsonValue::as_str) {
                 file_data_text(data, ctx, req, &path)?
             } else if let Some(url) = part.get("file_url").and_then(JsonValue::as_str) {
                 let Some(fetch) = ctx.fetch else {
@@ -382,7 +472,17 @@ pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
             };
             let text = named(part, text);
             *part = obj(vec![("type", s("input_text")), ("text", JsonValue::Str(text))]);
+            if !images.is_empty() {
+                let parts = images.iter().map(|im| {
+                    obj(vec![
+                        ("type", s("input_image")),
+                        ("image_url", JsonValue::Str(data_url(im))),
+                    ])
+                });
+                extra.push((j, parts.collect()));
+            }
         }
+        insert_after(parts, extra);
     }
     Ok(())
 }
@@ -451,6 +551,7 @@ mod tests {
         Ctx {
             limits: pdf::Limits::default(),
             fetch: None,
+            page_images: None,
         }
     }
 
@@ -506,6 +607,7 @@ mod tests {
         let c = Ctx {
             limits: pdf::Limits::default(),
             fetch: Some(&fetch),
+            page_images: None,
         };
         let mut body = messages_body(&block);
         expand_messages(&mut body, &c).unwrap();
@@ -519,6 +621,7 @@ mod tests {
         let c = Ctx {
             limits: pdf::Limits::default(),
             fetch: Some(&failing),
+            page_images: None,
         };
         let e = expand_messages(&mut messages_body(&block), &c).unwrap_err();
         assert!(e.contains("not listed"), "{e}");
@@ -543,6 +646,7 @@ mod tests {
         let c = Ctx {
             limits: small,
             fetch: None,
+            page_images: None,
         };
         let e = expand_messages(&mut messages_body(&block), &c).unwrap_err();
         assert!(e.contains("--pdf-max-mb"), "{e}");
@@ -593,6 +697,7 @@ mod tests {
                 ..pdf::Limits::default()
             },
             fetch: None,
+            page_images: None,
         };
         let fit = (16_384 / text) as usize;
         assert_eq!(fit, 8);
@@ -611,6 +716,7 @@ mod tests {
                 ..pdf::Limits::default()
             },
             fetch: None,
+            page_images: None,
         };
         let drawn = pdf_drawn(200);
         assert!(drawn.len() < 4096, "{}", drawn.len());
@@ -656,6 +762,7 @@ mod tests {
                 ..pdf::Limits::default()
             },
             fetch: None,
+            page_images: None,
         };
         let text = "x".repeat(128 << 10);
         let one = format!("data:text/plain;base64,{}", b64(text.as_bytes()));
@@ -817,6 +924,7 @@ mod tests {
             let c = Ctx {
                 limits: pdf::Limits::default(),
                 fetch: Some(&fetch),
+                page_images: None,
             };
             let mut body = messages_body(block);
             expand_messages(&mut body, &c).map(|_| body.dump())
@@ -842,6 +950,7 @@ mod tests {
                 ..pdf::Limits::default()
             },
             fetch: None,
+            page_images: None,
         }
     }
 

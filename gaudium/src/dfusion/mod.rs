@@ -6,7 +6,7 @@ mod curriculum;
 mod direct;
 mod evaluation;
 mod model;
-mod power;
+pub(crate) mod power;
 mod runtime;
 pub(crate) mod stream;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

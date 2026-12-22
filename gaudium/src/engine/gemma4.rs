@@ -3628,6 +3628,26 @@ impl Gemma4Engine {
         Some(self.dev.teardown_status_handle())
     }
 
+    /// Whether a failed stream drain (the device's sticky undrained flag, which every failed
+    /// stream sync sets) or an abandoned staging buffer left the device unsafe to reuse: the
+    /// server drops a poisoned engine instead of serving the next request with it.
+    pub fn is_poisoned(&self) -> bool {
+        g4_poisoned(self.dev.is_undrained(), self.stage_io.is_empty())
+    }
+
+    /// Keeps the pinned host buffers mapped (no `synHostFree`) when teardown cannot prove the
+    /// streams drained. Recipes need no step here: a launched recipe skips `synRecipeDestroy`
+    /// by itself once the device is marked undrained.
+    fn preserve_pinned_for_teardown(&mut self) {
+        self.stage_io.leak_for_device_teardown();
+        if let Some(v) = self.vision.as_mut() {
+            v.leak_pinned_for_device_teardown();
+        }
+        if let Some(a) = self.audio.as_mut() {
+            a.leak_pinned_for_device_teardown();
+        }
+    }
+
     /// The activation-scale table of a calibration load (`EngineConfig::fp8_calibrate`): the
     /// running maxima over every prefill so far. `None`: not a calibration load.
     pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
@@ -4240,6 +4260,28 @@ impl Gemma4Engine {
         std::fs::write(&part, &self.stage_io.as_slice()[..bytes]).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("GAUDIUM_PREFILL_LOGITS_DUMP: {}: {e}", file.display()))
     }
 
+    /// Under teacher forcing, the token generation continues with at generated position `pos`:
+    /// the forced one (its fork and exact negative log-likelihood recorded from the capped logits
+    /// row at `logits_hbm`), else `engine_tok`.
+    fn apply_force(
+        &mut self,
+        params: &GenParams,
+        pos: usize,
+        engine_tok: i32,
+        logits_hbm: u64,
+        forcing: &mut crate::engine::teacher_force::Forcing,
+    ) -> Result<i32, String> {
+        let Some(forced) = crate::engine::teacher_force::Forcing::forced_at(params, pos) else {
+            return Ok(engine_tok);
+        };
+        let bytes = self.spec.vocab as usize * 2;
+        self.dev
+            .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
+            .map_err(|e| format!("read logits D2H (teacher force): {e}"))?;
+        // (the card applied the soft cap already: `append_g4_logits_as`)
+        Ok(forcing.record(pos, engine_tok, forced, &self.stage_io.as_slice()[..bytes], 0.0))
+    }
+
     fn sample_from_logits(
         &mut self,
         logits_hbm: u64,
@@ -4273,6 +4315,11 @@ impl Gemma4Engine {
         cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(i32),
     ) -> Result<GenReport, String> {
+        if self.is_poisoned() {
+            return Err(
+                "Gemma 4 engine is poisoned after a failed stream drain; reload the model".into(),
+            );
+        }
         // image and audio input: the request's media (taken even when the request fails) against
         // its placeholder rows
         let images = self.begin_media(prompt_ids)?;
@@ -4295,6 +4342,11 @@ impl Gemma4Engine {
                 self.spec.vocab
             ));
         }
+        crate::engine::teacher_force::check_forced_tokens(
+            params.force_tokens.as_deref(),
+            self.spec.vocab,
+            params.temperature,
+        )?;
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
                 .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
@@ -4377,9 +4429,21 @@ impl Gemma4Engine {
         if let Some(v) = self.vision.as_mut() {
             v.req = None;
         }
-        if res.is_err() {
-            // never leave a launch queued behind an error return
-            let _ = self.dev.sync_all();
+        if res.is_err() || self.is_poisoned() {
+            // never leave a launch queued behind an error return; a drain that fails marks the
+            // device undrained (`HpuDevice::sync_stream`), which poisons this engine
+            let drain = self.dev.sync_all();
+            if self.is_poisoned() {
+                self.preserve_pinned_for_teardown();
+            }
+            return match (res, drain) {
+                (Err(e), Err(se)) => Err(format!("{e}; stream drain failed ({se})")),
+                (Ok(_), Err(se)) => Err(format!("stream drain failed ({se})")),
+                (Err(e), Ok(())) => Err(e),
+                (Ok(_), Ok(())) => {
+                    Err("Gemma 4 engine is poisoned after an unconfirmed stream drain".into())
+                }
+            };
         }
         res
     }
@@ -4663,6 +4727,10 @@ impl Gemma4Engine {
                 } => (first_tok, h_addr, ttft_ms, prefill_tok_s),
             };
 
+        // teacher forcing: the forced token replaces the engine's (greedy only:
+        // `teacher_force::check_forced_tokens`)
+        let mut forcing = crate::engine::teacher_force::Forcing::default();
+        let first_tok = self.apply_force(params, 0, first_tok, self.pf_scratch["logits"], &mut forcing)?;
         if budget.remaining() > 0 && !is_cancelled() {
             budget.record_emitted(1);
             generated.push(first_tok);
@@ -4680,7 +4748,9 @@ impl Gemma4Engine {
             self.specrt.is_some() && self.spec_on,
             params.non_speculative,
         ) && crate::circuit_breaker::fast_paths_kept()
-            // (a circuit breaker with nudges keeps its requests in the plain loop)
+            // (a circuit breaker with nudges keeps its requests in the plain loop, and teacher
+            // forcing its requests too: the forced token replaces the engine's after every step)
+            && params.force_tokens.is_none()
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
@@ -4900,6 +4970,7 @@ impl Gemma4Engine {
                 }
                 tok
             };
+            let next_tok = self.apply_force(params, decode_steps + 1, next_tok, step_logits, &mut forcing)?;
             ins_rt::step(self, ins_rt::Path::K0, tl, 1, cursor_val, cur_tok, &[next_tok], 1)?;
 
             decode_steps += 1;
@@ -4920,6 +4991,9 @@ impl Gemma4Engine {
         Ok(GenReport {
             prompt_tokens: prompt_ids.len(),
             generated_tokens: generated,
+            forks: forcing.forks,
+            teacher_nll_sum: forcing.nll_sum,
+            teacher_nll_count: forcing.nll_count,
             ttft_ms,
             prefill_tok_s,
             decode_ms,
@@ -4941,9 +5015,39 @@ impl Gemma4Engine {
     }
 }
 
+/// The poison rule of the Gemma 4 engine, as Inkling 2's and Qwen4's: once a stream drain fails
+/// (the sticky undrained flag) or the staging buffer was abandoned, it stays poisoned.
+// TODO(rusty-bends-overhaul): poisoned(u, e) == u || e; and the flag never clears (sticky).
+fn g4_poisoned(undrained: bool, stage_abandoned: bool) -> bool {
+    undrained || stage_abandoned
+}
+
+impl Drop for Gemma4Engine {
+    fn drop(&mut self) {
+        // the recipes and buffers drop before `dev`: drain first, and keep the pinned host buffers
+        // mapped when the drain cannot be confirmed (`AGENTS.md` card safety 6)
+        let sync_ok = self.dev.sync_all().is_ok();
+        if !sync_ok || self.is_poisoned() {
+            self.dev.mark_undrained();
+            eprintln!(
+                "[gaudium] warning: Gemma4Engine dropping with unconfirmed stream drain; preserving HBM allocations and pinned host buffers until device teardown"
+            );
+            self.preserve_pinned_for_teardown();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn poison_follows_a_failed_drain_or_an_abandoned_stage() {
+        assert!(!g4_poisoned(false, false));
+        assert!(g4_poisoned(true, false));
+        assert!(g4_poisoned(false, true));
+        assert!(g4_poisoned(true, true));
+    }
 
     /// Every single-lane graph that writes a K/V cache or ring keeps it from the compiler's
     /// persistent-output reuse, in BF16 as in FP8 (#198).
@@ -5022,12 +5126,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn b31() -> ModelSpec {
+        ModelSpec::from_config_json(&b31_config()).unwrap()
+    }
+
+    /// The config.json of [`b31`].
+    pub(crate) fn b31_config() -> String {
         let tc = r#""hidden_size": 5376, "intermediate_size": 21504, "num_attention_heads": 32,
             "num_key_value_heads": 16, "num_global_key_value_heads": 4, "sliding_window": 1024,
             "attention_k_eq_v": true, "hidden_size_per_layer_input": 0,
             "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 0,
             "use_double_wide_mlp": false"#;
-        ModelSpec::from_config_json(&spec_json(tc, 60, 6)).unwrap()
+        spec_json(tc, 60, 6)
     }
 
     #[test]
