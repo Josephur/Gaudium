@@ -1410,6 +1410,18 @@ fn print_usage() {
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
+         \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
+         \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
+         \x20                       K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to\n\
+         \x20                       the model's max_position_embeddings; a context the card does\n\
+         \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
+         \x20                       inputs and shared-key layers, drafters, FP8, images, prefix\n\
+         \x20                       reuse, penalties, grammars and logprobs are refused for now.\n\
+         \x20                       Kernels come from --kernels.\n\
+         \x20 --g4-direct-check     With --g4-direct: run the first sliding and the first global\n\
+         \x20                       layer on the prompt's embedding (up to 40 rows, then 4 steps)\n\
+         \x20                       against a host reference from the checkpoint, print the\n\
+         \x20                       error of each, then generate --max-new tokens greedily.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
@@ -2510,6 +2522,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_h6: Option<PathBuf> = None;
     let mut mg_h6: Option<PathBuf> = None;
     let mut mg_dflash2: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
+    let mut g4_check = false;
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
@@ -2608,6 +2622,13 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 }
                 mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
             }
+            "--g4-direct" => {
+                if g4_h6.is_some() {
+                    return Err("duplicate --g4-direct".into());
+                }
+                g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?));
+            }
+            "--g4-direct-check" => g4_check = true,
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -3138,6 +3159,20 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
+    }
+    if g4_check && g4_h6.is_none() {
+        return Err("--g4-direct-check requires --g4-direct".into());
+    }
+    if g4_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--g4-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--g4-direct requires --generate first without global runtime options".into());
+        }
+        if build_cache {
+            return Err("Direct Gemma 4 builds no recipes".into());
+        }
     }
     if mg_h6.is_some() {
         if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
@@ -3714,7 +3749,23 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
+    if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if all_prompts.len() != 1 {
+                return Err("--g4-direct-check runs one prompt".into());
+            }
+            return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    }
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = g4_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::gemma4::direct::load(&cfg, h6)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = mg_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             match mg_dflash2.as_deref() {

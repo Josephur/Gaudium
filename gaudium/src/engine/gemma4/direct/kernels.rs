@@ -34,6 +34,8 @@ pub(crate) enum K {
     Norm = 0,
     Prep,
     PrepK,
+    /// The query-only front end of shared-key layers (the E sizes, not run yet).
+    #[allow(dead_code)]
     QPrep,
     SoftRing,
     SoftChunk,

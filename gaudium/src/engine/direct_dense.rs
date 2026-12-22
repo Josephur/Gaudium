@@ -15,6 +15,7 @@ const REPEAT_COLUMNS: u32 = 32768;
 /// of 512. A width outside that runs zero-padded or on another walk.
 // TODO(rusty-bends-overhaul): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
 // m in 1..=256 and every m in {256, 512, 768, 1024} on dense aligned views.
+#[cfg(test)]
 pub(crate) const fn fits(k: u32, n: u32) -> bool {
     k >= 4096 && k <= 32768 && k.is_multiple_of(128) && n > 0 && n.is_multiple_of(512)
 }

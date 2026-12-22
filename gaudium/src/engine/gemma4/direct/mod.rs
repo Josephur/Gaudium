@@ -22,3 +22,9 @@
 pub(crate) mod kernels;
 pub(crate) mod plan;
 pub(crate) mod program;
+pub(crate) mod runtime;
+mod check;
+mod engine;
+
+pub use check::check;
+pub use engine::{load, serving_bytes};

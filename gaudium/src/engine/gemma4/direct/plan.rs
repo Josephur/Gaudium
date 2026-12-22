@@ -63,7 +63,8 @@ pub(crate) struct LayerWeights {
     pub(crate) gate: Mat,
     pub(crate) up: Mat,
     pub(crate) down: Mat,
-    /// Per-layer input: gate, projection and its norm.
+    /// Per-layer input: gate, projection and its norm (laid out; not run yet).
+    #[allow(dead_code)]
     pub(crate) ple: Option<(Mat, Mat, Span)>,
 }
 
@@ -98,7 +99,6 @@ pub(crate) struct Ring {
 /// widths. A narrower layer uses the leading bytes of each.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Acts {
-    pub(crate) rows: u32,
     /// Norms of the input and of the attention residual, the A operands of the projections
     /// (`[rows][hp]`, zero beyond `hid`).
     pub(crate) h: Span,
@@ -171,7 +171,8 @@ pub(crate) struct Layout {
     /// RoPE `(cos, sin)` f32 `[ctx][128 rv]`: global layers, then sliding layers.
     pub(crate) rope_g: (Span, Span),
     pub(crate) rope_s: (Span, Span),
-    /// Per-layer input table and projection (`ple > 0`).
+    /// Per-layer input table and projection (`ple > 0`; laid out, not run yet).
+    #[allow(dead_code)]
     pub(crate) ple: Option<(Span, Mat, Span)>,
     pub(crate) layers: Vec<LayerWeights>,
     /// Keys and values of the layers that own them.
@@ -220,6 +221,7 @@ pub(crate) fn check_context(ctx: u64, limit: u64) -> Result<u32, String> {
 }
 
 /// Every context a load of a model with `limit` positions may request.
+#[cfg(test)]
 pub(crate) fn contexts(limit: u64) -> impl Iterator<Item = u32> {
     (1..=limit / u64::from(CHUNK)).map(|n| (n * u64::from(CHUNK)) as u32)
 }
@@ -261,7 +263,6 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, total: &mut u64) -> Result
         Ok(s)
     };
     Ok(Acts {
-        rows,
         h: take(r * hp * bf)?,
         h2: take(r * hp * bf)?,
         q: take(r * pad_n(q_w) * bf)?,

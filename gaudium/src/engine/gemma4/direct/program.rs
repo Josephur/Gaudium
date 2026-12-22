@@ -73,10 +73,6 @@ impl Prog {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
     /// The program's nodes with the matrix engine's inferred edges added. `reuse` lists every
     /// span the program writes more than once.
     pub(crate) fn finish(self, b: &DagBinder<'_>, reuse: &[Span], what: &str) -> Result<Vec<Node>> {
@@ -123,7 +119,7 @@ impl Emit<'_> {
     }
 
     /// `c = a W^T` over `n` rows: `a [n][w.k]`, `c [n][w.n]`.
-    fn project(&self, p: &mut Prog, b: &DagBinder<'_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
+    fn project(&self, p: &mut Prog, _b: &DagBinder<'_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
         let a = lead(a, u64::from(n) * u64::from(w.k) * 2)?;
         let c = lead(c, u64::from(n) * u64::from(w.n) * 2)?;
         let g = bf16_nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
