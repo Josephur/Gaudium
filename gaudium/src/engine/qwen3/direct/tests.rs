@@ -824,6 +824,40 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     Ok(())
 }
 
+// A context of fewer groups than 262,144 positions lowers its paged attention, and the fold of
+// each paired 512-row tile, for its own groups: each program meets an authenticated contract.
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn paged_attention_of_a_shorter_context_lowers() -> Result<()> {
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    let dir: &std::path::Path = dir.as_ref();
+    for ctx in [36_864, 131_072, LONG] {
+        for fp8 in [true, false] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            let l = layout::Layout::plan_ctx(&graphs(&s, &d), true, ctx)?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let mut lib = step::Library::new();
+            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
+            let n = step::pages::values8_bytes(&l);
+            let values8 = (n > 0 && fp8)
+                .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
+                .transpose()?
+                .map(|a| a.backing());
+            let (prob, values8) = if fp8 { (Some(sram), values8) } else { (None, None) };
+            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            if fp8 && l.prompt_rows == 512 {
+                let mut a = l.bind(slab, 512, false)?;
+                a.pair = true;
+                for v in [a, layout::Views { odd: true, local: None, ..a }] {
+                    step::pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
 fn full_context_authenticated_lowering() -> Result<()> {
