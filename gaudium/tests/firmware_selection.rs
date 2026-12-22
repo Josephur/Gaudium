@@ -330,7 +330,7 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn prompt_commit_checks_parsed_selectors_and_each_lazy_alias() {
+fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         cmd.env("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", "1");
@@ -356,16 +356,13 @@ fn prompt_commit_checks_parsed_selectors_and_each_lazy_alias() {
         "requires routed Qwen4 Direct DFlash2",
     );
     for (extra, expected) in [
-        (vec!["--draft-model", "w=d"], "requires a Qwen4 Direct DFlash2 alias"),
-        (vec!["--draft-model", "a=d", "--parallel", "b=2"], "Direct alias b needs one lane"),
-        (vec!["--draft-model", "a=d", "--model-ctx", "b=8192"], "Direct alias b needs one lane"),
-        (
-            vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=8192"],
-            "Direct alias a needs one lane",
-        ),
-        // Compatible selectors reach the deliberately absent deployment.
-        (vec!["--draft-model", "a=d", "--draft-model", "b=d"], "needs an H6 file"),
-        // A plain one-lane alias keeps replay beside a DFlash2 alias.
+        // The switch applies to the aliases that can use it and stops no other one: every
+        // selection reaches the deliberately absent deployment.
+        (vec!["--draft-model", "w=d"], "applies to: no alias"),
+        (vec!["--draft-model", "a=d", "--parallel", "b=2"], "applies to: a\n"),
+        (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a\n"),
+        (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=8192"], "applies to: b\n"),
+        (vec!["--draft-model", "a=d", "--draft-model", "b=d"], "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], "needs an H6 file"),
     ] {
         reject(
