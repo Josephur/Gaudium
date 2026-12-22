@@ -12,11 +12,12 @@
 use super::*;
 use super::mtp::{layer_linear_as, mtp_linear_as, rms_as, rope, MtpGeom, DH, MAIN_SHARED};
 use super::reuse::IkReuse;
-use crate::core::lanes::{batch_chunks, run_done, step_chunks, LaneTable, Offer};
+use crate::core::lanes::{batch_chunks, step_chunks, LaneTable, Offer};
 use crate::engine::graph_shared;
+use crate::engine::lane_shell::{self, live_alone, report_steps, LaneCore};
 use crate::engine::lane_slices::{Slice, SliceDriver, SlicedLanes, Turn};
 use crate::engine::sampler::{append_sampler_as, is_sampler_param, SamplerAt, SAMP_F, SAMP_I, SAMP_RSEL};
-use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
+use crate::engine::{FeedHead, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::verified::{
     ikl_batch_routed_rows_ok, ikl_lane_bytes, ikl_lane_io_arena, ikl_lane_kv_arena,
     ikl_lane_ring_arena, ikl_lanes_fit, ikl_lanes_shortfall, ikl_lanes_total, ikr_plan_len,
@@ -2021,89 +2022,38 @@ pub(super) fn activate(eng: &mut Inkling2Engine, lane: usize) {
 }
 
 pub(crate) struct Run {
-    id: u64,
-    params: GenParams,
-    cancel: Arc<AtomicBool>,
-    out: Box<dyn FnMut(LaneOut) + Send>,
+    core: LaneCore,
     exclusive: bool,
-    prompt_len: u64,
-    budget: SequenceBudget,
-    eos: Vec<i32>,
-    cursor: u64,
-    cur_tok: i32,
-    sampled: bool,
-    generated: Vec<i32>,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
-    ttft_ms: f64,
-    prefill_tok_s: f64,
-    ttft_recipe_ms: f64,
-    t_decode: Option<Instant>,
-    steps: u64,
-    reused: u64,
     prefix_common: u64,
     fidx: u64,
-    drafted: u64,
-    accepted: u64,
     used_mtp: bool,
-    /// The decode launches reported to the request so far (`LaneOut::Step`).
-    lane_steps: crate::engine::LaneSteps,
-    /// `--circuit-breaker`: the request's watcher (its loop detector and the NIC scan of the
-    /// lane's rows; a lane's batched steps pick their tokens on the card).
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// Penalties, `logit_bias`, a grammar: the request's own pick from its kept rows (it runs
     /// batched `K = 0` steps).
     pick: Option<graph_shared::LanePick>,
 }
+lane_shell::lane_run!(Run);
 
-impl Run {
-    graph_shared::lane_run_common!(emit);
-
-    fn done(&self) -> bool {
-        run_done(self.stopped_by_eos, self.stopped_by_cancel, self.budget.remaining())
-    }
-
-}
-
-/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
-fn report_steps(runs: &mut [Option<Run>]) {
-    for run in runs.iter_mut().flatten() {
-        run.report_steps();
-    }
-}
-
+/// The `/slots` view (a lane whose prompt is being prefilled holds its run in `pre`).
 fn view(rt: &IkLaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
-    graph_shared::lane_views(&rt.table, rt.n, |i| {
-        // (a lane whose prompt is being prefilled holds its run in `pre`)
-        let r = runs[i]
-            .as_ref()
-            .or_else(|| pre.get(i).and_then(Option::as_ref).map(|p| &p.run));
-        r.map(|r| graph_shared::LaneJobView {
-            id: r.id,
-            prompt_tokens: r.prompt_len,
-            generated: r.generated.len() as u64,
-            reused: r.reused,
-        })
-    })
+    lane_shell::run_views(&rt.table, rt.n, runs, |i| pre.get(i)?.as_ref().map(|p| p.run.job_view()))
 }
 
 fn publish(eng: &Inkling2Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
-    eng.live.lane_view(&v);
-    feed.lanes(&v);
+    lane_shell::publish(eng, feed, &view(eng.lanes.as_ref().expect("lanes"), runs, pre));
 }
 
-fn live_alone(eng: &Inkling2Engine) -> bool {
-    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
+impl lane_shell::LaneHost for Inkling2Engine {
+    fn live(&self) -> &crate::live_report::LiveReporter {
+        &self.live
+    }
+    fn lane_table(&self) -> Option<&LaneTable> {
+        self.lanes.as_ref().map(|rt| &rt.table)
+    }
 }
 
 fn done_event(report: Result<GenReport, String>, eng: &Inkling2Engine, exclusive: bool) -> LaneOut {
-    LaneOut::Done(Box::new(LaneDone {
-        report,
-        vision: if exclusive { eng.last_vision_report() } else { None },
-        prefix: eng.prefix_stats(),
-        host_tier: None,
-    }))
+    let vision = if exclusive { eng.last_vision_report() } else { None };
+    lane_shell::done_event(report, vision, eng.prefix_stats())
 }
 
 fn lane_offer(eng: &Inkling2Engine, lane: usize, job: &LaneJob) -> Offer {
@@ -2173,7 +2123,7 @@ fn fail_lane_start_with_drain(
     drain: impl FnOnce(&mut Inkling2Engine) -> Result<(), String>,
 ) -> Result<(), String> {
     if end_live {
-        eng.live.end_request();
+        eng.live.end_request_with("error");
     }
     let sync_res = drain(eng);
     if sync_res.is_err() {
@@ -2362,34 +2312,18 @@ fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     let st = eng.prefill_begin(prompt.len(), start);
     let pick = graph_shared::LanePick::new(&params, prompt.len());
     let run = Run {
-        id,
-        params,
-        cancel,
-        out,
+        core: LaneCore {
+            cursor: prompt.len() as u64,
+            cur_tok: prompt[0],
+            sampled,
+            reused: start as u64,
+            ..LaneCore::new(id, params, cancel, out, prompt.len() as u64, budget, eos, breaker)
+        },
         exclusive,
-        prompt_len: prompt.len() as u64,
-        budget,
-        eos,
-        cursor: prompt.len() as u64,
-        cur_tok: prompt[0],
-        sampled,
-        generated: Vec::new(),
-        stopped_by_eos: false,
-        stopped_by_cancel: false,
-        ttft_ms: 0.0,
-        prefill_tok_s: 0.0,
-        ttft_recipe_ms: 0.0,
-        t_decode: None,
-        steps: 0,
-        reused: start as u64,
         prefix_common: prefix_common as u64,
         // (set after the readout: `finish_prefill`)
         fidx: 0,
-        drafted: 0,
-        accepted: 0,
         used_mtp: false,
-        lane_steps: crate::engine::LaneSteps::default(),
-        breaker,
         pick,
     };
     Ok(Some(Prefilling {
@@ -2457,15 +2391,31 @@ fn finish_prefill(
         let logits = eng.pf_scratch["logits"];
         let taken = match run.pick.as_mut() {
             Some(pick) => {
-                let sp = eng.dev_sample_params(&run.params);
+                let sp = eng.dev_sample_params(&run.core.params);
                 let (width, cap) = (eng.dims.vocab_out, eng.dims.logit_softcap);
-                pick.take(&eng.dev, &mut eng.stage_io, &run.params, logits, width, cap, &sp, run.prompt_len - 1)
+                pick.take(
+                    &eng.dev,
+                    &mut eng.stage_io,
+                    &run.core.params,
+                    logits,
+                    width,
+                    cap,
+                    &sp,
+                    run.core.prompt_len - 1,
+                )
             }
             None => eng.push_logprob(logits, &run.params, first_tok).map(|()| Some(first_tok)),
         };
         match taken {
             Err(e) => {
-                fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
+                fail_lane_start(
+                    eng,
+                    live_alone(eng),
+                    run.exclusive,
+                    e,
+                    &mut run.core.out,
+                    run.core.breaker.as_deref(),
+                )?;
                 return Ok(None);
             }
             Ok(Some(tok)) => run.emit(tok),
@@ -2474,7 +2424,14 @@ fn finish_prefill(
         }
     }
     if let Err(e) = eng.reuse_prompt_in() {
-        fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
+        fail_lane_start(
+            eng,
+            live_alone(eng),
+            run.exclusive,
+            e,
+            &mut run.core.out,
+            run.core.breaker.as_deref(),
+        )?;
         return Ok(None);
     }
     run.t_decode = Some(Instant::now());
@@ -2562,19 +2519,11 @@ fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
         let generated = std::mem::take(&mut run.generated);
         eng.reuse_request_done(run.prompt_len as usize, &generated);
         eng.requests += 1;
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
-        run.report_steps();
+        lane_shell::live_end(eng, "error");
         let ev = done_event(Err(e), eng, run.exclusive);
-        (run.out)(ev);
+        run.finish(ev);
         return;
     }
-    let decode_ms = run
-        .t_decode
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-    let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
     let prec = super::readout::precision_label(eng.dims.fp8, eng.dims.kv_fp8);
     let method = lane_report_method(
         eng.draft.as_ref().map(|s| s.method_name()),
@@ -2583,35 +2532,16 @@ fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
         prec,
         run.sampled,
     );
-    let generated = std::mem::take(&mut run.generated);
-    eng.reuse_request_done(run.prompt_len as usize, &generated);
-    eng.requests += 1;
     let report = GenReport {
-        prompt_tokens: run.prompt_len as usize,
         reused_tokens: run.reused,
         prefix_common: run.prefix_common,
-        generated_tokens: generated,
-        ttft_ms: run.ttft_ms,
-        prefill_tok_s: run.prefill_tok_s,
-        decode_ms,
-        decode_tok_s: rates.decode_tok_s,
-        ms_per_step: rates.ms_per_step,
-        stopped_by_eos: run.stopped_by_eos,
-        stopped_by_cancel: run.stopped_by_cancel,
-        launches: run.steps,
-        tokens_per_launch: rates.tokens_per_launch,
-        method,
-        ttft_recipe_ms: run.ttft_recipe_ms,
-        drafted: run.drafted,
-        draft_accepted: run.accepted,
-        ..GenReport::default()
+        ..run.report(method)
     };
-    if live_alone(eng) {
-        eng.live.end_request();
-    }
-    run.report_steps();
+    eng.reuse_request_done(report.prompt_tokens, &report.generated_tokens);
+    eng.requests += 1;
+    lane_shell::live_end(eng, lane_shell::outcome(false, report.stopped_by_cancel));
     let ev = done_event(Ok(report), eng, run.exclusive);
-    (run.out)(ev);
+    run.finish(ev);
 }
 
 fn batched_step_pool(eng: &Inkling2Engine, lanes: &[usize], sampled: bool) -> BTreeMap<String, u64> {
@@ -2681,15 +2611,18 @@ fn ensure_batched_step(
     Ok(())
 }
 
-// Use the same shapes and routed plan as the recipes. The live reporter builds
-// this description only once per shape and never compiles or launches it.
-fn mark_lane_launch(eng: &Inkling2Engine, key: &BatchedStepKey, block_chunks: Option<u64>) {
-    let id = crate::live_report::lane_key(&("inkling2", key, block_chunks));
-    eng.live.launch_begin_with(id, || {
-        let cap = eng.dims.routed.then(|| eng.lanes.as_ref().expect("lanes").plan.routed_plan_cap);
-        let draft = block_chunks.map(|db| (&eng.mtp_ref().g, db));
-        readout::lane_step(&eng.dims, eng.max_ctx, key, cap, draft).unwrap_or_default()
-    });
+/// The byte model of a batched step `(key, draft block chunks)`, with the same shapes and routed
+/// plan as the recipes.
+impl<'k> lane_shell::LaneBytes<(&'k BatchedStepKey, Option<u64>)> for Inkling2Engine {
+    const FAMILY: &'static str = "inkling2";
+    fn lane_bytes(
+        &self,
+        &(key, block_chunks): &(&'k BatchedStepKey, Option<u64>),
+    ) -> crate::live_profile::Traffic {
+        let cap = self.dims.routed.then(|| self.lanes.as_ref().expect("lanes").plan.routed_plan_cap);
+        let draft = block_chunks.map(|db| (&self.mtp_ref().g, db));
+        readout::lane_step(&self.dims, self.max_ctx, key, cap, draft).unwrap_or_default()
+    }
 }
 
 /// Logprobs: slot `slot` of the `b`-slot batched `K = 0` step just synchronised gave `tok` to
@@ -2717,10 +2650,10 @@ fn k0_take(eng: &mut Inkling2Engine, run: &mut Run, slot: usize, b: usize, pos: 
     };
     let base = eng.lanes.as_ref().expect("lanes").shared_acts.get("logits").map(|&(a, _)| a);
     let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
-    let sp = eng.dev_sample_params(&run.params);
+    let sp = eng.dev_sample_params(&run.core.params);
     let (stride, width, cap) = (eng.dims.vocab_pad, eng.dims.vocab_out, eng.dims.logit_softcap);
     let addr = graph_shared::lane_row_addr(base, slot as u64, b as u64, stride, width)?;
-    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.params, addr, width, cap, &sp, pos)?;
+    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.core.params, addr, width, cap, &sp, pos)?;
     if got.is_none() {
         run.stopped_by_cancel = true;
     }
@@ -2783,7 +2716,7 @@ fn step_k0_group(
     let tl = super::insight_rt::launch_lanes(eng, &mut pool);
     let recipe = &eng.lanes.as_ref().expect("lanes").step_recipes[&key];
     let exact = select_exact_bindings(recipe, &pool)?;
-    mark_lane_launch(eng, &key, None);
+    lane_shell::mark_launch(eng, &(&key, None));
     recipe
         .launch_checked(&eng.dev, &exact)
         .map_err(|e| format!("launch batched step B={b} C={nch}: {e}"))?;
@@ -3038,7 +2971,7 @@ fn step_mtp_group(
         let rt = eng.lanes.as_ref().expect("lanes");
         let r_blk = &rt.mtp_blk_recipes[&(b, db, sampled)];
         let exact = select_exact_bindings(r_blk, &blk_pool)?;
-        mark_lane_launch(eng, &step_key, Some(db));
+        lane_shell::mark_launch(eng, &(&step_key, Some(db)));
         r_blk
             .launch_checked(&eng.dev, &exact)
             .map_err(|e| format!("launch batched MTP block B={b}: {e}"))?;
@@ -4231,40 +4164,28 @@ mod tests {
     fn batched_mtp_cancel_skips_token_emission_and_sets_done() {
         let make_run = |cancel: Arc<AtomicBool>,
                         stream: std::sync::Arc<std::sync::Mutex<Vec<i32>>>| Run {
-            id: 1,
-            params: crate::engine::GenParams {
-                stop_on_eos: true,
-                ..crate::engine::GenParams::default()
+            core: LaneCore {
+                cursor: 4,
+                cur_tok: 10,
+                ..LaneCore::new(
+                    1,
+                    crate::engine::GenParams { stop_on_eos: true, ..crate::engine::GenParams::default() },
+                    cancel,
+                    Box::new(move |ev| {
+                        if let LaneOut::Token(tok) = ev {
+                            stream.lock().unwrap().push(tok);
+                        }
+                    }),
+                    4,
+                    SequenceBudget::admit(4, Some(4), 512).unwrap(),
+                    vec![99],
+                    None,
+                )
             },
-            cancel,
-            out: Box::new(move |ev| {
-                if let LaneOut::Token(tok) = ev {
-                    stream.lock().unwrap().push(tok);
-                }
-            }),
             exclusive: false,
-            prompt_len: 4,
-            budget: SequenceBudget::admit(4, Some(4), 512).unwrap(),
-            eos: vec![99],
-            cursor: 4,
-            cur_tok: 10,
-            sampled: false,
-            generated: Vec::new(),
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            reused: 0,
             prefix_common: 0,
             fidx: 0,
-            drafted: 0,
-            accepted: 0,
             used_mtp: true,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
             pick: None,
         };
 

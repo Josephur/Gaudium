@@ -40,8 +40,8 @@ use crate::core::lanes::{
     spec_batched, step_chunk_counts, step_chunks, LaneTable, Offer,
 };
 use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
-use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
-use crate::engine::graph_shared;
+use crate::engine::{FeedHead, LaneFeed, LaneJob, LaneOut, LaneView};
+use crate::engine::lane_shell::{self, live_alone, report_steps, LaneCore};
 
 /// Name prefix of slot `j`'s own tensors in a batched step.
 pub fn slot_pfx(j: u64) -> String {
@@ -1786,21 +1786,11 @@ pub(super) fn activate(eng: &mut Qwen3Engine, lane: usize) {
 
 /// What one lane's request is doing.
 pub(crate) struct Run {
-    id: u64,
-    params: Qwen3GenParams,
-    cancel: Arc<AtomicBool>,
-    out: Box<dyn FnMut(LaneOut) + Send>,
+    core: LaneCore,
     vision_report: Option<crate::vision::VisionReport>,
-    prompt_len: u64,
-    budget: SequenceBudget,
-    eos: Vec<i32>,
-    /// Rows written so far: the next step reads `cur_tok` at this position.
-    cursor: u64,
-    cur_tok: i32,
     parity: usize,
     /// A one-row prompt: the next step yields the first token.
     first_pending: bool,
-    sampled: bool,
     uses_spec: bool,
     host_picked: bool,
     want_logprobs: bool,
@@ -1809,42 +1799,14 @@ pub(crate) struct Run {
     /// [host picks] The log-probability entries of the rows a host-picked speculative step
     /// picked, one per token it emits, handed over with them (`apply_spec`).
     host_lps: Vec<Option<crate::logprobs::TokenLogprob>>,
-    generated: Vec<i32>,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
     t_start: Instant,
-    ttft_ms: f64,
-    prefill_tok_s: f64,
-    ttft_recipe_ms: f64,
-    t_decode: Option<Instant>,
-    steps: u64,
-    reused: u64,
-    /// Drafts verified, and accepted, over the request (speculative lanes).
-    drafted: u64,
-    accepted: u64,
     /// The request's acceptance per draft position at the lanes' two widths (speculative lanes
     /// with a width of their own; it only estimates what a wider step would bring).
     policy: Option<spec::WidthPolicy>,
-    /// The decode launches reported to the request so far (`LaneOut::Step`).
-    lane_steps: crate::engine::LaneSteps,
-    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows and
-    /// the NIC watchdog's scans of the lane's rows). A request it ends stops as a cancelled one
-    /// does and fails with its reason.
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
+lane_shell::lane_run!(Run);
 
 impl Run {
-    graph_shared::lane_run_common!();
-
-    /// The lane's request ends after this token (or before the next one).
-    fn done(&self) -> bool {
-        crate::core::lanes::run_done(
-            self.stopped_by_eos,
-            self.stopped_by_cancel,
-            self.budget.remaining(),
-        )
-    }
-
     /// After a step that wrote `rows` rows at the cursor and emitted `emitted` tokens: the
     /// cursor and the recurrent-state parity of the next step (the verified transition), and the
     /// step count of the report.
@@ -1877,7 +1839,7 @@ impl Run {
     }
 
     fn commit_host_picked(&mut self, tok: i32) -> Result<(), String> {
-        self.pen.commit(&self.params.penalties, tok)?;
+        self.pen.commit(&self.core.params.penalties, tok)?;
         if let Some(g) = self.gram.as_mut() {
             g.commit(tok)?;
         }
@@ -1885,30 +1847,22 @@ impl Run {
     }
 }
 
-/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
-fn report_steps(runs: &mut [Option<Run>]) {
-    for run in runs.iter_mut().flatten() {
-        run.report_steps();
-    }
+/// The view of the lanes `/slots` shows (a lane whose prompt waits for its prefill slice: its
+/// request and prompt).
+fn view(rt: &LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
+    lane_shell::run_views(&rt.table, rt.n, runs, |i| {
+        let p = pre.get(i)?.as_ref()?;
+        Some(lane_shell::LaneJobView { id: p.id, prompt_tokens: p.prompt.len() as u64, ..Default::default() })
+    })
 }
 
-/// The view of the lanes `/slots` shows.
-fn view(rt: &LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
-    graph_shared::lane_views(&rt.table, rt.n, |i| match (&runs[i], pre.get(i).and_then(Option::as_ref)) {
-        (Some(r), _) => Some(graph_shared::LaneJobView {
-            id: r.id,
-            prompt_tokens: r.prompt_len,
-            generated: r.generated.len() as u64,
-            reused: r.reused,
-        }),
-        // a lane whose prompt waits for its prefill slice
-        (None, Some(p)) => Some(graph_shared::LaneJobView {
-            id: p.id,
-            prompt_tokens: p.prompt.len() as u64,
-            ..Default::default()
-        }),
-        (None, None) => None,
-    })
+impl lane_shell::LaneHost for Qwen3Engine {
+    fn live(&self) -> &crate::live_report::LiveReporter {
+        &self.live
+    }
+    fn lane_table(&self) -> Option<&LaneTable> {
+        self.lanes.as_ref().map(|rt| &rt.table)
+    }
 }
 
 /// What lane `lane` offers a request of `(prompt, images)` (routing).
@@ -1939,12 +1893,7 @@ fn done_event(
     eng: &Qwen3Engine,
     vision: Option<crate::vision::VisionReport>,
 ) -> LaneOut {
-    LaneOut::Done(Box::new(LaneDone {
-        report,
-        vision,
-        prefix: eng.prefix_stats(),
-        host_tier: None,
-    }))
+    lane_shell::done_event(report, vision, eng.prefix_stats())
 }
 
 /// Whether a `K = 0` lane runs on-card sampling rather than greedy or host-picked decode.
@@ -2372,38 +2321,22 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
     } = done;
     let prompt_len = prompt.len() as u64;
     let mut run = Run {
-        id,
-        params,
-        cancel,
-        out,
+        core: LaneCore {
+            cur_tok: prompt[0],
+            sampled,
+            reused: eng.prefix_plan.resume,
+            ..LaneCore::new(id, params, cancel, out, prompt_len, budget, eos, breaker)
+        },
         vision_report,
-        prompt_len,
-        budget,
-        eos,
-        cursor: 0,
-        cur_tok: prompt[0],
         parity: 0,
         first_pending: false,
-        sampled,
         uses_spec,
         host_picked,
         want_logprobs,
         pen,
         gram,
         host_lps: Vec::new(),
-        generated: Vec::new(),
-        stopped_by_eos: false,
-        stopped_by_cancel: false,
         t_start,
-        ttft_ms: 0.0,
-        prefill_tok_s: 0.0,
-        ttft_recipe_ms: 0.0,
-        t_decode: None,
-        steps: 0,
-        reused: eng.prefix_plan.resume,
-        drafted: 0,
-        accepted: 0,
-        breaker,
         policy: if uses_spec {
             match eng.lanes.as_ref().map(|rt| rt.family.rows()) {
                 Some((narrow, wide)) if wide > narrow => {
@@ -2414,7 +2347,6 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
         } else {
             None
         },
-        lane_steps: crate::engine::LaneSteps::default(),
     };
     let fail_start = |eng: &mut Qwen3Engine,
                       out: &mut Box<dyn FnMut(LaneOut) + Send>,
@@ -2422,9 +2354,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
                       pe: super::PrefillErr|
      -> Result<Option<Run>, String> {
         eng.lp_pen_row = None;
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
+        lane_shell::live_end(eng, "error");
         let sync_res = eng.dev.sync_all();
         let undrained = eng.dev.is_undrained() || sync_res.is_err();
         if undrained {
@@ -2440,7 +2370,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
         Ok(None)
     };
     match pre {
-        Err(pe) => fail_start(eng, &mut run.out, run.vision_report.take(), pe),
+        Err(pe) => fail_start(eng, &mut run.core.out, run.vision_report.take(), pe),
         Ok(Prefilled::Cancelled(rep)) => {
             eng.lp_pen_row = None;
             run.stopped_by_cancel = true;
@@ -2451,9 +2381,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
             eng.lp_pen_row = None;
             // (`run_prefill` defers a one-row prompt only when asked to, which lanes never do: a
             // speculative lane's step buffers are written after its first token)
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
+            lane_shell::live_end(eng, "error");
             let e = "internal: a speculative lane got a deferred one-row prompt".to_string();
             let sync_res = eng.dev.sync_all();
             let undrained = eng.dev.is_undrained() || sync_res.is_err();
@@ -2464,7 +2392,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
             if undrained {
                 eng.preserve_resources_for_teardown();
             }
-            fail_request(eng, lane, prompt_len, &mut run.out, msg.clone(), run.vision_report.take());
+            fail_request(eng, lane, prompt_len, &mut run.core.out, msg.clone(), run.vision_report.take());
             return Err(msg);
         }
         Ok(Prefilled::OneRow {
@@ -2490,7 +2418,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
                     if let Err(e) = run.commit_host_picked(f.first_tok) {
                         return fail_start(
                             eng,
-                            &mut run.out,
+                            &mut run.core.out,
                             run.vision_report.take(),
                             super::PrefillErr::RequestLocal(e),
                         );
@@ -2501,7 +2429,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
                     Err(e) => {
                         return fail_start(
                             eng,
-                            &mut run.out,
+                            &mut run.core.out,
                             run.vision_report.take(),
                             super::PrefillErr::Device(e),
                         );
@@ -2576,9 +2504,7 @@ impl SlicedLanes for Qwen3Engine {
         // (`prefill_slice` hands every prefill failure to `finish_prefill`; this is the driver's
         // generic path)
         activate(self, lane);
-        if live_alone(self) {
-            self.live.end_request();
-        }
+        lane_shell::live_end(self, "error");
         fail_request(self, lane, p.prompt.len() as u64, &mut p.out, e, None);
         Ok(None)
     }
@@ -2618,11 +2544,6 @@ fn lane_method_label(eng: &Qwen3Engine, uses_spec: bool, wprec: &str, params: &Q
     }
 }
 
-/// Is the lane being started or ended the only busy one (the live record's lifecycle)?
-fn live_alone(eng: &Qwen3Engine) -> bool {
-    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
-}
-
 /// Ends a lane whose request errored during a batched decode step without disturbing other lanes.
 fn fail_active_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run, e: String) {
     activate(eng, lane);
@@ -2639,9 +2560,7 @@ fn fail_active_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run, e: String)
     eng.prefix.request_end(false, 0);
     let reused = eng.prefix_plan.resume;
     let _ = host_tier::end_request(eng, &r, reused, 0);
-    if live_alone(eng) {
-        eng.live.end_request();
-    }
+    lane_shell::live_end(eng, "error");
     let ev = done_event(r, eng, run.vision_report.take());
     (run.out)(ev);
 }
@@ -2650,7 +2569,7 @@ fn fail_active_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run, e: String)
 /// its circuit breaker ended fails with the breaker's reason.
 fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
     if run.broken() {
-        let why = run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into());
+        let why = run.broken_why().unwrap_or_default();
         run.report_steps();
         fail_active_lane(eng, lane, run, why);
         return;
@@ -2661,9 +2580,9 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
         fail_active_lane(eng, lane, run, e);
         return;
     }
-    let decode_ms = run
-        .t_decode
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let wprec = if eng.spec.fp8_weights { "FP8" } else { "BF16" };
+    let method = lane_method_label(eng, run.uses_spec, wprec, &run.params);
+    let report = run.report(method);
     if let Some(g) = run.gram.take() {
         eprintln!(
             "[grammar] {}: {} masks built in {:.1} ms (at most {} steps each), {} served from the cache ({} KiB held, emptied {} times), {} decode steps in {:.1} ms",
@@ -2675,31 +2594,9 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
             g.cache_bytes() >> 10,
             g.stats.cache_clears,
             run.steps,
-            decode_ms
+            report.decode_ms
         );
     }
-    let wprec = if eng.spec.fp8_weights { "FP8" } else { "BF16" };
-    let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
-    let method = lane_method_label(eng, run.uses_spec, wprec, &run.params);
-    let report = Qwen3GenReport {
-        prompt_tokens: run.prompt_len as usize,
-        generated_tokens: std::mem::take(&mut run.generated),
-        ttft_ms: run.ttft_ms,
-        prefill_tok_s: run.prefill_tok_s,
-        decode_ms,
-        decode_tok_s: rates.decode_tok_s,
-        ms_per_step: rates.ms_per_step,
-        stopped_by_eos: run.stopped_by_eos,
-        stopped_by_cancel: run.stopped_by_cancel,
-        launches: run.steps,
-        tokens_per_launch: rates.tokens_per_launch,
-        drafted: run.drafted,
-        draft_accepted: run.accepted,
-        method,
-        ttft_recipe_ms: run.ttft_recipe_ms,
-        ..Qwen3GenReport::default()
-    };
     let res = Ok(report);
     request_reset::end_request(eng, run.prompt_len, &res);
     let written_end = res.as_ref().map_or(0, |r| {
@@ -2719,12 +2616,9 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
         r.host_tier = tier_report;
         r
     });
-    if live_alone(eng) {
-        eng.live.end_request();
-    }
-    run.report_steps();
+    lane_shell::live_end(eng, lane_shell::outcome(false, run.stopped_by_cancel));
     let ev = done_event(res, eng, run.vision_report.take());
-    (run.out)(ev);
+    run.finish(ev);
 }
 
 /// The single-row step of a one-row prompt on the active lane (its caches and states bound at
@@ -3024,8 +2918,7 @@ fn step(
     let lk = launch_key(&key, lanes, &parities, tl.slot);
     lane_launch_hook(eng)?;
     // the live record's mark of this launch, with its byte model (report-only)
-    eng.live
-        .launch_begin_with(lane_traffic_key(&key, false), || lane_traffic(eng, &key, false));
+    lane_shell::mark_launch(eng, &(false, &key));
     {
         let rt = eng.lanes.as_ref().expect("lanes");
         let (_, recipes, launches) = rt.step_tables(false);
@@ -3396,22 +3289,18 @@ impl LaneLaunch {
     }
 }
 
-/// The live record's traffic-cache key of batched step `key` (`use_spec`: of the speculative
-/// family's tables, else of the `K = 0` ones).
-fn lane_traffic_key(key: &StepKey, use_spec: bool) -> u64 {
-    crate::live_report::lane_key(&("qwen3", use_spec, key))
-}
-
-/// The byte model of one launch of batched step `key`, from the graph description its recipe is
-/// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
-/// record's HBM flow and step split, and is built once per key.
-fn lane_traffic(eng: &Qwen3Engine, key: &StepKey, use_spec: bool) -> crate::live_profile::Traffic {
-    let Some(rt) = eng.lanes.as_ref() else {
-        return crate::live_profile::Traffic::default();
-    };
-    let (family, _, _) = rt.step_tables(use_spec);
-    let gb = family.graph(&eng.spec, eng.max_ctx, key);
-    crate::engine::qwen3_traffic::lane_step(&eng.spec, &gb, &key.0, key.1)
+/// The byte model of a batched step `(use_spec, key)`: `use_spec` names the speculative family's
+/// tables, else the `K = 0` ones.
+impl<'k> lane_shell::LaneBytes<(bool, &'k StepKey)> for Qwen3Engine {
+    const FAMILY: &'static str = "qwen3";
+    fn lane_bytes(&self, &(use_spec, key): &(bool, &'k StepKey)) -> crate::live_profile::Traffic {
+        let Some(rt) = self.lanes.as_ref() else {
+            return crate::live_profile::Traffic::default();
+        };
+        let (family, _, _) = rt.step_tables(use_spec);
+        let gb = family.graph(&self.spec, self.max_ctx, key);
+        crate::engine::qwen3_traffic::lane_step(&self.spec, &gb, &key.0, key.1)
+    }
 }
 
 /// Launches a batched speculative step of `lanes` (`(lane, rows)`, widest first, optional
@@ -3847,13 +3736,7 @@ fn apply_spec(
     }
     if landed {
         match launched {
-            Some(key) => eng.live.step_with(
-                live_emitted,
-                live_drafted,
-                live_kept,
-                lane_traffic_key(key, true),
-                || lane_traffic(eng, key, true),
-            ),
+            Some(key) => lane_shell::step_bytes(eng, (live_emitted, live_drafted, live_kept), &(true, key)),
             None => eng.live.step(live_emitted, live_drafted, live_kept),
         }
     }
@@ -4029,17 +3912,13 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
                 (p.out)(done_event(Err(e.clone()), eng, None));
             }
         }
-        let v = view(eng.lanes.as_ref().expect("lanes"), &runs, &pre);
-        eng.live.lane_view(&v);
-        feed.lanes(&v);
+        publish(eng, feed, &runs, &pre);
     }
     res
 }
 
 fn publish(eng: &Qwen3Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
-    eng.live.lane_view(&v);
-    feed.lanes(&v);
+    lane_shell::publish(eng, feed, &view(eng.lanes.as_ref().expect("lanes"), runs, pre));
 }
 
 fn serve_loop(
@@ -5128,40 +5007,33 @@ mod tests {
 
         let budget = SequenceBudget::admit(prompt.len() as u64, Some(8), 4096).unwrap();
         let mut run = Run {
-            id: 1,
-            params: params.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
+            core: LaneCore {
+                cursor: prompt.len() as u64,
+                cur_tok: 4,
+                sampled: true,
+                generated: vec![4],
+                ..LaneCore::new(
+                    1,
+                    params.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(|_| {}),
+                    prompt.len() as u64,
+                    budget,
+                    vec![15],
+                    None,
+                )
+            },
             vision_report: None,
-            prompt_len: prompt.len() as u64,
-            budget,
-            eos: vec![15],
-            cursor: prompt.len() as u64,
-            cur_tok: 4,
             parity: 0,
             first_pending: false,
-            sampled: true,
             uses_spec: false,
             host_picked: true,
             want_logprobs: true,
             pen: pen_lane,
             gram: None,
             host_lps: Vec::new(),
-            generated: vec![4],
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
             t_start: Instant::now(),
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            reused: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
         };
         let (tok_lane, lp_lane) =
             run_k0_host_pick(&mut run, &stage, stage.len(), vocab, seq_pos).unwrap();
@@ -5230,40 +5102,32 @@ mod tests {
         pen.commit(&params.penalties, first).unwrap();
         let budget = SequenceBudget::admit(cursor, Some(max), 4096).unwrap();
         let mut run = Run {
-            id: 1,
-            params,
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
+            core: LaneCore {
+                cursor,
+                cur_tok: first,
+                sampled: temperature > 0.0,
+                ..LaneCore::new(
+                    1,
+                    params,
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(|_| {}),
+                    cursor,
+                    budget,
+                    vec![HP_END],
+                    None,
+                )
+            },
             vision_report: None,
-            prompt_len: cursor,
-            budget,
-            eos: vec![HP_END],
-            cursor,
-            cur_tok: first,
             parity: 0,
             first_pending: false,
-            sampled: temperature > 0.0,
             uses_spec: true,
             host_picked: true,
             want_logprobs: true,
             pen,
             gram: Some(gram),
             host_lps: Vec::new(),
-            generated: Vec::new(),
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
             t_start: Instant::now(),
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            reused: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
         };
         run.budget.record_emitted(1);
         run.generated.push(first);
@@ -5301,7 +5165,7 @@ mod tests {
             run.advance(1, 1);
             run.emit(tok);
         }
-        (run.generated, lps)
+        (run.core.generated, lps)
     }
 
     /// The same lanes in speculative steps of `k` drafts, every step's slots packed into one
@@ -5365,7 +5229,7 @@ mod tests {
         }
         runs.into_iter()
             .zip(stats)
-            .map(|(r, (rows, lps, fixed))| (r.generated, rows, lps, fixed))
+            .map(|(r, (rows, lps, fixed))| (r.core.generated, rows, lps, fixed))
             .collect()
     }
 
@@ -5535,40 +5399,32 @@ mod tests {
         table.admit(0, false).unwrap();
         let budget0 = SequenceBudget::admit(prompt0.len() as u64, Some(params0.max_new), 4096).unwrap();
         let mut run0 = Run {
-            id: 1,
-            params: params0.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
+            core: LaneCore {
+                cursor: prompt0.len() as u64,
+                cur_tok: ref_toks[0],
+                sampled: true,
+                ..LaneCore::new(
+                    1,
+                    params0.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(|_| {}),
+                    prompt0.len() as u64,
+                    budget0,
+                    vec![7],
+                    None,
+                )
+            },
             vision_report: None,
-            prompt_len: prompt0.len() as u64,
-            budget: budget0,
-            eos: vec![7],
-            cursor: prompt0.len() as u64,
-            cur_tok: ref_toks[0],
             parity: 0,
             first_pending: false,
-            sampled: true,
             uses_spec: false,
             host_picked: true,
             want_logprobs: true,
             pen: PenaltyState::begin(prompt0.len()),
             gram: None,
             host_lps: Vec::new(),
-            generated: Vec::new(),
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
             t_start: Instant::now(),
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            reused: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
         };
         run0.commit_host_picked(ref_toks[0]).unwrap();
         let mut got_toks = vec![ref_toks[0]];
@@ -5697,19 +5553,22 @@ mod tests {
         params_commit.penalties = Penalties::for_vocab(3);
         let budget = SequenceBudget::admit(1, Some(2), 4096).unwrap();
         let mut bad_run = Run {
-            id: 99,
-            params: params_commit,
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
+            core: LaneCore {
+                cursor: 1,
+                ..LaneCore::new(
+                    99,
+                    params_commit,
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(|_| {}),
+                    1,
+                    budget,
+                    vec![2],
+                    None,
+                )
+            },
             vision_report: None,
-            prompt_len: 1,
-            budget,
-            eos: vec![2],
-            cursor: 1,
-            cur_tok: 0,
             parity: 0,
             first_pending: false,
-            sampled: false,
             uses_spec: false,
             host_picked: true,
             want_logprobs: false,
@@ -5722,21 +5581,8 @@ mod tests {
                 "strict_json".into(),
             )))),
             host_lps: Vec::new(),
-            generated: Vec::new(),
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
             t_start: Instant::now(),
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            reused: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
         };
         let commit_err = bad_run.commit_host_picked(1).unwrap_err();
         assert_eq!(

@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::core::lanes::LaneTable;
-use crate::engine::{EngineConfig, LaneView};
+use crate::engine::EngineConfig;
 use crate::sampler::DevSampleParams;
 use crate::synapse::device::{CompileSession, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
@@ -577,114 +576,6 @@ pub(crate) fn step_rates(tokens: u64, launches: u64, decode_ms: f64) -> StepRate
     }
 }
 
-/// The request half of one lane's `/slots` row.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct LaneJobView {
-    pub id: u64,
-    pub prompt_tokens: u64,
-    pub generated: u64,
-    pub reused: u64,
-}
-
-/// The `/slots` view of `n` lanes: each lane's table state, plus its request (`job(i)`) if any.
-pub(crate) fn lane_views(
-    table: &LaneTable,
-    n: usize,
-    mut job: impl FnMut(usize) -> Option<LaneJobView>,
-) -> Vec<LaneView> {
-    (0..n)
-        .map(|i| {
-            let base = LaneView {
-                state: table.state_name(i),
-                busy: table.is_busy(i),
-                ..LaneView::default()
-            };
-            match job(i) {
-                Some(j) => LaneView {
-                    job: Some(j.id),
-                    prompt_tokens: j.prompt_tokens,
-                    generated: j.generated,
-                    reused: j.reused,
-                    ..base
-                },
-                None => base,
-            }
-        })
-        .collect()
-}
-
-/// The request bookkeeping every lane runtime's `Run` shares, expanded inside `impl Run`.
-///
-/// The struct must have the fields `out`, `generated`, `drafted`, `accepted`, `lane_steps`,
-/// `cancel`, `breaker`, `budget`, `cur_tok`, `eos`, `params.stop_on_eos`, `stopped_by_eos` and
-/// `stopped_by_cancel`, and `LaneOut` must be in scope. `lane_run_common!(emit)` also defines the
-/// plain `emit`; a lane with extra per-token work writes its own `emit` from `admit_token` and
-/// `hand_over`. The methods are inherent and statically dispatched, so the decode loops compile
-/// to what the per-model copies did.
-macro_rules! lane_run_common {
-    () => {
-        /// Reports the decode launches whose tokens were handed over since the last call.
-        fn report_steps(&mut self) {
-            $crate::engine::LaneSteps::report(
-                &mut self.lane_steps,
-                self.generated.len() as u64,
-                self.drafted,
-                self.accepted,
-                &mut self.out,
-            );
-        }
-
-        /// Notes a cancellation of the request (or its circuit breaker's end); whether it ends
-        /// is then `Run::done`'s decision.
-        fn observe_cancel(&mut self) {
-            self.stopped_by_cancel |=
-                self.cancel.load(std::sync::atomic::Ordering::Relaxed) || self.broken();
-        }
-
-        /// Has the request's circuit breaker ended it?
-        fn broken(&self) -> bool {
-            self.breaker.as_ref().is_some_and(|b| b.ended())
-        }
-
-        /// Runs `tok` through the circuit breaker's loop detector: `false` (and the request
-        /// stops as a cancelled one does) when the breaker ends the request at this token.
-        #[inline]
-        fn admit_token(&mut self, tok: i32) -> bool {
-            if crate::circuit_breaker::passes(self.breaker.as_deref(), tok) {
-                true
-            } else {
-                self.stopped_by_cancel = true;
-                false
-            }
-        }
-
-        /// Hands one admitted token to the request: budget, history, stream, the next step's
-        /// input, and the end-of-sequence stop.
-        #[inline]
-        fn hand_over(&mut self, tok: i32) {
-            self.budget.record_emitted(1);
-            self.generated.push(tok);
-            (self.out)(LaneOut::Token(tok));
-            self.cur_tok = tok;
-            if self.params.stop_on_eos && self.eos.contains(&tok) {
-                self.stopped_by_eos = true;
-            }
-        }
-    };
-    (emit) => {
-        $crate::engine::graph_shared::lane_run_common!();
-
-        /// Takes one generated token (through the circuit breaker's loop detector first: a
-        /// token it ends the request at is not handed over).
-        fn emit(&mut self, tok: i32) {
-            if self.admit_token(tok) {
-                self.hand_over(tok);
-            }
-        }
-    };
-}
-pub(crate) use lane_run_common;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,28 +733,5 @@ mod tests {
         assert_eq!(step_rates(9, 9, 1.0).tokens_per_launch, 1.0);
         // a zero-length decode is clamped, not divided by zero
         assert!(step_rates(3, 1, 0.0).decode_tok_s.is_finite());
-    }
-
-    #[test]
-    fn lane_views_fill_the_request_half_only_for_occupied_lanes() {
-        let t = LaneTable::new(3);
-        let v = lane_views(&t, 3, |i| {
-            (i == 1).then_some(LaneJobView {
-                id: 9,
-                prompt_tokens: 4,
-                generated: 2,
-                reused: 1,
-            })
-        });
-        assert_eq!(v.len(), 3);
-        let free = LaneView {
-            state: t.state_name(0),
-            busy: t.is_busy(0),
-            ..LaneView::default()
-        };
-        assert_eq!(v[0], free);
-        assert_eq!(v[1].job, Some(9));
-        assert_eq!((v[1].prompt_tokens, v[1].generated, v[1].reused), (4, 2, 1));
-        assert_eq!(v[1].state, t.state_name(1));
     }
 }

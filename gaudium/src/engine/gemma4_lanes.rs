@@ -8,22 +8,23 @@
 //! decoding lanes keep stepping while another lane's prompt is in.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
 use crate::core::budget::SequenceBudget;
 use crate::core::lanes::{
-    batch_chunks, plan_check, run_done, slot_fits, stage_cursor, step_chunk_counts, step_chunks,
+    batch_chunks, plan_check, slot_fits, stage_cursor, step_chunk_counts, step_chunks,
     LaneTable,
 };
 use crate::engine::sampler as sg;
-use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
+use crate::engine::{FeedHead, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::sampler::{DevSampleParams, SampleParams};
 use crate::synapse::device::DeviceEvent;
 use crate::verified::g4v_add_part;
 use crate::engine::graph_shared;
+use crate::engine::lane_shell::{self, live_alone, report_steps, LaneCore};
 use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 
 const IO_SCALAR: u64 = 256;
@@ -1105,49 +1106,16 @@ pub(super) fn activate(eng: &mut Gemma4Engine, lane: usize) {
 }
 
 pub(crate) struct Run {
-    id: u64,
-    params: GenParams,
-    cancel: Arc<AtomicBool>,
-    out: Box<dyn FnMut(LaneOut) + Send>,
+    core: LaneCore,
     has_images: bool,
-    prompt_len: u64,
-    budget: SequenceBudget,
-    eos: Vec<i32>,
-    cursor: u64,
-    cur_tok: i32,
     parity: usize,
-    sampled: bool,
-    generated: Vec<i32>,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
-    ttft_ms: f64,
-    prefill_tok_s: f64,
-    t_decode: Option<Instant>,
-    steps: u64,
-    drafted: u64,
-    accepted: u64,
-    /// The decode launches reported to the request so far (`LaneOut::Step`).
-    lane_steps: crate::engine::LaneSteps,
-    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows of
-    /// its prefill and the NIC watchdog's scans of the lane's rows). A request it ends stops as
-    /// a cancelled one does and fails with its reason.
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// Penalties, `logit_bias`, a grammar: the request's own pick from its kept rows (it runs
     /// batched `K = 0` steps).
     pick: Option<graph_shared::LanePick>,
 }
+lane_shell::lane_run!(Run);
 
 impl Run {
-    graph_shared::lane_run_common!(emit);
-
-    fn done(&self) -> bool {
-        run_done(
-            self.stopped_by_eos,
-            self.stopped_by_cancel,
-            self.budget.remaining(),
-        )
-    }
-
     fn advance(&mut self, emitted: u64, rows: u64) {
         // the launch before this one is reported first (one `Step` per launch)
         self.report_steps();
@@ -1155,52 +1123,28 @@ impl Run {
         self.parity = crate::verified::ln_lane_parity_next(self.parity as u64) as usize;
         self.steps += 1;
     }
-
 }
 
-/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
-fn report_steps(runs: &mut [Option<Run>]) {
-    for run in runs.iter_mut().flatten() {
-        run.report_steps();
-    }
-}
-
+/// The `/slots` view (a lane whose prompt is being prefilled holds its run in `pre`).
 fn view(rt: &G4LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
-    graph_shared::lane_views(&rt.table, rt.n, |i| {
-        // (a lane whose prompt is being prefilled holds its run in `pre`)
-        let r = runs[i]
-            .as_ref()
-            .or_else(|| pre.get(i).and_then(Option::as_ref).map(|p| &p.run));
-        r.map(|r| graph_shared::LaneJobView {
-            id: r.id,
-            prompt_tokens: r.prompt_len,
-            generated: r.generated.len() as u64,
-            reused: 0,
-        })
-    })
+    lane_shell::run_views(&rt.table, rt.n, runs, |i| pre.get(i)?.as_ref().map(|p| p.run.job_view()))
 }
 
 fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
-    eng.live.lane_view(&v);
-    feed.lanes(&v);
+    lane_shell::publish(eng, feed, &view(eng.lanes.as_ref().expect("lanes"), runs, pre));
 }
 
-fn live_alone(eng: &Gemma4Engine) -> bool {
-    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
+impl lane_shell::LaneHost for Gemma4Engine {
+    fn live(&self) -> &crate::live_report::LiveReporter {
+        &self.live
+    }
+    fn lane_table(&self) -> Option<&LaneTable> {
+        self.lanes.as_ref().map(|rt| &rt.table)
+    }
 }
 
 fn done_event(report: Result<GenReport, String>, eng: &Gemma4Engine, has_images: bool) -> LaneOut {
-    LaneOut::Done(Box::new(LaneDone {
-        report,
-        vision: if has_images {
-            eng.last_vision_report()
-        } else {
-            None
-        },
-        prefix: None,
-        host_tier: None,
-    }))
+    lane_shell::done_event(report, if has_images { eng.last_vision_report() } else { None }, None)
 }
 
 fn dev_sample_params(params: &GenParams, vocab: u64) -> DevSampleParams {
@@ -1361,9 +1305,7 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         fail_start(eng, lane, breaker.as_deref(), &e);
         let _ = eng.set_request_images(Vec::new());
         let _ = eng.set_request_audio(Vec::new());
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
+        lane_shell::live_end(eng, "error");
         out(done_event(Err(e), eng, false));
         return Ok(None);
     }
@@ -1373,9 +1315,7 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         fail_start(eng, lane, breaker.as_deref(), &e);
         let _ = eng.set_request_images(Vec::new());
         let _ = eng.set_request_audio(Vec::new());
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
+        lane_shell::live_end(eng, "error");
         out(done_event(Err(e), eng, false));
         return Ok(None);
     }
@@ -1383,9 +1323,7 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         Ok(m) => m,
         Err(e) => {
             fail_start(eng, lane, breaker.as_deref(), &e);
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
+            lane_shell::live_end(eng, "error");
             out(done_event(Err(e), eng, false));
             return Ok(None);
         }
@@ -1395,29 +1333,13 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     let st = eng.prefill_begin(Instant::now());
     let pick = graph_shared::LanePick::new(&params, prompt.len());
     let run = Run {
-        id,
-        params,
-        cancel,
-        out,
+        core: LaneCore {
+            cursor: prompt.len() as u64,
+            sampled,
+            ..LaneCore::new(id, params, cancel, out, prompt.len() as u64, budget, eos, breaker)
+        },
         has_images,
-        prompt_len: prompt.len() as u64,
-        budget,
-        eos,
-        cursor: prompt.len() as u64,
-        cur_tok: 0,
         parity: 0,
-        sampled,
-        generated: Vec::new(),
-        stopped_by_eos: false,
-        stopped_by_cancel: false,
-        ttft_ms: 0.0,
-        prefill_tok_s: 0.0,
-        t_decode: None,
-        steps: 0,
-        drafted: 0,
-        accepted: 0,
-        lane_steps: crate::engine::LaneSteps::default(),
-        breaker,
         pick,
     };
     Ok(Some(Prefilling {
@@ -1497,8 +1419,18 @@ fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4Pre
                 let logits = eng.pf_scratch["logits"];
                 let taken = match run.pick.as_mut() {
                     Some(pick) => {
-                        let (vocab, sp) = (eng.spec.vocab, dev_sample_params(&run.params, eng.spec.vocab));
-                        pick.take(&eng.dev, &mut eng.stage_io, &run.params, logits, vocab, 0.0, &sp, run.prompt_len - 1)
+                        let vocab = eng.spec.vocab;
+                        let sp = dev_sample_params(&run.core.params, vocab);
+                        pick.take(
+                            &eng.dev,
+                            &mut eng.stage_io,
+                            &run.core.params,
+                            logits,
+                            vocab,
+                            0.0,
+                            &sp,
+                            run.core.prompt_len - 1,
+                        )
                     }
                     None => eng.push_logprob(logits, &run.params, first_tok).map(|()| Some(first_tok)),
                 };
@@ -1506,9 +1438,7 @@ fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4Pre
                     Err(e) => {
                         let _ = eng.dev.sync_all();
                         fail_start(eng, lane, run.breaker.as_deref(), &e);
-                        if live_alone(eng) {
-                            eng.live.end_request();
-                        }
+                        lane_shell::live_end(eng, "error");
                         (run.out)(done_event(Err(e.clone()), eng, false));
                         return Err(e);
                     }
@@ -1540,9 +1470,7 @@ fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4Pre
                 {
                     let _ = eng.dev.sync_all();
                     fail_start(eng, lane, run.breaker.as_deref(), &e);
-                    if live_alone(eng) {
-                        eng.live.end_request();
-                    }
+                    lane_shell::live_end(eng, "error");
                     (run.out)(done_event(Err(e.clone()), eng, false));
                     return Err(e);
                 }
@@ -1589,9 +1517,7 @@ impl SlicedLanes for Gemma4Engine {
         let mut run = p.run;
         let _ = self.dev.sync_all();
         fail_start(self, lane, run.breaker.as_deref(), &e);
-        if live_alone(self) {
-            self.live.end_request();
-        }
+        lane_shell::live_end(self, "error");
         (run.out)(done_event(Err(e), self, false));
         Ok(None)
     }
@@ -1622,8 +1548,8 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
     // a request its circuit breaker ended fails with the breaker's reason, one whose step taps
     // fail at its end (a `--tap-capture` write) with theirs
     let taps = ins_rt::end_request_on(eng, lane);
-    let failed = if run.broken() {
-        Some(run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into()))
+    let failed = if let Some(why) = run.broken_why() {
+        Some(why)
     } else if let Some(e) = run.pick.as_ref().and_then(|p| p.failed()) {
         Some(e.to_string())
     } else {
@@ -1633,20 +1559,12 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
         if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
             b.fault(&e);
         }
-        if live_alone(eng) {
-            eng.live.end_request();
-        }
-        run.report_steps();
+        lane_shell::live_end(eng, "error");
         let ev = done_event(Err(e), eng, run.has_images);
-        (run.out)(ev);
+        run.finish(ev);
         return;
     }
-    let decode_ms = run
-        .t_decode
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let wprec = eng.precision_label();
-    let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
     let method = match (eng.lanes.as_ref().map(|rt| &rt.family), run.sampled) {
         (Some(G4LaneFamily::Spec { drafter_label, lane_kd, .. }), true) if eng.spec_on => format!(
             "{drafter_label} K={lane_kd} {wprec} T={:.2}",
@@ -1658,29 +1576,10 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
         (_, true) => format!("K=0 {wprec} T={:.2}", run.params.temperature),
         (_, false) => format!("K=0 {wprec} greedy"),
     };
-    let report = GenReport {
-        prompt_tokens: run.prompt_len as usize,
-        generated_tokens: std::mem::take(&mut run.generated),
-        ttft_ms: run.ttft_ms,
-        prefill_tok_s: run.prefill_tok_s,
-        decode_ms,
-        decode_tok_s: rates.decode_tok_s,
-        ms_per_step: rates.ms_per_step,
-        stopped_by_eos: run.stopped_by_eos,
-        stopped_by_cancel: run.stopped_by_cancel,
-        launches: run.steps,
-        tokens_per_launch: rates.tokens_per_launch,
-        drafted: run.drafted,
-        draft_accepted: run.accepted,
-        method,
-        ..GenReport::default()
-    };
-    if live_alone(eng) {
-        eng.live.end_request();
-    }
-    run.report_steps();
+    let report = run.report(method);
+    lane_shell::live_end(eng, lane_shell::outcome(false, report.stopped_by_cancel));
     let ev = done_event(Ok(report), eng, run.has_images);
-    (run.out)(ev);
+    run.finish(ev);
 }
 
 fn ensure_recipe(eng: &mut Gemma4Engine, key: &G4StepKey) -> Result<(), String> {
@@ -1809,9 +1708,9 @@ fn k0_take(eng: &mut Gemma4Engine, run: &mut Run, slot: usize, b: usize, pos: u6
     let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
     let vocab = eng.spec.vocab;
     let addr = graph_shared::lane_row_addr(base, slot as u64, b as u64, vocab, vocab)?;
-    let sp = dev_sample_params(&run.params, vocab);
+    let sp = dev_sample_params(&run.core.params, vocab);
     // (the head graph soft-capped the rows)
-    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.params, addr, vocab, 0.0, &sp, pos)?;
+    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.core.params, addr, vocab, 0.0, &sp, pos)?;
     if got.is_none() {
         run.stopped_by_cancel = true;
     }
@@ -1883,8 +1782,7 @@ fn k0_step(
 
     let lk = (key, lanes.to_vec(), parities, tl.slot);
     // the live record's mark of this launch, with its byte model (report-only)
-    eng.live
-        .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
+    lane_shell::mark_launch(eng, &key);
     {
         let rt = eng.lanes.as_mut().expect("lanes");
         rt.launched += 1;
@@ -1984,21 +1882,19 @@ struct G4LaneLaunch {
     event: usize,
 }
 
-/// The live record's traffic-cache key of batched step `key`.
-fn lane_traffic_key(key: &G4StepKey) -> u64 {
-    crate::live_report::lane_key(&("gemma4", key.b, key.t, key.kd, key.nch, key.sampled))
-}
-
 /// The byte model of one launch of batched step `key`, from the graph description its recipe is
 /// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
 /// record's HBM flow and step split, and is built once per key.
-fn lane_traffic(eng: &Gemma4Engine, key: &G4StepKey) -> crate::live_profile::Traffic {
-    let sc_opt = eng.specrt.as_ref().map(|rt| rt.cfg());
-    eng.lanes
-        .as_ref()
-        .and_then(|rt| rt.family.graph(&eng.dims, sc_opt, eng.max_ctx, key).ok())
-        .map(|gb| super::readout::lane_step(&gb, &vec![key.t; key.b as usize], key.nch))
-        .unwrap_or_default()
+impl lane_shell::LaneBytes<G4StepKey> for Gemma4Engine {
+    const FAMILY: &'static str = "gemma4";
+    fn lane_bytes(&self, key: &G4StepKey) -> crate::live_profile::Traffic {
+        let sc_opt = self.specrt.as_ref().map(|rt| rt.cfg());
+        self.lanes
+            .as_ref()
+            .and_then(|rt| rt.family.graph(&self.dims, sc_opt, self.max_ctx, key).ok())
+            .map(|gb| super::readout::lane_step(&gb, &vec![key.t; key.b as usize], key.nch))
+            .unwrap_or_default()
+    }
 }
 
 fn spec_launch(
@@ -2165,13 +2061,7 @@ fn apply_spec(
         }
     }
     if landed {
-        eng.live.step_with(
-            live_emitted,
-            live_drafted,
-            live_kept,
-            lane_traffic_key(launched),
-            || lane_traffic(eng, launched),
-        );
+        lane_shell::step_bytes(eng, (live_emitted, live_drafted, live_kept), launched);
     }
     Ok(())
 }
@@ -2335,8 +2225,7 @@ pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(
             rt.table = LaneTable::new(n);
         }
         let v = view(rt, &runs, &pre);
-        eng.live.lane_view(&v);
-        feed.lanes(&v);
+        lane_shell::publish(eng, feed, &v);
     }
     res
 }

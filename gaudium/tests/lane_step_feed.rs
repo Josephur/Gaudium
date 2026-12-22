@@ -10,7 +10,8 @@
 //! 3. runs a lane request on the single-request path (`generate_cancellable`) without
 //!    `generate_in_lane`, which forwards the engine's launch feed;
 //! 4. ends a lane request with its report (`done_event(Ok(..))`) without reporting its last
-//!    launches first (`report_steps()` just before).
+//!    launches first (`report_steps()`, or the shared `run.report(..)` that calls it, just
+//!    before).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,8 +74,8 @@ fn every_lane_engine_reports_its_requests_launches() {
         let lines: Vec<&str> = code.lines().collect();
         for (i, l) in lines.iter().enumerate() {
             if l.contains("done_event(Ok(") {
-                let before = &lines[i.saturating_sub(3)..i];
-                if !before.iter().any(|b| b.contains("report_steps()")) {
+                let before = &lines[i.saturating_sub(8)..i];
+                if !before.iter().any(|b| b.contains("report_steps()") || b.contains("run.report(")) {
                     problems.push(format!(
                         "{name}:{}: ends a lane request without reporting its last launches",
                         i + 1

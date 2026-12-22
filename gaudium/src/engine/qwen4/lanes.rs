@@ -22,7 +22,8 @@ use crate::core::lanes::{
     batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneTable,
 };
 use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
-use crate::engine::graph_shared::{self, select_exact_bindings};
+use crate::engine::graph_shared::select_exact_bindings;
+use crate::engine::lane_shell::{self, live_alone, report_steps, LaneCore};
 use crate::engine::qwen3::lanes_rt::slot_pfx;
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::DSpineLane;
@@ -30,7 +31,7 @@ use crate::engine::qwen3::spec::WidthPolicy;
 use crate::engine::qwen3::KV_CHUNK;
 use crate::engine::insight::{Handing, SlotOut, SlotStep};
 use crate::engine::qwen4_ple::PleContext;
-use crate::engine::{FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
+use crate::engine::{FeedHead, GenParams, GenReport, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::model_spec::ModelSpec;
 use crate::synapse::device::{DeviceEvent, HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
@@ -1381,55 +1382,26 @@ impl WidthCosts {
 // ------------------------------------------------------------------------------------------------
 
 pub(crate) struct Run {
-    id: u64,
-    params: GenParams,
+    core: LaneCore,
     picker: super::pick::Picker,
     pick_error: Option<String>,
-    cancel: Arc<AtomicBool>,
-    out: Box<dyn FnMut(LaneOut) + Send>,
     exclusive: bool,
-    prompt_len: u64,
-    budget: SequenceBudget,
-    eos: Vec<i32>,
-    cursor: u64,
-    cur_tok: i32,
     parity: usize,
-    sampled: bool,
     use_spec: bool,
     ple_ctx: Option<PleContext>,
     /// Current draft block `[anchor, d1, ..., d_{block-1}]` on host (used by PLE lookup).
     spec_ids: Vec<i32>,
     /// Whether MTP gate agreed with DFlash2 on the next draft token.
     agree: bool,
-    generated: Vec<i32>,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
-    ttft_ms: f64,
-    prefill_tok_s: f64,
-    ttft_recipe_ms: f64,
-    t_decode: Option<Instant>,
-    steps: u64,
-    drafted: u64,
-    accepted: u64,
     policy: Option<WidthPolicy>,
     policy_wide: Option<WidthPolicy>,
-    /// The decode launches reported to the request so far (`LaneOut::Step`).
-    lane_steps: crate::engine::LaneSteps,
-    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows and
-    /// the NIC core's scan of its hidden rows).
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
+lane_shell::lane_run!(Run);
 
 impl Run {
-    graph_shared::lane_run_common!(emit);
-
+    /// A failed host pick ends the request as well.
     fn done(&self) -> bool {
-        self.pick_error.is_some()
-            || crate::core::lanes::run_done(
-                self.stopped_by_eos,
-                self.stopped_by_cancel,
-                self.budget.remaining(),
-            )
+        self.pick_error.is_some() || self.core.done()
     }
 
     /// A logits-only tap preserves the device's own token. Masked requests
@@ -1437,7 +1409,7 @@ impl Run {
     fn pick_row(&mut self, row: &mut [u16], device_token: i32) -> Result<i32, String> {
         crate::circuit_breaker::check_row(self.breaker.as_deref(), row, self.cursor)?;
         let token = if self.params.host_picked() {
-            self.picker.pick(&self.params, row, self.cursor)?
+            self.picker.pick(&self.core.params, row, self.core.cursor)?
         } else {
             device_token
         };
@@ -1472,68 +1444,49 @@ struct LaneLaunch {
     launched: Instant,
 }
 
-/// The live record's traffic-cache key of batched step `key`.
-fn lane_traffic_key(key: &Q4StepKey) -> u64 {
-    crate::live_report::lane_key(&("qwen4", key))
-}
-
 /// The byte model of one launch of batched step `key`, from the graph description its recipe is
 /// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
 /// record's HBM flow and step split, and is built once per key.
-fn lane_traffic(eng: &Qwen4Engine, key: &Q4StepKey) -> crate::live_profile::Traffic {
-    let Some(rt) = eng.lanes.as_ref() else {
-        return crate::live_profile::Traffic::default();
-    };
-    // Build the report-only traffic graph in stacked-expert form (`mme_wave = false`, matching
-    // single-stream `readout::spec_step`) so `Traffic::from_batched_graph` scales routed experts
-    // by `expected_expert_share` instead of charging 100% of 64-padded Wave MME sentinel slots.
-    let mut fam = rt.family.clone();
-    fam.mme_wave = false;
-    let gb = fam.graph(&eng.spec, eng.lmax, key, &eng.elf_hashes);
-    let rows: Vec<u64> = match &key.0 {
-        Q4StepKind::K0 { b, .. } => vec![1; *b as usize],
-        Q4StepKind::Spec { widths, .. } => widths.clone(),
-        Q4StepKind::DFlashPlain { width } => vec![*width, 1],
-    };
-    super::readout::lane_step(&eng.spec, &gb, &rows, key.1)
-}
-
-/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
-fn report_steps(runs: &mut [Option<Run>]) {
-    for run in runs.iter_mut().flatten() {
-        run.report_steps();
+impl lane_shell::LaneBytes<Q4StepKey> for Qwen4Engine {
+    const FAMILY: &'static str = "qwen4";
+    fn lane_bytes(&self, key: &Q4StepKey) -> crate::live_profile::Traffic {
+        let Some(rt) = self.lanes.as_ref() else {
+            return crate::live_profile::Traffic::default();
+        };
+        // Build the report-only traffic graph in stacked-expert form (`mme_wave = false`, matching
+        // single-stream `readout::spec_step`) so `Traffic::from_batched_graph` scales routed experts
+        // by `expected_expert_share` instead of charging 100% of 64-padded Wave MME sentinel slots.
+        let mut fam = rt.family.clone();
+        fam.mme_wave = false;
+        let gb = fam.graph(&self.spec, self.lmax, key, &self.elf_hashes);
+        let rows: Vec<u64> = match &key.0 {
+            Q4StepKind::K0 { b, .. } => vec![1; *b as usize],
+            Q4StepKind::Spec { widths, .. } => widths.clone(),
+            Q4StepKind::DFlashPlain { width } => vec![*width, 1],
+        };
+        super::readout::lane_step(&self.spec, &gb, &rows, key.1)
     }
 }
 
+/// The `/slots` view (a lane whose prompt is being prefilled: its request and prompt).
 fn view(rt: &Q4LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
-    graph_shared::lane_views(&rt.table, rt.n, |i| match (&runs[i], &pre[i]) {
-        (Some(r), _) => Some(graph_shared::LaneJobView {
-            id: r.id,
-            prompt_tokens: r.prompt_len,
-            generated: r.generated.len() as u64,
-            reused: 0,
-        }),
-        // a lane whose prompt is being prefilled
-        (None, Some(p)) => Some(graph_shared::LaneJobView {
-            id: p.id,
-            prompt_tokens: p.prompt.len() as u64,
-            ..Default::default()
-        }),
-        (None, None) => None,
+    lane_shell::run_views(&rt.table, rt.n, runs, |i| {
+        let p = pre[i].as_ref()?;
+        Some(lane_shell::LaneJobView { id: p.id, prompt_tokens: p.prompt.len() as u64, ..Default::default() })
     })
 }
 
-fn live_alone(eng: &Qwen4Engine) -> bool {
-    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
+impl lane_shell::LaneHost for Qwen4Engine {
+    fn live(&self) -> &crate::live_report::LiveReporter {
+        &self.live
+    }
+    fn lane_table(&self) -> Option<&LaneTable> {
+        self.lanes.as_ref().map(|rt| &rt.table)
+    }
 }
 
 fn done_event(report: Result<GenReport, String>, eng: &Qwen4Engine, exclusive: bool) -> LaneOut {
-    LaneOut::Done(Box::new(LaneDone {
-        report,
-        vision: exclusive.then(|| eng.last_vision_report().cloned()).flatten(),
-        prefix: None,
-        host_tier: None,
-    }))
+    lane_shell::done_event(report, exclusive.then(|| eng.last_vision_report().cloned()).flatten(), None)
 }
 
 fn write_lane_i32s(eng: &mut Qwen4Engine, writes: &[(u64, &[i32])]) -> Result<(), String> {
@@ -1626,9 +1579,7 @@ fn fail_host_start<T>(
     err: String,
 ) -> Result<Option<T>, String> {
     end_failed_start(eng, lane, breaker, &err);
-    if live_alone(eng) {
-        eng.live.end_request_with("error");
-    }
+    lane_shell::live_end(eng, "error");
     out(done_event(Err(err), eng, exclusive));
     Ok(None)
 }
@@ -1654,9 +1605,7 @@ fn fail_device_start<T>(
     }
     end_failed_start(eng, lane, breaker, &err);
     eng.clear_vision_request();
-    if live_alone(eng) {
-        eng.live.end_request_with("error");
-    }
+    lane_shell::live_end(eng, "error");
     out(done_event(Err(err), eng, exclusive));
     res
 }
@@ -1976,39 +1925,26 @@ fn finish_prefill(
         (None, None)
     };
 
+    let picker = super::pick::Picker::begin(&params, prompt.len());
     let mut run = Run {
-        id,
-        picker: super::pick::Picker::begin(&params, prompt.len()),
+        core: LaneCore {
+            cursor: prompt.len() as u64,
+            cur_tok: prompt[0],
+            sampled,
+            stopped_by_cancel: cancelled,
+            ttft_recipe_ms: vis_compile_ms + tile_compile_ms,
+            ..LaneCore::new(id, params, Arc::clone(&cancel), out, prompt.len() as u64, budget, eos, breaker)
+        },
+        picker,
         pick_error: None,
-        params,
-        cancel: Arc::clone(&cancel),
-        out,
         exclusive,
-        prompt_len: prompt.len() as u64,
-        budget,
-        eos,
-        cursor: prompt.len() as u64,
-        cur_tok: prompt[0],
         parity: usize::from(parity_bool),
-        sampled,
         use_spec,
         ple_ctx,
         spec_ids: Vec::new(),
         agree: false,
-        generated: Vec::new(),
-        stopped_by_eos: false,
-        stopped_by_cancel: cancelled,
-        ttft_ms: 0.0,
-        prefill_tok_s: 0.0,
-        ttft_recipe_ms: vis_compile_ms + tile_compile_ms,
-        t_decode: None,
-        steps: 0,
-        drafted: 0,
-        accepted: 0,
         policy,
         policy_wide,
-        lane_steps: crate::engine::LaneSteps::default(),
-        breaker,
     };
 
     if cancelled {
@@ -2023,7 +1959,7 @@ fn finish_prefill(
             // (the host's logits row of a sampled first token goes through the lane's breaker)
             eng.breaker = run.breaker.clone();
             let picked = eng
-                .pick(&run.params, run.prompt_len - 1, &mut run.picker)
+                .pick(&run.core.params, run.core.prompt_len - 1, &mut run.picker)
                 .and_then(|picked| eng.emit(&run.params, 0, picked, &mut forks));
             eng.breaker = None;
             let first = picked?;
@@ -2153,65 +2089,29 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
     // a request its circuit breaker ended fails with the breaker's reason
     let tap_res = super::insight::end_request(eng, lane);
     if run.broken() || run.pick_error.is_some() || tap_res.is_err() {
-        let why = if run.broken() {
-            run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into())
+        let why = if let Some(why) = run.broken_why() {
+            why
         } else if let Some(reason) = run.pick_error.take() {
             reason
         } else {
             tap_res.err().unwrap_or_default()
         };
-        if live_alone(eng) {
-            eng.live.end_request_with("error");
-        }
-        run.report_steps();
+        lane_shell::live_end(eng, "error");
         let ev = done_event(Err(why), eng, run.exclusive);
-        (run.out)(ev);
+        run.finish(ev);
         return;
     }
-    let decode_ms = run
-        .t_decode
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-    let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
-    let method = if run.use_spec {
-        eng.method_label(true, &run.params)
-    } else {
-        eng.method_label(false, &run.params)
-    };
-    let report = GenReport {
-        prompt_tokens: run.prompt_len as usize,
-        generated_tokens: std::mem::take(&mut run.generated),
-        ttft_ms: run.ttft_ms,
-        prefill_tok_s: run.prefill_tok_s,
-        decode_ms,
-        decode_tok_s: rates.decode_tok_s,
-        ms_per_step: rates.ms_per_step,
-        stopped_by_eos: run.stopped_by_eos,
-        stopped_by_cancel: run.stopped_by_cancel,
-        launches: run.steps,
-        tokens_per_launch: rates.tokens_per_launch,
-        drafted: run.drafted,
-        draft_accepted: run.accepted,
-        method,
-        ttft_recipe_ms: run.ttft_recipe_ms,
-        ..GenReport::default()
-    };
+    let method = eng.method_label(run.use_spec, &run.params);
+    let report = run.report(method);
     if let (Some(sr), Some(pol)) = (eng.spec_rt.as_mut(), run.policy.take()) {
         sr.cost = pol.into_cost();
     }
-    if live_alone(eng) {
-        eng.live.end_request_with(if report.stopped_by_cancel {
-            "cancelled"
-        } else {
-            "done"
-        });
-    }
+    lane_shell::live_end(eng, lane_shell::outcome(false, report.stopped_by_cancel));
     if let Some(p) = &eng.ple {
         p.log_stats();
     }
-    run.report_steps();
     let ev = done_event(Ok(report), eng, run.exclusive);
-    (run.out)(ev);
+    run.finish(ev);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2654,8 +2554,7 @@ fn step_k0(
         p.before_lane(&eng.dev)?;
     }
     // the live record's mark of this launch, with its byte model (report-only)
-    eng.live
-        .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
+    lane_shell::mark_launch(eng, &key);
     let launched = Instant::now();
     {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -3270,7 +3169,7 @@ fn apply_spec(
                 .ok_or("qwen4 lanes: ple_advance on zero-row slot")? as usize;
             if rows == 1 && matches!(launched.key.0, Q4StepKind::DFlashPlain { .. }) {
                 // A plain slot consumes its input token. It owns no draft block.
-                ctx.advance(std::slice::from_ref(&run.cur_tok));
+                ctx.advance(std::slice::from_ref(&run.core.cur_tok));
             } else {
                 ctx.advance(&run.spec_ids[..adv]);
             }
@@ -3325,14 +3224,11 @@ fn apply_spec(
     }
     step_parities(runs, &stepped);
     if landed {
-        eng.live.step_timed_with(
-            live_emitted,
-            live_drafted,
-            live_kept,
-            launched.t0,
-            launched.launched,
-            lane_traffic_key(&launched.key),
-            || lane_traffic(eng, &launched.key),
+        lane_shell::step_timed_bytes(
+            eng,
+            (live_emitted, live_drafted, live_kept),
+            (launched.t0, launched.launched),
+            &launched.key,
         );
     }
     Ok(())
@@ -3540,15 +3436,8 @@ fn spec_group_step(
     Ok(())
 }
 
-fn publish(
-    eng: &Qwen4Engine,
-    feed: &mut dyn LaneFeed,
-    runs: &[Option<Run>],
-    pre: &[Option<Prefilling>],
-) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
-    eng.live.lane_view(&v);
-    feed.lanes(&v);
+fn publish(eng: &Qwen4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
+    lane_shell::publish(eng, feed, &view(eng.lanes.as_ref().expect("lanes"), runs, pre));
 }
 
 impl SlicedLanes for Qwen4Engine {
@@ -3827,9 +3716,7 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
                 (p.out)(ev);
             }
         }
-        let v = view(eng.lanes.as_ref().expect("lanes"), &runs, &pre);
-        eng.live.lane_view(&v);
-        feed.lanes(&v);
+        publish(eng, feed, &runs, &pre);
     }
     activate(eng, 0);
     res
@@ -5040,39 +4927,23 @@ mod tests {
 
     fn dummy_run(parity: usize) -> Run {
         Run {
-            id: 0,
+            core: LaneCore { cursor: 4, cur_tok: 1, ..test_core(GenParams::default()) },
             picker: crate::engine::qwen4::pick::Picker::begin(&GenParams::default(), 4),
             pick_error: None,
-            params: GenParams::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
             exclusive: false,
-            prompt_len: 4,
-            budget: SequenceBudget::admit(4, Some(8), 4096).unwrap(),
-            eos: vec![],
-            cursor: 4,
-            cur_tok: 1,
             parity,
-            sampled: false,
             use_spec: false,
             ple_ctx: None,
             spec_ids: Vec::new(),
             agree: false,
-            generated: Vec::new(),
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
             policy_wide: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
         }
+    }
+
+    fn test_core(params: GenParams) -> LaneCore {
+        let budget = SequenceBudget::admit(4, Some(8), 4096).unwrap();
+        LaneCore::new(0, params, Arc::new(AtomicBool::new(false)), Box::new(|_| {}), 4, budget, vec![], None)
     }
 
     // the taps' report of a speculative slot is the tokens the lane handed over: inputs from the
@@ -5288,40 +5159,20 @@ mod tests {
     #[test]
     fn live_mtp_gate_blocks_queue_ahead_and_other_bytes_catches_overflow() {
         let make_run = |spec_k: Option<u64>| Run {
-            id: 0,
+            core: LaneCore {
+                cursor: 4,
+                cur_tok: 1,
+                ..test_core(GenParams { spec_k, ..GenParams::default() })
+            },
             picker: crate::engine::qwen4::pick::Picker::begin(&GenParams::default(), 4),
             pick_error: None,
-            params: GenParams {
-                spec_k,
-                ..GenParams::default()
-            },
-            cancel: Arc::new(AtomicBool::new(false)),
-            out: Box::new(|_| {}),
             exclusive: false,
-            prompt_len: 4,
-            budget: SequenceBudget::admit(4, Some(8), 4096).unwrap(),
-            eos: vec![],
-            cursor: 4,
-            cur_tok: 1,
-            sampled: false,
             use_spec: true,
             ple_ctx: None,
             spec_ids: vec![],
             agree: false,
-            generated: vec![],
-            stopped_by_eos: false,
-            stopped_by_cancel: false,
-            ttft_ms: 0.0,
-            prefill_tok_s: 0.0,
-            ttft_recipe_ms: 0.0,
-            t_decode: None,
-            steps: 0,
-            drafted: 0,
-            accepted: 0,
             policy: None,
             policy_wide: None,
-            lane_steps: crate::engine::LaneSteps::default(),
-            breaker: None,
             parity: 0,
         };
 
