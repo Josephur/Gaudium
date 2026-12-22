@@ -129,7 +129,7 @@ Extensions:
 |---|---|
 | `top_k`, `min_p`, `repetition_penalty` | sampler settings beside `top_p` |
 | `reasoning_format` | `"none"` leaves the reasoning in `content`; otherwise it goes to `reasoning_content` |
-| `thinking_budget_tokens` | cap on the reasoning span; when it is reached the end of thinking is forced and the answer follows |
+| `thinking_budget_tokens` | cap on the reasoning span; when it is reached the end of thinking is forced and the answer follows. Sampling penalties count the kept reasoning and the marker in the answer as well; a `logit_bias` that bans a token of the marker, structured output and `n > 1` are refused with a budget (400) |
 | `chat_template_kwargs` | extra variables for the chat template (e.g. `{"enable_thinking": false}`) |
 | `gaudium_dfusion` | Set to `false` to skip both learning and the trained head for this request. An existing base drafter can still run. |
 | `gaudium_dfusion_category` | A configured [DFusion](dfusion.md) label, such as `code.rust`. Does not grant permission to use the prompt. |

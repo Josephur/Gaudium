@@ -291,6 +291,11 @@ pub struct Qwen3GenParams {
     /// Presence / frequency / repetition penalties and the logit bias (`sampler_penalty`). An
     /// active set runs the request on the host-picked `K = 0` path (`pen_path_allowed`).
     pub penalties: crate::sampler_penalty::Penalties,
+    /// The reply's own tokens at the end of the prompt: a reply resumed as a new generation after
+    /// a thinking budget's forced close is prompted with the reasoning it kept and the marker.
+    /// The penalties count them as generated (`PenaltyState::resume`); empty for any other
+    /// request.
+    pub pen_carried: Vec<i32>,
     /// The reply's grammar (`response_format`, strict tools: `crate::grammar`). A constrained
     /// request runs on the host-picked `K = 0` path too (`gram_host_pick`), each position masked
     /// to the tokens the grammar admits.
@@ -328,6 +333,12 @@ impl Qwen3GenParams {
     pub fn host_picked(&self) -> bool {
         crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
     }
+
+    /// The request's penalty ledger before its first token from `prompt_len` prompt tokens, of
+    /// which the last are the reply's own when it resumes (`pen_carried`).
+    pub fn pen_begin(&self, prompt_len: usize) -> crate::sampler_penalty::PenaltyState {
+        crate::sampler_penalty::PenaltyState::resume(prompt_len, &self.pen_carried)
+    }
 }
 
 impl Default for Qwen3GenParams {
@@ -352,6 +363,7 @@ impl Default for Qwen3GenParams {
             k0_plain: false,
             cache_prompt: true,
             penalties: crate::sampler_penalty::Penalties::default(),
+            pen_carried: Vec::new(),
             grammar: None,
             logprobs: None,
             ghost: None,
@@ -4805,7 +4817,7 @@ impl Qwen3Engine {
             }
         };
         let penalised = params.host_picked();
-        self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
+        self.pen = params.pen_begin(prompt_ids.len());
         self.gram = params
             .grammar
             .clone()

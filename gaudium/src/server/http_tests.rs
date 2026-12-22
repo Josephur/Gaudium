@@ -222,6 +222,7 @@ impl GenEngine for ScriptedEngine {
         let reply = reply
             .replace("{seed}", &params.seed.to_string())
             .replace("{presence}", &params.penalties.presence.to_string())
+            .replace("{carried}", &format!("{:?}", params.pen_carried))
             .replace("{plain}", &params.non_speculative.to_string());
         let ids = self.tok.encode(&reply, true);
         let common = prompt_ids
@@ -6802,28 +6803,69 @@ fn messages_thinking_budget_is_enforced() {
     assert!(text.contains("less than max_tokens"), "{text}");
 }
 
-/// A thinking budget and sampling penalties (or a logit bias) in one request are refused: the
-/// answer after a forced close is a second generation that would not carry the penalties' counts
-/// of the reasoning, nor a ban on the end-of-thinking marker.
+/// A thinking budget runs with sampling penalties and a logit bias: the answer after a forced
+/// close is a second generation, and its penalties count the kept reasoning and the marker as
+/// its own tokens (`pen_carried`). A bias that bans a token of the marker is refused with the
+/// budget, before the engine; structured output with a budget is still refused.
 #[test]
-fn a_thinking_budget_with_penalties_is_refused() {
+fn a_thinking_budget_with_penalties_carries_the_counts_over() {
     let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let thought = "one two three four five six seven eight nine ten";
+    let kept: Vec<i32> = tok.encode(thought, true)[..4].to_vec();
+    let close = tok.encode("</think>", true);
+    let carried: Vec<i32> = kept.iter().chain(&close).copied().collect();
     for extra in [
         r#","presence_penalty":0.5"#,
         r#","logit_bias":{"7":-100}"#,
         r#","repetition_penalty":1.1"#,
     ] {
-        let (status, r) = h.chat(&format!(r#","max_tokens":64,"thinking_budget_tokens":4{extra}"#));
-        assert_eq!(status, 400, "{extra}: {}", r.dump());
-        assert!(r.dump().contains("thinking_budget_tokens"), "{}", r.dump());
+        h.script(&format!("{thought}\n</think>\n\nnever shown"));
+        h.script("\n\nP {presence} {carried}.");
+        let before = h.prompts.lock().unwrap().len();
+        let (status, r) = h.chat(&format!(
+            r#","max_tokens":160,"thinking_budget_tokens":4,"gaudium_return_tokens":true{extra}"#
+        ));
+        assert_eq!(status, 200, "{extra}: {}", r.dump());
+        let msg = at(&r, &["choices", "0", "message"]);
+        assert_eq!(s(msg, &["reasoning_content"]), tok.decode(&kept, false).trim());
+        // the first generation started its counts from none; the answer's carried the kept
+        // reasoning and the marker
+        assert_eq!(
+            s(msg, &["content"]),
+            format!(
+                "P {} {:?}.",
+                if extra.contains("presence") { "0.5" } else { "0" },
+                carried
+            ),
+            "{extra}"
+        );
+        assert_eq!(
+            at(&r, &["gaudium", "thinking", "forced_close"]),
+            &JsonValue::Bool(true)
+        );
+        assert_eq!(h.prompts.lock().unwrap().len(), before + 2, "{extra}");
     }
-    // either one alone still runs
-    h.script("a\n</think>\n\nHi.");
-    let (status, r) = h.chat(r#","max_tokens":64,"thinking_budget_tokens":32"#);
-    assert_eq!(status, 200, "{}", r.dump());
-    h.script("</think>\n\nHi.");
-    let (status, r) = h.chat(r#","presence_penalty":0.5"#);
-    assert_eq!(status, 200, "{}", r.dump());
+    // a bias that bans a token of the marker is refused before the engine runs
+    for id in &close {
+        let before = h.prompts.lock().unwrap().len();
+        let (status, r) = h.chat(&format!(
+            r#","max_tokens":64,"thinking_budget_tokens":4,"logit_bias":{{"{id}":-100}}"#
+        ));
+        assert_eq!(status, 400, "{}", r.dump());
+        assert!(r.dump().contains("end-of-thinking marker"), "{}", r.dump());
+        assert_eq!(h.prompts.lock().unwrap().len(), before);
+        // without the budget the ban applies as usual
+        h.script("</think>\n\nHi.");
+        let (status, r) = h.chat(&format!(r#","logit_bias":{{"{id}":-100}}"#));
+        assert_eq!(status, 200, "{}", r.dump());
+    }
+    // a constrained reply with a budget is still refused
+    let (status, r) = h.chat(&format!(
+        r#","max_tokens":64,"thinking_budget_tokens":4,{PERSON}"#
+    ));
+    assert_eq!(status, 400, "{}", r.dump());
+    assert!(r.dump().contains("thinking_budget_tokens"), "{}", r.dump());
 }
 
 /// A thinking budget with more than one choice is refused (`ch_think_ok`): the reply resumed

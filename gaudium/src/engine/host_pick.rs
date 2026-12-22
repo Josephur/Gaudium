@@ -13,7 +13,7 @@ pub(super) struct Picker {
 impl Picker {
     pub(super) fn begin(params: &GenParams, prompt_len: usize) -> Self {
         Self {
-            counts: PenaltyState::begin(prompt_len),
+            counts: params.pen_begin(prompt_len),
             grammar: params.grammar.clone().map(Constraint::begin),
         }
     }
@@ -57,7 +57,7 @@ impl Picker {
         let actual = params
             .force_tokens
             .as_ref()
-            .and_then(|ids| ids.get(self.counts.total() as usize).copied())
+            .and_then(|ids| ids.get(self.counts.generated() as usize).copied())
             .unwrap_or(predicted);
         self.counts.commit(&params.penalties, actual)?;
         if let Some(g) = &mut self.grammar {
@@ -138,5 +138,34 @@ mod tests {
         assert_eq!((a.counts.count(1), a.counts.count(2)), (0, 1));
         assert!(a.pick(&p, &mut row.clone(), 1).is_err());
         assert_eq!(a.counts.total(), 1);
+    }
+
+    /// A reply resumed after a thinking budget's forced close: the picker counts the carried
+    /// tokens from the start (token 1 is already penalised), checks positions from the prompt's
+    /// end, and forces from the first token this generation picks.
+    #[test]
+    fn a_resumed_reply_penalises_its_carried_tokens() {
+        let row = [0x4040, 0x4000, 0x3f80];
+        let carried = GenParams {
+            pen_carried: vec![1, 1],
+            ..request()
+        };
+        // prompt of 3 tokens, then the reply's two carried tokens
+        let mut a = Picker::begin(&carried, 5);
+        assert_eq!(a.counts.count(1), 2);
+        // token 1 (2.0 - presence 2.0) now loses to token 2 (1.0)
+        assert_eq!(a.pick(&carried, &mut row.clone(), 4).unwrap(), 2);
+        let mut plain = Picker::begin(&request(), 5);
+        assert_eq!(plain.pick(&request(), &mut row.clone(), 4).unwrap(), 1);
+        assert!(Picker::begin(&carried, 5)
+            .pick(&carried, &mut row.clone(), 6)
+            .is_err());
+        let forced = GenParams {
+            force_tokens: Some(vec![1]),
+            ..carried
+        };
+        let mut f = Picker::begin(&forced, 5);
+        f.pick(&forced, &mut row.clone(), 4).unwrap();
+        assert_eq!((f.counts.count(1), f.counts.generated()), (3, 1));
     }
 }

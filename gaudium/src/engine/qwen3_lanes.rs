@@ -2117,7 +2117,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         return Ok(None);
     }
     let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
-    eng.pen = crate::sampler_penalty::PenaltyState::begin(prompt.len());
+    eng.pen = params.pen_begin(prompt.len());
     eng.gram = params
         .grammar
         .clone()
