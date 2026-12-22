@@ -74,6 +74,7 @@ pub const DEFAULT_IMAGE_TOKEN_ID: i32 = 200_054;
 const DEFAULT_IMAGE_TOKEN: &str = "<|unused_200054|>";
 /// The template's marker in front of an image's placeholder.
 const CONTENT_IMAGE: &str = "<|content_image|>";
+const CONTENT_TEXT: &str = "<|content_text|>";
 /// Additive bias of a padding key: far below any score, finite so a softmax row never sees
 /// `-inf - -inf`.
 const DEAD_KEY_BIAS: f32 = -1.0e30;
@@ -280,6 +281,8 @@ pub struct FamilyFixed {
     /// The placeholder token of one image and the template's marker in front of it.
     pub image_token: &'static str,
     pub content_image: &'static str,
+    /// What the template opens a text part with.
+    pub content_text: &'static str,
     /// The rotary code of the tower: axial, on interleaved pairs, with this base.
     pub rope_theta: f64,
     /// Colour channels of a patch.
@@ -291,6 +294,7 @@ pub struct FamilyFixed {
 pub const FAMILY: FamilyFixed = FamilyFixed {
     image_token: DEFAULT_IMAGE_TOKEN,
     content_image: CONTENT_IMAGE,
+    content_text: CONTENT_TEXT,
     rope_theta: 10_000.0,
     channels: 3,
     projector_type: "inkling2v",
@@ -349,11 +353,54 @@ pub fn tile_grid(width: usize, height: usize, tile: u64) -> (u64, u64) {
     (ikv_side(height as u64, tile), ikv_side(width as u64, tile))
 }
 
+/// The `(width, height)` an image is tiled at: its own size, as the processor takes it, when its
+/// tiles fit `vs.max_pixels`; else the largest size of the same shape whose tiles do.
+// TODO(rusty-bends-overhaul): the tiles of fitted_size hold <= max(max_pixels, one tile) pixels,
+// and an image that already fits keeps its size.
+pub fn fitted_size(width: usize, height: usize, vs: &VisionSpec) -> (usize, usize) {
+    let tile = vs.patch * vs.merge;
+    let cap = (vs.max_pixels / (tile * tile)).max(1);
+    let fits = |(w, h): (usize, usize)| {
+        let (rows, cols) = tile_grid(w, h, tile);
+        rows.saturating_mul(cols) <= cap
+    };
+    if width == 0 || height == 0 || fits((width, height)) {
+        return (width, height);
+    }
+    let long = width.max(height);
+    let at = |l: usize| {
+        let side = |s: usize| ((s as u128 * l as u128 / long as u128) as usize).max(1);
+        (side(width), side(height))
+    };
+    // at(1) is one tile and fits; at(long) is the image itself and does not
+    let (mut lo, mut hi) = (1usize, long);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(at(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    at(lo)
+}
+
+/// The image at its [`fitted_size`] (borrowed when it already fits).
+fn fitted<'a>(img: &'a RgbImage, vs: &VisionSpec) -> Result<std::borrow::Cow<'a, RgbImage>, String> {
+    let (w, h) = fitted_size(img.width, img.height, vs);
+    if (w, h) == (img.width, img.height) {
+        return Ok(std::borrow::Cow::Borrowed(img));
+    }
+    let data = crate::vision::preprocess::resize_rgb(&img.data, img.width, img.height, w, h);
+    RgbImage::from_raw(w, h, data).map(std::borrow::Cow::Owned)
+}
+
 /// The padded `(height, width)` of a `width x height` image (whole tiles).
 pub fn padded_size(width: usize, height: usize, vs: &VisionSpec) -> Result<(usize, usize), String> {
     if width == 0 || height == 0 {
         return Err("image has zero size".into());
     }
+    let (width, height) = fitted_size(width, height, vs);
     let tile = vs.patch * vs.merge;
     let (rows, cols) = tile_grid(width, height, tile);
     Ok(((rows * tile) as usize, (cols * tile) as usize))
@@ -416,6 +463,7 @@ fn for_each_tile_value(
 pub fn tile_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, Vec<f32>), String> {
     let (mean, std) = mean_std_255(vs);
     let mut out = Vec::new();
+    let img = &*fitted(img, vs)?;
     let (gh, gw) = for_each_tile_value(img, vs, |v, c| out.push((v - mean[c]) / std[c]));
     Ok((gh, gw, out))
 }
@@ -423,6 +471,8 @@ pub fn tile_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, V
 /// A tower input: BF16 patch rows of the padded image.
 pub fn prepare_tiles(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, String> {
     let (rh, rw) = padded_size(img.width, img.height, vs)?;
+    let src = (img.width, img.height);
+    let img = &*fitted(img, vs)?;
     let (mean, std) = mean_std_255(vs);
     let row_len = vs.patch_row() as usize;
     let mut pixels =
@@ -432,8 +482,8 @@ pub fn prepare_tiles(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
     });
     Ok(PreparedImage {
         merge: vs.merge as usize,
-        src_width: img.width,
-        src_height: img.height,
+        src_width: src.0,
+        src_height: src.1,
         width: rw,
         height: rh,
         grid_h,

@@ -159,6 +159,22 @@ pub fn host_encode_need_bytes(
 /// Diagnostic estimate of the largest patch count (multiple of `patches_per_token`) whose exact
 /// verified working memory fits inside `budget_bytes` (used only for error message reporting).
 pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
+    max_patches_within(vs, budget_bytes, |tokens| tokens)
+}
+
+/// Largest image (patches) that can be encoded now within a request of `request_image_tokens`
+/// image tokens, under the budget [`check_host_vision_admit`] applies.
+pub fn host_max_patches_now(
+    vs: &VisionSpec,
+    request_image_tokens: u64,
+    configured_budget_bytes: u64,
+    mem: &HostMemory,
+) -> u64 {
+    let budget = vis_host_budget(configured_budget_bytes, mem.available(), HOST_VISION_RESERVE_BYTES);
+    max_patches_within(vs, budget, |tokens| tokens.max(request_image_tokens))
+}
+
+fn max_patches_within(vs: &VisionSpec, budget_bytes: u64, request_tokens: impl Fn(u64) -> u64) -> u64 {
     let ppt = vs.patches_per_token();
     if ppt == 0 || budget_bytes == 0 {
         return 0;
@@ -166,7 +182,7 @@ pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
     let fits = |tokens: u64| -> bool {
         tokens
             .checked_mul(ppt)
-            .and_then(|n| host_encode_need_bytes(vs, n, tokens))
+            .and_then(|n| host_encode_need_bytes(vs, n, request_tokens(tokens)))
             .is_some_and(|need| need <= budget_bytes)
     };
     if !fits(1) {

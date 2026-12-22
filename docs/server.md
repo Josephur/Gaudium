@@ -33,6 +33,14 @@ models, drafters, media and active NIC services.
   change the reply) refused with a 400 that names it. A field the server does not know is reported as
   `"<name> (unknown field)"`. The tables are `server/chat_fields.rs` and `server/responses.rs`.
 
+- **Images that are too large never block a conversation.** A chat client sends its earlier images
+  again with every turn, so refusing one would refuse every later turn too. Every model with a vision
+  tower resizes an image to the size its tower was planned for (`--vision-max-patches`). An image or
+  video that still cannot be used (a file or canvas over the decode limits, no host memory to encode
+  it) and the oldest ones of a conversation beyond `--vision-max-tokens` are left out: the prompt holds
+  a short note in their place, and `gaudium.ignored` names each one with the reason. Media that is
+  malformed, remote or of an unknown format is still a 400.
+
 ## 2. Routes
 
 | Method, path | Key needed | What it does |

@@ -765,13 +765,15 @@ Serve options:
   --vision-max-patches <N>  Largest image the vision tower is planned for, in the
                         model's patches (default: 4096; 16x16 pixels for Qwen3.5 / 3.8:
                         1024x1024 pixels, larger images are resized down to it; 20x20
-                        for Inkling 2, which never resizes: an image of more than N/4
-                        tiles of 40x40 pixels is refused; Gemma 4: an image is resized
+                        for Inkling 2: an image of more than N/4 tiles of 40x40
+                        pixels is scaled down to fit them; Gemma 4: an image is resized
                         to whole 48x48-pixel soft tokens of 9 patches, at most N/9 and
                         at most the checkpoint's own budget). The tower's device memory
                         grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)
   --vision-max-tokens <N>  Image tokens one request may hold, all images and video
-                        frames together (default: 16384; 10 KiB of device memory each)
+                        frames together (default: 16384; 10 KiB of device memory each).
+                        The oldest images beyond it are left out with a note in the
+                        prompt
   --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio
                         input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where
                         the E sizes' processor cuts a clip; 0: no audio input). The E

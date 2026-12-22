@@ -78,9 +78,21 @@ pub fn vision_spec(spec: &ModelSpec) -> Option<VisionSpec> {
 }
 
 /// HF `smart_resize` for Glimmer: integer grid of `patch*merge` cells closest to the
-/// source aspect with at most `max_tokens` cells. Returns pixel `(height, width)`.
-pub fn glimmer_target_size(width: usize, height: usize) -> Result<(usize, usize), String> {
-    glimmer_target_size_capped(width, height, MAX_IMAGE_TOKENS)
+/// source aspect with at most as many cells as `max_pixels` holds (the processor's own maximum,
+/// or less for a smaller tower). Returns pixel `(height, width)`.
+// TODO(rusty-bends-overhaul): height * width <= max(max_pixels, one cell) for every image.
+pub fn glimmer_target_size(
+    width: usize,
+    height: usize,
+    max_pixels: u64,
+) -> Result<(usize, usize), String> {
+    glimmer_target_size_capped(width, height, max_image_tokens(max_pixels))
+}
+
+/// Merged tokens an image of `max_pixels` pixels may take.
+pub fn max_image_tokens(max_pixels: u64) -> usize {
+    let cell = (PATCH * MERGE) as u64;
+    (max_pixels / (cell * cell)).clamp(1, MAX_IMAGE_TOKENS as u64) as usize
 }
 
 /// `glimmer_target_size` with an explicit merged-token cap (256 per video frame).
@@ -125,8 +137,16 @@ pub fn glimmer_target_size_capped(
             })
             .unwrap()
     };
-    let cell = (PATCH * MERGE) as usize;
-    Ok(((ph.max(1) as usize) * cell, (pw.max(1) as usize) * cell))
+    // a very long image has a one-cell side: its other side ends at the cap
+    let max = max_tokens.max(1) as i64;
+    let (ph, pw) = (ph.clamp(1, max), pw.clamp(1, max));
+    let (ph, pw) = if ph >= pw {
+        (ph.min(max / pw), pw)
+    } else {
+        (ph, pw.min(max / ph))
+    };
+    let cell = PATCH * MERGE;
+    Ok((ph as usize * cell, pw as usize * cell))
 }
 
 /// Normalised f32 patch rows of one temporal group from its resized RGB frames
@@ -178,8 +198,8 @@ pub fn glimmer_prepare(
 
 /// One still image, resized per the Glimmer processor and patchified (the single
 /// frame repeated over the temporal slots, as the HF processor expands it).
-pub fn glimmer_prepare_image(img: &RgbImage) -> Result<PreparedImage, String> {
-    let (rh, rw) = glimmer_target_size(img.width, img.height)?;
+pub fn glimmer_prepare_image(img: &RgbImage, max_pixels: u64) -> Result<PreparedImage, String> {
+    let (rh, rw) = glimmer_target_size(img.width, img.height, max_pixels)?;
     let resized = crate::vision::preprocess::resize_rgb(&img.data, img.width, img.height, rw, rh);
     let frames: Vec<&[u8]> = vec![resized.as_slice(); TEMPORAL];
     Ok(glimmer_prepare(&frames, rw, rh, (img.width, img.height)))
@@ -773,7 +793,7 @@ mod tests {
         let ref_path = std::env::var("GAUDIUM_MG_VISION_REF").unwrap();
         let vision = GlimmerVision::load(Path::new(&model)).unwrap();
         let img = RgbImage::load_ppm(Path::new(&ppm)).unwrap();
-        let prepared = glimmer_prepare_image(&img).unwrap();
+        let prepared = glimmer_prepare_image(&img, u64::MAX).unwrap();
         let out = vision.encode(&prepared).unwrap();
         let ref_bytes = std::fs::read(ref_path).unwrap();
         let expected: Vec<f32> = ref_bytes
@@ -824,7 +844,7 @@ mod tests {
         let prefix = std::env::var("GAUDIUM_MG_STAGE_PREFIX").unwrap();
         let vision = GlimmerVision::load(Path::new(&model)).unwrap();
         let img = RgbImage::load_ppm(Path::new(&ppm)).unwrap();
-        let prepared = glimmer_prepare_image(&img).unwrap();
+        let prepared = glimmer_prepare_image(&img, u64::MAX).unwrap();
         let (gh, gw) = (prepared.grid_h, prepared.grid_w);
         let n = gh * gw;
         let rows: Vec<f32> = prepared.pixels.iter().map(|&b| bf16_to_f32(b)).collect();
@@ -894,11 +914,11 @@ mod tests {
 
     #[test]
     fn glimmer_resize_caps_at_4096_tokens() {
-        let (h, w) = glimmer_target_size(4000, 3000).unwrap();
+        let (h, w) = glimmer_target_size(4000, 3000, u64::MAX).unwrap();
         assert_eq!(h % 28, 0);
         assert_eq!(w % 28, 0);
         assert!((h / 28) * (w / 28) <= 4096);
-        let (h, w) = glimmer_target_size(448, 448).unwrap();
+        let (h, w) = glimmer_target_size(448, 448, u64::MAX).unwrap();
         assert_eq!((h, w), (448, 448));
     }
 }

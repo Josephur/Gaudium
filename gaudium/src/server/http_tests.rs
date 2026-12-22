@@ -3247,11 +3247,6 @@ fn media_requests_are_refused_with_the_reason() {
             "video 1: this is a video file, which the server does not decode",
         ),
         (
-            // 448 x 320 gives 140 tokens: more than the 100 this tower takes per request
-            format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, image_url(448, 320, 0)),
-            "need 140 image tokens; this server takes 100",
-        ),
-        (
             r#"{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}"#.to_string(),
             "audio input is not supported",
         ),
@@ -3283,6 +3278,52 @@ fn media_requests_are_refused_with_the_reason() {
     let (status, text) = text_only.post("/v1/chat/completions", &part(&img));
     assert_eq!(status, 400);
     assert!(text.contains("takes no images or videos"), "{text}");
+}
+
+/// An image too large for the server never blocks the conversation that holds it: it is resized,
+/// or left out with a note to the model and to the client, on this turn and on the next ones.
+#[test]
+fn an_oversized_image_does_not_block_the_conversation() {
+    // a tower of 256 patches and 100 image tokens per request
+    let h = vision_harness(256, 100);
+    let turn = |url: &str| {
+        format!(
+            r#"{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}},{{"type":"text","text":"look"}}]}}"#
+        )
+    };
+    let answer = r#"{"role":"assistant","content":"ok"}"#;
+    let ask = |msgs: &[String]| {
+        h.script("ok");
+        let (status, text) = h.post("/v1/chat/completions", &format!(r#"{{"messages":[{}]}}"#, msgs.join(",")));
+        assert_eq!(status, 200, "{text}");
+        text
+    };
+    // larger than the tower: resized, nothing left out
+    let big = turn(&image_url(1288, 728, 0));
+    let v = ask(std::slice::from_ref(&big));
+    assert!(ignored_of(&json::parse_json(&v).unwrap()).is_empty(), "{v}");
+    // the next image does not fit beside it: the older one is left out
+    let two = [big.clone(), answer.to_string(), turn(&image_url(900, 900, 1))];
+    let v = ask(&two);
+    let ig = ignored_of(&json::parse_json(&v).unwrap());
+    assert!(ig.len() == 1 && ig[0].starts_with("image 1 (left out: "), "{ig:?}");
+    // a canvas beyond the decode limit, alone and then with a plain turn after it
+    let mut huge = b"BM".to_vec();
+    huge.resize(14, 0);
+    huge[10] = 54;
+    huge.extend(40u32.to_le_bytes());
+    huge.extend(20_000i32.to_le_bytes());
+    huge.extend(20_000i32.to_le_bytes());
+    huge.extend(1u16.to_le_bytes());
+    huge.extend(24u16.to_le_bytes());
+    huge.resize(54, 0);
+    let huge = turn(&format!("data:image/bmp;base64,{}", crate::vision::media::base64_encode(&huge)));
+    let next = r#"{"role":"user","content":"continue"}"#.to_string();
+    for msgs in [vec![huge.clone()], vec![huge, answer.to_string(), next]] {
+        let v = ask(&msgs);
+        let ig = ignored_of(&json::parse_json(&v).unwrap());
+        assert!(ig.len() == 1 && ig[0].contains("larger than the limit"), "{ig:?}");
+    }
 }
 
 /// `/v1/messages`: image blocks of a user turn and of a tool result reach the tower.
@@ -3542,18 +3583,20 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         .unwrap();
     assert!(serve_h.host_vision);
     assert_eq!(serve_h.max_patches, 65_536);
-    // Tight host budget rejects an oversized image cleanly during request preparation (HTTP 400 path)
+    // A host budget too small for any image leaves the image out and says why
     cfg.vision_host_mb = 1;
     let serve_tight = vision_serve_of(&cfg, "host_cap", &dir, 262_144)
         .unwrap()
         .unwrap();
     assert_eq!(serve_tight.host_budget_bytes, 1 << 20);
-    let req_err = crate::vision::media::RequestMedia::prepare(
+    let left = crate::vision::media::RequestMedia::prepare(
         &[crate::vision::media::MediaRef::Image(image_url(32, 32, 0))],
         &serve_tight,
         true,
     )
-    .unwrap_err();
+    .unwrap();
+    assert_eq!(left.counts().inputs, 0);
+    let req_err = left.left_out().collect::<String>();
     assert!(
         req_err.contains("host vision budget") && req_err.contains("1.0 MiB"),
         "{req_err}"

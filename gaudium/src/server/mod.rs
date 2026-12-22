@@ -6208,6 +6208,12 @@ fn run_chat(
             return;
         }
     };
+    // an image that is too large is left out with a note to the model, not refused: a refusal
+    // would repeat on every later turn of the conversation
+    for l in media.iter().flat_map(RequestMedia::left_out) {
+        eprintln!("[server] {l}");
+        ignored.push(l.to_string());
+    }
     let req_max = val
         .get("max_tokens")
         .or_else(|| val.get("max_completion_tokens"))
@@ -7068,7 +7074,8 @@ fn run_prompt(
     // The engine takes the request: alone (the engine out of the slot for this request), or in
     // lanes of the model's lane session (its generations queued together). Every generation, and
     // a reply resumed after its thinking budget, gives the engine the same images.
-    let tower = media.map(|md| md.into_tower_inputs());
+    // (every part left out: a text request)
+    let tower = media.map(|md| md.into_tower_inputs()).filter(|t| !t.is_empty());
     let audio_clips = (!audio.is_empty()).then(|| audio.clone());
     let lane_training = dfusion.filter(|_| lane_mode && !spec_off)
         .and_then(|runtime| runtime.lane_capture(&prompt_ids, fusion_request));

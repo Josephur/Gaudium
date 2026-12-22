@@ -135,6 +135,22 @@ impl RgbImage {
     }
 }
 
+/// A thin strip's short side is raised to one factor, which can lift the area over the budget
+/// again: its long side then ends at the budget.
+// TODO(rusty-bends-overhaul): the area is <= max(max_pixels, factor^2), and a size already within
+// the budget is unchanged.
+fn bound_strip(h: f64, w: f64, f: f64, max_pixels: f64) -> (f64, f64) {
+    if h * w <= max_pixels {
+        return (h, w);
+    }
+    let long = |short: f64| f.max((max_pixels / short / f).floor() * f);
+    if h >= w {
+        (long(w), w)
+    } else {
+        (h, long(h))
+    }
+}
+
 /// Target `(height, width)` of an image: multiples of `factor`, pixel count within
 /// `[min_pixels, max_pixels]`. Rounding is half-to-even, as the reference processor's.
 pub fn smart_resize(
@@ -157,6 +173,7 @@ pub fn smart_resize(
         let beta = (h * w / max_pixels as f64).sqrt();
         h_bar = f.max((h / beta / f).floor() * f);
         w_bar = f.max((w / beta / f).floor() * f);
+        (h_bar, w_bar) = bound_strip(h_bar, w_bar, f, max_pixels as f64);
     } else if h_bar * w_bar < min_pixels as f64 {
         let beta = (min_pixels as f64 / (h * w)).sqrt();
         h_bar = (h * beta / f).ceil() * f;
@@ -198,6 +215,7 @@ pub fn smart_resize_video(
         let beta = (volume / max_pixels as f64).sqrt();
         h_bar = f.max((h / beta / f).floor() * f);
         w_bar = f.max((w / beta / f).floor() * f);
+        (h_bar, w_bar) = bound_strip(h_bar, w_bar, f, max_pixels as f64 / t_bar);
     } else if t_bar * h_bar * w_bar < min_pixels as f64 {
         let beta = (min_pixels as f64 / volume).sqrt();
         h_bar = (h * beta / f).ceil() * f;
@@ -483,7 +501,7 @@ pub fn image_target_size(
     vs: &VisionSpec,
 ) -> Result<(usize, usize), String> {
     if vs.processor == ImageProcessor::Glimmer {
-        return crate::engine::muse_glimmer::vision::glimmer_target_size(width, height);
+        return crate::engine::muse_glimmer::vision::glimmer_target_size(width, height, vs.max_pixels);
     }
     if vs.processor == ImageProcessor::Tiles {
         return crate::engine::inkling2::vision::padded_size(width, height, vs);
@@ -551,7 +569,7 @@ fn patch_rows_bf16(
 /// Full host pipeline: resize, normalise, patch rows in merge order, BF16.
 pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, String> {
     if vs.processor == ImageProcessor::Glimmer {
-        return crate::engine::muse_glimmer::vision::glimmer_prepare_image(img);
+        return crate::engine::muse_glimmer::vision::glimmer_prepare_image(img, vs.max_pixels);
     }
     if vs.processor == ImageProcessor::Tiles {
         return crate::engine::inkling2::vision::prepare_tiles(img, vs);
@@ -575,7 +593,7 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
 /// `pixel_values`. Used to check the pipeline against stored reference dumps.
 pub fn patch_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, Vec<f32>), String> {
     if vs.processor == ImageProcessor::Glimmer {
-        let (rh, rw) = crate::engine::muse_glimmer::vision::glimmer_target_size(img.width, img.height)?;
+        let (rh, rw) = image_target_size(img.width, img.height, vs)?;
         let resized = resize_rgb(&img.data, img.width, img.height, rw, rh);
         let frames = vec![resized.as_slice(); vs.temporal as usize];
         return Ok((
