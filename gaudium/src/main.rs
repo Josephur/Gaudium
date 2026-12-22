@@ -2326,6 +2326,7 @@ fn check_direct_options(
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if verify => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--fp8-act" | "--fp8-cache" if verify => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -2365,11 +2366,12 @@ fn check_direct_options(
     if !temperature.is_finite()
         || temperature < 0.0
         || (!direct && !resume && !steps && temperature != 0.0)
-        || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+        || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+            || (verify && matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8)))
         || (ctx != KV_CHUNK && !(verify && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16, context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (FP8 with block verification), context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())
@@ -6866,7 +6868,7 @@ mod tests {
     fn q4_direct_requires_the_qualified_text_path() {
         use super::{
             check_direct_options as check,
-            WeightPrecision::{Bf16, Fp8},
+            WeightPrecision::{self, Bf16, Fp8},
         };
         assert!(check(
             &[
@@ -6898,6 +6900,14 @@ mod tests {
         let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
         assert!(check(&verify, 0., Bf16, 4096).is_ok());
         assert!(check(&verify, 0.25, Bf16, 4096).is_ok());
+        // Converted FP8 runs only on the block verifier.
+        let mut fp8 = verify.to_vec();
+        fp8.extend(["--fp8-act", "--fp8-cache"]);
+        for p in [Fp8, WeightPrecision::HybridMoeFp8] {
+            assert!(check(&fp8, 0., p, 8192).is_ok());
+            assert!(check(&[direct], 0., p, 4096).is_err());
+        }
+        assert!(check(&[direct, "--fp8-act"], 0., Bf16, 4096).is_err());
         for flag in ["--sampling", "--top-p", "--top-k", "--min-p"] {
             let mut sampled = verify.to_vec();
             sampled.push(flag);

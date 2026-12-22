@@ -186,7 +186,7 @@ pub(super) fn run(
         setup.report.log_plan();
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, load.vision, &load.kernels)?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels)?;
         owner.verify()?;
         taps = load
             .taps

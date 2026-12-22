@@ -152,6 +152,31 @@ struct Load {
     verbose: bool,
     profile: Vec<ProfileWindow>,
     options: super::Options,
+    fp8: super::weights::packed::Fp8Source,
+}
+
+/// Resolve the requested weight formats before the card opens. FP8 codes
+/// come from the shared converter and run on the block verifier only.
+// TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
+// never a native FP8 checkpoint, and FP8 never reaches the resident step.
+fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::weights::packed::Fp8Source> {
+    if spec.fp8_quantized {
+        return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
+    }
+    if matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+        return Ok(Default::default());
+    }
+    if cfg.spec.is_none() {
+        return Err("Direct Qwen4 FP8 weights run on the block verifier; load a drafter".into());
+    }
+    let act = super::super::resolve_q4_precision(cfg, spec)?;
+    if spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
+        return Err("Direct Qwen4 keeps a BF16 prediction head".into());
+    }
+    if spec.fp8_weights && act.is_empty() {
+        return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
+    }
+    Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
 }
 
 struct Engine {
@@ -250,12 +275,12 @@ pub(super) fn load_with_transport(
         || !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
-        || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
     {
-        return Err("--q4-direct needs BF16 and one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
+        return Err("--q4-direct needs one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
+    let fp8 = direct_precision(cfg, &mut spec).map_err(|e| e.to_string())?;
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
     let draft = speculative::validate(
@@ -294,6 +319,7 @@ pub(super) fn load_with_transport(
         save: cfg.q4_save_prefill.clone(),
         profile: cfg.step.profile.clone(),
         options,
+        fp8,
     };
     let config = spec.clone();
     let worker = thread::Builder::new()
@@ -1183,4 +1209,50 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     .is_err());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
+}
+
+#[cfg(test)]
+#[test]
+fn fp8_formats_resolve_before_the_card() {
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    let dir = std::env::temp_dir().join(format!("gaudium_q4_direct_fp8_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let act = dir.join("act.txt");
+    let mut txt = String::new();
+    for l in 0..40 {
+        for s in ["h", "core", "h2", "ms", "me"] {
+            txt.push_str(&format!("L{l}_{s} 2 30.0 1.0\n"));
+        }
+    }
+    std::fs::write(&act, txt).unwrap();
+    let mut cfg = EngineConfig::new(dir.clone(), dir.clone());
+    cfg.fp8_act = Some(act);
+    let base = crate::engine::qwen4::tests::spec_35b();
+    let run = |cfg: &EngineConfig, spec: &ModelSpec| {
+        let mut spec = spec.clone();
+        direct_precision(cfg, &mut spec).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
+    };
+    // BF16 needs no table and changes nothing.
+    let (src, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(src.act.is_empty() && !dense && !experts);
+    // FP8 needs the block verifier.
+    cfg.precision = WeightPrecision::Fp8;
+    assert!(run(&cfg, &base).is_err());
+    cfg.spec = Some(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: dir.clone() },
+        draft_k: vec![15],
+    });
+    let (src, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(dense && experts && src.act.len() == 200);
+    cfg.precision = WeightPrecision::HybridMoeFp8;
+    let (_, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(!dense && experts);
+    // Native FP8 checkpoints and an FP8 head fail.
+    let mut native = base.clone();
+    native.fp8_quantized = true;
+    assert!(run(&cfg, &native).is_err());
+    cfg.precision = WeightPrecision::Fp8;
+    cfg.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
+    assert!(run(&cfg, &base).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

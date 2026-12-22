@@ -236,6 +236,10 @@ impl TwoSlotPlans {
     // TODO(rusty-bends-overhaul): prove `verify` and `single` own identical persistent
     // regions and weight catalogs, and that total HBM plus reserve stays within `HBM_LIMIT_BYTES`.
     pub fn build_with_taps(spec: &ModelSpec, capture_taps: bool) -> Result<Self> {
+        // The paired steps have BF16 programs only so far.
+        if spec.fp8_weights || spec.fp8_moe_experts || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
+            return Err("two-lane Direct Qwen4 runs BF16 weights only".into());
+        }
         let verify = RowsPlan::build_two_slot_replay(spec, VERIFY_ROWS)?;
         let single = RowsPlan::build_two_slot_replay(spec, TAIL_ROWS)?;
         if verify.layout != single.layout {

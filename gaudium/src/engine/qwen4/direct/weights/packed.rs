@@ -3,6 +3,7 @@
 //! exact row pitch their consumers read, without overlapping N strips.
 use super::super::planner::{RowsBindings, RowsPlan};
 use super::*;
+use crate::engine::direct_fp8::{self, Derived};
 use std::collections::BTreeSet;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -10,25 +11,39 @@ pub(in super::super) struct Matrix {
     pub k: usize,
     pub n: usize,
     pub count: usize,
+    /// Bytes per element: 2 for a BF16 Kn matrix, 1 for FP8 Nk codes.
+    pub code: usize,
 }
 impl Matrix {
     fn bytes(self) -> Option<usize> {
         self.k
             .checked_mul(self.n)?
-            .checked_mul(2)?
+            .checked_mul(self.code)?
             .checked_mul(self.count)
     }
+    const fn fp8(self) -> bool {
+        self.code == 1
+    }
+}
+
+/// What a converted FP8 load reads besides the checkpoint: the activation
+/// scale table and the shared converter cache. Empty for a BF16 load.
+#[derive(Clone, Debug, Default)]
+pub(in crate::engine::qwen4) struct Fp8Source {
+    pub act: BTreeMap<String, crate::fp8::ActScale>,
+    pub cache: Option<std::path::PathBuf>,
 }
 
 // TODO(rusty-bends-overhaul): each logical projection consumes one complete
 // contiguous Kn bank with the same extent for every target width.
 pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>> {
     let mut map = BTreeMap::new();
-    let mut add = |name: &str, k: u64, n: u64, count: usize| -> Result<()> {
+    let mut add = |name: &str, k: u64, n: u64, count: usize, code: usize| -> Result<()> {
         let matrix = Matrix {
             k: usize::try_from(k)?,
             n: usize::try_from(n)?,
             count,
+            code,
         };
         if map.insert(name.to_string(), matrix).is_some() {
             return Err(format!("duplicate weight use {name}").into());
@@ -41,15 +56,17 @@ pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>
             if (d.shape.k, d.shape.n) != (8192, 260) || !prefix.ends_with("_ahc") {
                 return Err("unknown HC packing".into());
             }
-            add(&format!("{prefix}_W_dn"), 8192, 256, 1)?;
-            add(&format!("{prefix}_W_inj"), 8192, 4, 1)?;
+            add(&format!("{prefix}_W_dn"), 8192, 256, 1, 2)?;
+            add(&format!("{prefix}_W_inj"), 8192, 4, 1, 2)?;
         } else {
-            add(name, d.shape.k, d.shape.n, 1)?;
+            let code = if d.shape.operands == "bf16" { 2 } else { 1 };
+            add(name, d.shape.k, d.shape.n, 1, code)?;
         }
     }
+    let code = if p.layout.fp8_experts() { 1 } else { 2 };
     for l in 0..40 {
-        add(&format!("L{l}_EW12"), 2048, 1024, 256)?;
-        add(&format!("L{l}_EW3"), 512, 2048, 256)?;
+        add(&format!("L{l}_EW12"), 2048, 1024, 256, code)?;
+        add(&format!("L{l}_EW3"), 512, 2048, 256, code)?;
     }
     let all: BTreeMap<_, _> = p.layout.weights_iter().collect();
     for (n, m) in &map {
@@ -76,7 +93,7 @@ fn stripes(
 ) -> Result<()> {
     if k == 0
         || n == 0
-        || (Matrix { k, n, count: 1 }).bytes() != Some(src.len())
+        || (Matrix { k, n, count: 1, code: 2 }).bytes() != Some(src.len())
         || tmp.len() < n * 2
     {
         return Err("invalid packed matrix size".into());
@@ -127,19 +144,65 @@ pub(in super::super) fn upload(
     lease: &Lease,
     live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
+    upload_with(plan, b, store, spec, &Fp8Source::default(), session, hbm, lease, live)
+}
+
+// TODO(rusty-bends-overhaul): every derived constant comes from the scale
+// tensors its node names, and its bytes equal its planned bank.
+/// The derived FP8 constants of a plan, keyed by their Direct names.
+fn derived(p: &RowsPlan) -> Result<BTreeMap<String, Derived>> {
+    let mut out = BTreeMap::new();
+    for n in p.graph.node_io_views() {
+        if let Some((name, _, d)) = Derived::of_node(&n)? {
+            if out.insert(name.clone(), d.clone()).is_some_and(|old| old != d) {
+                return Err(format!("different scale sources for {name}").into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Upload a plan's model bytes. A converted FP8 plan reads its codes and
+/// scales from the shared converter and derives the Direct scale vectors.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn upload_with(
+    plan: &RowsPlan,
+    b: &RowsBindings<'_>,
+    store: &SafetensorsStore,
+    spec: &ModelSpec,
+    fp8: &Fp8Source,
+    session: &mut DagSession,
+    hbm: ResidentBuffer,
+    lease: &Lease,
+    live: &crate::live_report::LiveReporter,
+) -> Result<()> {
     lease.verify()?;
     check_store(store, spec)?;
+    let converted = spec.fp8_weights || spec.fp8_moe_experts;
+    if converted && fp8.act.is_empty() && spec.fp8_weights {
+        return Err("FP8 Direct weights need the activation scale table".into());
+    }
     let mut progress = live.weight_upload();
     let mut matrices = catalog(plan)?;
+    let constants = derived(plan)?;
     let mut experts = BTreeMap::new();
     for (name, m) in &matrices {
-        if m.count == 256 {
+        if m.count == 256 && !m.fp8() {
             experts.insert(name.clone(), expert_bank(store, spec, name)?);
         }
     }
-    let ext = ExtPacker::new(store, spec, Default::default(), None);
+    let ext = ExtPacker::new(store, spec, fp8.act.clone(), fp8.cache.clone());
     let mut packer = Qwen4Packer::new(store, spec);
     packer.base.ext = Some(&ext);
+    let mut scales = BTreeMap::new();
+    for d in constants.values() {
+        for src in d.sources() {
+            if !scales.contains_key(src) {
+                let data = packer.pack_weight(src)?;
+                scales.insert(src.to_owned(), direct_fp8::scales(&data).map_err(|e| format!("{src}: {e}"))?);
+            }
+        }
+    }
     let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
     let mut tmp = vec![0u8; CHUNK];
     let mut names: Vec<_> = plan.layout.weights_iter().map(|p| p.0).collect();
@@ -169,17 +232,22 @@ pub(in super::super) fn upload(
             }
             "rope_c" => Cow::Borrowed(&cos),
             "rope_s" => Cow::Borrowed(&sin),
-            _ if m.is_some_and(|m| m.count == 256) => {
+            _ if m.is_some_and(|m| m.count == 256 && !m.fp8()) => {
                 Cow::Borrowed(experts.remove(name).ok_or("missing expert bank")?)
             }
-            _ => packer.pack_weight(name)?,
+            _ => match constants.get(name) {
+                Some(d) => Cow::Owned(d.bytes(|k| {
+                    scales.get(k).map(Vec::as_slice).ok_or_else(|| format!("missing scale {k}"))
+                })?),
+                None => packer.pack_weight(name)?,
+            },
         };
         if data.len() as u64 != bank.bytes() {
             return Err(
                 format!("incorrect {name} length {} vs {}", data.len(), bank.bytes()).into(),
             );
         }
-        let mapped = matches!(name, "W_lm" | "embed_table") || m.is_some_and(|m| m.count == 256);
+        let mapped = matches!(name, "W_lm" | "embed_table") || m.is_some_and(|m| m.count == 256 && !m.fp8());
         if mapped {
             if !matches!(data, Cow::Borrowed(_)) {
                 return Err(format!("expected mapped {name}").into());
@@ -193,7 +261,7 @@ pub(in super::super) fn upload(
                 return Err("invalid transfer coverage".into());
             }
             cursor += piece.len();
-            if m.is_some() || name == "embed_table" {
+            if m.is_some_and(|m| !m.fp8()) || name == "embed_table" {
                 super::super::finite(&[piece]).map_err(|e| format!("{name}: {e}"))?;
             }
             let off = part.address() - hbm.address();
@@ -213,7 +281,8 @@ pub(in super::super) fn upload(
             }
             Ok(())
         };
-        if let Some(m) = m {
+        // FP8 codes are already in their Nk device rows.
+        if let Some(m) = m.filter(|m| !m.fp8()) {
             let size = data.len() / m.count;
             for (i, source) in data.chunks_exact(size).enumerate() {
                 stripes(source, &mut tmp, m.k, m.n, |pos, bytes| {

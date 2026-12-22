@@ -533,7 +533,10 @@ impl Setup {
         use crate::verified::HbmCat::*;
         // A long session never launches wide prefill. Its K/V gathers need
         // only as many rows as the largest verification step.
-        let widest = if max_ctx == super::super::super::KV_CHUNK { super::super::planner::RING } else { 8 };
+        // FP8 routed experts have row-pass programs only so far, so FP8 reads
+        // its prompt in 8-row steps.
+        let fp8 = spec.fp8_weights || spec.fp8_moe_experts;
+        let widest = if max_ctx == super::super::super::KV_CHUNK && !fp8 { super::super::planner::RING } else { 8 };
         let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
         let plans = WIDTHS
             .into_iter()
@@ -658,6 +661,7 @@ impl Setup {
         ple: &'a HostPle,
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
+        fp8: &packed::Fp8Source,
         vision: Option<(crate::vision::VisionSpec, Site)>,
         kernels: &Path,
     ) -> Result<Resident<'a, 'b>> {
@@ -737,11 +741,12 @@ impl Setup {
             ),
         };
         session.verify()?;
-        packed::upload(
+        packed::upload_with(
             &self.plans[0],
             &session.pairs[0].bindings,
             store,
             spec,
+            fp8,
             session.s,
             buf.model,
             lease,
