@@ -346,6 +346,63 @@ pub(crate) fn read_i32_scalar(
     Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+/// Applies a final-logit soft cap `cap * tanh(x / cap)` in f32 to a row of BF16 bit patterns, as
+/// the reference does, rounding back to BF16 (`cap <= 0`: none).
+pub(crate) fn softcap_bf16(words: &mut [u16], cap: f32) {
+    if cap > 0.0 {
+        for bits in words {
+            let x = crate::fp8::bf16_to_f32(*bits);
+            *bits = crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap);
+        }
+    }
+}
+
+/// The log-probability entry of `token` from one raw logits row (little-endian BF16) under the
+/// request's sampler: the row is soft-capped first when the card wrote it before the cap
+/// (`cap > 0`), so the numbers describe the distribution the token was picked from.
+pub(crate) fn capped_row_logprob(
+    raw: &[u8],
+    cap: f32,
+    dev: &DevSampleParams,
+    token: i32,
+    top: u64,
+) -> crate::logprobs::TokenLogprob {
+    let mut words: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    softcap_bf16(&mut words, cap);
+    crate::logprobs::row_logprobs_u16(&words, dev, token, top)
+}
+
+/// Logprobs for an engine whose plain `K = 0` loop synchronises after every launch (Gemma 4,
+/// Inkling 2): reads the `vocab`-wide row at `logits_hbm` now and hands `token`'s entry to the
+/// request's tap. Nothing is read when the request does not ask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_synced_logprob(
+    dev: &HpuDevice,
+    stage: &mut PinnedBuf,
+    tap: Option<&crate::logprobs::LogprobTap>,
+    logits_hbm: u64,
+    vocab: u64,
+    cap: f32,
+    sp: &DevSampleParams,
+    token: i32,
+) -> Result<(), String> {
+    let Some(tap) = tap else {
+        return Ok(());
+    };
+    let bytes = vocab as usize * 2;
+    // TODO(rusty-bends-overhaul): the row copy never runs past the end of the staging buffer
+    if bytes > stage.as_slice().len() {
+        return Err(format!(
+            "logprob readout: a {bytes}-byte row does not fit the {}-byte staging buffer",
+            stage.as_slice().len()
+        ));
+    }
+    dev.copy_d2h_pinned_sync(logits_hbm, stage, bytes)
+        .map_err(|e| format!("read the logprob row D2H: {e}"))?;
+    tap.push(capped_row_logprob(&stage.as_slice()[..bytes], cap, sp, token, tap.top));
+    Ok(())
+}
+
 /// Uploads a sampled request's on-card sampler parameters (to `[samp_f, samp_i, samp_pos0]` at
 /// `addrs`) and its starting sequence position (`prompt_len - 1`) before prefill starts.
 pub(crate) fn upload_sampler_params(
@@ -507,6 +564,31 @@ pub(crate) use lane_run_common;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logprobs of a soft-capped engine (Inkling 2) come from the capped row, the one the host
+    /// sampler draws from; an uncapped one (Gemma 4 caps on the card) reads the row as it is.
+    #[test]
+    fn a_logprob_row_is_soft_capped_as_the_sampler_caps_it() {
+        let vals = [100.0f32, 40.0, 0.0, -100.0];
+        let raw: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| crate::fp8::f32_to_bf16_rne(v).to_le_bytes())
+            .collect();
+        let dev = crate::sampler::SampleParams::default().to_dev(vals.len() as u64);
+        let mut capped: Vec<u16> = vals.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect();
+        softcap_bf16(&mut capped, 30.0);
+        assert!(capped.iter().all(|&b| crate::fp8::bf16_to_f32(b).abs() <= 30.0));
+        let want = crate::logprobs::row_logprobs_u16(&capped, &dev, 1, 2);
+        let got = capped_row_logprob(&raw, 30.0, &dev, 1, 2);
+        assert_eq!(got.logprob, want.logprob);
+        assert_eq!(got.top.len(), 2);
+        // without the cap token 1 is 60 nats below the top; with it, a few nats
+        let raw_lp = capped_row_logprob(&raw, 0.0, &dev, 1, 2).logprob;
+        assert!(raw_lp < -50.0 && got.logprob > -10.0, "{raw_lp} {}", got.logprob);
+        let mut same = capped.clone();
+        softcap_bf16(&mut same, 0.0);
+        assert_eq!(same, capped);
+    }
 
     #[test]
     fn greedy_step_ahead_gate_follows_the_verified_laws() {

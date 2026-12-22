@@ -4833,12 +4833,7 @@ impl Inkling2Engine {
         {
             return Err(msg);
         }
-        if cap > 0.0 {
-            for bits in &mut bf16 {
-                let x = crate::fp8::bf16_to_f32(*bits);
-                *bits = crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap);
-            }
-        }
+        graph_shared::softcap_bf16(&mut bf16, cap);
         let dev_sp = self.dev_sample_params(params);
         Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
     }
@@ -4957,6 +4952,22 @@ impl Inkling2Engine {
         } else {
             Ok(tok)
         }
+    }
+
+    /// Logprobs: `token`'s entry from the row at `logits_hbm` (synchronised), soft-capped as the
+    /// host sampler caps it, to the request's tap (nothing when it does not ask).
+    fn push_logprob(&mut self, logits_hbm: u64, params: &GenParams, token: i32) -> Result<(), String> {
+        let sp = self.dev_sample_params(params);
+        graph_shared::push_synced_logprob(
+            &self.dev,
+            &mut self.stage_io,
+            params.logprobs.as_ref(),
+            logits_hbm,
+            self.dims.vocab_out,
+            self.dims.logit_softcap,
+            &sp,
+            token,
+        )
     }
 
     /// Reads back the raw logits of the first `rows` rows of the last step pass.
@@ -5673,6 +5684,12 @@ impl Inkling2Engine {
                     &mut nll_count,
                 )?;
             }
+            let first_logits_hbm = if self.step_prefill {
+                self.step_act_addr["logits"].0
+            } else {
+                self.pf_scratch["logits"]
+            };
+            self.push_logprob(first_logits_hbm, params, first_tok)?;
             budget.record_emitted(1);
             generated.push(first_tok);
             self.live.first_token(Some(ttft_ms), 1);
@@ -5690,6 +5707,8 @@ impl Inkling2Engine {
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
         if crate::verified::ik_decode_runs_drafter(self.draft.is_some(), params.non_speculative)
             && params.force_tokens.is_none()
+            // logprobs: read in the plain loop, which synchronises on every row
+            && params.logprobs.is_none()
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()
             && !stopped_by_eos
@@ -5757,7 +5776,7 @@ impl Inkling2Engine {
                 sampled,
                 self.samp_ready,
                 params.force_tokens.is_some(),
-                params.k0_plain,
+                params.k0_plain || params.logprobs.is_some(),
                 self.verify_check > 0 || params.sample_check,
             );
         if ahead {
@@ -5843,6 +5862,7 @@ impl Inkling2Engine {
             // step taps: this step's row, with the token the next step reads (a forced one under
             // teacher forcing)
             insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[cur_tok], &[next_tok])?;
+            self.push_logprob(self.step_act_addr["logits"].0, params, next_tok)?;
             decode_steps += 1;
             budget.record_emitted(1);
             generated.push(next_tok);
