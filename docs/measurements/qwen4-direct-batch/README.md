@@ -41,11 +41,13 @@ A wide prompt also has to fit the runtime's completion window. Memory
 alone admitted a 64-row panel at the native context, but its single
 indexer product needed 256 descriptor tiles. Preparation failed before
 generation. With the standard BF16 descriptor geometry, the product
-plus its outgoing signal must stay below 128 increments. The planner now
-screens this before allocation. On 4,096-token context boundaries, 64
+plus its outgoing signal must stay below 128 increments. The planner
+screens this before allocation. With one product per layer and a
+4,096-token context granularity, 64
 rows fit through 507,904 positions, and 32 rows through 1,032,192.
-Eight rows fit this check at 1,048,576 positions. The memory check
-still applies independently.
+Eight rows fit this check at 1,048,576 positions. The striped
+indexer described below also admits larger steps at this capacity.
+The memory check still applies independently.
 
 Every width must have the same persistent layout and packed weight
 catalog. The peak workspace is the maximum across widths. The grouped
@@ -299,3 +301,52 @@ A separate forced-input check at 36,864 positions reproduced every
 BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
 Perplexity ratio was 1, KL and mean negative log likelihood change
 were zero. The check uses a short input in a larger allocation.
+
+## Long single-lane prompts with the standard SDK
+
+When a replay step would exceed the completion window, split the
+indexer into row panels of whole 16-position groups (64 query rows
+each), with at most 64 descriptor tiles per panel. Each panel reads
+the same block keys and stores a distinct range of the FP32 result. Each product reduces all 128 channels. At 1,048,576
+positions each of the four products in a 64-token step takes 64 tiles.
+The runtime can place each product in its own completion window. Four
+synchronous sections bound the live scratch space. This applies to the
+standalone single-lane batch owner. The serving and drafter programs
+keep their existing layouts.
+
+### HL-225 measurements
+
+These Qwen4-35B-A3B Direct runs reserved 1,048,576 positions. Both used
+BF16 weights, head and KV with FP32 recurrent state. They decoded
+greedily with one emitted token per step and allowed 32 reply tokens.
+The eight-row control used ordered scratch reuse in the SDK. The
+64-row experiment used the published SDK and section-local storage.
+This compares complete configurations. It cannot isolate the cost of
+a single matrix operation.
+
+| Input | Rows | First token (s) | Input tok/s | Decode ms/step | Decode tok/s | Output tok/s including prefill | Peak host RSS (KiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 8 | 16.925 | 483.8 | 12.94 | 77.25 | 0.470 | 2,316,896 |
+| 8,192 | 64 | 8.774 | 934.6 | 19.00 | 52.62 | 0.899 | 2,438,360 |
+| 1,048,544 | 8 | 2,755.321 | 380.6 | 27.44 | 36.44 | 0.0022 | 2,319,456 |
+| 1,048,544 | 64 | 1,389.110 | 754.8 | 30.64 | 32.64 | 0.0043 | 2,442,668 |
+
+First-token time is the median across three fresh requests at 8,192
+and a single request at full length. Throughput uses the summed request
+times, excluding model load. All 24 output IDs and stop flags matched
+at 8,192, with correct retrieval at all three depths. The full-length
+request placed the key at position 104,811. Both runs returned the
+exact key and stopped after the same six IDs. This is one depth.
+Five subsequent decode steps are too few to estimate sustained decode.
+
+The 64-row plan used 92.55 GiB against 90.94 GiB for the control.
+Weights, KV and state accounted for 66.27, 23.12 and 0.86 GiB in both.
+Scratch rose from 357.7 to 2,283.7 MiB. The two state parities of the
+three programs left 807 command pages before reset preparation.
+Physical HBM transactions were unavailable. The device tests preceded
+the restriction of striped products to the standalone replay layout.
+Host tests check each stripe, address, state parity and section boundary.
+The landed version builds the stripes with the shared row-panel
+splitter that other long indexer products use. At 1,048,576 positions
+it yields the same four 64-row products and four drained sections as
+the measured build. It has not been repeated on the card since.

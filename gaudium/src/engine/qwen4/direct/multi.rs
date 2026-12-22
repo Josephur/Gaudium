@@ -716,13 +716,15 @@ impl Sequence {
         }
         let mut splits: Vec<(usize, usize)> = Vec::new();
         let split_batch = plan.batched && n > 2048;
-        if split_batch || plan.rows == 64 || plan.prompt_only {
-            let target_parts = if plan.prompt_only {
-                // T = 128: 4 ten-layer sections (~2,385 nodes, 131 runs, 3 table pages/section).
+        let drained = plan.drained_sections();
+        if split_batch || plan.rows == 64 || drained.is_some() {
+            let target_parts = if let Some(parts) = drained {
+                // T = 128 and striped replay: 4 ten-layer sections (~2,385 nodes,
+                // 131 runs, 3 table pages/section).
                 // T = 256: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping
                 // every section well below MAX_WINDOWED_NODES = 4096 and live gather scratch
                 // bounded to one attention layer).
-                super::planner::prompt_sections(plan.rows)
+                parts
             } else if split_batch {
                 (n / 1500).max(2)
             } else {
@@ -753,12 +755,12 @@ impl Sequence {
             }
             // TODO(rusty-bends-overhaul): layer-local scratch may be reused
             // beyond this interval only after all operations here have drained.
-            if plan.prompt_only
+            if drained.is_some()
                 && self.labels[start..end].iter().any(|label| {
                     split_layer(label).is_some_and(|(l, _)| !(prev_l..end_l).contains(&l))
                 })
             {
-                return Err("wide prompt operation outside its layer section".into());
+                return Err("drained step operation outside its layer section".into());
             }
             let ops = &self.ops[start..end];
             let mut routed = 0;
@@ -883,6 +885,71 @@ fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_replay_stripes_whole_rows_and_drains_between_sections() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        // Below the completion window a replay step keeps one product and no drains.
+        let fits = RowsPlan::build_replay_ctx(&spec, 64, 507_904).unwrap();
+        assert!(!fits.striped_indexer && fits.drained_sections().is_none());
+        for (rows, ctx) in [(64, 512_000), (32, 1_036_288), (64, 1_048_576)] {
+            let p = RowsPlan::build_replay_ctx(&spec, rows, ctx).unwrap();
+            assert!(p.striped_indexer && !p.batched && !p.prompt_only);
+            assert_eq!(p.drained_sections(), Some(super::super::planner::PROMPT_SECTIONS));
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 93 << 30).unwrap();
+            let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
+            let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
+            let id_lines = arena.persistent(line_bytes(rows), CACHE_LINE).unwrap();
+            let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
+            for odd in [false, true] {
+                let b = p.bind(model, scratch).unwrap();
+                let index = "L3_qsa_dot";
+                let [a, k, c] = &p.attention[index].operands;
+                let [a, k, c] = [a, k, c].map(|name| b.tensor(name, false).unwrap());
+                let products = b.attention(index).unwrap();
+                assert!(products.len() > 1);
+                // Each row panel reads all keys, fits one completion window and
+                // writes the next disjoint range of A and C.
+                let mut at = [a.address(), c.address()];
+                let mut tiles = 0;
+                for g in &products {
+                    let [m, kk, n] = g.dimensions().map(u64::from);
+                    assert_eq!((kk, n), (128, ctx / 4));
+                    assert!(m.is_multiple_of(64) && g.tile_count() + 1 < 128);
+                    assert_eq!(
+                        g.matrix_spans(),
+                        [(at[0], m * kk * 2), (k.address(), k.bytes()), (at[1], m * n * 4)]
+                    );
+                    at = [at[0] + m * kk * 2, at[1] + m * n * 4];
+                    tiles += u64::from(g.tile_count());
+                }
+                assert_eq!(at, [a.address() + a.bytes(), c.address() + c.bytes()]);
+                assert_eq!(tiles, (4 * rows / 64) * ctx.div_ceil(16_384));
+                let bound = Bound { p: &p, b, odd, id_lines, prefill_commit: false };
+                let mut seq = bound.lower(storage).unwrap();
+                let sections = seq.sections(&p).unwrap();
+                assert_eq!(sections.len(), super::super::planner::PROMPT_SECTIONS);
+                for part in sections {
+                    assert!(part.ops.iter().all(|op| !matches!(op,
+                        Work::Matrix(Operation::Fp32(g)) if g.tile_count() + 1 >= 128)));
+                }
+                let i = seq.labels.iter().position(|x| x.starts_with("L0_")).unwrap();
+                seq.labels[i] = "L39_out_of_section".into();
+                assert!(seq.sections(&p).is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn authenticate_striped_replay() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
+        for rows in [32, 64] {
+            let p = RowsPlan::build_replay_ctx(&spec, rows, 1_048_576).unwrap();
+            proof(&p, std::path::Path::new(&dir), false).unwrap();
+        }
+    }
+
     #[test]
     fn long_prompt_and_one_row_decode_share_all_persistent_views() {
         let spec = crate::engine::qwen4::tests::spec_35b();

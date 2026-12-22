@@ -108,6 +108,10 @@ pub struct RowsPlan {
     /// `cs_out`/`ps_out` written directly into slot 0 of the opposite parity,
     /// keeping `RING = 64` and `Layout` unchanged).
     pub(in super::super) prompt_only: bool,
+    /// A standalone single-lane replay step whose whole indexer product would
+    /// exceed one completion window. Its products bind as row panels, and its
+    /// scratch is reused only across drained layer sections.
+    pub(in super::super) striped_indexer: bool,
     pub(in super::super) graph: GraphBuilder,
     activations: BTreeMap<String, Region>,
     sizes: BTreeMap<String, u64>,
@@ -322,6 +326,20 @@ fn classify_slot_step(name: &str) -> (BufKind, String) {
 }
 
 impl RowsPlan {
+    /// Layer sections drained one at a time because their scratch is reused
+    /// across sections, or `None` when every buffer lives for the whole step.
+    // TODO(rusty-bends-overhaul): a plan placed with prompt_lifetimes(n) is
+    // lowered into exactly n synchronous sections of whole layers.
+    pub(in crate::engine::qwen4::direct) fn drained_sections(&self) -> Option<usize> {
+        if self.prompt_only {
+            Some(prompt_sections(self.rows))
+        } else if self.striped_indexer {
+            Some(PROMPT_SECTIONS)
+        } else {
+            None
+        }
+    }
+
     /// Plan the target rows of one step. The widths share every model region.
     // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
@@ -433,6 +451,7 @@ impl RowsPlan {
             max_ctx,
             batched: false,
             prompt_only: true,
+            striped_indexer: false,
             activations,
             sizes: BTreeMap::new(),
             plain: base.plain,
@@ -624,6 +643,10 @@ impl RowsPlan {
         if direct_prompt && rows >= 32 {
             grouped_workspace(&mut kept, rows)?;
         }
+        let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
+        if striped_indexer {
+            prompt_lifetimes(&nodes, &mut kept, PROMPT_SECTIONS)?;
+        }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {
@@ -661,6 +684,7 @@ impl RowsPlan {
             max_ctx,
             batched: false,
             prompt_only: false,
+            striped_indexer,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -870,6 +894,7 @@ impl RowsPlan {
             max_ctx,
             batched: true,
             prompt_only: false,
+            striped_indexer: false,
             activations,
             sizes,
             plain: BTreeMap::new(),

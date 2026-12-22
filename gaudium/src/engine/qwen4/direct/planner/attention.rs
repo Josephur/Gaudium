@@ -10,6 +10,19 @@ pub struct Attention {
     pub(in super::super) dims: [Vec<u64>; 3],
 }
 
+// One FP32 indexer product has four rows per input and one column
+// per four context positions. The standard packed BF16 descriptor spans
+// 64 rows by 4096 columns. See the SDK's tile_shape and Partition::fits_work.
+// TODO(rusty-bends-overhaul): the product and one outgoing signal must
+// fit strictly below the 128-increment completion depth in a single window.
+pub(in super::super) fn indexer_fits(rows: u64, ctx: u64) -> bool {
+    let m = rows.div_ceil(16);
+    let n = ctx.div_ceil(16_384);
+    m.checked_mul(n)
+        .and_then(|work| work.checked_add(1))
+        .is_some_and(|total| total < 128)
+}
+
 impl Attention {
     pub(super) fn from_graph(node: &NodeIoView<'_>, shape: &Shape) -> Result<Option<Self>> {
         Self::from_graph_rows(node, shape, 1)
