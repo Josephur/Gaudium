@@ -331,3 +331,27 @@ mod tests {
         assert!(admit(&[248320], &params, 3).is_err());
     }
 }
+
+/// Off-card: the block verifier of every target format plans, proves and
+/// authenticates its libraries on the real checkpoint, drafter and objects.
+#[cfg(test)]
+#[test]
+#[ignore = "needs GAUDIUM_Q4_MODEL, GAUDIUM_Q4_DRAFTER and GAUDIUM_KERNELS"]
+fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
+    let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
+    let (model, drafter, kernels) = (var("GAUDIUM_Q4_MODEL")?, var("GAUDIUM_Q4_DRAFTER")?, var("GAUDIUM_KERNELS")?);
+    let base = crate::engine::model_spec(&model)?;
+    for (label, dense, experts) in [("bf16", false, false), ("fp8", true, true), ("hybrid", false, true)] {
+        let mut spec = base.clone();
+        spec.moe_routed = true;
+        spec.fp8_weights = dense;
+        spec.fp8_moe_experts = experts;
+        for ctx in [4096, 8192, 262_144, 1_048_576] {
+            let setup = Setup::build(&spec, &kernels, Some(&drafter), ctx, None, None)
+                .map_err(|e| format!("{label} {ctx}: {e}"))?;
+            let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
+            eprintln!("PLAN {label} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");
+        }
+    }
+    Ok(())
+}
