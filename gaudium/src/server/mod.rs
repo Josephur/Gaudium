@@ -6123,6 +6123,8 @@ fn resumed_report(
         draft_accepted: first.draft_accepted + second.draft_accepted,
         sample_check_rows: first.sample_check_rows + second.sample_check_rows,
         sample_check_mismatches: first.sample_check_mismatches + second.sample_check_mismatches,
+        shortlist_rows: first.shortlist_rows + second.shortlist_rows,
+        full_rows: first.full_rows + second.full_rows,
         ..first
     };
     set_token_rates(&mut rep);
@@ -8142,6 +8144,8 @@ fn run_prompt(
         launches,
         draft_n: rep.drafted,
         draft_n_accepted: rep.draft_accepted,
+        shortlist_rows: rep.shortlist_rows,
+        full_rows: rep.full_rows,
         // the prompt as reused + prefilled rows
         ..Timings::of_prompt(rep.prompt_tokens as u64, rep.reused_tokens)
     };

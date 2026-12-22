@@ -97,5 +97,6 @@ matched their one-row references. The checks covered 1,235 routing
 samples, 556 Radar maps, 8,960 probe values, 502 previews and
 cancellation recovery. Server teardown left the reset counter unchanged.
 
-[Exact top-64 selection and full-row fallback](top64.md) covers the optional
-paired kernel objects and their separate sampling measurements.
+[Exact top-64 selection and full-row fallback](top64.md) covers the paired
+kernel objects the served worker now uses for eligible sampled rows, and
+their measurements.

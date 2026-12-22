@@ -30,11 +30,19 @@ pub(super) const ERROR: u8 = 14;
 pub(super) const PREFILL: u8 = 15;
 pub(super) const OPEN_QUEUED: u8 = 16;
 pub(super) const OBSERVATION: u8 = 20;
+pub(super) const SHORTLIST: u8 = 21;
+pub(super) const NEED_ROW: u8 = 22;
 const MAX_TEXT: usize = 16 * 1024;
 pub(super) const VOCAB: usize = 248_320;
 pub(super) fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
+pub(super) enum CompactReply {
+    Token(i32),
+    NeedRow(i32),
+    Rejected(String),
+}
+
 pub(super) struct Link {
     read: BufReader<UnixStream>,
     write: BufWriter<UnixStream>,
@@ -198,9 +206,68 @@ impl Link {
         self.write.write_all(&bytes)?;
         self.flush()
     }
+    // TODO(rusty-bends-overhaul): a request for the still-live logits
+    // must resolve before any other prediction or progress message.
+    pub(super) fn response(&mut self, pending: Option<i32>) -> io::Result<u8> {
+        let tag = self.code()?;
+        if pending.is_some() && !matches!(tag, OBSERVATION | ROW | REJECTED | ERROR) {
+            return Err(bad("missing full Direct row after shortlist fallback"));
+        }
+        Ok(tag)
+    }
+
+    /// The greedy prediction of a full row, which is counted in `report`.
+    pub(super) fn row_prediction(
+        &mut self,
+        pending: &mut Option<i32>,
+        report: &mut super::GenReport,
+    ) -> io::Result<i32> {
+        let id = self.id()?;
+        report.full_rows += 1;
+        if pending.take().is_some_and(|expected| expected != id) {
+            return Err(bad("Direct fallback row changed the greedy prediction"));
+        }
+        Ok(id)
+    }
+
+    pub(super) fn compact_reply(
+        &mut self,
+        p: &super::GenParams,
+        prompt_len: usize,
+        index: usize,
+        report: &mut super::GenReport,
+    ) -> io::Result<CompactReply> {
+        use super::super::shortlist::{pick_from_shortlist, ShortlistOutcome};
+        let greedy = self.id()?;
+        let row = self.recv_shortlist()?;
+        let pos = prompt_len.checked_add(index).and_then(|x| x.checked_sub(1))
+            .ok_or_else(|| bad("invalid Direct shortlist position"))?;
+        match pick_from_shortlist(p, VOCAB, &row, pos as u64) {
+            Ok(ShortlistOutcome::Exact(draw)) => {
+                let id = super::record_pick(p, VOCAB as u64, index, draw.token as i32,
+                                            None, &mut report.forks, false);
+                report.shortlist_rows += 1;
+                self.tag(TOKEN)?;
+                self.send(id as u64)?;
+                self.flush()?;
+                Ok(CompactReply::Token(id))
+            }
+            Ok(ShortlistOutcome::Fallback(_)) => {
+                self.respond(NEED_ROW)?;
+                Ok(CompactReply::NeedRow(greedy))
+            }
+            Ok(ShortlistOutcome::NonFinite) => Err(bad("nonfinite Direct shortlist")),
+            Err(reason) => {
+                self.respond(REJECTED)?;
+                Ok(CompactReply::Rejected(reason))
+            }
+        }
+    }
+
     pub(super) fn recv_row(&mut self) -> io::Result<Vec<u16>> {
         let mut bytes = vec![0; VOCAB * 2];
         self.read.read_exact(&mut bytes)?;
+        super::super::finite(&[&bytes]).map_err(|e| bad(&e))?;
         Ok(bytes
             .as_chunks::<2>()
             .0
@@ -208,6 +275,21 @@ impl Link {
             .copied()
             .map(u16::from_le_bytes)
             .collect())
+    }
+    pub(super) fn shortlist(
+        &mut self,
+        predicted: i32,
+        row: &super::super::shortlist::ShortlistRow,
+    ) -> io::Result<()> {
+        self.tag(SHORTLIST)?;
+        self.send(predicted as u64)?;
+        row.write_wire(&mut self.write)?;
+        self.flush()
+    }
+    pub(super) fn recv_shortlist(
+        &mut self,
+    ) -> io::Result<super::super::shortlist::ShortlistRow> {
+        super::super::shortlist::ShortlistRow::read_wire(&mut self.read, VOCAB)
     }
     pub(super) fn frames(&mut self, tap: &InsightTap) -> io::Result<()> {
         self.send_frames(tap, false)
@@ -267,5 +349,52 @@ impl Link {
             }
         }
         Ok(pixels)
+    }
+}
+
+
+#[cfg(test)]
+mod shortlist_protocol {
+    use super::*;
+    use crate::engine::qwen4::direct::shortlist::{extract_shortlist_cpu, SHORTLIST_CH};
+    fn pair() -> (Link, Link) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (Link::new(a).unwrap(), Link::new(b).unwrap())
+    }
+
+    #[test]
+    fn a_pending_row_excludes_another_result_or_prefill() {
+        for tag in [SHORTLIST, TOKEN, PREFILL, DONE, RADAR, PROBES] {
+            let (mut parent, mut worker) = pair();
+            worker.respond(tag).unwrap();
+            assert!(parent.response(Some(12)).is_err());
+        }
+        for tag in [ROW, OBSERVATION, ERROR, REJECTED] {
+            let (mut parent, mut worker) = pair();
+            worker.respond(tag).unwrap();
+            assert_eq!(parent.response(Some(12)).unwrap(), tag);
+        }
+        let (mut parent, mut worker) = pair();
+        worker.send(8).unwrap();
+        worker.flush().unwrap();
+        assert!(parent.row_prediction(&mut Some(9), &mut Default::default()).is_err());
+    }
+
+    #[test]
+    fn corrupt_nonfinite_rows_fail_before_sampling() {
+        let mut logits = vec![0x3f80; VOCAB];
+        logits[VOCAB - 1] = 0x7fc0;
+        let (mut parent, mut worker) = pair();
+        let short = extract_shortlist_cpu(&logits, SHORTLIST_CH);
+        worker.shortlist(0, &short).unwrap();
+        assert_eq!(parent.code().unwrap(), SHORTLIST);
+        let p = crate::engine::GenParams { temperature: 0.7, top_k: 32, ..Default::default() };
+        assert!(parent.compact_reply(&p, 1, 0, &mut Default::default()).is_err());
+        let (mut parent, mut worker) = pair();
+        let sender = std::thread::spawn(move || worker.row(0, &logits));
+        assert_eq!(parent.code().unwrap(), ROW);
+        assert_eq!(parent.id().unwrap(), 0);
+        assert!(parent.recv_row().is_err());
+        sender.join().unwrap().unwrap();
     }
 }
