@@ -5443,6 +5443,7 @@ impl Inkling2Engine {
         let mut last_tile = 0u64;
         let mut last_valid = 0u64;
         let mut recipe_ms = 0.0f64;
+        let mut head_due = false;
         // vision: the tower runs first, its features land in the feature buffer
         self.ikv_run_tower()?;
         // step taps: the rows taken over hold this prompt's keys
@@ -5516,14 +5517,22 @@ impl Inkling2Engine {
                     )?;
                 }
             }
-            if self.mtp.is_some() {
-                // the drafter's context of the tile's rows, while its taps are in the tile's buffers
+            // the tile's launches beyond its applications, as the readout plans them
+            // (`readout::ik_tile_runs_*`): the final mix and norm for a drafter's context pass
+            // or the prompt's last row, the drafter's context of the tile's rows while its taps
+            // are in the tile's buffers, and the head after the last tile
+            let drafter = self.mtp.is_some();
+            let last = pos + tv as usize >= prompt_ids.len();
+            if readout::ik_tile_runs_final(drafter, last) {
                 let t_rec = Instant::now();
                 self.ensure_final(t)?;
                 recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
                 self.launch_final_mix(t)?;
+            }
+            if readout::ik_tile_runs_ctx(drafter) {
                 recipe_ms += self.mtp_ctx(t, false)?;
             }
+            head_due = readout::ik_tile_runs_head(last);
             self.sync_compute("prefill tile")?;
             if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
                 self.mtp_calibrate_ctx(tv)?;
@@ -5543,16 +5552,13 @@ impl Inkling2Engine {
             );
         }
 
-        // final mix and norm over the last tile, then the readout of its last row
-        let t_rec = Instant::now();
-        self.ensure_final(last_tile)?;
-        recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+        // the readout of the last tile's last row (its final mix ran in the loop)
+        if !head_due {
+            return Err("internal: the prefill plan gave the prompt's last tile no readout".into());
+        }
         if self.mtp.is_some() {
-            // the last tile's final mix ran with the drafter's context; the next block's
-            // recurrent context is the prompt's last row
+            // the next block's recurrent context is the prompt's last row
             self.mtp_set_frnn(last_valid - 1, last_tile);
-        } else {
-            self.launch_final_mix(last_tile)?;
         }
         let sampled_card = params.temperature > 0.0 && self.samp_ready;
         if sampled_card {

@@ -700,15 +700,9 @@ impl HostTier {
     pub fn calibrate(&mut self, copier: &mut dyn Copier) -> Result<(), String> {
         let (dev, cache_bytes) = self.rows.a_cache();
         let bytes = hc_calibrate_bytes(CALIBRATE_BYTES, cache_bytes);
-        let mut leave = {
-            let mut store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let leave = store.admit_beside(
-                "the buffer of its first copies",
-                crate::hostmem::AnonMap::mapped_len(bytes),
-            );
-            self.cache.publish(&store);
-            leave?
-        };
+        let mut leave = self
+            .cache
+            .admit_beside("the buffer of its first copies", crate::hostmem::AnonMap::mapped_len(bytes))?;
         let mut map = crate::hostmem::AnonMap::stored(bytes, &mut leave)?;
         let pieces = [Piece {
             dev,
@@ -1463,18 +1457,10 @@ pub(crate) fn build(
     // process have left at this moment (the plan at start was made before any model was
     // loaded): the store's entries leave first when that is short, and a ring that still
     // does not fit is refused, with the numbers, before a page of it exists.
-    let ring_leave = {
-        let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let leave = store.admit_beside(
-            "its pinned transfer ring",
-            XferRing::planned_bytes(
-                crate::synapse::xfer::RING_BUFS,
-                crate::synapse::xfer::RING_BUF_BYTES,
-            ),
-        );
-        cache.publish(&store);
-        leave
-    };
+    let ring_leave = cache.admit_beside(
+        "its pinned transfer ring",
+        XferRing::planned_bytes(crate::synapse::xfer::RING_BUFS, crate::synapse::xfer::RING_BUF_BYTES),
+    );
     let ring_leave = match ring_leave {
         Ok(leave) => leave,
         Err(e) => {

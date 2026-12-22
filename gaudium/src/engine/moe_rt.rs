@@ -751,14 +751,14 @@ pub(super) fn run_super(
                     }
                     &eng.attn_layer_recipes[&(tile, nch_of(t))]
                 } else {
-                    let io = prefix_cache::state_io(
+                    let io = super_tile_state(
                         &eng.gdn_state[&l],
                         &eng.prefix_slots,
                         &eng.prefix_plan,
-                        tile,
-                        l,
+                        (tile, l),
                         tile_idx,
-                        (*gdn_parity + t as usize) % 2,
+                        t,
+                        *gdn_parity,
                     )?;
                     pool.insert("zero_slot".to_string(), eng.weights_addr["zero_slot"]);
                     pool.insert("L_S_in".to_string(), io.s_in);
@@ -920,9 +920,81 @@ pub(super) fn run_super(
     }))
 }
 
+/// The state buffers of recurrent layer `l` (of tiles of `tile` rows) for tile `t` of a super
+/// tile, which starts after `tile_idx - t` whole tiles with the ping-pong parity `parity0`
+/// before it: the tile loop's binding of that tile (`prefix_cache::state_io` at its own index,
+/// with the parity the tile loop has after `t` tiles), so every tile reads what the one before
+/// it wrote, a kept position's slot included, and the state after the super tile is where the
+/// next tile or decode reads it.
+// TODO(rusty-bends-overhaul): a super tile's state chain is the tile loop's, tile by tile.
+fn super_tile_state(
+    st: &GdnLayerState,
+    slots: &[prefix_cache::SlotAddrs],
+    plan: &prefix_cache::Plan,
+    (tile, l): (u64, usize),
+    tile_idx: u64,
+    t: u64,
+    parity0: usize,
+) -> Result<prefix_cache::StateIo, String> {
+    prefix_cache::state_io(st, slots, plan, tile, l, tile_idx, (parity0 + t as usize) % 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_chain_runs_through_a_super_tile_and_its_kept_positions() {
+        let st = GdnLayerState { s: [100, 200], s_bytes: 1, cs: [300, 400], cs_bytes: 1 };
+        let slots: Vec<prefix_cache::SlotAddrs> =
+            (0..3u64).map(|i| BTreeMap::from([(0usize, (1000 + i, 2000 + i))])).collect();
+        const T: u64 = 512;
+        // a resumed prefill: its first tile reads slot 1; kept positions after 5 and 6 tiles
+        // (one inside the super tile, one at its end), a third after the next super tile
+        let resumed = prefix_cache::Plan {
+            resume: 2 * T,
+            resume_slot: Some(1),
+            captures: vec![(5, 0), (6, 2), (10, 1)],
+            ..prefix_cache::Plan::default()
+        };
+        let cold = prefix_cache::Plan::default();
+        for (plan, first) in [(&resumed, 2u64), (&cold, 0)] {
+            for parity0 in [0usize, 1] {
+                // the tile loop: one tile at a time, the parity flipping after each
+                let mut parity = parity0;
+                let mut lp = Vec::new();
+                for idx in first..first + 7 {
+                    lp.push(prefix_cache::state_io(&st, &slots, plan, T, 0, idx, parity).unwrap());
+                    parity ^= 1;
+                }
+                // a super tile of 4 tiles, then one of 3 (the loop's parity after the first)
+                let mut sup = Vec::new();
+                for (start, n, p0) in [(first, 4u64, parity0), (first + 4, 3, parity0 ^ (4 % 2))] {
+                    for t in 0..n {
+                        sup.push(super_tile_state(&st, &slots, plan, (T, 0), start + t, t, p0).unwrap());
+                    }
+                }
+                assert_eq!(sup, lp, "first {first} parity {parity0}");
+                // every tile reads the state the tile before it wrote, across both super tiles
+                for w in sup.windows(2) {
+                    assert_eq!((w[1].s_in, w[1].cs_in), (w[0].s_out, w[0].cs_out), "first {first} parity {parity0}");
+                }
+                // the kept positions are written by the tile that ends there
+                for &(tiles, slot) in &plan.captures {
+                    if let Some(io) = tiles.checked_sub(first + 1).and_then(|i| sup.get(i as usize)) {
+                        assert_eq!((io.s_out, io.cs_out), (1000 + slot as u64, 2000 + slot as u64));
+                    }
+                }
+                // a resume reads its slot first
+                if plan.resume_slot.is_some() {
+                    assert_eq!(sup[0].s_in, 1001);
+                }
+                // decode after the last tile reads the ping-pong buffer the loop's parity names
+                // (the last tile wrote no kept position)
+                assert_eq!(sup[6].s_out, st.s[parity]);
+            }
+        }
+    }
 
     #[test]
     fn super_host_bytes_are_the_ids_and_cursors_of_one_super_tile() {

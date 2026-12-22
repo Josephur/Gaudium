@@ -1112,6 +1112,16 @@ impl SharedCache {
     pub fn publish(&self, cache: &HostCache) {
         *self.snap.lock().unwrap_or_else(|e| e.into_inner()) = cache.stats();
     }
+
+    /// [`HostCache::admit_beside`] on the server's store: leave for `need` bytes an engine takes
+    /// beside the store (`what`), the entries used least recently leaving first when the host
+    /// is short of it.
+    pub fn admit_beside(&self, what: &str, need: u64) -> Result<Admitted, String> {
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let leave = store.admit_beside(what, need);
+        self.publish(&store);
+        leave
+    }
 }
 
 /// The budget a server runs with, from what the operator asked for (`None`: the default share)
@@ -1883,6 +1893,46 @@ mod tests {
         // a store that asks no host (tests of other things) admits what it is asked
         let mut plain = HostCache::new(64 * MIB, false);
         assert!(plain.admit_beside("a ring", 1 << 40).is_ok());
+    }
+
+    #[test]
+    fn the_prefix_store_gives_way_to_a_models_expert_store_and_never_the_reverse() {
+        // a host of 20 MiB with 16 MiB in two entries (the budget, 64 MiB, is not the bound)
+        fn available(held: u64) -> u64 {
+            (20 * MIB).saturating_sub(held)
+        }
+        let shared = SharedCache::on_host(64 * MIB, 0, available);
+        let (a, b) = {
+            let mut c = shared.inner.lock().unwrap();
+            let a = save(&mut c, &prompt(2 * 512 + 50, 1), 2, &[2]).unwrap();
+            let b = save(&mut c, &prompt(512 + 50, 2), 1, &[1]).unwrap();
+            c.settle();
+            (a, b)
+        };
+        let store = crate::engine::moe_slots::store_leave;
+        // what the host has left: no entry leaves
+        assert_eq!(store(Some(&shared), 4 * MIB).unwrap().left(), 4 * MIB);
+        assert_eq!(shared.stats().evictions, 0);
+        // more: the entry used least recently leaves for the experts, and the counters say so
+        assert_eq!(store(Some(&shared), 8 * MIB).unwrap().left(), 8 * MIB);
+        {
+            let c = shared.inner.lock().unwrap();
+            assert!(!c.contains(a) && c.contains(b));
+        }
+        assert_eq!(shared.stats().evictions, 1);
+        // more than the host has with every entry gone: the load is refused with the numbers,
+        // and the entries stay
+        let e = store(Some(&shared), 21 * MIB).unwrap_err();
+        assert!(e.contains("the MoE expert store needs") && e.contains("the cache could give back"), "{e}");
+        assert!(shared.inner.lock().unwrap().contains(b));
+        // the other way round: with the experts' memory taken, a save that finds no room on the
+        // host is not made, and no expert memory is given back for it
+        fn after_experts(held: u64) -> u64 {
+            (20 * MIB).saturating_sub(14 * MIB + held)
+        }
+        let mut c = shared.inner.lock().unwrap();
+        c.set_host(after_experts);
+        assert!(save(&mut c, &prompt(2 * 512 + 50, 3), 2, &[2]).is_none());
     }
 
     #[test]
