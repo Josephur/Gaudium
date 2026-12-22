@@ -88,7 +88,9 @@ pub(super) fn admit_for(
 ) -> Reply<(usize, SequenceBudget)> {
     if (remote && p.temperature != 0.0)
         || p.force_tokens.is_some()
-        || p.host_picked()
+        // (a worker's parent owns the picks; a local request with penalties, logit_bias or a
+        // grammar runs at K=0 with the host's pick below)
+        || (remote && p.host_picked())
         || p.logprobs.is_some()
         || p.sample_check
         || (!remote && p.insight.is_some())
@@ -117,7 +119,8 @@ pub(super) fn admit_for(
         }
         return Ok((pin as usize, budget));
     }
-    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) {
+    // TODO(rusty-bends-overhaul): a host-picked local request runs at width 0.
+    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.host_picked() {
         0
     } else {
         if p.spec_k.is_some_and(|x| x != k as u64) || p.force_draft_k.is_some_and(|x| x != k as u64)
@@ -314,6 +317,12 @@ mod tests {
         p = params.clone();
         p.force_tokens = Some(vec![7]);
         assert!(admit(&[2], &p, 3).is_err());
+        // penalties, logit_bias, a grammar: K=0 with host picks locally, refused by a worker
+        p = params.clone();
+        p.penalties.presence = 0.5;
+        assert!(p.host_picked());
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 0);
+        assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
         assert!(admit(&[], &params, 3).is_err());
         assert!(admit(&[248320], &params, 3).is_err());
     }

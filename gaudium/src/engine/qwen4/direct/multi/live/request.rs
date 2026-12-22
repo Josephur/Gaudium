@@ -182,7 +182,8 @@ impl<'a> Readout<'a> {
     fn new(remote: Option<&'a Remote>, p: &'a GenParams, prompt: usize) -> Self {
         Self {
             remote: remote.filter(|host| host.needs_row()),
-            local: (remote.is_none() && p.temperature > 0.).then(|| {
+            // (penalties, logit_bias and a grammar are applied by the host's pick, at K=0)
+            local: (remote.is_none() && (p.temperature > 0. || p.host_picked())).then(|| {
                 (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)
             }),
             position: prompt.saturating_sub(1) as u64,

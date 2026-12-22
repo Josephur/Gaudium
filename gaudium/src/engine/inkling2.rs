@@ -4900,6 +4900,14 @@ impl Inkling2Engine {
         params: &GenParams,
         seq_pos: u32,
     ) -> Result<i32, String> {
+        let bf16 = self.read_logits_row(logits_hbm, row, seq_pos)?;
+        let dev_sp = self.dev_sample_params(params);
+        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
+    }
+
+    /// Row `row` of the logits tensor at `logits_hbm` (input position `seq_pos`), read back over
+    /// the tokens the model can emit, with the soft cap applied as the reference does.
+    fn read_logits_row(&mut self, logits_hbm: u64, row: usize, seq_pos: u32) -> Result<Vec<u16>, String> {
         let vocab = self.dims.vocab_out as usize;
         let bytes = vocab * 2;
         let logits_hbm = logits_hbm + (row as u64) * self.dims.vocab_pad * 2;
@@ -4917,8 +4925,7 @@ impl Inkling2Engine {
             return Err(msg);
         }
         graph_shared::softcap_bf16(&mut bf16, cap);
-        let dev_sp = self.dev_sample_params(params);
-        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
+        Ok(bf16)
     }
 
     /// Writes every tensor of the one-row decode step (as the last launch left it) to `dir`.
@@ -5018,7 +5025,8 @@ impl Inkling2Engine {
         bucket: u64,
         params: &GenParams,
     ) -> Result<i32, String> {
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        // (a host-picked request takes the card's argmax here and picks again on the host)
+        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         let tok = self.run_rows(&[tok], cursor, bucket, true, sampled_card)?[0];
         // after a circuit breaker's nudge the host samples the row, hotter (not with the card's
         // sampler, whose parameters are on the card)
@@ -5029,7 +5037,7 @@ impl Inkling2Engine {
             let logits = self.step_act_addr["logits"].0;
             return self.sample_from_logits(logits, &p, cursor as u32);
         }
-        if params.temperature > 0.0 && !self.samp_ready {
+        if params.temperature > 0.0 && !self.samp_ready && !params.host_picked() {
             let logits = self.step_act_addr["logits"].0;
             self.sample_from_logits(logits, params, cursor as u32)
         } else {
@@ -5348,10 +5356,8 @@ impl Inkling2Engine {
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
-        // this engine picks its tokens without the penalties (`sampler_penalty`)
-        if !crate::verified::pen_path_allowed(params.host_picked(), false) {
-            return Err("sampling penalties, logit_bias and structured output are not applied by the Inkling 2 engine yet".into());
-        }
+        // penalties, logit_bias and a grammar: the host picks each token from the row it reads
+        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 (`run_generate_inner`)
         if let Some(&bad) = prompt_ids
             .iter()
             .find(|&&id| id < 0 || (id as u64) >= self.dims.vocab_in)
@@ -5627,7 +5633,7 @@ impl Inkling2Engine {
         } else {
             self.launch_final_mix(last_tile)?;
         }
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         if sampled_card {
             st.recipe_ms += self.ensure_head_samp()?;
         }
@@ -5651,7 +5657,7 @@ impl Inkling2Engine {
             }
         }
         self.sync_compute("prefill readout")?;
-        if params.temperature > 0.0 && !sampled_card {
+        if params.temperature > 0.0 && !sampled_card && !params.host_picked() {
             self.sample_from_logits(
                 self.pf_scratch["logits"],
                 params,
@@ -5733,7 +5739,7 @@ impl Inkling2Engine {
             ..GenReport::default()
         };
 
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         if sampled_card {
             self.begin_samp_request(params, prompt_ids.len())?;
         }
@@ -5785,13 +5791,24 @@ impl Inkling2Engine {
             );
         }
 
+        // penalties, logit_bias, a grammar: the host picks every token from the row it reads
+        // back, with the request's ledger, at K=0 (no drafter, no enqueue-ahead, no on-card
+        // sampler)
+        let mut reader = params.host_picked().then(|| {
+            crate::engine::host_pick::Picker::begin(params, prompt_ids.len())
+        });
+        let first_logits_hbm = if self.step_prefill {
+            self.step_act_addr["logits"].0
+        } else {
+            self.pf_scratch["logits"]
+        };
+        if let Some(r) = reader.as_mut() {
+            let pos = (prompt_ids.len() - 1) as u32;
+            let mut row = self.read_logits_row(first_logits_hbm, 0, pos)?;
+            first_tok = r.pick(params, &mut row, u64::from(pos))?;
+        }
         if budget.remaining() > 0 && !is_cancelled() {
             if params.force_tokens.is_some() {
-                let first_logits_hbm = if self.step_prefill {
-                    self.step_act_addr["logits"].0
-                } else {
-                    self.pf_scratch["logits"]
-                };
                 first_tok = self.apply_force(
                     params,
                     0,
@@ -5821,8 +5838,10 @@ impl Inkling2Engine {
 
         // ---- DECODE, speculative: an engine loaded with a drafter, unless the request asks
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
-        if crate::verified::spec_request_runs_drafter(self.draft.is_some(), params.non_speculative)
-            && params.force_tokens.is_none()
+        if crate::verified::spec_request_runs_drafter(
+            self.draft.is_some(),
+            params.non_speculative || reader.is_some(),
+        ) && params.force_tokens.is_none()
             // logprobs: read in the plain loop, which synchronises on every row
             && params.logprobs.is_none()
             // a circuit breaker with nudges keeps its requests in the plain loop
@@ -5880,6 +5899,7 @@ impl Inkling2Engine {
         // laws) ----
         let sampled = params.temperature > 0.0;
         let ahead = self.lanes.is_none()
+            && reader.is_none()
             && crate::circuit_breaker::fast_paths_kept()
             && !self.step_prefill
             && self.cal.is_none()
@@ -5956,10 +5976,15 @@ impl Inkling2Engine {
                 compile_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 bucket = need;
             }
-            let next_tok = self.run_step(cur_tok, cursor_val, bucket, params)?;
+            let mut next_tok = self.run_step(cur_tok, cursor_val, bucket, params)?;
             let tl = insight_rt::last(self);
             if keep_logits {
                 step_logits.push(self.read_step_logits(1)?);
+            }
+            if let Some(r) = reader.as_mut() {
+                let logits = self.step_act_addr["logits"].0;
+                let mut row = self.read_logits_row(logits, 0, cursor_val as u32)?;
+                next_tok = r.pick(params, &mut row, cursor_val)?;
             }
             let next_tok = if params.force_tokens.is_some() {
                 let logits_hbm = self.step_act_addr["logits"].0;
