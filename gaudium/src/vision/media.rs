@@ -543,6 +543,12 @@ fn decode_one_image(
     decoder: Option<DecodePass<'_>>,
 ) -> Result<PreparedImage, String> {
     let limits = serve.decode_limits();
+    let rule = spec.processor.alpha_rule();
+    // the media decoders give RGB only: a file that may carry transparency is decoded here
+    // when the processor composites it
+    let decoder = decoder.filter(|_| {
+        rule == decode::AlphaRule::Drop || decode::sniff(bytes) == Ok(decode::ImageFormat::Jpeg)
+    });
     let rgb = if let Some(pass) = decoder {
         let frame = match pass {
             DecodePass::Cpu(rt) => rt.lock().unwrap().decode_cpu_still(bytes, &limits),
@@ -557,7 +563,7 @@ fn decode_one_image(
         let pixels = frame.into_rgb8()?;
         crate::vision::preprocess::RgbImage::from_raw(w, h, pixels)?
     } else {
-        decode::decode_image(bytes, &limits)?
+        decode::decode_image_with(bytes, &limits, rule)?
     };
     // the budgets were checked on the header's size, before any patch row is made
     if (rgb.width, rgb.height) != (sized.src_width, sized.src_height) {

@@ -147,10 +147,25 @@ pub fn apply_orientation(img: RgbImage, orientation: u8) -> RgbImage {
     if !(2..=8).contains(&orientation) {
         return img;
     }
-    let (w, h) = (img.width, img.height);
+    let (data, width, height) = turned::<3>(&img.data, img.width, img.height, orientation);
+    RgbImage {
+        width,
+        height,
+        data,
+    }
+}
+
+/// `data` (`w` x `h` pixels of `N` bytes) turned as EXIF `orientation` (2..=8) asks, with its
+/// new width and height.
+fn turned<const N: usize>(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    orientation: u8,
+) -> (Vec<u8>, usize, usize) {
     let swap = orientation >= 5;
     let (ow, oh) = if swap { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; ow * oh * 3];
+    let mut out = vec![0u8; ow * oh * N];
     for y in 0..oh {
         for x in 0..ow {
             // the source pixel shown at (x, y)
@@ -163,15 +178,49 @@ pub fn apply_orientation(img: RgbImage, orientation: u8) -> RgbImage {
                 7 => (mirror(y, w), mirror(x, h)),
                 _ => (mirror(y, w), x),
             };
-            let (s, d) = ((sy * w + sx) * 3, (y * ow + x) * 3);
-            out[d..d + 3].copy_from_slice(&img.data[s..s + 3]);
+            let (s, d) = ((sy * w + sx) * N, (y * ow + x) * N);
+            out[d..d + N].copy_from_slice(&data[s..s + N]);
         }
     }
-    RgbImage {
-        width: ow,
-        height: oh,
-        data: out,
+    (out, ow, oh)
+}
+
+/// What becomes of an image's transparency (`Still::alpha`) on its way to the processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaRule {
+    /// Dropped: the stored colour samples (the reference library's `convert("RGB")`).
+    Drop,
+    /// Composited onto a grey checkerboard after the EXIF turn (`checkerboard`).
+    Checkerboard,
+}
+
+/// Square side and the two grey levels of the checkerboard a transparent image is laid on.
+const CHECKER: (usize, u8, u8) = (8, 204, 153);
+
+/// Lays `img` with per-pixel `alpha` onto a grey checkerboard of 8-pixel squares (204 where
+/// the square's row plus column is even, 153 elsewhere): each channel becomes
+/// `(c * a + bg * (255 - a) + 127) / 255`, as the reference image processor of the Inkling 2
+/// family composites an image that has transparency data.
+// TODO(rusty-bends-overhaul): alpha holds one byte per pixel of img, and every output channel
+// lies between the stored channel and the square's grey (inclusive).
+pub fn checkerboard(img: &mut RgbImage, alpha: &[u8]) -> Result<(), String> {
+    if alpha.len() != img.width * img.height {
+        return Err("the alpha plane does not have the image's size".into());
     }
+    let (side, even, odd) = CHECKER;
+    let (px, _) = img.data.as_chunks_mut::<3>();
+    for (i, (p, &a)) in px.iter_mut().zip(alpha).enumerate() {
+        if a == 255 {
+            continue;
+        }
+        let (y, x) = (i / img.width, i % img.width);
+        let bg = u32::from(if (y / side + x / side) % 2 == 0 { even } else { odd });
+        let a = u32::from(a);
+        for c in p.iter_mut() {
+            *c = ((u32::from(*c) * a + bg * (255 - a) + 127) / 255) as u8;
+        }
+    }
+    Ok(())
 }
 
 /// The EXIF block of a JPEG file: the payload of its first APP1 `Exif` segment before the
@@ -277,23 +326,42 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, String> {
     })
 }
 
-fn still_to_image(s: Still) -> Result<RgbImage, String> {
+fn still_to_image(s: Still, rule: AlphaRule) -> Result<RgbImage, String> {
     let orientation = s.exif.as_deref().map_or(1, exif_orientation);
-    let img = RgbImage::from_raw(s.width, s.height, s.rgb)?;
-    Ok(apply_orientation(img, orientation))
+    let (w, h) = (s.width, s.height);
+    let mut img = apply_orientation(RgbImage::from_raw(w, h, s.rgb)?, orientation);
+    if let (AlphaRule::Checkerboard, Some(alpha)) = (rule, s.alpha) {
+        let alpha = if (2..=8).contains(&orientation) {
+            turned::<1>(&alpha, w, h, orientation).0
+        } else {
+            alpha
+        };
+        checkerboard(&mut img, &alpha)?;
+    }
+    Ok(img)
 }
 
 /// Decodes an image file (frame 0 of an animation) to RGB8, turned as its EXIF orientation
-/// asks: what the reference loader hands to the image processor.
+/// asks: what the reference loader hands to the image processor. Transparency is dropped.
 pub fn decode_image(bytes: &[u8], limits: &DecodeLimits) -> Result<RgbImage, String> {
+    decode_image_with(bytes, limits, AlphaRule::Drop)
+}
+
+/// `decode_image` with the processor's rule for transparency.
+pub fn decode_image_with(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    rule: AlphaRule,
+) -> Result<RgbImage, String> {
     let format = sniff(bytes)?;
     let named = |e: String| format!("{}: {e}", format.name());
+    let image = |s: Still| still_to_image(s, rule);
     match format {
-        ImageFormat::Jpeg => jpeg::decode(bytes, limits).and_then(still_to_image),
-        ImageFormat::Png => png::decode(bytes, limits).and_then(still_to_image),
-        ImageFormat::Bmp => bmp::decode(bytes, limits).and_then(still_to_image),
-        ImageFormat::Gif => gif::decode(bytes, limits).and_then(still_to_image),
-        ImageFormat::Webp => webp::decode(bytes, limits).and_then(still_to_image),
+        ImageFormat::Jpeg => jpeg::decode(bytes, limits).and_then(image),
+        ImageFormat::Png => png::decode(bytes, limits).and_then(image),
+        ImageFormat::Bmp => bmp::decode(bytes, limits).and_then(image),
+        ImageFormat::Gif => gif::decode(bytes, limits).and_then(image),
+        ImageFormat::Webp => webp::decode(bytes, limits).and_then(image),
         ImageFormat::Ppm => RgbImage::parse_ppm(bytes).and_then(|img| {
             limits.check_canvas(img.width, img.height)?;
             Ok(img)
@@ -484,6 +552,119 @@ mod tests {
         // values outside 1..=8 leave the image alone
         assert_eq!(apply_orientation(img(), 0), img());
         assert_eq!(apply_orientation(img(), 9), img());
+    }
+
+    fn fnv1a64(data: &[u8]) -> u64 {
+        data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// The image fixtures of the decoders (frame 0 of an animation) the reference image library
+    /// reports transparency data for, through the Inkling 2 rule, against the RGB the reference image processor
+    /// feeds its tower (`tests/data/vision/inkling2/make_alpha_refs.py`): the file, its size
+    /// and the FNV-1a hash of the RGB. Every other fixture has no alpha, so the rule
+    /// leaves it as the plain decode (whose pixels each decoder's own tests check).
+    #[test]
+    fn transparent_stills_match_the_reference_composite() {
+        const REFS: &[(&str, usize, usize, u64)] = &[
+            ("png/apng_first_frame.png", 17, 13, 0x94f5f8e17e1b377d),
+            ("png/grey8_trns.png", 17, 13, 0xd185b0edaf35c9cf),
+            ("png/greya16.png", 17, 13, 0x19973ec5a51886bb),
+            ("png/greya8.png", 17, 13, 0x3edea833fd73c38f),
+            ("png/greya8_adam7.png", 17, 13, 0x0e3c5c315be142d6),
+            ("png/pal8_trns.png", 17, 13, 0xfd21abdd1871ac1a),
+            ("png/rgb16_trns.png", 17, 13, 0x40f144bb72ee38b2),
+            ("png/rgba16.png", 17, 13, 0x41e67a0e9c3ba59b),
+            ("png/rgba16_adam7.png", 17, 13, 0xe7ec9724dde26c97),
+            ("png/rgba8.png", 17, 13, 0xba7f85e5ae987a85),
+            ("png/rgba8_stored.png", 17, 13, 0x72ad03f950307c8f),
+            ("gif/anim_first_previous.gif", 14, 10, 0xdb3749e0c2b829c3),
+            ("gif/anim_first_small.gif", 20, 16, 0x857e38de242a4ddf),
+            ("gif/anim_table_after_none.gif", 6, 4, 0x44c1af41e0c2a2c4),
+            ("gif/still_offset_transparent.gif", 24, 16, 0xd0ce96f88522a23c),
+            ("webp/anim_alpha_ll_f0.webp", 12, 9, 0x1c73c25766d79d49),
+            ("webp/anim_alpha_ll_f1.webp", 12, 9, 0x4acbd547314a2431),
+            ("webp/anim_alpha_ll_f2.webp", 12, 9, 0x306f9cc8fb4b8a4b),
+            ("webp/anim_alpha_ll_f3.webp", 12, 9, 0xf7aa6bed47a062af),
+            ("webp/anim_alpha_raw_f0.webp", 12, 9, 0x1c73c25766d79d49),
+            ("webp/anim_alpha_raw_f1.webp", 12, 9, 0x4acbd547314a2431),
+            ("webp/anim_alpha_raw_f2.webp", 12, 9, 0x306f9cc8fb4b8a4b),
+            ("webp/anim_alpha_raw_f3.webp", 12, 9, 0xf7aa6bed47a062af),
+            ("webp/anim_first_small.webp", 20, 14, 0xb903bb051fa5d0ae),
+            ("webp/anim_ll_20x15.webp", 20, 15, 0xc515903fd27241f7),
+            ("webp/anim_lossy_20x15.webp", 20, 15, 0xc7dfa5ef725fceb5),
+            ("webp/anim_mux_ll.webp", 24, 18, 0x579776b586463924),
+            ("webp/anim_mux_mixed.webp", 24, 18, 0x909875ce27550ba5),
+            ("webp/la_24x18.webp", 24, 18, 0xa8081b54f8297b5d),
+            ("webp/ll_photo_alpha_31x16.webp", 31, 16, 0xf72d6a8a47814e8a),
+            ("webp/ll_synth_a.webp", 2, 23, 0x7f0230e6c6ca6cfd),
+            ("webp/ll_synth_b.webp", 8, 3, 0x48d523cdb4a79c94),
+            ("webp/ll_synth_c.webp", 9, 2, 0xf228ba4fbae7e270),
+            ("webp/still_unannounced_24x18.webp", 24, 18, 0x38555a708e43fd41),
+            ("bmp/rgb32_abgr_v4.bmp", 13, 7, 0x7b0e6958b447d745),
+            ("bmp/rgb32_bgar_v5.bmp", 13, 7, 0x049acf882714ddfc),
+            ("bmp/rgb32_bgra_v5.bmp", 13, 7, 0x70c49f23be282967),
+            ("bmp/rgb32_rgba_v5.bmp", 13, 7, 0xde91b59edc3a9ee7),
+            ("bmp/rgb32_zero_masks_v5.bmp", 13, 7, 0x70c49f23be282967),
+        ];
+        let limits = DecodeLimits { max_pixels: 1 << 24 };
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/vision/");
+        let mut bad = Vec::new();
+        for &(name, w, h, hash) in REFS {
+            let bytes = std::fs::read(format!("{root}{name}")).unwrap();
+            let got = decode_image_with(&bytes, &limits, AlphaRule::Checkerboard)
+                .map(|img| (img.width, img.height, fnv1a64(&img.data)));
+            if got != Ok((w, h, hash)) {
+                bad.push(format!("{name}: got {got:?}, reference {w}x{h} {hash:#x}"));
+            }
+        }
+        let mut plain = 0;
+        for dir in ["png", "gif", "webp", "bmp"] {
+            for entry in std::fs::read_dir(format!("{root}{dir}")).unwrap() {
+                let file = entry.unwrap().file_name().into_string().unwrap();
+                let name = format!("{dir}/{file}");
+                if file.ends_with(".py") || REFS.iter().any(|r| r.0 == name) {
+                    continue;
+                }
+                let bytes = std::fs::read(format!("{root}{name}")).unwrap();
+                let Ok(img) = decode_image(&bytes, &limits) else {
+                    continue;
+                };
+                plain += 1;
+                let laid = decode_image_with(&bytes, &limits, AlphaRule::Checkerboard);
+                if laid.as_ref() != Ok(&img) {
+                    bad.push(format!("{name}: has no transparency, yet the rule changes it"));
+                }
+            }
+        }
+        assert!(plain > 50, "only {plain} plain fixtures found");
+        assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    #[test]
+    fn the_checkerboard_lies_under_the_alpha_and_turns_with_the_image() {
+        // 17 x 2 pixels, every channel 0: alpha 0 shows the square's grey, 255 the pixel,
+        // 128 the rounded mix
+        let mut img = RgbImage {
+            width: 17,
+            height: 2,
+            data: vec![0; 17 * 2 * 3],
+        };
+        let mut alpha = vec![0u8; 34];
+        alpha[1] = 255;
+        alpha[9] = 128;
+        checkerboard(&mut img, &alpha).unwrap();
+        let red: Vec<u8> = img.data.chunks(3).map(|p| p[0]).collect();
+        assert_eq!(&red[..3], &[204, 0, 204]);
+        assert_eq!(red[8], 153);
+        assert_eq!(red[9], ((153 * 127 + 127) / 255) as u8);
+        assert_eq!(red[16], 204);
+        assert!(checkerboard(&mut img, &alpha[1..]).is_err());
+
+        // the alpha plane turns with the pixels: orientation 6 puts the left column on top
+        let (plane, w, h) = turned::<1>(&[1, 2, 3, 4, 5, 6], 3, 2, 6);
+        assert_eq!((w, h, plane), (2, 3, vec![4, 1, 5, 2, 6, 3]));
     }
 
     #[test]

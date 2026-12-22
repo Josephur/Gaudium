@@ -56,7 +56,8 @@ pub fn prepare_cli_images(
             let decode_limits = crate::vision::decode::DecodeLimits {
                 max_pixels: limits.max_pixels,
             };
-            crate::vision::decode::decode_image(&bytes, &decode_limits)
+            let rule = spec.processor.alpha_rule();
+            crate::vision::decode::decode_image_with(&bytes, &decode_limits, rule)
                 .map_err(|e| format!("{arg}: {e}"))?
         };
         images.push(prepare_image(&rgb, &spec).map_err(|e| format!("{arg}: {e}"))?);

@@ -1569,6 +1569,7 @@ fn finish(mut frame: Frame, exif: Option<Vec<u8>>) -> Result<Still, String> {
         width,
         height,
         rgb,
+        alpha: None,
         exif,
     })
 }
