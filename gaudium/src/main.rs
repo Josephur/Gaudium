@@ -1757,10 +1757,10 @@ fn print_usage() {
          \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
          \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
          \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
-         \x20                       16, 32, ... rows; near the context's end it splits into such\n\
-         \x20                       pieces), and the build compiles every width at every chunk\n\
-         \x20                       count, so a text prompt of any length compiles nothing on first\n\
-         \x20                       use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
+         \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
+         \x20                       end it splits into such pieces), and the build compiles every\n\
+         \x20                       width at every chunk count, so a text prompt of any length\n\
+         \x20                       compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
          \x20                       4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and\n\
          \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
          \x20                       steps of every context bucket and what the given images launch\n\

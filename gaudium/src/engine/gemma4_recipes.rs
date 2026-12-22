@@ -274,8 +274,8 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
             sizes.extend(r.images.iter().map(|im| v.image_rows(im)));
         }
     }
-    // every text tile a prompt runs: the ladder widths at each chunk count, and the power-of-two
-    // tiles a tail at the context's end splits into (`text_tile_at`)
+    // every text tile a prompt runs: the ladder widths at each chunk count, and the smaller
+    // ladder tiles a tail at the context's end splits into (`text_tile_at`)
     let ready = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
     for &(t, nch) in &ready {
         pf.insert(embed_recipe(false, t));
@@ -370,7 +370,7 @@ mod tests {
     use super::*;
 
     /// The key set is every `(width, chunks)` a text prefill runs: each prompt's tiles, for every
-    /// length up to the context. Every width is a ladder width or a power-of-two piece of a tail
+    /// length up to the context. Every width is a ladder width or a smaller ladder piece of a tail
     /// at the context's end (the build compiles them all); a padded tile takes exactly the
     /// prompt's rows, ends inside the context, and is the narrowest ladder width that holds them.
     #[test]
@@ -392,7 +392,7 @@ mod tests {
                     } else {
                         // a piece of a tail whose padding would pass the context
                         assert!(pos + crate::engine::prefill_shapes::padded_width(left, tile, u64::MAX) > max_ctx);
-                        assert!(tl.t.is_power_of_two(), "len {len}: {tl:?}");
+                        assert!(crate::engine::prefill_shapes::is_ladder_width(tl.t, tile), "len {len}: {tl:?}");
                     }
                     let k = (tl.t, tile_chunks(tl.end(), max_chunks));
                     assert!(keys.contains(&k), "len {len}: {k:?}");
@@ -491,7 +491,7 @@ mod tests {
         assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 8, 2)));
         assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 256, 1)));
         assert!(out.contains(&PfRecipe::Final(8)));
-        // a tail whose padding would pass the context splits into power-of-two tiles (31 tiles,
+        // a tail whose padding would pass the context splits into smaller ladder tiles (31 tiles,
         // then 153 rows with 156 rows of room: 128, 16, 8 and 1 rows)
         let s = PrefillShape { max_ctx: 2 * G4_CHUNK - 100, ..s };
         let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());

@@ -71,7 +71,7 @@ pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 /// The prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
 /// prompt rows it takes, its width and the KV chunks its attention reads, by the rule every
 /// family shares (`prefill_shapes::ladder_tile`): a full tile, or the prompt's last rows padded
-/// up the ladder (split into power-of-two tiles at the context's end); `pad == false` (see
+/// up the ladder (split into smaller ladder tiles at the context's end); `pad == false` (see
 /// [`q3_tile_pads`]) runs the last rows unpadded. A prefix reuse resumes on a tile boundary, so a
 /// prompt's tiles are the ones from row 0.
 ///
@@ -3137,7 +3137,7 @@ impl Qwen3Engine {
 
         // Last-tile recipes: a prompt whose length is not a multiple of the tile ends in a
         // narrower tile, which has its own embed / attention / DeltaNet recipes. With padding
-        // (`q3_tile_pads`) its widths are the ladder's (and the power-of-two pieces of a tail at
+        // (`q3_tile_pads`) its widths are the ladder's (also for the pieces of a tail at
         // the context's end), at every chunk count (`q3_tile_keys`); without it, every row count
         // 1 .. tile-1. Those of the first KV chunk (every prompt below one chunk, i.e. most chat
         // requests) are taken from the recipe cache here, on several threads, so a new prompt

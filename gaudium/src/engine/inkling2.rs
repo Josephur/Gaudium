@@ -553,7 +553,7 @@ impl IkKind {
 
 /// The prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
 /// prompt rows it takes, its width (the shared ladder rule, `prefill_shapes::ladder_tile`: padded
-/// up the ladder when the padding fits in the context, split into power-of-two tiles near its
+/// up the ladder when the padding fits in the context, split into smaller ladder tiles near its
 /// end) and the KV-chunk bucket its global layers read. It sees `left` only through
 /// `left.min(tile)`.
 fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> (u64, u64, u64) {
@@ -2343,7 +2343,7 @@ fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
 // ============================================================================
 
 /// The prompt tiles of a prefill of the rows `start..len` (the tiles [`ik_tile_at`] picks: full
-/// tiles, then a padded tail, or a tail split into power-of-two tiles at the context's end).
+/// tiles, then a padded tail, or a tail split into smaller ladder tiles at the context's end).
 // TODO(rusty-bends-overhaul): the count equals the tiles of the `ik_tile_at` walk from `start`
 // to `len`, and is zero exactly when start >= len.
 pub(super) fn ik_prefill_tiles(start: u64, len: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> u64 {
@@ -3313,7 +3313,7 @@ impl Inkling2Engine {
                 let reqs = build_requests.unwrap_or(&[]);
                 // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
                 // start, by the prefill's own tile picker (`ik_tile_at`): ladder widths, and the
-                // power-of-two tiles a tail at the context's end splits into.
+                // smaller ladder tiles a tail at the context's end splits into.
                 let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
                 let mut vis_tok_counts = Vec::new();
                 for req in reqs {
@@ -6239,7 +6239,7 @@ mod tests {
                 }
             }
             assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
-            // every width is the ladder's or a power-of-two piece of a tail at the context's end
+            // every width is the ladder's or a smaller ladder piece of a tail at the context's end
             // (the build compiles them all: no tile is left to its first use)
             let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
             for &(t, b) in &keys {
