@@ -255,13 +255,21 @@ A request is greedy when its temperature is 0 (or `top_k` 1). Every default meth
 the engine's own non-speculative run (K = 0) with the same seed: greedy streams equal the greedy K = 0
 stream, sampled ones the sampled K = 0 stream of that seed. A penalised request (presence / frequency /
 repetition penalty or a logit bias) or a constrained one (structured output, strict tools) has its
-tokens picked on the host. On the Qwen3 / Qwen3.5 / Qwen3.8 engine served one request at a time with a
-DSpine or DFlash2 chain drafter (no draft tree, MTP, layer-skip or MME verify rows), it keeps the
-drafter: the verify runs one step at a time, the host reads each row the step emits, picks its token
+tokens picked on the host. On the Qwen3 / Qwen3.5 / Qwen3.8 engine with a DSpine or DFlash2 chain
+drafter (no draft tree, MTP, layer-skip or MME verify rows), it keeps the drafter, served alone or in
+lanes: the verify runs one step at a time, the host reads each row the step emits, picks its token
 with the same per-position pick as K = 0 (penalties, `logit_bias` and the grammar's mask, then greedy
 or the position's sample), stops the step at the first draft that differs from its pick, and resumes
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
-still runs it at K = 0. Every other engine, and lanes, decode such requests at K = 0.
+still runs it at K = 0. Every other engine decodes such requests at K = 0.
+
+In lanes, the card picks greedily for such a request (sampling and log-probabilities come from the
+host's picks), so it needs neither the on-card sampler nor a logprob readout. Its lane shares the
+batched speculative step with the other lanes. While it is in the group, the group stops queueing a
+step ahead of the one in flight: the next step waits until this one is collected and the
+constrained lane's rows are read back and picked. The other lanes therefore pay that readback (one
+vocabulary row per row picked, up to the first refused draft) and lose the overlap of the host's
+launch work with the card's step. Once the request ends, queueing ahead resumes.
 
 ### 7.4 Method labels
 
