@@ -8,7 +8,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
@@ -345,17 +345,8 @@ impl Dense {
                     out.push(Operation::Gemm(g));
                 }
                 Format::Scores => {
-                    let g = Fp32Gemm::new(
-                        self.m,
-                        self.k,
-                        self.n,
-                        BLayout::Nk,
-                        bf(a, self.k),
-                        bf(b, self.k),
-                        Fp32Matrix::new(c.address(), c.bytes(), self.n),
-                    )?;
-                    let g = g.with_row_loop().or_else(|| g.with_tall_rows()).unwrap_or(g);
-                    out.push(Operation::Fp32(g));
+                    // Every qualified height fits one product: the shared walk returns one.
+                    out.extend(crate::engine::direct_dense::f32_rows(self.m, self.k, self.n, BLayout::Nk, [a, b, c])?);
                 }
                 Format::Values => {
                     // Both SWA_RING (2560) and PV_CHUNK (8192) fit in a single MME BF16 GEMM.

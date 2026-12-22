@@ -21,3 +21,4 @@
 
 pub(crate) mod kernels;
 pub(crate) mod plan;
+pub(crate) mod program;
