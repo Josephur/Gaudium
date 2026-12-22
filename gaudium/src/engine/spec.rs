@@ -1831,6 +1831,34 @@ impl SpecRuntime {
         }
     }
 
+    /// The drafter's context recipes a prefill tile `t` rows wide that reads `nch` chunks launches
+    /// (`prefill_tile_hook`): the MTP head's at `(t, nch)` (and its image form), a block drafter's
+    /// at `t` when it is narrower than the full tile (a tile that ends within one full tile of the
+    /// context runs the pass at its own width). `--build-cache` compiles them for every tile key.
+    pub(super) fn prefill_ctx_graphs(
+        &self,
+        spec: &ModelSpec,
+        full_tile: u64,
+        t: u64,
+        nch: u64,
+        image: bool,
+    ) -> Vec<GraphBuilder> {
+        let mut v = Vec::new();
+        if self.mtp.is_some() {
+            v.push(mtp::build_ctx_graph(spec, t, self.lmax, nch, &self.elf_hashes));
+            if image {
+                v.push(mtp::build_ctx_graph_image(spec, t, self.lmax, nch, &self.elf_hashes));
+            }
+        } else if t < full_tile {
+            if let Some(d) = &self.dflash2 {
+                v.push(dflash2::build_ctx_graph(spec, &d.cfg, t, self.lmax, &self.elf_hashes));
+            } else if let Some(d) = &self.drafter {
+                v.push(dspine::build_ctx_graph(spec, &d.cfg, t, self.lmax, &self.elf_hashes));
+            }
+        }
+        v
+    }
+
     /// [area] Does the step of key `key` run over `nch` KV chunks? A chain step's key is its
     /// rows, which stay inside the verify area the plan holds buffers for; the MTP and tree steps
     /// have no row limit by context length.

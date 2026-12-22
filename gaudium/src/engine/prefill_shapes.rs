@@ -32,6 +32,42 @@ pub(crate) fn padded_width(rows: u64, tile: u64, room: u64) -> u64 {
     crate::verified::ik_tile_rows(rows, tile, room)
 }
 
+/// The prefill tile every family runs at a row with `left` prompt rows still to go and `room`
+/// rows of context left after that row: `(rows it takes, width it runs at)`.
+///
+/// It takes `left.min(tile)` rows at the next ladder width ([`padded_width`]) when the padded
+/// rows fit in `room`. When they do not (a prompt that ends within one tile of the context's
+/// end), it takes the widest power of two of those rows unpadded and leaves the rest to the
+/// tiles after it, so such a tail runs as a few power-of-two tiles (1, 2 and 4 below the ladder)
+/// whose recipes are prepared ahead like the ladder's. With `pad == false` (a calibration load,
+/// whose statistics take every row of a tile; a family form whose padded rows would reach a
+/// state) it takes `left.min(tile)` rows unpadded, as every family did before the ladder.
+// TODO(rusty-bends-overhaul): for left >= 1, 1 <= rows <= min(left, tile) and rows <= width;
+// with pad, width <= room whenever left <= room, rows == min(left, tile) whenever width > rows, and
+// width is a ladder width (padded_width(width, tile, u64::MAX) == width) or a power of two below 8.
+pub(crate) fn ladder_tile(left: u64, tile: u64, room: u64, pad: bool) -> (u64, u64) {
+    let rows = left.min(tile.max(1));
+    if !pad || rows == 0 {
+        return (rows, rows);
+    }
+    let width = padded_width(rows, tile, u64::MAX);
+    if width <= room || room == 0 {
+        // (`room == 0`: a tile past the context, which the caller refuses)
+        return (rows, width);
+    }
+    // the widest power of two that fits: a ladder width from 8 up, else 1, 2 or 4
+    let fit = rows.min(room);
+    let p = 1u64 << (63 - fit.leading_zeros());
+    (p, p)
+}
+
+/// Whether `width` is a width [`ladder_tile`] runs a padded tile at, or one of the power-of-two
+/// tiles it splits a tail near the context's end into: the widths `--build-cache` prepares.
+#[cfg(test)]
+pub(crate) fn is_ladder_width(width: u64, tile: u64) -> bool {
+    width > 0 && (padded_width(width, tile, u64::MAX) == width || width.is_power_of_two())
+}
+
 /// The keys a prefill of `len` rows from row `start` asks for, tile by tile (`step(pos, left)`
 /// = rows the tile takes, its key).
 pub(crate) fn walk<K>(start: u64, len: u64, step: &impl Fn(u64, u64) -> (u64, K)) -> Vec<K> {
@@ -157,6 +193,44 @@ mod tests {
             want.extend(walk(0, len, &bounded));
         }
         assert_eq!(set, want);
+    }
+
+    /// Every tile the shared rule picks takes rows of the prompt, ends inside the context, and
+    /// runs at a ladder width or one of the few power-of-two tiles a tail near the end splits
+    /// into; a padded tile takes all the rows it can. Over every prompt length and start, the
+    /// widths form a set of at most log2(tile) + 3.
+    #[test]
+    fn ladder_tiles_stay_in_the_context_and_use_a_handful_of_widths() {
+        for (tile, max_ctx) in [(16u64, 70u64), (256, 4096 + 37), (200, 1000), (512, 4096), (1, 9)] {
+            let mut widths = BTreeSet::new();
+            for start in 0..max_ctx.min(600) {
+                for len in start + 1..=max_ctx.min(start + 3 * tile + 9) {
+                    let mut pos = start;
+                    while pos < len {
+                        let left = len - pos;
+                        let (rows, w) = ladder_tile(left, tile, max_ctx - pos, true);
+                        assert!(rows >= 1 && rows <= left.min(tile) && rows <= w, "{tile} {start} {len} {pos}");
+                        assert!(pos + w <= max_ctx, "{tile} {start} {len} {pos}: {w}");
+                        assert!(is_ladder_width(w, tile), "{tile}: {w}");
+                        if w > rows {
+                            assert_eq!(rows, left.min(tile));
+                            assert_eq!(w, padded_width(rows, tile, u64::MAX));
+                        }
+                        // unpadded: the same as before the ladder
+                        assert_eq!(ladder_tile(left, tile, max_ctx - pos, false), (left.min(tile), left.min(tile)));
+                        widths.insert(w);
+                        pos += rows;
+                    }
+                }
+            }
+            assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{tile}: {widths:?}");
+        }
+        // a tail with room runs padded; the same tail at the context's end splits
+        assert_eq!(ladder_tile(300, 512, 10_000, true), (300, 512));
+        assert_eq!(ladder_tile(300, 512, 300, true), (256, 256));
+        assert_eq!(ladder_tile(44, 512, 44, true), (32, 32));
+        assert_eq!(ladder_tile(3, 512, 3, true), (2, 2));
+        assert_eq!(ladder_tile(3, 512, 8, true), (3, 8));
     }
 
     #[test]

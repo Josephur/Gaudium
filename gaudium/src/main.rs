@@ -1756,12 +1756,15 @@ fn print_usage() {
          \x20 --build-cache         Compile every recipe an engine load with these options uses\n\
          \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
          \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
-         \x20                       Gemma 4: also the decode steps of every context bucket, the\n\
-         \x20                       text prefill tiles of every ladder width (a prompt's last tile\n\
-         \x20                       is padded to 8, 16, 32, ... rows) at every chunk count, and\n\
-         \x20                       what the given prompts and images launch (a last tile near the\n\
-         \x20                       context's end runs unpadded; image tiles and image sizes); it\n\
-         \x20                       plans the widest prefill tile\n\
+         \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
+         \x20                       16, 32, ... rows; near the context's end it splits into such\n\
+         \x20                       pieces), and the build compiles every width at every chunk\n\
+         \x20                       count, so a text prompt of any length compiles nothing on first\n\
+         \x20                       use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
+         \x20                       4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and\n\
+         \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
+         \x20                       steps of every context bucket and what the given images launch\n\
+         \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
          \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
          \x20                       --generate load with --spec: compile the speculative step\n\
          \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\

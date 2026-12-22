@@ -1710,6 +1710,7 @@ fn is_loop_bound(name: &str) -> bool {
             | "rope_s"
             | "norm_ones"
             | "zero_slot"
+            | "pf_rows"
             | "L_kcache"
             | "L_vcache"
             | "L_vscale"
@@ -2598,6 +2599,29 @@ mod tests {
         let a = build_lin_tile_graph(&spec, 256, &TileForm::PLAIN, &elfs, &[]);
         let b = build_prefill_linear_layer_graph(&spec, 256, &elfs);
         assert_eq!(a.fingerprint("d"), b.fingerprint("d"));
+    }
+
+    /// The plain DeltaNet tile reads its valid rows: the conv prep and the recurrence take the
+    /// `pf_rows` pair `[slot, valid rows]` as their slot input (the kernels stop at the valid
+    /// rows and zero the outputs past them), so a tile padded past the prompt's end leaves the
+    /// conv and recurrent states as its prompt rows do. The tile loop binds it itself.
+    #[test]
+    fn the_plain_deltanet_tile_reads_its_valid_rows() {
+        let spec = dense_spec();
+        let lin = build_prefill_linear_layer_graph(&spec, 64, &[]);
+        let rows = lin
+            .persistent_tensor_specs()
+            .into_iter()
+            .find(|s| s.0 == "pf_rows")
+            .expect("pf_rows");
+        assert_eq!((rows.1, rows.2), (SynDataType::Int32, vec![2]));
+        assert!(!lin.persistent_tensor_specs().iter().any(|s| s.0 == "zero_slot"));
+        assert!(is_loop_bound("pf_rows"));
+        let nodes = lin.node_io_views();
+        for guid in ["gaudium_gdn_prep", "gaudium_gdn_f32"] {
+            let n = nodes.iter().find(|n| n.guid == guid).expect(guid);
+            assert!(n.inputs.iter().any(|t| t.name == "pf_rows"), "{guid}");
+        }
     }
 
     #[test]
