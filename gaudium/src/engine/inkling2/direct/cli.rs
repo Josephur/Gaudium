@@ -163,8 +163,14 @@ fn run(args: &[String]) -> Result<(), String> {
             steps as f64 / decode.max(1e-9),
             if report.stopped_by_eos { ", stopped at EOS" } else { "" }
         );
-        if let (Some(tk), true) = (&tokenizer, verbose) {
-            eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+        if verbose {
+            // The ids in the forms a reference run takes and prints, for token-for-token checks.
+            let list: Vec<String> = ids.iter().map(i32::to_string).collect();
+            eprintln!("[ik2-direct] {id} prompt ids: {}", list.join(","));
+            eprintln!("[ik2-direct] {id} TOKENS: {:?}", report.generated_tokens);
+            if let Some(tk) = &tokenizer {
+                eprintln!("[ik2-direct] {id}: {:?}", tk.decode(&report.generated_tokens, false));
+            }
         }
         prompt_total += ids.len() as u64;
         gen_total += report.generated_tokens.len() as u64;
