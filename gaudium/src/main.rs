@@ -665,6 +665,10 @@ fn print_usage() {
          \x20                       --card-fair-pause seconds is enough to yield (default 600; 0 =\n\
          \x20                       off)\n\
          \x20 --card-fair-pause <secs> See --card-fair-wait (default 10)\n\
+         \x20 --card-fair-max-wait <secs> Once the oldest waiting job has waited this long, no\n\
+         \x20                       request starts until the card has gone back: it goes as soon\n\
+         \x20                       as the running ones end, whatever the pause, and the chats\n\
+         \x20                       that wait queue again behind that job (default 0 = off)\n\
          \x20 --idle-release <secs> With --card-queue: give the card back after this many idle\n\
          \x20                       seconds when nobody waits (default 1800; 0 = keep it). hold\n\
          \x20                       (POST /gaudium/engine) beats every idle rule\n\
@@ -4859,6 +4863,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut idle_release = gaudium::server::CardQueueConfig::DEFAULT_RELEASE_S;
     let mut card_fair_wait = gaudium::server::CardQueueConfig::DEFAULT_FAIR_WAIT_S;
     let mut card_fair_pause = gaudium::server::CardQueueConfig::DEFAULT_FAIR_PAUSE_S;
+    let mut card_fair_max_wait = gaudium::server::CardQueueConfig::DEFAULT_MAX_WAIT_S;
     // the card-queue settings file: flag, then env, then `queue.conf` in the card-lock state directory
     let mut queue_config: Option<PathBuf> = env::var_os("GAUDIUM_QUEUE_CONFIG")
         .filter(|s| !s.is_empty())
@@ -5362,7 +5367,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 card_lane = gaudium::server::CardLane::parse(&next_val(&mut i, "--card-lane")?)?
             }
             f @ ("--card-lease" | "--idle-yield" | "--idle-release" | "--card-fair-wait"
-            | "--card-fair-pause") => {
+            | "--card-fair-pause" | "--card-fair-max-wait") => {
                 let s = next_val(&mut i, f)?;
                 let v: u64 = s.parse().map_err(|_| format!("invalid {f} '{s}'"))?;
                 match f {
@@ -5373,6 +5378,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     "--idle-yield" => idle_yield = v,
                     "--idle-release" => idle_release = v,
                     "--card-fair-wait" => card_fair_wait = v,
+                    "--card-fair-max-wait" => card_fair_max_wait = v,
                     _ => card_fair_pause = v,
                 }
             }
@@ -5824,6 +5830,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             pause_s: card_fair_pause,
             fair_s: card_fair_wait,
             release_s: idle_release,
+            max_wait_s: card_fair_max_wait,
         },
         control: gaudium::server::CardControl::from_env(),
         beat_s: 30,
