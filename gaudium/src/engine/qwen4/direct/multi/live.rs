@@ -975,5 +975,20 @@ mod setup_tests {
                 Err(e) => panic!("ctx={ctx}: {e}"),
             }
         }
+        // A served load also holds a card vision tower and the NIC observatory buffers: at 1M
+        // its prompt tile narrows to what fits beside them instead of the load failing.
+        let vs = crate::vision::VisionSpec::from_model_dir(&model).unwrap();
+        let tower = crate::engine::direct_vit::Tower {
+            routed: true,
+            ..crate::engine::direct_vit::qwen_vl::tower(&vs, 4096).unwrap()
+        };
+        let site = Site::Card(tower);
+        let ctx = 1_048_576;
+        let taps = DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
+        let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site)).unwrap();
+        let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
+        let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site)).unwrap().planned();
+        eprintln!("served ctx={ctx} widths={widths:?} planned={:.2}GiB", planned as f64 / (1u64 << 30) as f64);
+        assert!(planned <= hbm_limit() && widths.len() < 6);
     }
 }
