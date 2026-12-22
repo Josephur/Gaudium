@@ -245,6 +245,9 @@ enum Event {
     /// A drained step whose leading rows became final: their readouts are
     /// in the request's tap.
     Tapped(usize),
+    /// A full logits row of input position `pos` for the request's own
+    /// picker, with the channel of its token.
+    Pick(Vec<u16>, u32, SyncSender<i32>),
 }
 
 struct Request {
@@ -274,7 +277,7 @@ impl Request {
         live: &crate::live_report::LiveReporter,
         lease: &Lease,
     ) -> Reply<Ran> {
-        let prompt = Prompt { ids: &self.prompt, embeds, stop: &self.stop, pick: self.pick, blocks };
+        let prompt = Prompt { ids: &self.prompt, embeds, stop: &self.stop, pick: &self.pick, blocks };
         prompt::run(resident, kept, &prompt, self.reuse, live, &|| lease.verify())
             .map_err(|e| format!("Muse Glimmer prefill: {e}"))
     }
@@ -308,6 +311,17 @@ pub(super) trait Host {
     /// A step's leading `rows` rows became final and their readouts are in
     /// the request's tap.
     fn tapped(&mut self, _rows: usize) {}
+    /// The token after the full logits row of input position `pos`, picked
+    /// with the request's penalties, bias, grammar and log probabilities.
+    /// Only a host whose request [`super::sample::reads_rows`] is asked.
+    fn pick(&mut self, _row: Vec<u16>, _pos: u32) -> Reply<i32> {
+        Err("this Muse Glimmer host picks no rows".into())
+    }
+    /// The host picks the request's rows although its fields do not say so
+    /// (the parent of a worker child holds them).
+    fn picks_rows(&self) -> bool {
+        false
+    }
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
@@ -729,7 +743,7 @@ fn serve_k0(
             first
         } else {
             resident
-                .pick_logits(req.pick, pos - 1)
+                .pick_logits(&req.pick, pos - 1)
                 .map_err(|e| format!("readout step {step}: {e}"))?
         };
         generated.push(next_tok as i32);
@@ -833,7 +847,7 @@ fn serve_block(
         Some(tok) => Some(tok),
         None => Some(
             resident
-                .pick_logits(req.pick, (prompt_len - 1) as u32)
+                .pick_logits(&req.pick, (prompt_len - 1) as u32)
                 .map_err(|e| Fail::Device(e.to_string()))?,
         ),
     };
@@ -877,7 +891,7 @@ fn serve_block(
         &mut super::spec::BlockTarget {
             resident,
             host,
-            pick: req.pick,
+            pick: &req.pick,
             tapped: &notify,
         },
         &mut Wire { reply: &req.reply },
@@ -1395,7 +1409,10 @@ fn pump(
                 if track {
                     generated.push(id);
                 }
-                host.token(id);
+                // A failed pick's stand-in token never reaches the client.
+                if host_err.is_none() {
+                    host.token(id);
+                }
             }
             Ok(Ok(Event::Fusion(call, answer))) => {
                 let served = if host_err.is_some() {
@@ -1417,16 +1434,31 @@ fn pump(
                         if let Err(e) = served {
                             // No answer channel: end the request at its next
                             // block boundary and fail it when the owner is done.
-                            host_err.get_or_insert(e);
+                            host_err.get_or_insert(format!("Muse Glimmer DFusion: {e}"));
                             stop.store(true, Ordering::Relaxed);
                         }
                     }
                 }
             }
             Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
+            Ok(Ok(Event::Pick(row, pos, tx))) => {
+                // A refused pick (a grammar with no way on, a lost link) fails
+                // the request, not the engine: the owner gets a stand-in token
+                // and stops at its next check.
+                let picked = if host_err.is_some() {
+                    0
+                } else {
+                    host.pick(row, pos).unwrap_or_else(|e| {
+                        host_err.get_or_insert(format!("Muse Glimmer pick: {e}"));
+                        stop.store(true, Ordering::Relaxed);
+                        0
+                    })
+                };
+                let _ = tx.send(picked);
+            }
             Ok(Ok(Event::Done(report))) => {
                 return match host_err {
-                    Some(e) => Pumped::Rejected(format!("Muse Glimmer DFusion: {e}")),
+                    Some(e) => Pumped::Rejected(e),
                     None => Pumped::Done(report),
                 };
             }
@@ -1445,6 +1477,8 @@ struct TapHost<'a> {
     tap: Option<&'a crate::dfusion::Tap>,
     cancel: Option<&'a AtomicBool>,
     on_token: &'a mut dyn FnMut(i32),
+    /// The request's picker, for a request that reads its rows.
+    picker: Option<(&'a GenParams, crate::engine::direct_batch_pick::Control)>,
 }
 
 impl Host for TapHost<'_> {
@@ -1460,6 +1494,27 @@ impl Host for TapHost<'_> {
             .ok_or("a DFusion call reached a request without a tap")?;
         fusion::serve_tap(tap, call, generated)
     }
+    fn pick(&mut self, mut row: Vec<u16>, pos: u32) -> Reply<i32> {
+        let (p, control) = self
+            .picker
+            .as_mut()
+            .ok_or("a row reached a request without a picker")?;
+        control.pick_row(p, &mut row, pos + 1, pos)
+    }
+}
+
+/// The owner's end of a request's picker: each row travels to the request's
+/// thread in order, and its token comes back.
+fn row_pick(reply: &SyncSender<Reply<Event>>) -> super::sample::RowPick {
+    let reply = reply.clone();
+    Arc::new(move |row, pos| {
+        fn gone<E>(_: E) -> String {
+            "the request's picker left".to_string()
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        reply.send(Ok(Event::Pick(row, pos, tx))).map_err(gone)?;
+        rx.recv().map_err(gone)
+    })
 }
 
 impl Engine {
@@ -1507,6 +1562,8 @@ impl Engine {
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
+        // A worker child's request arrives without the fields its parent picks with.
+        let rows = super::sample::reads_rows(p) || host.picks_rows();
         let (reply, events) = mpsc::sync_channel(1);
         let req = Request {
             images,
@@ -1517,7 +1574,7 @@ impl Engine {
             extra_eos_ids: p.extra_eos_ids.clone(),
             force_tokens: p.force_tokens.clone(),
             route,
-            pick: super::sample::Choice::new(p)?,
+            pick: super::sample::Choice::new(p, rows.then(|| row_pick(&reply)))?,
             tap: p.insight.clone(),
             stop: stop.clone(),
             reply,
@@ -1591,6 +1648,10 @@ impl GenEngine for Engine {
             tap: p.dfusion.as_ref(),
             cancel,
             on_token,
+            picker: super::sample::reads_rows(p)
+                .then(|| crate::engine::direct_batch_pick::Control::new(p, prompt.len()))
+                .flatten()
+                .map(|c| (p, c)),
         };
         self.generate_with(prompt, p, pace, &mut host)
     }
@@ -1953,6 +2014,50 @@ mod tests {
         let seen: Vec<&[i32]> = host.calls.iter().map(|(_, g)| g.as_slice()).collect();
         assert_eq!(seen, [&[5][..], &[5], &[5, 9, 9, 4], &[5, 9, 9, 4]]);
         assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    /// The owner hands each row to the request's own picker on the request's
+    /// thread; a refused pick fails the request, never streams its stand-in
+    /// token, and leaves the engine up.
+    #[test]
+    fn rows_reach_the_requests_picker_and_a_refused_pick_fails_only_the_request() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        let p = GenParams {
+            penalties: Penalties {
+                bias: TokenMask::new(vec![(3, Bias::Ban)]),
+                ..Penalties::for_vocab(VOCAB as u64)
+            },
+            ..Default::default()
+        };
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner_stop = Arc::clone(&stop);
+        let owner = thread::spawn(move || {
+            let pick = row_pick(&reply);
+            let mut row = vec![0u16; VOCAB];
+            row[3] = 0x4080; // 4.0, banned
+            row[7] = 0x4000; // 2.0
+            assert_eq!(pick(row.clone(), 8), Ok(7));
+            reply.send(Ok(Event::Token(7))).unwrap();
+            assert!(!owner_stop.load(Ordering::Relaxed));
+            row[5] = 0x7fc0; // NaN: the picker refuses the row
+            assert_eq!(pick(row, 9), Ok(0));
+            assert!(owner_stop.load(Ordering::Relaxed));
+            reply.send(Ok(Event::Token(0))).unwrap();
+            reply.send(Ok(Event::Done(Box::default()))).unwrap();
+        });
+        let mut seen = Vec::new();
+        let mut on_token = |t| seen.push(t);
+        let mut host = TapHost {
+            tap: None,
+            cancel: None,
+            on_token: &mut on_token,
+            picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+        };
+        let ended = pump(&events, &stop, false, &mut host);
+        owner.join().unwrap();
+        assert!(matches!(ended, Pumped::Rejected(e) if e.contains("pick")));
+        assert_eq!(seen, [7]);
     }
 
     #[test]

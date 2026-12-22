@@ -8029,10 +8029,9 @@ fn logprob_fields_out_of_range_are_refused() {
         let (status, r) = h.chat(extra);
         assert_eq!(status, 200, "{extra}: {}", r.dump());
     }
-    // a model whose engine has no readout (Muse Glimmer on one lane) refuses rather than answering
-    // without logprobs
+    // a model whose engine has no readout refuses rather than answering without logprobs
     let h = model_harness_edit("moe", CALL_FORM_TEMPLATE, Some(CALL_FORM_CONFIG), None, |_| {}, |m| {
-        m.spec.family = crate::model_spec::ModelFamily::MuseGlimmer;
+        m.spec.family = crate::model_spec::ModelFamily::Gemma4Assistant;
     });
     let (status, r) = h.chat(",\"logprobs\":true");
     assert_eq!(status, 400, "{}", r.dump());

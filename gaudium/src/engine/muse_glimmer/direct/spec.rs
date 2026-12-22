@@ -1283,7 +1283,7 @@ pub(super) fn draft_block(
 pub(super) struct BlockTarget<'a> {
     pub(super) resident: &'a mut ResidentModel,
     pub(super) host: Option<&'a DraftHost>,
-    pub(super) pick: super::sample::Choice,
+    pub(super) pick: &'a super::sample::Choice,
     /// Told the rows of each drained step that became final.
     pub(super) tapped: &'a dyn Fn(usize),
 }
@@ -1305,7 +1305,7 @@ impl super::fusion::Target for BlockTarget<'_> {
         let t = std::time::Instant::now();
         self.resident.block_pass(block, pos, true)?;
         let t = crate::engine::direct_trace::host_part("block pass with its inputs", t);
-        if !self.pick.sampled() {
+        if !self.pick.reads_rows() {
             let picks = self.resident.block_argmax();
             crate::engine::direct_trace::host_part("block picks read", t);
             return picks;

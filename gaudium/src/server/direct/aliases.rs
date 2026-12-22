@@ -40,7 +40,6 @@ pub(in crate::server) enum Route {
         bytes: u64,
     },
     Glimmer {
-        batch: bool,
         h6: PathBuf,
         profile: Option<PathBuf>,
         bytes: u64,
@@ -713,7 +712,7 @@ pub fn run_routed_server(
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 // The batched lanes run no taps: they open without the profile.
                 let profile = nic.clone().filter(|_| par == 1);
-                routes.insert(id.clone(), Route::Glimmer { batch: par > 1, h6: h6.clone(), profile, bytes });
+                routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), profile, bytes });
             }
             if let Some(ref p) = nic {
                 crate::engine::insight::direct::stock::preflight(p)?;
@@ -806,16 +805,16 @@ mod tests {
     }
 
     #[test]
-    fn glimmer_readout_follows_the_alias_lane_count() {
+    fn glimmer_reads_rows_at_every_lane_count() {
+        // one lane: the request's own picker; batched: the parent's, per lane
         use super::super::Comparison;
         for lanes in [1, 2, 64] {
-            let batch = lanes > 1;
-            let route = Route::Glimmer { batch, h6: "unused".into(), profile: None, bytes: 1 };
+            let route = Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1 };
             let routes = Comparison::Aliases(Routes::from([("glimmer".into(), route)]));
-            assert_eq!(routes.host_readout("glimmer"), Some(batch));
+            assert_eq!(routes.host_readout("glimmer"), Some(true));
             let family = crate::model_spec::ModelFamily::MuseGlimmer;
-            assert_eq!(crate::engine::has_logprob_readout(family, lanes), batch);
-            assert_eq!(crate::engine::applies_penalties(family, lanes), batch);
+            assert!(crate::engine::has_logprob_readout(family, lanes));
+            assert!(crate::engine::applies_penalties(family, lanes));
         }
     }
 

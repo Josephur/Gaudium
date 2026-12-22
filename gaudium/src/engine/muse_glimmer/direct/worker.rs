@@ -52,6 +52,8 @@ impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
 use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
+use super::VOCAB;
+use crate::engine::direct_batch_pick::Control;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
@@ -113,7 +115,12 @@ const T_RADAR: u8 = 24;
 const T_PROBES: u8 = 25;
 /// Child to parent, at any time: one completed observatory record.
 const T_OBSERVATION: u8 = 26;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERA");
+/// Child to parent, one-lane request whose rows the parent picks: the input
+/// position, then the full logits row.
+const P_ROW: u8 = 27;
+/// Parent to child: the picked token, or -1 and the refusal's text.
+const P_PICK: u8 = 28;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERB");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -173,6 +180,27 @@ impl Link {
             }
         }
         Ok(self.read.buffer().first().copied())
+    }
+
+    /// One full logits row of input position `pos`.
+    fn send_row(&mut self, pos: u32, row: &[u16]) -> io::Result<()> {
+        self.send_u32(pos)?;
+        self.send_u64(row.len() as u64)?;
+        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.write.write_all(&bytes)
+    }
+
+    // TODO(rusty-bends-overhaul): a received row holds exactly one entry per
+    // vocabulary token.
+    fn recv_row(&mut self) -> io::Result<(u32, Vec<u16>)> {
+        let pos = self.recv_u32()?;
+        if self.recv_u64()? != VOCAB as u64 {
+            return Err(bad("worker logits row of the wrong width"));
+        }
+        let mut bytes = vec![0u8; 2 * VOCAB];
+        self.read.read_exact(&mut bytes)?;
+        let row = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+        Ok((pos, row))
     }
 
     fn send_block(&mut self, ids: &[i32; BLOCK]) -> io::Result<()> {
@@ -586,12 +614,16 @@ impl Readouts {
 /// tap. The learned head never leaves this process.
 // TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
 // carries one and the loaded verifier can send that frame; steps strictly increase.
+// A row reaches the request's picker only when the request reads its rows, at
+// most once per output token, in increasing input positions.
+#[allow(clippy::too_many_arguments)]
 fn drive(
     link: &mut Link,
     tap: Option<&crate::dfusion::Tap>,
     insight: Option<&InsightTap>,
     mode: Mode,
     cancel: Option<&AtomicBool>,
+    mut picks: Option<(&GenParams, &mut Control)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let mut generated: Vec<i32> = Vec::new();
@@ -600,6 +632,7 @@ fn drive(
     let mut cancel_sent = false;
     let mut host_err: Option<String> = None;
     let mut last_step: Option<u64> = None;
+    let mut last_pick: Option<u32> = None;
     loop {
         if !cancel_sent && (host_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
         {
@@ -662,6 +695,25 @@ fn drive(
                     host_err.get_or_insert(e);
                 }
             }
+            P_ROW => {
+                let (p, control) = picks
+                    .as_mut()
+                    .ok_or_else(|| bad("unsolicited worker logits row"))?;
+                let (pos, mut row) = link.recv_row()?;
+                if last_pick.is_some_and(|last| pos <= last) {
+                    return Err(bad("worker logits rows out of order"));
+                }
+                last_pick = Some(pos);
+                link.tag(P_PICK)?;
+                match control.pick_row(p, &mut row, pos + 1, pos) {
+                    Ok(token) => link.send_i32(token)?,
+                    Err(e) => {
+                        link.send_i32(-1)?;
+                        link.send_text(clip(&e, MAX_FAIL_TEXT))?;
+                    }
+                }
+                link.flush()?;
+            }
             T_OBSERVATION => taps::read_observation(&mut link.read)?,
             T_STEP => {
                 if insight.is_none() {
@@ -712,7 +764,11 @@ impl Proxy {
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
         let images = std::mem::take(&mut self.pending_images);
-        super::sample::Choice::new(p)?;
+        super::sample::check(p)?;
+        // The request's grammar, counts and log probabilities stay here: the
+        // child sends each row it picks from, and this side answers.
+        let rows = super::sample::reads_rows(p);
+        let mut control = rows.then(|| Control::new(p, prompt.len())).flatten();
         if p.insight.is_some() && !self.tapped {
             return Err("this Muse Glimmer Direct worker loaded no taps".into());
         }
@@ -742,8 +798,10 @@ impl Proxy {
             link.send_controls(p, pace)?;
             link.tag(u8::from(p.insight.is_some()))?;
             link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
+            link.tag(u8::from(rows))?;
             link.flush()?;
-            drive(link, p.dfusion.as_ref(), p.insight.as_ref(), mode, cancel, on_token)
+            let picks = control.as_mut().map(|c| (p, c));
+            drive(link, p.dfusion.as_ref(), p.insight.as_ref(), mode, cancel, picks, on_token)
         })();
         if !matches!(run, Ok(Ended::Done(..))) {
             if let Some(tap) = &p.insight {
@@ -1036,6 +1094,8 @@ struct LinkHost<'a> {
     /// Readouts that were published before their step was announced: the
     /// owner publishes a step beside its next program.
     early: Vec<crate::nic::insight::Item>,
+    /// The parent picks this request's tokens from its rows.
+    rows: bool,
 }
 
 impl LinkHost<'_> {
@@ -1112,6 +1172,39 @@ impl Host for LinkHost<'_> {
         self.stop
     }
 
+    fn picks_rows(&self) -> bool {
+        self.rows
+    }
+
+    fn pick(&mut self, row: Vec<u16>, pos: u32) -> Reply<i32> {
+        if !self.rows {
+            return Err("this worker request picks no rows".into());
+        }
+        let asked = (|| -> io::Result<Reply<i32>> {
+            self.link.tag(P_ROW)?;
+            self.link.send_row(pos, &row)?;
+            self.link.flush()?;
+            loop {
+                match self.link.code()? {
+                    CANCEL => self.stop = true,
+                    P_PICK => {
+                        return Ok(match self.link.recv_i32()? {
+                            -1 => Err(self.link.recv_text()?),
+                            id if fusion::token_ok(id) => Ok(id),
+                            _ => return Err(bad("picked token outside the vocabulary")),
+                        })
+                    }
+                    _ => return Err(bad("unexpected answer to a logits row")),
+                }
+            }
+        })();
+        asked.unwrap_or_else(|e| {
+            let why = format!("Muse Glimmer Direct pick link: {e}");
+            self.fail(why.clone());
+            Err(why)
+        })
+    }
+
     // TODO(rusty-bends-overhaul): only an explicit seed decision can skip
     // verification. The owner checks every block's anchor and vocabulary.
     fn fusion(&mut self, call: Call, _generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
@@ -1164,9 +1257,14 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
             tap.set_base(base);
         }
         params.insight = insight;
-        Ok((prompt, params, pace))
+        let rows = match link.code()? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad("invalid worker flag")),
+        };
+        Ok((prompt, params, pace, rows))
     })();
-    let (prompt, params, pace) =
+    let (prompt, params, pace, rows) =
         frame.map_err(|e| format!("Muse Glimmer Direct worker request: {e}"))?;
     if params.insight.is_some() && !engine.tapped() {
         return Err("a readout was requested from a worker without taps".into());
@@ -1179,6 +1277,7 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
         tap: params.insight.clone(),
         steps: 0,
         early: Vec::new(),
+        rows,
     };
     let result = engine.generate_with(&prompt, &params, pace, &mut host);
     // The last step's readouts were published when the request ended.
@@ -1295,6 +1394,7 @@ mod tests {
             tap: None,
             steps: 0,
             early: Vec::new(),
+            rows: false,
         }
     }
 
@@ -1440,7 +1540,7 @@ mod tests {
         });
         let tap = Tap::new(None, None, 1, Default::default());
         let mut seen = Vec::new();
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |t| {
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |t| {
             seen.push(t)
         })
         .unwrap();
@@ -1485,7 +1585,7 @@ mod tests {
             done(&mut child, &report_of(&[39, 40, 55]));
         });
         let tap = Tap::test_seed(&[(&[39, 40], 42)]);
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Seed, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Seed, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Done(r, _) if r.generated_tokens == [39, 40, 55]));
     }
@@ -1532,7 +1632,7 @@ mod tests {
             child.flush().unwrap();
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("lost alignment")));
         assert_eq!(tap.observed().frames, 0);
@@ -1563,7 +1663,7 @@ mod tests {
             done(&mut child, &r);
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("DFusion")));
     }
@@ -1599,7 +1699,7 @@ mod tests {
             child.send_call(&call).unwrap();
             child.flush().unwrap();
             assert!(
-                drive(&mut parent, tap, None, mode, None, &mut |_| {}).is_err(),
+                drive(&mut parent, tap, None, mode, None, None, &mut |_| {}).is_err(),
                 "{call:?}"
             );
         }
@@ -1612,13 +1712,13 @@ mod tests {
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.flush().unwrap();
-        assert!(drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).is_err());
         let (mut parent, mut child) = pair();
         send_token(&mut child, -1).unwrap();
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
         let (mut parent, child) = pair();
         drop(child);
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
     }
 
     // The owner publishes a step's readouts beside its next program: they
@@ -1649,7 +1749,7 @@ mod tests {
         done(&mut child, &report_of(&[40, 41, 42, 43, 44]));
         let tap = InsightTap::new();
         tap.set_base(base);
-        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, None, &mut |_| {}).unwrap();
         assert!(matches!(ended, Ended::Done(..)));
         let steps: Vec<(u64, u64)> = tap
             .drain()
@@ -1710,7 +1810,7 @@ mod tests {
         let tap = InsightTap::new();
         tap.set_base(base);
         let mut seen = Vec::new();
-        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, &mut |t| {
+        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, None, &mut |t| {
             seen.push(t)
         })
         .unwrap();
@@ -1774,7 +1874,7 @@ mod tests {
             done(&mut child, &report_of(&[40]));
             let got = tap();
             assert!(
-                drive(&mut parent, None, Some(&got), Mode::Plain, None, &mut |_| {}).is_err(),
+                drive(&mut parent, None, Some(&got), Mode::Plain, None, None, &mut |_| {}).is_err(),
                 "{what}"
             );
         }
@@ -1794,7 +1894,73 @@ mod tests {
         child.tag(T_STEP).unwrap();
         child.send_u64(1).unwrap();
         child.flush().unwrap();
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
+    }
+
+    /// A request whose rows the parent picks: each row crosses the link, the
+    /// parent's picker answers with the request's own fields, a refusal comes
+    /// back as text, and a row the request did not ask for breaks the link.
+    #[test]
+    fn the_parent_picks_the_rows_of_a_penalised_worker_request() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        let p = GenParams {
+            penalties: Penalties {
+                bias: TokenMask::new(vec![(3, Bias::Ban)]),
+                ..Penalties::for_vocab(VOCAB as u64)
+            },
+            ..Default::default()
+        };
+        assert!(super::super::sample::reads_rows(&p));
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.rows = true;
+            assert!(host.picks_rows());
+            let mut row = vec![0u16; VOCAB];
+            row[3] = 0x4080;
+            row[7] = 0x4000;
+            assert_eq!(host.pick(row.clone(), 19), Ok(7));
+            host.token(7);
+            row[5] = 0x7f80; // +inf
+            assert!(host.pick(row, 20).unwrap_err().contains("nonfinite"));
+            assert!(host.broken.is_none());
+            done(&mut child, &report_of(&[7]));
+        });
+        let mut control = Control::new(&p, 20).unwrap();
+        let mut got = Vec::new();
+        let ended = drive(&mut parent, None, None, Mode::Plain, None, Some((&p, &mut control)), &mut |t| got.push(t))
+            .unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Done(..)));
+        assert_eq!(got, [7]);
+
+        // Without a picker, or out of order, a row breaks the link.
+        for (picks, positions) in [(false, vec![3u32]), (true, vec![3, 3])] {
+            let (mut parent, mut child) = pair();
+            // A row outgrows the socket's buffer: the child writes beside the parent.
+            let worker = thread::spawn(move || {
+                for pos in positions {
+                    child.tag(P_ROW)?;
+                    child.send_row(pos, &vec![0u16; VOCAB])?;
+                    child.flush()?;
+                    // the parent's answer to an accepted row
+                    if child.code()? == P_PICK {
+                        child.recv_i32()?;
+                    }
+                }
+                io::Result::Ok(())
+            });
+            let mut control = Control::new(&p, 4).unwrap();
+            let picks = picks.then_some((&p, &mut control));
+            assert!(drive(&mut parent, None, None, Mode::Plain, None, picks, &mut |_| {}).is_err());
+            drop(parent);
+            let _ = worker.join().unwrap();
+        }
+        // A row of the wrong width is refused before it is read.
+        let (mut parent, mut child) = pair();
+        child.send_row(1, &[0u16; 4]).unwrap();
+        child.flush().unwrap();
+        assert!(parent.recv_row().is_err());
     }
 
     #[test]
@@ -1819,7 +1985,7 @@ mod tests {
         });
         let cancel = AtomicBool::new(false);
         let mut seen = 0;
-        let ended = drive(&mut parent, None, None, Mode::Plain, Some(&cancel), &mut |_| {
+        let ended = drive(&mut parent, None, None, Mode::Plain, Some(&cancel), None, &mut |_| {
             seen += 1;
             cancel.store(true, Ordering::Relaxed);
         })
