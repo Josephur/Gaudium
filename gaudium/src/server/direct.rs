@@ -29,7 +29,9 @@ impl Comparison {
                 Route::Q3Batch { .. } | Route::Q4Batch { .. }
                 | Route::Qwen4 { .. } | Route::DSpine { .. }
                 // one lane: the request's own picker; batched: the parent's
-                | Route::Glimmer { .. } => true,
+                | Route::Glimmer { .. }
+                // the parent picks every row a request controls
+                | Route::Gemma4 { .. } => true,
             }),
         }
     }

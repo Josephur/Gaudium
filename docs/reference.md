@@ -1410,9 +1410,12 @@ Generate options:
                         K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, drafters, FP8, images, prefix
-                        reuse, penalties, grammars and logprobs are refused for now.
+                        inputs and shared-key layers, drafters, FP8, images and prefix
+                        reuse are refused for now.
                         Kernels come from --kernels.
+                        With --serve, --g4-direct-model <id> selects a Gemma 4
+                        alias it serves (repeatable). --g4-direct-worker is an
+                        internal socket entry point.
   --g4-direct-check     With --g4-direct: run the first sliding and the first global
                         layer on the prompt's embedding (up to 40 rows, then 4 steps)
                         against a host reference from the checkpoint, print the

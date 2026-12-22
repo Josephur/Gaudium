@@ -25,6 +25,8 @@ pub(crate) mod program;
 pub(crate) mod runtime;
 mod check;
 mod engine;
+pub(crate) mod worker;
 
 pub use check::check;
-pub use engine::{load, serving_bytes};
+pub use engine::serving_bytes;
+pub use worker::{load, serve_worker};
