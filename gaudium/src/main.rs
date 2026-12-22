@@ -1764,8 +1764,8 @@ fn print_usage() {
          \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
          \x20                       end it splits into such pieces), and the build compiles every\n\
          \x20                       width at every chunk count, so a text prompt of any length\n\
-         \x20                       compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
-         \x20                       4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and\n\
+         \x20                       compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8\n\
+         \x20                       hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;\n\
          \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
          \x20                       steps of every context bucket and what the given images launch\n\
          \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\

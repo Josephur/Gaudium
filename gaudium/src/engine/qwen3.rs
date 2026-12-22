@@ -78,7 +78,8 @@ pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 /// The padded rows are computed past the prompt's end and nothing reads them: each attention
 /// layer's K / V rows there are written again by the decode step of their position before any
 /// read (and a causal row never reads a later one); a DeltaNet layer's kernels stop at the
-/// tile's valid rows (`pf_rows`), so its states take the prompt's rows only; the routed experts
+/// tile's valid rows (`pf_rows`) in both forms (plain and chunked MME), so its states take the
+/// prompt's rows only; the routed experts
 /// count and stage the prompt's rows only; the head reads the last prompt row.
 pub(crate) fn q3_tile_at(
     pos: u64,
@@ -93,14 +94,14 @@ pub(crate) fn q3_tile_at(
     (rows, t, (pos + t).div_ceil(KV_CHUNK).clamp(1, max_chunks))
 }
 
-/// Whether a load's prefill pads its last tiles up the ladder: not under calibration (whose
-/// statistics take every row of a tile), and not when the DeltaNet layers run in the chunked MME
-/// form, whose kernels take every row of a tile into the recurrent and conv states (the plain
-/// form's stop at the tile's valid rows).
+/// Whether a load's prefill pads its last tiles up the ladder: not under calibration, whose
+/// statistics take every row of a tile. Both DeltaNet forms stop at a tile's valid rows (the
+/// plain form's prep and recurrence, the chunked MME form's prep and gate), so a padded row
+/// reaches no recurrent or conv state.
 // TODO(rusty-bends-overhaul): pads only if no recurrent layer of the load runs a kernel that
 // takes rows past the tile's valid rows into its state.
-pub(crate) fn q3_tile_pads(calibrating: bool, has_gdn: bool, gdn_mme: bool) -> bool {
-    !calibrating && !(has_gdn && gdn_mme)
+pub(crate) fn q3_tile_pads(calibrating: bool) -> bool {
+    !calibrating
 }
 
 /// Every `(tile width, chunks)` a prefill of a prompt of up to `max_ctx` rows runs.
@@ -3147,11 +3148,7 @@ impl Qwen3Engine {
         // requests) are taken from the recipe cache here, on several threads, so a new prompt
         // length does not load or compile them inside a request. `build_cache` compiles every
         // tile key a prompt runs (padded), or the first and the last chunk count (unpadded).
-        let pf_pads = q3_tile_pads(
-            cfg.fp8_calibrate || cfg.kv_calibrate,
-            has_gdn,
-            pf.form.mme,
-        );
+        let pf_pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
         let tile_keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pf_pads);
         if prefill_tile > 1 {
             let t_tail = Instant::now();
@@ -3265,13 +3262,8 @@ impl Qwen3Engine {
                     &[(
                         later,
                         format!(
-                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (this load's last tiles run unpadded: {})",
+                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (a calibration load's last tiles run unpadded)",
                             max_chunks.saturating_sub(1),
-                            if cfg.fp8_calibrate || cfg.kv_calibrate {
-                                "a calibration load"
-                            } else {
-                                "the DeltaNet layers' chunked MME form"
-                            }
                         ),
                     )],
                 );
@@ -7270,15 +7262,12 @@ mod tests {
         }
     }
 
-    /// Padding stays off where a padded row would reach a state: a calibration load, and the
-    /// chunked MME form of the DeltaNet layers.
+    /// Padding stays off where a padded row would reach a statistic: a calibration load. Both
+    /// DeltaNet forms stop at the tile's valid rows (see the prefill graph tests).
     #[test]
-    fn padding_is_off_for_calibration_and_the_chunked_deltanet_form() {
-        assert!(q3_tile_pads(false, false, false));
-        assert!(q3_tile_pads(false, false, true), "an attention-only model has no DeltaNet form");
-        assert!(q3_tile_pads(false, true, false));
-        assert!(!q3_tile_pads(false, true, true));
-        assert!(!q3_tile_pads(true, false, false));
+    fn padding_is_off_for_calibration_only() {
+        assert!(q3_tile_pads(false));
+        assert!(!q3_tile_pads(true));
         // the `pf_rows` pair sits inside the cursor buffers of the tile loop and of a super-tile
         assert!(PF_ROWS_OFF >= 8 && PF_ROWS_OFF + 8 <= 256);
         let mut b = [0xffu8; 8];

@@ -1032,7 +1032,7 @@ fn append_linear_layer_mme(
     t: u64,
     form: &TileForm,
 ) -> TensorId {
-    let core = append_linear_first_mme(gb, spec, x, slot, lpfx, t, form);
+    let core = append_linear_first_mme(gb, spec, x, slot, true, lpfx, t, form);
     let attn = super::add_linear_bf16_interm(
         gb,
         core,
@@ -1047,12 +1047,18 @@ fn append_linear_layer_mme(
 
 /// The first half of a Gated DeltaNet tile layer with the chunked MME recurrence: everything up
 /// to the gated, normed recurrence rows `core` (`{value heads * value dim, t}` BF16), which it
-/// returns. Reads and writes the layer's recurrent and conv state.
+/// returns. Reads and writes the layer's recurrent and conv state. With `valid_rows`, `slot` is
+/// the tile's `pf_rows` pair `[slot, valid rows]`: the conv prep and the gate stop at the valid
+/// rows and treat the rows past them as the pad rows of the last chunk (zero q / k / v, the last
+/// real row's decay, beta 0), so a tile padded past the prompt's end leaves the conv and
+/// recurrent states as its prompt rows do. Without it `slot` is `[slot]` and every row is real.
+#[allow(clippy::too_many_arguments)]
 fn append_linear_first_mme(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     slot: TensorId,
+    valid_rows: bool,
     lpfx: &str,
     t: u64,
     form: &TileForm,
@@ -1134,10 +1140,11 @@ fn append_linear_first_mme(
 
     // gate: lanes 0..63 the chunk-local cumulative log decay, 64..127 beta
     let gate = gb.add_intermediate(format!("{lpfx}gb"), f32t, &[128, tp]);
+    let gate_in = [ba, a_log, dt_bias, slot];
     gb.add_node(
         "gaudium_gdn_gate",
         format!("{lpfx}gdn_gate"),
-        &[ba, a_log, dt_bias],
+        &gate_in[..if valid_rows { 4 } else { 3 }],
         &[gate],
         &u32_params(&[c as u32]),
     );
@@ -1242,7 +1249,8 @@ pub fn build_lin_tile_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let slot = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+    // the tile's valid rows: a prompt's last tile runs padded up the ladder (`q3_tile_at`)
+    let slot = gb.get_or_add_persistent_tensor("pf_rows", SynDataType::Int32, &[2]);
     let _ = append_linear_layer_mme(&mut gb, spec, x_in, slot, "L_", t, form);
     gb
 }
@@ -1514,8 +1522,9 @@ pub fn build_half_graph(
         None => {}
         Some(FirstHalf::Lin) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
+            // the wavefront runs full tiles only: every row is real
             let slot = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
-            let _ = append_linear_first_mme(&mut gb, spec, x_in, slot, "L_", t, form);
+            let _ = append_linear_first_mme(&mut gb, spec, x_in, slot, false, "L_", t, form);
         }
         Some(FirstHalf::Attn(nch)) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
@@ -2624,6 +2633,40 @@ mod tests {
         }
     }
 
+    /// The chunked MME DeltaNet tile reads its valid rows too, in each of its prep forms: the
+    /// conv prep (`gdn_prepa` / the row-parallel and the single-row `gdn_prep`) and the gate
+    /// take the `pf_rows` pair, so a padded tile's rows past the prompt are the last chunk's pad
+    /// rows (zero q / k / v, beta 0, the last real row's decay) and reach no state. The
+    /// wavefront's half-layer graphs run full tiles and keep the one-word slot and the
+    /// three-input gate.
+    #[test]
+    fn the_chunked_deltanet_tile_reads_its_valid_rows() {
+        let spec = dense_spec();
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        assert!(form.mme);
+        for rows in [0, 1, 2] {
+            let f = TileForm { rows, ..form };
+            let lin = build_lin_tile_graph(&spec, 192, &f, &[], &[]);
+            let specs = lin.persistent_tensor_specs();
+            let pr = specs.iter().find(|s| s.0 == "pf_rows").expect("pf_rows");
+            assert_eq!((pr.1, pr.2.clone()), (SynDataType::Int32, vec![2]));
+            assert!(!specs.iter().any(|s| s.0 == "zero_slot"), "rows {rows}");
+            let nodes = lin.node_io_views();
+            let prep = if rows >= 2 { "gaudium_gdn_prepa" } else { "gaudium_gdn_prep" };
+            for guid in [prep, "gaudium_gdn_gate"] {
+                let n = nodes.iter().find(|n| n.guid == guid).expect(guid);
+                assert!(n.inputs.iter().any(|t| t.name == "pf_rows"), "rows {rows}: {guid}");
+            }
+            let gate = nodes.iter().find(|n| n.guid == "gaudium_gdn_gate").unwrap();
+            assert_eq!(gate.inputs.len(), 4, "rows {rows}");
+        }
+        let half = build_half_graph(&spec, 512, 8192, Some(FirstHalf::Lin), false, Weave::SecondFirst, &form, &[], &[]);
+        let gate = half.node_io_views().into_iter().find(|n| n.guid == "gaudium_gdn_gate").unwrap();
+        assert_eq!(gate.inputs.len(), 3);
+        assert!(half.persistent_tensor_specs().iter().any(|s| s.0 == "zero_slot"));
+        assert!(!half.persistent_tensor_specs().iter().any(|s| s.0 == "pf_rows"));
+    }
+
     #[test]
     fn tile_graphs_keep_the_loop_interface_and_plan_scratch() {
         let spec = dense_spec();
@@ -2641,7 +2684,7 @@ mod tests {
             "L_S_out",
             "L_cs_in",
             "L_cs_out",
-            "zero_slot",
+            "pf_rows",
         ] {
             assert!(names.iter().any(|x| x == n), "missing {n}");
         }
