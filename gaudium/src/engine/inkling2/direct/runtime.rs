@@ -96,6 +96,18 @@ pub(crate) fn describe(o: &Options) -> Result<Model> {
         d.n_apps = n.clamp(1, d.apps.len());
     }
     let plan = plan::fit(&d, o.max_ctx, o.hbm_budget)?;
+    // The widest step's launches per application stay within the budget.
+    let widest = lower::lower(&try_build_step_graph(&d, o.max_ctx, o.max_ctx / IK_CHUNK, 1, &[])?)?;
+    if let Some((a, n)) = program::launches_per_application(&widest)?.into_iter().max_by_key(|&(_, n)| n) {
+        if n > program::MAX_APP_LAUNCHES {
+            return Err(format!(
+                "Inkling 2 Direct: at a context of {} the decode step launches {n} operations in application {a}, at most {}: \
+                 contexts this long need paged global attention (#425)",
+                o.max_ctx,
+                program::MAX_APP_LAUNCHES
+            ));
+        }
+    }
     Ok(Model { spec, d, plan, eos })
 }
 

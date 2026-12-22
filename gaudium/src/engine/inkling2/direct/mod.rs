@@ -106,6 +106,23 @@ mod tests {
         }
     }
 
+    /// Global attention launches two products per K/V group and chunk: the widest step's
+    /// launches per application grow with the context, and the budget sets the longest context
+    /// the per-chunk form takes.
+    #[test]
+    fn step_launches_grow_with_the_context_within_the_budget() {
+        let d = routed(1);
+        let mut last = 0;
+        for nch in [1, 16, 64, 120, 128, 256] {
+            let l = lower::lower(&try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap()).unwrap();
+            let most = *program::launches_per_application(&l).unwrap().values().max().unwrap();
+            eprintln!("{} positions: at most {most} launches in one application", nch * IK_CHUNK);
+            assert!(most > last);
+            assert_eq!(most <= program::MAX_APP_LAUNCHES, nch <= 120, "{nch} chunks: {most}");
+            last = most;
+        }
+    }
+
     #[test]
     fn the_mini_prompt_graphs_lower_whole() {
         let t = IK_MAX_PREFILL_TILE;

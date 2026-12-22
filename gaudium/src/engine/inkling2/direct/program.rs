@@ -11,10 +11,11 @@ use super::bind;
 use super::kernels::Call;
 use super::lower::{self, Lowered, Op, Work};
 use g2cf_exec::{
-    arena::Span,
+    arena::{Arena, Span},
     packets::dag::{Node, Operation},
     tpc::Tensor,
 };
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Nodes of one program (the tiled constructor's logical bound).
@@ -59,6 +60,30 @@ fn node_count(op: &Op, spans: &[Span]) -> Result<usize, String> {
         Work::Tpc(_) => Ok(1),
         Work::Matrix(_) => Ok(operations(op, spans, &mut |_, _, _| unreachable!())?.len()),
     }
+}
+
+/// The most launches one application of the decode step may take. Global attention launches
+/// two matrix products per K/V group and context chunk; past this the step's dispatch, not its
+/// HBM traffic, sets the decode rate, and long contexts belong to paged attention instead.
+pub(crate) const MAX_APP_LAUNCHES: usize = 2048;
+
+/// The launches of each application of a step (its `A{a}_` operations), bound on a synthetic
+/// arena: the counts depend only on the shapes.
+// TODO(rusty-bends-overhaul): the counts sum the node counts of the operations of each
+// application, and every operation named A{a}_ is counted once under a.
+pub(crate) fn launches_per_application(l: &Lowered) -> Result<BTreeMap<usize, usize>, String> {
+    let total: u64 = l.buffers.iter().map(|b| bind::up(b.bytes)).sum::<Result<u64, String>>()?;
+    let mut arena = Arena::hbm(0x1001_6000_0000_0000, total.next_multiple_of(1 << 21).max(1 << 21)).map_err(|e| e.to_string())?;
+    let spans: Vec<Span> =
+        l.buffers.iter().map(|b| arena.persistent(bind::up(b.bytes)?, bind::ALIGN).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+    let mut out = BTreeMap::new();
+    for op in &l.ops {
+        let Some(a) = op.node.strip_prefix('A').and_then(|r| r.split('_').next()).and_then(|n| n.parse::<usize>().ok()) else {
+            continue;
+        };
+        *out.entry(a).or_insert(0) += node_count(op, &spans)?;
+    }
+    Ok(out)
 }
 
 /// The programs of `l` bound at `spans`: as few as hold every operation in order with at most
