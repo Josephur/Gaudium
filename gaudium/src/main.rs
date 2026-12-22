@@ -1351,6 +1351,11 @@ fn print_usage() {
          \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
          \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
+         \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
+         \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
+         \x20                       Supply an even request count. Each pair finishes before\n\
+         \x20                       either lane is reused. Sampling, --seed, --q4-prompt-128,\n\
+         \x20                       --q4-prompt-256 and DFusion options are refused here.\n\
          \x20 --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation\n\
          \x20                       with --model <dir> and --h6 <file>. Supply --prompts-jsonl\n\
          \x20                       <file> or --prompt-ids-file <file>. With a token ID file,\n\

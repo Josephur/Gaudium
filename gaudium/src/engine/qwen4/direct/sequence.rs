@@ -330,6 +330,24 @@ pub(super) fn replay_ctx(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
     }
 }
 
+/// Pinned per-slot replay sequence contract for a multi-slot Direct step.
+/// Currently guards the single-chunk 4096-token context and ring-4 two-slot
+/// widths (`rows` in `{1, 4}`), failing closed on every other geometry or
+/// non-slot-bound sequence operation (`gdn_post` and `ple_gate` run shared
+/// across all packed rows).
+// TODO(rusty-bends-overhaul): Only per-slot replay GUIDs at the planned
+// `(slot_rows, ring, lmax)` geometry pass; shared sequence ops and wider
+// contexts fail closed until their slot-indexed attention validators exist.
+pub(super) fn slot_replay(guid: &str, slot_rows: u64, ring: u64, lmax: u64) -> Option<Program> {
+    if lmax != u64::from(CHUNK) || ring != 4 || !matches!(slot_rows, 1 | 4) {
+        return None;
+    }
+    if matches!(guid, "gaudium_gdn_post" | "gaudium_ple_gate") {
+        return None;
+    }
+    super::replay::contract_ring(guid, slot_rows, ring)
+}
+
 pub(super) fn extend<const R: u32>(guid: &str, lmax: u64, mut p: Program) -> Option<Program> {
     let chunks = u32::try_from(lmax / u64::from(CHUNK)).ok()?;
     if !(1..=MAX_CHUNKS).contains(&chunks) || !lmax.is_multiple_of(u64::from(CHUNK)) {

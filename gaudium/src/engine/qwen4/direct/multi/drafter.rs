@@ -1,5 +1,6 @@
 //! DFlash2 sees only the rows of a completed target program. No drafter
 //! temporary or cache aliases a target output.
+pub(in crate::engine::qwen4::direct) mod batch;
 use super::super::draft::{self, DraftPlan, Geometry, Layout};
 use super::*;
 use crate::engine::{qwen3::spec::dflash2::DFlash2Cfg, ModelSpec};

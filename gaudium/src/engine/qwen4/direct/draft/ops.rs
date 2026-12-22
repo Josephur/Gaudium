@@ -34,6 +34,7 @@
 #[cfg(test)]
 mod tests;
 
+use super::batch::{BatchGeometry, BatchedBindings, BatchedDraftPlan, BATCH_LANES, K3_ROWS_PER_LANE};
 use super::{Bindings, DraftPlan, Element, Geometry, Kernel, Operand, FOLD_SUM, WIDTHS};
 use crate::engine::qwen4::direct::{
     abi::{grid, pin, Signature},
@@ -112,9 +113,26 @@ impl Launch {
         &self,
         bindings: &Bindings<'_>,
     ) -> Result<Vec<Tensor>, String> {
+        self.tensors_with(|name| bindings.tensor(name))
+    }
+
+    /// The program's tensors on a batched plan's buffers, checked by the
+    /// program's own validator.
+    #[allow(dead_code)]
+    pub(in crate::engine::qwen4::direct) fn tensors_batched(
+        &self,
+        bindings: &BatchedBindings<'_>,
+    ) -> Result<Vec<Tensor>, String> {
+        self.tensors_with(|name| bindings.tensor(name))
+    }
+
+    fn tensors_with(
+        &self,
+        resolve: impl Fn(&str) -> Result<g2cf_exec::arena::Span, String>,
+    ) -> Result<Vec<Tensor>, String> {
         let mut tensors = Vec::with_capacity(self.views.len());
         for view in &self.views {
-            let tensor = Tensor::dense(bindings.tensor(&view.name)?, &view.dims)
+            let tensor = Tensor::dense(resolve(&view.name)?, &view.dims)
                 .map_err(|e| format!("drafter tensor {}: {e:?}", view.name))?;
             tensors.push(tensor);
         }
@@ -226,6 +244,142 @@ pub(in crate::engine::qwen4::direct) fn section(
         if !plan.scratch.contains_key(name) {
             return Err(format!(
                 "Direct DFlash2 drafter: {name} outlives the step, but no Direct program writes it"
+            ));
+        }
+    }
+    Ok(launches)
+}
+
+/// Check the pinned plain kernel and all views for a shared-weight single-lane or B=2 K=3 step.
+// TODO(rusty-bends-overhaul): Batched B=2 plain kernels reuse only row/element-independent pinned objects with exact 24-TPC-bounded index spaces.
+#[allow(dead_code)]
+pub(in crate::engine::qwen4::direct) fn launch_batched(
+    kernel: &Kernel,
+    geometry: BatchGeometry,
+) -> Result<Option<Launch>, String> {
+    if kernel.guid.starts_with("gaudium_") {
+        return Ok(None);
+    }
+    if geometry.lanes == 1 {
+        return launch(
+            kernel,
+            Geometry {
+                rows: geometry.rows_per_lane,
+                lmax: geometry.lmax,
+            },
+        );
+    }
+    if geometry.lanes != BATCH_LANES || geometry.rows_per_lane != K3_ROWS_PER_LANE {
+        return Err(refuse(
+            kernel,
+            &format!(
+                "batched step ({} lanes x {} rows) is not covered",
+                geometry.lanes, geometry.rows_per_lane
+            ),
+        ));
+    }
+    let total_rows = geometry.total_rows();
+    let (program, views, dropped) = match kernel.guid.as_str() {
+        FOLD_SUM => fold_sum(kernel, total_rows)?,
+        "rms_norm_fwd_bf16" => norm_batched(kernel)?,
+        "gather_fwd_bf16" => embed(kernel)?,
+        "gather_fwd_i32" => draft_vocabulary_batched(kernel)?,
+        "cast_bf16_to_f32" => cast_batched(kernel)?,
+        "add_fwd_bf16" => {
+            const B2_SUM: u64 = 2 * SUM;
+            let elements = kernel
+                .outputs
+                .first()
+                .map(|o| o.dims.iter().product::<u64>())
+                .unwrap_or(0);
+            match elements {
+                SUM => {
+                    elementwise(kernel, 2, SUM)?;
+                    let p = program!(
+                        "direct_df_add_gaudi2.o", ADD_PIN, grid([128, 1], 8), [],
+                        Input(Bf16) => [16_384],
+                        Input(Bf16) => [16_384],
+                        Output(Bf16) => [16_384],
+                    );
+                    (p, flat(kernel, SUM), vec![])
+                }
+                B2_SUM => {
+                    elementwise(kernel, 2, B2_SUM)?;
+                    let p = program!(
+                        "direct_df_add_gaudi2.o", ADD_PIN, grid([256, 1], 16), [],
+                        Input(Bf16) => [32_768],
+                        Input(Bf16) => [32_768],
+                        Output(Bf16) => [32_768],
+                    );
+                    (p, flat(kernel, B2_SUM), vec![])
+                }
+                _ => {
+                    return Err(refuse(
+                        kernel,
+                        "batched add expects 16384 (per-slot attention) or 32768 (B=2 residual) BF16 elements",
+                    ));
+                }
+            }
+        }
+        "mult_fwd_bf16" => {
+            elementwise(kernel, 2, 2 * GATED)?;
+            let p = program!(
+                "direct_df_mul_gaudi2.o", MUL_PIN, grid([768, 1], 32), [],
+                Input(Bf16) => [98_304],
+                Input(Bf16) => [98_304],
+                Output(Bf16) => [98_304],
+            );
+            (p, flat(kernel, 2 * GATED), vec![])
+        }
+        "silu_fwd_bf16" => {
+            elementwise(kernel, 1, 2 * GATED)?;
+            let p = program!(
+                "direct_silu_gaudi2.o", SILU_PIN, grid([768, 1], 32), [],
+                Input(Bf16) => [98_304],
+                Output(Bf16) => [98_304],
+            );
+            (p, flat(kernel, 2 * GATED), vec![])
+        }
+        _ => return Err(refuse(kernel, "the operation has no batched Direct program")),
+    };
+    Ok(Some(Launch {
+        program,
+        views,
+        dropped,
+    }))
+}
+
+/// Every kernel of a [`BatchedDraftPlan`] in order: its plain Direct launch, or `None`
+/// for one of Gaudium's custom drafter kernels.
+// TODO(rusty-bends-overhaul): No product or kernel in the batched plan reads an omitted output, and every omitted output is scratch.
+#[allow(dead_code)]
+pub(in crate::engine::qwen4::direct) fn section_batched(
+    plan: &BatchedDraftPlan,
+) -> Result<Vec<Option<Launch>>, String> {
+    let launches = plan
+        .kernels
+        .iter()
+        .map(|k| launch_batched(k, plan.geometry))
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in launches.iter().flatten().flat_map(|l| &l.dropped) {
+        let read_by_kernel = plan
+            .kernels
+            .iter()
+            .find(|k| k.inputs.iter().any(|t| t.name == *name))
+            .map(|k| k.node.as_str());
+        let read_by_product = plan
+            .products
+            .iter()
+            .find(|p| p.a == *name || p.b == *name)
+            .map(|p| p.node.as_str());
+        if let Some(reader) = read_by_kernel.or(read_by_product) {
+            return Err(format!(
+                "Direct batched DFlash2 drafter: {reader} reads {name}, which no Direct program writes"
+            ));
+        }
+        if !plan.scratch.contains_key(name) {
+            return Err(format!(
+                "Direct batched DFlash2 drafter: {name} outlives the step, but no Direct program writes it"
             ));
         }
     }
@@ -464,4 +618,103 @@ fn cast(kernel: &Kernel) -> Result<Lowered, String> {
         Output(F32) => [4096],
     );
     Ok((program, flat(kernel, COEFFICIENTS), vec![]))
+}
+
+// TODO(rusty-bends-overhaul): Each point normalizes one whole 2048-channel row independently (8 context rows or 16 stacked block rows).
+fn norm_batched(kernel: &Kernel) -> Result<Lowered, String> {
+    let ([x, w], [y, reciprocals]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
+        return Err(refuse(
+            kernel,
+            "rows, a weight and two outputs are expected",
+        ));
+    };
+    let rows = x.dims.get(1).copied().unwrap_or(0);
+    let shape = [HIDDEN, rows];
+    let mut params = [0u8; 36];
+    params[0] = 1;
+    params[4..8].copy_from_slice(&EPSILON.to_le_bytes());
+    if !is(x, Element::Bf16, &shape)
+        || !is(w, Element::Bf16, &[HIDDEN])
+        || !is(y, Element::Bf16, &shape)
+        || !is(reciprocals, Element::F32, &[1, rows])
+        || kernel.params != params
+    {
+        return Err(refuse(
+            kernel,
+            "BF16 rows of 2048 channels, a 2048-channel weight and epsilon 1e-6 over the channel axis are expected",
+        ));
+    }
+    macro_rules! at {
+        ($rows:literal) => {
+            program!(
+                "ga_rmsnorm_gaudi2.o", NORM_PIN, grid([$rows, 1], 1), [EPSILON],
+                Input(Bf16) => [2048, $rows],
+                Input(Bf16) => [2048],
+                Output(Bf16) => [2048, $rows],
+            )
+        };
+    }
+    let program = match rows {
+        8 => at!(8),
+        16 => at!(16),
+        _ => return Err(refuse(kernel, "batched norm expects 8 or 16 rows")),
+    };
+    let views = vec![view(x, &shape), view(w, &[HIDDEN]), view(y, &shape)];
+    Ok((program, views, vec![reciprocals.name.clone()]))
+}
+
+// TODO(rusty-bends-overhaul): 256 points map 256 candidates (two 8-row blocks x top-16), bounds-checked per element.
+fn draft_vocabulary_batched(kernel: &Kernel) -> Result<Lowered, String> {
+    const B2_CANDIDATES: u64 = 2 * CANDIDATES;
+    let ([table, rows], [ids]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
+        return Err(refuse(kernel, "a table, rows and tokens are expected"));
+    };
+    if !is(table, Element::I32, &[1, DRAFT_VOCAB])
+        || !is(rows, Element::I32, &[B2_CANDIDATES])
+        || !is(ids, Element::I32, &[1, B2_CANDIDATES])
+        || kernel.params != 1u32.to_le_bytes()
+    {
+        return Err(refuse(
+            kernel,
+            "256 candidates of a 98304-row draft vocabulary are expected",
+        ));
+    }
+    let program = program!(
+        "direct_df_dvmap_gaudi2.o", DVMAP_PIN, grid([256, 1], 16), [],
+        Input(I32) => [98_304],
+        Input(I32) => [256],
+        Output(I32) => [256],
+    );
+    let views = vec![
+        view(table, &[DRAFT_VOCAB]),
+        view(rows, &[B2_CANDIDATES]),
+        view(ids, &[B2_CANDIDATES]),
+    ];
+    Ok((program, views, vec![]))
+}
+
+// TODO(rusty-bends-overhaul): 64 points convert 8192 BF16 convolution coefficients to FP32 independently.
+fn cast_batched(kernel: &Kernel) -> Result<Lowered, String> {
+    const B2_COEFFICIENTS: u64 = 2 * COEFFICIENTS;
+    let ([x], [y]) = (kernel.inputs.as_slice(), kernel.outputs.as_slice()) else {
+        return Err(refuse(kernel, "one input and one output are expected"));
+    };
+    if x.element != Element::Bf16
+        || y.element != Element::F32
+        || x.dims != y.dims
+        || x.dims.iter().product::<u64>() != B2_COEFFICIENTS
+        || kernel.params != [0; 4]
+    {
+        return Err(refuse(
+            kernel,
+            "8192 BF16 elements to FP32 with the default rounding field are expected",
+        ));
+    }
+    debug_assert_eq!(B2_COEFFICIENTS % LANES, 0);
+    let program = program!(
+        "direct_df_cast_gaudi2.o", CAST_PIN, grid([64, 1], 4), [],
+        Input(Bf16) => [8192],
+        Output(F32) => [8192],
+    );
+    Ok((program, flat(kernel, B2_COEFFICIENTS), vec![]))
 }

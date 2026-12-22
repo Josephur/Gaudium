@@ -13,7 +13,11 @@ use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
-pub use rows::{Dense, Layout, RowsBindings, RowsPlan, MAX_CTX, RING, WIDTHS};
+pub use rows::{
+    Dense, Layout, RowsBindings, RowsPlan, SlotSpecConfig, MAX_CTX, RING, TWO_SLOT_LANES,
+    TWO_SLOT_RING,
+    TWO_SLOT_WIDTHS, WIDTHS,
+};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

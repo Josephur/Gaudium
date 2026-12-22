@@ -62,6 +62,7 @@
 //! readout is the target's own bank in the K = 0 plan's packing
 //! ([`DraftPlan::shared`]) and the slab has neither tensor.
 use super::super::finite;
+use super::batch::{BatchGeometry, BatchedDraftPlan};
 use super::{DraftPlan, Element, Geometry, Result, WIDTHS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2, DFlash2Cfg};
 use crate::engine::qwen3::spec::{dspine, mtp};
@@ -152,6 +153,15 @@ impl Checkpoint {
         Self::with(DFlash2::open(dir, spec)?, spec, options)
     }
 
+    #[cfg(test)]
+    pub(in crate::engine::qwen4::direct) fn with_test(
+        drafter: DFlash2,
+        spec: &ModelSpec,
+        options: Options,
+    ) -> Result<Self> {
+        Self::with(drafter, spec, options)
+    }
+
     fn with(mut drafter: DFlash2, spec: &ModelSpec, options: Options) -> Result<Self> {
         let step = StepOpts {
             draft_vocab: options.draft_vocab,
@@ -185,6 +195,82 @@ impl Checkpoint {
             lmax: self.lmax,
         };
         DraftPlan::build(spec, &self.drafter.cfg, geometry)
+    }
+
+    /// The shared-weight plan for `lanes = 2` (B=2 K=3) or `lanes = 1` (single-lane prompt init).
+    #[allow(dead_code)]
+    pub fn plan_batched(&self, spec: &ModelSpec, geometry: BatchGeometry) -> Result<BatchedDraftPlan> {
+        if geometry.lmax != self.lmax {
+            return Err(format!(
+                "batched drafter geometry lmax {} does not match checkpoint lmax {}",
+                geometry.lmax, self.lmax
+            ));
+        }
+        BatchedDraftPlan::build(spec, &self.drafter.cfg, geometry)
+    }
+
+    /// Device bytes of one shared immutable weight in a [`BatchedDraftPlan`], checked finite.
+    // TODO(rusty-bends-overhaul): Every shared weight has one source of its exact planned bytes, excludes df_nofix, and is finite.
+    #[allow(dead_code)]
+    pub fn weight_shared<'a>(
+        &'a self,
+        plan: &BatchedDraftPlan,
+        spec: &ModelSpec,
+        name: &str,
+        readout: Option<&[u8]>,
+    ) -> Result<Cow<'a, [u8]>> {
+        let element = plan.weight_element(name)?;
+        let bytes = match self.source(spec, name, readout)? {
+            Cow::Borrowed(source) => plan.pack(name, source)?,
+            Cow::Owned(source) => {
+                let packed = match plan.pack(name, &source)? {
+                    Cow::Owned(packed) => Some(packed),
+                    Cow::Borrowed(_) => None,
+                };
+                Cow::Owned(packed.unwrap_or(source))
+            }
+        };
+        let sound = match element {
+            Element::Bf16 => finite(&[&bytes]).is_ok(),
+            Element::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|x| f32::from_le_bytes(*x).is_finite()),
+            Element::I32 => true,
+        };
+        if !sound {
+            return Err(format!("nonfinite shared drafter weight {name}"));
+        }
+        Ok(bytes)
+    }
+
+    /// Streams every shared immutable weight of `plan.weights` once, in address order,
+    /// into `weights_slab`. Per-lane `df_nofix` bounds are written per lane via [`Checkpoint::bound`].
+    #[allow(dead_code)]
+    pub fn stream_shared(
+        &self,
+        plan: &BatchedDraftPlan,
+        spec: &ModelSpec,
+        readout: Option<&[u8]>,
+        weights_slab: Span,
+        mut write: impl FnMut(&str, Span, &[u8]) -> Result<()>,
+    ) -> Result<Loaded> {
+        plan.weights.own(weights_slab)?;
+        let mut loaded = Loaded {
+            tensors: 0,
+            bytes: 0,
+        };
+        for (name, offset, bytes) in plan.weights.regions() {
+            let data = self.weight_shared(plan, spec, name, readout)?;
+            let part = weights_slab
+                .subspan(offset, bytes)
+                .map_err(|e| format!("{name}: {e}"))?;
+            write(name, part, &data)?;
+            loaded.tensors += 1;
+            loaded.bytes += bytes;
+        }
+        Ok(loaded)
     }
 
     /// Token id of every row of the draft vocabulary, in the order of the

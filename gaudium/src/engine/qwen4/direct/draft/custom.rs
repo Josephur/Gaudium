@@ -31,6 +31,7 @@
 //! contracts: a load returns the descriptor's padding value (zero here)
 //! and a store is culled lane by lane (tier B, TPC Programming Model,
 //! "TPC Program Inputs/Outputs").
+use super::batch::{BatchGeometry, BATCH_LANES, K3_ROWS_PER_LANE};
 use super::{Element as Kind, Geometry, Kernel, Operand as Slot, WIDTHS};
 use crate::engine::qwen4::direct::{
     abi::{grid, pin},
@@ -65,6 +66,12 @@ type Object = (&'static str, &'static str);
 const CONV: Object = (
     "df_conv_gaudi2.o",
     "ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b",
+);
+// Compiled from `kernels/tpc/df_conv_gaudi2.c -DBLOCKS`: resets the 2-tap
+// convolution history at every `blk = 8` boundary so stacked lanes never leak.
+const CONVB: Object = (
+    "df_convb_gaudi2.o",
+    "746c00f1c3202337049aab6d414c8b8bbdb8b256dd43a2e45da340de2a1c200f9229210580237683d3ceba4ae8dcfcc5",
 );
 const ATTN_PREP: Object = (
     "df_attn_prep_g2q8_gaudi2.o",
@@ -680,6 +687,155 @@ pub(in crate::engine::qwen4::direct) fn contract(
     let read = glue(kernel)?;
     let (pinned, validate) = select(kernel, &read, geometry.rows)?;
     agree(kernel, &read, &pinned, geometry.lmax)?;
+    Ok(Some(Program {
+        file: pinned.file,
+        spec: KernelSpec {
+            text_sha384: pinned.text,
+            operands: pinned.operands,
+            scalar_words: pinned.scalars.len(),
+            validate,
+        },
+        scalars: pinned.scalars,
+        space: pinned.space,
+    }))
+}
+
+/// Glue reading for B=2 batched custom kernels (`kernels/glue/sp_glue.cpp` for
+/// `gaudium_df_convb`, plus existing glue rules for shared 16-row top-k and per-slot kernels).
+// TODO(rusty-bends-overhaul): Batched convb must reset history every blk rows and never accept single-block conv across stacked lanes.
+fn glue_batched(k: &Kernel) -> Result<Glue> {
+    if k.guid == "gaudium_df_conv" {
+        return Err(refuse(
+            k,
+            "single-block conv is forbidden in batched mode; require gaudium_df_convb",
+        ));
+    }
+    if k.guid == "gaudium_df_convb" {
+        use Kind::{Bf16 as B, F32 as F};
+        let same = |have: &[Slot], want: &[Kind]| {
+            have.len() == want.len() && have.iter().zip(want).all(|(t, e)| t.element == *e)
+        };
+        if !same(&k.inputs, &[B, F, F]) || !same(&k.outputs, &[B]) {
+            return Err(refuse(k, "has operands its glue rejects"));
+        }
+        let (words, rest) = k.params.as_chunks::<4>();
+        if !rest.is_empty() || words.len() != 3 {
+            return Err(refuse(k, "must carry 3 attribute words"));
+        }
+        let foff = u32::from_le_bytes(words[0]);
+        let toff = u32::from_le_bytes(words[1]);
+        let blk = u32::from_le_bytes(words[2]);
+        let h = size(&k.inputs[0], 0);
+        let t = size(&k.inputs[0], 1);
+        if k.inputs[0].dims.len() != 2
+            || h == 0
+            || !h.is_multiple_of(128)
+            || t == 0
+            || blk == 0
+            || !t.is_multiple_of(u64::from(blk))
+            || toff == 0
+            || size(&k.inputs[1], 1) != t
+            || u64::from(foff) + 2 * u64::from(toff) > size(&k.inputs[1], 0)
+            || size(&k.inputs[2], 0) != h
+            || size(&k.inputs[2], 1) != 2
+            || size(&k.outputs[0], 0) != h
+            || size(&k.outputs[0], 1) != t
+        {
+            return Err(refuse(k, "has a shape its glue rejects"));
+        }
+        return Ok(Glue {
+            file: CONVB.0,
+            scalars: vec![word(t)?, foff, toff, blk],
+            points: h / 128,
+        });
+    }
+    glue(k)
+}
+
+// TODO(rusty-bends-overhaul): Batched B=2 selects only pinned 16-row convb/topk1/topk2 and 4-row per-slot kernels; nothing else is admitted.
+fn select_batched(k: &Kernel, read: &Glue) -> Result<(Pinned, ValidateArgs)> {
+    Ok(match k.guid.as_str() {
+        "gaudium_df_convb" => {
+            macro_rules! side {
+                ($foff:literal) => {
+                    pinned!(CONVB, grid([16, 1], 1), [16, $foff, 128, 8],
+                        Input(Bf16) => [2048, 16],
+                        Input(F32) => [512, 16],
+                        Input(F32) => [2048, 2],
+                        Output(Bf16) => [2048, 16],
+                    )
+                };
+            }
+            match read.scalars[1] {
+                0 => side!(0),
+                _ => side!(256),
+            }
+        }
+        "gaudium_df_topk1" => {
+            macro_rules! vocabulary {
+                ($v:literal) => {
+                    pinned!(TOPK1, grid([512, 1], 32), [32, $v / 128],
+                        Input(Bf16) => [$v, 16],
+                        Output(F32) => [64, 32, 16],
+                        Output(I32) => [64, 32, 16],
+                    )
+                };
+            }
+            match read.scalars[1] {
+                1940 => vocabulary!(248320),
+                _ => vocabulary!(98304),
+            }
+        }
+        "gaudium_df_topk2" => pinned!(TOPK2, grid([16, 1], 1), [32],
+            Input(F32) => [64, 32, 16],
+            Input(I32) => [64, 32, 16],
+            Output(I32) => [16, 16],
+            Output(F32) => [16, 16],
+        ),
+        "gaudium_df_conv" => {
+            return Err(refuse(
+                k,
+                "single-block conv is forbidden in batched mode; require gaudium_df_convb",
+            ));
+        }
+        _ => select(k, read, K3_ROWS_PER_LANE)?,
+    })
+}
+
+/// Pinned Direct program of one custom drafter kernel for a shared-weight single-lane
+/// or B=2 K=3 batched step. Single-lane delegates unchanged to [`contract`].
+#[allow(dead_code)]
+pub(in crate::engine::qwen4::direct) fn contract_batched(
+    kernel: &Kernel,
+    geometry: BatchGeometry,
+) -> Result<Option<Program>> {
+    if !is_custom(&kernel.guid) {
+        return Ok(None);
+    }
+    if geometry.lanes == 1 {
+        return contract(
+            kernel,
+            Geometry {
+                rows: geometry.rows_per_lane,
+                lmax: geometry.lmax,
+            },
+        );
+    }
+    if geometry.lanes != BATCH_LANES
+        || geometry.rows_per_lane != K3_ROWS_PER_LANE
+        || geometry.lmax != POSITIONS
+    {
+        return Err(refuse(
+            kernel,
+            format!(
+                "is pinned for {BATCH_LANES} lanes x {K3_ROWS_PER_LANE} rows at {POSITIONS} positions, not {} x {} at {}",
+                geometry.lanes, geometry.rows_per_lane, geometry.lmax
+            ),
+        ));
+    }
+    let read = glue_batched(kernel)?;
+    let (pinned, validate) = select_batched(kernel, &read)?;
+    agree(kernel, &read, &pinned, POSITIONS)?;
     Ok(Some(Program {
         file: pinned.file,
         spec: KernelSpec {

@@ -841,3 +841,178 @@ fn release_objects_match_the_pins_the_sources_and_the_launches() {
     assert_eq!(files, want);
     assert_eq!(encoded, 6 * (46 - 15));
 }
+
+#[test]
+fn b2_custom_launches_bind_refuse_single_conv_and_replay_convb_boundary() {
+    use crate::engine::qwen4::direct::draft::batch::{BatchGeometry, BatchedDraftPlan};
+    for (nvd, ring) in [(DV, true), (0, false)] {
+        let mut dc = drafter_cfg();
+        dc.nvd = nvd;
+        dc.plan_context(POSITIONS, 64, ring);
+        let p = BatchedDraftPlan::build(&spec_35b(), &dc, BatchGeometry::b2_k3()).unwrap();
+        let mut hbm = Arena::hbm(HBM, 8 << 30).unwrap();
+        let weights = hbm.persistent(p.weights.bytes(), CACHE_LINE).unwrap();
+        let lane0 = hbm.persistent(p.lane.bytes(), CACHE_LINE).unwrap();
+        let lane1 = hbm.persistent(p.lane.bytes(), CACHE_LINE).unwrap();
+        let ext: BTreeMap<String, Span> = p
+            .inputs
+            .iter()
+            .chain(&p.shared)
+            .map(|(n, &b)| (n.clone(), hbm.persistent(b, CACHE_LINE).unwrap()))
+            .collect();
+        let scratch = hbm
+            .persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)
+            .unwrap();
+        let b = p
+            .bind(weights, &[lane0, lane1], scratch, Layout::Whole, &ext)
+            .unwrap();
+
+        let mut counts = BTreeMap::<&str, usize>::new();
+        for k in &p.kernels {
+            let prog = contract_batched(k, p.geometry).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(prog.is_some(), is_custom(&k.guid), "{}", k.node);
+            let Some(prog) = prog else { continue };
+            *counts.entry(k.guid.as_str()).or_default() += 1;
+            let args: Vec<Tensor> = k
+                .inputs
+                .iter()
+                .chain(&k.outputs)
+                .map(|t| {
+                    let dims: Vec<u32> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
+                    Tensor::dense(b.tensor(&t.name).unwrap(), &dims).unwrap()
+                })
+                .collect();
+            (prog.spec.validate)(&args, prog.scalars, &prog.space)
+                .unwrap_or_else(|e| panic!("{}: {e}", k.node));
+
+            // Single-lane contract MUST refuse batched `gaudium_df_convb` and 16-row topk.
+            if matches!(
+                k.guid.as_str(),
+                "gaudium_df_convb" | "gaudium_df_topk1" | "gaudium_df_topk2"
+            ) {
+                assert!(
+                    contract(k, Geometry { rows: 4, lmax: POSITIONS }).is_err(),
+                    "single-lane contract accepted batched {}",
+                    k.node
+                );
+            }
+        }
+        let (ctx, soft) = if ring {
+            ("gaudium_ds_ctxr", "gaudium_ds_softr")
+        } else {
+            ("gaudium_df_ctx", "gaudium_ds_softmax")
+        };
+        let want = BTreeMap::from([
+            (ctx, 10),
+            (soft, 10),
+            ("gaudium_df_attn_prep", 10),
+            ("gaudium_df_convb", 20),
+            ("gaudium_df_ids", 2),
+            ("gaudium_df_next", 2),
+            ("gaudium_df_post", 10),
+            ("gaudium_df_score", 2),
+            ("gaudium_df_topk1", 1),
+            ("gaudium_df_topk2", 1),
+            ("gaudium_df_walk", 2),
+        ]);
+        assert_eq!(counts, want);
+
+        // Batched contract MUST refuse single-block `gaudium_df_conv`.
+        let mut bad_conv = p
+            .kernels
+            .iter()
+            .find(|k| k.guid == "gaudium_df_convb")
+            .unwrap()
+            .clone();
+        bad_conv.guid = "gaudium_df_conv".to_owned();
+        bad_conv.params.truncate(8);
+        assert!(contract_batched(&bad_conv, p.geometry).is_err());
+
+        // Replay `df_conv_gaudi2.c -DBLOCKS` boundary reset: row 8 (start of lane 1) must
+        // NEVER depend on row 7 (end of lane 0), and all loads/stores stay in-bounds.
+        let convb = p
+            .kernels
+            .iter()
+            .find(|k| k.guid == "gaudium_df_convb")
+            .unwrap();
+        let read = glue_batched(convb).unwrap();
+        let (pin, _) = select_batched(convb, &read).unwrap();
+        assert_eq!(pin.scalars, &[16, 0, 128, 8]);
+        let (t_total, blk) = (pin.scalars[0], pin.scalars[3]);
+        let mut left = 0u32;
+        let mut reset_rows = vec![];
+        for t in 0..t_total {
+            let first = left == 0;
+            if first {
+                left = blk;
+                reset_rows.push(t);
+            }
+            left -= 1;
+        }
+        assert_eq!(reset_rows, vec![0, 8], "convb must reset history at both lane 0 and lane 1 starts");
+    }
+}
+
+#[test]
+#[ignore = "host only, requires GAUDIUM_KERNELS with df_convb_gaudi2.o and B=2 objects"]
+fn b2_release_objects_match_pins_sources_and_launches() {
+    use crate::engine::qwen4::direct::draft::batch::{BatchGeometry, BatchedDraftPlan};
+    let dir = PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").unwrap());
+    let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernels/tpc");
+    let mut dc = drafter_cfg();
+    dc.nvd = DV;
+    dc.plan_context(POSITIONS, 64, true);
+    let p = BatchedDraftPlan::build(&spec_35b(), &dc, BatchGeometry::b2_k3()).unwrap();
+    let mut hbm = Arena::hbm(HBM, 8 << 30).unwrap();
+    let weights = hbm.persistent(p.weights.bytes(), CACHE_LINE).unwrap();
+    let lane0 = hbm.persistent(p.lane.bytes(), CACHE_LINE).unwrap();
+    let lane1 = hbm.persistent(p.lane.bytes(), CACHE_LINE).unwrap();
+    let ext: BTreeMap<String, Span> = p
+        .inputs
+        .iter()
+        .chain(&p.shared)
+        .map(|(n, &b)| (n.clone(), hbm.persistent(b, CACHE_LINE).unwrap()))
+        .collect();
+    let scratch = hbm
+        .persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)
+        .unwrap();
+    let code = hbm.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+    let b = p
+        .bind(weights, &[lane0, lane1], scratch, Layout::Whole, &ext)
+        .unwrap();
+    let mut owned = vec![weights, lane0, lane1, scratch, code];
+    owned.extend(ext.values().copied());
+
+    let mut convb_checked = 0;
+    for k in &p.kernels {
+        let Some(prog) = contract_batched(k, p.geometry).unwrap() else {
+            continue;
+        };
+        let data = experts::object(&dir, prog.file).unwrap();
+        let kernel = experts::checked(&data, prog.file, prog.spec).unwrap();
+        let lookup = LOOKUP.contains(&prog.file);
+        assert_eq!((kernel.needs_h6(), kernel.small_vlm()), (lookup, lookup), "{}", prog.file);
+        let meta = section(&data, ".tpc_metadata");
+        assert_eq!(meta[4] != 0, lookup, "{} special_fn", prog.file);
+        assert_eq!(usize::from(meta[12]), prog.spec.scalar_words, "{} scalars", prog.file);
+        assert_eq!(meta[28..30], [0; 2], "{} rmw", prog.file);
+        assert_eq!(meta[41], 1, "{} idx32", prog.file);
+        if prog.file == CONVB.0 {
+            let text = std::fs::read(sources.join("df_conv_gaudi2.c")).unwrap();
+            assert_eq!(section(&data, ".source"), text, "df_convb source");
+            convb_checked += 1;
+        }
+        let args: Vec<Tensor> = k
+            .inputs
+            .iter()
+            .chain(&k.outputs)
+            .map(|t| {
+                let dims: Vec<u32> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
+                Tensor::dense(b.tensor(&t.name).unwrap(), &dims).unwrap()
+            })
+            .collect();
+        let launch = kernel.launch(&owned, code, &args, prog.scalars, prog.space, Cache::Prefetch);
+        assert_eq!(launch.is_ok(), !lookup, "{}", k.node);
+    }
+    assert_eq!(convb_checked, 20);
+}

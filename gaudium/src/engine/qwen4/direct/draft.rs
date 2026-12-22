@@ -1,6 +1,7 @@
 //! DFlash2 weight layout, handoff tensors and kernel plans for a single lane.
 //! The target supplies five residual means, its committed row and its cursor.
 //! Both context-only and complete graphs are authenticated before opening the card.
+pub mod batch;
 pub(super) mod custom;
 mod lower;
 pub(super) mod ops;
@@ -28,13 +29,13 @@ pub const WIDTHS: [u64; 5] = [2, 4, 8, 32, 64];
 pub const FOLD_SUM: &str = "direct_df_fold_sum";
 /// Tensor descriptors of one TPC launch (`Gaudi2TpcDesc::c_max_tensors_nr`,
 /// vendor header, tier B).
-const TPC_TENSORS: usize = 16;
+pub(super) const TPC_TENSORS: usize = 16;
 /// Columns of one block of the target's readout bank in the K = 0 plan.
-const HEAD_TILE: u64 = 4 * N as u64;
+pub(super) const HEAD_TILE: u64 = 4 * N as u64;
 /// Scalars of the accept and the step the drafter reads.
-const HANDOFFS: [&str; 5] = ["cursor", "sp_depth", "tokens", "a_out", "cursor_out"];
+pub(super) const HANDOFFS: [&str; 5] = ["cursor", "sp_depth", "tokens", "a_out", "cursor_out"];
 
-fn tap_name(i: usize) -> String {
+pub(super) fn tap_name(i: usize) -> String {
     format!("df_tap_{i}")
 }
 
@@ -53,7 +54,7 @@ pub enum Element {
 }
 
 impl Element {
-    fn of(dtype: SynDataType) -> Result<Self> {
+    pub(super) fn of(dtype: SynDataType) -> Result<Self> {
         match dtype {
             SynDataType::Bf16 => Ok(Self::Bf16),
             SynDataType::Float => Ok(Self::F32),
@@ -155,9 +156,9 @@ pub struct Allocation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Region {
-    offset: u64,
-    bytes: u64,
+pub(super) struct Region {
+    pub(super) offset: u64,
+    pub(super) bytes: u64,
 }
 
 /// The drafter's own HBM bytes, relative to the slab its owner supplies:
@@ -203,10 +204,10 @@ impl Storage {
 
 /// Packing of one weight bank: `parts` blocks of K rows of N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Matrix {
-    k: u32,
-    n: u32,
-    parts: u32,
+pub(super) struct Matrix {
+    pub(super) k: u32,
+    pub(super) n: u32,
+    pub(super) parts: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -325,7 +326,7 @@ enum Home {
     State,
 }
 
-fn block_state(name: &str) -> bool {
+pub(super) fn block_state(name: &str) -> bool {
     name.strip_prefix('D')
         .and_then(|rest| rest.split_once('_'))
         .is_some_and(|(layer, field)| {
@@ -357,17 +358,17 @@ fn home(name: &str, head: &str, dc: &DFlash2Cfg) -> Result<Home> {
     })
 }
 
-struct Shape {
-    batch: u64,
-    m: u64,
-    k: u64,
-    n: u64,
-    transpose_b: bool,
-    output: Element,
+pub(super) struct Shape {
+    pub(super) batch: u64,
+    pub(super) m: u64,
+    pub(super) k: u64,
+    pub(super) n: u64,
+    pub(super) transpose_b: bool,
+    pub(super) output: Element,
 }
 
 // TODO(rusty-bends-overhaul): A, B and C agree in fastest-first order before the declared transpose flag is used.
-fn shape(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
+pub(super) fn shape(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
     let ([a, b], [c]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return Err(format!("unexpected GEMM arity at {}", node.name));
     };
@@ -411,7 +412,7 @@ fn shape(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
 }
 
 // TODO(rusty-bends-overhaul): Each reduction is whole, a multiple of 64 and within the encoder's qualified range.
-fn reduction(node: &str, m: u64, k: u64, n: u64) -> Result<(u32, u32, u32)> {
+pub(super) fn reduction(node: &str, m: u64, k: u64, n: u64) -> Result<(u32, u32, u32)> {
     if !(1..=u64::from(MAX_M)).contains(&m)
         || !(64..=u64::from(MAX_BF16_K)).contains(&k)
         || !k.is_multiple_of(64)
@@ -425,15 +426,15 @@ fn reduction(node: &str, m: u64, k: u64, n: u64) -> Result<(u32, u32, u32)> {
     Ok((m as u32, k as u32, n))
 }
 
-struct Block {
-    members: Vec<(String, u64)>,
-    bytes: u64,
-    first: usize,
-    last: usize,
+pub(super) struct Block {
+    pub(super) members: Vec<(String, u64)>,
+    pub(super) bytes: u64,
+    pub(super) first: usize,
+    pub(super) last: usize,
 }
 
 // TODO(rusty-bends-overhaul): Blocks whose inclusive lifetimes intersect get disjoint cache-line aligned bytes.
-fn place(blocks: &[Block]) -> Result<(Vec<u64>, u64)> {
+pub(super) fn place(blocks: &[Block]) -> Result<(Vec<u64>, u64)> {
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (blocks[i].first, std::cmp::Reverse(blocks[i].bytes), i));
     let mut offsets = vec![0; blocks.len()];
