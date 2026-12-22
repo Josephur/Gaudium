@@ -1259,8 +1259,8 @@ Qwen prefill environment variables:
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. The default is 0.
-                        A routed server needs one DFlash2 Qwen4 Direct alias and
-                        refuses batch and long-context Qwen4 Direct aliases.
+                        On a routed server it applies to the one-lane aliases at
+                        4096 positions with a drafter and changes no other alias.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1763,8 +1763,8 @@ Generate options:
                         16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
                         end it splits into such pieces), and the build compiles every
                         width at every chunk count, so a text prompt of any length
-                        compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma
-                        4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and
+                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
+                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
                         calibration loads run unpadded tails). Gemma 4: also the decode
                         steps of every context bucket and what the given images launch
                         (image tiles and image sizes); it plans the widest prefill tile

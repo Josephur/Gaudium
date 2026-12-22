@@ -5,7 +5,9 @@
 // takes 2x the simulator's cycles. Here: causal conv + SiLU for all 80 channel blocks (sigmoid table only); the 48 v blocks are stored
 // in the chunked layout as before, the 32 q/k blocks go to y f32 {128, T, 32} for gaudium_gdn_prepb (l2norm + GQA repeat, rsqrt table
 // only). Same arithmetic per element as gdn_prep2_gaudi2.c (y passes through HBM in f32 exactly as it passed through VLM): bit-identical.
-//  in0 qkvz bf16 {16384, T}  in1 conv_w f32 {10240, 4}  in2 cs_in f32 {10240, 3, NS} (slot slot_in)  in3 conv_b f32 {10240}  in4 slot i32 {1}
+//  in0 qkvz bf16 {16384, T}  in1 conv_w f32 {10240, 4}  in2 cs_in f32 {10240, 3, NS} (slot slot_in)  in3 conv_b f32 {10240}
+//  in4 slot i32 {1} = [slot], or {2} = [slot, valid rows]: rows from the valid count on (a prompt's last tile padded to a ladder
+//  width) are written as zeros like the pad rows, and cs_out is the conv state after the last valid row
 //  out0 y f32 {128, T, 32}  out1 v f32 {128, C, 48, NCH}  out2 cs_out f32 {10240, 3}  out3 cs_ckpt f32 {10240, 3, 1} (unused here)
 //  scalars: T, flags (bit0 bias, bit4 skip cs_out, C = flags >> 16), RG.  Index space {80 blocks, ceil(T/RG) row groups}.
 static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
@@ -20,6 +22,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
     const int Tp = get_dim_size(v, 1) * get_dim_size(v, 3);
     const int has_bias = flags & 1;
     const int NRG = (T + RG - 1) / RG;
+    int Te = T;
+    if (get_dim_size(slot, 0) >= 2) { int5 c1 = {1, 0, 0, 0, 0}; const int nv = s_i32_ld_g(gen_addr(c1, slot)); if (nv < Te) Te = nv; }
+    const int RGe = (Te - 1) / RG;   // the row group holding the last valid row: it writes cs_out
 
     for (int j = idx[0]; j < idx[0] + isz[0]; ++j) {
       const int c0 = 128 * j;
@@ -33,7 +38,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
       wc[1] = 3; wc[0] = c0; w3a = v_f32_ld_tnsr_b(wc, conv_w); wc[0] = c0 + 64; w3b = v_f32_ld_tnsr_b(wc, conv_w);
       if (has_bias) { int5 bc = {c0, 0, 0, 0, 0}; ba_ = v_f32_ld_tnsr_b(bc, conv_b); bc[0] = c0 + 64; bb_ = v_f32_ld_tnsr_b(bc, conv_b); }
       for (int rg = idx[1]; rg < idx[1] + isz[1]; ++rg) {
-        const int t0 = rg * RG, t1 = (t0 + RG < T) ? t0 + RG : T;
+        const int t0 = rg * RG, t1 = (t0 + RG < T) ? t0 + RG : T, t1e = (t1 < Te) ? t1 : Te;
         float64 x3a, x3b, x2a, x2b, x1a, x1b;
         if (t0 == 0) {   // history from the conv state
             int5 sc = {c0, 0, slot_in, 0, 0};
@@ -49,7 +54,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
         }
         if (kind == 2) {
 #pragma unroll 4
-            for (int t = t0; t < t1; ++t) {
+            for (int t = t0; t < t1e; ++t) {
                 int5 xc = {c0, t, 0, 0, 0};
                 float128 xf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, qkvz));
                 float64 ya = v_f32_mac_b(w3a, xf.v1, ba_), yb = v_f32_mac_b(w3b, xf.v2, bb_);
@@ -63,7 +68,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
             }
         } else {
 #pragma unroll 4
-            for (int t = t0; t < t1; ++t) {
+            for (int t = t0; t < t1e; ++t) {
                 int5 xc = {c0, t, 0, 0, 0};
                 float128 xf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, qkvz));
                 float64 ya = v_f32_mac_b(w3a, xf.v1, ba_), yb = v_f32_mac_b(w3b, xf.v2, bb_);
@@ -75,10 +80,15 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
                 x3a = x2a; x3b = x2b; x2a = x1a; x2b = x1b; x1a = xf.v1; x1b = xf.v2;
             }
         }
-        if (rg != NRG - 1) continue;
-        if (kind == 2) for (int t = T; t < Tp; ++t) {        // zero the pad rows of the last chunk (v; q/k pads are gdn_prepb's)
+        // rows past the valid ones: zero v, and zero y (gdn_prepb normalises a zero row to zero q / k)
+        for (int t = (t0 > Te) ? t0 : Te; t < t1; ++t) {
+            const float64 z = 0.f;
+            if (kind == 2) { int5 oc = {0, t % CH, head, t / CH, 0}; v_f32_st_tnsr(oc, v, z); oc[0] = 64; v_f32_st_tnsr(oc, v, z); }
+            else { int5 oc = {0, t, head, 0, 0}; v_f32_st_tnsr(oc, y, z); oc[0] = 64; v_f32_st_tnsr(oc, y, z); }
+        }
+        if (rg == NRG - 1 && kind == 2) for (int t = T; t < Tp; ++t) {   // zero the pad rows of the last chunk (v; q/k pads are gdn_prepb's)
             const float64 z = 0.f; int5 oc = {0, t % CH, head, t / CH, 0}; v_f32_st_tnsr(oc, v, z); oc[0] = 64; v_f32_st_tnsr(oc, v, z); }
-        if (no_out) continue;
+        if (rg != RGe || no_out) continue;
         int5 sc = {c0, 0, 0, 0, 0};
         sc[1] = 0; sc[0] = c0; v_f32_st_tnsr(sc, cs_out, x3a); sc[0] = c0 + 64; v_f32_st_tnsr(sc, cs_out, x3b);
         sc[1] = 1; sc[0] = c0; v_f32_st_tnsr(sc, cs_out, x2a); sc[0] = c0 + 64; v_f32_st_tnsr(sc, cs_out, x2b);

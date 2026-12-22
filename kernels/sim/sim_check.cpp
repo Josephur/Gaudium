@@ -291,6 +291,118 @@ static std::string case_direct_gdn_commit(Glue& g) {
     return "";
 }
 
+// A prompt's last prefill tile runs padded up the width ladder: W rows of which the first Te are the prompt's. The chunked DeltaNet
+// form's prep (gdn_prepa + gdn_prepb, the row-parallel gdn_prep2s, the slotted gdn_prep) and its gate (gdn_gatecv) read the valid
+// count from the slot pair [slot, Te] and must leave exactly what an unpadded Te-row tile leaves: the same bits in every row of its
+// chunks (the pad rows of its last chunk included) and in the conv state, zero q / k / v and gate rows in the chunks past them, so
+// the recurrence takes no padded row into the state. The rows past Te hold other values than the unpadded run's tail would.
+static std::string case_gdn_valid_rows(Glue& g) {
+    constexpr uint64_t QKVZ = 16384, QKV = 10240, HV = 48, HK = 16, C = 64, NB = 128;   // Qwen3.8-27B's DeltaNet shape
+    std::mt19937 rng(325);
+    auto fill = [&](Buf& b, float scale) {
+        for (size_t i = 0; i < b.count(); ++i) {
+            const float x = float(int(rng() % 20001) - 10000) * scale;
+            if (b.dt == DATA_BF16) b.bf16()[i] = f32_to_bf16(x); else b.f32()[i] = x;
+        }
+    };
+    auto junk = [](Buf& b) { memset(b.bytes.data(), 0x5a, b.bytes.size()); };   // an unwritten output shows as 0x5a5a5a5a
+    auto put_slot = [](Buf& b, int32_t slot, int32_t rows) { memcpy(b.bytes.data(), &slot, 4); if (b.count() > 1) memcpy(b.bytes.data() + 4, &rows, 4); };
+    Buf conv_w(DATA_F32, {QKV, 4}), conv_b(DATA_F32, {QKV}), cs_in(DATA_F32, {QKV, 3, 2});
+    Buf a_log(DATA_F32, {64}), dt_bias(DATA_F32, {64});
+    fill(conv_w, 0.00005f); fill(conv_b, 0.00001f); fill(cs_in, 0.0001f); fill(a_log, 0.0001f); fill(dt_bias, 0.0001f);
+    // chunked rows {lanes, C, heads, NCH}: row t of a head at {., t % C, head, t / C}; the rows of `a` below `rows` equal `b`'s,
+    // and (b == nullptr) the rows of `a` from `rows` on are all zero
+    auto rows_equal = [&](Buf& a, Buf* b, uint64_t heads, uint64_t from, uint64_t to) -> bool {
+        const uint64_t lanes = a.sizes[0];
+        for (uint64_t t = from; t < to; ++t)
+            for (uint64_t h = 0; h < heads; ++h) {
+                const size_t ia = ((t / C * heads + h) * C + t % C) * lanes;
+                if (b) { if (memcmp(a.f32() + ia, b->f32() + ia, 4 * lanes)) return false; }
+                else for (uint64_t l = 0; l < lanes; ++l) if (a.bytes.size() && (a.f32()[ia + l] != 0.f || std::signbit(a.f32()[ia + l]))) return false;
+            }
+        return true;
+    };
+    std::string note;
+    // (valid rows, width): a whole zero chunk after the valid ones, a cut inside a chunk, the conv state from an inner row group,
+    // one row, and a full tile
+    const uint64_t cases[][2] = {{100, 192}, {150, 192}, {64, 128}, {1, 8}, {300, 384}, {192, 192}};
+    for (const auto& vw : cases) {
+        const uint64_t Te = vw[0], W = vw[1], NE = (Te + C - 1) / C, NW = (W + C - 1) / C;
+        const std::string at = " (" + std::to_string(Te) + " of " + std::to_string(W) + " rows)";
+        Buf qkvz(DATA_BF16, {QKVZ, W}), ba(DATA_BF16, {NB, W});
+        fill(qkvz, 0.0003f); fill(ba, 0.0003f);
+        Buf qkvz_e(DATA_BF16, {QKVZ, Te}), ba_e(DATA_BF16, {NB, Te});
+        memcpy(qkvz_e.bytes.data(), qkvz.bytes.data(), qkvz_e.bytes.size());
+        memcpy(ba_e.bytes.data(), ba.bytes.data(), ba_e.bytes.size());
+        Buf one(DATA_I32, {1}), pair(DATA_I32, {2});
+        put_slot(one, 1, 0); put_slot(pair, 1, int32_t(Te));
+
+        // the gate: G (chunk-local cumulative decay) | beta
+        Buf gb_e(DATA_F32, {NB, NE * C}), gb(DATA_F32, {NB, NW * C});
+        junk(gb_e); junk(gb);
+        std::string e = simulate(g, "gaudium_gdn_gate", {&ba_e, &a_log, &dt_bias}, {&gb_e}, {uint32_t(C)}, "GAUDIUM_GATEC_ELF");
+        if (!e.empty()) return "gatec: " + e;
+        e = simulate(g, "gaudium_gdn_gate", {&ba, &a_log, &dt_bias, &pair}, {&gb}, {uint32_t(C)}, "GAUDIUM_GATECV_ELF");
+        if (!e.empty()) return "gatecv: " + e;
+        if (memcmp(gb.bytes.data(), gb_e.bytes.data(), gb_e.bytes.size())) return "the gate's valid rows differ" + at;
+        for (size_t i = gb_e.count(); i < gb.count(); ++i) if (gb.f32()[i] != 0.f) return "the gate wrote a row past the valid chunks" + at;
+        if (Te == W) {   // every row valid: the gatec bits
+            Buf gb_c(DATA_F32, gb.sizes);
+            e = simulate(g, "gaudium_gdn_gate", {&ba, &a_log, &dt_bias}, {&gb_c}, {uint32_t(C)}, "GAUDIUM_GATEC_ELF");
+            if (!e.empty()) return "gatec: " + e;
+            if (gb_c.bytes != gb.bytes) return "the gate of a full tile differs from gatec" + at;
+        }
+
+        // the two-phase prep: prepa (conv + SiLU: y, v, conv state), prepb (l2norm, q scale, GQA repeat: q, k)
+        const uint32_t pf = 32u | 64u | uint32_t(C << 16) | 1u;   // chunked layout, row-parallel, C rows per chunk, conv bias
+        Buf y_e(DATA_F32, {128, Te, 2 * HK}), y(DATA_F32, {128, W, 2 * HK});
+        Buf v_e(DATA_F32, {128, C, HV, NE}), v(DATA_F32, {128, C, HV, NW});
+        Buf cs_e(DATA_F32, {QKV, 3}), cs(DATA_F32, {QKV, 3}), ck_e(DATA_F32, {QKV, 3, 1}), ck(DATA_F32, {QKV, 3, 1});
+        for (Buf* b : {&y_e, &y, &v_e, &v, &cs_e, &cs}) junk(*b);
+        e = simulate(g, "gaudium_gdn_prepa", {&qkvz_e, &conv_w, &cs_in, &conv_b, &one}, {&y_e, &v_e, &cs_e, &ck_e}, {pf}, "GAUDIUM_PREPA_ELF");
+        if (!e.empty()) return "prepa: " + e;
+        e = simulate(g, "gaudium_gdn_prepa", {&qkvz, &conv_w, &cs_in, &conv_b, &pair}, {&y, &v, &cs, &ck}, {pf}, "GAUDIUM_PREPA_ELF");
+        if (!e.empty()) return "prepa: " + e;
+        if (cs.bytes != cs_e.bytes) return "prepa's conv state differs" + at;
+        if (!rows_equal(v, &v_e, HV, 0, NE * C) || !rows_equal(v, nullptr, HV, NE * C, NW * C)) return "prepa's v differs" + at;
+        for (uint64_t h = 0; h < 2 * HK; ++h)
+            for (uint64_t t = 0; t < W; ++t) {
+                const float* a = y.f32() + (h * W + t) * 128;
+                if (t < Te ? memcmp(a, y_e.f32() + (h * Te + t) * 128, 512) != 0 : std::any_of(a, a + 128, [](float x) { return x != 0.f; }))
+                    return "prepa's y differs at row " + std::to_string(t) + at;
+            }
+        Buf q_e(DATA_F32, v_e.sizes), k_e(DATA_F32, v_e.sizes), q(DATA_F32, v.sizes), k(DATA_F32, v.sizes);
+        for (Buf* b : {&q_e, &k_e, &q, &k}) junk(*b);
+        e = simulate(g, "gaudium_gdn_prepb", {&y_e}, {&q_e, &k_e}, {uint32_t(C)}, "GAUDIUM_PREPB_ELF");
+        if (!e.empty()) return "prepb: " + e;
+        e = simulate(g, "gaudium_gdn_prepb", {&y}, {&q, &k}, {uint32_t(C)}, "GAUDIUM_PREPB_ELF");
+        if (!e.empty()) return "prepb: " + e;
+        if (!rows_equal(q, &q_e, HV, 0, NE * C) || !rows_equal(q, nullptr, HV, NE * C, NW * C)) return "prepb's q differs" + at;
+        if (!rows_equal(k, &k_e, HV, 0, NE * C) || !rows_equal(k, nullptr, HV, NE * C, NW * C)) return "prepb's k differs" + at;
+        if (!rows_equal(q, nullptr, HV, Te, NW * C) || !rows_equal(k, nullptr, HV, Te, NW * C)) return "prepb wrote a row past the valid ones" + at;
+
+        // the one-pass preps of the other tile forms: row-parallel (gdn_prep2s) and per block (gdn_prep, slotted)
+        for (const uint32_t form : {pf, pf & ~64u}) {
+            const char* elf = (form & 64) ? "GAUDIUM_PREPS2_ELF" : "GAUDIUM_PREPS_ELF";
+            Buf o_e[3] = {Buf(DATA_F32, v_e.sizes), Buf(DATA_F32, v_e.sizes), Buf(DATA_F32, v_e.sizes)};
+            Buf o[3] = {Buf(DATA_F32, v.sizes), Buf(DATA_F32, v.sizes), Buf(DATA_F32, v.sizes)};
+            for (Buf* b : {&o_e[0], &o_e[1], &o_e[2], &o[0], &o[1], &o[2], &cs_e, &cs}) junk(*b);
+            e = simulate(g, "gaudium_gdn_prep", {&qkvz_e, &conv_w, &cs_in, &conv_b, &one}, {&o_e[0], &o_e[1], &o_e[2], &cs_e, &ck_e}, {form}, elf);
+            if (!e.empty()) return std::string(elf) + ": " + e;
+            e = simulate(g, "gaudium_gdn_prep", {&qkvz, &conv_w, &cs_in, &conv_b, &pair}, {&o[0], &o[1], &o[2], &cs, &ck}, {form}, elf);
+            if (!e.empty()) return std::string(elf) + ": " + e;
+            if (cs.bytes != cs_e.bytes) return std::string(elf) + ": conv state differs" + at;
+            for (int i = 0; i < 3; ++i) {
+                if (!rows_equal(o[i], &o_e[i], HV, 0, NE * C) || !rows_equal(o[i], nullptr, HV, NE * C, NW * C))
+                    return std::string(elf) + ": output " + std::to_string(i) + " differs" + at;
+            }
+        }
+        note += (note.empty() ? "" : ", ") + std::to_string(Te) + "/" + std::to_string(W);
+    }
+    g_note = "valid / width " + note;
+    return "";
+}
+
 static std::string case_gdn_relayout(Glue& g) {
     const uint64_t heads = 48;
     Buf matrix(DATA_F32, {128, 128, heads, 1}), blob(DATA_F32, {64, 256, heads});
@@ -1844,6 +1956,7 @@ static const Case CASES[] = {
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"ple_gather", case_ple_gather},
     {"gdn_relayout", case_gdn_relayout},
+    {"gdn_valid_rows", case_gdn_valid_rows},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
     {"attn_combine_pair", case_attn_combine_pair},
@@ -2724,6 +2837,9 @@ int main(int argc, char** argv) {
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
     const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
                              {"GAUDIUM_PLEGATHER_ELF", "ple_gather_gaudi2.o"}, {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
+                             {"GAUDIUM_GATEC_ELF", "gdn_gatec_gaudi2.o"}, {"GAUDIUM_GATECV_ELF", "gdn_gatecv_gaudi2.o"},
+                             {"GAUDIUM_PREPA_ELF", "gdn_prepa_gaudi2.o"}, {"GAUDIUM_PREPB_ELF", "gdn_prepb_gaudi2.o"},
+                             {"GAUDIUM_PREPS_ELF", "gdn_preps_gaudi2.o"}, {"GAUDIUM_PREPS2_ELF", "gdn_prep2s_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_ANORM_FP8_ELF", "add_norm_fp8_gaudi2.o"},

@@ -22,7 +22,7 @@ use g2cf_exec::{
 
 /// Opt-in environment variable enabling exact Direct T32/T64 prefill GDN state commit
 /// (`direct_gdn_f32rc_gaudi2.o`). The default keeps the original replay contract.
-pub(super) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
+pub(crate) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
 /// Dedicated T32/T64 prefill-commit kernel object (preserves `gdn_f32r_gaudi2.o` and its pin).
 pub(super) const GDN_F32RC_FILE: &str = "direct_gdn_f32rc_gaudi2.o";
 pub(super) const GDN_F32RC_PIN: &str = "a67a658dfbf2f42a4bf41935f84b9dff740e0ab295a099c9b973c712610c6e7970a14ed1a7b65010ba1b2bca7c55aa9e";

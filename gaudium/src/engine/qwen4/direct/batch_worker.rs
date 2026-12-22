@@ -57,15 +57,16 @@ impl BatchLaneServer for Q4ServerAdapter {
 }
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    start_with_grant(cfg, h6, None)
+    start_with_grant(cfg, h6, None, None)
 }
 
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
+    profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, grant, |cfg, lanes| {
+    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, profile, grant, |cfg, lanes| {
         let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
         spec.moe_routed = true;
         let (mem_report, planned_total) =
