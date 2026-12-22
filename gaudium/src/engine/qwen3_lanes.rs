@@ -2036,8 +2036,8 @@ fn fail_request(
     out(done_event(res, eng, vision));
 }
 
-/// A lane's request between its admission and its prefill slice: what `begin_lane` checked and
-/// set up.
+/// A lane's request while its prompt is prefilled, slice by slice (the lane is in its prefill
+/// state): what `begin_lane` checked and set up, and where the prefill stands.
 pub(crate) struct Prefilling {
     id: u64,
     prompt: Vec<i32>,
@@ -2055,6 +2055,11 @@ pub(crate) struct Prefilling {
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// The engine's prefill tile, in rows (the schedule's measure of the prompt's work).
     tile: u64,
+    /// The request's images and prompt layout, taken at admission (so that a request admitted
+    /// later does not replace them before this one's prefill starts); `None` once it started.
+    vis: Option<Option<(Vec<crate::vision::PreparedImage>, crate::vision::PromptLayout)>>,
+    /// The prefill after its first slice.
+    run: Option<PrefillRun>,
 }
 
 /// What a lane's prefill slice hands `finish_prefill`: the prefill's outcome and the request
@@ -2155,6 +2160,13 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             return Ok(None);
         }
     }
+    let vis = match eng.vision_prepare(&prompt) {
+        Ok(v) => v,
+        Err(e) => {
+            out(done_event(Err(e), eng, None));
+            return Ok(None);
+        }
+    };
     // The only lane allowed to use these buffers is the one being admitted. Prepared
     // launches bind them by lane even when the width policy changes slot order.
     if eng.lanes.as_ref().is_some_and(|rt| if uses_spec { rt.sampled } else { rt.k0_sampled }) {
@@ -2226,19 +2238,34 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         t_start,
         breaker,
         tile: eng.prefill_tile.max(1),
+        vis: Some(vis),
+        run: None,
     }))
 }
 
-/// Lane `lane`'s prefill slice: its whole prompt (the single-stream prefill with the lane
-/// active), and the readout of its first token.
+/// How much of its prompt a lane's slice runs: a prompt with images whole (the image tower's
+/// buffers hold one request's images), a text prompt one tile while another lane shares the
+/// card, or the wavefront's next pair of tiles when it has the card alone.
+fn slice_step(has_images: bool, alone: bool) -> PrefillStep {
+    match (has_images, alone) {
+        (true, _) => PrefillStep::Whole,
+        (false, true) => PrefillStep::Pair,
+        (false, false) => PrefillStep::Tile,
+    }
+}
+
+/// Lane `lane`'s prefill slice: the start of its prefill (the per-request reset, the prefix
+/// plan, the image tower) in its first slice, then its next prompt tiles ([`slice_step`]), and
+/// after the last of them the readout of its first token. A request cancelled since the slice
+/// before runs no further tile.
 fn prefill_slice(eng: &mut Qwen3Engine, lane: usize, p: &mut Prefilling) -> Slice<PromptRun> {
     activate(eng, lane);
     eng.live.select_prefill_lane(lane);
     // the request's watcher is also the engine's during its prefill (the host's read of its
     // first logits row)
     eng.breaker = p.breaker.clone();
-    let (cancel, breaker) = (&p.cancel, &p.breaker);
-    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
+    let (cancel, breaker) = (p.cancel.clone(), p.breaker.clone());
+    let is_cancelled = move || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     eng.pen = p.params.pen_begin(p.prompt.len());
     eng.gram = p
         .params
@@ -2246,18 +2273,16 @@ fn prefill_slice(eng: &mut Qwen3Engine, lane: usize, p: &mut Prefilling) -> Slic
         .clone()
         .map(crate::grammar::constraint::Constraint::begin);
     eng.lp_pen_row = None;
-    // (a one-row prompt runs as the single-stream step, bound to this lane)
-    let out = &mut p.out;
-    let mut notify_cached = |cached: u64| out(LaneOut::PromptCached(cached));
-    let pre = eng.run_prefill(
-        &p.prompt,
-        &p.params,
-        &mut p.budget,
-        &is_cancelled,
-        false,
-        Some(&mut notify_cached),
-    );
+    let alone = eng.lanes.as_ref().is_some_and(|rt| rt.table.busy() <= 1);
+    let step = slice_step(p.has_images, alone);
+    let pre = prompt_piece(eng, p, &is_cancelled, step);
     eng.breaker = None;
+    let Some(pre) = pre else {
+        // (the readout's host-pick state is made again by the slice that reads it out)
+        eng.pen = Default::default();
+        eng.gram = None;
+        return Slice::More;
+    };
     eng.release_vision_embeddings();
     let vision_report = p
         .has_images
@@ -2269,6 +2294,51 @@ fn prefill_slice(eng: &mut Qwen3Engine, lane: usize, p: &mut Prefilling) -> Slic
         gram: eng.gram.take(),
         vision_report,
     })
+}
+
+/// The prefill work of one slice of `p` (`step` of its tiles); `None` while tiles are left.
+fn prompt_piece(
+    eng: &mut Qwen3Engine,
+    p: &mut Prefilling,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    step: PrefillStep,
+) -> Option<Result<Prefilled, super::PrefillErr>> {
+    let mut run = match p.run.take() {
+        Some(mut run) => {
+            if let Err(e) = eng.prefill_resume(&mut run, &p.prompt, &p.params) {
+                return Some(Err(e.into()));
+            }
+            run
+        }
+        None => {
+            // (a one-row prompt runs as the single-stream step, bound to this lane)
+            let out = &mut p.out;
+            let mut notify_cached = |cached: u64| out(LaneOut::PromptCached(cached));
+            let start = eng.prefill_start(
+                &p.prompt,
+                &p.params,
+                &mut p.budget,
+                is_cancelled,
+                false,
+                Some(&mut notify_cached),
+                Some(p.vis.take().flatten()),
+            );
+            match start {
+                Err(e) => return Some(Err(e)),
+                Ok(PrefillStart::Done(done)) => return Some(Ok(done)),
+                Ok(PrefillStart::Tiles(run)) => run,
+            }
+        }
+    };
+    match eng.prefill_advance(&mut run, &p.prompt, is_cancelled, step) {
+        Err(e) => Some(Err(e)),
+        Ok(true) => {
+            eng.prefill_suspend(&mut run);
+            p.run = Some(run);
+            None
+        }
+        Ok(false) => Some(eng.prefill_end(run, &p.prompt, &p.params)),
+    }
 }
 
 /// After lane `lane`'s prefill slice: its first token and, for a speculative lane, its first
@@ -2291,6 +2361,8 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
         t_start,
         breaker,
         tile: _,
+        vis: _,
+        run: _,
     } = p;
     let PromptRun {
         pre,
@@ -2486,8 +2558,10 @@ impl SlicedLanes for Qwen3Engine {
     }
 
     fn tiles_left(p: &Prefilling) -> u64 {
-        // (the whole prompt runs in one slice; its tiles rank it among the prefilling lanes)
-        (p.prompt.len() as u64).div_ceil(p.tile)
+        match &p.run {
+            Some(run) => run.tiles_left(p.prompt.len(), p.tile),
+            None => (p.prompt.len() as u64).div_ceil(p.tile),
+        }
     }
 
     fn prefill_slice(&mut self, lane: usize, p: &mut Prefilling) -> Result<Slice<PromptRun>, String> {
@@ -2510,7 +2584,7 @@ impl SlicedLanes for Qwen3Engine {
     }
 
     fn drain_prefill(&mut self) -> Result<(), String> {
-        // (a prefill slice ends synchronised: nothing is in flight)
+        // (every prefill tile ends synchronised: nothing is in flight)
         Ok(())
     }
 
@@ -5694,5 +5768,15 @@ mod tests {
         );
         assert!(end_undrained);
         assert!(msg_undrained.contains("decode drain fail"));
+    }
+
+    /// A prompt with images runs whole; a text prompt runs one tile while another lane shares the
+    /// card, and the wavefront's next pair when its lane is alone.
+    #[test]
+    fn a_text_prompt_shares_the_card_tile_by_tile() {
+        assert_eq!(slice_step(true, true), PrefillStep::Whole);
+        assert_eq!(slice_step(true, false), PrefillStep::Whole);
+        assert_eq!(slice_step(false, true), PrefillStep::Pair);
+        assert_eq!(slice_step(false, false), PrefillStep::Tile);
     }
 }

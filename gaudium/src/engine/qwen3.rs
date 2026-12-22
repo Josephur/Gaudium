@@ -549,6 +549,80 @@ pub(super) struct PrefillFirst {
     pub samp_on: bool,
 }
 
+/// What [`Qwen3Engine::prefill_start`] left: a prefill that already ended, or the tiles to run.
+pub(super) enum PrefillStart {
+    Done(Prefilled),
+    Tiles(PrefillRun),
+}
+
+/// How much of a prompt one [`Qwen3Engine::prefill_advance`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillStep {
+    /// Every tile left: the wavefront's, the super-tiles', then the single-tile loop's.
+    Whole,
+    /// [lanes] The wavefront's next pair of full tiles, or one tile where it takes none.
+    Pair,
+    /// [lanes] One tile of the single-tile loop.
+    Tile,
+}
+
+/// A prompt's prefill between two pieces of it ([`Qwen3Engine::prefill_advance`]): where it
+/// stands, and what a tile hands the next.
+pub(super) struct PrefillRun {
+    t_prefill: Instant,
+    samp_on: bool,
+    /// First-use recipe loads / compiles inside the time to first token.
+    ttft_recipe_ms: f64,
+    /// The row the prefill started at (the rows before it were taken over).
+    resume: usize,
+    /// Rows done.
+    pos: usize,
+    /// Ping-pong buffer the recurrent state is in.
+    gdn_parity: usize,
+    /// Rows of the last tile run, and the buffer of its output rows when the wavefront or a
+    /// super-tile ran it.
+    last_tile_len: u64,
+    wave_final_x: Option<u64>,
+    stopped_by_cancel: bool,
+    /// [profile] index of the next prefill launch (`--profile-steps pA-B`).
+    pf_launch: u64,
+    vis_layout: Option<crate::vision::PromptLayout>,
+    /// The wavefront may still take full tiles.
+    wave_open: bool,
+    /// [lanes] The prefill timers while another lane's work runs.
+    timers: prefill::TileTimers,
+    /// [lanes] The engine's prefill start count when this run's request state was last set.
+    start_no: u64,
+}
+
+impl PrefillRun {
+    /// Prompt tiles not run yet, of `tile` rows.
+    pub(super) fn tiles_left(&self, prompt_len: usize, tile: u64) -> u64 {
+        (prompt_len.saturating_sub(self.pos) as u64).div_ceil(tile.max(1))
+    }
+}
+
+/// The report of a request cancelled during its prefill.
+fn cancelled_report(prompt_tokens: usize, ttft_ms: f64) -> Qwen3GenReport {
+    Qwen3GenReport {
+        prompt_tokens,
+        generated_tokens: Vec::new(),
+        ttft_ms,
+        prefill_tok_s: 0.0,
+        decode_ms: 0.0,
+        decode_tok_s: 0.0,
+        ms_per_step: 0.0,
+        stopped_by_eos: false,
+        stopped_by_cancel: true,
+        forks: Vec::new(),
+        launches: 0,
+        tokens_per_launch: 0.0,
+        method: String::new(),
+        accept_per_pos: Vec::new(),
+        ..Qwen3GenReport::default()
+    }
+}
+
 #[path = "qwen3_samp.rs"]
 pub(crate) mod samp_rt;
 // per-token log-probabilities (`Qwen3GenParams::logprobs`)
@@ -2327,6 +2401,8 @@ pub struct Qwen3Engine {
     // Image input (recipes + pinned staging inside; must drop before `dev`)
     vision: Option<crate::vision::vit::VisionTower>,
     vision_req: vision_hooks::VisionRequestState,
+    /// Prefill starts so far (a lane's prompt in slices restores what a start in between replaced).
+    prefill_starts: u64,
     /// [fp8 hook] calibration load: running maxima of the GEMM input sites
     calib: Option<crate::engine::fp8_graph::ActCalibrator>,
     /// [kv8] K/V calibration load: running per-head maxima of the trunk's caches
@@ -4171,6 +4247,7 @@ impl Qwen3Engine {
             live,
             vision,
             vision_req: vision_hooks::VisionRequestState::default(),
+            prefill_starts: 0,
             specdec,
             insight,
             breaker: None,
@@ -5025,13 +5102,44 @@ impl Qwen3Engine {
         defer_one_row: bool,
         on_cached: Option<&mut dyn FnMut(u64)>,
     ) -> Result<Prefilled, PrefillErr> {
+        let mut run = match self.prefill_start(
+            prompt_ids,
+            params,
+            budget,
+            is_cancelled,
+            defer_one_row,
+            on_cached,
+            None,
+        )? {
+            PrefillStart::Done(done) => return Ok(done),
+            PrefillStart::Tiles(run) => run,
+        };
+        self.prefill_advance(&mut run, prompt_ids, is_cancelled, PrefillStep::Whole)?;
+        self.prefill_end(run, prompt_ids, params)
+    }
+
+    /// The start of a request's prefill: the per-request reset, the prefix plan and the image
+    /// tower, and a one-row prompt whole. `vis_prepared`: the request's images and prompt
+    /// layout as [`Self::vision_prepare`] took them (`None`: taken here). No prompt tile runs:
+    /// [`Self::prefill_advance`] runs them, [`Self::prefill_end`] reads the first token out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_start(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &Qwen3GenParams,
+        budget: &mut SequenceBudget,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        defer_one_row: bool,
+        on_cached: Option<&mut dyn FnMut(u64)>,
+        vis_prepared: Option<Option<(Vec<crate::vision::PreparedImage>, crate::vision::PromptLayout)>>,
+    ) -> Result<PrefillStart, PrefillErr> {
         // (before the reset: whether it zeroes K/V rows decides what the request may take over)
         let rows_zeroed = self.reset.zeroes_rows();
         self.prefix_plan = prefix_cache::Plan::default();
         request_reset::begin_request(self, prompt_ids.len() as u64, budget.max_new())?;
         spec::begin_request(self, prompt_ids);
         prof_rt::begin_request(self);
-        let mut gdn_parity: usize = 0;
+        let gdn_parity: usize = 0;
         // A sampled request runs the sampled recipe families; its parameters go to the card now.
         // (a penalised request picks its tokens on the host: the on-card sampler applies none,
         // except to the unmasked rows a speculative step accepts drafts on before the host's
@@ -5051,11 +5159,18 @@ impl Qwen3Engine {
             samp_rt::begin_request(self, params, prompt_ids.len())?;
         }
         // first-use recipe loads / compiles inside the time to first token
-        let mut ttft_recipe_ms = 0.0f64;
+        let ttft_recipe_ms = 0.0f64;
 
         let t_prefill = Instant::now();
         // Image input: the prompt's layout first (the prefix plan compares its image runs).
-        let vis_prepared = self.vision_prepare(prompt_ids)?;
+        let vis_prepared = match vis_prepared {
+            Some(v) => {
+                // (as `vision_prepare` does: no earlier request's report or layout stays)
+                self.vision_req.clear_published();
+                v
+            }
+            None => self.vision_prepare(prompt_ids)?,
+        };
         // Prefix reuse: where this prefill starts and which kept positions it reads and writes
         // (`engine/prefix_cache.rs`); a cold plan launches exactly what the engine always did.
         self.prefix_images = vis_prepared
@@ -5131,495 +5246,588 @@ impl Qwen3Engine {
             self.prefix
                 .prefill_end(prompt_ids, &self.prefix_images, resume as u64);
             let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-            return Ok(Prefilled::Cancelled(Qwen3GenReport {
-                prompt_tokens: prompt_ids.len(),
-                generated_tokens: Vec::new(),
+            return Ok(PrefillStart::Done(Prefilled::Cancelled(cancelled_report(
+                prompt_ids.len(),
                 ttft_ms,
-                prefill_tok_s: 0.0,
-                decode_ms: 0.0,
-                decode_tok_s: 0.0,
-                ms_per_step: 0.0,
-                stopped_by_eos: false,
-                stopped_by_cancel: true,
-                forks: Vec::new(),
-                launches: 0,
-                tokens_per_launch: 0.0,
-                method: String::new(),
-                accept_per_pos: Vec::new(),
-                ..Qwen3GenReport::default()
-            }));
+            ))));
         }
-        let generated: Vec<i32> = Vec::new();
-        let mut stopped_by_cancel = false;
-        let mut first_logits_hbm = self.step_logits;
+        let mut run = PrefillRun {
+            t_prefill,
+            samp_on,
+            ttft_recipe_ms,
+            resume,
+            pos: resume,
+            gdn_parity,
+            last_tile_len: 0,
+            wave_final_x: None,
+            stopped_by_cancel: false,
+            pf_launch: 0,
+            vis_layout,
+            wave_open: true,
+            timers: prefill::TileTimers::default(),
+            start_no: 0,
+        };
 
         // ---- PREFILL PHASE ----
         if prompt_ids.len() == 1 && defer_one_row {
             // a one-row prompt runs as a decode step: nothing of it is a prefill tile's row
             self.prefix.prefill_end(prompt_ids, &self.prefix_images, 0);
-            return Ok(Prefilled::OneRow {
-                gdn_parity,
-                ttft_recipe_ms,
-            });
+            return Ok(PrefillStart::Done(Prefilled::OneRow {
+                gdn_parity: run.gdn_parity,
+                ttft_recipe_ms: run.ttft_recipe_ms,
+            }));
         }
-        let first_tok: i32 = if prompt_ids.len() == 1 {
+        if prompt_ids.len() == 1 {
             self.write_step_inputs(prompt_ids[0], 0)?;
             // a one-row prompt's step writes the tapped tensors and is no decode step
             ins_rt::stray(self);
             if self.lanes.is_some() {
                 // [lanes] the active lane's caches and states, bound at the launch
-                ttft_recipe_ms += lanes_rt::launch_one_row(self, gdn_parity, samp_on)?;
+                run.ttft_recipe_ms += lanes_rt::launch_one_row(self, run.gdn_parity, samp_on)?;
             } else if samp_on {
-                ttft_recipe_ms += samp_rt::ensure_step(self, 1)?;
-                samp_rt::launch_step(self, 1, gdn_parity)?;
+                run.ttft_recipe_ms += samp_rt::ensure_step(self, 1)?;
+                samp_rt::launch_step(self, 1, run.gdn_parity)?;
             } else {
                 self.step_recipes[&1]
-                    .launch_prepared(&self.dev, &self.step_launches[&1][gdn_parity])
+                    .launch_prepared(&self.dev, &self.step_launches[&1][run.gdn_parity])
                     .map_err(|e| format!("launch step (prompt len 1): {e}"))?;
             }
             unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
                 .map_err(|e| format!("sync compute (prompt len 1): {e}"))?;
-            gdn_parity ^= 1;
+            run.gdn_parity ^= 1;
             // a one-row prompt runs as a decode step: nothing of it is a prefill tile's row
             self.prefix.prefill_end(prompt_ids, &self.prefix_images, 0);
-            self.read_row_token_classified(params, self.step_tokens, self.step_logits, 1)?
-        } else {
-            let mut pos = resume;
-            let n_layers = self.spec.n_layers as usize;
-            let has_gdn = !self.gdn_state.is_empty();
-            let mut last_tile_len = 0u64;
-            let pf_profile = self.pf.opts.profile;
-            self.pf.begin_request();
-            // [profile] index of the next prefill launch (`--profile-steps pA-B`)
-            let mut pf_launch: u64 = 0;
+            let first_tok =
+                self.read_row_token_classified(params, self.step_tokens, self.step_logits, 1)?;
+            let first_logits_hbm = self.step_logits;
+            return Ok(PrefillStart::Done(Prefilled::First(self.prefill_first(
+                &run,
+                prompt_ids.len(),
+                first_tok,
+                first_logits_hbm,
+            ))));
+        }
+        self.pf.begin_request();
+        self.prefill_starts += 1;
+        run.start_no = self.prefill_starts;
+        Ok(PrefillStart::Tiles(run))
+    }
 
-            // [prefill] the full tiles the verified schedule runs two in flight; the single-tile
-            // loop below takes the rest (an odd full tile, the partial last tile)
-            let mut wave_final_x: Option<u64> = None;
-            if let Some(w) = wave_rt::run(
+    /// Runs prompt tiles of `run`: every one left (`Whole`), or the next piece of a lane's
+    /// slice. `Ok(true)`: tiles are left. Every tile ends synchronised; a cancelled request
+    /// runs no further tile.
+    pub(super) fn prefill_advance(
+        &mut self,
+        run: &mut PrefillRun,
+        prompt_ids: &[i32],
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        step: PrefillStep,
+    ) -> Result<bool, PrefillErr> {
+        let has_gdn = !self.gdn_state.is_empty();
+        // [prefill] the full tiles the verified schedule runs two in flight: all of them, or one
+        // pair; the single-tile loop takes the rest (an odd full tile, the partial last tile)
+        if run.wave_open && !run.stopped_by_cancel && step != PrefillStep::Tile {
+            let max_tiles = (step == PrefillStep::Pair).then_some(2);
+            let ran = wave_rt::run(
                 self,
                 prompt_ids,
-                resume,
-                gdn_parity,
-                vis_layout.as_ref(),
+                run.pos,
+                run.gdn_parity,
+                run.vis_layout.as_ref(),
                 is_cancelled,
-                &mut pf_launch,
-            )? {
-                pos = resume + w.tiles * self.prefill_tile as usize;
-                ins_rt::prefill_rows(self, pos as u64);
-                // the wavefront synchronised: the positions its finished tiles wrote are held
-                self.prefix.tiles_done(
-                    prompt_ids,
-                    &self.prefix_images,
-                    pos as u64 / self.prefill_tile.max(1),
-                );
-                if w.cancelled {
-                    stopped_by_cancel = true;
-                } else {
-                    last_tile_len = self.prefill_tile;
-                    wave_final_x = Some(w.final_x);
-                    // an even number of tiles leaves every recurrent state in the buffer it
-                    // started from; an odd count would flip it like the single-tile loop does
-                    if has_gdn && w.tiles % 2 == 1 {
-                        gdn_parity ^= 1;
-                    }
-                }
-            }
-
-            // [moe hook] a load whose routed experts spill: full tiles run layer by layer in
-            // super-tiles (every expert in no slot staged once per spilled layer and super-tile)
-            if !stopped_by_cancel {
-                if let Some(end) = moe_rt::run_super(
-                    self,
-                    prompt_ids,
-                    pos,
-                    resume,
-                    &mut gdn_parity,
-                    vis_layout.as_ref(),
-                    is_cancelled,
-                    &mut pf_launch,
-                )? {
-                    pos = end.pos;
-                    if end.cancelled {
-                        stopped_by_cancel = true;
-                    }
-                    if end.tiles > 0 {
-                        last_tile_len = self.prefill_tile;
-                        wave_final_x = Some(end.final_x);
-                    }
-                }
-            }
-
-            while pos < prompt_ids.len() && !stopped_by_cancel {
-                if is_cancelled() {
-                    stopped_by_cancel = true;
-                    break;
-                }
-                wave_final_x = None;
-                let (tile_len, nch) = q3_tile_at(
-                    pos as u64,
-                    (prompt_ids.len() - pos) as u64,
-                    self.prefill_tile,
-                    self.max_chunks,
-                );
-                let end_pos = (pos as u64) + tile_len;
-                last_tile_len = tile_len;
-
-                let t_recipes = Instant::now();
-                self.ensure_embed_recipe(tile_len)?;
-                self.ensure_attn_layer_recipe(tile_len, nch)?;
-                if has_gdn {
-                    self.ensure_lin_layer_recipe(tile_len)?;
-                }
-                moe_rt::ensure(self, tile_len)?; // [moe hook] routed-experts recipe of the tile
-                ttft_recipe_ms += t_recipes.elapsed().as_secs_f64() * 1000.0;
-
-                // the state buffers of this tile's recurrent layers (a tile at a kept position
-                // reads or writes that position's slot), resolved before its first launch
-                let tile_idx = pos as u64 / self.prefill_tile.max(1);
-                let mut tile_state: BTreeMap<usize, prefix_cache::StateIo> = BTreeMap::new();
-                for (&l, st) in &self.gdn_state {
-                    tile_state.insert(
-                        l,
-                        prefix_cache::state_io(
-                            st,
-                            &self.prefix_slots,
-                            &self.prefix_plan,
-                            self.prefill_tile,
-                            l,
-                            tile_idx,
-                            gdn_parity,
-                        )?,
-                    );
-                }
-
-                let t_tile = prefill::now();
-                let tile_bytes = (tile_len as usize) * 4;
-                for (k, &id) in prompt_ids[pos..pos + tile_len as usize].iter().enumerate() {
-                    self.stage_io.as_mut_slice()[k * 4..k * 4 + 4]
-                        .copy_from_slice(&id.to_le_bytes());
-                }
-                // the tile's ids and its cursor in one synchronised upload
-                let cur_off = tile_bytes.next_multiple_of(64);
-                self.stage_prefill_cursor(cur_off, pos, resume)?;
-                self.dev
-                    .copy_h2d_pinned_batch_sync(
-                        &self.stage_io,
-                        &[(0, tile_bytes, self.pf_ids), (cur_off, 8, self.pf_cursor)],
-                    )
-                    .map_err(|e| format!("upload prefill ids / cursor: {e}"))?;
-                self.pf.timers.upload_ms += prefill::ms_since(t_tile);
-                let t_submit = prefill::now();
-                // profile runs: device time of one launch, by synchronising right after it
-                let prof = |dev: &HpuDevice, t0: std::time::Instant| -> Result<f64, String> {
-                    unsafe { dev.sync_stream(dev.compute_stream()) }
-                        .map_err(|e| format!("sync prefill profile: {e}"))?;
-                    Ok(prefill::ms_since(t0))
-                };
-
-                // Launch embed(tile_len) -> pf_x0
-                let mut emb_pool = BTreeMap::new();
-                emb_pool.insert("embed_table".to_string(), self.weights_addr["embed_table"]);
-                emb_pool.insert("ids".to_string(), self.pf_ids);
-                emb_pool.insert("x0".to_string(), self.pf_x0);
-                let emb_recipe = &self.embed_recipes[&tile_len];
-                let emb_bind = select_exact_bindings(emb_recipe, &emb_pool)?;
-                let t_l = prefill::now();
-                prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
-                pf_launch += 1;
-                emb_recipe
-                    .launch_checked(&self.dev, &emb_bind)
-                    .map_err(|e| format!("launch embed T={tile_len}: {e}"))?;
-                if pf_profile {
-                    let ms = prof(&self.dev, t_l)?;
-                    self.pf.timers.class(&format!("embed T{tile_len}"), ms);
-                }
-                if let Some(layout) = vis_layout.as_ref() {
-                    // image-pad rows of this tile take the tower's embeddings (device copy)
-                    self.vision_splice_tile(layout, pos, tile_len as usize, self.pf_x0)?;
-                }
-
-                // Prepare reusable pools for attention & linear layers
-                // [moe hook] routed form: where this tile's layer recipes leave their scratch
-                let (rx_attn_scratch, rx_lin_scratch) =
-                    (self.pf.attn_pool(tile_len, nch), self.pf.lin_pool(tile_len));
-                let attn_recipe = &self.attn_layer_recipes[&(tile_len, nch)];
-                let mut apool = self.pf.attn_pool(tile_len, nch);
-                apool.insert("cursor".to_string(), self.pf_cursor);
-                apool.insert("rope_c".to_string(), self.weights_addr["rope_c"]);
-                apool.insert("rope_s".to_string(), self.weights_addr["rope_s"]);
-                if let Some(&ones) = self.weights_addr.get("norm_ones") {
-                    apool.insert("norm_ones".to_string(), ones);
-                }
-
-                let mut lpool = BTreeMap::new();
-                if has_gdn {
-                    lpool = self.pf.lin_pool(tile_len);
-                    lpool.insert("zero_slot".to_string(), self.weights_addr["zero_slot"]);
-                    if let Some(&ones) = self.weights_addr.get("norm_ones") {
-                        lpool.insert("norm_ones".to_string(), ones);
-                    }
-                }
-
-                for l in 0..n_layers {
-                    let (xin, xout) = if l % 2 == 0 {
-                        (self.pf_x0, self.pf_x1)
-                    } else {
-                        (self.pf_x1, self.pf_x0)
-                    };
-                    let (xin, xout) = match &self.specdec {
-                        Some(sd) => sd.prefill_io(l, xin, xout),
-                        None => (xin, xout),
-                    };
-
-                    if self.spec.is_full_attention_layer(l) {
-                        if let Some(&addr) = self.pf.vshadows.get(&l) {
-                            apool.insert("L_vnat8".to_string(), addr);
-                        }
-                        apool.insert("x_in".to_string(), xin);
-                        apool.insert("L_out".to_string(), xout);
-                        for suffix in [
-                            "w_in", "w_post", "W_qg", "W_k", "W_v", "qn_w", "kn_w", "W_o",
-                            "W_gate", "W_up", "W_down",
-                        ] {
-                            let real_key = format!("L{l}_{suffix}");
-                            apool.insert(format!("L_{suffix}"), self.weights_addr[&real_key]);
-                        }
-                        apool.insert(
-                            "L_kcache".to_string(),
-                            self.kv_addr[&format!("L{l}_kcache")].0,
-                        );
-                        apool.insert(
-                            "L_vcache".to_string(),
-                            self.kv_addr[&format!("L{l}_vcache")].0,
-                        );
-                        if let Some(&(a, _)) = self.kv_addr.get(&format!("L{l}_vscale")) {
-                            apool.insert("L_vscale".to_string(), a);
-                        }
-                        // [moe/fp8 hook] router, FP8 weight scales, site cast scales of layer l
-                        crate::engine::moe::bind_ext_layer_weights(
-                            &self.weights_addr,
-                            l,
-                            &mut apool,
-                        );
-                        let abind = select_exact_bindings(attn_recipe, &apool)?;
-                        let t_l = prefill::now();
-                        prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
-                        pf_launch += 1;
-                        attn_recipe.launch_checked(&self.dev, &abind).map_err(|e| {
-                            format!("launch prefill attn layer {l} T={tile_len}: {e}")
-                        })?;
-                        if pf_profile {
-                            let ms = prof(&self.dev, t_l)?;
-                            self.pf
-                                .timers
-                                .class(&format!("attn T{tile_len} C{nch}"), ms);
-                        }
-                    } else {
-                        let lin_recipe = &self.lin_layer_recipes[&tile_len];
-                        lpool.insert("x_in".to_string(), xin);
-                        lpool.insert("L_out".to_string(), xout);
-                        for suffix in [
-                            "w_in", "w_post", "W_qkvz", "W_ba", "conv_w", "conv_b", "A_log",
-                            "dt_bias", "norm_w", "W_o", "W_gate", "W_up", "W_down",
-                        ] {
-                            let real_key = format!("L{l}_{suffix}");
-                            lpool.insert(format!("L_{suffix}"), self.weights_addr[&real_key]);
-                        }
-                        let io = tile_state[&l];
-                        lpool.insert("L_S_in".to_string(), io.s_in);
-                        lpool.insert("L_S_out".to_string(), io.s_out);
-                        lpool.insert("L_cs_in".to_string(), io.cs_in);
-                        lpool.insert("L_cs_out".to_string(), io.cs_out);
-                        // [moe/fp8 hook] router, FP8 weight scales, site cast scales of layer l
-                        crate::engine::moe::bind_ext_layer_weights(
-                            &self.weights_addr,
-                            l,
-                            &mut lpool,
-                        );
-                        let lbind = select_exact_bindings(lin_recipe, &lpool)?;
-                        let t_l = prefill::now();
-                        prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
-                        pf_launch += 1;
-                        lin_recipe.launch_checked(&self.dev, &lbind).map_err(|e| {
-                            format!("launch prefill lin layer {l} T={tile_len}: {e}")
-                        })?;
-                        if pf_profile {
-                            let ms = prof(&self.dev, t_l)?;
-                            self.pf.timers.class(&format!("lin T{tile_len}"), ms);
-                        }
-                    }
-                    // [moe hook] routed form: this layer's routed experts and tail -> xout
-                    self.moe_rx.launch_layer(
-                        &self.dev,
-                        &self.spec,
-                        self.moe_slots.as_mut(),
-                        if self.spec.is_full_attention_layer(l) {
-                            &rx_attn_scratch
-                        } else {
-                            &rx_lin_scratch
-                        },
-                        &self.weights_addr,
-                        self.prefill_tile,
-                        l,
-                        tile_len,
-                        xout,
-                    )?;
-                    // [fp8 hook] calibration load: read back this layer's GEMM input sites
-                    if let Some(cal) = self.calib.as_mut() {
-                        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-                            .map_err(|e| format!("sync calibration layer {l}: {e}"))?;
-                        let scratch = if self.spec.is_full_attention_layer(l) {
-                            &apool
-                        } else {
-                            &lpool
-                        };
-                        crate::engine::fp8_graph::calibrate_layer(
-                            cal, &self.dev, &self.spec, scratch, l, tile_len,
-                        )?;
-                    }
-                }
-
-                if self.specdec.is_some() {
-                    let t_l = prefill::now();
-                    spec::prefill_tile_hook(self, pos as u64, tile_len)?;
-                    if pf_profile {
-                        let ms = prof(&self.dev, t_l)?;
-                        self.pf.timers.class("drafter context", ms);
-                    }
-                }
-                self.pf.timers.submit_ms += prefill::ms_since(t_submit);
-                let t_wait = prefill::now();
-                unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-                    .map_err(|e| format!("sync prefill tile at pos={pos}: {e}"))?;
-                self.pf.timers.wait_ms += prefill::ms_since(t_wait);
-                self.pf.timers.tiles += 1;
-                self.pf.timers.launches += n_layers as u64 + 1;
-                if has_gdn {
-                    gdn_parity ^= 1;
-                }
-                pos += tile_len as usize;
-                ins_rt::prefill_rows(self, pos as u64);
-                // synchronised: a whole tile's end is a position the next request can resume at
-                if tile_len == self.prefill_tile {
+                &mut run.pf_launch,
+                max_tiles,
+            )?;
+            match ran {
+                Some(w) => {
+                    run.pos += w.tiles * self.prefill_tile as usize;
+                    ins_rt::prefill_rows(self, run.pos as u64);
+                    // the wavefront synchronised: the positions its finished tiles wrote are held
                     self.prefix.tiles_done(
                         prompt_ids,
                         &self.prefix_images,
-                        pos as u64 / self.prefill_tile.max(1),
+                        run.pos as u64 / self.prefill_tile.max(1),
                     );
+                    if w.cancelled {
+                        run.stopped_by_cancel = true;
+                    } else {
+                        run.last_tile_len = self.prefill_tile;
+                        run.wave_final_x = Some(w.final_x);
+                        // an even number of tiles leaves every recurrent state in the buffer it
+                        // started from; an odd count would flip it like the single-tile loop does
+                        if has_gdn && w.tiles % 2 == 1 {
+                            run.gdn_parity ^= 1;
+                        }
+                    }
+                    if step == PrefillStep::Pair {
+                        return Ok(!run.stopped_by_cancel && run.pos < prompt_ids.len());
+                    }
                 }
-                self.live.prefill_tile(
-                    pos as u64,
-                    n_layers as u64 + 1,
-                    (tile_len << 16) | nch,
-                    || {
-                        // [prefill] the byte model of the tile forms actually launched
-                        let attn = (self.spec.n_full_attention_layers() > 0).then(|| {
-                            self.pf
-                                .attn_graph(&self.spec, tile_len, self.max_ctx, nch, &[])
-                        });
-                        let lin = has_gdn.then(|| self.pf.lin_graph(&self.spec, tile_len, &[]));
-                        qwen3_traffic::prefill_tile_of(
-                            &self.spec,
-                            tile_len,
-                            nch,
-                            attn.as_ref(),
-                            lin.as_ref(),
-                        )
-                    },
-                );
+                None => run.wave_open = false,
             }
+            if step == PrefillStep::Whole {
+                run.wave_open = false;
+            }
+        }
 
-            prof_rt::end_prefill(&mut self.prof, &self.dev, pf_launch)?;
-            // rows [0, pos) are this prompt's now (all of it, or the tiles a cancelled prefill
-            // finished); positions whose tile did not finish are dropped
-            self.prefix
-                .prefill_end(prompt_ids, &self.prefix_images, pos as u64);
-            if stopped_by_cancel {
-                let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-                return Ok(Prefilled::Cancelled(Qwen3GenReport {
-                    prompt_tokens: prompt_ids.len(),
-                    generated_tokens: generated,
-                    ttft_ms,
-                    prefill_tok_s: 0.0,
-                    decode_ms: 0.0,
-                    decode_tok_s: 0.0,
-                    ms_per_step: 0.0,
-                    stopped_by_eos: false,
-                    stopped_by_cancel: true,
-                    forks: Vec::new(),
-                    launches: 0,
-                    tokens_per_launch: 0.0,
-                    method: String::new(),
-                    accept_per_pos: Vec::new(),
-                    ..Qwen3GenReport::default()
-                }));
-            }
-
-            // Launch shared head_T1 directly on the last prompt token's hidden row!
-            let final_x_base = match wave_final_x {
-                // the prompt ended on a tile of the wavefront: its rows, on its buffer set
-                Some(x) => x,
-                None if n_layers.is_multiple_of(2) => self.pf_x0,
-                None => self.pf_x1,
-            };
-            let last_row_addr = final_x_base + (last_tile_len - 1) * self.spec.hidden * 2;
-
-            let mut hpool = BTreeMap::new();
-            for (k, &v) in &self.head_scratch {
-                hpool.insert(k.clone(), v);
-            }
-            hpool.insert("x_in".to_string(), last_row_addr);
-            hpool.insert("w_final".to_string(), self.weights_addr["w_final"]);
-            if let Some(&ones) = self.weights_addr.get("norm_ones") {
-                hpool.insert("norm_ones".to_string(), ones);
-            }
-            for &lm_w in crate::engine::lm_head::device_tensors(&self.spec) {
-                hpool.insert(lm_w.to_string(), self.weights_addr[lm_w]);
-            }
-            if samp_on {
-                for (name, _) in crate::engine::sampler::sampler_param_specs() {
-                    hpool.insert(name.to_string(), self.weights_addr[name]);
+        // [moe hook] a load whose routed experts spill: full tiles run layer by layer in
+        // super-tiles (every expert in no slot staged once per spilled layer and super-tile)
+        if !run.stopped_by_cancel && step == PrefillStep::Whole {
+            if let Some(end) = moe_rt::run_super(
+                self,
+                prompt_ids,
+                run.pos,
+                run.resume,
+                &mut run.gdn_parity,
+                run.vis_layout.as_ref(),
+                is_cancelled,
+                &mut run.pf_launch,
+            )? {
+                run.pos = end.pos;
+                if end.cancelled {
+                    run.stopped_by_cancel = true;
+                }
+                if end.tiles > 0 {
+                    run.last_tile_len = self.prefill_tile;
+                    run.wave_final_x = Some(end.final_x);
                 }
             }
+        }
 
-            // a sampled request reads out through the sampled head (same buffers, the on-card
-            // sampler at sequence index `prompt_len` in place of the argmax)
-            let head = match self.samp.as_ref().filter(|_| samp_on) {
-                Some(s) => s.head(),
-                None => &self.head_t1,
-            };
-            let hbind = select_exact_bindings(head, &hpool)?;
-            head.launch_checked(&self.dev, &hbind)
-                .map_err(|e| format!("launch head_T1: {e}"))?;
-            unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-                .map_err(|e| format!("sync head_T1: {e}"))?;
-            first_logits_hbm = self.head_scratch["logits"];
+        while run.pos < prompt_ids.len() && !run.stopped_by_cancel {
+            if is_cancelled() {
+                run.stopped_by_cancel = true;
+                break;
+            }
+            self.prefill_one_tile(run, prompt_ids)?;
+            if step != PrefillStep::Whole {
+                break;
+            }
+        }
+        Ok(!run.stopped_by_cancel && run.pos < prompt_ids.len())
+    }
 
-            self.read_row_token_classified(
-                params,
-                self.head_scratch["tokens"],
-                self.head_scratch["logits"],
-                prompt_ids.len() as u32,
-            )?
+    /// The single-tile loop's tile at `run.pos`: its recipes, ids, launches and drafter
+    /// context pass, synchronised.
+    fn prefill_one_tile(&mut self, run: &mut PrefillRun, prompt_ids: &[i32]) -> Result<(), PrefillErr> {
+        let mut pos = run.pos;
+        let resume = run.resume;
+        let mut gdn_parity = run.gdn_parity;
+        let mut ttft_recipe_ms = run.ttft_recipe_ms;
+        let mut pf_launch = run.pf_launch;
+        let vis_layout = &run.vis_layout;
+        let n_layers = self.spec.n_layers as usize;
+        let has_gdn = !self.gdn_state.is_empty();
+        let pf_profile = self.pf.opts.profile;
+        let (tile_len, nch) = q3_tile_at(
+            pos as u64,
+            (prompt_ids.len() - pos) as u64,
+            self.prefill_tile,
+            self.max_chunks,
+        );
+
+        let t_recipes = Instant::now();
+        self.ensure_embed_recipe(tile_len)?;
+        self.ensure_attn_layer_recipe(tile_len, nch)?;
+        if has_gdn {
+            self.ensure_lin_layer_recipe(tile_len)?;
+        }
+        moe_rt::ensure(self, tile_len)?; // [moe hook] routed-experts recipe of the tile
+        ttft_recipe_ms += t_recipes.elapsed().as_secs_f64() * 1000.0;
+
+        // the state buffers of this tile's recurrent layers (a tile at a kept position
+        // reads or writes that position's slot), resolved before its first launch
+        let tile_idx = pos as u64 / self.prefill_tile.max(1);
+        let mut tile_state: BTreeMap<usize, prefix_cache::StateIo> = BTreeMap::new();
+        for (&l, st) in &self.gdn_state {
+            tile_state.insert(
+                l,
+                prefix_cache::state_io(
+                    st,
+                    &self.prefix_slots,
+                    &self.prefix_plan,
+                    self.prefill_tile,
+                    l,
+                    tile_idx,
+                    gdn_parity,
+                )?,
+            );
+        }
+
+        let t_tile = prefill::now();
+        let tile_bytes = (tile_len as usize) * 4;
+        for (k, &id) in prompt_ids[pos..pos + tile_len as usize].iter().enumerate() {
+            self.stage_io.as_mut_slice()[k * 4..k * 4 + 4]
+                .copy_from_slice(&id.to_le_bytes());
+        }
+        // the tile's ids and its cursor in one synchronised upload
+        let cur_off = tile_bytes.next_multiple_of(64);
+        self.stage_prefill_cursor(cur_off, pos, resume)?;
+        self.dev
+            .copy_h2d_pinned_batch_sync(
+                &self.stage_io,
+                &[(0, tile_bytes, self.pf_ids), (cur_off, 8, self.pf_cursor)],
+            )
+            .map_err(|e| format!("upload prefill ids / cursor: {e}"))?;
+        self.pf.timers.upload_ms += prefill::ms_since(t_tile);
+        let t_submit = prefill::now();
+        // profile runs: device time of one launch, by synchronising right after it
+        let prof = |dev: &HpuDevice, t0: std::time::Instant| -> Result<f64, String> {
+            unsafe { dev.sync_stream(dev.compute_stream()) }
+                .map_err(|e| format!("sync prefill profile: {e}"))?;
+            Ok(prefill::ms_since(t0))
         };
 
-        let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        // Launch embed(tile_len) -> pf_x0
+        let mut emb_pool = BTreeMap::new();
+        emb_pool.insert("embed_table".to_string(), self.weights_addr["embed_table"]);
+        emb_pool.insert("ids".to_string(), self.pf_ids);
+        emb_pool.insert("x0".to_string(), self.pf_x0);
+        let emb_recipe = &self.embed_recipes[&tile_len];
+        let emb_bind = select_exact_bindings(emb_recipe, &emb_pool)?;
+        let t_l = prefill::now();
+        prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
+        pf_launch += 1;
+        emb_recipe
+            .launch_checked(&self.dev, &emb_bind)
+            .map_err(|e| format!("launch embed T={tile_len}: {e}"))?;
+        if pf_profile {
+            let ms = prof(&self.dev, t_l)?;
+            self.pf.timers.class(&format!("embed T{tile_len}"), ms);
+        }
+        if let Some(layout) = vis_layout.as_ref() {
+            // image-pad rows of this tile take the tower's embeddings (device copy)
+            self.vision_splice_tile(layout, pos, tile_len as usize, self.pf_x0)?;
+        }
+
+        // Prepare reusable pools for attention & linear layers
+        // [moe hook] routed form: where this tile's layer recipes leave their scratch
+        let (rx_attn_scratch, rx_lin_scratch) =
+            (self.pf.attn_pool(tile_len, nch), self.pf.lin_pool(tile_len));
+        let attn_recipe = &self.attn_layer_recipes[&(tile_len, nch)];
+        let mut apool = self.pf.attn_pool(tile_len, nch);
+        apool.insert("cursor".to_string(), self.pf_cursor);
+        apool.insert("rope_c".to_string(), self.weights_addr["rope_c"]);
+        apool.insert("rope_s".to_string(), self.weights_addr["rope_s"]);
+        if let Some(&ones) = self.weights_addr.get("norm_ones") {
+            apool.insert("norm_ones".to_string(), ones);
+        }
+
+        let mut lpool = BTreeMap::new();
+        if has_gdn {
+            lpool = self.pf.lin_pool(tile_len);
+            lpool.insert("zero_slot".to_string(), self.weights_addr["zero_slot"]);
+            if let Some(&ones) = self.weights_addr.get("norm_ones") {
+                lpool.insert("norm_ones".to_string(), ones);
+            }
+        }
+
+        for l in 0..n_layers {
+            let (xin, xout) = if l % 2 == 0 {
+                (self.pf_x0, self.pf_x1)
+            } else {
+                (self.pf_x1, self.pf_x0)
+            };
+            let (xin, xout) = match &self.specdec {
+                Some(sd) => sd.prefill_io(l, xin, xout),
+                None => (xin, xout),
+            };
+
+            if self.spec.is_full_attention_layer(l) {
+                if let Some(&addr) = self.pf.vshadows.get(&l) {
+                    apool.insert("L_vnat8".to_string(), addr);
+                }
+                apool.insert("x_in".to_string(), xin);
+                apool.insert("L_out".to_string(), xout);
+                for suffix in [
+                    "w_in", "w_post", "W_qg", "W_k", "W_v", "qn_w", "kn_w", "W_o",
+                    "W_gate", "W_up", "W_down",
+                ] {
+                    let real_key = format!("L{l}_{suffix}");
+                    apool.insert(format!("L_{suffix}"), self.weights_addr[&real_key]);
+                }
+                apool.insert(
+                    "L_kcache".to_string(),
+                    self.kv_addr[&format!("L{l}_kcache")].0,
+                );
+                apool.insert(
+                    "L_vcache".to_string(),
+                    self.kv_addr[&format!("L{l}_vcache")].0,
+                );
+                if let Some(&(a, _)) = self.kv_addr.get(&format!("L{l}_vscale")) {
+                    apool.insert("L_vscale".to_string(), a);
+                }
+                // [moe/fp8 hook] router, FP8 weight scales, site cast scales of layer l
+                crate::engine::moe::bind_ext_layer_weights(
+                    &self.weights_addr,
+                    l,
+                    &mut apool,
+                );
+                let abind = select_exact_bindings(attn_recipe, &apool)?;
+                let t_l = prefill::now();
+                prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
+                pf_launch += 1;
+                attn_recipe.launch_checked(&self.dev, &abind).map_err(|e| {
+                    format!("launch prefill attn layer {l} T={tile_len}: {e}")
+                })?;
+                if pf_profile {
+                    let ms = prof(&self.dev, t_l)?;
+                    self.pf
+                        .timers
+                        .class(&format!("attn T{tile_len} C{nch}"), ms);
+                }
+            } else {
+                let lin_recipe = &self.lin_layer_recipes[&tile_len];
+                lpool.insert("x_in".to_string(), xin);
+                lpool.insert("L_out".to_string(), xout);
+                for suffix in [
+                    "w_in", "w_post", "W_qkvz", "W_ba", "conv_w", "conv_b", "A_log",
+                    "dt_bias", "norm_w", "W_o", "W_gate", "W_up", "W_down",
+                ] {
+                    let real_key = format!("L{l}_{suffix}");
+                    lpool.insert(format!("L_{suffix}"), self.weights_addr[&real_key]);
+                }
+                let io = tile_state[&l];
+                lpool.insert("L_S_in".to_string(), io.s_in);
+                lpool.insert("L_S_out".to_string(), io.s_out);
+                lpool.insert("L_cs_in".to_string(), io.cs_in);
+                lpool.insert("L_cs_out".to_string(), io.cs_out);
+                // [moe/fp8 hook] router, FP8 weight scales, site cast scales of layer l
+                crate::engine::moe::bind_ext_layer_weights(
+                    &self.weights_addr,
+                    l,
+                    &mut lpool,
+                );
+                let lbind = select_exact_bindings(lin_recipe, &lpool)?;
+                let t_l = prefill::now();
+                prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
+                pf_launch += 1;
+                lin_recipe.launch_checked(&self.dev, &lbind).map_err(|e| {
+                    format!("launch prefill lin layer {l} T={tile_len}: {e}")
+                })?;
+                if pf_profile {
+                    let ms = prof(&self.dev, t_l)?;
+                    self.pf.timers.class(&format!("lin T{tile_len}"), ms);
+                }
+            }
+            // [moe hook] routed form: this layer's routed experts and tail -> xout
+            self.moe_rx.launch_layer(
+                &self.dev,
+                &self.spec,
+                self.moe_slots.as_mut(),
+                if self.spec.is_full_attention_layer(l) {
+                    &rx_attn_scratch
+                } else {
+                    &rx_lin_scratch
+                },
+                &self.weights_addr,
+                self.prefill_tile,
+                l,
+                tile_len,
+                xout,
+            )?;
+            // [fp8 hook] calibration load: read back this layer's GEMM input sites
+            if let Some(cal) = self.calib.as_mut() {
+                unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
+                    .map_err(|e| format!("sync calibration layer {l}: {e}"))?;
+                let scratch = if self.spec.is_full_attention_layer(l) {
+                    &apool
+                } else {
+                    &lpool
+                };
+                crate::engine::fp8_graph::calibrate_layer(
+                    cal, &self.dev, &self.spec, scratch, l, tile_len,
+                )?;
+            }
+        }
+
+        if self.specdec.is_some() {
+            let t_l = prefill::now();
+            spec::prefill_tile_hook(self, pos as u64, tile_len)?;
+            if pf_profile {
+                let ms = prof(&self.dev, t_l)?;
+                self.pf.timers.class("drafter context", ms);
+            }
+        }
+        self.pf.timers.submit_ms += prefill::ms_since(t_submit);
+        let t_wait = prefill::now();
+        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
+            .map_err(|e| format!("sync prefill tile at pos={pos}: {e}"))?;
+        self.pf.timers.wait_ms += prefill::ms_since(t_wait);
+        self.pf.timers.tiles += 1;
+        self.pf.timers.launches += n_layers as u64 + 1;
+        if has_gdn {
+            gdn_parity ^= 1;
+        }
+        pos += tile_len as usize;
+        ins_rt::prefill_rows(self, pos as u64);
+        // synchronised: a whole tile's end is a position the next request can resume at
+        if tile_len == self.prefill_tile {
+            self.prefix.tiles_done(
+                prompt_ids,
+                &self.prefix_images,
+                pos as u64 / self.prefill_tile.max(1),
+            );
+        }
+        self.live.prefill_tile(
+            pos as u64,
+            n_layers as u64 + 1,
+            (tile_len << 16) | nch,
+            || {
+                // [prefill] the byte model of the tile forms actually launched
+                let attn = (self.spec.n_full_attention_layers() > 0).then(|| {
+                    self.pf
+                        .attn_graph(&self.spec, tile_len, self.max_ctx, nch, &[])
+                });
+                let lin = has_gdn.then(|| self.pf.lin_graph(&self.spec, tile_len, &[]));
+                qwen3_traffic::prefill_tile_of(
+                    &self.spec,
+                    tile_len,
+                    nch,
+                    attn.as_ref(),
+                    lin.as_ref(),
+                )
+            },
+        );
+        run.pos = pos;
+        run.gdn_parity = gdn_parity;
+        // (the tile's output rows are the single-tile loop's buffers)
+        run.wave_final_x = None;
+        run.last_tile_len = tile_len;
+        run.ttft_recipe_ms = ttft_recipe_ms;
+        run.pf_launch = pf_launch;
+        Ok(())
+    }
+
+    /// The end of a prefill whose tiles all ran (or that was cancelled between two of them): the
+    /// rows it holds, and the readout of the last prompt row's token.
+    pub(super) fn prefill_end(
+        &mut self,
+        run: PrefillRun,
+        prompt_ids: &[i32],
+        params: &Qwen3GenParams,
+    ) -> Result<Prefilled, PrefillErr> {
+        let n_layers = self.spec.n_layers as usize;
+        let samp_on = run.samp_on;
+        let (wave_final_x, last_tile_len) = (run.wave_final_x, run.last_tile_len);
+        prof_rt::end_prefill(&mut self.prof, &self.dev, run.pf_launch)?;
+        // rows [0, pos) are this prompt's now (all of it, or the tiles a cancelled prefill
+        // finished); positions whose tile did not finish are dropped
+        self.prefix
+            .prefill_end(prompt_ids, &self.prefix_images, run.pos as u64);
+        if run.stopped_by_cancel {
+            let ttft_ms = run.t_prefill.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Prefilled::Cancelled(cancelled_report(prompt_ids.len(), ttft_ms)));
+        }
+
+        // Launch shared head_T1 directly on the last prompt token's hidden row!
+        let final_x_base = match wave_final_x {
+            // the prompt ended on a tile of the wavefront: its rows, on its buffer set
+            Some(x) => x,
+            None if n_layers.is_multiple_of(2) => self.pf_x0,
+            None => self.pf_x1,
+        };
+        let last_row_addr = final_x_base + (last_tile_len - 1) * self.spec.hidden * 2;
+
+        let mut hpool = BTreeMap::new();
+        for (k, &v) in &self.head_scratch {
+            hpool.insert(k.clone(), v);
+        }
+        hpool.insert("x_in".to_string(), last_row_addr);
+        hpool.insert("w_final".to_string(), self.weights_addr["w_final"]);
+        if let Some(&ones) = self.weights_addr.get("norm_ones") {
+            hpool.insert("norm_ones".to_string(), ones);
+        }
+        for &lm_w in crate::engine::lm_head::device_tensors(&self.spec) {
+            hpool.insert(lm_w.to_string(), self.weights_addr[lm_w]);
+        }
+        if samp_on {
+            for (name, _) in crate::engine::sampler::sampler_param_specs() {
+                hpool.insert(name.to_string(), self.weights_addr[name]);
+            }
+        }
+
+        // a sampled request reads out through the sampled head (same buffers, the on-card
+        // sampler at sequence index `prompt_len` in place of the argmax)
+        let head = match self.samp.as_ref().filter(|_| samp_on) {
+            Some(s) => s.head(),
+            None => &self.head_t1,
+        };
+        let hbind = select_exact_bindings(head, &hpool)?;
+        head.launch_checked(&self.dev, &hbind)
+            .map_err(|e| format!("launch head_T1: {e}"))?;
+        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
+            .map_err(|e| format!("sync head_T1: {e}"))?;
+
+        let first_tok = self.read_row_token_classified(
+            params,
+            self.head_scratch["tokens"],
+            self.head_scratch["logits"],
+            prompt_ids.len() as u32,
+        )?;
+        let first_logits_hbm = self.head_scratch["logits"];
+        Ok(Prefilled::First(self.prefill_first(
+            &run,
+            prompt_ids.len(),
+            first_tok,
+            first_logits_hbm,
+        )))
+    }
+
+    /// What a prefill that read `first_tok` out hands the decode.
+    fn prefill_first(
+        &mut self,
+        run: &PrefillRun,
+        prompt_len: usize,
+        first_tok: i32,
+        first_logits_hbm: u64,
+    ) -> PrefillFirst {
+        let ttft_ms = run.t_prefill.elapsed().as_secs_f64() * 1000.0;
         // rows this request prefilled (a resumed prefill takes the rest over)
-        let prefilled = prompt_ids.len() - resume.min(prompt_ids.len());
+        let prefilled = prompt_len - run.resume.min(prompt_len);
         let prefill_tok_s = (prefilled as f64) / (ttft_ms / 1000.0).max(1e-9);
-        if prompt_ids.len() > 1 {
+        if prompt_len > 1 {
             self.pf.report(prefilled, ttft_ms); // [prefill] profile / stats runs only
         }
-        Ok(Prefilled::First(PrefillFirst {
+        PrefillFirst {
             first_tok,
             first_logits_hbm,
             ttft_ms,
             prefill_tok_s,
-            ttft_recipe_ms,
-            gdn_parity,
-            samp_on,
-        }))
+            ttft_recipe_ms: run.ttft_recipe_ms,
+            gdn_parity: run.gdn_parity,
+            samp_on: run.samp_on,
+        }
+    }
+
+    /// [lanes] Another lane's work may run on the card after this slice of `run`: the prefill
+    /// timers wait in `run`.
+    pub(super) fn prefill_suspend(&mut self, run: &mut PrefillRun) {
+        run.timers = std::mem::take(&mut self.pf.timers);
+    }
+
+    /// [lanes] The next slice of `run`, for `prompt_ids` and `params`: its timers back, and,
+    /// when another request's prefill started meanwhile, the request state that start replaced
+    /// (the drafter's prompt and history, the prompt layout of its context pass, the on-card
+    /// sampler's parameters of the readout).
+    pub(super) fn prefill_resume(
+        &mut self,
+        run: &mut PrefillRun,
+        prompt_ids: &[i32],
+        params: &Qwen3GenParams,
+    ) -> Result<(), String> {
+        self.pf.timers = std::mem::take(&mut run.timers);
+        if self.prefill_starts == run.start_no {
+            return Ok(());
+        }
+        spec::begin_request(self, prompt_ids);
+        self.vision_req.last_layout = run.vis_layout.clone();
+        if run.samp_on {
+            samp_rt::begin_request(self, params, prompt_ids.len())?;
+        }
+        self.prefill_starts += 1;
+        run.start_no = self.prefill_starts;
+        Ok(())
     }
 
     fn run_generate_inner(

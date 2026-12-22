@@ -117,10 +117,11 @@ soft-capped on the host as its sampler caps it.
 **Prompts beside decoding lanes.** With `--parallel`, a request joins a free lane without
 running its prompt. The lanes then share the card turn by turn: one prefill slice of one lane,
 or one step of every decoding lane. After a slice the decoding lanes are owed a share of its
-time (at most 4 s) before the next slice. On Qwen4-MoE, Inkling 2 and Gemma 4 a slice is one
-prompt tile, so a decoding lane keeps producing tokens while a long prompt is read in; on Qwen3 /
-Qwen3.5 / Qwen3.8 a slice is a whole prompt. A request with images or audio holds the card alone
-until its prompt is in.
+time (at most 4 s) before the next slice. A slice is one prompt tile, so a decoding lane keeps
+producing tokens while a long prompt is read in. On Qwen3 / Qwen3.5 / Qwen3.8 a lane that has the
+card to itself runs its full tiles two in flight, one pair per slice, as a single request does;
+beside another lane it runs one tile per slice. Both give the same tokens. A request with images
+or audio holds the card alone until its prompt is in.
 
 **Audio.** Check `modalities.audio` in `/props` before sending a clip. The
 [Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
