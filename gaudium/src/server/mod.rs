@@ -77,6 +77,7 @@ mod conn;
 mod embeddings;
 pub mod file_store;
 mod files;
+mod http_head;
 mod insight;
 mod weight_control;
 mod ghost;
@@ -135,6 +136,8 @@ pub fn hsts_max_age_for(tls: bool, port: u16, requested: Option<u64>) -> Result<
     }
 }
 use conn::Conn;
+pub use http_head::{HeadLimits, DEFAULT_HTTP_MAX_HEADERS, DEFAULT_HTTP_MAX_HEADER_KB};
+use http_head::RequestError;
 pub use proxy::ProxyOptions;
 pub use response_store::{StoreLimits as ResponseStoreLimits, DEFAULT_ENTRIES as DEFAULT_RESPONSE_STORE_ENTRIES, DEFAULT_MIB as DEFAULT_RESPONSE_STORE_MIB};
 use outparse::{Delta, OutputFormat, OutputParser};
@@ -244,6 +247,8 @@ pub struct ServerConfig {
     /// `max-age` of the Strict-Transport-Security header of responses over TLS, in seconds
     /// (`--hsts-max-age`; 0 tells browsers to forget an earlier one).
     pub hsts_max_age: u64,
+    /// What the head of one request may hold (`--http-max-header-kb`, `--http-max-headers`).
+    pub http_head: HeadLimits,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Budget of the host-RAM tier of prefix reuse in bytes (`--cache-ram`): `None` = a share
     /// of the host memory available at start, `Some(0)` = off.
@@ -3576,12 +3581,16 @@ struct HttpRequest {
     streamed: Option<Vec<u8>>,
 }
 
-fn read_http_request(stream: &mut Conn) -> Result<Option<HttpRequest>, String> {
+/// Reads one request. Its head (request line and headers) is bounded by `limits`: past them the
+/// error is a 431, and an obsolete folded header line is a 400.
+fn read_http_request(
+    stream: &mut Conn,
+    limits: HeadLimits,
+) -> Result<Option<HttpRequest>, RequestError> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| format!("read request line: {e}"))?;
+    let mut head_left = limits.bytes;
+    let n = http_head::read_head_line(&mut reader, &mut req_line, &mut head_left, limits)?;
     if n == 0 {
         return Ok(None);
     }
@@ -3598,14 +3607,15 @@ fn read_http_request(stream: &mut Conn) -> Result<Option<HttpRequest>, String> {
     let query = parse_query(raw_query);
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_lines = 0;
     loop {
         let mut line = String::new();
-        let r = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
+        let r = http_head::read_head_line(&mut reader, &mut line, &mut head_left, limits)?;
         if r == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        http_head::check_header_line(&line, header_lines, limits)?;
+        header_lines += 1;
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
             // RFC 9112: a request with more than one Host is refused (which one would count?)
@@ -3645,10 +3655,16 @@ fn read_http_request(stream: &mut Conn) -> Result<Option<HttpRequest>, String> {
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     if is_chunked {
         loop {
+            // The size line (with any chunk extensions) is bounded like a head line.
             let mut sz_line = String::new();
             reader
+                .by_ref()
+                .take(limits.bytes as u64)
                 .read_line(&mut sz_line)
                 .map_err(|e| format!("read chunk size: {e}"))?;
+            if sz_line.len() >= limits.bytes && !sz_line.ends_with('\n') {
+                return Err("chunk size line too long".into());
+            }
             let hex = sz_line.trim().split(';').next().unwrap_or("0");
             let sz = usize::from_str_radix(hex, 16)
                 .map_err(|_| format!("invalid chunk size '{hex}'"))?;
@@ -3739,6 +3755,7 @@ fn write_json(stream: &mut Conn, status: u16, json: &str) {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         529 => "Overloaded",
         _ => "Internal Server Error",
@@ -3830,12 +3847,25 @@ fn credential<'a>(cfg: &'a ServerConfig, req: &HttpRequest) -> Option<Credential
         .headers
         .get("authorization")
         .and_then(|a| a.strip_prefix("Bearer "))
-        .is_some_and(|t| t.trim() == expected);
+        .is_some_and(|t| key_matches(t.trim(), expected));
     let x_key = req
         .headers
         .get("x-api-key")
-        .is_some_and(|k| k.trim() == expected);
+        .is_some_and(|k| key_matches(k.trim(), expected));
     (bearer || x_key).then_some(Credential::Key(expected))
+}
+
+/// Whether `presented` equals the configured key `expected`, in time that depends only on the
+/// length of `expected`: every byte of the key is compared whatever the first mismatch, so the
+/// response time does not tell a client how much of a guess was right.
+// TODO(rusty-bends-overhaul): key_matches(a, b) == (a == b) for every a and b, and its work depends only on b.len().
+fn key_matches(presented: &str, expected: &str) -> bool {
+    let (p, e) = (presented.as_bytes(), expected.as_bytes());
+    let mut diff = u8::from(p.len() != e.len());
+    for (i, &b) in e.iter().enumerate() {
+        diff = std::hint::black_box(diff | (p.get(i).copied().unwrap_or(0) ^ b));
+    }
+    diff == 0
 }
 
 fn check_auth(cfg: &ServerConfig, req: &HttpRequest) -> bool {
@@ -3937,14 +3967,37 @@ fn write_https_redirect(stream: &mut Conn, req: &HttpRequest) {
     let _ = stream.flush();
 }
 
+/// After answering a request that could not be read: half-closes a plain connection, then reads
+/// and drops what the client still sends, for at most 2 s and 1 MiB, so closing with its unread bytes does not reset the
+/// connection before the client has read the answer.
+fn drain_refused(stream: &mut Conn) {
+    stream.close_writes();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut left = 1usize << 20;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+            return;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+}
+
 /// `loopback`: the client connected over this machine's loopback interface.
 fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, state.cfg.http_head) {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(e) => {
-            write_error(&mut stream, 400, "invalid_request_error", &e);
+            write_error(&mut stream, e.status, "invalid_request_error", &e.msg);
+            drain_refused(&mut stream);
             return;
         }
     };

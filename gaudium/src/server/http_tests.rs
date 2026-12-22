@@ -483,6 +483,7 @@ fn harness_with(
             tls_key: None,
             tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
             hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+            http_head: Default::default(),
             max_choices: super::choices::DEFAULT_MAX_CHOICES,
             ple_tier: None,
             cache_ram_bytes: Some(0),
@@ -1580,6 +1581,7 @@ impl Harness {
         .unwrap();
         let mut raw = Vec::new();
         c.read_to_end(&mut raw).unwrap();
+        drop(c);
         server.join().unwrap();
         let split = raw
             .windows(4)
@@ -2613,6 +2615,7 @@ fn served_engine_configuration_follows_the_server_options() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         ple_tier: None,
         cache_ram_bytes: Some(0),
@@ -3441,6 +3444,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         ple_tier: None,
         cache_ram_bytes: Some(0),
@@ -5760,6 +5764,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
@@ -5886,6 +5891,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
@@ -8050,6 +8056,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         ple_tier: None,
         cache_ram_bytes: Some(0),
@@ -8596,6 +8603,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
@@ -8739,6 +8747,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
         ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
@@ -8843,5 +8852,40 @@ fn model_setup_lists_registered_paths_and_rejects_invalid_switches() {
         r#"{"action":"load","disabled_taps":8}"#,
     ] {
         assert_eq!(h.post("/gaudium/engine", request).0, 400);
+    }
+}
+
+#[test]
+fn request_heads_past_the_limits_are_431_and_folded_lines_are_400() {
+    let mut h = harness();
+    // The exchange itself sends Host, Content-Type and Content-Length.
+    Arc::get_mut(&mut h.state).unwrap().cfg.http_head = HeadLimits { bytes: 1024, lines: 8 };
+    let fits = "X-A: 1\r\nX-B: 2\r\nX-C: 3\r\nX-D: 4\r\nX-E: 5\r\n";
+    assert_eq!(h.exchange_with("GET", "/v1/models", fits, "").0, 200);
+    let many = format!("{fits}X-F: 6\r\n");
+    let (status, body) = h.exchange_with("GET", "/v1/models", many.as_str(), "");
+    assert_eq!(status, 431, "{body}");
+    assert!(body.contains("--http-max-headers"), "{body}");
+    let long = format!("X-Fill: {}\r\n", "a".repeat(2000));
+    let (status, body) = h.exchange_with("GET", "/v1/models", long.as_str(), "");
+    assert_eq!(status, 431, "{body}");
+    assert!(body.contains("--http-max-header-kb"), "{body}");
+    let (status, body) = h.exchange_with("GET", "/v1/models", "X-A: 1\r\n continued\r\n", "");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("obsolete line folding"), "{body}");
+}
+
+#[test]
+fn api_key_compare_matches_equality() {
+    for (a, b) in [
+        ("only-test", "only-test"),
+        ("only-tesT", "only-test"),
+        ("only-tes", "only-test"),
+        ("only-test!", "only-test"),
+        ("", "only-test"),
+        ("", ""),
+        ("x", ""),
+    ] {
+        assert_eq!(key_matches(a, b), a == b, "{a:?} vs {b:?}");
     }
 }

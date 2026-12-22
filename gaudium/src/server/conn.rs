@@ -133,6 +133,14 @@ impl Conn {
         }
     }
 
+    /// Tells a plain-HTTP client that nothing more will be written (a TCP half close), so it can
+    /// read the answer to the end and close its side. A TLS connection is left as it is.
+    pub fn close_writes(&self) {
+        if let Io::Plain(s) = &self.io {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
     /// Ends the connection at once, without a goodbye that could wait on a client that stopped
     /// reading: every later write fails at once.
     pub fn abandon(&self) {
