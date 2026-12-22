@@ -37,7 +37,8 @@
 //   gaudium_accept_e   device-side speculative acceptance (a, cursor_out, emitted)        ELF: GAUDIUM_ACCEPT_ELF
 //   gaudium_sel        out{M} = tok{1,N}[0, idx + j]                                      ELF: GAUDIUM_SEL_ELF
 //   gaudium_next_ids   next verify ids from tokens, a, tokens_mtp, recursive drafts        ELF: GAUDIUM_NEXTIDS_ELF
-//   MME prefill path (chunked): gaudium_gdn_gate with ONE output (gb {128,Tp}) ELF: GAUDIUM_GATEC_ELF;
+//   MME prefill path (chunked): gaudium_gdn_gate with ONE output (gb {128,Tp}) ELF: GAUDIUM_GATEC_ELF (with a 4th input, the
+//   int32 slot {2} = [slot, valid rows] of a padded tile: GAUDIUM_GATECV_ELF);
 //   gaudium_gdn_chunk (coefficients per head-chunk)                                       ELF: GAUDIUM_CHUNK_ELF;
 //   gaudium_gdn_relayout (state blob <-> matrix; 2 inputs = slotted)                       ELF: GAUDIUM_RELAY_ELF / GAUDIUM_RELAYS_ELF;
 //   gaudium_gdn_post takes a second scalar (flags; bit5 = read the chunked X tensor)
@@ -306,17 +307,20 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
     }
     if (g == "gaudium_gdn_gate") {
         const bool chunk = p->outputTensorNr == 1;   // MME prefill variant: gb {128, Tp} = G (chunk-local cumsum) | beta; node param 0 = C
-        if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        // chunk variant with a 4th input: int32 slot {2} = [slot, valid rows] (rows from the valid count on are pad rows)
+        const bool valid = chunk && p->inputTensorNr == 4;
+        if (p->inputTensorNr != 3 && !valid) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 2 && p->outputTensorNr != 1) { p->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
-        const TensorDataType in[3] = {DATA_BF16, DATA_F32, DATA_F32}, ot[2] = {DATA_F32, DATA_F32};
+        const TensorDataType in[4] = {DATA_BF16, DATA_F32, DATA_F32, DATA_I32}, ot[2] = {DATA_F32, DATA_F32};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        if (valid && (p->inputTensors[3].geometry.dims != 1 || p->inputTensors[3].geometry.maxSizes[0] != 2)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         uint64_t T = p->inputTensors[0].geometry.maxSizes[1];
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;
         if (chunk && node_u32(p, 0)) out->indexSpaceGeometry[0] = p->outputTensors[0].geometry.maxSizes[1] / node_u32(p, 0);   // one point per chunk (Tp / C)
-        for (int i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < p->outputTensorNr; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->kernel.paramsNr = chunk ? 2 : 1; out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = node_u32(p, 0);
-        return put_elf(out, chunk ? "GAUDIUM_GATEC_ELF" : "GAUDIUM_GATE_ELF");
+        return put_elf(out, valid ? "GAUDIUM_GATECV_ELF" : chunk ? "GAUDIUM_GATEC_ELF" : "GAUDIUM_GATE_ELF");
     }
     if (g == "gaudium_gdn_post") {
         if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }

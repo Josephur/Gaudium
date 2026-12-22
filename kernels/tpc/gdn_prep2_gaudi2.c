@@ -33,8 +33,13 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #ifdef SLOT
     const int5 zc = {0, 0, 0, 0, 0};
     const int slot_in = s_i32_ld_g(gen_addr(zc, slot));
+    // slot {2} = [slot, valid rows]: rows from the valid count on (a prompt's last tile padded to a ladder width) are written as
+    // zeros like the pad rows, and cs_out is the conv state after the last valid row
+    int Te = T;
+    if (get_dim_size(slot, 0) >= 2) { int5 c1 = {1, 0, 0, 0, 0}; const int nv = s_i32_ld_g(gen_addr(c1, slot)); if (nv < Te) Te = nv; }
 #else
     const int slot_in = 0;
+    const int Te = T;
 #endif
     const int no_out = flags & 16, CH = flags >> 16;
     const int Tp = get_dim_size(v, 1) * get_dim_size(v, 3);
@@ -43,7 +48,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const float eps = 1e-6f, qscale = 0.08838834764831845f;   // 1/sqrt(128)
-    const int NRG = (T + RG - 1) / RG;
+    const int NRG = (T + RG - 1) / RG, RGe = (Te - 1) / RG;
 
     for (int j = idx[0]; j < idx[0] + isz[0]; ++j) {
       const int c0 = 128 * j;
@@ -57,7 +62,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
       wc[1] = 3; wc[0] = c0; w3a = v_f32_ld_tnsr_b(wc, conv_w); wc[0] = c0 + 64; w3b = v_f32_ld_tnsr_b(wc, conv_w);
       if (has_bias) { int5 bc = {c0, 0, 0, 0, 0}; ba_ = v_f32_ld_tnsr_b(bc, conv_b); bc[0] = c0 + 64; bb_ = v_f32_ld_tnsr_b(bc, conv_b); }
       for (int rg = idx[1]; rg < idx[1] + isz[1]; ++rg) {
-        const int t0 = rg * RG, t1 = (t0 + RG < T) ? t0 + RG : T;
+        const int t0 = rg * RG, t1 = (t0 + RG < T) ? t0 + RG : T, t1e = (t1 < Te) ? t1 : Te;
         float64 x3a, x3b, x2a, x2b, x1a, x1b;
         if (t0 == 0) {   // history from the conv state
             int5 sc = {c0, 0, slot_in, 0, 0};
@@ -71,8 +76,8 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
             float128 h1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, qkvz));
             x3a = h3.v1; x3b = h3.v2; x2a = h2.v1; x2b = h2.v2; x1a = h1.v1; x1b = h1.v2;
         }
-        for (int tb = t0; tb < t1; tb += GB) {
-            const int n = (tb + GB < t1) ? GB : t1 - tb;
+        for (int tb = t0; tb < t1e; tb += GB) {
+            const int n = (tb + GB < t1e) ? GB : t1e - tb;
             if (kind == 2) {
 #pragma unroll 4
                 for (int i = 0; i < n; ++i) {
@@ -118,14 +123,15 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
                 }
             }
         }
-        if (rg != NRG - 1) continue;
-        for (int t = T; t < Tp; ++t) {        // zero the pad rows of the last chunk
+        // zero the rows past the valid ones in this group, and (last group) the pad rows of the last chunk
+        const int z0 = (t0 > Te) ? t0 : Te, z1 = (rg == NRG - 1) ? Tp : t1;
+        for (int t = z0; t < z1; ++t) {
             const float64 z = 0.f; const int tr = t % CH, tc = t / CH;
             if (kind == 2) { int5 oc = {0, tr, head, tc, 0}; v_f32_st_tnsr(oc, v, z); oc[0] = 64; v_f32_st_tnsr(oc, v, z); }
             else for (int rep = 0; rep < GDN_REP; ++rep) { int5 oc = {0, tr, GDN_REP * head + rep, tc, 0};
                 if (kind == 0) { v_f32_st_tnsr(oc, q, z); oc[0] = 64; v_f32_st_tnsr(oc, q, z); } else { v_f32_st_tnsr(oc, k, z); oc[0] = 64; v_f32_st_tnsr(oc, k, z); } }
         }
-        if (no_out) continue;
+        if (rg != RGe || no_out) continue;
         int5 sc = {c0, 0, 0, 0, 0};
         sc[1] = 0; sc[0] = c0; v_f32_st_tnsr(sc, cs_out, x3a); sc[0] = c0 + 64; v_f32_st_tnsr(sc, cs_out, x3b);
         sc[1] = 1; sc[0] = c0; v_f32_st_tnsr(sc, cs_out, x2a); sc[0] = c0 + 64; v_f32_st_tnsr(sc, cs_out, x2b);

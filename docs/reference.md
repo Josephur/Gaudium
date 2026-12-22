@@ -1763,8 +1763,8 @@ Generate options:
                         16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
                         end it splits into such pieces), and the build compiles every
                         width at every chunk count, so a text prompt of any length
-                        compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma
-                        4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and
+                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
+                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
                         calibration loads run unpadded tails). Gemma 4: also the decode
                         steps of every context bucket and what the given images launch
                         (image tiles and image sizes); it plans the widest prefill tile

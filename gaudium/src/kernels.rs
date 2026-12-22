@@ -106,6 +106,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_PREPB_ELF", "gdn_prepb_gaudi2.o"),
     ("GAUDIUM_GATE_ELF", "gdn_gate_gaudi2.o"),
     ("GAUDIUM_GATEC_ELF", "gdn_gatec_gaudi2.o"),
+    ("GAUDIUM_GATECV_ELF", "gdn_gatecv_gaudi2.o"),
     ("GAUDIUM_POST_ELF", "gdn_post_gaudi2.o"),
     ("GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"),
     ("GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"),
