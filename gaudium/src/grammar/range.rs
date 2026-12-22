@@ -24,6 +24,10 @@ fn scaled(value: &JsonValue) -> Option<i128> {
         JsonValue::Float(f) if f.is_finite() => *f,
         _ => return None,
     };
+    // Past the digits a number may have, only the side matters: `new` clamps it to LIMIT.
+    if n.abs() >= (LIMIT / SCALE) as f64 + 1.0 {
+        return Some(if n < 0.0 { -LIMIT - SCALE } else { LIMIT + SCALE });
+    }
     let decimal = n.abs().to_string();
     let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
     let shift = FRAC_DIGITS.checked_sub(fraction.len() as u32)?;

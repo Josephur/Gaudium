@@ -966,6 +966,24 @@ impl Grammar {
         }
     }
 
+    /// `c` with the character count of every length-bounded string dropped where no token can
+    /// tell it apart: the minimum is met and `longest` more bytes still fit below the maximum.
+    /// Two cursors with the same result admit the same tokens (a mask-cache key, never a
+    /// cursor to step).
+    // TODO(rusty-bends-overhaul): cursors with equal mask keys admit the same tokens of at most
+    // `longest` bytes (a byte counts at most one character).
+    pub fn mask_key(&self, c: &Cursor, longest: u32) -> Cursor {
+        let mut c = c.clone();
+        for f in c.stacks.iter_mut().flatten() {
+            if let Node::Str { min, max, .. } = &self.nodes[f.node as usize] {
+                if f.x >= *min && f.x.checked_add(longest).is_some_and(|x| x <= *max) {
+                    f.x = *min;
+                }
+            }
+        }
+        c
+    }
+
     /// The bytes that may change the top frame of `st`, when every other byte leaves the whole
     /// stack as it is (a string body, raw text, free text with no partial tag); `None` when no
     /// such set is known.

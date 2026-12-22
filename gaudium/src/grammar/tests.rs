@@ -1165,3 +1165,47 @@ fn malformed_or_impossible_bounds_are_refused_at_compile_time() {
         assert!(err.contains(key), "{err}");
     }
 }
+
+#[test]
+fn a_length_bound_far_away_reuses_masks_and_a_near_one_still_binds() {
+    let s = r#"{"type":"string","minLength":2,"maxLength":400}"#;
+    let g = build::schema_doc(&schema(s)).unwrap();
+    let mut cached = Constraint::begin(plan(g.clone(), false));
+    let mut prefix = vec![b'"' as i32];
+    cached.commit(b'"' as i32).unwrap();
+    for n in 0..=400 {
+        let got = cached.mask().unwrap();
+        // a fresh run has an empty cache: its mask is built from the real count
+        if n < 4 || n % 50 == 0 || n > 340 {
+            let mut fresh = Constraint::begin(plan(g.clone(), false));
+            for &t in &prefix {
+                fresh.commit(t).unwrap();
+            }
+            assert_eq!(*got, *fresh.mask().unwrap(), "after {n} characters");
+        }
+        assert_eq!(got.has(b'"' as u32), n >= 2, "after {n} characters");
+        assert_eq!(got.has(b'a' as u32), n < 400, "after {n} characters");
+        if n < 400 {
+            cached.commit(b'a' as i32).unwrap();
+            prefix.push(b'a' as i32);
+        }
+    }
+    // counts 0 and 1, one shared mask, then one per count within a token of the maximum
+    let longest = u64::from(plan(g, false).vocab.longest());
+    assert!(cached.stats.masks_built <= 3 + longest, "{:?}", cached.stats);
+    assert!(cached.stats.cache_hits >= 398 - longest, "{:?}", cached.stats);
+}
+
+#[test]
+fn huge_upper_bounds_are_no_bound() {
+    for (s, x) in [
+        (r#"{"type":"array","maxItems":9007199254740991}"#, "[1,2]"),
+        (r#"{"type":"string","maxLength":4294967295}"#, r#""ab""#),
+        (r#"{"type":"number","minimum":-1e300,"maximum":1e300}"#, "12.5"),
+    ] {
+        assert!(accepts(&build::schema_doc(&schema(s)).unwrap(), x), "{s}");
+    }
+    for s in [r#"{"type":"number","minimum":1e300}"#, r#"{"type":"number","maximum":-1e300}"#] {
+        assert!(build::schema_doc(&schema(s)).is_err(), "{s}");
+    }
+}

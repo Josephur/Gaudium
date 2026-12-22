@@ -874,7 +874,12 @@ impl Builder {
             Some(JsonValue::Int(n)) if (0..u32::MAX as i64).contains(n) => Ok(*n as u32),
             Some(_) => Err(kw_err(path, k, "must be a non-negative integer below 4294967295")),
         };
-        let (min, max) = (count(lower, 0)?, count(upper, u32::MAX)?);
+        let min = count(lower, 0)?;
+        // no reply reaches an upper bound this large: it is no bound
+        let max = match schema.get(upper) {
+            Some(JsonValue::Int(n)) if *n >= u32::MAX as i64 => u32::MAX,
+            _ => count(upper, u32::MAX)?,
+        };
         if min > max {
             return Err(kw_err(path, lower, &format!("is larger than '{upper}'")));
         }
