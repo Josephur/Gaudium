@@ -79,18 +79,7 @@ pub(super) fn compact_table_pages_per_parity(rows: u64, prompt_only: bool) -> us
     pages
 }
 
-// One FP32 indexer product has four rows per input and one column
-// per four context positions. The standard packed BF16 descriptor spans
-// 64 rows by 4096 columns. See the SDK's tile_shape and Partition::fits_work.
-// TODO(rusty-bends-overhaul): the product and one outgoing signal must
-// fit strictly below the 128-increment completion depth in a single window.
-fn indexer_fits(rows: u64, ctx: u64) -> bool {
-    let m = rows.div_ceil(16);
-    let n = ctx.div_ceil(16_384);
-    m.checked_mul(n)
-        .and_then(|work| work.checked_add(1))
-        .is_some_and(|total| total < 128)
-}
+use super::super::super::planner::indexer_fits;
 
 pub(super) struct Plans {
     pub steps: Vec<RowsPlan>,
@@ -159,7 +148,9 @@ impl Plans {
                 WidePrompt::Rows128 | WidePrompt::Rows256 => &[8],
             };
             for &width in replay_widths {
-                if !indexer_fits(width, ctx) {
+                // A long replay panel splits its indexer into row panels of
+                // 16 prompt positions or more. Each must fit one completion window.
+                if !indexer_fits(width.min(16), ctx) {
                     continue;
                 }
                 let p = RowsPlan::build_replay_ctx(spec, width, ctx)?;
@@ -546,17 +537,20 @@ mod tests {
     }
 
     #[test]
-    fn native_context_fits_the_two_small_replay_panels() {
+    fn native_context_fits_the_striped_replay_panel() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         let plans = Plans::build(&spec, 1, 1_048_576).unwrap();
-        assert_eq!(plans.steps.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 8]);
+        assert_eq!(plans.steps.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 8, 64]);
         assert!(plans.reserved() <= LIMIT);
         let (report, total) = ledger(&plans);
         assert!(report.matches_plan(total));
         assert!(report.unclassified().is_empty());
         for p in &plans.steps {
             assert_eq!(p.layout.gather_offset, p.layout.bytes());
-            assert!(p.scratch_bytes >= p.gather_bytes);
+            assert_eq!(p.striped_indexer, p.rows == 64);
+            if !p.striped_indexer {
+                assert!(p.scratch_bytes >= p.gather_bytes);
+            }
             let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, LIMIT).unwrap();
             let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
             let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
@@ -568,11 +562,13 @@ mod tests {
                     let plane = b.tensor(&name, false).unwrap();
                     assert_eq!(plane, b.tensor(&name, true).unwrap());
                     assert!(plane.overlaps(scratch) && !plane.overlaps(model));
-                    assert!(spans.iter().all(|&s| !plane.overlaps(s)));
-                    spans.push(plane);
+                    // Striped steps may reuse a plane only in a later drained section.
+                    let section = if p.striped_indexer { layer / 10 } else { 0 };
+                    assert!(spans.iter().all(|&(part, s)| section != part || !plane.overlaps(s)));
+                    spans.push((section, plane));
                 }
             }
-            assert_eq!(spans.iter().map(|s| s.bytes()).sum::<u64>(), p.gather_bytes);
+            assert_eq!(spans.iter().map(|(_, s)| s.bytes()).sum::<u64>(), p.gather_bytes);
         }
     }
 

@@ -2,9 +2,12 @@
 //! nodes whose predecessors have completed. Storage can be reused only after
 //! completing the last consuming level. No streams or physical buffers here.
 mod attention;
+pub(super) use attention::indexer_fits;
 mod rows;
 mod storage;
 pub(super) use rows::prompt_sections;
+#[cfg(test)]
+pub(super) use rows::PROMPT_SECTIONS;
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::synapse::ffi::SynDataType;
