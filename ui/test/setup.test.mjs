@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, contextLine, features, profiles, slotContext, whenFree } from '../js/lib/setup.js';
+import { choose, contextLine, contextStops, features, nearestStop, parseContext, profiles, slotContext, whenFree } from '../js/lib/setup.js';
 
 const ids = ['Base', 'Base-DFlash2', 'Base-Long', 'Base-FP8', 'Other'];
 const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16' })),
@@ -53,4 +53,25 @@ test('the registration form previews the server\'s context split, from the same 
   assert.equal(contextLine(262144, { total:1048576, slots:4, per_slot:262144 }), '262,144 tokens per slot · 4 slots sharing 1,048,576');
   assert.equal(contextLine(65536, { total:65536, slots:1, per_slot:65536 }), '65,536 tokens');
   assert.equal(contextLine(65536, undefined), '65,536 tokens', 'an older server sends no budget');
+});
+test('a typed context is read, rounded as the server rounds it, and held to what the model supports', () => {
+  const limits = { step:4096, model:1048576, stops:[4096,8192,16384,262144,1048576], fits:262144, reason:'memory' };
+  const read = (text, l = limits) => parseContext(text, l, 8192);
+  assert.equal(read('262,144').value, 262144);
+  assert.equal(read('128k').value, 131072);
+  assert.equal(read('1M').value, 1048576);
+  assert.deepEqual(read('100000'), { value:102400, rounded:true, over:false });
+  assert.equal(read('262145').over, true, 'a size past what fits can still be asked for');
+  assert.match(read('1048577').error, /up to 1,048,576/);
+  for (const bad of ['', '0', '-5', '1.5k', 'lots', '1e6']) assert.ok(read(bad).error, bad);
+  assert.equal(read('9000', { ...limits, model:9192 }).value, 9192, 'rounding never passes the model limit');
+  assert.equal(read('8192', null).value, 8192, 'the running size is always valid');
+  assert.ok(read('4096', null).error, 'nothing is offered before the server answers');
+});
+test('the slider holds the offered sizes and the running one, and follows a typed size', () => {
+  const stops = contextStops({ stops:[4096,8192,262144] }, 253952);
+  assert.deepEqual(stops, [4096,8192,253952,262144]);
+  assert.equal(nearestStop(stops, 8192), 1);
+  assert.equal(nearestStop(stops, 200000), 2);
+  assert.deepEqual(contextStops(null, 8192), [8192]);
 });

@@ -206,9 +206,11 @@ fn open_compact_session(
     dcfg: DagConfig,
     lease: &Lease,
 ) -> std::result::Result<DagSession, String> {
+    // A routed worker runs on its alias's staged profile, which `open` verifies.
+    let staged = crate::engine::direct_owner::staged_profile();
     // TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
     // a second device open after an authentication or initialization failure.
-    let reports = match g2cf_exec::runtime::dag_report_preflight() {
+    let reports = staged.is_some() || match g2cf_exec::runtime::dag_report_preflight() {
         Ok(()) => true,
         Err(reports) => {
             g2cf_exec::runtime::dag_compact_preflight().map_err(|compact|
@@ -217,11 +219,14 @@ fn open_compact_session(
         }
     };
     lease.before_program().map_err(|e| e.to_string())?;
-    let mut session = if reports {
+    let mut session = if let Some(root) = staged {
+        super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
+            &crate::engine::insight::direct::VerifiedArcs::default())
+    } else if reports {
         DagSession::open_compact_mme_reports(dcfg)
     } else {
         DagSession::open_compact_mme(dcfg)
-    }.map_err(|e| format!("open Compact MME SCAL: {e}"))?;
+    }.map_err(|e| format!("open batch SCAL session: {e}"))?;
     if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
         let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
     }

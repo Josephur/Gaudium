@@ -147,6 +147,27 @@ pub(crate) fn profile_environment(cmd: &mut Command, profile: &Path) {
         .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
 }
 
+/// The staged profile this worker was started on ([`profile_environment`]), if any.
+// TODO(rusty-bends-overhaul): the patch and the images name one and the same profile directory.
+pub(crate) fn staged_profile() -> Option<PathBuf> {
+    let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(std::env::var_os);
+    profile_root(Path::new(&config?), Path::new(&images?)).map(Path::to_path_buf)
+}
+
+fn profile_root<'a>(config: &'a Path, images: &Path) -> Option<&'a Path> {
+    let root = config.parent().filter(|r| r.is_absolute())?;
+    (config.ends_with("config.json") && images == root.join("images")).then_some(root)
+}
+
+#[test]
+fn a_profile_is_recognized_only_by_its_own_patch_and_images() {
+    let root = |c: &str, i: &str| profile_root(Path::new(c), Path::new(i)).map(Path::to_path_buf);
+    assert_eq!(root("/p/config.json", "/p/images"), Some("/p".into()));
+    for (c, i) in [("/p/mme-sram.json", "/p/images"), ("/p/config.json", "/q/images"), ("config.json", "images")] {
+        assert_eq!(root(c, i), None, "{c} {i}");
+    }
+}
+
 fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), String> {
     if let Some(path) = path {
         if !path.is_absolute() || !path.is_file() {
