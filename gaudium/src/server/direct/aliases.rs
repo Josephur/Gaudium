@@ -300,7 +300,6 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
                 _ => true,
             },
         }
-        || (cfg.vision_max_patches > 0 && cfg.vision_device != crate::verified::VisDevice::VisHost)
         || cfg.audio_max_tokens != 0
         || cfg.embed_mode
         || cfg.weight_patch.is_some()
@@ -310,7 +309,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct Qwen4 needs one BF16 lane, no patches, steering or expert cache. Host images and contexts beyond 4096 require DFlash2 or a DFusion seed".into());
+        return Err("Direct Qwen4 needs one BF16 lane, no patches, steering or expert cache. Images and contexts beyond 4096 require DFlash2 or a DFusion seed".into());
     }
     Ok(())
 }
@@ -333,23 +332,15 @@ pub fn run_alias_server(
     )
 }
 
-/// Whether a family's Direct backend encodes images on the card.
-fn card_tower(family: crate::model_spec::ModelFamily) -> bool {
-    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense};
-    matches!(family, Qwen35Dense | MuseGlimmer)
-}
-
 // Resolve where the tower runs before registration so metadata, memory planning,
 // tokenization and worker startup all see the same alias-specific settings.
 // `images` is where images go when the alias does not say: nowhere, or that device.
-// TODO(rusty-bends-overhaul): a resolved card tower belongs to a backend that has one.
 fn resolve_tower(
     own: &mut super::super::ModelRunOptions,
     images: Option<crate::verified::VisDevice>,
     seed: bool,
-    card: bool,
 ) -> Result<(), String> {
-    use crate::verified::VisDevice::{VisCard, VisHost};
+    use crate::verified::VisDevice::VisCard;
     if (!seed && own.draft_model.is_none())
         || own.own_mtp
         || own.ple_tier.is_some()
@@ -358,15 +349,8 @@ fn resolve_tower(
     {
         return Err("needs a matching drafter or DFusion seed, and no MTP, PLE or embedding options".into());
     }
-    if own.vision_device == Some(VisCard) && !card {
-        return Err("encodes images on the host only: use --model-vision <id>=host or off".into());
-    }
     if own.vision_patches != Some(0) && own.vision_device.is_none() {
-        own.vision_device = match images {
-            Some(VisCard) if !card => Some(VisHost),
-            None if own.vision_patches.is_some() => Some(if card { VisCard } else { VisHost }),
-            other => other,
-        };
+        own.vision_device = images.or(own.vision_patches.map(|_| VisCard));
     }
     Ok(())
 }
@@ -445,7 +429,7 @@ pub fn run_routed_server(
                 if selected || own.draft_model.is_some() {
                     use crate::verified::VisDevice::{VisCard, VisHost};
                     let images = cfg.vision.then_some(if cfg.vision_host { VisHost } else { VisCard });
-                    resolve_tower(own, images, selected, card_tower(family))
+                    resolve_tower(own, images, selected)
                         .map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
             }
@@ -511,16 +495,14 @@ pub fn run_routed_server(
                     .find(|(k, _)| k == id)
                     .and_then(|(_, o)| o.parallel)
                     .unwrap_or(cfg.parallel);
-                let req_ctx = cfg
-                    .per_model
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, o)| o.max_ctx)
-                    .unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let budget = super::super::ctx_budget::CtxBudget::of(&cfg, id);
+                let req_ctx = budget.per_slot().map_err(|e| format!("Direct alias {id}: {e}"))?;
                 if par > 1 {
                     if par > 64 || !(4096..=262_144).contains(&req_ctx) || req_ctx % 4096 != 0 {
                         return Err(format!(
-                            "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and context 4096..=262144 (mult 4096), got {req_ctx}"
+                            "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context of 4096..=262144 (mult 4096) per lane, got {req_ctx} per lane ({} in total)",
+                            budget.total
                         ));
                     }
                     let ctx = served_max_ctx(&cfg, id, &entry.dir);
@@ -590,7 +572,10 @@ pub fn run_routed_server(
                     .ok_or("missing Direct alias")?;
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
                 let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
-                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let req_ctx = super::super::ctx_budget::CtxBudget::of(&cfg, id)
+                    .per_slot()
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let fusion = super::super::fusion::selected(&cfg, id);
                 let requested = fusion || own.is_some_and(|o| o.draft_model.is_some());
                 if par > 1 || (req_ctx > KV_CHUNK && !requested) {
@@ -608,7 +593,7 @@ pub fn run_routed_server(
                         })
                     {
                         return Err(format!(
-                            "Direct alias {id} batched/long-context mode (--parallel {par}, --max-ctx {req_ctx}) requires 1..=64 lanes, context 4096..=1048576 (mult 4096), and no draft/MTP/vision/embedding options"
+                            "Direct alias {id} batched/long-context mode (--parallel {par}, {req_ctx} positions per lane) requires 1..=64 lanes, context 4096..=1048576 (mult 4096) per lane, and no draft/MTP/vision/embedding options"
                         ));
                     }
                     let (plan, _) = engine_config_of(&cfg, id, &entry.dir, req_ctx);
@@ -700,7 +685,10 @@ pub fn run_routed_server(
                     .ok_or("missing Direct alias")?;
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
                 let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
-                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let req_ctx = super::super::ctx_budget::CtxBudget::of(&cfg, id)
+                    .per_slot()
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let bad_common = own.is_some_and(|o| {
                     o.own_mtp
                         || (par > 1 && o.draft_model.is_some())
@@ -715,7 +703,7 @@ pub fn run_routed_server(
                     return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
                 }
                 if par > 1 && (!(512..=8_192).contains(&req_ctx) || req_ctx % 512 != 0) {
-                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires context 512..=8192 (multiple of 512; 1-lane supports up to 1048576), got {req_ctx}"));
+                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires a context of 512..=8192 per lane (multiple of 512; 1-lane supports up to 1048576), got {req_ctx} per lane"));
                 }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
@@ -906,37 +894,33 @@ mod tests {
         use super::super::super::ModelRunOptions;
         use crate::verified::VisDevice::{VisCard, VisHost};
         let mut own = ModelRunOptions::default();
-        assert!(resolve_tower(&mut own, Some(VisCard), false, true).is_err());
-        assert!(resolve_tower(&mut own, Some(VisCard), true, true).is_ok());
+        assert!(resolve_tower(&mut own, Some(VisCard), false).is_err());
+        assert!(resolve_tower(&mut own, Some(VisCard), true).is_ok());
         own.vision_device = None;
         own.draft_model = Some("draft".into());
-        resolve_tower(&mut own, None, false, true).unwrap();
+        resolve_tower(&mut own, None, false).unwrap();
         assert!(own.vision_device.is_none());
-        // (server default, a card tower exists, where the images go)
-        for (images, card, want) in
-            [(VisCard, true, VisCard), (VisCard, false, VisHost), (VisHost, true, VisHost), (VisHost, false, VisHost)]
-        {
+        // the server's default, then the alias's own choice
+        for images in [VisCard, VisHost] {
             own.vision_device = None;
-            resolve_tower(&mut own, Some(images), false, card).unwrap();
-            assert!(own.vision_device == Some(want));
+            resolve_tower(&mut own, Some(images), false).unwrap();
+            assert!(own.vision_device == Some(images));
         }
-        // the alias's own choice wins, and a backend without a card tower refuses it
         own.vision_patches = Some(2048);
         for device in [VisCard, VisHost] {
             own.vision_device = Some(device);
-            resolve_tower(&mut own, Some(VisHost), false, true).unwrap();
+            resolve_tower(&mut own, Some(VisHost), false).unwrap();
             assert!(own.vision_device == Some(device));
         }
         assert_eq!(own.vision_patches, Some(2048));
-        own.vision_device = Some(VisCard);
-        assert!(resolve_tower(&mut own, None, false, false).is_err());
+        own.vision_device = None;
+        resolve_tower(&mut own, None, false).unwrap();
+        assert!(own.vision_device == Some(VisCard));
         own.vision_patches = Some(0);
         own.vision_device = None;
-        resolve_tower(&mut own, Some(VisCard), false, true).unwrap();
+        resolve_tower(&mut own, Some(VisCard), false).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
-        use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
-        assert_eq!([MuseGlimmer, Qwen35Dense, Qwen4Moe].map(card_tower), [true, true, false]);
     }
 
     #[test]

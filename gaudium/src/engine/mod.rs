@@ -59,6 +59,8 @@ pub mod qwen4_ple_tier;
 pub mod rope;
 pub mod sampler;
 pub mod step_opts;
+pub(crate) mod teacher_force;
+pub mod option_support;
 
 mod recipe_prepare;
 #[doc(hidden)]
@@ -667,6 +669,9 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
         gemma4::Gemma4Engine::teardown_status(self)
     }
+    fn is_poisoned(&self) -> bool {
+        gemma4::Gemma4Engine::is_poisoned(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -875,10 +880,11 @@ pub struct MoeLanes {
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
-/// with drafter `d` may run? The Qwen3 / Qwen3.5 / Qwen3.8 engine has; the others run one request
-/// at a time. A mixture-of-experts model's are judged by the verified `ln_moe_lanes_ok` (K=0,
-/// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
-/// `Packed`/`Hot` caches without host slots).
+/// with drafter `d` may run? Each family answers with its own rule: the Qwen3 / Qwen3.5 /
+/// Qwen3.8 engine's mixture-of-experts loads by the verified `ln_moe_lanes_ok` (K=0, MTP, and
+/// DFlash2 batch across dense or routed forms, including uncached or on-card `Packed`/`Hot`
+/// caches without host slots), Qwen4-MoE by `lanes_policy_ok`, Gemma 4 by `g4l_lanes_allowed`,
+/// Inkling 2 by `ikl_lanes_admit`, and Muse Glimmer without a drafter.
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
@@ -919,7 +925,10 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             d,
         ),
         ModelFamily::MuseGlimmer => d == crate::verified::LaneDrafter::LdNone,
-        _ => false,
+        // a drafter checkpoint is never served on its own; Qwen3 MoE (plain Qwen3 attention with
+        // routed experts) loads the Qwen engine, whose batched steps were not built or measured
+        // for it
+        ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe => false,
     }
 }
 
@@ -965,10 +974,15 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 /// Qwen3.5 / Qwen3.8 and Qwen4-MoE engines both single-stream and with lanes, via the host-picked
 /// `K = 0` path, plus batched Muse Glimmer. The server gates requests with `verified::pen_path_allowed` on this.
 pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
-    (family == ModelFamily::MuseGlimmer && lanes > 1) || matches!(
-        family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
-    )
+    match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe => true,
+        ModelFamily::MuseGlimmer => lanes > 1,
+        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant | ModelFamily::Inkling2 => false,
+    }
 }
 
 /// The model description of a checkpoint directory (`config.json`) or a GGUF model (built from
@@ -1025,6 +1039,9 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     if cfg.embed_pooling.is_some() {
         return Err("--pooling requires an embedding model (or --embeddings)".into());
     }
+    // an option this model's engine cannot honour is refused (one model) or reported off (a
+    // server of several), never dropped silently
+    option_support::check_load(cfg, spec.family)?;
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
         let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
         if inkling2::gguf_source::is_family(&g) {
@@ -1082,12 +1099,49 @@ pub struct BuildRequest<'a> {
 /// and Qwen4-MoE (single-stream and in lanes), batched Muse Glimmer, and single-stream Gemma 4
 /// and Inkling 2 (whose logprob requests run the plain `K = 0` loop, synchronised on every row).
 pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
-    (family == ModelFamily::MuseGlimmer && lanes > 1)
-        || (matches!(family, ModelFamily::Gemma4 | ModelFamily::Inkling2) && lanes <= 1)
-        || matches!(
-        family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
-    )
+    match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe => true,
+        ModelFamily::MuseGlimmer => lanes > 1,
+        ModelFamily::Gemma4 | ModelFamily::Inkling2 => lanes <= 1,
+        ModelFamily::Gemma4Assistant => false,
+    }
+}
+
+/// Whether a speculative step of `family`'s engine, on one lane with a chain drafter, reads the
+/// log-probabilities of the tokens it emits (`slot_uses_spec_req`'s `spec_logprobs_ok`): the
+/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; Qwen4-MoE, Gemma 4 and Inkling 2 run such a request at
+/// `K = 0`. Muse Glimmer keeps its answer from before this was a list (it reads none on one lane:
+/// [`has_logprob_readout`]). Every family answers.
+pub fn spec_logprobs(family: ModelFamily) -> bool {
+    match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::MuseGlimmer => true,
+        ModelFamily::Qwen4Moe
+        | ModelFamily::Gemma4
+        | ModelFamily::Gemma4Assistant
+        | ModelFamily::Inkling2 => false,
+    }
+}
+
+/// Whether `family`'s engine takes the draft options' lookup rows beside a chain drafter's block
+/// (`--draft-lookup`: one wider step after the drafter's own widths). The Qwen3 / Qwen3.5 /
+/// Qwen3.8 engine does; the others' speculative steps have no lookup tail. Every family answers.
+pub fn chain_takes_lookup_rows(family: ModelFamily) -> bool {
+    match family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => true,
+        ModelFamily::Qwen4Moe
+        | ModelFamily::Gemma4
+        | ModelFamily::Gemma4Assistant
+        | ModelFamily::Inkling2
+        | ModelFamily::MuseGlimmer => false,
+    }
 }
 
 /// Engines that can run one request without their drafter (`GenParams::non_speculative`, a
@@ -1112,15 +1166,16 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize) -> bool {
 
 /// Whether `family` has an off-card build (`build_cache`).
 pub fn has_offcard_build(family: ModelFamily) -> bool {
-    matches!(
-        family,
+    match family {
         ModelFamily::Qwen3
-            | ModelFamily::Qwen35Dense
-            | ModelFamily::Qwen35Moe
-            | ModelFamily::Gemma4
-            | ModelFamily::Qwen4Moe
-            | ModelFamily::Inkling2
-    )
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Gemma4
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::Inkling2 => true,
+        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer => false,
+    }
 }
 
 /// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card

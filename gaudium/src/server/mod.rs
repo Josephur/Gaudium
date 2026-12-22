@@ -76,6 +76,7 @@ mod choices;
 pub use choices::{DEFAULT_MAX_CHOICES, MAX_CHOICES};
 mod completion;
 mod conn;
+mod ctx_budget;
 mod embeddings;
 pub mod file_store;
 mod files;
@@ -394,6 +395,9 @@ struct RegisteredModel {
     tokenizer: Arc<Tokenizer>,
     extra_eos_ids: Vec<i32>,
     max_ctx: u64,
+    /// The configured context (the total of the model's parallel slots) and the slots it is
+    /// split over; `max_ctx` is one slot's share.
+    ctx_budget: ctx_budget::CtxBudget,
     /// Gemma 4 only: the model's template closes an empty thought channel after the generation
     /// prompt of a non-thinking request.
     gemma_closes_thought: bool,
@@ -674,12 +678,14 @@ impl AppState {
             return None;
         }
         let embed_sessions = self.embeds.sessions();
-        let (admitted, hold, idle_s, lifecycle_state) = {
+        let (running, queued, hold, idle_s, lifecycle_state) = {
             let s = self.slot.lock().unwrap();
             let own = u64::from(batch.is_some());
             (
-                // admitted requests that wait for their turn run next: busy, too
-                s.active_requests.saturating_sub(own) + s.waiting.iter().sum::<u64>() + embed_sessions,
+                s.active_requests.saturating_sub(own) + embed_sessions,
+                // admitted requests that wait for their turn run next: busy, too (until the
+                // max wait is due)
+                s.waiting.iter().sum::<u64>(),
                 s.hold,
                 batch.unwrap_or(s.last_activity).elapsed().as_secs(),
                 s.lifecycle.as_card_state(),
@@ -687,13 +693,14 @@ impl AppState {
         };
         match &self.card {
             // a member of the queue: the verified idle rules over what the queue shows
-            Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+            Some(cq) => cq.idle_verdict(running, queued, hold, idle_s),
             None => {
                 // outside the card queue the server cannot see who waits: release after the
                 // idle time
                 let limits = IdleLimits::release_only(self.cfg.idle_park_secs);
                 let facts = IdleFacts {
-                    active: admitted,
+                    active: running,
+                    queued,
                     hold,
                     idle_s,
                     ..IdleFacts::default()
@@ -702,6 +709,13 @@ impl AppState {
                     .then(|| "idle auto-release (will reload on next chat)".to_string())
             }
         }
+    }
+
+    /// The card queue's oldest job has waited `--card-fair-max-wait`: no request starts until
+    /// the card has gone back between two requests.
+    fn max_wait_due(&self) -> bool {
+        let hold = self.slot.lock().unwrap().hold;
+        self.card.as_ref().is_some_and(|cq| cq.max_wait_due(hold))
     }
 
     /// An interactive request waits for its turn.
@@ -952,7 +966,7 @@ impl AppState {
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
              \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
-             \"model_desc\":{desc}}}",
+             \"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}},\"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
             m.max_ctx,
@@ -967,6 +981,9 @@ impl AppState {
             jq_list(&selectable),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
+            m.ctx_budget.total,
+            m.ctx_budget.slots,
+            m.max_ctx,
         )
     }
 
@@ -1317,6 +1334,14 @@ impl AppState {
             m.is_embedding,
             jq(m.pooling.as_str())
         ));
+        if !m.is_embedding {
+            // the configured total, the slots it is split over and one slot's share
+            // (`context_length` above is that share, the limit of one request)
+            out.push_str(&format!(
+                ",\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
+                m.ctx_budget.total, m.ctx_budget.slots, m.max_ctx
+            ));
+        }
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
         }
@@ -1351,6 +1376,16 @@ impl AppState {
 
     fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
+            && (if self.is_direct(idx) {
+                true
+            } else {
+                // a graph-path engine whose speculative steps report no drafts offers none
+                crate::engine::option_support::honours(
+                    self.models[idx].spec.family,
+                    crate::engine::option_support::LoadOption::GhostDrafts,
+                )
+                .is_ok()
+            })
             && (!self.is_direct(idx)
                 || self
                     .comparison
@@ -1456,6 +1491,7 @@ impl AppState {
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
+        out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.offers_ghosts(idx)));
         // what this model is and how it runs (the same description the event stream carries)
@@ -1475,7 +1511,14 @@ impl AppState {
         out.push_str(&format!(",\"prefix_cache\":{prefix}"));
         // the host-RAM tier: what it holds for every model (null: off), and the resident
         // engine's measured rates while this model is on the card
-        let cache_ram = match &self.host_cache {
+        // (null too for a model whose engine keeps nothing in it)
+        let takes_ram = self.is_direct(idx)
+            || crate::engine::option_support::honours(
+                self.models[idx].spec.family,
+                crate::engine::option_support::LoadOption::CacheRam,
+            )
+            .is_ok();
+        let cache_ram = match self.host_cache.as_ref().filter(|_| takes_ram) {
             Some(c) => {
                 let facts = {
                     let s = self.slot.lock().unwrap();
@@ -1741,6 +1784,7 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
+        qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         if let Some(direct::Comparison::Aliases(routes)) = &self.comparison {
             if let Some(route) = routes.get(&m.id) {
                 route.configure(&mut qcfg);
@@ -2359,8 +2403,10 @@ fn served_lanes_with_opts(
             Some(SpecMethod::Assistant { .. }) => Some("mtp"),
             _ => None,
         };
+        // at the context of the lanes asked for: this decides the lanes
         let has_vision = cfg.models.iter().find(|m| m.id == id).is_some_and(|m| {
-            vision_plan_of(cfg, id, &m.dir, served_max_ctx(cfg, id, &m.dir)).is_some()
+            let ctx = served_max_ctx_over(cfg, id, &m.dir, ctx_budget::CtxBudget::asked(cfg, id));
+            vision_plan_of(cfg, id, &m.dir, ctx).is_some()
         });
         engine_ok = engine_ok
             && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
@@ -2550,9 +2596,42 @@ fn template_family(family: ModelFamily) -> &'static str {
     }
 }
 
-/// The context the served model `id` runs at: `--max-ctx` (or the model's own `--model-ctx`) in
-/// whole KV chunks, clamped to the model's own limit.
+/// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
+/// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
+/// KV chunks, clamped to the model's own limit. An embedding model's context is its input limit
+/// and is not split.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
+    served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
+}
+
+/// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
+/// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
+/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
+// TODO(rusty-bends-overhaul): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
+// a Synapse model whose checkpoint reads.
+fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);
+    if asked == 1 || own.is_some_and(|o| o.direct_family.is_some()) {
+        return asked;
+    }
+    let spec = cfg
+        .models
+        .iter()
+        .find(|m| m.id == id)
+        .and_then(|m| ModelText::open(&m.dir).and_then(|t| t.spec()).ok());
+    // a checkpoint that does not read fails its load with the reason; the split stands until then
+    spec.map_or(asked, |s| (served_lanes(cfg, id, &s).0 as u64).clamp(1, asked))
+}
+
+/// [`served_max_ctx`] over a given budget.
+fn served_max_ctx_over(
+    cfg: &ServerConfig,
+    id: &str,
+    dir: &Path,
+    budget: ctx_budget::CtxBudget,
+) -> u64 {
     if let Ok(mt) = ModelText::open(dir) {
         if let Ok(spec) = mt.spec() {
             if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
@@ -2576,15 +2655,11 @@ fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
             }
         }
     }
-    let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
+    // The configured context is the model's total; each parallel slot gets its share
+    // (`ctx_budget`). A budget too small to split is refused at registration.
+    let per_slot = budget.per_slot().unwrap_or(KV_CHUNK);
     crate::engine::clamp_ctx_to_model(
-        cfg.per_model
-            .iter()
-            .find(|(k, _)| k == id)
-            .and_then(|(_, o)| o.max_ctx)
-            .map_or(max_ctx, |c| {
-                crate::verified::align_up(c.max(KV_CHUNK), KV_CHUNK)
-            }),
+        crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
         dir,
     )
 }
@@ -2882,13 +2957,10 @@ fn engine_config_of(
             }
         }
         // the other chain drafters take the lookup rows: one wider step beside their own
-        let qwen = spec.as_ref().is_some_and(|s| {
-            !matches!(
-                s.family,
-                ModelFamily::Gemma4 | ModelFamily::Inkling2 | ModelFamily::Qwen4Moe
-            )
-        });
-        let chain = qwen && !spec.as_ref().is_some_and(|s| s.family == ModelFamily::MuseGlimmer)
+        let takes_rows = spec
+            .as_ref()
+            .is_some_and(|s| crate::engine::chain_takes_lookup_rows(s.family));
+        let chain = takes_rows
             && match &method {
                 SpecMethod::DFlash2 { .. } => true,
                 SpecMethod::Mtp { tree, .. } => tree.is_none(),
@@ -3265,7 +3337,15 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
                 extra_eos_ids.push(id);
             }
         }
-        // `--max-ctx` (or the model's own `--model-ctx`), clamped to the model's own limit.
+        // `--max-ctx` (or the model's own `--model-ctx`), the total of its parallel slots: each
+        // slot's share, clamped to the model's own limit.
+        let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
+            budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
+            if let Some(line) = budget.log_line(&entry.id) {
+                eprintln!("{line}");
+            }
+        }
         let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
@@ -3328,6 +3408,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             tokenizer: Arc::new(tok),
             extra_eos_ids,
             max_ctx,
+            ctx_budget: budget,
             vision,
             gen_defaults: text
                 .generation_config()
@@ -3564,6 +3645,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     break;
                 }
                 thread::sleep(every);
+                // past the max wait no request starts (those that wait keep their turn), so the
+                // card goes back once the running ones end, however close the chats come
+                st.turns.set_gate(st.max_wait_due());
                 let verdict = || st.idle_verdict(None);
                 if verdict().is_some() {
                     // asked again once no other card operation runs: a load that came first is not
@@ -4971,6 +5055,9 @@ impl Default for TurnQueue {
 #[derive(Default)]
 struct TurnState {
     busy: bool,
+    /// The card is to go back between two requests (`--card-fair-max-wait`): no turn starts and
+    /// no lane session admits more.
+    gate: bool,
     next_id: u64,
     waiting: Vec<TurnWaiter>,
 }
@@ -5122,6 +5209,18 @@ impl TurnQueue {
         .expect("a waiter that never gives up gets its turn")
     }
 
+    /// Closes (`true`) or opens the gate that stops every turn from starting while the card is to
+    /// go back between two requests.
+    // TODO(rusty-bends-overhaul): while the gate is closed no waiter is granted a turn and blocks()
+    // is true; opening it grants the next turn by the unchanged turn rules.
+    fn set_gate(&self, closed: bool) {
+        let mut st = self.mu.lock().unwrap();
+        if std::mem::replace(&mut st.gate, closed) && !closed {
+            drop(st);
+            self.cv.notify_all();
+        }
+    }
+
     /// Wakes every waiter, so one whose request was cancelled leaves the queue now.
     fn wake(&self) {
         self.cv.notify_all();
@@ -5158,7 +5257,7 @@ impl TurnQueue {
             }
             let now = Instant::now();
             let res = resident();
-            if !st.busy {
+            if !st.busy && !st.gate {
                 if let Some(pos) = next_turn_with_hold(&st.waiting, res, now, limits()) {
                     if st.waiting[pos].id == id {
                         // the waiters it takes the card before, that arrived first, were passed
@@ -5205,6 +5304,9 @@ impl TurnQueue {
     /// first: a lane session that queued again stands among them in arrival order.
     fn blocks(&self, since: Instant, lim: TurnLimits) -> bool {
         let st = self.mu.lock().unwrap();
+        if st.gate {
+            return true;
+        }
         let now = Instant::now();
         st.waiting.iter().any(|w| {
             crate::core::lanes::admission_blocked(
@@ -6784,10 +6886,12 @@ fn run_prompt(
             &format!(
                 "model '{}' does not apply {what}{}",
                 m.id,
-                if m.lanes > 1 {
+                if m.lanes <= 1 && crate::engine::applies_penalties(m.spec.family, 2) {
+                    " on one lane (serve it with --parallel above 1)"
+                } else if m.lanes > 1 && crate::engine::applies_penalties(m.spec.family, 1) {
                     " while it is served with lanes (--parallel)"
                 } else {
-                    " (only the Qwen-family engine applies them so far)"
+                    " (its engine does not apply them yet)"
                 }
             ),
         );
@@ -6885,7 +6989,7 @@ fn run_prompt(
         !is_greedy,
         lp_top.is_some(),
         m.lanes <= 1
-            && m.spec.family != ModelFamily::Qwen4Moe
+            && crate::engine::spec_logprobs(m.spec.family)
             && drafter.is_some_and(|d| d.tree.is_none()),
     );
     let method = if !uses_spec {
@@ -9004,7 +9108,7 @@ fn build_model_chat_prompt(
     body: &JsonValue,
     preopen_think: bool,
 ) -> Result<String, String> {
-    if m.spec.family == ModelFamily::Gemma4 {
+    if builtin_template(m.spec.family) == BuiltinTemplate::Gemma4 {
         build_gemma4_chat_prompt(
             body,
             requested_thinking(body, false),
@@ -9077,10 +9181,32 @@ pub fn build_gemma4_chat_prompt(
     Ok(out)
 }
 
+/// The built-in text template of a family (a model without a chat template of its own). Every
+/// family answers, so a new one does not fall through to ChatML unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinTemplate {
+    ChatMl,
+    Gemma4,
+}
+
+fn builtin_template(family: ModelFamily) -> BuiltinTemplate {
+    match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe => BuiltinTemplate::ChatMl,
+        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => BuiltinTemplate::Gemma4,
+        // their checkpoints carry their own template; ChatML is only the fallback of a copy
+        // without one
+        ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => BuiltinTemplate::ChatMl,
+    }
+}
+
 /// The reasoning tags of a family's built-in text template (a model without a chat template).
 fn builtin_format(family: ModelFamily) -> OutputFormat {
     let mut f = OutputFormat::default();
-    if family == ModelFamily::Gemma4 {
+    if builtin_template(family) == BuiltinTemplate::Gemma4 {
         // Gemma 4 writes its reasoning as a channel between two special tokens
         f.think_open = "<|channel>thought\n".into();
         f.think_close = "<channel|>".into();
@@ -9417,6 +9543,30 @@ mod tests {
         }
         assert!(q.blocks(t0 + Duration::from_millis(9), lim), "a due waiter second in line blocks");
         assert!(!q.blocks(t0 + Duration::from_millis(5), lim), "not a request as old as it");
+    }
+
+    // #263: past the max wait no turn starts and no lane session admits more, until the gate opens
+    #[test]
+    fn a_closed_gate_starts_no_turn_until_it_opens() {
+        let q = std::sync::Arc::new(TurnQueue::default());
+        let lim = TurnLimits::default();
+        q.set_gate(true);
+        assert!(q.blocks(Instant::now(), lim), "a lane session admits nothing more");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q2 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || {
+            let turn = q2.acquire(0, || Some(0), || lim);
+            tx.send(()).unwrap();
+            drop(turn);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the card is free, yet the waiter waits behind the gate"
+        );
+        q.set_gate(false);
+        rx.recv_timeout(Duration::from_secs(5)).expect("the open gate grants the turn");
+        h.join().unwrap();
+        assert!(!q.blocks(Instant::now(), lim));
     }
 
     #[test]

@@ -9,7 +9,7 @@ Keep the installed images in place.
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
 | `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, K=0, DSpine or a DFusion seed, context 4096 or 262144 and on-card or host vision on one lane |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports host vision and up to 1048576 positions on one lane. |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports on-card or host vision and up to 1048576 positions on one lane. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -476,8 +476,9 @@ matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
 
-With DFlash2 or a DFusion seed, this ID also supports
-`--model-vision q4-direct=host` and larger contexts in multiples of 4096.
+With DFlash2 or a DFusion seed, this ID also takes images and larger
+contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes
+images of up to 4096 patches on the card and `q4-direct=host` on the host.
 Check the [memory plan](measurements/dfusion/direct.md#startup-and-checkpoint-compatibility)
 before selecting the maximum.
 

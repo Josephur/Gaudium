@@ -5,8 +5,10 @@ use g2cf_exec::arena::{Arena, Span};
 
 /// Query rows of one score block, and the blocks in flight (matrix and vector engines work on
 /// different ones).
-pub(super) const SCORE_ROWS: u32 = 2048;
+const SCORE_ROWS: u32 = 2048;
 pub(super) const SCORE_SLOTS: usize = 3;
+/// Rows one program works on when a layer runs in blocks of rows ([`Tower::routed`]).
+pub(super) const BLOCK_ROWS: u32 = 1024;
 /// Slots of one run come in steps of this many; the attention product takes at most 8,192 keys.
 const SLOT_STEP: u32 = 4096;
 const MAX_SLOTS: u32 = 8192;
@@ -37,6 +39,9 @@ pub(crate) struct Tower {
     pub(crate) adapter_tanh: bool,
     /// How many of the steps are followed by the activation.
     pub(crate) activations: usize,
+    /// For a session with routed matrix-engine firmware. It takes no tiled windows and holds fewer
+    /// commands, so programs over one block of rows and one head serve the whole layer.
+    pub(crate) routed: bool,
 }
 
 impl Tower {
@@ -58,6 +63,12 @@ impl Tower {
     /// Its layers and patch slots: what the command budget of a load depends on.
     pub(crate) fn extent(&self) -> [usize; 2] {
         [self.layers(), self.slots as usize]
+    }
+
+    /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so
+    /// the matrix and vector engines still work on different ones.
+    pub(super) fn score_rows(&self) -> u32 {
+        if self.routed { SCORE_ROWS / 2 } else { SCORE_ROWS }
     }
 
     pub(super) fn layers(&self) -> usize {
@@ -94,6 +105,7 @@ impl Tower {
             && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots)
             && self.merge > 0
             && self.slots.is_multiple_of(self.merge * PANEL_ROWS)
+            && self.slots.is_multiple_of(BLOCK_ROWS)
             && steps >= 2
             && self.activations < steps
             && self.adapter[..steps - 1].iter().all(|&k| k >= PANEL_INPUTS && k.is_multiple_of(LANES))
@@ -125,27 +137,15 @@ pub(super) struct AdapterStep {
     pub(super) active: Span,
 }
 
-/// Every buffer of the encoder.
-pub(super) struct Layout {
-    pub(super) layers: Vec<LayerSpans>,
-    /// The first layer's first norm.
-    pub(super) first_norm: [Span; 2],
-    pub(super) adapter: Vec<AdapterStep>,
-    pub(super) zero_bias: Span,
-    pub(super) no_turn: Span,
-    /// Rows as uploaded and the two copies of the residual stream, f32.
-    pub(super) input: Span,
-    pub(super) stream: [Span; 2],
-    pub(super) zero_rows: Span,
-    pub(super) turn: Span,
-    /// The weights and key ranges the layer program reads, copied in before each layer.
-    pub(super) live: LayerSpans,
-    pub(super) ranges: Span,
-    pub(super) whole: Span,
-    pub(super) windows: Span,
+/// The buffers of the row-wise parts of a layer: the projections in front of the attention and
+/// everything behind it.
+pub(super) struct Rows {
+    pub(super) n: u32,
     /// Normed rows of the attention and the MLP, BF16.
     pub(super) h: Span,
     pub(super) h2: Span,
+    pub(super) turn: Span,
+    pub(super) no_turn: Span,
     pub(super) flat: [Span; 3],
     pub(super) heads: [Span; 3],
     pub(super) mixed: Span,
@@ -154,6 +154,39 @@ pub(super) struct Layout {
     pub(super) up: Span,
     pub(super) active: Span,
     pub(super) down: Span,
+    /// The residual stream in front of the layer, behind its attention and behind the layer, f32.
+    pub(super) stream: [Span; 3],
+    /// The next layer's normed rows.
+    pub(super) next_h: Span,
+}
+
+/// Every buffer of the encoder.
+pub(super) struct Layout {
+    pub(super) layers: Vec<LayerSpans>,
+    /// The first layer's first norm.
+    pub(super) first_norm: [Span; 2],
+    pub(super) adapter: Vec<AdapterStep>,
+    pub(super) zero_bias: Span,
+    pub(super) no_turn: Span,
+    /// Rows as uploaded and the residual stream, f32.
+    pub(super) input: Span,
+    pub(super) stream: Span,
+    pub(super) zero_rows: Span,
+    pub(super) turn: Span,
+    /// The weights and key ranges the layer program reads, copied in before each layer.
+    pub(super) live: LayerSpans,
+    pub(super) ranges: Span,
+    pub(super) whole: Span,
+    pub(super) windows: Span,
+    /// Normed rows, queries, keys, values and attention results of every slot, BF16.
+    pub(super) h: Span,
+    pub(super) heads: [Span; 3],
+    pub(super) mixed: Span,
+    /// What the row-wise programs work on: one block of rows of a [`Tower::routed`] encoder, or
+    /// every slot, over the spans above.
+    pub(super) rows: Rows,
+    /// Queries, keys, values and result of the head at work, of a [`Tower::routed`] encoder.
+    pub(super) head: Option<[Span; 4]>,
     pub(super) scores: [Span; SCORE_SLOTS],
     pub(super) weights: [Span; SCORE_SLOTS],
     pub(super) merged: Span,
@@ -188,7 +221,7 @@ impl Layout {
 
     /// The buffers a layer program writes more than once.
     pub(super) fn slots(&self) -> Vec<Span> {
-        self.scores.iter().chain(&self.weights).chain([&self.h, &self.stream[0]]).copied().collect()
+        self.scores.iter().chain(&self.weights).chain([&self.h, &self.stream]).copied().collect()
     }
 
     fn place(from: Span, t: &Tower) -> Result<(Self, u64, u64)> {
@@ -226,32 +259,58 @@ impl Layout {
             let [_, n] = t.adapter_step(i);
             adapter.push(AdapterStep { weight, bias, out: p.take(n, t.tokens(), 2)?, active: p.take(n, t.tokens(), 2)? });
         }
+        let block = if t.routed { BLOCK_ROWS } else { n };
+        // one block of `whole`, or `whole` itself
+        let part = |p: &mut Take, whole: Span, width: u32, el: u64| if t.routed { p.take(width, block, el) } else { Ok(whole) };
+        let three = |p: &mut Take, width: u32, rows: u32| -> Result<[Span; 3]> {
+            Ok([p.take(width, rows, 2)?, p.take(width, rows, 2)?, p.take(width, rows, 2)?])
+        };
+        let score = t.score_rows();
+        let input = p.take(c, n, 4)?;
+        let stream = p.take(c, n, 4)?;
+        let turn = p.take(LANES, n, 4)?;
+        let h = p.take(c, n, 2)?;
+        let heads = three(&mut p, wide, n)?;
+        let mixed = p.take(wide, n, 2)?;
+        let rows = Rows {
+            n: block,
+            h: part(&mut p, h, c, 2)?,
+            h2: p.take(c, block, 2)?,
+            turn: part(&mut p, turn, LANES, 4)?,
+            no_turn: no_turn.subspan(0, u64::from(LANES * block) * 4)?,
+            flat: three(&mut p, wide, block)?,
+            heads: if t.routed { three(&mut p, wide, block)? } else { heads },
+            mixed: part(&mut p, mixed, wide, 2)?,
+            joined: p.take(wide, block, 2)?,
+            attended: p.take(c, block, 2)?,
+            up: p.take(inner, block, 2)?,
+            active: p.take(inner, block, 2)?,
+            down: p.take(c, block, 2)?,
+            stream: [part(&mut p, stream, c, 4)?, p.take(c, block, 4)?, part(&mut p, stream, c, 4)?],
+            next_h: part(&mut p, h, c, 2)?,
+        };
+        let head = if t.routed { Some([p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?]) } else { None };
         let layout = Self {
             layers,
             first_norm,
             adapter,
             zero_bias,
             no_turn,
-            input: p.take(c, n, 4)?,
-            stream: [p.take(c, n, 4)?, p.take(c, n, 4)?],
+            input,
+            stream,
             zero_rows: p.take(c, n, 2)?,
-            turn: p.take(LANES, n, 4)?,
+            turn,
             live: layer(&mut p)?,
             ranges: p.take(2, n, 4)?,
             whole: p.take(2, n, 4)?,
             windows: p.take(2, n, 4)?,
-            h: p.take(c, n, 2)?,
-            h2: p.take(c, n, 2)?,
-            flat: [p.take(wide, n, 2)?, p.take(wide, n, 2)?, p.take(wide, n, 2)?],
-            heads: [p.take(wide, n, 2)?, p.take(wide, n, 2)?, p.take(wide, n, 2)?],
-            mixed: p.take(wide, n, 2)?,
-            joined: p.take(wide, n, 2)?,
-            attended: p.take(c, n, 2)?,
-            up: p.take(inner, n, 2)?,
-            active: p.take(inner, n, 2)?,
-            down: p.take(c, n, 2)?,
-            scores: [p.take(n, SCORE_ROWS, 4)?, p.take(n, SCORE_ROWS, 4)?, p.take(n, SCORE_ROWS, 4)?],
-            weights: [p.take(n, SCORE_ROWS, 2)?, p.take(n, SCORE_ROWS, 2)?, p.take(n, SCORE_ROWS, 2)?],
+            h,
+            heads,
+            mixed,
+            rows,
+            head,
+            scores: [p.take(n, score, 4)?, p.take(n, score, 4)?, p.take(n, score, 4)?],
+            weights: three(&mut p, n, score)?,
             merged: p.take(t.adapter[0], t.tokens(), 2)?,
         };
         Ok((layout, weights, p.used))
