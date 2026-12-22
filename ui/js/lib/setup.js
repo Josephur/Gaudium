@@ -33,7 +33,7 @@ export function features(row, disabled = 0, spareNic = 0) {
 
 export const tokens = n => Number(n).toLocaleString('en-US');
 
-// The slider's sizes: the ones the server admits, and the one the model runs at now.
+// The slider's sizes: up to the model's own limit, and the one the model runs at now.
 export const contextStops = (limits, current) =>
   [...new Set([...(limits?.stops || []), current])].filter(n => n > 0).sort((a, b) => a - b);
 
@@ -49,15 +49,12 @@ export function parseContext(text, limits, current) {
   const m = /^(\d[\d,_ ]*)([km]?)$/i.exec(String(text).trim());
   const asked = m ? Number(m[1].replace(/[,_ ]/g, '')) * ({ k:1024, m:1048576 }[m[2].toLowerCase()] || 1) : 0;
   if (!Number.isSafeInteger(asked) || asked < 1) return { error:'Enter a number of tokens, such as 131072 or 128k.' };
-  const stops = limits?.stops || [];
-  const top = stops.at(-1);
   if (asked === current) return { value:asked };
-  if (!top) return { error:limits?.reason || 'This model\'s context cannot be changed.' };
-  if (asked > top) return { error:`This model supports up to ${tokens(top)} tokens here.` };
-  const value = Math.ceil(asked / limits.step) * limits.step;
-  if (limits.exact && !stops.includes(value))
-    return { error:`This model runs only at ${stops.map(tokens).join(' or ')} tokens.` };
-  return { value, rounded:value !== asked };
+  if (!limits?.model) return { error:'This model\'s context cannot be changed.' };
+  if (asked > limits.model) return { error:`This model supports up to ${tokens(limits.model)} tokens.` };
+  const value = Math.min(Math.ceil(asked / limits.step) * limits.step, limits.model);
+  // (a size past what fits can still be asked for: the server answers with the memory it needs)
+  return { value, rounded:value !== asked, over:value > limits.fits };
 }
 
 // Runs `attempt` again while the server answers 409 (a request or a switch holds the engine).

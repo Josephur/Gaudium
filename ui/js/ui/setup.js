@@ -57,13 +57,13 @@ function Registration({ initial, cancel, apply, pending, folders }) {
   </div>`;
 }
 
-// The slider steps through sizes the server admits. The field takes any size up to the largest.
+// The slider steps up to the model's own limit. The field takes any size up to it.
 function ContextSize({ row, limits, error, access, text, disabled, onChange }) {
   const current = row.context;
   const typed = parseContext(text ?? current, limits, current);
   const stops = contextStops(limits, current);
   const at = nearestStop(stops, typed.value || current);
-  const top = limits?.stops?.at(-1);
+  const top = limits?.model;
   const off = disabled || !top || (stops.length < 2 && top === current);
   return html`<div class="setup-context">
     <label for="setup-context">Context size${row.slots > 1 ? ` (total of ${row.slots} slots)` : ''}</label>
@@ -77,10 +77,10 @@ function ContextSize({ row, limits, error, access, text, disabled, onChange }) {
     </div>
     <small id="setup-context-help">${error ? 'Context sizes could not be read: ' + error :
       !limits ? !access ? 'Open Gaudium over HTTPS on the local network to change the context.' : 'Reading what this model supports…' :
-      top ? html`Up to ${tokens(top)}${limits.planned ? ' on this server.' : ' for this model. Its memory use is checked when it loads, so a large size may still not fit.'}${top < limits.model && ` The model itself allows ${tokens(limits.model)}.`}
-        ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}` :
-      limits.reason || 'This model\'s context cannot be changed.'}</small>
-    ${top < limits?.model && limits.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
+      html`Up to ${tokens(top)}, this model's maximum.${limits.fits < top ? limits.fits ? ` ${tokens(limits.fits)} ${limits.planned ? 'fits on this card' : 'passes the checks'} with the current settings.` : ' No size fits with the current settings.' : ''}${!limits.planned && ' Memory is checked while the model loads.'}
+        ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}`}</small>
+    ${limits?.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
+    ${text != null && typed.over && html`<small role="alert">${tokens(typed.value)} is more than fits now. If it does not load, the model keeps ${tokens(current)}.</small>`}
     ${text != null && typed.error && html`<small role="alert">${typed.error}</small>`}
   </div>`;
 }
@@ -192,6 +192,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   };
   const load = async (registration = null) => {
     const target = registration?.id || row.id;
+    const before = !registration && changeContext ? row.context : 0;
+    let resized = false;
     setError('');
     try {
       stop.current = false;
@@ -212,9 +214,11 @@ export function ModelSetup({ engine, guard, onEngine }) {
         if (changeHead && !registration && !(await manage('heads', { id:target })).heads.some(h => h.name === name && h.current))
           throw new Error('The server could not activate this checkpoint. The previous configuration was restored.');
         add(null); select(target); reload();
+        resized = !!before;
       }
       setPending('Loading ' + target + '…');
       const result = await whenFree(() => engineAction('load', target, registration ? 0 : disabled), wait);
+      resized = false;   // it loaded: a later error is not about the size
       setWaiting(false);
       if (result.status) onEngine(result.status);
       if (!registration && changeMode) {
@@ -223,7 +227,20 @@ export function ModelSetup({ engine, guard, onEngine }) {
         await setDFusion('modes',mode);
       }
       stage({}); setMasks({}); setSizes({}); select(target); reload();
-    } catch (e) { setError(e.message); }
+    } catch (e) {
+      setError(e.message);
+      // The new size passed the server's checks and then did not load: go back to the old one.
+      if (resized && !stop.current) try {
+        setPending('This size did not load. Going back to ' + tokens(before) + ' tokens…');
+        const { instance } = await engineAction('setup');
+        await manage('set_context', { id:target, context:before });
+        setCatalog(await reconnect(instance));
+        setSizes({}); reload();
+        const result = await engineAction('load', target, disabled);
+        if (result.status) onEngine(result.status);
+        setError(e.message + ' The model is back at ' + tokens(before) + ' tokens.');
+      } catch (again) { setError(e.message + ' The old size could not be restored: ' + again.message); }
+    }
     finally { setPending(''); setWaiting(false); }
   };
   const notices = html`${error && html`<small role="alert">${error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}

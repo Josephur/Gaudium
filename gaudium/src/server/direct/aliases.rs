@@ -38,6 +38,8 @@ pub(in crate::server) enum Route {
     },
     Q4Batch {
         h6: PathBuf,
+        /// The images the worker runs on; `None` keeps the ones of this process.
+        profile: Option<PathBuf>,
         bytes: u64,
     },
     Glimmer {
@@ -59,7 +61,8 @@ impl Route {
         };
         if let Some(cap) = capacity.filter(|&n| n < bytes) {
             return Err(format!(
-                "Direct alias {id} needs {bytes} bytes, card has {cap}"
+                "{id} needs {:.2} GiB of card memory with these settings, and the card has {:.2} GiB. Choose a smaller context.",
+                bytes as f64 / (1u64 << 30) as f64, cap as f64 / (1u64 << 30) as f64
             ));
         }
         Ok(bytes)
@@ -152,17 +155,17 @@ impl Route {
                     Err("Direct Qwen3.8 batch requires Linux x86-64".into())
                 }
             }
-            Self::Q4Batch { h6, .. } => {
+            Self::Q4Batch { h6, profile, .. } => {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::qwen4::direct::batch_worker::start_with_grant(
-                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = h6;
+                    let _ = (h6, profile);
                     Err("Direct Qwen4 batch requires Linux x86-64".into())
                 }
             }
@@ -236,57 +239,6 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
         || !matches!(cfg.moe_form, crate::verified::IkMoeForm::IkMoeAuto | crate::verified::IkMoeForm::IkMoeRouted)
     {
         return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering".into());
-    }
-    Ok(())
-}
-
-/// How one routed Qwen4 Direct alias treats the process-wide prefill commit switch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefillCommit {
-    /// One lane at 4,096 positions with a DFlash2 drafter: commits prompt tiles.
-    DFlash2,
-    /// One lane at 4,096 positions without a drafter: keeps plain replay.
-    Plain,
-    /// A batch or long-context owner, which cannot honor the switch.
-    Unsupported,
-}
-
-impl PrefillCommit {
-    fn of(draft: bool, lanes: u64, ctx: u64) -> Self {
-        match (lanes == 1 && ctx == KV_CHUNK, draft) {
-            (true, true) => Self::DFlash2,
-            (true, false) => Self::Plain,
-            (false, _) => Self::Unsupported,
-        }
-    }
-}
-
-// The switch is process-wide. A successful startup must also permit
-// switching to every other Qwen4 Direct alias in the same server, so an
-// alias whose worker would refuse or ignore it fails before loading.
-// TODO(rusty-bends-overhaul): with the switch on, every routed Qwen4 Direct
-// alias is a one-lane 4096-position owner and at least one has DFlash2.
-fn validate_prefill_aliases<'a>(
-    enabled: bool,
-    aliases: impl IntoIterator<Item = (&'a str, PrefillCommit)>,
-) -> Result<(), String> {
-    if !enabled {
-        return Ok(());
-    }
-    let mut found = false;
-    for (id, kind) in aliases {
-        match kind {
-            PrefillCommit::DFlash2 => found = true,
-            PrefillCommit::Plain => {}
-            PrefillCommit::Unsupported => {
-                return Err(format!(
-                    "Direct alias {id} needs one lane at {KV_CHUNK} positions when GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1"
-                ));
-            }
-        }
-    }
-    if !found {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct DFlash2 alias".into());
     }
     Ok(())
 }
@@ -416,9 +368,6 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     Some((|| {
         prepare(cfg, [one[0].as_ref(), one[1].as_ref(), one[2].as_ref()])?;
         let q4 = one[1].is_some();
-        if q4 {
-            check_prefill_commit(cfg, sel.families[1].as_ref().map_or(&[], |f| &f.0))?;
-        }
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
         let routes = routes_of(cfg, one, reader.filter(|_| q4), schedule.filter(|_| q4), false)?;
         routes.get(id).map_or(Ok(()), |r| r.fits(id, capacity).map(|_| ()))
@@ -471,21 +420,30 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]
     Ok(())
 }
 
+/// Whether the process-wide prompt commit applies to an alias: one lane at 4,096 positions with
+/// a drafter. It is a speed option with the same tokens either way, so it never limits the
+/// context, lanes or drafter of an alias; the workers of the others run without it.
+fn prefill_commits(draft: bool, lanes: u64, ctx: u64) -> bool {
+    draft && lanes == 1 && ctx == KV_CHUNK
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn check_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
+fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
     use crate::engine::qwen4::direct;
-    validate_prefill_aliases(
-        direct::prefill_commit_env()?,
-        q4.iter().map(|id| {
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let kind = PrefillCommit::of(
-                own.is_some_and(|o| o.draft_model.is_some()),
-                own.and_then(|o| o.parallel).unwrap_or(cfg.parallel),
-                own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),
-            );
-            (id.as_str(), kind)
-        }),
-    )
+    if !direct::prefill_commit_env()? {
+        return Ok(());
+    }
+    let on: Vec<_> = q4.iter().map(String::as_str).filter(|id| {
+        let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+        prefill_commits(
+            super::super::fusion::selected(cfg, id) || own.is_some_and(|o| o.draft_model.is_some()),
+            own.and_then(|o| o.parallel).unwrap_or(cfg.parallel),
+            own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),
+        )
+    }).collect();
+    eprintln!("[server] {}=1 applies to: {}", direct::PREFILL_COMMIT_ENV,
+        if on.is_empty() { "no alias (it needs one lane at 4096 positions with a drafter)".into() } else { on.join(", ") });
+    Ok(())
 }
 
 /// The owner of every alias, planned from `cfg`. `preflight` also opens the shared NIC profiles.
@@ -585,7 +543,7 @@ fn routes_of(
         if !h6.is_file() {
             return Err("--q4-direct-model needs an H6 file".into());
         }
-        let mut need_single_preflight = false;
+        let mut need_preflight = false;
         for id in ids {
             let entry = cfg
                 .models
@@ -600,6 +558,7 @@ fn routes_of(
                 .map_err(|e| format!("Direct alias {id}: {e}"))?;
             let fusion = super::super::fusion::selected(cfg, id);
             let requested = fusion || own.is_some_and(|o| o.draft_model.is_some());
+            need_preflight = true;
             if par > 1 || (req_ctx > KV_CHUNK && !requested) {
                 if par == 0
                     || par > 64
@@ -631,12 +590,12 @@ fn routes_of(
                     id.clone(),
                     Route::Q4Batch {
                         h6: h6.clone(),
+                        profile: profile.clone(),
                         bytes,
                     },
                 );
                 continue;
             }
-            need_single_preflight = true;
             // These settings are shared by all Qwen4 aliases. Choosing
             // another learner must not change the Qwen4 launch policy.
             let reader = reader.or(cfg.dfusion.as_ref().map(|_| "reports"));
@@ -687,7 +646,7 @@ fn routes_of(
                 },
             );
         }
-        if need_single_preflight && preflight {
+        if need_preflight && preflight {
             if let Some(ref p) = profile {
                 direct::worker::preflight(&h6, p)?;
             }
@@ -796,7 +755,7 @@ pub fn run_routed_server(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        check_prefill_commit(&cfg, q4.as_ref().map_or(&[], |a| a.ids))?;
+        log_prefill_commit(&cfg, q4.as_ref().map_or(&[], |a| a.ids))?;
         let routes = routes_of(&cfg, [q3, q4, mg], reader, schedule, true)?;
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
     }
@@ -807,21 +766,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefill_commit_refuses_aliases_that_cannot_commit() {
-        use PrefillCommit::*;
-        assert_eq!(PrefillCommit::of(true, 1, KV_CHUNK), DFlash2);
-        assert_eq!(PrefillCommit::of(false, 1, KV_CHUNK), Plain);
-        for (draft, lanes, ctx) in [(true, 2, KV_CHUNK), (false, 4, KV_CHUNK), (true, 1, 2 * KV_CHUNK), (false, 1, 2 * KV_CHUNK)] {
-            assert_eq!(PrefillCommit::of(draft, lanes, ctx), Unsupported);
-        }
-        let (plain, draft, batch) = (("plain", Plain), ("draft", DFlash2), ("batch", Unsupported));
-        assert!(validate_prefill_aliases(false, []).is_ok());
-        assert!(validate_prefill_aliases(false, [plain, batch]).is_ok());
-        assert!(validate_prefill_aliases(true, []).is_err());
-        assert!(validate_prefill_aliases(true, [plain]).is_err());
-        assert!(validate_prefill_aliases(true, [plain, draft, ("second", DFlash2)]).is_ok());
-        for routes in [[draft, batch], [batch, draft]] {
-            assert!(validate_prefill_aliases(true, routes).unwrap_err().contains("batch"));
+    fn prefill_commit_applies_only_where_the_worker_can_honor_it() {
+        assert!(prefill_commits(true, 1, KV_CHUNK));
+        for (draft, lanes, ctx) in [(false, 1, KV_CHUNK), (true, 2, KV_CHUNK), (true, 1, 2 * KV_CHUNK), (true, 1, 1_048_576)] {
+            assert!(!prefill_commits(draft, lanes, ctx), "{draft} {lanes} {ctx}");
         }
     }
 
@@ -868,7 +816,7 @@ mod tests {
         use super::super::Comparison;
         for route in [
             Route::Q3Batch { h6: "unused".into(), bytes: 1 },
-            Route::Q4Batch { h6: "unused".into(), bytes: 1 },
+            Route::Q4Batch { h6: "unused".into(), profile: None, bytes: 1 },
         ] {
             let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
             cfg.max_ctx = 8192;

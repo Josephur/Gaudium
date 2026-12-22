@@ -33,10 +33,12 @@ Choose a model, quantization, backend and drafter. Changing one choice can updat
 keep a valid combination. The running model remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
-**Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`). The server
-tries each size with the checks of its own start, so the largest one offered is one the model and its
-engine support. On Direct models it also fits the card's memory. A Wave model plans its memory while it
-loads, so a large size can still fail there. Choose a smaller one if it does. A typed size rounds up to a multiple of 4,096. Applying a new size saves it,
+**Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`) up to the
+model's own maximum. The server runs the checks of its own start on the sizes and shows the largest
+one that passes. A Direct model plans its memory there, so a size that does not fit is refused with
+the memory it needs and the memory the card has. A Wave model plans its memory while it loads. If
+that load fails, the screen shows the error and goes back to the size the model had. A typed size
+rounds up to a multiple of 4,096. Applying a new size saves it,
 restarts the supervised server and loads the model. The size stays after later restarts. Changing it
 needs the same access as **Add model**.
 

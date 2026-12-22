@@ -65,43 +65,43 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<bool, Stri
     }
 }
 
-/// The contexts a model can take.
+/// The contexts a model offers, and what is known about them before a load.
 #[derive(Debug, PartialEq)]
 struct Limits {
-    /// Ascending sizes for the slider; the last one is the largest.
+    /// Ascending sizes for the slider, up to the model's own limit. All can be asked for.
     stops: Vec<u64>,
-    /// Only the sizes in `stops` run: a size between two of them was refused.
-    exact: bool,
-    /// Why the next larger size is refused, when it is not the model's own limit.
+    /// The largest size that passed the checks (0: none did).
+    fits: u64,
+    /// Why the next larger size is refused.
     reason: Option<String>,
 }
 
-/// Tries the powers of two up to `cap`, then narrows the largest size to one KV chunk.
-// TODO(rusty-bends-overhaul): every stop was admitted, and none is above `cap`.
+/// Offers the powers of two and `cap`, and finds the largest admitted size to one KV chunk.
+// TODO(rusty-bends-overhaul): `cap` is always offered, and `fits` was admitted.
 fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String>) -> Limits {
-    let mut sizes: Vec<u64> =
+    let mut stops: Vec<u64> =
         std::iter::successors(Some(KV_CHUNK), |n| n.checked_mul(2)).take_while(|&n| n < cap).collect();
-    sizes.push(cap);
-    let tried: Vec<_> = sizes.into_iter().map(|n| (n, admit(n))).collect();
-    let mut stops: Vec<u64> = tried.iter().filter(|t| t.1.is_ok()).map(|t| t.0).collect();
-    let first = tried.iter().position(|t| t.1.is_ok()).unwrap_or(0);
-    let exact = tried[first..].windows(2).any(|w| w[0].1.is_err() && w[1].1.is_ok());
-    let mut refused = tried.iter().skip_while(|t| stops.last().is_some_and(|&top| t.0 <= top))
-        .find_map(|(n, r)| r.as_ref().err().map(|e| (*n, e.clone())));
-    if let (false, Some(&top), Some(next)) = (exact, stops.last(), refused.as_mut()) {
-        let mut low = top;
-        while next.0 - low > KV_CHUNK {
-            let mid = low + (next.0 - low) / 2 / KV_CHUNK * KV_CHUNK;
-            match admit(mid) {
-                Ok(()) => low = mid,
-                Err(e) => *next = (mid, e),
+    stops.push(cap);
+    let (mut fits, mut refused) = (0, None);
+    for &n in stops.iter().rev() {
+        match admit(n) {
+            Ok(()) => {
+                fits = n;
+                break;
             }
-        }
-        if low > top {
-            stops.push(low);
+            Err(e) => refused = Some((n, e)),
         }
     }
-    Limits { stops, exact, reason: refused.map(|r| r.1) }
+    if let Some((next, why)) = refused.as_mut() {
+        while *next - fits > KV_CHUNK {
+            let mid = fits + (*next - fits) / 2 / KV_CHUNK * KV_CHUNK;
+            match admit(mid) {
+                Ok(()) => fits = mid,
+                Err(e) => (*next, *why) = (mid, e),
+            }
+        }
+    }
+    Limits { stops, fits, reason: refused.map(|r| r.1) }
 }
 
 /// What the model screen needs to offer contexts for model `id`.
@@ -116,29 +116,26 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
         check_on(&cfg, &m.id, hbm).map(|full| planned.set(planned.get() && full))
     });
     Ok(format!(
-        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"exact":{},"planned":{},"reason":{}}}"#,
+        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"fits":{},"planned":{},"reason":{}}}"#,
         jq(&m.id),
         l.stops.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
-        l.exact,
+        l.fits,
         planned.get() && hbm.is_some(),
         l.reason.as_deref().map_or("null".into(), jq)
     ))
 }
 
 #[test]
-fn the_offered_contexts_are_the_admitted_ones() {
+fn every_size_up_to_the_models_own_limit_is_offered() {
     let k = KV_CHUNK;
-    let under = |top: u64| move |n: u64| if n <= top { Ok(()) } else { Err("memory".to_string()) };
+    let under = |top: u64| move |n: u64| if n <= top { Ok(()) } else { Err(format!("{n} needs memory")) };
     let all = limits(10 * k, under(u64::MAX));
-    assert_eq!(all, Limits { stops: vec![k, 2 * k, 4 * k, 8 * k, 10 * k], exact: false, reason: None });
+    assert_eq!(all, Limits { stops: vec![k, 2 * k, 4 * k, 8 * k, 10 * k], fits: 10 * k, reason: None });
     let some = limits(256 * k, under(41 * k + 5));
-    assert_eq!(some.stops, [k, 2 * k, 4 * k, 8 * k, 16 * k, 32 * k, 41 * k], "narrowed to a chunk");
-    assert_eq!(some.reason.as_deref(), Some("memory"));
-    let two = limits(64 * k, |n| if n == k || n == 64 * k { Ok(()) } else { Err("fixed".into()) });
-    assert_eq!(two, Limits { stops: vec![k, 64 * k], exact: true, reason: None });
-    let one = limits(64 * k, under(k));
-    assert_eq!((one.stops, one.exact), (vec![k], false));
-    assert_eq!(limits(4 * k, |_| Err("no".into())).stops, [0u64; 0]);
-    assert_eq!(limits(k, under(k)).stops, [k]);
+    assert_eq!((some.stops.last(), some.fits), (Some(&(256 * k)), 41 * k), "the model's limit stays on offer");
+    assert_eq!(some.reason, Some(format!("{} needs memory", 42 * k)), "the reason is the next chunk's own");
+    let none = limits(4 * k, |_| Err("no".into()));
+    assert_eq!(none, Limits { stops: vec![k, 2 * k, 4 * k], fits: 0, reason: Some("no".into()) });
+    assert_eq!(limits(k, under(k)), Limits { stops: vec![k], fits: k, reason: None });
     assert_eq!([100, 3 * k + 1].map(model_cap), [k, 3 * k]);
 }
