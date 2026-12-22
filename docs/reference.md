@@ -1374,9 +1374,12 @@ Generate options:
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
-                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,
-                        text batches at 512 to 8192 tokens in multiples of 512, or
-                        images up to 1048576 tokens on one lane. Images are encoded on
+                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
+                        One lane holds up to 1048576 tokens of text or images. Two or
+                        more lanes hold text, a multiple of 512 tokens each; above
+                        8192 their full-attention layers read keys in 16384-key
+                        chunks, at most 64 chunks over all lanes (4 x 32768 or
+                        2 x 131072). Images are encoded on
                         the card (up to 8192 patches each), or on the host with
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
@@ -1421,6 +1424,7 @@ Generate options:
                         --repeat-prompts <n> sets the request count (default: --lanes).
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
+                        --max-ctx is per lane, as for --mg-direct with --parallel.
   --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.

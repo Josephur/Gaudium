@@ -1,25 +1,31 @@
 //! Generalized continuous-batching Direct-SCAL engine for Muse Glimmer 1.5 30B (BF16 or FP8 dense weights).
-//! Supports ANY lane count `B in 1..=64` and ANY per-lane context `max_ctx in 512..=8192`
-//! (e.g., 4K and 8K), with 100% FP32 attention scores, greedy + temperature/top-k/top-p sampling,
-//! and continuous batching (interleaved per-lane prefill + decode) for high-throughput DSpine
-//! trajectory generation.
+//! Supports ANY lane count `B in 1..=64` and per-lane contexts from 512 tokens (multiples of 512):
+//! up to `MAX_BF16_K` (8,192) keys every full-attention layer runs one `Q K^T`, softmax and `P V`
+//! product (100% FP32 scores); above it the full-attention layers run the shared paged attention
+//! of `engine::direct_pages::row_pipe` (the single-lane form, see [`lane_context`]).
+//! Greedy + temperature/top-k/top-p sampling and continuous batching (interleaved per-lane
+//! prompt + decode rows) for high-throughput DSpine trajectory generation.
 use super::{
     abi::{space, Program, Sig, Texts},
     catalog::{
-        MG_ARGMAX_PIN, MG_ATTN_GATE_BATCH_FP8_PIN, MG_ATTN_GATE_BATCH_PIN, MG_ATTN_PREP_BATCH_PIN,
-        MG_EMBED_PIN, MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN,
-        MG_RMSNORM_PIN, MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN,
+        attn_gate_f32_fp8_t1, attn_gate_f32_t1, MG_ARGMAX_PIN, MG_ATTN_GATE_BATCH_FP8_PIN,
+        MG_ATTN_GATE_BATCH_PIN, MG_ATTN_PREP_BATCH_PIN, MG_ATTN_PREP_VP_PIN, MG_EMBED_PIN,
+        MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN, MG_RMSNORM_PIN,
+        MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN, PF_SCORE_UNITS_BITS,
     },
     default_kernels_dir, is_full_layer,
+    layout::{PF_PAGE, PF_PAGES},
     product::Dense,
-    runtime::{build_rope_tables_len, load_h6, load_fp8_files, require_bf16, upload_chunked, upload_padded_vocab, Fp8Files},
-    Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_DIM, N_KV_HEADS, N_LAYERS, OUT_MULT,
-    POST_NORM_EPS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW, SOFTCAP, SWA_RING, VOCAB,
-    VOCAB_PAD,
+    runtime::{build_rope_tables_len, load_h6, load_fp8_files, require_bf16, upload_chunked, upload_padded_vocab, zero_spans, Fp8Files, ZERO_TILE},
+    Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
+    N_LAYERS, OUT_MULT, POST_NORM_EPS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW, SOFTCAP, SWA_RING,
+    VOCAB, VOCAB_PAD,
 };
 use crate::{
     dfusion::BatchTeacher,
     engine::{
+        direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
+        direct_trace,
         fp8_graph::WeightPrecision,
         fp8_onescale::sidx,
     },
@@ -30,7 +36,7 @@ use crate::{
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::{Node, Operation},
-    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{
         Coefficients,
         Element::{Bf16, Fp8_143, F32, I32},
@@ -38,7 +44,7 @@ use g2cf_exec::{
         H6_VERSION,
     },
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, MAX_BF16_K};
 use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
@@ -46,6 +52,49 @@ use std::{
     time::Instant,
 };
 
+/// How a batched layout attends over its full-attention layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneAttn {
+    /// One `Q K^T`, softmax and `P V` product over every key of the lane. The values product
+    /// reduces over the whole context, which the BF16 matrix descriptor caps at `MAX_BF16_K`.
+    Single,
+    /// The shared paged attention (`direct_pages::row_pipe`): units of one 4,096-key page x one
+    /// KV head x the lane's 16 query rows, folded per 16,384-key chunk, as one lane runs it.
+    Paged { chunks: u32 },
+}
+
+/// Lanes whose units one paged chunk program holds: four lanes x four pages x two KV heads is the
+/// 32 units of the single-lane four-chunk decode program, whose size the card runs.
+const LANES_PER_CHUNK_PROGRAM: u32 = 4;
+
+/// How `lanes` batched lanes of `ctx` tokens each attend, or why they cannot. The context is a
+/// multiple of 512; up to `MAX_BF16_K` keys the single-shot programs of earlier releases run
+/// unchanged; above it the paged programs hold `ceil(ctx / KV_CHUNK)` chunks per lane, and all
+/// lanes together at most `MAX_CHUNKS` chunk programs per layer (the chunks of one 1M lane), so
+/// the command programs stay within what one lane prepares. HBM fit is the plan's (`plan_report_batch`).
+// TODO(rusty-bends-overhaul): a lane context is a positive multiple of 512; Single holds at most
+// MAX_BF16_K keys; Paged holds ctx <= chunks * KV_CHUNK <= MAX_CTX keys with lanes * chunks <= MAX_CHUNKS.
+pub(crate) fn lane_context(lanes: u32, ctx: u64) -> std::result::Result<LaneAttn, String> {
+    let chunks = ctx.div_ceil(u64::from(KV_CHUNK));
+    let total = u64::from(lanes) * chunks;
+    if !(1..=64).contains(&lanes) {
+        return Err(format!("Muse Glimmer batched lanes number 1..=64, got {lanes}"));
+    }
+    if ctx < 512 || !ctx.is_multiple_of(512) {
+        return Err(format!("a Muse Glimmer batched lane holds a multiple of 512 tokens, got {ctx}"));
+    }
+    if ctx <= u64::from(MAX_BF16_K) {
+        return Ok(LaneAttn::Single);
+    }
+    if ctx > u64::from(MAX_CTX) || total > u64::from(MAX_CHUNKS) {
+        return Err(format!(
+            "Muse Glimmer batched lanes above {MAX_BF16_K} tokens are paged in {KV_CHUNK}-token chunks, \
+             at most {MAX_CHUNKS} chunks over all lanes (up to {MAX_CTX} tokens per lane): \
+             {lanes} lanes x {ctx} tokens need {lanes} x {chunks} = {total} chunks"
+        ));
+    }
+    Ok(LaneAttn::Paged { chunks: chunks as u32 })
+}
 
 const RMS_EPS_BITS: u32 = RMS_EPS.to_bits();
 const POST_NORM_EPS_BITS: u32 = POST_NORM_EPS.to_bits();
@@ -324,7 +373,142 @@ fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
     ]
 }
 
+/// Per-lane programs of the paged full-attention layers: the one-row paired-KV prep
+/// (`mg_attn_prep_vp`: NoPE, queries in the 1/512-octave score units the shared softmax takes,
+/// K `[128, 16384, 2, chunks]`, paired V `[256, 4096, 4 * chunks]`, exactly as one lane stores
+/// them) and the one-row gate over the F32 attention output (BF16, or FP8 for FP8 weights).
+fn paged_programs(max_ctx: u32, chunks: u32, fp8: bool) -> [Program; 2] {
+    [
+        dyn_prog(
+            "mg_attn_prep_vp_gaudi2.o", MG_ATTN_PREP_VP_PIN,
+            space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+            vec![1, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
+            vec![
+                (Input(Bf16), vec![Q_DIM, 1]),
+                (Input(Bf16), vec![2 * KV_DIM, 1]),
+                (Input(I32), vec![1]),
+                (Input(Bf16), vec![HEAD_DIM, max_ctx]),
+                (Input(Bf16), vec![HEAD_DIM, max_ctx]),
+                (Output(Bf16), vec![HEAD_DIM, ROWS_Q, N_KV_HEADS]),
+                (Output(Bf16), vec![HEAD_DIM, KV_CHUNK, N_KV_HEADS, chunks]),
+                (Output(Bf16), vec![2 * HEAD_DIM, PF_PAGE, chunks * PF_PAGES as u32]),
+            ],
+        ),
+        if fp8 { attn_gate_f32_fp8_t1() } else { attn_gate_f32_t1() },
+    ]
+}
+
 type BatchLayerSpans = super::layout::LayerSpans<Option<Span>>;
+
+/// Query heads per KV head: the rows one lane brings to a paged unit.
+const ROWS_Q: u32 = 16;
+/// Units of one lane in one chunk: four pages x two KV heads.
+const LANE_UNITS: u64 = PF_PAGES as u64 * N_KV_HEADS as u64;
+/// F32 bytes of one unit's `[256, 16]` partial output and `[64, 2, 16]` statistics.
+const PART_UNIT: u64 = 256 * ROWS_Q as u64 * 4;
+const STATS_UNIT: u64 = 64 * 2 * ROWS_Q as u64 * 4;
+/// F32 bytes of one `(lane, KV head)` group's `[128, 16]` output and `[64, 2, 16]` statistics.
+const OUT_GROUP: u64 = HEAD_DIM as u64 * ROWS_Q as u64 * 4;
+const STATS_GROUP: u64 = STATS_UNIT;
+
+/// Scratch of the paged full-attention layers (HBM; the score and weight slots live in SRAM).
+#[derive(Clone, Copy)]
+struct PagedScratch {
+    chunks: u32,
+    /// `[32, B]` I32: word 0 of line `b` is lane `b`'s cursor (0 for an idle lane).
+    lane_lines: Span,
+    /// `[256, 16, 8 B]` F32 unnormalised page outputs and `[64, 2, 16, 8 B]` statistics; the
+    /// lanes `l0..l0 + n` of one chunk program own units `8 l0..8 (l0 + n)`, page-major
+    /// (`page * 2n + 2 (lane - l0) + head`), the order `combine_vp_acc` folds.
+    part: Span,
+    stats: Span,
+    /// `[128, 16, 2 B]` running output and `[64, 2, 16, 2 B]` statistics of the chunk fold,
+    /// group `g = 2 lane + head` (the paired-V half `combine_vp*` takes is `g & 1`).
+    ao_acc: Span,
+    stats_acc: Span,
+    /// `[128, 16, 2 B]` F32 normalised output, read by the per-lane gates.
+    out: Span,
+}
+
+impl PagedScratch {
+    fn line(&self, lane: u32) -> Result<Span> {
+        Ok(self.lane_lines.subspan(u64::from(lane) * CACHE_LINE, 4)?)
+    }
+
+    // TODO(rusty-bends-overhaul): units of distinct (page, lane, head) are disjoint and lie inside
+    // their chunk program's group views, which lie inside `part` / `stats`.
+    fn unit(&self, l0: u32, n: u32, page: u32, lane: u32, head: u32) -> Result<(Span, Span)> {
+        if lane < l0 || lane >= l0 + n || page >= PF_PAGES as u32 || head >= N_KV_HEADS {
+            return Err("paged unit outside its chunk program".into());
+        }
+        let idx = LANE_UNITS * u64::from(l0)
+            + u64::from(page) * u64::from(N_KV_HEADS * n)
+            + u64::from(N_KV_HEADS * (lane - l0) + head);
+        Ok((
+            self.part.subspan(idx * PART_UNIT, PART_UNIT)?,
+            self.stats.subspan(idx * STATS_UNIT, STATS_UNIT)?,
+        ))
+    }
+
+    /// `[part, stats, ao_acc, stats_acc]` views of lanes `l0..l0 + n` for `combine_vp_acc`.
+    fn group(&self, l0: u32, n: u32) -> Result<[Span; 4]> {
+        let (u0, un) = (LANE_UNITS * u64::from(l0), LANE_UNITS * u64::from(n));
+        let (g0, gn) = (u64::from(N_KV_HEADS * l0), u64::from(N_KV_HEADS * n));
+        Ok([
+            self.part.subspan(u0 * PART_UNIT, un * PART_UNIT)?,
+            self.stats.subspan(u0 * STATS_UNIT, un * STATS_UNIT)?,
+            self.ao_acc.subspan(g0 * OUT_GROUP, gn * OUT_GROUP)?,
+            self.stats_acc.subspan(g0 * STATS_GROUP, gn * STATS_GROUP)?,
+        ])
+    }
+
+    /// Lane `lane`'s `[128, 16, 2]` F32 attention output.
+    fn lane_out(&self, lane: u32) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * OUT_GROUP;
+        Ok(self.out.subspan(u64::from(lane) * bytes, bytes)?)
+    }
+}
+
+/// Lane groups `(l0, n)` of the paged chunk programs.
+fn lane_groups(lanes: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..lanes)
+        .step_by(LANES_PER_CHUNK_PROGRAM as usize)
+        .map(move |l0| (l0, LANES_PER_CHUNK_PROGRAM.min(lanes - l0)))
+}
+
+/// `[32, B]` lane lines of one step: word 0 of line `b` is lane `b`'s cursor; an idle lane
+/// (`-1`) reads position 0, so its rows stay finite (its own page 0 is overwritten on admission).
+// TODO(rusty-bends-overhaul): every line's cursor is in 0..max(cursor, 0) and no other word is set.
+fn lane_lines(cursors: &[i32]) -> Vec<u8> {
+    let mut out = vec![0u8; cursors.len() * CACHE_LINE as usize];
+    for (b, &c) in cursors.iter().enumerate() {
+        let at = b * CACHE_LINE as usize;
+        out[at..at + 4].copy_from_slice(&c.max(0).to_le_bytes());
+    }
+    out
+}
+
+/// Chunks a paged step runs: those holding key 0..=cursor of the farthest active lane.
+// TODO(rusty-bends-overhaul): 1 <= result <= chunks, and every active lane's keys lie in the chunks run.
+fn step_chunks(cursors: &[i32], max_ctx: u32, chunks: u32) -> Result<u32> {
+    if cursors.iter().any(|&c| c >= max_ctx as i32 || c < -1) {
+        return Err(format!("batched cursor outside 0..{max_ctx}").into());
+    }
+    let end = cursors.iter().map(|&c| c + 1).max().unwrap_or(0).max(1) as u32;
+    let n = end.div_ceil(KV_CHUNK);
+    if n > chunks {
+        return Err("batched step reaches beyond the paged K/V cache".into());
+    }
+    Ok(n)
+}
+
+/// Full-attention scratch of one batched layout.
+#[derive(Clone, Copy)]
+enum FullScratch {
+    /// `[ctx, 16, 2, B]` F32 scores and BF16 weights of the single-shot product.
+    Single { scores: Span, probs: Span },
+    Paged(PagedScratch),
+}
 
 #[derive(Clone, Copy)]
 struct BatchFp8Scratch {
@@ -339,6 +523,7 @@ pub(super) struct BatchLayout {
     pub(super) base: u64,
     pub(super) lanes: u32,
     pub(super) max_ctx: u32,
+    pub(super) attn: LaneAttn,
     pub(super) total_bytes: u64,
     pub(super) weight_bytes: u64,
     pub(super) kv_bytes: u64,
@@ -360,8 +545,7 @@ pub(super) struct BatchLayout {
     q_grouped: Span,
     scores_swa: Span,
     probs_swa: Span,
-    scores_full: Span,
-    probs_full: Span,
+    full: FullScratch,
     ao_grouped: Span,
     ao_flat: Span,
     o_buf: Span,
@@ -398,12 +582,7 @@ impl BatchLayout {
         max_ctx: u32,
         fp8: bool,
     ) -> Result<Self> {
-        if !(1..=64).contains(&lanes) {
-            return Err(format!("batch lanes must be in 1..=64, got {lanes}").into());
-        }
-        if !(512..=8_192).contains(&max_ctx) || !max_ctx.is_multiple_of(512) {
-            return Err(format!("mg batch max_ctx must be 512..=8192 (mult 512) for lanes > 1 (1-lane supports up to 1048576), got {max_ctx}").into());
-        }
+        let attn = lane_context(lanes, u64::from(max_ctx))?;
         struct Alloc { ar: Arena, base: u64, used: u64 }
         impl Alloc {
             fn take(&mut self, bytes: u64) -> Result<Span> {
@@ -422,6 +601,11 @@ impl BatchLayout {
         let dh = u64::from(HEAD_DIM);
         let nkv = u64::from(N_KV_HEADS);
         let ctx = u64::from(max_ctx);
+        // Keys a lane's full-attention cache holds: the context, or whole chunks when paged.
+        let full_keys = match attn {
+            LaneAttn::Single => ctx,
+            LaneAttn::Paged { chunks } => u64::from(chunks) * u64::from(KV_CHUNK),
+        };
         let ring = u64::from(SWA_RING);
         // TODO(rusty-bends-overhaul): dense weight span bytes = elems * (1 if fp8 else 2);
         // FP8 span matches Fp8Matrix(pitch = K bytes) for [N, K] projections.
@@ -457,7 +641,9 @@ impl BatchLayout {
         let kv0 = al.used;
         let mut layers = Vec::with_capacity(N_LAYERS);
         for (l, w) in lw.into_iter().enumerate() {
-            let kv_len = if is_full_layer(l) { ctx } else { ring };
+            // TODO(rusty-bends-overhaul): a paged lane's K [128, 16384, 2, chunks] and paired V
+            // [256, 4096, 4 chunks] have the bytes of b * 2 * full_keys * 128 BF16 each.
+            let kv_len = if is_full_layer(l) { full_keys } else { ring };
             let k_cache = al.take(b * nkv * kv_len * dh * 2)?;
             let v_cache = al.take(b * nkv * kv_len * dh * 2)?;
             layers.push(BatchLayerSpans {
@@ -492,8 +678,21 @@ impl BatchLayout {
         let q_grouped = al.take(b * nkv * 16 * dh * 2)?;
         let scores_swa = al.take(b * nkv * 16 * ring * 4)?;
         let probs_swa = al.take(b * nkv * 16 * ring * 2)?;
-        let scores_full = al.take(b * nkv * 16 * ctx * 4)?;
-        let probs_full = al.take(b * nkv * 16 * ctx * 2)?;
+        let full = match attn {
+            LaneAttn::Single => FullScratch::Single {
+                scores: al.take(b * nkv * 16 * ctx * 4)?,
+                probs: al.take(b * nkv * 16 * ctx * 2)?,
+            },
+            LaneAttn::Paged { chunks } => FullScratch::Paged(PagedScratch {
+                chunks,
+                lane_lines: al.take(b * CACHE_LINE)?,
+                part: al.take(b * LANE_UNITS * PART_UNIT)?,
+                stats: al.take(b * LANE_UNITS * STATS_UNIT)?,
+                ao_acc: al.take(b * nkv * OUT_GROUP)?,
+                stats_acc: al.take(b * nkv * STATS_GROUP)?,
+                out: al.take(b * nkv * OUT_GROUP)?,
+            }),
+        };
         let ao_grouped = al.take(b * nkv * 16 * dh * 2)?;
         let ao_flat = al.take(b * q * 2)?;
         let o_buf = al.take(b * h * 2)?;
@@ -520,6 +719,7 @@ impl BatchLayout {
             base,
             lanes,
             max_ctx,
+            attn,
             total_bytes: al.used.next_multiple_of(4096),
             weight_bytes,
             kv_bytes,
@@ -541,8 +741,7 @@ impl BatchLayout {
             q_grouped,
             scores_swa,
             probs_swa,
-            scores_full,
-            probs_full,
+            full,
             ao_grouped,
             ao_flat,
             o_buf,
@@ -572,6 +771,51 @@ impl BatchLayout {
     fn offset(&self, sp: Span) -> u64 {
         sp.address() - self.base
     }
+
+    fn paged(&self) -> Option<&PagedScratch> {
+        match &self.full {
+            FullScratch::Paged(p) => Some(p),
+            FullScratch::Single { .. } => None,
+        }
+    }
+
+    /// Lane `lane`'s full-attention `(K, V)` cache of layer `layer`.
+    fn lane_cache(&self, layer: usize, lane: u32) -> Result<(Span, Span)> {
+        let ls = &self.layers[layer];
+        let bytes = ls.k_cache.bytes() / u64::from(self.lanes);
+        let at = u64::from(lane) * bytes;
+        Ok((ls.k_cache.subspan(at, bytes)?, ls.v_cache.subspan(at, bytes)?))
+    }
+
+    /// `[128, 4096]` K page `page` of chunk `chunk`, KV head `head`, in a paged lane cache.
+    fn k_page(&self, layer: usize, lane: u32, chunk: u32, head: u32, page: u32) -> Result<Span> {
+        let page_bytes = u64::from(PF_PAGE) * u64::from(HEAD_DIM) * 2;
+        let head_bytes = u64::from(KV_CHUNK) * u64::from(HEAD_DIM) * 2;
+        let at = (u64::from(chunk) * u64::from(N_KV_HEADS) + u64::from(head)) * head_bytes
+            + u64::from(page) * page_bytes;
+        Ok(self.lane_cache(layer, lane)?.0.subspan(at, page_bytes)?)
+    }
+
+    /// `[256, 4096]` paired V page `page` of chunk `chunk` in a paged lane cache.
+    fn v_page(&self, layer: usize, lane: u32, chunk: u32, page: u32) -> Result<Span> {
+        let page_bytes = u64::from(PF_PAGE) * 2 * u64::from(HEAD_DIM) * 2;
+        let at = (u64::from(chunk) * PF_PAGES as u64 + u64::from(page)) * page_bytes;
+        Ok(self.lane_cache(layer, lane)?.1.subspan(at, page_bytes)?)
+    }
+
+    /// Lane `lane`'s column of a `[width, B]` buffer of `elem` bytes.
+    fn column(span: Span, lane: u32, width: u32, elem: u64) -> Result<Span> {
+        let bytes = u64::from(width) * elem;
+        Ok(span.subspan(u64::from(lane) * bytes, bytes)?)
+    }
+}
+
+/// Programs of one layer: one program, or for a paged full-attention layer the pre-attention
+/// program, the chunk programs `chunks[c][group]` a step runs while lanes reach chunk `c`, and
+/// the program from the chunk fold's normalisation on.
+enum LayerDags {
+    Whole(PreparedDag),
+    Paged { pre: PreparedDag, chunks: Vec<Vec<PreparedDag>>, post: PreparedDag },
 }
 
 pub struct BatchEngine {
@@ -580,9 +824,272 @@ pub struct BatchEngine {
     hbm: ResidentBuffer,
     layout: BatchLayout,
     embed_dag: PreparedDag,
-    layer_dags: Vec<PreparedDag>,
+    layer_dags: Vec<LayerDags>,
     readout_dag: PreparedDag,
     eos_ids: Vec<u32>,
+}
+
+fn push(nodes: &mut Vec<Node>, op: Operation, after: Vec<usize>) -> usize {
+    let id = nodes.len();
+    nodes.push(Node { op, after });
+    id
+}
+
+/// What the layer programs of one batched engine are built from.
+struct Build<'a, 'k> {
+    texts: &'a Texts,
+    bound: &'a super::abi::Bound<'k>,
+    slots: [usize; 12],
+    fp8_slots: Option<[usize; 4]>,
+    layout: &'a BatchLayout,
+}
+
+impl Build<'_, '_> {
+    fn tpc(&self, b: &DagBinder<'_>, slot: usize, views: &[Span]) -> Result<Operation> {
+        let args = checked_args(self.texts.programs[slot], views)?;
+        Ok(Operation::Tpc(self.bound.launch(b, slot, &args)?))
+    }
+
+    fn fp8(&self) -> bool {
+        self.layout.fp8.is_some()
+    }
+
+    /// Input norm and the Q, KV and gate projections of layer `l`: `[norm, q, kv, gate]`.
+    fn pre(&self, b: &DagBinder<'_>, nodes: &mut Vec<Node>, l: usize) -> Result<[usize; 4]> {
+        let layout = self.layout;
+        let ls = &layout.layers[l];
+        let (inp, _, _) = layout.layer_io(l);
+        let lanes = layout.lanes;
+        let nrm_a_in = layout.fp8.map_or(layout.nrm_a, |f| f.nrm_a);
+        let n_norm = if let (Some(fs), Some(sc)) = (self.fp8_slots, ls.scale) {
+            push(nodes, self.tpc(b, fs[0], &[inp, ls.in_norm, sc, nrm_a_in])?, vec![])
+        } else {
+            push(nodes, self.tpc(b, self.slots[1], &[inp, ls.in_norm, layout.nrm_a])?, vec![])
+        };
+        let fp8 = self.fp8();
+        let n_q = push(nodes, dense_nk_op(fp8, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.q_proj, layout.q_buf)?, vec![n_norm]);
+        let n_kv = push(nodes, dense_nk_op(fp8, lanes, HIDDEN, 512, nrm_a_in, ls.kv_proj, layout.kv_buf)?, vec![n_norm]);
+        let n_gate = push(nodes, dense_nk_op(fp8, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.gate_proj, layout.gate_buf)?, vec![n_norm]);
+        Ok([n_norm, n_q, n_kv, n_gate])
+    }
+
+    /// After the gated attention rows (node `n_agate`): o_proj, post-attention norm, MLP and
+    /// post-MLP norm of layer `l`.
+    fn post(&self, b: &DagBinder<'_>, nodes: &mut Vec<Node>, l: usize, n_agate: usize) -> Result<()> {
+        let layout = self.layout;
+        let ls = &layout.layers[l];
+        let (inp, mid, out) = layout.layer_io(l);
+        let (lanes, fp8) = (layout.lanes, self.fp8());
+        let nrm_b_in = layout.fp8.map_or(layout.nrm_b, |f| f.nrm_b);
+        let ao_in = layout.fp8.map_or(layout.ao_flat, |f| f.ao_flat);
+        let act_in = layout.fp8.map_or(layout.mlp_act, |f| f.mlp_act);
+        let n_o = push(nodes, dense_nk_op(fp8, lanes, Q_DIM, HIDDEN, ao_in, ls.o_proj, layout.o_buf)?, vec![n_agate]);
+        let n_pa = push(nodes, self.tpc(b, self.slots[3], &[layout.o_buf, ls.post_attn_norm, inp, mid])?, vec![n_o]);
+        let n_ffn = if let (Some(fs), Some(sc)) = (self.fp8_slots, ls.scale) {
+            push(nodes, self.tpc(b, fs[1], &[mid, ls.pre_ff_norm, sc, nrm_b_in])?, vec![n_pa])
+        } else {
+            push(nodes, self.tpc(b, self.slots[1], &[mid, ls.pre_ff_norm, layout.nrm_b])?, vec![n_pa])
+        };
+        let n_mg = push(nodes, dense_nk_op(fp8, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_gate, layout.mlp_gate)?, vec![n_ffn]);
+        let n_mu = push(nodes, dense_nk_op(fp8, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_up, layout.mlp_up)?, vec![n_ffn]);
+        let n_swi = if let (Some(fs), Some(sc)) = (self.fp8_slots, ls.scale) {
+            push(nodes, self.tpc(b, fs[3], &[layout.mlp_gate, layout.mlp_up, sc, act_in])?, vec![n_mg, n_mu])
+        } else {
+            push(nodes, self.tpc(b, self.slots[9], &[layout.mlp_gate, layout.mlp_up, layout.mlp_act])?, vec![n_mg, n_mu])
+        };
+        let n_md = push(nodes, dense_nk_op(fp8, lanes, INTER, HIDDEN, act_in, ls.mlp_down, layout.mlp_down)?, vec![n_swi]);
+        push(nodes, self.tpc(b, self.slots[3], &[layout.mlp_down, ls.post_ff_norm, mid, out])?, vec![n_md]);
+        Ok(())
+    }
+
+    /// The whole program of a sliding-window layer, or of a full-attention layer whose lanes
+    /// hold at most `MAX_BF16_K` keys: one `Q K^T`, softmax and `P V` per lane and KV head.
+    fn whole(&self, b: &DagBinder<'_>, l: usize) -> Result<Vec<Node>> {
+        let layout = self.layout;
+        let ls = &layout.layers[l];
+        let lanes = layout.lanes;
+        let full = is_full_layer(l);
+        let (scores, probs, prep_slot, sm_slot, kv_len) = match (full, layout.full) {
+            (true, FullScratch::Single { scores, probs }) => (scores, probs, self.slots[5], self.slots[7], layout.max_ctx),
+            (false, _) => (layout.scores_swa, layout.probs_swa, self.slots[4], self.slots[6], SWA_RING),
+            (true, FullScratch::Paged(_)) => return Err("a paged layer has no single program".into()),
+        };
+        let mut nodes: Vec<Node> = Vec::with_capacity(16 + (lanes as usize) * 4);
+        let [_, n_q, n_kv, n_gate] = self.pre(b, &mut nodes, l)?;
+        let n_prep = push(&mut nodes, self.tpc(b, prep_slot, &[
+            layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
+            layout.q_grouped, ls.k_cache, ls.v_cache,
+        ])?, vec![n_q, n_kv]);
+
+        // Per-lane x per-KV-head MME Q@K^T (100% FP32 scores)
+        let q_unit = 16u64 * u64::from(HEAD_DIM) * 2;
+        let k_unit = u64::from(kv_len) * u64::from(HEAD_DIM) * 2;
+        let sc_unit = 16u64 * u64::from(kv_len) * 4;
+        let pr_unit = 16u64 * u64::from(kv_len) * 2;
+        let n_heads = u64::from(lanes) * u64::from(N_KV_HEADS);
+        // 2-wide MME pipeline (keeps both MME engines saturated while keeping node fan-in <= 3)
+        let mut qk_tail = [None::<usize>; 2];
+        for h_idx in 0..n_heads {
+            let q_h = layout.q_grouped.subspan(h_idx * q_unit, q_unit)?;
+            let k_h = ls.k_cache.subspan(h_idx * k_unit, k_unit)?;
+            let sc_h = scores.subspan(h_idx * sc_unit, sc_unit)?;
+            let g = Fp32Gemm::new(
+                16, HEAD_DIM, kv_len, BLayout::Nk,
+                bf(q_h, HEAD_DIM), bf(k_h, HEAD_DIM),
+                Fp32Matrix::new(sc_h.address(), sc_h.bytes(), kv_len),
+            )?;
+            let g = g.with_tall_rows().unwrap_or(g);
+            let dep = qk_tail[(h_idx & 1) as usize].unwrap_or(n_prep);
+            qk_tail[(h_idx & 1) as usize] = Some(push(&mut nodes, Operation::Fp32(g), vec![dep]));
+        }
+        let qk_deps: Vec<usize> = qk_tail.into_iter().flatten().collect();
+
+        // Single fused batched softmax across all B * 32 rows
+        let n_sm = push(&mut nodes, self.tpc(b, sm_slot, &[scores, layout.cursors, probs])?, qk_deps);
+
+        // Per-lane x per-KV-head MME P@V (2-wide pipeline)
+        let mut pv_tail = [None::<usize>; 2];
+        for h_idx in 0..n_heads {
+            let pr_h = probs.subspan(h_idx * pr_unit, pr_unit)?;
+            let v_h = ls.v_cache.subspan(h_idx * k_unit, k_unit)?;
+            let ao_h = layout.ao_grouped.subspan(h_idx * q_unit, q_unit)?;
+            let g = Gemm::bf16(
+                16, kv_len, HEAD_DIM,
+                bf(pr_h, kv_len), bf(v_h, HEAD_DIM), bf(ao_h, HEAD_DIM),
+            )?;
+            let dep = pv_tail[(h_idx & 1) as usize].unwrap_or(n_sm);
+            pv_tail[(h_idx & 1) as usize] = Some(push(&mut nodes, Operation::Gemm(g), vec![dep]));
+        }
+        let mut pv_deps: Vec<usize> = pv_tail.into_iter().flatten().collect();
+        pv_deps.push(n_gate);
+
+        let n_agate = if let (Some(fs), Some(sc)) = (self.fp8_slots, ls.scale) {
+            let ao_in = layout.fp8.map_or(layout.ao_flat, |f| f.ao_flat);
+            push(&mut nodes, self.tpc(b, fs[2], &[layout.ao_grouped, layout.gate_buf, sc, ao_in])?, pv_deps)
+        } else {
+            push(&mut nodes, self.tpc(b, self.slots[8], &[layout.ao_grouped, layout.gate_buf, layout.ao_flat])?, pv_deps)
+        };
+        self.post(b, &mut nodes, l, n_agate)?;
+        Ok(nodes)
+    }
+
+    /// Pre-attention program of a paged full layer: norm, projections and each lane's
+    /// paired-KV prep (`paged[0]`) into its own cache at its own cursor line.
+    fn paged_pre(&self, b: &DagBinder<'_>, l: usize, prep: usize) -> Result<Vec<Node>> {
+        let layout = self.layout;
+        let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
+        let mut nodes = Vec::with_capacity(4 + layout.lanes as usize);
+        let [_, n_q, n_kv, _] = self.pre(b, &mut nodes, l)?;
+        let q_lane = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * u64::from(N_KV_HEADS) * 2;
+        for lane in 0..layout.lanes {
+            let (k, v) = layout.lane_cache(l, lane)?;
+            let op = self.tpc(b, prep, &[
+                BatchLayout::column(layout.q_buf, lane, Q_DIM, 2)?,
+                BatchLayout::column(layout.kv_buf, lane, 2 * KV_DIM, 2)?,
+                pg.line(lane)?,
+                layout.rope_cos,
+                layout.rope_sin,
+                layout.q_grouped.subspan(u64::from(lane) * q_lane, q_lane)?,
+                k,
+                v,
+            ])?;
+            push(&mut nodes, op, vec![n_q, n_kv]);
+        }
+        Ok(nodes)
+    }
+
+    /// Chunk `chunk` of a paged full layer for lanes `l0..l0 + n`: every `(page, lane, KV head)`
+    /// unit through the shared `RowPipeline`, then one `combine_vp_acc` fold into the running output.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_chunk(
+        &self,
+        b: &DagBinder<'_>,
+        rk: &RowPageKernels<'_>,
+        slots: &RowSlots,
+        l: usize,
+        chunk: u32,
+        (l0, n): (u32, u32),
+    ) -> Result<Vec<Node>> {
+        let layout = self.layout;
+        let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
+        let q_head = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
+        let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
+        let mut nodes = Vec::with_capacity(3 * (LANE_UNITS * u64::from(n)) as usize + 1);
+        for page in 0..PF_PAGES as u32 {
+            for lane in l0..l0 + n {
+                for head in 0..N_KV_HEADS {
+                    let (partial, stats) = pg.unit(l0, n, page, lane, head)?;
+                    pipe.unit(b, &mut nodes, &RowUnit {
+                        queries: layout.q_grouped.subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
+                        keys: layout.k_page(l, lane, chunk, head, page)?,
+                        key_rows: PF_PAGE,
+                        values_pair: layout.v_page(l, lane, chunk, page)?,
+                        partial,
+                        stats,
+                        mask: RowMask::Causal {
+                            cursor: pg.line(lane)?,
+                            block_t: 1,
+                            coff: 0,
+                            pbase: chunk * KV_CHUNK + page * PF_PAGE,
+                        },
+                    }, None, None)?;
+                }
+            }
+        }
+        pipe.finish(&mut nodes);
+        let [part, stats, acc, stats_acc] = pg.group(l0, n)?;
+        nodes.push(Node {
+            op: row_pipe::combine_vp_acc(
+                b, rk, ROWS_Q, N_KV_HEADS * n, PF_PAGES as u32, chunk == 0, part, stats, acc, stats_acc,
+            )?,
+            after: vec![],
+        });
+        let what = format!("mg batch layer {l} chunk {chunk} lanes {l0}..{}", l0 + n);
+        direct_trace::edges(b, nodes, &slots.reuse(), &[], &what)
+    }
+
+    /// From the chunk fold on: normalise every lane's output, gate each lane (`paged[1]`), then
+    /// o_proj, norms and MLP as in [`Self::post`].
+    fn paged_post(&self, b: &DagBinder<'_>, rk: &RowPageKernels<'_>, l: usize, gate: usize) -> Result<Vec<Node>> {
+        let layout = self.layout;
+        let ls = &layout.layers[l];
+        let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
+        let mut nodes = Vec::with_capacity(12 + layout.lanes as usize);
+        let mut prev = push(&mut nodes, row_pipe::combine_finish(
+            b, rk, ROWS_Q, N_KV_HEADS * layout.lanes, pg.ao_acc, pg.stats_acc, pg.out,
+        )?, vec![]);
+        for lane in 0..layout.lanes {
+            let gate_col = BatchLayout::column(layout.gate_buf, lane, Q_DIM, 2)?;
+            let views = match (layout.fp8, ls.scale) {
+                (Some(f), Some(sc)) => vec![pg.lane_out(lane)?, gate_col, sc, BatchLayout::column(f.ao_flat, lane, Q_DIM, 1)?],
+                (None, None) => vec![pg.lane_out(lane)?, gate_col, BatchLayout::column(layout.ao_flat, lane, Q_DIM, 2)?],
+                _ => return Err("batch precision and scale layout disagree".into()),
+            };
+            prev = push(&mut nodes, self.tpc(b, gate, &views)?, vec![prev]);
+        }
+        self.post(b, &mut nodes, l, prev)?;
+        Ok(nodes)
+    }
+}
+
+/// SRAM ping-pong slots of the shared paged pipeline: two `[4096, 16]` BF16 score and two
+/// weight slots.
+struct RowSlots {
+    scores: [Span; 2],
+    probs: [Span; 2],
+}
+
+impl RowSlots {
+    // TODO(rusty-bends-overhaul): the four slots are disjoint and inside the SRAM buffer.
+    fn carve(sram: Span) -> Result<Self> {
+        let slot = u64::from(PF_PAGE) * u64::from(ROWS_Q) * 2;
+        let at = |i: u64| sram.subspan(i * slot, slot);
+        Ok(Self { scores: [at(0)?, at(1)?], probs: [at(2)?, at(3)?] })
+    }
+
+    fn reuse(&self) -> Vec<Span> {
+        vec![self.scores[0], self.scores[1], self.probs[0], self.probs[1]]
+    }
 }
 
 impl BatchEngine {
@@ -616,6 +1123,7 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
         parent: Option<u32>,
     ) -> Result<Self> {
+        let attn = lane_context(lanes, u64::from(max_ctx))?;
         let spec: ModelSpec = crate::engine::model_spec(model_dir)?;
         let eos_ids: Vec<u32> = spec.eos_token_ids.iter().filter_map(|&v| u32::try_from(v).ok()).collect();
         let h6_bytes = load_h6(h6_path)?;
@@ -638,6 +1146,16 @@ impl BatchEngine {
         } else {
             None
         };
+        let (paged_slots, row_texts) = match attn {
+            LaneAttn::Paged { chunks } => {
+                let [prep, gate] = paged_programs(max_ctx, chunks, fp8_mode);
+                (
+                    Some([texts.load(prep, kernels_dir)?, texts.load(gate, kernels_dir)?]),
+                    Some(RowPageTexts::load(kernels_dir)?),
+                )
+            }
+            LaneAttn::Single => (None, None),
+        };
 
         let req_hbm = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, fp8_mode)?;
         let (report, _) = plan_report_batch_mode(lanes, max_ctx, fp8_mode)?;
@@ -652,146 +1170,80 @@ impl BatchEngine {
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let layout = BatchLayout::build_mode(hbm.address(), hbm.bytes(), lanes, max_ctx, fp8_mode)?;
         eprintln!(
-            "[mg-batch] layout ready: precision={} lanes={} max_ctx={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, scratch={:.1} MiB)",
+            "[mg-batch] layout ready: precision={} lanes={} max_ctx={} attention={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, scratch={:.1} MiB)",
             if fp8_mode { "fp8" } else { "bf16" },
             lanes,
             max_ctx,
+            match attn {
+                LaneAttn::Single => "single".to_owned(),
+                LaneAttn::Paged { chunks } => format!("paged({chunks} chunks of {KV_CHUNK})"),
+            },
             layout.total_bytes as f64 / (1u64 << 30) as f64,
             layout.weight_bytes as f64 / (1u64 << 30) as f64,
             layout.kv_bytes as f64 / (1u64 << 30) as f64,
             layout.scratch_bytes as f64 / (1u64 << 20) as f64,
         );
+        // Paged pages are read whole: unwritten keys past a cursor are masked, but their values
+        // still meet a zero weight, so they must hold finite bytes (`0 * NaN`). The zero tile's
+        // SRAM then holds the pipeline's score and weight slots.
+        let row_slots = match attn {
+            LaneAttn::Paged { .. } => {
+                let sram = session.alloc_sram_aligned(ZERO_TILE, CACHE_LINE)?;
+                let full = layout.layers.iter().enumerate().filter(|(l, _)| is_full_layer(*l));
+                zero_spans(&mut session, sram, full.flat_map(|(_, ls)| [ls.k_cache, ls.v_cache]))?;
+                Some(RowSlots::carve(sram.span())?)
+            }
+            LaneAttn::Single => None,
+        };
 
         texts.pack_windows(&[])?;
         let bound = texts.stage_packed(&mut session)?;
+        let row_kernels = match &row_texts {
+            Some(t) => Some(t.stage(&mut session)?),
+            None => None,
+        };
 
         let embed_dag = session.prepare(|b| {
             let args = checked_args(texts.programs[slots[0]], &[layout.embed_tokens, layout.tok_ids, layout.res[0]])?;
             Ok(vec![Node { op: Operation::Tpc(bound.launch(b, slots[0], &args)?), after: vec![] }])
         })?;
 
+        let build = Build { texts: &texts, bound: &bound, slots, fp8_slots, layout: &layout };
         let mut layer_dags = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
-            let ls = &layout.layers[l];
-            let (inp, mid, out) = layout.layer_io(l);
-            let full = is_full_layer(l);
-            let kv_len = if full { max_ctx } else { SWA_RING };
-            let (scores, probs, prep_slot, sm_slot) = if full {
-                (layout.scores_full, layout.probs_full, slots[5], slots[7])
-            } else {
-                (layout.scores_swa, layout.probs_swa, slots[4], slots[6])
+            let paged = match (is_full_layer(l), paged_slots, &row_kernels, &row_slots, layout.attn) {
+                (true, Some(ps), Some(rk), Some(rs), LaneAttn::Paged { chunks }) => Some((ps, rk, rs, chunks)),
+                _ => None,
             };
-            let dag = session.prepare_tiled_windows_reusing(&[], |b| {
-                let mut nodes: Vec<Node> = Vec::with_capacity(16 + (lanes as usize) * 4);
-                let mut push = |op: Operation, after: Vec<usize>| -> usize {
-                    let id = nodes.len();
-                    nodes.push(Node { op, after });
-                    id
-                };
-                let nrm_a_in = layout.fp8.map_or(layout.nrm_a, |f| f.nrm_a);
-                let nrm_b_in = layout.fp8.map_or(layout.nrm_b, |f| f.nrm_b);
-                let ao_in = layout.fp8.map_or(layout.ao_flat, |f| f.ao_flat);
-                let act_in = layout.fp8.map_or(layout.mlp_act, |f| f.mlp_act);
-
-                let n_norm = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
-                    let args = checked_args(texts.programs[fs[0]], &[inp, ls.in_norm, sc, nrm_a_in])?;
-                    push(Operation::Tpc(bound.launch(b, fs[0], &args)?), vec![])
-                } else {
-                    let args = checked_args(texts.programs[slots[1]], &[inp, ls.in_norm, layout.nrm_a])?;
-                    push(Operation::Tpc(bound.launch(b, slots[1], &args)?), vec![])
-                };
-                let n_q = push(dense_nk_op(fp8_mode, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.q_proj, layout.q_buf)?, vec![n_norm]);
-                let n_kv = push(dense_nk_op(fp8_mode, lanes, HIDDEN, 512, nrm_a_in, ls.kv_proj, layout.kv_buf)?, vec![n_norm]);
-                let n_gate = push(dense_nk_op(fp8_mode, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.gate_proj, layout.gate_buf)?, vec![n_norm]);
-                let n_prep = {
-                    let args = checked_args(texts.programs[prep_slot], &[
-                        layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
-                        layout.q_grouped, ls.k_cache, ls.v_cache,
-                    ])?;
-                    push(Operation::Tpc(bound.launch(b, prep_slot, &args)?), vec![n_q, n_kv])
-                };
-
-                // Per-lane x per-KV-head MME Q@K^T (100% FP32 scores)
-                let q_unit = 16u64 * u64::from(HEAD_DIM) * 2;
-                let k_unit = u64::from(kv_len) * u64::from(HEAD_DIM) * 2;
-                let sc_unit = 16u64 * u64::from(kv_len) * 4;
-                let pr_unit = 16u64 * u64::from(kv_len) * 2;
-                let n_heads = u64::from(lanes) * u64::from(N_KV_HEADS);
-                // 2-wide MME pipeline (keeps both MME engines saturated while keeping node fan-in <= 3)
-                let mut qk_tail = [None::<usize>; 2];
-                for h_idx in 0..n_heads {
-                    let q_h = layout.q_grouped.subspan(h_idx * q_unit, q_unit)?;
-                    let k_h = ls.k_cache.subspan(h_idx * k_unit, k_unit)?;
-                    let sc_h = scores.subspan(h_idx * sc_unit, sc_unit)?;
-                    let g = Fp32Gemm::new(
-                        16, HEAD_DIM, kv_len, BLayout::Nk,
-                        bf(q_h, HEAD_DIM), bf(k_h, HEAD_DIM),
-                        Fp32Matrix::new(sc_h.address(), sc_h.bytes(), kv_len),
-                    )?;
-                    let g = g.with_tall_rows().unwrap_or(g);
-                    let dep = qk_tail[(h_idx & 1) as usize].unwrap_or(n_prep);
-                    qk_tail[(h_idx & 1) as usize] = Some(push(Operation::Fp32(g), vec![dep]));
+            let dags = match paged {
+                None => LayerDags::Whole(
+                    session
+                        .prepare_tiled_windows_reusing(&[], |b| build.whole(b, l))
+                        .map_err(|e| format!("batch layer {l} prep: {e}"))?,
+                ),
+                Some(([prep, gate], rk, rs, chunks)) => {
+                    let pre = session
+                        .prepare_tiled_windows_reusing(&[], |b| build.paged_pre(b, l, prep))
+                        .map_err(|e| format!("batch layer {l} pre-attention prep: {e}"))?;
+                    let mut per_chunk = Vec::with_capacity(chunks as usize);
+                    for c in 0..chunks {
+                        let mut groups = Vec::new();
+                        for group in lane_groups(lanes) {
+                            groups.push(
+                                session
+                                    .prepare_tiled_windows_reusing(&rs.reuse(), |b| build.paged_chunk(b, rk, rs, l, c, group))
+                                    .map_err(|e| format!("batch layer {l} chunk {c} prep: {e}"))?,
+                            );
+                        }
+                        per_chunk.push(groups);
+                    }
+                    let post = session
+                        .prepare_tiled_windows_reusing(&[], |b| build.paged_post(b, rk, l, gate))
+                        .map_err(|e| format!("batch layer {l} post-attention prep: {e}"))?;
+                    LayerDags::Paged { pre, chunks: per_chunk, post }
                 }
-                let qk_deps: Vec<usize> = qk_tail.into_iter().flatten().collect();
-
-                // Single fused batched softmax across all B * 32 rows
-                let n_sm = {
-                    let args = checked_args(texts.programs[sm_slot], &[scores, layout.cursors, probs])?;
-                    push(Operation::Tpc(bound.launch(b, sm_slot, &args)?), qk_deps)
-                };
-
-                // Per-lane x per-KV-head MME P@V (2-wide pipeline)
-                let mut pv_tail = [None::<usize>; 2];
-                for h_idx in 0..n_heads {
-                    let pr_h = probs.subspan(h_idx * pr_unit, pr_unit)?;
-                    let v_h = ls.v_cache.subspan(h_idx * k_unit, k_unit)?;
-                    let ao_h = layout.ao_grouped.subspan(h_idx * q_unit, q_unit)?;
-                    let g = Gemm::bf16(
-                        16, kv_len, HEAD_DIM,
-                        bf(pr_h, kv_len), bf(v_h, HEAD_DIM), bf(ao_h, HEAD_DIM),
-                    )?;
-                    let dep = pv_tail[(h_idx & 1) as usize].unwrap_or(n_sm);
-                    pv_tail[(h_idx & 1) as usize] = Some(push(Operation::Gemm(g), vec![dep]));
-                }
-                let mut pv_deps: Vec<usize> = pv_tail.into_iter().flatten().collect();
-                pv_deps.push(n_gate);
-
-                let n_agate = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
-                    let args = checked_args(texts.programs[fs[2]], &[layout.ao_grouped, layout.gate_buf, sc, ao_in])?;
-                    push(Operation::Tpc(bound.launch(b, fs[2], &args)?), pv_deps)
-                } else {
-                    let args = checked_args(texts.programs[slots[8]], &[layout.ao_grouped, layout.gate_buf, layout.ao_flat])?;
-                    push(Operation::Tpc(bound.launch(b, slots[8], &args)?), pv_deps)
-                };
-                let n_o = push(dense_nk_op(fp8_mode, lanes, Q_DIM, HIDDEN, ao_in, ls.o_proj, layout.o_buf)?, vec![n_agate]);
-                let n_pa = {
-                    let args = checked_args(texts.programs[slots[3]], &[layout.o_buf, ls.post_attn_norm, inp, mid])?;
-                    push(Operation::Tpc(bound.launch(b, slots[3], &args)?), vec![n_o])
-                };
-                let n_ffn = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
-                    let args = checked_args(texts.programs[fs[1]], &[mid, ls.pre_ff_norm, sc, nrm_b_in])?;
-                    push(Operation::Tpc(bound.launch(b, fs[1], &args)?), vec![n_pa])
-                } else {
-                    let args = checked_args(texts.programs[slots[1]], &[mid, ls.pre_ff_norm, layout.nrm_b])?;
-                    push(Operation::Tpc(bound.launch(b, slots[1], &args)?), vec![n_pa])
-                };
-                let n_mg = push(dense_nk_op(fp8_mode, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_gate, layout.mlp_gate)?, vec![n_ffn]);
-                let n_mu = push(dense_nk_op(fp8_mode, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_up, layout.mlp_up)?, vec![n_ffn]);
-                let n_swi = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
-                    let args = checked_args(texts.programs[fs[3]], &[layout.mlp_gate, layout.mlp_up, sc, act_in])?;
-                    push(Operation::Tpc(bound.launch(b, fs[3], &args)?), vec![n_mg, n_mu])
-                } else {
-                    let args = checked_args(texts.programs[slots[9]], &[layout.mlp_gate, layout.mlp_up, layout.mlp_act])?;
-                    push(Operation::Tpc(bound.launch(b, slots[9], &args)?), vec![n_mg, n_mu])
-                };
-                let n_md = push(dense_nk_op(fp8_mode, lanes, INTER, HIDDEN, act_in, ls.mlp_down, layout.mlp_down)?, vec![n_swi]);
-                let _n_pff = {
-                    let args = checked_args(texts.programs[slots[3]], &[layout.mlp_down, ls.post_ff_norm, mid, out])?;
-                    push(Operation::Tpc(bound.launch(b, slots[3], &args)?), vec![n_md])
-                };
-                Ok(nodes)
-            }).map_err(|e| format!("batch layer {l} prep: {e}"))?;
-            layer_dags.push(dag);
+            };
+            layer_dags.push(dags);
         }
 
         let readout_dag = session.prepare_tiled_windows_reusing(&[], |b| {
@@ -859,7 +1311,10 @@ impl BatchEngine {
                 (None, None) => None,
                 _ => return Err("batch precision and scale layout disagree".into()),
             };
-            super::runtime::upload_layer(&mut session, hbm, base, &store, l, &lp, ls, scales, false)?;
+            // A paged layer stores V in the single-lane paired order, whose F32 gate reads the
+            // even and odd channels of each head as two halves.
+            let paired = layout.paged().is_some() && is_full_layer(l);
+            super::runtime::upload_layer(&mut session, hbm, base, &store, l, &lp, ls, scales, paired)?;
             for span in [ls.in_norm, ls.post_attn_norm, ls.pre_ff_norm, ls.post_ff_norm,
                          ls.q_proj, ls.kv_proj, ls.gate_proj, ls.o_proj, ls.mlp_gate, ls.mlp_up, ls.mlp_down] {
                 uploaded.completed(span.bytes() as usize);
@@ -892,11 +1347,32 @@ impl BatchEngine {
             id_bytes[i * 4..(i + 1) * 4].copy_from_slice(&(tok_ids[i] as i32).to_le_bytes());
             cur_bytes[i * 4..(i + 1) * 4].copy_from_slice(&cursors[i].to_le_bytes());
         }
+        let chunks = match self.layout.paged() {
+            Some(pg) => Some((step_chunks(cursors, self.layout.max_ctx, pg.chunks)?, pg.lane_lines)),
+            None => None,
+        };
         self.session.upload_range(self.hbm, self.layout.offset(self.layout.tok_ids), &id_bytes)?;
         self.session.upload_range(self.hbm, self.layout.offset(self.layout.cursors), &cur_bytes)?;
+        if let Some((_, lines)) = chunks {
+            self.session.upload_range(self.hbm, self.layout.offset(lines), &lane_lines(cursors))?;
+        }
         self.session.run_streamed(&self.embed_dag)?;
-        for dag in &self.layer_dags {
-            self.session.run_streamed(dag)?;
+        for dags in &self.layer_dags {
+            match dags {
+                LayerDags::Whole(dag) => {
+                    self.session.run_streamed(dag)?;
+                }
+                LayerDags::Paged { pre, chunks: programs, post } => {
+                    let run = chunks.map_or(0, |(n, _)| n) as usize;
+                    self.session.run_streamed(pre)?;
+                    for group in &programs[..run] {
+                        for dag in group {
+                            self.session.run_streamed(dag)?;
+                        }
+                    }
+                    self.session.run_streamed(post)?;
+                }
+            }
         }
         if need_logits {
             self.session.run_streamed(&self.readout_dag)?;
@@ -940,7 +1416,16 @@ impl BatchEngine {
     pub fn close(mut self) -> Result<()> {
         let _ = self.session.release(self.embed_dag);
         for d in self.layer_dags.drain(..) {
-            let _ = self.session.release(d);
+            match d {
+                LayerDags::Whole(d) => {
+                    let _ = self.session.release(d);
+                }
+                LayerDags::Paged { pre, chunks, post } => {
+                    for d in std::iter::once(pre).chain(chunks.into_iter().flatten()).chain([post]) {
+                        let _ = self.session.release(d);
+                    }
+                }
+            }
         }
         let _ = self.session.release(self.readout_dag);
         self.session.close()?;
@@ -990,8 +1475,15 @@ pub(crate) fn plan_report_batch_mode(
         },
         layout.weight_bytes,
     );
-    mem_report.add(crate::verified::HbmCat::CatKv, "kv-batch", "batched kv caches", layout.kv_bytes);
-    mem_report.add(crate::verified::HbmCat::CatScratch, "direct-batch-scratch", "batched activations", layout.scratch_bytes);
+    let (kv_what, scratch_what) = match layout.attn {
+        LaneAttn::Single => ("batched kv caches", "batched activations"),
+        LaneAttn::Paged { .. } => (
+            "batched kv caches (full layers paged in 16,384-key chunks per lane)",
+            "batched activations and paged attention partials",
+        ),
+    };
+    mem_report.add(crate::verified::HbmCat::CatKv, "kv-batch", kv_what, layout.kv_bytes);
+    mem_report.add(crate::verified::HbmCat::CatScratch, "direct-batch-scratch", scratch_what, layout.scratch_bytes);
     let accounted = mem_report.total_bytes();
     if layout.total_bytes > accounted {
         mem_report.add(crate::verified::HbmCat::CatOther, "layout", "alignment pad", layout.total_bytes - accounted);
@@ -1746,7 +2238,10 @@ mod tests {
                     dense_nk_op(true, lanes, HIDDEN, Q_DIM, f8.nrm_a, ls.gate_proj, layout.gate_buf).unwrap();
 
                     let (scores, probs, prep, sm) = if is_full_layer(l) {
-                        (layout.scores_full, layout.probs_full, progs[5], progs[7])
+                        let FullScratch::Single { scores, probs } = layout.full else {
+                            panic!("{lanes} lanes x {max_ctx} must use the single-shot programs");
+                        };
+                        (scores, probs, progs[5], progs[7])
                     } else {
                         (layout.scores_swa, layout.probs_swa, progs[4], progs[6])
                     };
@@ -1772,6 +2267,211 @@ mod tests {
                 assert!(checked_args(fp8_progs[0], &[layout.res[0], layout.layers[0].in_norm, layout.layers[0].scale.unwrap(), layout.res[0]]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn lane_context_keeps_short_lanes_single_and_pages_long_ones() {
+        use LaneAttn::*;
+        for (lanes, ctx, want) in [
+            (2, 512, Some(Single)),
+            (64, 8192, Some(Single)),
+            (2, 8704, Some(Paged { chunks: 1 })),
+            (4, 32_768, Some(Paged { chunks: 2 })),
+            (2, 131_072, Some(Paged { chunks: 8 })),
+            (64, 16_384, Some(Paged { chunks: 1 })),
+            (4, 262_144, Some(Paged { chunks: 16 })),
+            (1, 1_048_576, Some(Paged { chunks: 64 })),
+            (2, 524_288, Some(Paged { chunks: 32 })),
+            (2, 524_800, None),
+            (4, 1_048_576, None),
+            (2, 1_049_088, None),
+            (2, 8193, None),
+            (2, 0, None),
+            (0, 4096, None),
+            (65, 4096, None),
+        ] {
+            assert_eq!(lane_context(lanes, ctx).ok(), want, "{lanes} x {ctx}");
+        }
+        let e = lane_context(4, 1_048_576).unwrap_err();
+        assert!(e.contains("4 x 64 = 256 chunks"), "{e}");
+    }
+
+    #[test]
+    fn paged_layouts_fit_and_size_their_caches_by_chunk() {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        for (lanes, ctx) in [(4u32, 32_768u32), (2, 131_072), (2, 8704), (16, 65_536)] {
+            let LaneAttn::Paged { chunks } = lane_context(lanes, u64::from(ctx)).unwrap() else { panic!() };
+            for fp8 in [false, true] {
+                let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, fp8).unwrap();
+                let (report, total) = plan_report_batch_mode(lanes, ctx, fp8).unwrap();
+                assert_eq!(total, serving_bytes_batch_mode(lanes, ctx, fp8).unwrap());
+                assert!(report.matches_plan(total));
+                assert!(total < 90 * (1u64 << 30), "{lanes} x {ctx} fp8={fp8}: {:.2} GiB", gib(total));
+                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, fp8).unwrap();
+                // 13 full layers: K and paired V of whole chunks; 39 rings: K and V of SWA_RING keys.
+                let keys = u64::from(chunks) * u64::from(KV_CHUNK);
+                let per_key = 2 * u64::from(N_KV_HEADS) * u64::from(HEAD_DIM) * 2;
+                let want = u64::from(lanes) * per_key * (13 * keys + 39 * u64::from(SWA_RING));
+                assert_eq!(layout.kv_bytes, want);
+                assert!(layout.paged().is_some());
+            }
+        }
+        // The single-shot layouts keep their scratch (and size) of earlier releases.
+        let l = BatchLayout::build_mode(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false).unwrap();
+        assert!(matches!(l.full, FullScratch::Single { .. }));
+    }
+
+    #[test]
+    fn paged_spans_partition_caches_and_scratch() {
+        let (lanes, ctx) = (6u32, 40_960u32);
+        let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, false).unwrap();
+        let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, false).unwrap();
+        let pg = *layout.paged().unwrap();
+        assert_eq!(pg.chunks, 3);
+        let disjoint = |spans: &[Span]| {
+            for (i, a) in spans.iter().enumerate() {
+                assert!(spans[..i].iter().all(|b| !a.overlaps(*b)), "span {i} overlaps");
+            }
+        };
+        let inside = |outer: Span, s: Span| {
+            assert!(s.address() >= outer.address() && s.address() + s.bytes() <= outer.address() + outer.bytes());
+        };
+        // K and V pages of every (lane, chunk, head, page) are disjoint and fill the lane caches.
+        let l = 3;
+        let (mut ks, mut vs) = (Vec::new(), Vec::new());
+        for lane in 0..lanes {
+            let (k, v) = layout.lane_cache(l, lane).unwrap();
+            for c in 0..pg.chunks {
+                for page in 0..PF_PAGES as u32 {
+                    let vp = layout.v_page(l, lane, c, page).unwrap();
+                    inside(v, vp);
+                    vs.push(vp);
+                    for head in 0..N_KV_HEADS {
+                        let kp = layout.k_page(l, lane, c, head, page).unwrap();
+                        inside(k, kp);
+                        ks.push(kp);
+                    }
+                }
+            }
+        }
+        disjoint(&ks);
+        disjoint(&vs);
+        let total = |v: &[Span]| v.iter().map(|s| s.bytes()).sum::<u64>();
+        assert_eq!(total(&ks), layout.layers[l].k_cache.bytes());
+        assert_eq!(total(&vs), layout.layers[l].v_cache.bytes());
+        assert!(layout.k_page(l, 0, pg.chunks, 0, 0).is_err() && layout.v_page(l, lanes - 1, pg.chunks, 0).is_err());
+        // Units of a chunk program lie in its group views; groups are disjoint and cover the scratch.
+        let groups: Vec<_> = lane_groups(lanes).collect();
+        assert_eq!(groups, vec![(0, 4), (4, 2)]);
+        let (mut parts, mut stats, mut views) = (Vec::new(), Vec::new(), Vec::new());
+        for &(l0, n) in &groups {
+            let [gp, gs, acc, sacc] = pg.group(l0, n).unwrap();
+            assert_eq!(gp.bytes(), u64::from(n) * LANE_UNITS * PART_UNIT);
+            assert_eq!(acc.bytes(), u64::from(2 * n) * OUT_GROUP);
+            views.extend([gp, gs, acc, sacc]);
+            for page in 0..PF_PAGES as u32 {
+                for lane in l0..l0 + n {
+                    for head in 0..N_KV_HEADS {
+                        let (p, s) = pg.unit(l0, n, page, lane, head).unwrap();
+                        inside(gp, p);
+                        inside(gs, s);
+                        parts.push(p);
+                        stats.push(s);
+                    }
+                }
+            }
+            assert!(pg.unit(l0, n, 0, l0 + n, 0).is_err());
+        }
+        disjoint(&parts);
+        disjoint(&stats);
+        disjoint(&views);
+        assert_eq!(total(&parts), pg.part.bytes());
+        assert_eq!(total(&stats), pg.stats.bytes());
+        // Lane lines and outputs are one cache line / one [128, 16, 2] block per lane.
+        let lines: Vec<_> = (0..lanes).map(|b| pg.line(b).unwrap()).collect();
+        assert!(lines.iter().all(|s| s.address().is_multiple_of(CACHE_LINE) && s.bytes() == 4));
+        disjoint(&lines);
+        let outs: Vec<_> = (0..lanes).map(|b| pg.lane_out(b).unwrap()).collect();
+        disjoint(&outs);
+        assert_eq!(total(&outs), pg.out.bytes());
+    }
+
+    #[test]
+    fn step_lines_and_chunks_follow_the_farthest_active_lane() {
+        let lines = lane_lines(&[5, -1, 16_384]);
+        assert_eq!(lines.len(), 3 * CACHE_LINE as usize);
+        let word = |b: usize| i32::from_le_bytes(lines[b * 128..b * 128 + 4].try_into().unwrap());
+        assert_eq!((word(0), word(1), word(2)), (5, 0, 16_384));
+        assert!(lines.iter().enumerate().all(|(i, &v)| i % 128 < 4 || v == 0));
+        assert_eq!(step_chunks(&[5, -1, 16_383], 32_768, 2).unwrap(), 1);
+        assert_eq!(step_chunks(&[5, -1, 16_384], 32_768, 2).unwrap(), 2);
+        assert_eq!(step_chunks(&[-1, -1], 32_768, 2).unwrap(), 1);
+        assert_eq!(step_chunks(&[32_767], 32_768, 2).unwrap(), 2);
+        assert!(step_chunks(&[32_768], 32_768, 2).is_err());
+        assert!(step_chunks(&[-2], 32_768, 2).is_err());
+        // A context that is not a whole number of chunks still stays inside its last chunk.
+        assert_eq!(step_chunks(&[8703], 8704, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn paged_programs_take_every_lane_and_the_shared_unit_products_build() {
+        for (lanes, ctx) in [(4u32, 32_768u32), (2, 131_072), (5, 16_896)] {
+            for fp8 in [false, true] {
+                let LaneAttn::Paged { chunks } = lane_context(lanes, u64::from(ctx)).unwrap() else { panic!() };
+                let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, fp8).unwrap();
+                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, fp8).unwrap();
+                let pg = layout.paged().unwrap();
+                let [prep, gate] = paged_programs(ctx, chunks, fp8);
+                let q_lane = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * u64::from(N_KV_HEADS) * 2;
+                for l in [3usize, 51] {
+                    let ls = &layout.layers[l];
+                    for lane in 0..lanes {
+                        let (k, v) = layout.lane_cache(l, lane).unwrap();
+                        checked_args(prep, &[
+                            BatchLayout::column(layout.q_buf, lane, Q_DIM, 2).unwrap(),
+                            BatchLayout::column(layout.kv_buf, lane, 2 * KV_DIM, 2).unwrap(),
+                            pg.line(lane).unwrap(),
+                            layout.rope_cos,
+                            layout.rope_sin,
+                            layout.q_grouped.subspan(u64::from(lane) * q_lane, q_lane).unwrap(),
+                            k,
+                            v,
+                        ]).unwrap_or_else(|e| panic!("prep {lanes}x{ctx} lane {lane}: {e}"));
+                        let gate_col = BatchLayout::column(layout.gate_buf, lane, Q_DIM, 2).unwrap();
+                        let views = match layout.fp8 {
+                            Some(f) => vec![pg.lane_out(lane).unwrap(), gate_col, ls.scale.unwrap(), BatchLayout::column(f.ao_flat, lane, Q_DIM, 1).unwrap()],
+                            None => vec![pg.lane_out(lane).unwrap(), gate_col, BatchLayout::column(layout.ao_flat, lane, Q_DIM, 2).unwrap()],
+                        };
+                        checked_args(gate, &views).unwrap_or_else(|e| panic!("gate {lanes}x{ctx} fp8={fp8} lane {lane}: {e}"));
+                    }
+                }
+                // The sliding-window layers keep their single-shot programs on a paged layout.
+                let progs = batch_programs(lanes, ctx);
+                let ls = &layout.layers[0];
+                checked_args(progs[4], &[
+                    layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
+                    layout.q_grouped, ls.k_cache, ls.v_cache,
+                ]).unwrap();
+                checked_args(progs[6], &[layout.scores_swa, layout.cursors, layout.probs_swa]).unwrap();
+            }
+        }
+        // One unit's products, as row_pipe builds them: 16 rows x a 4,096-key page.
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 1 << 30).unwrap();
+        let mut take = |b: u64| ar.persistent(b, CACHE_LINE).unwrap();
+        let (q, k, sc, v, part) = (
+            take(16 * 128 * 2),
+            take(4096 * 128 * 2),
+            take(16 * 4096 * 2),
+            take(4096 * 256 * 2),
+            take(PART_UNIT),
+        );
+        Gemm::bf16_nk(16, HEAD_DIM, PF_PAGE, bf(q, HEAD_DIM), bf(k, HEAD_DIM), bf(sc, PF_PAGE)).unwrap();
+        Fp32Gemm::new(16, PF_PAGE, 256, BLayout::Kn, bf(sc, PF_PAGE), bf(v, 256),
+            Fp32Matrix::new(part.address(), part.bytes(), 256)).unwrap();
+        let slots = RowSlots::carve(take(ZERO_TILE)).unwrap();
+        let r = slots.reuse();
+        assert!(r.iter().enumerate().all(|(i, a)| r[..i].iter().all(|b| !a.overlaps(*b))));
+        assert!(r.iter().all(|s| s.bytes() == 16 * 4096 * 2));
     }
 
     #[test]
