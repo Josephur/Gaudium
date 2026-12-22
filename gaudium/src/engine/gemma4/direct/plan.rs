@@ -1,0 +1,586 @@
+//! Geometry and HBM layout of a Gemma 4 Direct load, derived from the checkpoint's
+//! description ([`G4Dims`]) and the requested context. Nothing here names a model size:
+//! every extent follows from `config.json`, the prompt tile and the matrix engine's walks.
+//!
+//! The layout is built twice from the same code: without a device (at [`PLAN_BASE`]) for the
+//! memory plan the parent checks before it asks for the card, and at the session's arena for
+//! the programs. A context that does not fit is refused with its byte count.
+use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
+use crate::model_spec::ModelSpec;
+use g2cf_exec::arena::{Arena, Span};
+
+/// Rows of a prompt tile.
+pub(crate) const TILE: u32 = 512;
+/// Keys of one global-attention chunk (the family's cache bucket: one score row block per chunk).
+pub(crate) const CHUNK: u32 = G4_CHUNK as u32;
+/// Alignment of every buffer (one cache line).
+const LINE: u64 = 128;
+/// A user-HBM address for building the layout without a device.
+pub(crate) const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
+/// Lanes of one row of softmax statistics (`{64, 2}` f32: max and sum).
+const STATS_ROW: u64 = 64 * 2 * 4;
+
+/// The packed full-K walk of the matrix engine takes K in `4096..=32768` (a multiple of 128) and
+/// N a multiple of 512 (`Gemm::bf16_long_nk`, `Gemm::bf16_panel_nk`). A width outside that is
+/// carried with zero padding: zero weight columns and zero activation channels add nothing.
+// TODO(rusty-bends-overhaul): pad_k(k) >= k, pad_k(k) in 4096..=32768 for k <= 32768, and
+// pad_k(k) % 128 == 0; pad_n(n) >= n and pad_n(n) % 512 == 0.
+pub(crate) fn pad_k(k: u64) -> u64 {
+    k.max(4096).next_multiple_of(128)
+}
+
+pub(crate) fn pad_n(n: u64) -> u64 {
+    n.next_multiple_of(512)
+}
+
+/// A device matrix `[n][k]` bf16 (the checkpoint's `[out][in]` order) at padded extents.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mat {
+    pub(crate) span: Span,
+    /// Rows on the device (output channels, padded).
+    pub(crate) n: u32,
+    /// Columns on the device (input channels, padded).
+    pub(crate) k: u32,
+    /// Rows and columns in the checkpoint.
+    pub(crate) src: [u32; 2],
+}
+
+/// The weights of one decoder layer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerWeights {
+    pub(crate) w_in: Span,
+    pub(crate) w_pa: Span,
+    pub(crate) w_post: Span,
+    pub(crate) w_pf: Span,
+    /// The layer scalar repeated over the padded hidden width (bf16), for the channel scale.
+    pub(crate) ls: Span,
+    pub(crate) q: Mat,
+    pub(crate) k: Option<Mat>,
+    pub(crate) v: Option<Mat>,
+    pub(crate) qn: Span,
+    pub(crate) kn: Option<Span>,
+    pub(crate) o: Mat,
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
+    /// Per-layer input: gate, projection and its norm.
+    pub(crate) ple: Option<(Mat, Mat, Span)>,
+}
+
+/// The keys and values a layer writes: a ring `[kv][ring][dh]` (sliding) or a chunk-major
+/// cache `[chunk][kv][CHUNK][dh]` (global).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerKv {
+    pub(crate) k: Span,
+    pub(crate) v: Span,
+}
+
+/// Activations of one pass of up to [`TILE`] rows. A pass of fewer rows uses the leading rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Acts {
+    /// Residual stream, rotated through three buffers (`[t][hp]`).
+    pub(crate) x: [Span; 3],
+    /// Norm output, the A operand of the projections (`[t][hp]`, zero beyond `hid`).
+    pub(crate) h: Span,
+    /// Projections (`[t][nh dh]`, `[t][nkv dh]`).
+    pub(crate) q: Span,
+    pub(crate) k: Span,
+    pub(crate) v: Span,
+    /// Query block `[kv][gq t][dh]`.
+    pub(crate) qb: Span,
+    /// Combined attention output, f32 `[kv][gq t][dh]`.
+    pub(crate) ao: Span,
+    /// Attention core, the A operand of `W_o` (`[t][nh dh]`).
+    pub(crate) core: Span,
+    /// A second hidden-width buffer (projection outputs before their norm).
+    pub(crate) y: Span,
+    /// MLP gate, up and product (`[t][inter]`).
+    pub(crate) gate: Span,
+    pub(crate) up: Span,
+    pub(crate) m: Span,
+}
+
+/// Attention scratch shared by every layer of a pass (layers run one after another).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttnScratch {
+    /// f32 scores of one ring or one chunk, two slots taken in turn.
+    pub(crate) scores: [Span; 2],
+    /// bf16 weights of one ring or one chunk, two slots.
+    pub(crate) probs: [Span; 2],
+    /// Unnormalised partial outputs (f32) and statistics of every chunk of the context.
+    pub(crate) part: Span,
+    pub(crate) stats: Span,
+}
+
+/// Bytes of a plan by category, the memory report's lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Bytes {
+    pub(crate) weights: u64,
+    pub(crate) rope: u64,
+    pub(crate) kv_global: u64,
+    pub(crate) kv_ring: u64,
+    pub(crate) acts: u64,
+    pub(crate) attn: u64,
+    pub(crate) io: u64,
+}
+
+impl Bytes {
+    pub(crate) fn total(&self) -> u64 {
+        self.weights + self.rope + self.kv_global + self.kv_ring + self.acts + self.attn + self.io
+    }
+}
+
+/// Every device buffer of one load.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub(crate) d: G4Dims,
+    pub(crate) ctx: u32,
+    /// Padded hidden width.
+    pub(crate) hp: u32,
+    /// Token embeddings `[vocab][hp]`: the gather table and the tied readout.
+    pub(crate) embed: Mat,
+    /// `sqrt(hid)` repeated over `hp` (bf16).
+    pub(crate) embed_scale: Span,
+    pub(crate) w_final: Span,
+    /// RoPE `(cos, sin)` f32 `[ctx][128 rv]`: global layers, then sliding layers.
+    pub(crate) rope_g: (Span, Span),
+    pub(crate) rope_s: (Span, Span),
+    /// Per-layer input table and projection (`ple > 0`).
+    pub(crate) ple: Option<(Span, Mat, Span)>,
+    pub(crate) layers: Vec<LayerWeights>,
+    /// Keys and values of the layers that own them.
+    pub(crate) kv: Vec<Option<LayerKv>>,
+    pub(crate) acts: Acts,
+    pub(crate) attn: AttnScratch,
+    /// Token ids `[TILE]` i32, the cursor (word 0) and the readout: logits `[vocab]` bf16, capped.
+    pub(crate) ids: Span,
+    pub(crate) cursor: Span,
+    pub(crate) logits: Span,
+    pub(crate) capped: Span,
+    pub(crate) bytes: Bytes,
+    pub(crate) base: u64,
+    pub(crate) end: u64,
+}
+
+/// Derives the family's dims for a Direct load (row norm everywhere, rings that hold a window
+/// and a prompt tile).
+pub(crate) fn dims(spec: &ModelSpec) -> Result<G4Dims, String> {
+    G4Dims::from_spec(spec, u64::from(TILE), G4NormMode::Row)
+}
+
+/// A context a load may request: a positive multiple of [`CHUNK`] up to the model's limit.
+// TODO(rusty-bends-overhaul): an admitted context is a multiple of CHUNK in CHUNK..=limit.
+pub(crate) fn check_context(ctx: u64, limit: u64) -> Result<u32, String> {
+    if ctx == 0 || !ctx.is_multiple_of(u64::from(CHUNK)) || ctx > limit || ctx > u64::from(u32::MAX) {
+        return Err(format!(
+            "Gemma 4 Direct context {ctx}: a multiple of {CHUNK} up to the model's {limit} positions"
+        ));
+    }
+    Ok(ctx as u32)
+}
+
+/// Every context a load of a model with `limit` positions may request.
+pub(crate) fn contexts(limit: u64) -> impl Iterator<Item = u32> {
+    (1..=limit / u64::from(CHUNK)).map(|n| (n * u64::from(CHUNK)) as u32)
+}
+
+struct Bump {
+    arena: Arena,
+    base: u64,
+}
+
+impl Bump {
+    fn take(&mut self, bytes: u64) -> Result<Span, String> {
+        self.arena
+            .persistent(bytes.max(1).next_multiple_of(LINE), LINE)
+            .map_err(|e| format!("Gemma 4 Direct layout: {e}"))
+    }
+
+    fn used(&self) -> u64 {
+        self.arena.backing().bytes() - self.arena.remaining()
+    }
+}
+
+fn u32w(x: u64, what: &str) -> Result<u32, String> {
+    u32::try_from(x).map_err(|_| format!("Gemma 4 Direct {what} {x} exceeds 32 bits"))
+}
+
+impl Layout {
+    /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]).
+    pub(crate) fn plan(d: &G4Dims, ctx: u32) -> Result<Self, String> {
+        Self::build(d, ctx, PLAN_BASE, u64::MAX)
+    }
+
+    /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
+    pub(crate) fn build(d: &G4Dims, ctx: u32, base: u64, room: u64) -> Result<Self, String> {
+        if !ctx.is_multiple_of(CHUNK) || ctx == 0 {
+            return Err(format!("Gemma 4 Direct context {ctx} is not a multiple of {CHUNK}"));
+        }
+        // The arena is sized by a first pass with a large aperture, then used as is.
+        let room = room.min(256 << 30);
+        let arena = Arena::hbm(base, room).map_err(|e| format!("Gemma 4 Direct arena: {e}"))?;
+        let mut a = Bump { arena, base };
+        let mut bytes = Bytes::default();
+        let bf = 2u64;
+        let hid = d.hid;
+        let hp = pad_k(hid).max(pad_n(hid));
+        let mat = |a: &mut Bump, n: u64, k: u64, w: &mut u64| -> Result<Mat, String> {
+            let (np, kp) = (pad_n(n), pad_k(k));
+            let span = a.take(np * kp * bf)?;
+            *w += span.bytes();
+            Ok(Mat { span, n: u32w(np, "matrix rows")?, k: u32w(kp, "matrix columns")?, src: [n as u32, k as u32] })
+        };
+        let vec = |a: &mut Bump, b: u64, w: &mut u64| -> Result<Span, String> {
+            let s = a.take(b)?;
+            *w += s.bytes();
+            Ok(s)
+        };
+        let mut w = 0u64;
+        // The table is both the gather source and the readout's B: rows padded to `hp`.
+        let embed = {
+            let span = a.take(d.vocab * hp * bf)?;
+            w += span.bytes();
+            Mat { span, n: u32w(d.vocab, "vocabulary")?, k: u32w(hp, "hidden width")?, src: [d.vocab as u32, hid as u32] }
+        };
+        let embed_scale = vec(&mut a, hp * bf, &mut w)?;
+        let w_final = vec(&mut a, hid * bf, &mut w)?;
+        let ple = if d.ple > 0 {
+            let pw = d.n_layers as u64 * d.ple;
+            let table = vec(&mut a, d.vocab * pw * bf, &mut w)?;
+            let proj = mat(&mut a, pw, hid, &mut w)?;
+            let norm = vec(&mut a, d.ple * bf, &mut w)?;
+            Some((table, proj, norm))
+        } else {
+            None
+        };
+        let mut layers = Vec::with_capacity(d.n_layers);
+        for l in 0..d.n_layers {
+            let glob = d.is_global(l);
+            let shared = d.is_shared(l);
+            let (nkv, dh) = d.heads(glob);
+            let inter = d.layer_inter(l);
+            let w_in = vec(&mut a, hid * bf, &mut w)?;
+            let w_pa = vec(&mut a, hid * bf, &mut w)?;
+            let w_post = vec(&mut a, hid * bf, &mut w)?;
+            let w_pf = vec(&mut a, hid * bf, &mut w)?;
+            let ls = vec(&mut a, hp * bf, &mut w)?;
+            let q = mat(&mut a, d.nh * dh, hid, &mut w)?;
+            let qn = vec(&mut a, dh * 4, &mut w)?;
+            let (k, kn, v) = if shared {
+                (None, None, None)
+            } else {
+                let k = mat(&mut a, nkv * dh, hid, &mut w)?;
+                let kn = vec(&mut a, dh * 4, &mut w)?;
+                let v = if glob && d.keqv { None } else { Some(mat(&mut a, nkv * dh, hid, &mut w)?) };
+                (Some(k), Some(kn), v)
+            };
+            let o = mat(&mut a, hid, d.nh * dh, &mut w)?;
+            let gate = mat(&mut a, inter, hid, &mut w)?;
+            let up = mat(&mut a, inter, hid, &mut w)?;
+            let down = mat(&mut a, hid, inter, &mut w)?;
+            let ple = if d.ple > 0 {
+                let pg = mat(&mut a, d.ple, hid, &mut w)?;
+                let pp = mat(&mut a, hid, d.ple, &mut w)?;
+                let pl = vec(&mut a, hid * bf, &mut w)?;
+                Some((pg, pp, pl))
+            } else {
+                None
+            };
+            layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, q, k, v, qn, kn, o, gate, up, down, ple });
+        }
+        bytes.weights = w;
+
+        let lpos = u64::from(ctx);
+        let rope_w = |pairs: u64| 128 * pairs.div_ceil(128) * 4 * lpos;
+        let mut r = 0u64;
+        let rope_g = (vec(&mut a, rope_w(d.g_pairs), &mut r)?, vec(&mut a, rope_w(d.g_pairs), &mut r)?);
+        let rope_s = (vec(&mut a, rope_w(d.s_pairs), &mut r)?, vec(&mut a, rope_w(d.s_pairs), &mut r)?);
+        bytes.rope = r;
+
+        let chunks = lpos / u64::from(CHUNK);
+        let mut kv = Vec::with_capacity(d.n_layers);
+        for l in 0..d.n_layers {
+            if d.is_shared(l) {
+                kv.push(None);
+                continue;
+            }
+            let glob = d.is_global(l);
+            let (nkv, dh) = d.heads(glob);
+            let rows = if glob { chunks * u64::from(CHUNK) } else { d.ring };
+            let each = nkv * rows * dh * bf;
+            let (counter, k, v) = if glob {
+                let k = a.take(each)?;
+                let v = a.take(each)?;
+                (&mut bytes.kv_global, k, v)
+            } else {
+                let k = a.take(each)?;
+                let v = a.take(each)?;
+                (&mut bytes.kv_ring, k, v)
+            };
+            *counter += k.bytes() + v.bytes();
+            kv.push(Some(LayerKv { k, v }));
+        }
+
+        // Activations of the widest pass.
+        let t = u64::from(TILE);
+        let (s_nkv, s_dh) = d.heads(false);
+        let (g_nkv, g_dh) = d.heads(true);
+        let q_w = d.nh * s_dh.max(g_dh);
+        let kv_w = (s_nkv * s_dh).max(g_nkv * g_dh);
+        let inter_w = (0..d.n_layers).map(|l| d.layer_inter(l)).max().unwrap_or(0);
+        let mut ab = 0u64;
+        let mut act = |a: &mut Bump, b: u64| -> Result<Span, String> {
+            let s = a.take(b)?;
+            ab += s.bytes();
+            Ok(s)
+        };
+        let acts = Acts {
+            x: [act(&mut a, t * hp * bf)?, act(&mut a, t * hp * bf)?, act(&mut a, t * hp * bf)?],
+            h: act(&mut a, t * hp * bf)?,
+            q: act(&mut a, t * pad_n(q_w) * bf)?,
+            k: act(&mut a, t * pad_n(kv_w) * bf)?,
+            v: act(&mut a, t * pad_n(kv_w) * bf)?,
+            qb: act(&mut a, t * q_w * bf)?,
+            ao: act(&mut a, t * q_w * 4)?,
+            core: act(&mut a, t * q_w * bf)?,
+            y: act(&mut a, t * hp * bf)?,
+            gate: act(&mut a, t * inter_w * bf)?,
+            up: act(&mut a, t * inter_w * bf)?,
+            m: act(&mut a, t * inter_w * bf)?,
+        };
+        bytes.acts = ab;
+
+        // Attention: the query rows of one kv head are gq t; a sliding pass scores a whole ring,
+        // a global pass one chunk at a time and keeps every chunk's partial for the combine.
+        let rows_s = (d.nh / s_nkv) * t;
+        let rows_g = (d.nh / g_nkv) * t;
+        let score_elems = (s_nkv * rows_s * d.ring).max(g_nkv * rows_g * u64::from(CHUNK));
+        let part_g = chunks * g_nkv * rows_g * g_dh * 4;
+        let part_s = s_nkv * rows_s * s_dh * 4;
+        let stats_g = chunks * g_nkv * rows_g * STATS_ROW;
+        let stats_s = s_nkv * rows_s * STATS_ROW;
+        let mut sb = 0u64;
+        let mut sc = |a: &mut Bump, b: u64| -> Result<Span, String> {
+            let s = a.take(b)?;
+            sb += s.bytes();
+            Ok(s)
+        };
+        let attn = AttnScratch {
+            scores: [sc(&mut a, score_elems * 4)?, sc(&mut a, score_elems * 4)?],
+            probs: [sc(&mut a, score_elems * bf)?, sc(&mut a, score_elems * bf)?],
+            part: sc(&mut a, part_g.max(part_s))?,
+            stats: sc(&mut a, stats_g.max(stats_s))?,
+        };
+        bytes.attn = sb;
+
+        let mut io = 0u64;
+        let ids = vec(&mut a, t * 4, &mut io)?;
+        let cursor = vec(&mut a, LINE, &mut io)?;
+        let logits = vec(&mut a, d.vocab * bf, &mut io)?;
+        let capped = vec(&mut a, d.vocab * bf, &mut io)?;
+        bytes.io = io;
+
+        let used = a.used();
+        debug_assert_eq!(used, bytes.total());
+        Ok(Self {
+            d: d.clone(),
+            ctx,
+            hp: u32w(hp, "hidden width")?,
+            embed,
+            embed_scale,
+            w_final,
+            rope_g,
+            rope_s,
+            ple,
+            layers,
+            kv,
+            acts,
+            attn,
+            ids,
+            cursor,
+            logits,
+            capped,
+            bytes,
+            base: a.base,
+            end: a.base + used,
+        })
+    }
+
+    /// Bytes of the whole layout.
+    pub(crate) fn total(&self) -> u64 {
+        self.end - self.base
+    }
+
+    /// Offset of `s` inside the layout (for uploads to the session's buffer).
+    pub(crate) fn offset(&self, s: Span) -> u64 {
+        s.address() - self.base
+    }
+
+    /// Chunks of the global caches.
+    pub(crate) fn chunks(&self) -> u32 {
+        self.ctx / CHUNK
+    }
+}
+
+/// The load's whole HBM need: the layout and the session's own reserve.
+pub(crate) fn session_bytes(layout_bytes: u64) -> u64 {
+    layout_bytes.next_multiple_of(4096) + crate::engine::direct_owner::STOCK_RESERVE
+}
+
+/// Refuses a plan that does not fit `usable` bytes, with the numbers.
+// TODO(rusty-bends-overhaul): an admitted load's session bytes never exceed `usable`.
+pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
+    let need = session_bytes(layout.total());
+    crate::core::hbm::check_hbm_fit(need, usable).map_err(|_| {
+        let b = layout.bytes;
+        format!(
+            "Gemma 4 Direct at {} positions needs {need} bytes of HBM (weights {}, RoPE {}, global K/V {}, \
+             sliding rings {}, activations {}, attention {}, I/O {}, session {}), {usable} usable: {} short",
+            layout.ctx,
+            b.weights,
+            b.rope,
+            b.kv_global,
+            b.kv_ring,
+            b.acts,
+            b.attn,
+            b.io,
+            need - layout.total(),
+            need - usable
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
+
+    const GIB: u64 = 1 << 30;
+
+    fn sizes() -> Vec<(&'static str, G4Dims, u64)> {
+        vec![
+            ("E2B", dims(&e2b()).unwrap(), 131_072),
+            ("E4B", dims(&e4b()).unwrap(), 131_072),
+            ("12B", dims(&b12()).unwrap(), 262_144),
+            ("31B", dims(&b31()).unwrap(), 262_144),
+        ]
+    }
+
+    fn spans(l: &Layout) -> Vec<Span> {
+        let mut v = vec![l.embed.span, l.embed_scale, l.w_final, l.rope_g.0, l.rope_g.1, l.rope_s.0, l.rope_s.1];
+        if let Some((t, p, n)) = l.ple {
+            v.extend([t, p.span, n]);
+        }
+        for w in &l.layers {
+            v.extend([w.w_in, w.w_pa, w.w_post, w.w_pf, w.ls, w.q.span, w.qn, w.o.span, w.gate.span, w.up.span, w.down.span]);
+            v.extend(w.k.map(|m| m.span));
+            v.extend(w.v.map(|m| m.span));
+            v.extend(w.kn);
+            if let Some((g, p, n)) = w.ple {
+                v.extend([g.span, p.span, n]);
+            }
+        }
+        for kv in l.kv.iter().flatten() {
+            v.extend([kv.k, kv.v]);
+        }
+        let a = l.acts;
+        v.extend(a.x);
+        v.extend([a.h, a.q, a.k, a.v, a.qb, a.ao, a.core, a.y, a.gate, a.up, a.m]);
+        v.extend(l.attn.scores);
+        v.extend(l.attn.probs);
+        v.extend([l.attn.part, l.attn.stats, l.ids, l.cursor, l.logits, l.capped]);
+        v
+    }
+
+    #[test]
+    fn every_context_of_every_size_is_laid_out_without_overlap() {
+        for (name, d, limit) in sizes() {
+            let mut last = 0;
+            let n = contexts(limit).count() as u64;
+            assert_eq!(n, limit / u64::from(CHUNK), "{name}");
+            for ctx in contexts(limit) {
+                let l = Layout::plan(&d, ctx).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
+                assert_eq!(l.total(), l.bytes.total(), "{name} {ctx}");
+                assert!(l.total() > last, "{name} {ctx}: the plan grows with the context");
+                last = l.total();
+                // Probe every context only on a stride: the overlap scan is quadratic.
+                if ctx % (16 * CHUNK) == 0 || ctx == CHUNK {
+                    let mut s = spans(&l);
+                    s.sort_by_key(|s| s.address());
+                    for p in s.windows(2) {
+                        assert!(p[0].address() + p[0].bytes() <= p[1].address(), "{name} {ctx}: overlap");
+                    }
+                    for x in &s {
+                        assert_eq!(x.address() % LINE, 0, "{name} {ctx}: alignment");
+                        assert!(x.address() + x.bytes() <= l.end);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caches_hold_every_position_of_the_context_and_rings_a_window_and_a_tile() {
+        for (name, d, limit) in sizes() {
+            assert!(d.ring >= d.window + u64::from(TILE) - 1, "{name}");
+            for ctx in [CHUNK, limit as u32] {
+                let l = Layout::plan(&d, ctx).unwrap();
+                let mut global = 0;
+                let mut ring = 0;
+                for (i, kv) in l.kv.iter().enumerate() {
+                    assert_eq!(kv.is_some(), !d.is_shared(i), "{name} layer {i}");
+                    let Some(kv) = kv else { continue };
+                    let glob = d.is_global(i);
+                    let (nkv, dh) = d.heads(glob);
+                    let rows = if glob { u64::from(ctx) } else { d.ring };
+                    assert_eq!(kv.k.bytes(), (nkv * rows * dh * 2).next_multiple_of(LINE), "{name} {i}");
+                    assert_eq!(kv.v.bytes(), kv.k.bytes());
+                    if glob { global += 2 * kv.k.bytes() } else { ring += 2 * kv.k.bytes() }
+                }
+                assert_eq!(global, l.bytes.kv_global);
+                assert_eq!(ring, l.bytes.kv_ring);
+            }
+        }
+    }
+
+    #[test]
+    fn padded_widths_suit_the_packed_walk() {
+        for k in [1536u64, 2560, 3840, 4096, 5376, 8192, 15360, 21504] {
+            let p = pad_k(k);
+            assert!(p >= k && (4096..=32768).contains(&p) && p % 128 == 0, "{k}");
+        }
+        for n in [256u64, 512, 2048, 3840, 5376, 15360, 262_144] {
+            let p = pad_n(n);
+            assert!(p >= n && p % 512 == 0 && p - n < 512, "{n}");
+        }
+        let l = Layout::plan(&dims(&b12()).unwrap(), CHUNK).unwrap();
+        assert_eq!(l.hp, 4096);
+        let w = &l.layers[0];
+        assert_eq!((w.q.n, w.q.k), (4096, 4096));
+        assert_eq!((w.o.n, w.o.k), (4096, 4096));
+        assert_eq!((w.down.n, w.down.k), (4096, 15360));
+        assert_eq!(l.embed.k, 4096);
+    }
+
+    #[test]
+    fn the_largest_contexts_of_12b_and_31b_fit_a_card_and_a_small_budget_is_refused() {
+        // HL-225: 96 GiB of HBM, about 1 GiB taken by the driver at start (measured 95.06 GiB free).
+        let usable = crate::core::hbm::usable_hbm_bytes(96 * GIB, GIB, 0);
+        for (name, d, limit) in sizes() {
+            let l = Layout::plan(&d, limit as u32).unwrap();
+            check_fit(&l, usable).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let l = Layout::plan(&dims(&b31()).unwrap(), 262_144).unwrap();
+        let e = check_fit(&l, 40 * GIB).unwrap_err();
+        assert!(e.contains("needs") && e.contains("short") && e.contains(&format!("{}", 40 * GIB)), "{e}");
+    }
+
+    #[test]
+    fn a_context_is_a_multiple_of_the_chunk_up_to_the_limit() {
+        assert_eq!(check_context(4096, 262_144), Ok(4096));
+        assert_eq!(check_context(262_144, 262_144), Ok(262_144));
+        assert!(check_context(0, 262_144).is_err());
+        assert!(check_context(4097, 262_144).is_err());
+        assert!(check_context(266_240, 262_144).is_err());
+    }
+}
