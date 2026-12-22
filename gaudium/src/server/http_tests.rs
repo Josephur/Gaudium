@@ -6175,6 +6175,15 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     let qspec = q.spec.expect("dflash2 configured");
     assert!(qspec.draft_k.is_empty());
 
+    // a model's own lookup rows win over the server's, 0 included; the others keep the server's
+    let mut own = cfg.clone();
+    own.per_model[0].1.draft_lookup = Some(0);
+    assert_eq!(super::draft_step_of(&own, "q4").draft_lookup, Some(0));
+    assert_eq!(super::draft_step_of(&own, "other").draft_lookup, Some(4));
+    own.per_model[0].1.draft_lookup = Some(8);
+    assert_eq!(super::draft_step_of(&own, "q4").draft_lookup, Some(8));
+    assert_eq!(super::draft_step_of(&cfg, "q4").draft_lookup, Some(4));
+
     // A mixed server validates all models, including those loaded only on demand.
     let mut mixed = cfg.clone();
     let embed = dir.join("embed");

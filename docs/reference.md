@@ -767,7 +767,9 @@ Serve options:
                         --draft-lookup-match also apply to DFlash2 drafters and
                         Qwen MTP heads (one stream, when a step of 32 rows has room
                         for the block and the rows): they get one more step width
-                        that verifies the lookup rows. The output is unchanged
+                        that verifies the lookup rows. The output is unchanged.
+                        --draft-lookup <id=L> sets it for one model (0: none, so
+                        that model plans no memory for the wider step)
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
