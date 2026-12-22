@@ -91,7 +91,7 @@ pub(crate) enum MediaItem {
     Audio(crate::audio::ClipFeatures),
 }
 
-pub(super) enum G4PrefillOut {
+pub(crate) enum G4PrefillOut {
     Cancelled {
         ttft_ms: f64,
     },
@@ -101,6 +101,36 @@ pub(super) enum G4PrefillOut {
         ttft_ms: f64,
         prefill_tok_s: f64,
     },
+}
+
+/// A prompt's prefill between two tiles (lanes run it slice by slice): the rows done and what
+/// the readout after the last tile needs.
+pub(super) struct G4Prefill {
+    pos: usize,
+    last_tile: u64,
+    /// The media path's output rows (it runs the whole prompt).
+    last_out: Option<u64>,
+    recipe_ms: f64,
+    t_prefill: Instant,
+    /// The engine's prefill tile, in rows.
+    tile: u64,
+}
+
+impl G4Prefill {
+    /// Tiles left of a prompt of `prompt_len` rows.
+    pub(super) fn tiles_left(&self, prompt_len: usize) -> u64 {
+        g4_tiles_left(prompt_len as u64, self.pos as u64, self.tile)
+    }
+}
+
+/// Tiles of `tile` rows left of a prompt of `prompt_len` rows of which `done` are in.
+// TODO(rusty-bends-overhaul): zero exactly when every prompt row is in; a steering restart
+// (rows done back to 0) raises it back to the whole prompt's count.
+pub(super) fn g4_tiles_left(prompt_len: u64, done: u64, tile: u64) -> u64 {
+    if tile == 0 {
+        return 0;
+    }
+    prompt_len.saturating_sub(done).div_ceil(tile)
 }
 
 /// Rows of one chunk of a global layer's K / V cache (the chunked softmax kernel's `C`).
@@ -4508,144 +4538,185 @@ impl Gemma4Engine {
         params: &GenParams,
         is_cancelled: &impl Fn() -> bool,
     ) -> Result<G4PrefillOut, String> {
-        let n_layers = self.dims.n_layers;
-        let hid = self.dims.hid;
-        let kinds = self.dims.kinds();
-        let t_prefill = Instant::now();
-        let mut pos = 0usize;
-        let mut last_tile = 0u64;
-        let mut recipe_ms = 0.0f64;
-        let mut last_out = None;
-        if !images.is_empty() {
-            let _media = crate::live_report::busy("encoding image or audio prompt");
-            for (item, col) in images {
-                match item {
-                    MediaItem::Image(im) => {
-                        let v = self.vision.as_mut().expect("images are taken by the image path");
-                        v.encode_at(&self.dev, self.dev.api(), &self.cache, &self.driver_version, im, *col)?;
-                    }
-                    MediaItem::Audio(clip) => {
-                        let a = self.audio.as_mut().expect("clips are taken by the audio path");
-                        a.encode_clip(&self.dev, self.dev.api(), &self.cache, &self.driver_version, clip, *col)?;
-                    }
+        let mut st = self.prefill_begin(Instant::now());
+        if !images.is_empty() && !self.prefill_media(&mut st, prompt_ids, images, is_cancelled)? {
+            return Ok(G4PrefillOut::Cancelled {
+                ttft_ms: st.t_prefill.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        while st.tiles_left(prompt_ids.len()) > 0 {
+            if is_cancelled() {
+                return Ok(G4PrefillOut::Cancelled {
+                    ttft_ms: st.t_prefill.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            self.prefill_run_tile(&mut st, prompt_ids)?;
+        }
+        self.prefill_readout(&mut st, prompt_ids, params)
+    }
+
+    /// Starts a prefill whose time to first token counts from `t_prefill`. Nothing is launched.
+    pub(super) fn prefill_begin(&self, t_prefill: Instant) -> G4Prefill {
+        G4Prefill {
+            pos: 0,
+            last_tile: 0,
+            last_out: None,
+            recipe_ms: 0.0,
+            t_prefill,
+            tile: self.prefill_tile,
+        }
+    }
+
+    /// The images and audio clips of a prompt, then the whole prompt through the media path.
+    /// `Ok(false)`: the request was cancelled first.
+    pub(super) fn prefill_media(
+        &mut self,
+        st: &mut G4Prefill,
+        prompt_ids: &[i32],
+        images: &[(MediaItem, u64)],
+        is_cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let _media = crate::live_report::busy("encoding image or audio prompt");
+        for (item, col) in images {
+            match item {
+                MediaItem::Image(im) => {
+                    let v = self.vision.as_mut().expect("images are taken by the image path");
+                    v.encode_at(&self.dev, self.dev.api(), &self.cache, &self.driver_version, im, *col)?;
                 }
-            }
-            if let Some(r) = self.vision.as_ref().and_then(|v| v.last_report()) {
-                recipe_ms += r.compile_ms;
-            }
-            if let Some(r) = self.audio.as_ref().and_then(|a| a.last_report()) {
-                recipe_ms += r.compile_ms;
-            }
-            drop(_media);
-            match self.prefill_vis(prompt_ids, is_cancelled)? {
-                Some((t, out, ms)) => {
-                    last_tile = t;
-                    last_out = Some(out);
-                    recipe_ms += ms;
-                    pos = prompt_ids.len();
-                }
-                None => {
-                    return Ok(G4PrefillOut::Cancelled {
-                        ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
-                    });
+                MediaItem::Audio(clip) => {
+                    let a = self.audio.as_mut().expect("clips are taken by the audio path");
+                    a.encode_clip(&self.dev, self.dev.api(), &self.cache, &self.driver_version, clip, *col)?;
                 }
             }
         }
-        while pos < prompt_ids.len() {
-            if is_cancelled() {
-                return Ok(G4PrefillOut::Cancelled {
-                    ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
-                });
+        if let Some(r) = self.vision.as_ref().and_then(|v| v.last_report()) {
+            st.recipe_ms += r.compile_ms;
+        }
+        if let Some(r) = self.audio.as_ref().and_then(|a| a.last_report()) {
+            st.recipe_ms += r.compile_ms;
+        }
+        drop(_media);
+        match self.prefill_vis(prompt_ids, is_cancelled)? {
+            Some((t, out, ms)) => {
+                st.last_tile = t;
+                st.last_out = Some(out);
+                st.recipe_ms += ms;
+                st.pos = prompt_ids.len();
+                Ok(true)
             }
-            let t = units::tile_rows((prompt_ids.len() - pos) as u64, self.prefill_tile);
-            let end_pos = pos as u64 + t;
-            let nch = recipes::tile_chunks(end_pos, self.max_chunks);
-            last_tile = t;
-            // steering: one tile holds the row the rule is run on (the last, or the one before it)
-            self.steer_tile(pos as u64, t);
+            None => Ok(false),
+        }
+    }
 
-            let t_rec = Instant::now();
-            self.ensure_pf(recipes::embed_recipe(false, t))?;
-            for r in recipes::layer_recipes(&kinds, t, nch, false) {
-                self.ensure_pf(r)?;
-            }
-            recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+    /// One prompt tile of `st`, synchronised: only the active lane's caches carry anything to
+    /// the next tile. A steering rule armed at the prompt's boundary restarts the prompt from its
+    /// first row (the tiles left grow back).
+    pub(super) fn prefill_run_tile(&mut self, st: &mut G4Prefill, prompt_ids: &[i32]) -> Result<(), String> {
+        let pos = st.pos;
+        if pos >= prompt_ids.len() {
+            return Err("internal: gemma4 prefill tile past the prompt".into());
+        }
+        let n_layers = self.dims.n_layers;
+        let t = units::tile_rows((prompt_ids.len() - pos) as u64, self.prefill_tile);
+        let end_pos = pos as u64 + t;
+        let nch = recipes::tile_chunks(end_pos, self.max_chunks);
+        st.last_tile = t;
+        // steering: one tile holds the row the rule is run on (the last, or the one before it)
+        self.steer_tile(pos as u64, t);
 
-            let tile_bytes = (t as usize) * 4;
-            for (k, &id) in prompt_ids[pos..pos + t as usize].iter().enumerate() {
-                self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
-            }
-            self.dev
-                .copy_h2d_pinned_sync(&self.stage_io, tile_bytes, self.pf_ids)
-                .map_err(|e| format!("upload prefill ids: {e}"))?;
-            self.write_i32_scalar(self.pf_cursor, pos as i32)?;
+        let t_rec = Instant::now();
+        self.ensure_pf(recipes::embed_recipe(false, t))?;
+        for r in recipes::layer_recipes(&self.dims.kinds(), t, nch, false) {
+            self.ensure_pf(r)?;
+        }
+        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
 
-            {
-                let mut pool = self.pf_scratch.clone();
-                for name in GLOBAL_WEIGHTS {
-                    if let Some(&addr) = self.weights_addr.get(*name) {
-                        pool.insert((*name).to_string(), addr);
-                    }
-                }
-                pool.insert("ids".into(), self.pf_ids);
-                pool.insert("x0".into(), self.pf_x[0]);
-                pool.insert("ple_out".into(), self.pf_ple);
-                let r = &self.embed_recipes[&t];
-                let bind = select_exact_bindings(r, &pool)?;
-                r.launch_checked(&self.dev, &bind)
-                    .map_err(|e| format!("launch embed T={t}: {e}"))?;
-            }
-            let mut again = false;
-            for l in 0..n_layers {
-                if self.launch_prefill_layer_steered(l, t, nch)? == steer_rt::Boundary::Again {
-                    again = true;
-                    break;
-                }
-                if self.calib.is_some() {
-                    self.sync_compute("calibration layer")?;
-                    let mut cal = self.calib.take().expect("checked");
-                    let res = crate::engine::gemma4_fp8::calibrate_g4_layer(
-                        &mut cal,
-                        &self.dev,
-                        &self.dims,
-                        &self.pf_scratch,
-                        l,
-                        t,
-                    );
-                    self.calib = Some(cal);
-                    res?;
+        let tile_bytes = (t as usize) * 4;
+        for (k, &id) in prompt_ids[pos..pos + t as usize].iter().enumerate() {
+            self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.dev
+            .copy_h2d_pinned_sync(&self.stage_io, tile_bytes, self.pf_ids)
+            .map_err(|e| format!("upload prefill ids: {e}"))?;
+        self.write_i32_scalar(self.pf_cursor, pos as i32)?;
+
+        {
+            let mut pool = self.pf_scratch.clone();
+            for name in GLOBAL_WEIGHTS {
+                if let Some(&addr) = self.weights_addr.get(*name) {
+                    pool.insert((*name).to_string(), addr);
                 }
             }
-            if again {
+            pool.insert("ids".into(), self.pf_ids);
+            pool.insert("x0".into(), self.pf_x[0]);
+            pool.insert("ple_out".into(), self.pf_ple);
+            let r = &self.embed_recipes[&t];
+            let bind = select_exact_bindings(r, &pool)?;
+            r.launch_checked(&self.dev, &bind)
+                .map_err(|e| format!("launch embed T={t}: {e}"))?;
+        }
+        for l in 0..n_layers {
+            if self.launch_prefill_layer_steered(l, t, nch)? == steer_rt::Boundary::Again {
                 // steering: the rule armed at the boundary of a prompt of several tiles. The
                 // prompt is prefilled again from its first row with the dose (the earlier tiles
                 // ran without it), so every position is projected.
                 self.sync_compute("prefill tile")?;
                 ins_rt::prefill_restart(self);
-                pos = 0;
-                continue;
+                st.pos = 0;
+                return Ok(());
             }
-            spec::prefill_tile_hook(self, pos as u64, t)?;
-            self.sync_compute("prefill tile")?;
-            pos += t as usize;
-            ins_rt::prefill_rows(self, pos as u64);
-            let (d, lmax) = (&self.dims, self.max_ctx);
-            self.live.prefill_tile(
-                pos as u64,
-                readout::prefill_tile_launches(d),
-                readout::tile_key(t, nch),
-                || readout::prefill_tile(d, lmax, t, nch),
-            );
+            if self.calib.is_some() {
+                self.sync_compute("calibration layer")?;
+                let mut cal = self.calib.take().expect("checked");
+                let res = crate::engine::gemma4_fp8::calibrate_g4_layer(
+                    &mut cal,
+                    &self.dev,
+                    &self.dims,
+                    &self.pf_scratch,
+                    l,
+                    t,
+                );
+                self.calib = Some(cal);
+                res?;
+            }
         }
+        spec::prefill_tile_hook(self, pos as u64, t)?;
+        self.sync_compute("prefill tile")?;
+        st.pos += t as usize;
+        ins_rt::prefill_rows(self, st.pos as u64);
+        let (d, lmax) = (&self.dims, self.max_ctx);
+        self.live.prefill_tile(
+            st.pos as u64,
+            readout::prefill_tile_launches(d),
+            readout::tile_key(t, nch),
+            || readout::prefill_tile(d, lmax, t, nch),
+        );
+        Ok(())
+    }
 
+    /// After the prompt's last tile, in the same slice (the final norm reads that tile's
+    /// buffers): the final norm, then the readout of the prompt's last row: the first generated
+    /// token and the address of its final-norm row.
+    pub(super) fn prefill_readout(
+        &mut self,
+        st: &mut G4Prefill,
+        prompt_ids: &[i32],
+        params: &GenParams,
+    ) -> Result<G4PrefillOut, String> {
+        if st.pos < prompt_ids.len() || st.last_tile == 0 {
+            return Err("internal: gemma4 prefill readout before the prompt's last tile".into());
+        }
+        let n_layers = self.dims.n_layers;
+        let hid = self.dims.hid;
+        let last_tile = st.last_tile;
         let t_rec = Instant::now();
         self.ensure_final(last_tile)?;
-        recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
         {
             let mut pool = self.pf_scratch.clone();
             pool.insert(
                 "x_in".into(),
-                last_out.unwrap_or_else(|| self.prefill_io(n_layers - 1).1),
+                st.last_out.unwrap_or_else(|| self.prefill_io(n_layers - 1).1),
             );
             pool.insert("w_final".into(), self.weights_addr["w_final"]);
             pool.insert("h_final".into(), self.pf_hfin);
@@ -4658,7 +4729,7 @@ impl Gemma4Engine {
         let sampled_card = params.temperature > 0.0 && self.samp_ready;
         if sampled_card {
             self.begin_samp_request(params, prompt_ids.len())?;
-            recipe_ms += self.ensure_head_samp()?;
+            st.recipe_ms += self.ensure_head_samp()?;
         }
         {
             let mut pool = self.pf_scratch.clone();
@@ -4703,7 +4774,8 @@ impl Gemma4Engine {
             }
             tok
         };
-        let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = st.t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let recipe_ms = st.recipe_ms;
         let prefill_tok_s = (prompt_ids.len() as f64) / ((ttft_ms - recipe_ms).max(1e-6) / 1000.0);
         if self.verbose {
             eprintln!(
@@ -5102,6 +5174,19 @@ pub(crate) mod tests {
             let gb = build_layer_graph(&d, kind, 256, 8192, 2, &[]);
             crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
         }
+    }
+
+    #[test]
+    fn the_tiles_left_of_a_prefill_follow_its_rows_and_a_steering_restart() {
+        assert_eq!(g4_tiles_left(0, 0, 256), 0);
+        assert_eq!(g4_tiles_left(1, 0, 256), 1);
+        assert_eq!(g4_tiles_left(513, 0, 256), 3);
+        assert_eq!(g4_tiles_left(513, 256, 256), 2);
+        assert_eq!(g4_tiles_left(513, 512, 256), 1);
+        assert_eq!(g4_tiles_left(513, 513, 256), 0, "every row is in");
+        // a restart puts the rows done back to 0: the whole prompt's tiles again
+        assert_eq!(g4_tiles_left(513, 0, 256), 3);
+        assert_eq!(g4_tiles_left(10, 0, 0), 0);
     }
 
     fn spec_json(extra_tc: &str, layers: usize, global_every: usize) -> String {

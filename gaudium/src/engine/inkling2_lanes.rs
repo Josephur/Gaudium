@@ -5,13 +5,16 @@
 //! - Per-lane device arena accounting (`IkLanePlan`, wired to `ikl_lane_bytes`, `ikl_lanes_total`,
 //!   `ikl_lanes_fit`, `ikl_lanes_shortfall`, `ikl_batch_routed_rows_ok`), itemised `MemReport`,
 //!   and the `LaneTable`-driven `serve` loop with `IkReuse` snapshot gating (`ikl_pick_resume`)
-//!   and exclusive vision admission.
+//!   and exclusive vision admission. Prompts are prefilled slice by slice through the shared
+//!   driver (`engine::lane_slices`), so decoding lanes keep stepping while another lane's prompt
+//!   is in.
 
 use super::*;
 use super::mtp::{layer_linear_as, mtp_linear_as, rms_as, rope, MtpGeom, DH, MAIN_SHARED};
 use super::reuse::IkReuse;
 use crate::core::lanes::{batch_chunks, run_done, step_chunks, LaneTable, Offer};
 use crate::engine::graph_shared;
+use crate::engine::lane_slices::{Slice, SliceDriver, SlicedLanes, Turn};
 use crate::engine::sampler::{append_sampler_as, is_sampler_param, SamplerAt, SAMP_F, SAMP_I, SAMP_RSEL};
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::verified::{
@@ -2017,7 +2020,7 @@ pub(super) fn activate(eng: &mut Inkling2Engine, lane: usize) {
     eng.lanes = Some(rt);
 }
 
-struct Run {
+pub(crate) struct Run {
     id: u64,
     params: GenParams,
     cancel: Arc<AtomicBool>,
@@ -2066,9 +2069,13 @@ fn report_steps(runs: &mut [Option<Run>]) {
     }
 }
 
-fn view(rt: &IkLaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
+fn view(rt: &IkLaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
     graph_shared::lane_views(&rt.table, rt.n, |i| {
-        runs[i].as_ref().map(|r| graph_shared::LaneJobView {
+        // (a lane whose prompt is being prefilled holds its run in `pre`)
+        let r = runs[i]
+            .as_ref()
+            .or_else(|| pre.get(i).and_then(Option::as_ref).map(|p| &p.run));
+        r.map(|r| graph_shared::LaneJobView {
             id: r.id,
             prompt_tokens: r.prompt_len,
             generated: r.generated.len() as u64,
@@ -2077,8 +2084,8 @@ fn view(rt: &IkLaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
     })
 }
 
-fn publish(eng: &Inkling2Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+fn publish(eng: &Inkling2Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
+    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
     eng.live.lane_view(&v);
     feed.lanes(&v);
 }
@@ -2200,7 +2207,21 @@ fn fail_lane_start(
     })
 }
 
-fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
+/// A lane's request while its prompt is prefilled, tile by tile (the lane is in its prefill
+/// state): its run as `begin_lane` set it up, and where the prefill stands.
+pub(crate) struct Prefilling {
+    run: Run,
+    prompt: Vec<i32>,
+    /// Prompt rows taken over from the lane's held prefix.
+    start: usize,
+    t_start: Instant,
+    st: IkPrefill,
+}
+
+/// Admits `job` into the free lane `lane`: checks it, writes its sampler parameters and takes
+/// over the prefix the lane holds. No prompt tile runs yet. `Ok(None)`: the request already
+/// ended (its `Done` is sent).
+fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Prefilling>, String> {
     let exclusive = job.exclusive(true);
     let LaneJob {
         id,
@@ -2289,11 +2310,9 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         }
     }
 
+    // (the engine's own sampler parameters, which the prompt's readout reads, are written in the
+    // lane's last prefill slice: another lane may be admitted before it)
     if sampled {
-        if let Err(e) = eng.begin_samp_request(&params, prompt.len()) {
-            fail_lane_start(eng, false, exclusive, e, &mut out, None)?;
-            return Ok(None);
-        }
         // Mirror per-lane sampler params into the active slot's `s{j}_samp_{f,i}` buffers.
         let d = eng.dev_sample_params(&params);
         let (af, ai) = {
@@ -2345,12 +2364,11 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         eng.live.set_cached(start as u64);
         out(LaneOut::PromptCached(start as u64));
     }
-    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
-    let pre = eng.prefill_tiles(&prompt, start, &params, &is_cancelled);
-    let mut run = Run {
+    let st = eng.prefill_begin(prompt.len(), start);
+    let run = Run {
         id,
         params,
-        cancel: Arc::clone(&cancel),
+        cancel,
         out,
         exclusive,
         prompt_len: prompt.len() as u64,
@@ -2369,44 +2387,129 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         steps: 0,
         reused: start as u64,
         prefix_common: prefix_common as u64,
-        fidx: eng.mtp.as_ref().map_or(0, |m| m.fidx),
+        // (set after the readout: `finish_prefill`)
+        fidx: 0,
         drafted: 0,
         accepted: 0,
         used_mtp: false,
         lane_steps: crate::engine::LaneSteps::default(),
         breaker,
     };
-    match pre {
-        Err(e) => {
-            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
+    Ok(Some(Prefilling {
+        run,
+        prompt,
+        start,
+        t_start,
+        st,
+    }))
+}
+
+/// Lane `lane`'s next prefill slice: one tile, and after the prompt's last tile the readout of
+/// its last row (`Ready(Some(first token))`). A request cancelled since the slice before runs no
+/// tile (`Ready(None)`). Each tile is synchronised: nothing is in flight after a slice.
+fn prefill_slice(eng: &mut Inkling2Engine, lane: usize, p: &mut Prefilling) -> Result<Slice<Option<i32>>, String> {
+    activate(eng, lane);
+    let cancelled =
+        p.run.cancel.load(Ordering::Relaxed) || p.run.breaker.as_ref().is_some_and(|b| b.ended());
+    if cancelled {
+        return Ok(Slice::Ready(None));
+    }
+    eng.live.select_prefill_lane(lane);
+    if p.st.tiles_left() > 0 {
+        eng.prefill_run_tile(&mut p.st, &p.prompt)?;
+    }
+    if p.st.tiles_left() > 0 {
+        return Ok(Slice::More);
+    }
+    if p.run.sampled {
+        eng.begin_samp_request(&p.run.params, p.prompt.len())?;
+    }
+    let first_tok = eng.prefill_readout(&mut p.st, &p.prompt, &p.run.params)?;
+    Ok(Slice::Ready(Some(first_tok)))
+}
+
+/// After lane `lane`'s last prefill slice: its first token (`None`: the request was cancelled
+/// before its prompt was in). `Ok(None)`: the request already ended (its `Done` is sent).
+fn finish_prefill(
+    eng: &mut Inkling2Engine,
+    lane: usize,
+    p: Prefilling,
+    first: Option<i32>,
+) -> Result<Option<Run>, String> {
+    activate(eng, lane);
+    let Prefilling {
+        mut run,
+        prompt,
+        start,
+        t_start,
+        st,
+    } = p;
+    run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let Some(first_tok) = first else {
+        run.stopped_by_cancel = true;
+        return Ok(Some(run));
+    };
+    run.ttft_recipe_ms = st.recipe_ms();
+    // the drafter's context column the readout set (the lane is active)
+    run.fidx = eng.mtp.as_ref().map_or(0, |m| m.fidx);
+    let prefilled = prompt.len() - start;
+    run.prefill_tok_s = (prefilled as f64) / ((run.ttft_ms - run.ttft_recipe_ms).max(1e-6) / 1000.0);
+    run.observe_cancel();
+    if run.budget.remaining() > 0 && !run.stopped_by_cancel {
+        eng.live.lane_first(run.ttft_ms);
+        if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
+            fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
             return Ok(None);
         }
-        Ok(None) => {
-            run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-            run.stopped_by_cancel = true;
-            return Ok(Some(run));
-        }
-        Ok(Some((first_tok, recipe_ms))) => {
-            run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-            run.ttft_recipe_ms = recipe_ms;
-            let prefilled = prompt.len() - start;
-            run.prefill_tok_s = (prefilled as f64) / ((run.ttft_ms - recipe_ms).max(1e-6) / 1000.0);
-            run.observe_cancel();
-            if run.budget.remaining() > 0 && !run.stopped_by_cancel {
-                eng.live.lane_first(run.ttft_ms);
-                if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
-                    fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
-                    return Ok(None);
-                }
-                run.emit(first_tok);
-            }
-            if let Err(e) = eng.reuse_prompt_in() {
-                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
-                return Ok(None);
-            }
-            run.t_decode = Some(Instant::now());
-            Ok(Some(run))
-        }
+        run.emit(first_tok);
+    }
+    if let Err(e) = eng.reuse_prompt_in() {
+        fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
+        return Ok(None);
+    }
+    run.t_decode = Some(Instant::now());
+    Ok(Some(run))
+}
+
+impl SlicedLanes for Inkling2Engine {
+    type Pre = Prefilling;
+    type Ready = Option<i32>;
+    type Run = Run;
+
+    fn lane_table(&self) -> &LaneTable {
+        &self.lanes.as_ref().expect("lanes").table
+    }
+
+    fn lane_table_mut(&mut self) -> &mut LaneTable {
+        &mut self.lanes.as_mut().expect("lanes").table
+    }
+
+    fn tiles_left(p: &Prefilling) -> u64 {
+        p.st.tiles_left()
+    }
+
+    fn prefill_slice(&mut self, lane: usize, p: &mut Prefilling) -> Result<Slice<Option<i32>>, String> {
+        prefill_slice(self, lane, p)
+    }
+
+    fn finish_prefill(&mut self, lane: usize, p: Prefilling, first: Option<i32>) -> Result<Option<Run>, String> {
+        finish_prefill(self, lane, p, first)
+    }
+
+    fn fail_prefill(&mut self, lane: usize, mut p: Prefilling, err: String) -> Result<Option<Run>, String> {
+        activate(self, lane);
+        let breaker = p.run.breaker.clone();
+        fail_lane_start(self, live_alone(self), p.run.exclusive, err, &mut p.run.out, breaker.as_deref())?;
+        Ok(None)
+    }
+
+    fn drain_prefill(&mut self) -> Result<(), String> {
+        // (every tile is synchronised: nothing is in flight)
+        Ok(())
+    }
+
+    fn run_done(run: &Run) -> bool {
+        run.done()
     }
 }
 
@@ -3082,7 +3185,8 @@ fn run_serial_job(
         .table
         .admit(0, true)
         .map_err(|e| format!("lanes: {e}"))?;
-    let mut serial_view = view(eng.lanes.as_ref().expect("lanes"), runs);
+    // (a serial job runs only while every lane is free: none prefills)
+    let mut serial_view = view(eng.lanes.as_ref().expect("lanes"), runs, &[]);
     serial_view[0] = LaneView {
         state: "prefill",
         job: Some(id),
@@ -3139,7 +3243,7 @@ fn run_serial_job(
         }
         t.release(0).map_err(|e| format!("lanes: {e}"))?;
     }
-    publish(eng, feed, runs);
+    publish(eng, feed, runs, &[]);
     drain_res
 }
 
@@ -3148,8 +3252,9 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
     check_unpoisoned(eng.is_poisoned())?;
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
+    let mut pre: Vec<Option<Prefilling>> = (0..n).map(|_| None).collect();
     let mut pending_serial: Option<LaneJob> = None;
-    let mut res = serve_loop(eng, feed, &mut runs, &mut pending_serial);
+    let mut res = serve_loop(eng, feed, &mut runs, &mut pre, &mut pending_serial);
     if let Err(e) = &res {
         let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
         if sync_res.is_err() {
@@ -3164,8 +3269,10 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
             let mut out = job.out;
             out(done_event(Err(e.clone()), eng, exclusive));
         }
-        for (lane, slot) in runs.iter_mut().enumerate() {
-            if let Some(mut run) = slot.take() {
+        // (the requests whose prompts were still being prefilled end with the same error)
+        let prefilling = pre.iter_mut().map(|p| p.take().map(|p| p.run));
+        for (lane, slot) in runs.iter_mut().map(Option::take).zip(prefilling).enumerate() {
+            if let Some(mut run) = slot.0.or(slot.1) {
                 activate(eng, lane);
                 // a failure the circuit breaker did not cause is recorded as its fault event,
                 // and the lane's request ends in the step taps
@@ -3189,7 +3296,7 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
             eprintln!("[gaudium] internal: lanes: {le}; resetting lane table");
             rt.table = LaneTable::new(n);
         }
-        publish(eng, feed, &runs);
+        publish(eng, feed, &runs, &pre);
     }
     activate(eng, 0);
     res
@@ -3199,8 +3306,10 @@ fn serve_loop(
     eng: &mut Inkling2Engine,
     feed: &mut dyn LaneFeed,
     runs: &mut [Option<Run>],
+    pre: &mut [Option<Prefilling>],
     pending_serial: &mut Option<LaneJob>,
 ) -> Result<(), String> {
+    let mut drv = SliceDriver::new(runs.len());
     loop {
         check_unpoisoned(eng.is_poisoned())?;
         if eng.lanes.as_ref().expect("lanes").table.busy() == 0 {
@@ -3232,6 +3341,8 @@ fn serve_loop(
                 break;
             }
             let Some(job) = feed.take() else { break };
+            // (every tile is synchronised, so this only charges the last slice to the schedule)
+            drv.settle(eng, None, pre)?;
             let sampled = job.params.temperature > 0.0;
             if needs_serial_fallback(eng.samp_ready, sampled) {
                 if eng.lanes.as_ref().expect("lanes").table.busy() == 0 {
@@ -3253,32 +3364,36 @@ fn serve_loop(
                 .table
                 .admit(lane, exclusive)
                 .map_err(|e| format!("lanes: {e}"))?;
-            publish(eng, feed, runs);
+            publish(eng, feed, runs, pre);
 
-            match start_lane(eng, lane, job)? {
+            match begin_lane(eng, lane, job)? {
                 None => {
                     let t = &mut eng.lanes.as_mut().expect("lanes").table;
                     t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
                     t.release(lane).map_err(|e| format!("lanes: {e}"))?;
                 }
-                Some(run) => {
-                    let done = run.done();
-                    runs[lane] = Some(run);
-                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
-                    if done {
-                        t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
-                    } else {
-                        t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
-                    }
+                // (its prompt runs slice by slice from the next pass on)
+                Some(p) => {
+                    pre[lane] = Some(p);
+                    drv.admitted(lane);
                 }
             }
-            publish(eng, feed, runs);
+            publish(eng, feed, runs, pre);
         }
 
-        // 2. Step all decoding lanes (grouped by greedy vs sampled, and MTP verify vs K=0 tail).
+        // 2. The card's turn: one prefill slice of one lane, or one step of all decoding lanes
+        // (grouped by greedy vs sampled, and MTP verify vs K=0 tail).
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
+        let turn = drv.turn(eng, pre, !batch.is_empty(), false)?;
+        if let Turn::Prefill(lane) = turn {
+            if drv.prefill(eng, runs, pre, lane)? {
+                publish(eng, feed, runs, pre);
+            }
+        }
+        let t_step = Instant::now();
+        let decode = if turn == Turn::Decode { &batch[..] } else { &[] };
         for sampled in [false, true] {
-            let group: Vec<usize> = batch
+            let group: Vec<usize> = decode
                 .iter()
                 .copied()
                 .filter(|&l| {
@@ -3322,6 +3437,9 @@ fn serve_loop(
                 step_k0_group(eng, runs, &group, sampled)?;
             }
         }
+        if turn == Turn::Decode {
+            drv.step_ended(t_step);
+        }
 
         // 3. Release drained lanes.
         let drained = eng.lanes.as_ref().expect("lanes").table.drained();
@@ -3336,8 +3454,8 @@ fn serve_loop(
                 .release(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
-        if !drained.is_empty() || !batch.is_empty() {
-            publish(eng, feed, runs);
+        if !drained.is_empty() || (!batch.is_empty() && turn == Turn::Decode) {
+            publish(eng, feed, runs, pre);
         }
     }
 }
