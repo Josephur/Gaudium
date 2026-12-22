@@ -828,9 +828,13 @@ fn prompt_only(rows: u64) -> bool {
     rows > 8
 }
 
-/// Whether a program failed only for want of shared command pages.
+/// Whether a program failed only for want of shared command pages: no free run of pages at
+/// all, or a fused program that did not compile into the largest free run the session offered
+/// (the SDK plans into a smaller run and reports the overflow as a packet length; planning
+/// changes no session state).
 fn short_of_pages(e: &str) -> bool {
     e.contains("insufficient free shared HBM command pages")
+        || (e.contains("pages available)") && e.contains("invalid packet length or count"))
 }
 
 impl<'a, 'b> Resident<'a, 'b> {
@@ -936,6 +940,8 @@ mod setup_tests {
         let sdk = "insufficient free shared HBM command pages";
         assert!(short_of_pages(&format!("prepare T64 odd=true part 3 (812 nodes, 40 pages available): {sdk}")));
         assert!(short_of_pages(&format!("draft T32: {sdk}")));
+        assert!(short_of_pages("prepare T32 odd=true part 0 (3397 nodes, 1847 pages available): invalid packet length or count"));
+        assert!(!short_of_pages("invalid packet length or count"));
         assert!(!short_of_pages("route offset drift"));
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
     }

@@ -127,12 +127,14 @@ impl Plans {
             .find(|v| v.plan.rows == p.geometry.rows)
             .ok_or("width drift")?
             .bindings;
+        let free = s.s.free_command_pages();
         let all = drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Full)
-            .map_err(|e| format!("draft T{}: {e}", p.geometry.rows))?;
+            .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?;
+        let free = s.s.free_command_pages();
         let context = match drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Context) {
             Ok(c) => c,
             Err(e) => {
-                let e = format!("context T{}: {e}", p.geometry.rows);
+                let e = format!("context T{} ({free} pages available): {e}", p.geometry.rows);
                 return super::super::cleanup::finish(Err(e.into()), "release draft program", s.s.release(all.dag));
             }
         };
