@@ -201,6 +201,37 @@ pub(super) fn aseq(log: &[LaunchRec]) -> String {
         .collect()
 }
 
+/// The launches of a reply that ended inside its decode (a stop string, the call limit, the
+/// repetition guard) as far as its `decode` kept tokens reach: the launch that committed the
+/// last kept token is cut to the tokens it kept, the launches after it are dropped. An engine
+/// that runs its launch to the end, or runs on after the server's stop flag, then reports the
+/// same steps as one that stopped at the flag (#351). `false`: the log is shorter than the kept
+/// tokens (it holds at most its cap of launches) and is left as it is.
+pub(super) fn keep_launches(sum: &mut RequestSummary, decode: u64) -> bool {
+    // TODO(rusty-bends-overhaul): the kept log's emitted tokens add up to `decode` and it
+    // holds no launch after the one that committed the last kept token.
+    let mut left = decode;
+    let mut keep = 0;
+    for l in &sum.log {
+        if left == 0 {
+            break;
+        }
+        left -= u64::from(l.emitted).min(left);
+        keep += 1;
+    }
+    if left > 0 {
+        return false;
+    }
+    sum.log.truncate(keep);
+    if keep > 0 {
+        let before: u64 = sum.log[..keep - 1].iter().map(|l| u64::from(l.emitted)).sum();
+        sum.log[keep - 1].emitted = (decode - before) as u16;
+    }
+    sum.launches = keep as u64;
+    sum.gen_tokens = sum.gen_tokens.min(decode + 1);
+    true
+}
+
 pub(super) fn dtype_label(d: SynDataType) -> &'static str {
     match d {
         SynDataType::Bf16 => "BF16",
@@ -804,6 +835,45 @@ mod tests {
         let bars: u32 = s.chars().take(3).map(|c| c.to_digit(32).unwrap() + 1).sum();
         assert_eq!(bars, 1 + 16 + 8);
         assert_eq!(aseq(&[]), "");
+    }
+
+    #[test]
+    fn keep_launches_cuts_the_log_at_the_last_kept_token() {
+        let rec = |emitted: u16| LaunchRec {
+            decode_ms: 0.0,
+            emitted,
+            drafted: 15,
+            accepted: emitted.saturating_sub(1),
+        };
+        let sum = |emitted: &[u16]| RequestSummary {
+            log: emitted.iter().map(|&e| rec(e)).collect(),
+            launches: emitted.len() as u64,
+            gen_tokens: 1 + emitted.iter().map(|&e| u64::from(e)).sum::<u64>(),
+            ..RequestSummary::default()
+        };
+        let emitted = |s: &RequestSummary| s.log.iter().map(|l| l.emitted).collect::<Vec<_>>();
+        // the stop came inside the second launch, which ran 16 tokens; a third ran past the flag
+        let mut s = sum(&[16, 16, 10]);
+        assert!(keep_launches(&mut s, 21));
+        assert_eq!((emitted(&s), s.launches, s.gen_tokens), (vec![16, 5], 2, 22));
+        assert_eq!(aseq(&s.log), "f4");
+        // one token per launch: the steps are the kept decode tokens
+        let mut s = sum(&[1; 26]);
+        assert!(keep_launches(&mut s, 16));
+        assert_eq!((s.log.len(), s.launches, s.gen_tokens), (16, 16, 17));
+        // a stop at the prefill's token keeps no launch
+        let mut s = sum(&[4, 4]);
+        assert!(keep_launches(&mut s, 0));
+        assert_eq!((s.log.len(), s.launches, s.gen_tokens), (0, 0, 1));
+        // a stop at a launch's last token keeps that launch whole
+        let mut s = sum(&[4, 4, 4]);
+        assert!(keep_launches(&mut s, 8));
+        assert_eq!(emitted(&s), vec![4, 4]);
+        // a log shorter than the kept tokens (its cap) is left whole
+        let mut s = sum(&[4, 4]);
+        let before = s.clone();
+        assert!(!keep_launches(&mut s, 9));
+        assert_eq!(s, before);
     }
 
     #[test]

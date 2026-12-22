@@ -247,8 +247,8 @@ impl Guard {
     }
 
     /// The next token on its way into the reply. `stopped`: the generation had ended before
-    /// this token (its parser met a stop string or the call limit), and the launch that carried
-    /// the end still delivers it. Every token goes through here, also after the cut: the guard's
+    /// this token (its parser met a stop string or the call limit, or the client cancelled), and
+    /// the launch that carried the end still delivers it. Every token goes through here, also after the cut: the guard's
     /// state changes only by `lg_step`.
     pub fn token(&mut self, tok: i32, stopped: bool) -> Take {
         let was_cut = self.is_cut();
