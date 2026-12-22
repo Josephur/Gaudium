@@ -403,6 +403,41 @@ pub(crate) fn push_synced_logprob(
     Ok(())
 }
 
+/// Device address of slot `slot`'s row in a batched step's kept logits (`batch` rows of `stride`
+/// BF16 values from `logits_base`), when the row's first `width` values lie inside it.
+pub(crate) fn lane_row_addr(logits_base: u64, slot: u64, batch: u64, stride: u64, width: u64) -> Result<u64, String> {
+    // TODO(rusty-bends-overhaul): a slot's row read stays inside its own row of the batch's logits
+    let (off, len) = crate::core::lanes::logits_col_span(slot, batch, stride)
+        .ok_or_else(|| format!("logprob readout: slot {slot} of {batch} rows of {stride} values is out of bounds"))?;
+    if width.checked_mul(2).is_none_or(|w| w > len as u64) {
+        return Err(format!("logprob readout: {width} values do not fit a row of {stride}"));
+    }
+    logits_base
+        .checked_add(off)
+        .ok_or_else(|| "logprob readout: the row address overflows".to_string())
+}
+
+/// Logprobs for slot `slot` of a synchronised batched step ([`lane_row_addr`],
+/// [`push_synced_logprob`]); nothing is read when the request does not ask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_lane_logprob(
+    dev: &HpuDevice,
+    stage: &mut PinnedBuf,
+    tap: Option<&crate::logprobs::LogprobTap>,
+    logits_base: u64,
+    (slot, batch): (u64, u64),
+    (stride, width): (u64, u64),
+    cap: f32,
+    sp: &DevSampleParams,
+    token: i32,
+) -> Result<(), String> {
+    if tap.is_none() {
+        return Ok(());
+    }
+    let addr = lane_row_addr(logits_base, slot, batch, stride, width)?;
+    push_synced_logprob(dev, stage, tap, addr, width, cap, sp, token)
+}
+
 /// Uploads a sampled request's on-card sampler parameters (to `[samp_f, samp_i, samp_pos0]` at
 /// `addrs`) and its starting sequence position (`prompt_len - 1`) before prefill starts.
 pub(crate) fn upload_sampler_params(
@@ -564,6 +599,17 @@ pub(crate) use lane_run_common;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot's row in a batched step's logits: slot `j` starts `j` padded rows in, and neither a
+    /// slot past the batch nor a width past the row is read.
+    #[test]
+    fn a_lane_row_is_its_own_slot_of_the_batch() {
+        assert_eq!(lane_row_addr(1 << 20, 0, 4, 1000, 1000), Ok(1 << 20));
+        assert_eq!(lane_row_addr(1 << 20, 3, 4, 1024, 1000), Ok((1 << 20) + 3 * 2048));
+        assert!(lane_row_addr(0, 4, 4, 1024, 1000).is_err());
+        assert!(lane_row_addr(0, 1, 4, 1000, 1001).is_err());
+        assert!(lane_row_addr(u64::MAX - 10, 1, 4, 1000, 1000).is_err());
+    }
 
     /// Logprobs of a soft-capped engine (Inkling 2) come from the capped row, the one the host
     /// sampler draws from; an uncapped one (Gemma 4 caps on the card) reads the row as it is.

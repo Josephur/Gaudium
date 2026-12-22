@@ -400,6 +400,8 @@ mod tests {
         let lp_plain = lanes::IkLanePlan::try_build(&d, &plain, 8192, 2, ws, None, None, true, 8, 2, true).unwrap();
         assert!(lp_plain.tap_lens.is_empty());
         assert!(!lp_plain.batched_shared_acts.contains_key("s0_A35_qb"));
+        // a plan for verify steps of 8 rows still holds the `K = 0` steps' kept rows (logprobs)
+        assert_eq!(lp_plain.batched_shared_acts.get("logits"), Some(&(d.vocab_pad * 2 * 2)));
         let rl = build_mem_report_with_lanes(&p, ws, None, None, true, "Inkling-2-Mini", &t, 8192, 64, 8, Some(&lp));
         assert!(rl.unclassified().is_empty(), "{:?}", rl.unclassified());
         assert_eq!(rl.total_bytes(), lp.record_ledger(&p, ws, None, None).total_bytes());
