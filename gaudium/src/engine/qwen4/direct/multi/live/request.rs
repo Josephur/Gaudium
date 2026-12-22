@@ -96,7 +96,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
 fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !matches!(largest, 8 | 64) {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !matches!(largest, 8 | 32 | 64) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
@@ -308,7 +308,8 @@ impl Resident<'_, '_> {
         // Keep the release DFusion and vision proposal protocols independent
         // of the 4K text suffix index. Both use the same target verifier.
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
-            && fusion.is_none() && images.is_empty() && largest == 64;
+            && fusion.is_none() && images.is_empty() && largest == 64
+            && s.pairs[0].plan.max_ctx == KV_CHUNK;
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {

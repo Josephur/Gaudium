@@ -529,115 +529,25 @@ impl Setup {
         taps: Option<&DirectPlan>,
         site: Option<&Site>,
     ) -> Result<Self> {
-        use super::super::decode::{COMPACT, SETUP};
-        use crate::verified::HbmCat::*;
-        // A long session never launches wide prefill. Its K/V gathers need
-        // only as many rows as the largest verification step.
-        let widest = if max_ctx == super::super::super::KV_CHUNK { super::super::planner::RING } else { 8 };
-        let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
-        let plans = WIDTHS
+        // Every context reads its prompt on the single-lane prompt layout: K and V gathers in
+        // the step's own workspace, the indexer striped where a product would overflow one
+        // completion window. The verify widths always load; the 32-row prompt width joins them
+        // where its plan still fits, then the 64-row one.
+        let mut plans = [1, 2, 4, 8]
             .into_iter()
-            .filter(|&t| t <= widest)
-            .map(|t| RowsPlan::build_ctx_capped(spec, t, max_ctx, widest))
+            .map(|t| RowsPlan::build_replay_ctx(spec, t, max_ctx))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let layout = &plans[0].layout;
-        let banks = packed::catalog(&plans[0])?;
-        for p in &plans[1..] {
-            if p.layout != *layout || packed::catalog(p)? != banks {
-                return Err("incompatible target layouts".into());
-            }
-        }
+        widen(spec, max_ctx, &mut plans, &[&[32], &[64]], |plans| {
+            Ok(Memory::of(spec, pins, dir, plans, taps, site)?.planned() <= HBM_LIMIT)
+        })?;
+        let Memory { draft, scratch, config, report } = Memory::of(spec, pins, dir, &plans, taps, site)?;
+        let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
+        let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
         let libraries = plans
             .iter()
             .map(|p| proof(p, pins, prefill_commit))
             .collect::<Result<Vec<_>>>()?;
         let shortlist = super::super::shortlist::Objects::load_if_present(pins)?;
-        let shortlist_bytes = super::super::shortlist::reserved_bytes(8);
-        let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
-        let [weights, state, temp] = draft.as_ref().map_or([0; 3], speculate::Plans::memory);
-        let scratch = plans
-            .iter()
-            .map(|p| p.scratch_bytes)
-            .max()
-            .ok_or("missing target widths")?;
-        let ids = line_bytes(super::super::planner::RING);
-        // TODO(rusty-bends-overhaul): reserved model, largest target step,
-        // draft, shortlist and zero storage cover each allocation once, including page rounding.
-        let nic = taps.map_or(0, DirectPlan::hbm_bytes);
-        let projection = if taps.is_some_and(DirectPlan::observes) {
-            taps::check_object(pins)?;
-            taps::BYTES
-        } else {
-            0
-        };
-        let [tower, encoding] = site.map(Site::hbm_split).transpose()?.unwrap_or_default();
-        let used = [
-            tower,
-            encoding,
-            nic,
-            projection,
-            layout.bytes(),
-            scratch,
-            shortlist_bytes,
-            weights,
-            state,
-            temp,
-            ids,
-            reset::BYTES,
-        ]
-        .into_iter()
-        .try_fold(0u64, u64::checked_add)
-        .ok_or("Direct HBM overflow")?;
-        let hbm_bytes = used
-            .checked_add(4096)
-            .and_then(|b| b.checked_next_multiple_of(4096))
-            .ok_or("Direct alignment overflow")?;
-        let config = DagConfig {
-            hbm_bytes,
-            shared_bytes: g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
-        }
-        .validate_compact()?;
-        let mut report = MemReport::new();
-        for (cat, part, label, bytes) in [
-            (CatWeights, "target", "weights and tables", layout.weights),
-            (CatKv, "target", "attention caches", layout.kv),
-            (CatCheckpoints, "target", "replay state", layout.recurrent),
-            (CatScratch, "target", "step I/O", layout.step_io),
-            (CatScratch, "target", "reusable activations", scratch),
-            (CatScratch, "target", "token and route staging", ids),
-            (CatScratch, "shortlist", "Direct logit shortlist", shortlist_bytes),
-            (CatWeights, "DFlash2", "weights and vocabulary", weights),
-            (CatCheckpoints, "DFlash2", "context and block state", state),
-            (CatScratch, "DFlash2", "activations and residual taps", temp),
-            (CatWeights, "vision tower", "BF16 encoder and merger", tower),
-            (CatScratch, "vision workspace", "encoder activations", encoding),
-            (CatOther, "NIC", "attention and probe staging", nic),
-            (
-                CatOther,
-                "NIC",
-                "verified route planes and offsets",
-                projection,
-            ),
-            (CatOther, "reset", "zero source", reset::BYTES),
-            (CatOther, "model", "page padding", config.hbm_bytes - used),
-            (
-                CatOther,
-                "SCAL",
-                "commands and kernels",
-                config.shared_bytes,
-            ),
-            (CatOther, "SCAL", "setup pages", SETUP),
-            (CatOther, "SCAL", "H6 coefficients", H6_BYTES),
-            (CatOther, "SCAL", "Compact tables", COMPACT),
-        ] {
-            report.add(cat, part, label, bytes)
-        }
-        report.set_source("SCAL", if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL DFusion" });
-        if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
-            || !report.unclassified().is_empty()
-        {
-            return Err("incomplete Direct verifier memory plan".into());
-        }
         Ok(Self {
             plans,
             libraries,
@@ -766,6 +676,128 @@ impl Setup {
         Ok(model)
     }
 }
+/// What a verifier with given target plans takes of the card.
+struct Memory {
+    draft: Option<speculate::Plans>,
+    scratch: u64,
+    config: DagConfig,
+    report: MemReport,
+}
+
+impl Memory {
+    fn of(
+        spec: &ModelSpec,
+        pins: &Path,
+        dir: Option<&Path>,
+        plans: &[RowsPlan],
+        taps: Option<&DirectPlan>,
+        site: Option<&Site>,
+    ) -> Result<Self> {
+        use super::super::decode::{COMPACT, SETUP};
+        use crate::verified::HbmCat::*;
+        let layout = &plans.first().ok_or("missing target widths")?.layout;
+        let banks = packed::catalog(&plans[0])?;
+        for p in &plans[1..] {
+            if p.layout != *layout || p.max_ctx != plans[0].max_ctx || packed::catalog(p)? != banks {
+                return Err("incompatible target layouts".into());
+            }
+        }
+        let shortlist_bytes = super::super::shortlist::reserved_bytes(8);
+        let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, plans)).transpose()?;
+        let [weights, state, temp] = draft.as_ref().map_or([0; 3], speculate::Plans::memory);
+        let scratch = plans
+            .iter()
+            .map(|p| p.scratch_bytes)
+            .max()
+            .ok_or("missing target widths")?;
+        let ids = line_bytes(super::super::planner::RING);
+        // TODO(rusty-bends-overhaul): reserved model, largest target step,
+        // draft, shortlist and zero storage cover each allocation once, including page rounding.
+        let nic = taps.map_or(0, DirectPlan::hbm_bytes);
+        let projection = if taps.is_some_and(DirectPlan::observes) {
+            taps::check_object(pins)?;
+            taps::BYTES
+        } else {
+            0
+        };
+        let [tower, encoding] = site.map(Site::hbm_split).transpose()?.unwrap_or_default();
+        let used = [
+            tower,
+            encoding,
+            nic,
+            projection,
+            layout.bytes(),
+            scratch,
+            shortlist_bytes,
+            weights,
+            state,
+            temp,
+            ids,
+            reset::BYTES,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or("Direct HBM overflow")?;
+        let hbm_bytes = used
+            .checked_add(4096)
+            .and_then(|b| b.checked_next_multiple_of(4096))
+            .ok_or("Direct alignment overflow")?;
+        let config = DagConfig {
+            hbm_bytes,
+            shared_bytes: g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
+        }
+        .validate_compact()?;
+        let mut report = MemReport::new();
+        for (cat, part, label, bytes) in [
+            (CatWeights, "target", "weights and tables", layout.weights),
+            (CatKv, "target", "attention caches", layout.kv),
+            (CatCheckpoints, "target", "replay state", layout.recurrent),
+            (CatScratch, "target", "step I/O", layout.step_io),
+            (CatScratch, "target", "reusable activations", scratch),
+            (CatScratch, "target", "token and route staging", ids),
+            (CatScratch, "shortlist", "Direct logit shortlist", shortlist_bytes),
+            (CatWeights, "DFlash2", "weights and vocabulary", weights),
+            (CatCheckpoints, "DFlash2", "context and block state", state),
+            (CatScratch, "DFlash2", "activations and residual taps", temp),
+            (CatWeights, "vision tower", "BF16 encoder and merger", tower),
+            (CatScratch, "vision workspace", "encoder activations", encoding),
+            (CatOther, "NIC", "attention and probe staging", nic),
+            (
+                CatOther,
+                "NIC",
+                "verified route planes and offsets",
+                projection,
+            ),
+            (CatOther, "reset", "zero source", reset::BYTES),
+            (CatOther, "model", "page padding", config.hbm_bytes - used),
+            (
+                CatOther,
+                "SCAL",
+                "commands and kernels",
+                config.shared_bytes,
+            ),
+            (CatOther, "SCAL", "setup pages", SETUP),
+            (CatOther, "SCAL", "H6 coefficients", H6_BYTES),
+            (CatOther, "SCAL", "Compact tables", COMPACT),
+        ] {
+            report.add(cat, part, label, bytes)
+        }
+        report.set_source("SCAL", if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL DFusion" });
+        if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
+            || !report.unclassified().is_empty()
+        {
+            return Err("incomplete Direct verifier memory plan".into());
+        }
+        Ok(Self { draft, scratch, config, report })
+    }
+
+    /// Every byte the plan takes on the card, SDK reservations included.
+    fn planned(&self) -> u64 {
+        use super::super::decode::{COMPACT, SETUP};
+        self.config.hbm_bytes + self.config.shared_bytes + SETUP + H6_BYTES + COMPACT
+    }
+}
+
 enum Proposer {
     Flash(Box<speculate::Device>),
     Seed(reset::Reset),
@@ -802,6 +834,42 @@ impl Resident<'_, '_> {
         match &self.draft {
             Proposer::Flash(device) => device.verify(&mut self.session),
             Proposer::Seed(reset) => reset.verify(&mut self.session),
+        }
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    /// A DFlash2 verifier reads prompts in 64-row tiles wherever they fit beside the verify
+    /// widths, on the release objects (`GAUDIUM_KERNELS`) and the checkpoints
+    /// (`GAUDIUM_QWEN4_DIR`, `GAUDIUM_DFLASH2_DIR`).
+    #[test]
+    #[ignore = "reads the release objects and both checkpoints"]
+    fn dflash2_verifiers_take_the_widest_prompt_tiles_that_fit() {
+        let pins = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS").unwrap());
+        let model = std::path::PathBuf::from(std::env::var("GAUDIUM_QWEN4_DIR").unwrap());
+        let drafter = std::path::PathBuf::from(std::env::var("GAUDIUM_DFLASH2_DIR").unwrap());
+        let mut spec = crate::engine::model_spec(&model).unwrap();
+        spec.moe_routed = true;
+        for ctx in [4096u64, 131_072, 262_144, 524_288, 1_048_576] {
+            let t = Instant::now();
+            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None) {
+                Ok(s) => {
+                    let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
+                    assert_eq!(&widths[..4], &[1, 2, 4, 8]);
+                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None).unwrap().planned() <= HBM_LIMIT || widths.len() == 4);
+                    eprintln!(
+                    "ctx={ctx} widths={:?} planned={:.2}GiB scratch={:.2}GiB commit={} ({:.1}s)",
+                    s.plans.iter().map(|p| p.rows).collect::<Vec<_>>(),
+                    s.report.total_bytes() as f64 / (1u64 << 30) as f64,
+                    s.scratch as f64 / (1u64 << 30) as f64,
+                    s.prefill_commit,
+                    t.elapsed().as_secs_f64()
+                )}
+                Err(e) => panic!("ctx={ctx}: {e}"),
+            }
         }
     }
 }
