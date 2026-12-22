@@ -266,6 +266,32 @@ fn a_core_is_given_only_the_rows_of_its_lane_under_the_limit() {
     assert!(core_rows(0, 4, &[]).is_empty());
 }
 
+/// The NaN watchdog is given every accepted row of a lane, also past row 64 of a batched step and
+/// past the core's 32 rows per request; the requests are split for the core (#362).
+#[test]
+fn the_watchdog_is_given_every_row_of_its_lane() {
+    // the fifth lane of 16 rows of a batched step (row 64 on): the core list skipped it
+    let rows: Vec<u32> = (0..16).collect();
+    assert!(core_rows(64, 16, &rows).is_empty());
+    assert_eq!(watchdog_rows(64, 16, &rows), (64..80).collect::<Vec<u64>>());
+    // a lane of 48 accepted rows: more than one request holds
+    let many: Vec<u32> = (0..48).collect();
+    assert_eq!(watchdog_rows(100, 48, &many).len(), 48);
+    // a row past the width ends the list, as for the other cores
+    assert_eq!(watchdog_rows(16, 8, &[0, 8, 1]), vec![16]);
+    // eight lanes of draft-k + 1 = 16 rows: 128 rows, all scanned
+    let stride = 4096;
+    let addr = 0x1001_6000_0040_0000u64;
+    let mut all = Vec::new();
+    for lane in 0..8 {
+        let r = watchdog_rows(lane * 16, 16, &rows);
+        let (parts, unscanned) = crate::nic::watchdog::scan_parts(addr, stride, stride, &r);
+        assert_eq!(unscanned, 0);
+        all.extend(parts.iter().flat_map(|p| p.rows.iter().map(move |&x| (p.addr - addr) / stride + u64::from(x))));
+    }
+    assert_eq!(all, (0..128).collect::<Vec<u64>>());
+}
+
 #[test]
 fn a_batched_launch_binds_one_buffer_of_every_slots_tensor() {
     let names = vec!["L47_out".to_string(), "s0_L35_qb".to_string(), "s1_L35_qb".to_string()];

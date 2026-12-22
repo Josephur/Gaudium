@@ -903,6 +903,16 @@ pub fn core_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// The rows of a step's buffer the NaN watchdog scans for a lane whose block starts at row
+/// `row0` and is `width` rows wide: its accepted rows up to the first past the width (as
+/// [`core_rows`]), with no cap on the
+/// count or on the row (the scan is split into requests the core takes, `watchdog::scan_parts`).
+pub fn watchdog_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u64> {
+    // TODO(rusty-bends-overhaul): every accepted row below the lane's width is listed, at
+    // row0 + its index, so no lane of a batched step goes unscanned.
+    rows.iter().map(|&i| u64::from(i)).take_while(|&i| i < width).map(|i| v::it_row(row0, i)).collect()
+}
+
 /// The rows `0..n` (a chain's accepted rows, each at its own position).
 pub fn first_rows(n: usize) -> Vec<u32> {
     (0..n as u32).collect()
@@ -1448,16 +1458,19 @@ impl Taps {
             if let (Some((w, unit)), Some(b)) = (&self.watchdog, &st.breaker) {
                 let name = (self.model.hidden_name)(*unit);
                 let hid = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
-                let rows = core_rows(p.row0, p.trows, p.rows);
-                if let (Some(addr), true) = (hid, give(&rows)) {
-                    if crate::circuit_breaker::test_nan_step() == Some(shown) {
+                // every accepted row of the lane, wherever it lies in the batched step: rows past
+                // the core's row list go in further requests from a later address (#362)
+                let rows = watchdog_rows(p.row0, p.trows, p.rows);
+                if let (Some(addr), false) = (hid, rows.is_empty()) {
+                    let (parts, unscanned) = watchdog::scan_parts(addr, self.model.hidden_stride, 2 * self.model.hidden, &rows);
+                    if let (Some(part), Some(_)) = (parts.first(), crate::circuit_breaker::test_nan_step().filter(|&s| s == shown)) {
                         // the test hook: a NaN in this step's first scanned row, which nothing reads after the step
-                        let at = addr + u64::from(rows[0]) * self.model.hidden_stride + 2 * crate::circuit_breaker::TEST_NAN_ELEM;
+                        let at = part.addr + u64::from(part.rows[0]) * self.model.hidden_stride + 2 * crate::circuit_breaker::TEST_NAN_ELEM;
                         dev.copy_h2d_sync(&crate::circuit_breaker::TEST_NAN_BITS.to_le_bytes(), at)
                             .map_err(|e| format!("{}: {e}", crate::circuit_breaker::TEST_NAN_ENV))?;
                         eprintln!("[gaudium] {}: a NaN planted in the row the NIC core scans for decode step {shown}", crate::circuit_breaker::TEST_NAN_ENV);
                     }
-                    w.step(watchdog::StepJob { lane: p.lane, breaker: Arc::clone(b), launch: tl.n, ring, step: shown, addr, rows });
+                    w.step(watchdog::StepJob { lane: p.lane, breaker: Arc::clone(b), launch: tl.n, ring, step: shown, parts, unscanned });
                 }
             }
         }
