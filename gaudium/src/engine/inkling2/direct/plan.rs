@@ -1,0 +1,209 @@
+//! The device memory of a Direct Inkling 2 load, from the graphs it runs, before any allocation.
+//!
+//! The persistent buffers are the decode step's at the widest context bucket (weights, global
+//! K/V caches, sliding rings and convolution histories, the step's named activations); a prompt
+//! tile adds its row buffers and the largest scratch area any of its application graphs needs
+//! (intermediates packed by lifetime, [`super::bind::scratch`]). Nothing is keyed on a model
+//! name or a fixed context list: every byte comes from the checkpoint's description, the context
+//! and the tile.
+
+use super::{bind, lower};
+use crate::engine::inkling2::{
+    build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
+    is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
+    IK_CHUNK,
+};
+use crate::synapse::graph::GraphBuilder;
+use g2cf_exec::tpc::KERNEL_BYTES;
+use std::collections::BTreeMap;
+
+/// The widest prompt tile the plan tries first; it halves down to [`MIN_TILE`] when a context
+/// does not fit (the graph-compiler path's tile bounds).
+pub(crate) const MAX_TILE: u64 = crate::engine::inkling2::IK_MAX_PREFILL_TILE;
+pub(crate) const MIN_TILE: u64 = 8;
+
+/// Device bytes of one configuration, by category.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub max_ctx: u64,
+    pub tile: u64,
+    /// Weights and tables (expert codes as packed, dense matrices in the layout the products read).
+    pub weights: u64,
+    /// Global layers' K/V caches, which grow with the context.
+    pub kv: u64,
+    /// Sliding K/V rings and short-convolution histories (bounded).
+    pub rings: u64,
+    /// The step's named activations and the prompt tile's row buffers.
+    pub acts: u64,
+    /// The largest lifetime-packed scratch of a prompt graph.
+    pub scratch: u64,
+    /// One instruction window per kernel text.
+    pub code: u64,
+    /// Every persistent buffer by name with its bytes (the arena allocates exactly these).
+    pub buffers: BTreeMap<String, u64>,
+}
+
+fn up(n: u64) -> Result<u64, String> {
+    n.checked_next_multiple_of(bind::ALIGN).ok_or_else(|| "buffer size overflows".to_string())
+}
+
+fn add(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_add(b).ok_or_else(|| "Inkling 2 Direct plan overflows u64".to_string())
+}
+
+impl Plan {
+    /// All bytes the load allocates in its arena.
+    pub(crate) fn total(&self) -> Result<u64, String> {
+        [self.weights, self.kv, self.rings, self.acts, self.scratch, self.code]
+            .into_iter()
+            .try_fold(0, add)?
+            .checked_next_multiple_of(4096)
+            .ok_or_else(|| "Inkling 2 Direct plan overflows u64".to_string())
+    }
+
+    /// The memory plan as a session reserves it (the arena plus the SDK's pools and headroom).
+    pub(crate) fn serving_bytes(&self) -> Result<u64, String> {
+        crate::engine::direct_owner::stock_total(self.total()?)
+    }
+}
+
+/// The prompt graphs of a tile: embedding, every application kind, the final mix and the head.
+fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
+    let nch = max_ctx / IK_CHUNK;
+    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
+    for kind in d.kinds() {
+        g.push(try_build_app_graph(d, kind, tile, max_ctx, nch, &[])?);
+    }
+    Ok(g)
+}
+
+/// A named tensor of a prompt graph that no other graph reads: the application's attention
+/// scores, dequantised experts and the like, recomputed by every application. Direct packs them
+/// with the graph's intermediates.
+pub(crate) fn prompt_scratch(name: &str) -> bool {
+    !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name))
+}
+
+/// The plan of `d` (routed experts as loaded) at `max_ctx` positions (a positive multiple of
+/// [`IK_CHUNK`]) with prompt tiles of `tile` rows.
+// TODO(rusty-bends-overhaul): every persistent buffer a graph of the load names is in `buffers`
+// with at least the bytes any graph's view of it has, and total() is the sum of the categories.
+pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String> {
+    if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
+        return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
+    }
+    let nch = max_ctx / IK_CHUNK;
+    let mut p = Plan { max_ctx, tile, ..Default::default() };
+    let step = try_build_step_graph(d, max_ctx, nch, 1, &[])?;
+    let mut texts = std::collections::BTreeSet::new();
+    let mut note = |l: &lower::Lowered| {
+        for op in &l.ops {
+            if let lower::Work::Tpc(c) = &op.work {
+                texts.insert(c.kernel);
+            }
+        }
+    };
+    let ls = lower::lower(&step)?;
+    note(&ls);
+    for b in ls.buffers.iter().filter(|b| b.persistent) {
+        let e = p.buffers.entry(b.name.clone()).or_insert(0);
+        *e = (*e).max(b.bytes);
+    }
+    for (name, &bytes) in &p.buffers {
+        let b = up(bytes)?;
+        let cat = if is_weight_name(name) {
+            &mut p.weights
+        } else if is_kv_name(name) && !name.ends_with("ring") {
+            &mut p.kv
+        } else if is_kv_name(name) || is_hist_name(name) {
+            &mut p.rings
+        } else {
+            &mut p.acts
+        };
+        *cat = add(*cat, b)?;
+    }
+    for g in prompt_graphs(d, tile, max_ctx)? {
+        let l = lower::lower_with(&g, &prompt_scratch)?;
+        note(&l);
+        p.scratch = p.scratch.max(bind::scratch(&l)?.1);
+    }
+    // A prompt tile's row buffers: the block and message states it keeps, the layer input and
+    // output, the tile's ids and positions.
+    let (_, rows) = source_buffers_keep(&d.wires[..d.n_apps], d.fin_states(), &d.keep_srcs);
+    let row = up(2 * d.hid * tile)?;
+    let n_rows = u64::try_from(rows).map_err(|e| e.to_string())? + 4;
+    p.acts = add(p.acts, row.checked_mul(n_rows).ok_or("row buffers overflow")?)?;
+    p.acts = add(p.acts, up(4 * tile)?)?;
+    p.code = KERNEL_BYTES * texts.len() as u64;
+    Ok(p)
+}
+
+/// The widest tile from [`MAX_TILE`] down to [`MIN_TILE`] whose plan at `max_ctx` fits `budget`
+/// bytes as a session reserves it; otherwise the refusal names the bytes the smallest tile needs.
+// TODO(rusty-bends-overhaul): Ok(p) => p.serving_bytes() <= budget and no wider tile fits; Err
+// iff even MIN_TILE does not fit.
+pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String> {
+    let mut tile = MAX_TILE;
+    loop {
+        let p = build(d, max_ctx, tile)?;
+        let need = p.serving_bytes()?;
+        if need <= budget {
+            return Ok(p);
+        }
+        if tile <= MIN_TILE {
+            return Err(format!(
+                "Inkling 2 Direct: a context of {max_ctx} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles), {budget} are free",
+                p.weights, p.kv, p.rings, p.acts, p.scratch
+            ));
+        }
+        tile /= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::inkling2::{packer::IkExpertFmt, tests::mini};
+
+    fn mini_routed(rows: u64) -> IkDims {
+        let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
+        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts)
+    }
+
+    /// Every multiple of 4,096 up to the Mini's 1,048,576 positions has a plan; the context's
+    /// growth lands in the K/V caches, linearly, the per-position log-scale table, the step's
+    /// attention buffers and the prompt graphs' scratch.
+    #[test]
+    fn every_context_bucket_has_a_plan_linear_in_kv() {
+        let d = mini_routed(MAX_TILE);
+        let one = build(&d, IK_CHUNK, MAX_TILE).unwrap();
+        let mut last = one.clone();
+        for nch in (2..=256u64).step_by(if cfg!(debug_assertions) { 31 } else { 1 }).chain([256]) {
+            let p = build(&d, nch * IK_CHUNK, MAX_TILE).unwrap();
+            // The log-scale table `tau` has one f32 per position; the other weights are fixed.
+            assert_eq!(p.weights, one.weights + 4 * (p.max_ctx - one.max_ctx), "weights at {nch}");
+            assert_eq!(p.rings, one.rings, "rings at {nch}");
+            assert_eq!(p.kv, one.kv * nch, "K/V at {nch}");
+            assert!(p.total().unwrap() > last.total().unwrap() || nch == last.max_ctx / IK_CHUNK);
+            last = p;
+        }
+        // 1M positions: 8 global applications x 8 heads x 128 x 1M x 2 (K and V) x 2 bytes.
+        assert_eq!(last.kv, 8 * 8 * 128 * (1 << 20) * 2 * 2);
+        eprintln!("1M plan: {last:?}", last = Plan { buffers: Default::default(), ..last });
+        // On a card with 94 GiB free the full context still reads prompts in tiles.
+        let p = fit(&d, 256 * IK_CHUNK, 94 << 30).unwrap();
+        eprintln!("1M fit: tile {} serving {}", p.tile, p.serving_bytes().unwrap());
+        assert!(p.tile >= MIN_TILE);
+    }
+
+    #[test]
+    fn a_context_that_does_not_fit_is_refused_with_its_bytes() {
+        let d = mini_routed(MAX_TILE);
+        let p = build(&d, 4 * IK_CHUNK, MAX_TILE).unwrap();
+        let need = p.serving_bytes().unwrap();
+        assert_eq!(fit(&d, 4 * IK_CHUNK, need).unwrap().tile, MAX_TILE);
+        let small = build(&d, 4 * IK_CHUNK, MIN_TILE).unwrap().serving_bytes().unwrap();
+        let e = fit(&d, 4 * IK_CHUNK, small - 1).unwrap_err();
+        assert!(e.contains(&small.to_string()) && e.contains(&(small - 1).to_string()), "{e}");
+    }
+}

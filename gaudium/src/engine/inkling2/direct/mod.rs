@@ -1,0 +1,120 @@
+//! Direct-SCAL engine for the Inkling 2 decoders (#425).
+//!
+//! Direct runs the graphs the graph-compiler path builds from the one model description in
+//! `inkling2.rs`: [`lower`] maps every node to a pinned TPC text or an MME product, [`bind`] gives
+//! every buffer its device address and derives the DAG edges from the bytes each operation reads
+//! and writes. Nothing here depends on a model name; widths, head counts and expert formats come
+//! from the checkpoint's description.
+// The runtime that calls these lands in the same change (#425); until then the host tests do.
+#![allow(dead_code)]
+
+pub(crate) mod bind;
+pub(crate) mod kernels;
+pub(crate) mod lower;
+pub(crate) mod plan;
+
+#[cfg(test)]
+mod tests {
+    use super::{bind, kernels, lower};
+    use crate::engine::inkling2::{
+        build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
+        try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK, IK_MAX_PREFILL_TILE,
+    };
+    use crate::synapse::graph::GraphBuilder;
+    use g2cf_exec::{arena::Arena, packets::dag::Operation, tpc::Operand};
+    use std::collections::BTreeMap;
+
+    fn routed(rows: u64) -> IkDims {
+        let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
+        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts)
+    }
+
+    #[derive(Default, Debug)]
+    struct Count {
+        ops: usize,
+        tpc: usize,
+        mme: usize,
+        tiles: u64,
+        edges: usize,
+        widest_wait: usize,
+        scratch: u64,
+    }
+
+    /// Lowers `g`, binds it on a fake HBM range and builds every operation as the runtime would:
+    /// every MME descriptor and every TPC launch's contract (element kinds, dense views, disjoint
+    /// outputs, at most 24 cores).
+    fn check(g: &GraphBuilder) -> Count {
+        let l = lower::lower(g).unwrap_or_else(|e| panic!("{}: {e}", g.recipe_name()));
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
+        let mut persistent = BTreeMap::new();
+        for b in l.buffers.iter().filter(|b| b.persistent) {
+            persistent.insert(b.name.clone(), arena.persistent(b.bytes, bind::ALIGN).unwrap());
+        }
+        let (_, need) = bind::scratch(&l).unwrap();
+        let area = arena.persistent(need.max(bind::ALIGN), bind::ALIGN).unwrap();
+        let spans = bind::spans(&l, &persistent, area).unwrap();
+        let mut c = Count { ops: l.ops.len(), scratch: need, ..Default::default() };
+        for op in &l.ops {
+            match &op.work {
+                lower::Work::Tpc(call) => {
+                    c.tpc += 1;
+                    let def = &kernels::DEFS[call.kernel as usize];
+                    let t = bind::tensors(op, &spans).unwrap();
+                    assert_eq!(t.len(), def.operands.len(), "{}", op.node);
+                    let kinds: Vec<Operand> = op
+                        .inputs
+                        .iter()
+                        .map(|v| Operand::Input(kernels::element(v.dtype).unwrap()))
+                        .chain(op.outputs.iter().map(|v| Operand::Output(kernels::element(v.dtype).unwrap())))
+                        .collect();
+                    assert_eq!(kinds, def.operands, "{} ({})", op.node, def.file);
+                    assert_eq!(call.scalars.len(), def.scalars, "{}", op.node);
+                    (def.validate)(&t, &call.scalars, &call.space).unwrap_or_else(|e| panic!("{}: {e:?}", op.node));
+                }
+                lower::Work::Matrix(m) => {
+                    let v = |o: &lower::Operand| bind::view(&spans, o).unwrap();
+                    let ops = lower::products(*m, v(&op.inputs[0]), v(&op.inputs[1]), v(&op.outputs[0]))
+                        .unwrap_or_else(|e| panic!("{}: {e}", op.node));
+                    c.mme += ops.len();
+                    for o in ops {
+                        c.tiles += u64::from(match o {
+                            Operation::Gemm(g) => g.tile_count(),
+                            Operation::Fp32(g) => g.tile_count(),
+                            _ => unreachable!(),
+                        });
+                    }
+                }
+            }
+        }
+        let edges = bind::edges(&l, &spans).unwrap();
+        c.edges = edges.iter().map(Vec::len).sum();
+        c.widest_wait = edges.iter().map(Vec::len).max().unwrap_or(0);
+        c
+    }
+
+    #[test]
+    fn the_mini_decode_step_lowers_whole() {
+        let d = routed(1);
+        for nch in [1, 4] {
+            let g = try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap();
+            let c = check(&g);
+            eprintln!("step nch={nch}: {c:?}");
+            assert!(c.ops > 0 && c.tpc > 0 && c.mme > 0);
+            // Every tensor of the step is named: the step keeps them between calls.
+            assert_eq!(c.scratch, 0);
+        }
+    }
+
+    #[test]
+    fn the_mini_prompt_graphs_lower_whole() {
+        let t = IK_MAX_PREFILL_TILE;
+        let d = IkDims::from_spec(&mini(), t).unwrap();
+        for g in [build_embed_graph(&d, t, &[]), build_final_graph(&d, t, &[]), build_head_graph(&d, &[])] {
+            eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+        }
+        for kind in d.kinds() {
+            let g = try_build_app_graph(&d, kind, t, 4 * IK_CHUNK, 4, &[]).unwrap();
+            eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+        }
+    }
+}

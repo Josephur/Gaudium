@@ -67,6 +67,8 @@ pub struct TensorView<'a> {
     pub dims: &'a [u64],
     pub bytes: u64,
     pub persistent: bool,
+    /// Element type (a lowering to Direct-SCAL picks the operand kinds from it).
+    pub dtype: SynDataType,
 }
 
 /// One graph node with its input / output tensors (`GraphBuilder::node_io_views`).
@@ -701,6 +703,7 @@ impl GraphBuilder {
                 dims: t.dims.as_slice(),
                 bytes: elems.saturating_mul(t.dtype.byte_size()),
                 persistent: t.section.is_some(),
+                dtype: t.dtype,
             }
         };
         self.nodes
