@@ -696,14 +696,18 @@ fn print_usage() {
          \x20                       its block drafter, 1 draft in its routed form, 7 dense, as\n\
          \x20                       --spec mtp finds it).\n\
          \x20                       A request with presence / frequency / repetition penalties\n\
-         \x20                       or logit_bias decodes at K=0 (its tokens are picked on the\n\
-         \x20                       host from the read-back logits, over every generated token,\n\
-         \x20                       reasoning included). So does structured output (chat\n\
+         \x20                       or logit_bias, or with structured output, has its tokens\n\
+         \x20                       picked on the host from the logits, over every generated\n\
+         \x20                       token, reasoning included. It keeps the drafter with\n\
+         \x20                       DSpine and DFlash2 chain drafters on Qwen3 / Qwen3.5 /\n\
+         \x20                       Qwen3.8 and with Muse Glimmer Direct on one lane, and\n\
+         \x20                       decodes at K=0 elsewhere; the tokens are the same\n\
+         \x20                       (docs/server.md). Structured output is chat\n\
          \x20                       response_format json_object / json_schema, function tools\n\
          \x20                       with \"strict\": true, Messages output_config.format and strict\n\
-         \x20                       tools, Responses text.format and strict function tools): each\n\
-         \x20                       answer token is masked to what the schema admits;\n\
-         \x20                       the reasoning stays free\n\
+         \x20                       tools, and Responses text.format and strict function tools:\n\
+         \x20                       each answer token is masked to what the schema admits; the\n\
+         \x20                       reasoning stays free\n\
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
          \x20                       Inkling 2 and Qwen4-MoE when supported, dense otherwise),\n\
          \x20                       dense or routed (faster decode, its own token stream)\n\
@@ -719,10 +723,7 @@ fn print_usage() {
          \x20                       (default: on for Qwen3.5-MoE with K=0, its MTP head, or a\n\
          \x20                       DFlash2 drafter, dense or routed, text or vision, and\n\
          \x20                       uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off\n\
-         \x20                       to force one lane). Compatibility: because it defaults to on,\n\
-         \x20                       existing `--parallel` setups when serving more than one lane\n\
-         \x20                       reject host-picked sampling penalties, logit_bias, and\n\
-         \x20                       structured output with HTTP 400 unless `<id>=off` is set.\n\
+         \x20                       to force one lane).\n\
          \x20                       Host-spilled expert slots stay at one lane. Its batched\n\
          \x20                       steps take minutes each to compile and a load or a\n\
          \x20                       request waits for them: run --serve --build-cache\n\
