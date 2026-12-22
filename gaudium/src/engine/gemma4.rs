@@ -622,7 +622,8 @@ pub(super) fn g4_linear_as(
 /// the graph compiler's persistent-output reuse off. (The compiler splits an FP8 GEMM into an MME
 /// node writing unscaled sums and a scaling node, and may park those sums in the memory of a
 /// persistent output a later node writes; a ring or a cache is written only in part by its
-/// kernel, so the rest would keep them.)
+/// kernel, so the rest would keep them.) A graph that writes a cache or ring marks it kept, which
+/// turns the reuse off in BF16 too.
 fn g4_graph(d: &G4Dims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let mut gb = GraphBuilder::new(name);
     record_elfs(&mut gb, elf_hashes);
@@ -781,6 +782,10 @@ fn append_g4_layer(
             &[qb, kcache, vcache],
             &u32_params(&[0, u32::from(!glob)]),
         );
+        // the prep writes some rows of the cache or ring: the compiler must not park a workspace
+        // tensor in the rest (persistent-output reuse goes off with a kept tensor)
+        gb.mark_kept(kcache);
+        gb.mark_kept(vcache);
     }
     if io.kv_only {
         return qb;
@@ -930,23 +935,7 @@ fn append_g4_layer(
     out
 }
 
-/// Splits `x {d, sum ts}` along axis 1 into one intermediate `{d, ts[j]}` per group.
-pub(super) fn split_groups(
-    gb: &mut GraphBuilder,
-    x: TensorId,
-    dt: SynDataType,
-    d: u64,
-    ts: &[u64],
-    name: &str,
-) -> Vec<TensorId> {
-    let parts: Vec<TensorId> = ts
-        .iter()
-        .enumerate()
-        .map(|(j, &t)| gb.add_intermediate(format!("{name}_g{j}"), dt, &[d, t]))
-        .collect();
-    gb.op_split(format!("{name}_split"), x, &parts, 1);
-    parts
-}
+pub(super) use crate::engine::qwen3::spec::dspine::split_groups;
 
 /// Splits `x {d, b}` along axis 1 into `b` intermediate columns `{d, 1}`.
 pub(super) fn split_cols(
@@ -5058,6 +5047,22 @@ pub(crate) mod tests {
         assert!(g4_poisoned(true, false));
         assert!(g4_poisoned(false, true));
         assert!(g4_poisoned(true, true));
+    }
+
+    /// Every single-lane graph that writes a K/V cache or ring keeps it from the compiler's
+    /// persistent-output reuse, in BF16 as in FP8 (#198).
+    #[test]
+    fn single_lane_graphs_keep_the_caches_they_write() {
+        let d = G4Dims::from_spec(&e2b(), 256, G4NormMode::Row).unwrap();
+        let step = build_step_graph(&d, 8192, 2, &[]);
+        assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&step) > 0);
+        assert!(step.persistent_reuse_off());
+        let samp = build_step_samp_graph(&d, 8192, 2, &[]);
+        assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&samp) > 0);
+        for kind in d.kinds() {
+            let gb = build_layer_graph(&d, kind, 256, 8192, 2, &[]);
+            crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
+        }
     }
 
     fn spec_json(extra_tc: &str, layers: usize, global_every: usize) -> String {

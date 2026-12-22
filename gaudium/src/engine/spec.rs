@@ -3190,7 +3190,9 @@ impl SpecRuntime {
 /// P x V GEMM), so no row with undefined contents stays in a tap buffer.
 fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
     use crate::verified::{dt_pad_bytes, dt_pad_from};
-    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    // an error below returns with zeroing launches queued: the request's error path drains every
+    // stream before anything is freed or reused (`generate_cancellable`)
+    let written = eng.moe_rx.undefined_end(tile_len, eng.prefill_tile);
     let row = eng.spec.hidden * 2;
     let bytes = dt_pad_bytes(tile_len, written, row);
     let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {

@@ -589,7 +589,7 @@ pub(crate) fn open_weights(
 /// (The drafters with batched speculative steps: DSpine, DFlash2 and an MTP chain, with the
 /// checkpoint or the replay form of the verify rows.)
 /// The load and the off-card cache build both ask here, so they plan for the same streams.
-fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
+pub(crate) fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
     let lane_drafter = crate::engine::lane_drafter(
         cfg.spec.as_ref().map(|sc| sc.method.lane_kind()),
         crate::engine::lane_verify(&cfg.step, cfg.lanes),
@@ -2459,6 +2459,9 @@ impl Qwen3Engine {
             if let Some(line) = moe_cache.describe(&spec) {
                 eprintln!("[gaudium] {line}");
             }
+        }
+        for line in moe_cache.unused_asks(cfg) {
+            eprintln!("[gaudium] {line}");
         }
         if let Some(ar) = moe_autoround_plan(cfg, &spec, n_lanes)? {
             for elf in ar.required_elfs() {

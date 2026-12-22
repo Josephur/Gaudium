@@ -33,9 +33,13 @@
 //!   layer recipe, copies the experts in no slot into a staging tensor (`MS_EW12`, `MS_EW3`, one
 //!   layer's worth), writes slot and staging indices over the tile's ids and runs the layer's
 //!   experts on both (`ms_stage_sid`). It changes no slot.
+//! - **Packed slots** (`--moe-cache-tier packed-slots`, `engine/moe_pack.rs`): the same slots,
+//!   store and staging with FP8 codes instead of BF16 (half the bytes per part); every expert's
+//!   scales and one expanded layer stay on the card, and a pass expands the codes it reads.
 //!
 //! Where an expert's weights are read from never changes what is computed: the experts' bytes
-//! are the load's own, and the expert-select node gets the same rows, weights and order.
+//! are the load's own (for packed slots, up to the sign of a zero weight: see `moe_pack.rs`),
+//! and the expert-select node gets the same rows, weights and order.
 //!
 //! What stays out of the verified core and why: the copies, streams and the thread (I/O), the
 //! order "data, sync, then table entry" (stream semantics), and the parked-gate argument above
@@ -213,24 +217,7 @@ impl SlotPlan {
         }
         // the layout the graphs will allocate, whichever layers spill: within what the plan
         // counts (`ms_alloc_fits_budget`, `ms_alloc_short_in_store`)
-        let ms = MoeSlots {
-            plan,
-            ..MoeSlots::default()
-        };
-        let (mut sum, mut short) = (0u64, 0u64);
-        let spill_slots = ms_spill_slots(plan, ne);
-        for l in 0..n {
-            let s = ms.layer_slots(l, n, ne);
-            sum = sum.saturating_add(s);
-            short += u64::from(s < ne);
-            // every reader of a spilled layer's slots (the staged prefill recipe, the staging
-            // indices, the fills) assumes the plan's one slot count
-            if s < ne && s != spill_slots {
-                return Err(format!(
-                    "moe cache: layer {l} keeps {s} slots, the plan's spilled layers keep {spill_slots}"
-                ));
-            }
-        }
+        let (sum, short) = slot_totals(plan, n, ne)?;
         if !ms_alloc_ok(sum, short, plan, n, ne) {
             return Err(format!(
                 "moe cache: the layers' slots ({sum} slots, {short} spilled layers) are outside the plan {plan:?}"
@@ -744,42 +731,45 @@ impl SlotRt {
             return Err("moe cache: host expert store is unavailable after an unconfirmed drain".into());
         }
         let base = self.host.as_ptr();
-        let mut sid = Vec::with_capacity(n);
-        for &id in &ids {
-            let e = usize::try_from(id)
-                .ok()
-                .filter(|&e| e < ne)
-                .ok_or_else(|| format!("moe cache: layer {layer} routed to expert {id}"))?;
-            let slot = book.resident(e).map(|s| s as u64);
-            // a second row of the same expert reads the copy the first one staged
-            let j = if stage_of[e] < 0 { staged } else { stage_of[e] as u64 };
-            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), true, s, j).ok_or("moe cache: staged index overflow")? {
-                MsEntry::MsInSlot(slot) => slot,
-                MsEntry::MsAbsent => return Err(format!("moe cache: routed expert {e} of layer {layer} has no place")),
-                MsEntry::MsStaged(sid) => {
-                    if stage_of[e] < 0 {
-                        let ls = self.plan.store_layers();
-                        let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
-                        let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
-                            .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
-                        let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
-                        let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
-                        // SAFETY: inside the mapped host store; the h2d stream is synchronized
-                        // below, before the store or the staging tensors are used again.
-                        unsafe {
-                            dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
-                                dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
-                            })
+        let sid = drain_on_error(dev, (|| -> Result<Vec<i32>, String> {
+            let mut sid = Vec::with_capacity(n);
+            for &id in &ids {
+                let e = usize::try_from(id)
+                    .ok()
+                    .filter(|&e| e < ne)
+                    .ok_or_else(|| format!("moe cache: layer {layer} routed to expert {id}"))?;
+                let slot = book.resident(e).map(|s| s as u64);
+                // a second row of the same expert reads the copy the first one staged
+                let j = if stage_of[e] < 0 { staged } else { stage_of[e] as u64 };
+                let v = match ms_place(slot.is_some(), slot.unwrap_or(0), true, s, j).ok_or("moe cache: staged index overflow")? {
+                    MsEntry::MsInSlot(slot) => slot,
+                    MsEntry::MsAbsent => return Err(format!("moe cache: routed expert {e} of layer {layer} has no place")),
+                    MsEntry::MsStaged(sid) => {
+                        if stage_of[e] < 0 {
+                            let ls = self.plan.store_layers();
+                            let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
+                            let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
+                                .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
+                            let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
+                            let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
+                            // SAFETY: inside the mapped host store; the h2d stream is synchronized
+                            // below, before the store or the staging tensors are used again.
+                            unsafe {
+                                dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
+                                    dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
+                                })
+                            }
+                            .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
+                            stage_of[e] = staged as i64;
+                            staged += 1;
                         }
-                        .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                        stage_of[e] = staged as i64;
-                        staged += 1;
+                        sid
                     }
-                    sid
-                }
-            };
-            sid.push(v as i32);
-        }
+                };
+                sid.push(v as i32);
+            }
+            Ok(sid)
+        })())?;
         drop(books);
         // SAFETY: the h2d stream of this device.
         unsafe { dev.sync_stream(dev.h2d_stream()) }.map_err(|e| format!("staging copies: {e}"))?;
@@ -792,6 +782,46 @@ impl SlotRt {
         st.stage_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(staged)
     }
+}
+
+/// The slots the graphs allocate for `plan` over every layer `0..n` and the layers that keep
+/// fewer than all `ne` experts: what `ms_alloc_ok` checks against the plan's own count. Refuses
+/// a spilled layer whose slots are not the plan's one spilled count, which every reader of its
+/// slots (the staged prefill recipe, the staging indices, the fills) assumes.
+// TODO(rusty-bends-overhaul): slot_totals walks every layer 0..n once, and
+// ms_alloc_ok(slot_totals(p)) == !ms_is_refused(p) for every plan (#202 item 4)
+fn slot_totals(plan: MsPlan, n: u64, ne: u64) -> Result<(u64, u64), String> {
+    let ms = MoeSlots {
+        plan,
+        ..MoeSlots::default()
+    };
+    let spill_slots = ms_spill_slots(plan, ne);
+    let (mut sum, mut short) = (0u64, 0u64);
+    for l in 0..n {
+        let s = ms.layer_slots(l, n, ne);
+        sum = sum.saturating_add(s);
+        short += u64::from(s < ne);
+        if s < ne && s != spill_slots {
+            return Err(format!(
+                "moe cache: layer {l} keeps {s} slots, the plan's spilled layers keep {spill_slots}"
+            ));
+        }
+    }
+    Ok((sum, short))
+}
+
+/// A staging error leaves no copy queued: the H2D stream is drained before the error returns, so
+/// the caller never frees or reuses a buffer a queued copy still reads. A failed drain marks the
+/// device undrained (`HpuDevice::sync_stream`), which keeps the host store for teardown.
+// TODO(rusty-bends-overhaul): every staging exit, Ok or Err, leaves the H2D stream drained
+fn drain_on_error<T>(dev: &HpuDevice, r: Result<T, String>) -> Result<T, String> {
+    r.or_else(|e| {
+        // SAFETY: the h2d stream of this device; draining it only waits for queued copies.
+        match unsafe { dev.sync_stream(dev.h2d_stream()) } {
+            Ok(()) => Err(e),
+            Err(d) => Err(format!("{e}; draining the staging copies: {d}")),
+        }
+    })
 }
 
 impl SlotRt {
@@ -859,49 +889,53 @@ impl SlotRt {
         let base = self.host.as_ptr();
         let books = self.shared.books.lock().map_err(|_| "moe cache: book lock poisoned")?;
         let book = &books[li];
-        let mut table = Vec::with_capacity(ne as usize);
         let mut staged = 0u64;
-        for e in 0..ne {
-            let slot = book.resident(e as usize).map(|s| s as u64);
-            let needed = need.is_none_or(|n| n[e as usize]);
-            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), needed, s, staged)
-                .ok_or("moe cache: staged index overflow")?
-            {
-                MsEntry::MsInSlot(slot) => slot,
-                MsEntry::MsAbsent => {
-                    table.push(-1);
-                    continue;
-                }
-                MsEntry::MsStaged(sid) => {
-                    let src = store_off(li as u64, ls, e, ne, e12 + e3)?;
-                    let d12 = part_at(self.stage_ew12, staged, x, e12)
-                        .map_err(|err| format!("layer {layer} has more than {x} experts in no slot: {err}"))?;
-                    let d3 = part_at(self.stage_ew3, staged, x, e3)?;
-                    let src3 = ew3_at(src, e12, e3)?;
-                    // SAFETY: inside the mapped host store; the h2d stream is synchronised
-                    // below, before the store or the staging tensors are used again.
-                    unsafe {
-                        dev.enqueue_h2d_raw(base.add(src as usize), e12, d12)
-                            .and_then(|_| dev.enqueue_h2d_raw(base.add(src3 as usize), e3, d3))
+        let r = (|| -> Result<(), String> {
+            let mut table = Vec::with_capacity(ne as usize);
+            for e in 0..ne {
+                let slot = book.resident(e as usize).map(|s| s as u64);
+                let needed = need.is_none_or(|n| n[e as usize]);
+                let v = match ms_place(slot.is_some(), slot.unwrap_or(0), needed, s, staged)
+                    .ok_or("moe cache: staged index overflow")?
+                {
+                    MsEntry::MsInSlot(slot) => slot,
+                    MsEntry::MsAbsent => {
+                        table.push(-1);
+                        continue;
                     }
-                    .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                    staged += 1;
-                    sid
-                }
-            };
-            table.push(i32::try_from(v).map_err(|_| "moe cache: table entry overflow")?);
-        }
+                    MsEntry::MsStaged(sid) => {
+                        let src = store_off(li as u64, ls, e, ne, e12 + e3)?;
+                        let d12 = part_at(self.stage_ew12, staged, x, e12)
+                            .map_err(|err| format!("layer {layer} has more than {x} experts in no slot: {err}"))?;
+                        let d3 = part_at(self.stage_ew3, staged, x, e3)?;
+                        let src3 = ew3_at(src, e12, e3)?;
+                        // SAFETY: inside the mapped host store; the h2d stream is synchronised
+                        // below, before the store or the staging tensors are used again.
+                        unsafe {
+                            dev.enqueue_h2d_raw(base.add(src as usize), e12, d12)
+                                .and_then(|_| dev.enqueue_h2d_raw(base.add(src3 as usize), e3, d3))
+                        }
+                        .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
+                        staged += 1;
+                        sid
+                    }
+                };
+                table.push(i32::try_from(v).map_err(|_| "moe cache: table entry overflow")?);
+            }
+            let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+            if bytes.len() > self.rid_buf.len() {
+                return Err("moe cache: the prefill table exceeds its pinned buffer".into());
+            }
+            self.rid_buf.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+            let dst = prefill_table_at(ptab, li as u64, self.layers.len() as u64, ne)?;
+            // SAFETY: the pinned buffer of this runtime, untouched until the h2d stream is
+            // synchronised below.
+            unsafe { dev.enqueue_h2d_raw(self.rid_buf.as_mut_ptr(), bytes.len() as u64, dst) }
+                .map_err(|e| format!("write the prefill table of layer {layer}: {e}"))?;
+            Ok(())
+        })();
         drop(books);
-        let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if bytes.len() > self.rid_buf.len() {
-            return Err("moe cache: the prefill table exceeds its pinned buffer".into());
-        }
-        self.rid_buf.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        let dst = prefill_table_at(ptab, li as u64, self.layers.len() as u64, ne)?;
-        // SAFETY: the pinned buffer of this runtime, untouched until the h2d stream is
-        // synchronised below.
-        unsafe { dev.enqueue_h2d_raw(self.rid_buf.as_mut_ptr(), bytes.len() as u64, dst) }
-            .map_err(|e| format!("write the prefill table of layer {layer}: {e}"))?;
+        drain_on_error(dev, r)?;
         // SAFETY: the h2d stream of this device.
         unsafe { dev.sync_stream(dev.h2d_stream()) }.map_err(|e| format!("staging copies: {e}"))?;
         let st = &self.shared.stats;
@@ -1153,6 +1187,35 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slot_totals_of_every_plan_are_what_the_load_check_accepts() {
+        let mut spilled = 0;
+        for n in [1u64, 2, 40, 48] {
+            for ne in [8u64, 128, 256] {
+                let eb = 6u64 << 20;
+                for cap_pct in [10u64, 35, 60, 85, 99, 100] {
+                    let budget = n * ne * eb / 100 * cap_pct;
+                    for need in [1u64, 8, 64] {
+                        let Some(plan) = crate::verified::ms_plan(n, ne, eb, budget, u64::MAX, need) else { continue };
+                        if plan == MsPlan::MsRefused {
+                            continue;
+                        }
+                        let (sum, short) = slot_totals(plan, n, ne).unwrap();
+                        assert!(ms_alloc_ok(sum, short, plan, n, ne), "{plan:?} n={n} ne={ne}: {sum} slots, {short} short");
+                        // every layer is visited: the short layers are the spilled ones
+                        assert_eq!(short, crate::verified::ms_spill_layers(plan), "{plan:?}");
+                        spilled += u64::from(short > 0);
+                        // the sum is the plan's own layout, so a slip such as 1..n (which
+                        // `ms_alloc_ok`'s upper bound lets through) fails here
+                        let ls = crate::verified::ms_spill_layers(plan);
+                        assert_eq!(sum, (n - ls) * ne + ls * ms_spill_slots(plan, ne), "{plan:?}");
+                    }
+                }
+            }
+        }
+        assert!(spilled > 0, "the sweep reaches spilled plans");
+    }
 
     #[test]
     fn slot_rt_drop_preserves_pinned_and_host_store_on_drain_failure() {

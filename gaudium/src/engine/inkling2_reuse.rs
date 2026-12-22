@@ -241,9 +241,12 @@ impl Inkling2Engine {
         let keys = row_keys(prompt_ids, image_token, &images);
         let rows = keys.len() as u64;
         let ru = &mut self.reuse;
-        let lcp = if wanted { common(&keys, &ru.keys) } else { 0 };
+        // whether this request may take rows over at all: the rule every prefix cache asks (no
+        // after-failure zeroing here: a failed request poisons this engine instead)
+        let may = crate::verified::pc_request_may_reuse(wanted, false, ru.enabled);
+        let lcp = if may { common(&keys, &ru.keys) } else { 0 };
         let r_live = ikr_cap(lcp as u64, rows);
-        let r_snap = if ru.snap_valid && wanted {
+        let r_snap = if ru.snap_valid && may {
             ikr_cap(common(&keys, &ru.snap_keys) as u64, rows)
         } else {
             0

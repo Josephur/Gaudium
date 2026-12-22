@@ -88,24 +88,7 @@ pub fn batched_spec_name(tag: &str, ts: &[u64], nch: u64, sampled: bool, replay:
     )
 }
 
-/// The slots' column groups of `x {d, sum ts}` (`ts[j]` columns of slot `j`) as tensors
-/// `{d, ts[j]}` (intermediates).
-fn split_groups(
-    gb: &mut GraphBuilder,
-    x: TensorId,
-    dt: SynDataType,
-    d: u64,
-    ts: &[u64],
-    name: &str,
-) -> Vec<TensorId> {
-    let parts: Vec<TensorId> = ts
-        .iter()
-        .enumerate()
-        .map(|(j, &t)| gb.add_intermediate(format!("{name}_g{j}"), dt, &[d, t]))
-        .collect();
-    gb.op_split(format!("{name}_split"), x, &parts, 1);
-    parts
-}
+use crate::engine::qwen3::spec::dspine::split_groups;
 
 /// The batched speculative step over `nch` KV chunks of one slot per entry of `ts` (`ts[j]` =
 /// the verify rows of slot `j`, widest first) with the drafter `draft` (`ns` = rows of the DeltaNet
