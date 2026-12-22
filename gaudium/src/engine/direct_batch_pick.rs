@@ -21,6 +21,21 @@ impl Control {
         })
     }
 
+    /// Picks the token of output index `pos` from a full logits row with the request's
+    /// penalties, bias and grammar (`noise`: the sampler's draw index), and records its log
+    /// probabilities when the request asked for them. A row with a NaN or an infinity is refused.
+    pub fn pick_row(&mut self, p: &GenParams, row: &mut [u16], pos: u32, noise: u32) -> Result<i32, String> {
+        if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+            return Err("nonfinite logit row".to_owned());
+        }
+        let token = self.picker.pick_at(p, row, pos, noise)?;
+        if let Some(tap) = &p.logprobs {
+            let dev = super::qwen3::samp_rt::dev_params(p, row.len() as u64);
+            tap.push(crate::logprobs::row_logprobs_u16(row, &dev, token, tap.top));
+        }
+        Ok(token)
+    }
+
     // TODO(rusty-bends-overhaul): accept one complete row per output token;
     // the history index and random draw index differ by the model's offset.
     pub fn answer(
@@ -57,19 +72,8 @@ impl Control {
             pos.checked_sub(1)
                 .ok_or_else(|| bad("empty batch prompt"))?
         };
-        let choice = if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
-            Err("nonfinite batch logit row".to_owned())
-        } else {
-            self.picker.pick_at(p, &mut row, pos, noise)
-        };
-        match choice {
+        match self.pick_row(p, &mut row, pos, noise) {
             Ok(token) => {
-                if let Some(tap) = &p.logprobs {
-                    let dev = super::qwen3::samp_rt::dev_params(p, vocab);
-                    tap.push(crate::logprobs::row_logprobs_u16(
-                        &row, &dev, token, tap.top,
-                    ));
-                }
                 link.send_i32(token)?;
             }
             Err(e) => {

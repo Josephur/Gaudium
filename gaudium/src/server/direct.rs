@@ -26,8 +26,9 @@ impl Comparison {
             Self::Direct(_) | Self::DSpine { .. } => Some(true),
             Self::Aliases(routes) => routes.get(id).map(|route| match route {
                 Route::Q3Batch { .. } | Route::Q4Batch { .. }
-                | Route::Qwen4 { .. } | Route::DSpine { .. } => true,
-                Route::Glimmer { batch, .. } => *batch,
+                | Route::Qwen4 { .. } | Route::DSpine { .. }
+                // one lane: the request's own picker; batched: the parent's
+                | Route::Glimmer { .. } => true,
             }),
         }
     }

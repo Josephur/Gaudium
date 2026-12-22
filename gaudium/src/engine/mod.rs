@@ -972,15 +972,16 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 /// Whether the engine of `family`, served with `lanes` lanes, applies a request's sampling
 /// penalties, logit bias and structured output (`sampler_penalty` / `grammar`): the Qwen3 /
 /// Qwen3.5 / Qwen3.8 and Qwen4-MoE engines both single-stream and with lanes, via the host-picked
-/// `K = 0` path, plus batched Muse Glimmer. The server gates requests with `verified::pen_path_allowed` on this.
-pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
+/// `K = 0` path, plus Muse Glimmer one-lane (its request's own picker, drafter kept) and batched.
+/// The server gates requests with `verified::pen_path_allowed` on this.
+pub fn applies_penalties(family: ModelFamily, _lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
-        | ModelFamily::Qwen4Moe => true,
-        ModelFamily::MuseGlimmer => lanes > 1,
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::MuseGlimmer => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant | ModelFamily::Inkling2 => false,
     }
 }
@@ -1096,24 +1097,24 @@ pub struct BuildRequest<'a> {
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
-/// and Qwen4-MoE (single-stream and in lanes), plus batched Muse Glimmer.
-pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
+/// and Qwen4-MoE (single-stream and in lanes), and Muse Glimmer (one lane and batched).
+pub fn has_logprob_readout(family: ModelFamily, _lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
-        | ModelFamily::Qwen4Moe => true,
-        ModelFamily::MuseGlimmer => lanes > 1,
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::MuseGlimmer => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant | ModelFamily::Inkling2 => false,
     }
 }
 
 /// Whether a speculative step of `family`'s engine, on one lane with a chain drafter, reads the
 /// log-probabilities of the tokens it emits (`slot_uses_spec_req`'s `spec_logprobs_ok`): the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; Qwen4-MoE runs such a request at `K = 0`. Muse Glimmer
-/// keeps its answer from before this was a list (it reads none on one lane:
-/// [`has_logprob_readout`]); Gemma 4 and Inkling 2 read none at all. Every family answers.
+/// Qwen3 / Qwen3.5 / Qwen3.8 engine does, and so does Muse Glimmer (its verifier hands the rows
+/// to the request's picker in order); Qwen4-MoE runs such a request at `K = 0`. Gemma 4 and
+/// Inkling 2 read none at all. Every family answers.
 pub fn spec_logprobs(family: ModelFamily) -> bool {
     match family {
         ModelFamily::Qwen3
@@ -1413,6 +1414,7 @@ mod tests {
             ModelFamily::Qwen35Dense,
             ModelFamily::Qwen35Moe,
             ModelFamily::Qwen4Moe,
+            ModelFamily::MuseGlimmer,
         ] {
             for lanes in [1, 2, 4, 16] {
                 assert!(applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");
