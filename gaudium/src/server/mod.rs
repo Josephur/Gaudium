@@ -2892,12 +2892,9 @@ fn engine_config_of(
         if chain {
             // the drafts before the rows: the widest width, or the checkpoint's whole block
             let block = match &method {
+                // (a checkpoint directory or a GGUF drafter, read as the load reads it)
                 SpecMethod::DFlash2 { draft_model } => {
-                    std::fs::read_to_string(draft_model.join("config.json"))
-                        .ok()
-                        .and_then(|t| {
-                            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&t).ok()
-                        })
+                    crate::engine::qwen3::spec::dflash2::DFlash2Cfg::of_drafter(draft_model)
                         .map_or(0, |c| c.block.saturating_sub(1))
                 }
                 _ => 0,

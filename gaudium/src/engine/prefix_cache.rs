@@ -1,5 +1,8 @@
-//! Prefix reuse across requests of the dense Qwen3.5 / Qwen3.8 engine: a request whose prompt
-//! starts with rows the engine still holds state for prefills only the rest.
+//! Prefix reuse across requests of the Qwen3.5 / Qwen3.8 engine, dense or mixture-of-experts: a
+//! request whose prompt starts with rows the engine still holds state for prefills only the rest.
+//! A load whose routed experts are cached, packed or kept in host slots (`--moe-cache-mb`) reuses
+//! prefixes like an all-card one: those caches hold weights, never request state, and the
+//! super-tile prefill writes each kept position's state as the tile loop does.
 //!
 //! This is a child module of `engine::qwen3` (declared there with `#[path]`).
 //!

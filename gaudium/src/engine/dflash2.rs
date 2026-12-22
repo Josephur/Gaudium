@@ -160,6 +160,19 @@ impl DFlash2Cfg {
         crate::verified::ds_step_ids(self.block, self.lookup.rows)
     }
 
+    /// The configuration of the drafter at `dir` as [`DFlash2::open`] reads it: a checkpoint
+    /// directory's `config.json`, or the metadata of a GGUF drafter (a file or a directory of
+    /// one). What a server plans for the drafter (its block, the lookup step) comes from here.
+    pub fn of_drafter(dir: &Path) -> Result<Self, String> {
+        let text = if crate::gguf::dflash2::is_dflash_gguf(dir) {
+            crate::gguf::dflash2::config_text(dir).map_err(|e| format!("drafter GGUF {}: {e}", dir.display()))?
+        } else {
+            std::fs::read_to_string(dir.join("config.json"))
+                .map_err(|e| format!("read {}/config.json: {e}", dir.display()))?
+        };
+        Self::from_json(&text)
+    }
+
     pub fn from_json(text: &str) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("dflash2 config: {e}"))?;
         let fail = |m: &str| format!("dflash2 config: {m}");
@@ -411,6 +424,14 @@ fn conv_coef(
     y
 }
 
+/// The rows of a draft block at which the convolution's block kernel restarts its second tap, or
+/// `None` when the `t` rows are one block (`t <= block`), the plain kernel's case. The kernel's
+/// block is never 0 (it would never start a block again) and fits its u32 scalar.
+// TODO(rusty-bends-overhaul): conv_blocks(t, b) = Some(k) iff t > b, and then 1 <= k and k = b when 1 <= b <= u32::MAX
+fn conv_blocks(t: u64, block: u64) -> Option<u32> {
+    (t > block).then(|| u32::try_from(block.max(1)).unwrap_or(u32::MAX))
+}
+
 /// `y = conv(x)` with side `side` of the coefficients (0 = before the sublayer, 1 = after it):
 /// `y[t, c] = (base[0][c] + coef[t, 0, c / 16]) x[t, c] + (base[1][c] + coef[t, 1, c / 16]) x[t - 1, c]`,
 /// the second tap absent on a block's first row (`t` rows are blocks of [`DFlash2Cfg::block`]).
@@ -426,7 +447,7 @@ fn conv(
     t: u64,
 ) -> TensorId {
     // several blocks side by side: the kernel that starts a block every `dc.block` rows
-    let blocks = t > dc.block;
+    let blocks = conv_blocks(t, dc.block);
     let base = gb.get_or_add_persistent_tensor(
         format!("{base_name}{side}"),
         SynDataType::Float,
@@ -436,11 +457,11 @@ fn conv(
     // scalars: coefficient offset of this side, offset of the second tap inside a side (and the
     // rows of a block)
     let mut params = vec![(side * dc.kp / 2) as u32, (dc.kp / 4) as u32];
-    if blocks {
-        params.push(dc.block as u32);
+    if let Some(blk) = blocks {
+        params.push(blk);
     }
     gb.add_node(
-        if blocks {
+        if blocks.is_some() {
             "gaudium_df_convb"
         } else {
             "gaudium_df_conv"
@@ -1644,6 +1665,17 @@ impl DFlash2 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_block_kernel_runs_only_rows_past_one_block() {
+        assert_eq!(conv_blocks(8, 8), None);
+        assert_eq!(conv_blocks(1, 8), None);
+        assert_eq!(conv_blocks(16, 8), Some(8));
+        assert_eq!(conv_blocks(9, 8), Some(8));
+        // a block of 0 rows never reaches the kernel as 0
+        assert_eq!(conv_blocks(4, 0), Some(1));
+        assert_eq!(conv_blocks(u64::MAX, u64::MAX - 1), Some(u32::MAX));
+    }
 
     pub const CFG_27B: &str = r#"{
       "architectures": ["DFlash2DraftModel"], "is_causal": false,

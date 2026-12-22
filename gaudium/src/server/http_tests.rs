@@ -8835,6 +8835,8 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         assert!(why.is_none(), "{id}");
         let (q, _) = engine_config_of(&cfg, id, &dir, 8192);
         assert_eq!(q.lanes, 4, "{id}");
+        // the lanes the server reports are the lanes the engine's load serves
+        assert_eq!(crate::engine::qwen3::served_lanes(&q, &spec), 4, "{id}");
         assert!(q.moe_lanes, "{id}");
         assert!(q.vision_max_patches > 0, "{id} should keep vision enabled");
     }
@@ -8851,7 +8853,9 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         let (n, why) = served_lanes(&cfg, id, &spec);
         assert_eq!(n, 1, "{id} should fall back to 1 lane");
         assert!(why.is_some(), "{id}");
-        assert_eq!(engine_config_of(&cfg, id, &dir, 8192).0.lanes, 1, "{id}");
+        let q = engine_config_of(&cfg, id, &dir, 8192).0;
+        assert_eq!(q.lanes, 1, "{id}");
+        assert_eq!(crate::engine::qwen3::served_lanes(&q, &spec), 1, "{id}");
     }
     let _ = cfg.parallel;
     let _ = std::fs::remove_dir_all(&dir);

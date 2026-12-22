@@ -358,11 +358,11 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
 }
 
 impl RoutedPrefill {
-    /// Rows of a layer output buffer that hold no defined row after a tile of `tile_len` rows end
-    /// here: with routed experts the recipe of a short tile also writes padded rows, computed from
-    /// whatever the layer scratch held (they need not be finite), up to a whole tile when an
-    /// earlier tile failed on the way.
-    pub(super) fn rows_written(&self, tile_len: u64, prefill_tile: u64) -> u64 {
+    /// End of the rows of a layer output buffer a tile of `tile_len` rows may leave undefined:
+    /// rows `tile_len..` up to this end hold no defined row. With routed experts the recipe of a
+    /// short tile also writes padded rows, computed from whatever the layer scratch held (they
+    /// need not be finite), up to a whole tile; without them nothing past the tile is written.
+    pub(super) fn undefined_end(&self, tile_len: u64, prefill_tile: u64) -> u64 {
         if self.on {
             prefill_tile
         } else {
@@ -918,4 +918,25 @@ pub(super) fn run_super(
         final_x,
         cancelled: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn super_host_bytes_are_the_ids_and_cursors_of_one_super_tile() {
+        let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
+        spec.moe_routed = true;
+        // nothing spilled or packed: no super-tiles, no pinned upload
+        assert_eq!(super_host_bytes(&spec, 256).unwrap(), 0);
+        spec.moe_slots.pack = crate::verified::MpPlan::MpPacked(spec.n_layers);
+        for tile in [64u64, 256, 512] {
+            let want = SUPER_TILES * tile * 4 + SUPER_TILES * SUPER_CURSOR_BYTES;
+            assert_eq!(super_host_bytes(&spec, tile).unwrap(), want, "tile {tile}");
+        }
+        assert_eq!(super_host_bytes(&spec, 0).unwrap(), 0);
+        // sizes past u64 are refused, not wrapped
+        assert!(super_host_bytes(&spec, u64::MAX / 2).is_err());
+    }
 }

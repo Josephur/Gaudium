@@ -1063,6 +1063,20 @@ pub fn split_slot_cols(
     if widths.len() == 1 {
         return vec![x];
     }
+    split_cols_by(gb, x, dt, d, widths, split_name, name)
+}
+
+/// `x {d, sum widths}` as one intermediate `{d, widths[j]}` per group (named by `name(j)`), always
+/// through a split node, even for one group.
+fn split_cols_by(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    dt: SynDataType,
+    d: u64,
+    widths: &[u64],
+    split_name: &str,
+    name: impl Fn(usize) -> String,
+) -> Vec<TensorId> {
     let parts: Vec<TensorId> = widths
         .iter()
         .enumerate()
@@ -1070,6 +1084,12 @@ pub fn split_slot_cols(
         .collect();
     gb.op_split(split_name, x, &parts, 1);
     parts
+}
+
+/// The groups of `x {d, sum ts}` as intermediates `{d, ts[j]}` named `<name>_g<j>`, split by the
+/// node `<name>_split` (also for one group): the lane graphs of every family.
+pub fn split_groups(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, d: u64, ts: &[u64], name: &str) -> Vec<TensorId> {
+    split_cols_by(gb, x, dt, d, ts, &format!("{name}_split"), |j| format!("{name}_g{j}"))
 }
 
 /// The rows of several slots side by side, slot by slot (`ln_pack_end`): what a packed tensor has.
@@ -3195,7 +3215,7 @@ pub(crate) mod tests {
         let mut n = 0;
         for node in gb.node_io_views() {
             for o in &node.outputs {
-                if ["kcache", "vcache", "kblk", "vblk"].iter().any(|s| o.name.ends_with(s)) {
+                if ["kcache", "vcache", "kring", "vring", "kblk", "vblk"].iter().any(|s| o.name.ends_with(s)) {
                     assert!(kept.iter().any(|k| k == o.name), "{}: {} not kept", gb.recipe_name(), o.name);
                     n += 1;
                 }
