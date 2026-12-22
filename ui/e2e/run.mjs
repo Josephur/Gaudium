@@ -13,7 +13,8 @@
 // approval, runs, and its result is answered; in a new chat without that tool, a message is answered and the
 // Markdown reply rendered (heading, list, code block) with its reasoning block; thinking off sends no
 // reasoning; Stop ends a streaming reply early and the next message is answered; an attached image
-// reaches the engine; both chats are still listed after a reload and open with their messages. Exit status 0 when every check passed.
+// reaches the engine; both chats are still listed after a reload and open with their messages; the Engine &
+// Model dialog switches to a second alias of the checkpoint, which then answers. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { measureObservatory } from './observatory.mjs';
@@ -174,11 +175,13 @@ async function main() {
   const work = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'ui-e2e-'));
   const port = await freePort();
   const log = join(work, 'server.log');
+  // a second alias of the same checkpoint: the model the switch check loads
+  const alt = `${a.model}-alt`;
   const { openSync } = await import('node:fs');
   const fd = openSync(log, 'w');
   // 40 tokens a second: a reply streams for about two seconds, long enough to stop it
   const server = spawn(a.gaudium, ['--serve', '--mock-engine', '--mock-speed', '40', '--host', '127.0.0.1',
-    '--port', String(port), '--model', `${a.model}=${a['model-dir']}`, '--ui-dir', UI_DIR, '--idle-park', '0',
+    '--port', String(port), '--model', `${a.model}=${a['model-dir']}`, '--model', `${alt}=${a['model-dir']}`, '--ui-dir', UI_DIR, '--idle-park', '0',
     '--cache-ram', '0', '--max-ctx', '32768'], { stdio: ['ignore', fd, fd] });
   const base = `http://127.0.0.1:${port}`;
   let browser;
@@ -336,6 +339,28 @@ async function main() {
       await page.until(`document.querySelector('.msg.user')?.textContent.includes('What time is it?')`, 'the tool chat');
       await open('Say hello.');
       await page.until(`document.querySelectorAll('.msg.assistant').length === 5 && document.querySelector('.msg.user').textContent.includes('Say hello.')`, 'the five replies of the second chat');
+    });
+
+    await check('the Engine & Model dialog switches to the second model, which answers', async () => {
+      await page.eval(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Engine & Model').click()`);
+      try {
+        await page.until(`[...(document.querySelector('.setup-grid select')?.options || [])].some((o) => o.value === ${JSON.stringify(alt)})`, 'the second model in the model list');
+        await page.eval(`{ const s = document.querySelector('.setup-grid select'); s.value = ${JSON.stringify(alt)}; s.dispatchEvent(new Event('change', { bubbles:true })); }`);
+        await page.until(`document.querySelector('.setup-load button.primary')?.textContent.includes('Load')`, 'the load button of the second model');
+        await page.eval(`document.querySelector('.setup-load button.primary').click()`);
+        await page.until(`document.querySelector('.setup-top strong')?.textContent === ${JSON.stringify(alt)} && document.querySelector('.setup-top').textContent.includes('Running')`, 'the second model running');
+      } finally {
+        await page.eval(`document.querySelector('.dlg-close')?.click()`);
+      }
+      // the server's engine, not only the dialog, holds the second model now
+      const engine = await (await fetch(`${base}/gaudium/engine`)).json();
+      eq(engine.resident, alt, 'the resident model');
+      await page.until(`document.querySelector('#composer-input').placeholder.includes(${JSON.stringify(alt)})`, 'the second model in the composer');
+      await page.eval(`[...document.querySelectorAll('.rail-actions button')].find((b) => b.textContent.includes('New chat')).click()`);
+      await page.until(`document.querySelectorAll('.msg').length === 0`, 'an empty chat');
+      await page.send_message('Who answers now?');
+      await page.until(`document.querySelectorAll('.msg.assistant').length === 1 && ${lastAssistant}.textContent.includes('Every request with this prompt')`, 'the reply of the second model');
+      await page.idle();
     });
 
     await check('the Direct observatory replays both hardware captures without a card', async () => {
