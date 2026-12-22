@@ -1096,11 +1096,11 @@ Engine environment variables:
                         host and device time split of single and paired prefill tiles there.
   GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
                         Direct and run single 512-row prompt tiles.
-  GAUDIUM_MG_LANE_PAGES  1 = batched Muse Glimmer Direct lanes of 8192 tokens or
-                        fewer use the paged layout too, which reads prompts in
-                        512-row tiles between the other lanes' steps (default: such
-                        lanes keep the single-shot layout and read a prompt one row
-                        per step).
+  GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens
+                        or fewer use, or do not use, the paged layout, which reads
+                        prompts in 512-row tiles between the other lanes' steps
+                        (default: up to 16 lanes use it; more keep the single-shot
+                        layout, which reads a prompt one row per step).
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
                         Glimmer and every program of Qwen3.8 Direct without the
                         matrix-engine operations or without the kernel launches. The
@@ -1381,8 +1381,8 @@ Generate options:
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
                         BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
                         One lane holds up to 1048576 tokens of text or images. Two or
-                        more lanes hold text, a multiple of 512 tokens each; above
-                        8192 their full-attention layers read keys in 16384-key
+                        more lanes hold text, a multiple of 512 tokens each. Up to
+                        16 lanes, and any lane above 8192 tokens, read keys in 16384-key
                         chunks, at most 64 chunks over all lanes (4 x 32768 or
                         2 x 131072), and read prompts in 512-row tiles between the
                         other lanes' steps. Images are encoded on
@@ -1769,8 +1769,8 @@ Generate options:
                         16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
                         end it splits into such pieces), and the build compiles every
                         width at every chunk count, so a text prompt of any length
-                        compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma
-                        4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and
+                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
+                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
                         calibration loads run unpadded tails). Gemma 4: also the decode
                         steps of every context bucket and what the given images launch
                         (image tiles and image sizes); it plans the widest prefill tile

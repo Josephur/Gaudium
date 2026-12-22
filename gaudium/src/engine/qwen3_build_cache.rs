@@ -132,7 +132,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             // a prompt's last tile runs a ladder width (`q3_tile_at`; the MoE family keeps the
             // plain DeltaNet form, whose kernels stop at the tile's valid rows): every width's
             // embed, layer and routed-expert recipes, the attention layer at each chunk count
-            let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate, has_gdn, false);
+            let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
             let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pads);
             let mut later = 0usize;
             if prefill_tile > 1 && pads {
@@ -238,7 +238,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                     }
                 }
                 // and those of the narrower tiles a prompt's last rows run
-                let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate, has_gdn, false);
+                let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
                 if pads {
                     for (t, nch) in q3_tile_keys(max_ctx, prefill_tile, max_chunks, true) {
                         if t < prefill_tile {

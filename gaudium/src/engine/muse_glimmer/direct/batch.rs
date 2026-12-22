@@ -72,10 +72,23 @@ pub(crate) enum LaneAttn {
     Paged { chunks: u32 },
 }
 
-/// `GAUDIUM_MG_LANE_PAGES=1`: lanes of at most `MAX_BF16_K` tokens take the paged layout too
-/// (and so the tiled prompt reading), instead of the single-shot programs.
-pub(crate) fn short_lanes_paged() -> bool {
-    std::env::var("GAUDIUM_MG_LANE_PAGES").is_ok_and(|v| v == "1")
+/// Lanes the paged layout was measured with. Its decode step launches one prep and one gate per
+/// lane, which more short lanes multiply; the single-shot programs take them all at once.
+const PAGED_SHORT_LANES: u32 = 16;
+
+/// Whether lanes of at most `MAX_BF16_K` tokens take the paged layout too. Its decode step costs
+/// more than the single-shot one, but it reads prompts in 512-row tiles, where the single-shot
+/// layout reads one row per step. `GAUDIUM_MG_LANE_PAGES` = `1` or `0` states it.
+pub(crate) fn short_lanes_paged(lanes: u32) -> bool {
+    short_lanes_paged_with(lanes, std::env::var("GAUDIUM_MG_LANE_PAGES").ok().as_deref())
+}
+
+fn short_lanes_paged_with(lanes: u32, stated: Option<&str>) -> bool {
+    match stated {
+        Some("1") => true,
+        Some("0") => false,
+        _ => lanes <= PAGED_SHORT_LANES,
+    }
 }
 
 /// Lanes whose units one paged chunk program holds: four lanes x four pages x two KV heads is the
@@ -83,14 +96,14 @@ pub(crate) fn short_lanes_paged() -> bool {
 const LANES_PER_CHUNK_PROGRAM: u32 = 4;
 
 /// How `lanes` batched lanes of `ctx` tokens each attend, or why they cannot. The context is a
-/// multiple of 512; up to `MAX_BF16_K` keys the single-shot programs of earlier releases run
-/// unchanged; above it the paged programs hold `ceil(ctx / KV_CHUNK)` chunks per lane, and all
-/// lanes together at most `MAX_CHUNKS` chunk programs per layer (the chunks of one 1M lane), so
-/// the command programs stay within what one lane prepares. HBM fit is the plan's (`plan_report_batch`).
+/// multiple of 512; up to `MAX_BF16_K` keys more than `PAGED_SHORT_LANES` lanes run the
+/// single-shot programs (`short_lanes_paged`); otherwise the paged programs hold
+/// `ceil(ctx / KV_CHUNK)` chunks per lane, and all lanes together at most `MAX_CHUNKS` chunk
+/// programs per layer (the chunks of one 1M lane), so the command programs stay within what one lane prepares. HBM fit is the plan's (`plan_report_batch`).
 // TODO(rusty-bends-overhaul): a lane context is a positive multiple of 512; Single holds at most
 // MAX_BF16_K keys; Paged holds ctx <= chunks * KV_CHUNK <= MAX_CTX keys with lanes * chunks <= MAX_CHUNKS.
 pub(crate) fn lane_context(lanes: u32, ctx: u64) -> std::result::Result<LaneAttn, String> {
-    lane_context_with(lanes, ctx, short_lanes_paged())
+    lane_context_with(lanes, ctx, short_lanes_paged(lanes))
 }
 
 /// [`lane_context`] with the choice for short lanes given (`pages`: they are paged as well).
@@ -623,7 +636,18 @@ impl BatchLayout {
         max_ctx: u32,
         fp8: bool,
     ) -> Result<Self> {
-        let attn = lane_context(lanes, u64::from(max_ctx))?;
+        Self::build_attn(base, capacity, lanes, max_ctx, fp8, lane_context(lanes, u64::from(max_ctx))?)
+    }
+
+    /// [`Self::build_mode`] with the attention `lane_context` chose given.
+    fn build_attn(
+        base: u64,
+        capacity: u64,
+        lanes: u32,
+        max_ctx: u32,
+        fp8: bool,
+        attn: LaneAttn,
+    ) -> Result<Self> {
         struct Alloc { ar: Arena, base: u64, used: u64 }
         impl Alloc {
             fn take(&mut self, bytes: u64) -> Result<Span> {
@@ -2966,7 +2990,7 @@ mod tests {
         for lanes in [1u32, 2, 4, 8, 12, 16, 24, 32, 64] {
             for max_ctx in [512u32, 4096, 8192] {
                 let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, true).unwrap();
-                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, max_ctx, true).unwrap();
+                let layout = BatchLayout::build_attn(0x1001_6000_8000_0000, req, lanes, max_ctx, true, LaneAttn::Single).unwrap();
                 let f8 = layout.fp8.expect("FP8 scratch must be allocated");
                 let progs = batch_programs(lanes, max_ctx);
                 let fp8_progs = batch_fp8_programs(lanes);
@@ -3054,6 +3078,21 @@ mod tests {
     }
 
     #[test]
+    fn short_lanes_are_paged_up_to_the_measured_lane_count() {
+        for (lanes, stated, want) in [
+            (2, None, true),
+            (16, None, true),
+            (17, None, false),
+            (64, None, false),
+            (4, Some("0"), false),
+            (64, Some("1"), true),
+            (4, Some(""), true),
+        ] {
+            assert_eq!(short_lanes_paged_with(lanes, stated), want, "{lanes} lanes, {stated:?}");
+        }
+    }
+
+    #[test]
     fn paged_layouts_fit_and_size_their_caches_by_chunk() {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         for (lanes, ctx) in [(4u32, 32_768u32), (2, 131_072), (2, 8704), (16, 65_536)] {
@@ -3085,7 +3124,7 @@ mod tests {
             }
         }
         // The single-shot layouts keep their scratch (and size) of earlier releases.
-        let l = BatchLayout::build_mode(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false).unwrap();
+        let l = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single).unwrap();
         assert!(matches!(l.full, FullScratch::Single { .. }));
     }
 
@@ -3373,7 +3412,8 @@ mod tests {
             assert!(it.next().is_none());
             assert!(pieces.len().div_ceil(STAGE_COPIES_PER_PROGRAM) <= 1, "a chunk copies in one program");
         }
-        assert!(BatchLayout::build_mode(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false).unwrap().stage_pairs(0, None).is_err());
+        let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single).unwrap();
+        assert!(single.stage_pairs(0, None).is_err());
     }
 
     #[test]

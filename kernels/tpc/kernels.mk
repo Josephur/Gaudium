@@ -159,6 +159,8 @@ $(KDIR)/df_walk_gaudi2.o: $(TPC_SRC)/df_select_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWALK -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_gatec_gaudi2.o: $(TPC_SRC)/gdn_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCHUNK -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_gatecv_gaudi2.o: $(TPC_SRC)/gdn_gate_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCHUNK -DVALID -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_prep2_gaudi2.o: $(TPC_SRC)/gdn_prep2_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_post2_gaudi2.o: $(TPC_SRC)/gdn_post2_gaudi2.c | $(KDIR)
@@ -350,6 +352,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/df_score_gaudi2.o \
   $(KDIR)/df_walk_gaudi2.o \
   $(KDIR)/gdn_gatec_gaudi2.o \
+  $(KDIR)/gdn_gatecv_gaudi2.o \
   $(KDIR)/gdn_prep2_gaudi2.o \
   $(KDIR)/gdn_post2_gaudi2.o \
   $(KDIR)/gdn_prep2s_gaudi2.o \
