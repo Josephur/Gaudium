@@ -119,8 +119,8 @@ pub(super) fn admit_for(
         }
         return Ok((pin as usize, budget));
     }
-    // TODO(rusty-bends-overhaul): a host-picked local request runs at width 0.
-    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.host_picked() {
+    // TODO(rusty-bends-overhaul): a host-picked local request keeps the drafter; its reader picks each verified row in order.
+    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) {
         0
     } else {
         if p.spec_k.is_some_and(|x| x != k as u64) || p.force_draft_k.is_some_and(|x| x != k as u64)
@@ -317,11 +317,15 @@ mod tests {
         p = params.clone();
         p.force_tokens = Some(vec![7]);
         assert!(admit(&[2], &p, 3).is_err());
-        // penalties, logit_bias, a grammar: K=0 with host picks locally, refused by a worker
+        // penalties, logit_bias, a grammar: the drafter with host picks locally, refused by a
+        // worker (its parent picks)
         p = params.clone();
         p.penalties.presence = 0.5;
         assert!(p.host_picked());
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 3);
+        p.non_speculative = true;
         assert_eq!(admit(&[2], &p, 3).unwrap().0, 0);
+        p.non_speculative = false;
         assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
         assert!(admit(&[], &params, 3).is_err());
         assert!(admit(&[248320], &params, 3).is_err());

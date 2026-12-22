@@ -269,7 +269,14 @@ lanes: the verify runs one step at a time, the host reads each row the step emit
 with the same per-position pick as K = 0 (penalties, `logit_bias` and the grammar's mask, then greedy
 or the position's sample), stops the step at the first draft that differs from its pick, and resumes
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
-still runs it at K = 0. Every other engine decodes such requests at K = 0. Gemma 4 and
+still runs it at K = 0. Qwen4 Direct with DFlash2 (one lane, in process or as a worker whose parent
+picks) keeps its drafter the same way: the request's picker picks each verified row in order and the
+block stops at the first draft that differs. A row is picked from the card's top-64 shortlist when
+the shortlist proves the whole row's pick and read in full otherwise (`shortlist_rows`, `full_rows`).
+The proof holds for greedy requests, and for sampled ones whose `top_k` is 64 at most, when the best
+admitted entries beat every token outside the shortlist after that token's largest possible penalty
+or bias. When the grammar admits no token outside the shortlist, nothing outside it is compared.
+Every other engine decodes such requests at K = 0. Gemma 4 and
 Inkling 2 served one request at a time, and the Qwen4 Direct block verifier on its own process, read
 every row back and pick with the same per-position pick; Gemma 4 and Inkling 2 in lanes and a Qwen4
 Direct worker process refuse such a request (400). Direct Muse Glimmer on one lane keeps its DFlash2
@@ -305,8 +312,9 @@ whether the request samples:
 
 Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
 [Direct DFlash2 worker](g2cfirm.md) also verifies ordinary sampled requests.
-A sampled request on the greedy-only path uses `0`. Constraints, penalties
-and log probabilities on the Direct DFlash2 worker also select `0`.
+A sampled request on the greedy-only path uses `0`. Constraints and penalties
+keep the Direct DFlash2 label (section 7.3); log probabilities and forced
+tokens on the Direct DFlash2 worker select `0`.
 When `--mme-buckets-v2` is active, the server limits the automatic draft widths
 to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
 With BF16 experts and `--parallel 16`, a three-token draft uses four rows

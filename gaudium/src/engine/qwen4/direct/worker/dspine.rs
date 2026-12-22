@@ -729,7 +729,7 @@ impl Client {
             && !sampled;
         let shortlist_ok = self.kind == Kind::DFlash2
             && rows
-            && super::super::shortlist::eligible(p, VOCAB as u64);
+            && super::super::shortlist::proves(p, VOCAB as u64);
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -940,7 +940,8 @@ impl Client {
                     if i >= limit {
                         return Err(bad("Direct host pick beyond budget"));
                     }
-                    match w.compact_reply(p, prompt.len(), i, &mut r)? {
+                    let picker = q4.as_mut().ok_or_else(|| bad("missing Qwen4 picker"))?;
+                    match w.compact_reply(p, prompt.len(), i, &mut r, picker)? {
                         CompactReply::Token(id) => picked.push_back((id, None)),
                         CompactReply::NeedRow(id) => pending_row = Some(id),
                         CompactReply::Rejected(reason) => rejected = Some(reason),
@@ -1158,8 +1159,10 @@ fn dflash_widths_at(
         return Err("unsupported sample check or conflicting Direct DFlash2 widths".into());
     }
     let pin = p.force_draft_k.or(p.spec_k);
-    let plain = p.host_picked()
-        || p.logprobs.is_some()
+    // A host-picked request (penalties, logit_bias, a grammar) keeps the drafter: the parent
+    // picks each verified row in order with the request's picker, and the block stops at the
+    // first draft that differs from its pick.
+    let plain = p.logprobs.is_some()
         || p.force_tokens.is_some()
         || p.non_speculative
         || p.k0_plain
@@ -1216,6 +1219,15 @@ mod tests {
             }
             assert!(!Kind::DFlash2.valid_block(1, k, k, k + 2));
         }
+        // penalties, logit_bias, a grammar: the drafter stays, the parent picks the rows
+        let mut q = p.clone();
+        q.penalties.presence = 0.5;
+        assert!(q.host_picked() && q4_needs_row(&q));
+        assert_eq!(dflash_widths(&[3], &q).unwrap().0, [7]);
+        q.spec_k = None;
+        assert_eq!(dflash_widths(&[3], &q).unwrap().0, [1, 3, 7]);
+        q.non_speculative = true;
+        assert!(dflash_widths(&[3], &q).unwrap().0.is_empty());
         p.temperature = 0.6;
         assert!(q4_needs_row(&p));
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [7]);
@@ -2006,6 +2018,211 @@ mod tests {
         // three rows drawn from the shortlist, the tie read in full
         assert_eq!((r.shortlist_rows, r.full_rows), (3, 1));
         assert!(state == State::Idle);
+    }
+
+    /// [host picks] A toy target behind the DFlash2 wire: the logits row that follows a
+    /// history (prompt and every committed token), JSON bytes and a few other tokens on top of
+    /// a random background, the end token low until the grammar lets the reply end.
+    const TOY_END: i32 = 200_000;
+    fn toy_row(history: &[i32]) -> Vec<u16> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &t in history {
+            h = (h ^ t as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut next = || {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            h
+        };
+        let mut row: Vec<u16> = (0..VOCAB)
+            .map(|_| crate::fp8::f32_to_bf16_rne(-12.0 + (next() % 1000) as f32 / 100.0))
+            .collect();
+        // one row in four keeps the JSON bytes in the background: the admitted best is not
+        // in the top 64
+        let quiet = next() % 4 == 0;
+        for &b in b"{}\":,ab0123456789x" {
+            let v = if quiet { -9.0 } else { (next() % 600) as f32 / 100.0 - 1.0 };
+            row[b as usize] = crate::fp8::f32_to_bf16_rne(v);
+        }
+        // a few tokens the grammar refuses, often above the JSON bytes
+        for _ in 0..3 {
+            let id = 1000 + (next() % 5000) as usize;
+            row[id] = crate::fp8::f32_to_bf16_rne(3.0 + (next() % 400) as f32 / 100.0);
+        }
+        row[TOY_END as usize] = crate::fp8::f32_to_bf16_rne(0.5);
+        row
+    }
+
+    /// The request of the toy target: a JSON schema over a vocabulary whose first 128 ids are
+    /// bytes and whose `TOY_END` is the end token.
+    fn toy_request(temperature: f32, penalties: crate::sampler_penalty::Penalties) -> GenParams {
+        use crate::grammar::vocab::{Kind, TokenTable};
+        let mut bytes: Vec<Vec<u8>> = (0..VOCAB)
+            .map(|i| if i < 128 { vec![i as u8] } else { format!("~{i}").into_bytes() })
+            .collect();
+        let mut kinds = vec![Kind::Text; VOCAB];
+        bytes[TOY_END as usize] = Vec::new();
+        kinds[TOY_END as usize] = Kind::End;
+        let table = std::sync::Arc::new(TokenTable::new(bytes, kinds));
+        let schema = crate::json::parse_json(
+            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string","maxLength":3}},
+                "required":["a","b"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let g = crate::grammar::build::schema_doc(&schema).unwrap();
+        let start = g.start().unwrap();
+        let plan = crate::grammar::constraint::Plan::new(g, table, None, start, "toy".into());
+        GenParams {
+            max_new: 28,
+            temperature,
+            top_k: 20,
+            seed: 41,
+            spec_k: Some(3),
+            grammar: Some(std::sync::Arc::new(plan)),
+            penalties,
+            ..Default::default()
+        }
+    }
+
+    /// The `K = 0` stream of a toy request: one whole row at a time, each picked by the
+    /// request's picker, to the end token or the budget.
+    fn toy_k0(p: &GenParams, prompt: &[i32]) -> Vec<i32> {
+        let mut picker = Picker::begin(p, prompt.len());
+        let mut history = prompt.to_vec();
+        let mut out = Vec::new();
+        while out.len() < p.max_new as usize && out.last() != Some(&TOY_END) {
+            let mut row = toy_row(&history);
+            let pos = (prompt.len() + out.len() - 1) as u64;
+            let id = picker.pick(p, &mut row, pos).unwrap();
+            out.push(id);
+            history.push(id);
+        }
+        out
+    }
+
+    /// The worker of a toy request: each verified row goes to the parent as a shortlist (and
+    /// as the whole row when the parent asks for it); the drafts are the `K = 0` stream with a
+    /// wrong token at every fourth position; a block stops at the first pick that differs from
+    /// its draft, at the end token or at the budget.
+    fn toy_worker(mut w: Link, prompt: Vec<i32>, k0: Vec<i32>, max_new: usize) {
+        use crate::engine::qwen4::direct::shortlist::{extract_shortlist_cpu, SHORTLIST_CH};
+        assert_eq!(w.code().unwrap(), GENERATE);
+        assert_eq!(w.recv_ids(MAX_CTX).unwrap(), prompt);
+        assert_eq!(w.recv().unwrap(), max_new as u64);
+        let _ = w.flag().unwrap(); // stop_on_eos
+        let _ = w.recv_ids(VOCAB).unwrap();
+        let _ = w.flag().unwrap(); // cache_prompt
+        assert!(w.flag().unwrap()); // rows
+        assert!(w.flag().unwrap()); // shortlists
+        assert!(!w.flag().unwrap()); // on-card sampling
+        assert!(!w.flag().unwrap()); // previews
+        assert!(!w.flag().unwrap()); // insight
+        assert_eq!(w.recv().unwrap(), 0); // base
+        assert_eq!(w.recv().unwrap(), 3); // the drafter keeps K = 3
+        assert_eq!(w.recv().unwrap(), 0); // images
+        assert!(!w.flag().unwrap()); // cancelled
+        let mut pick = |w: &mut Link, history: &[i32]| -> i32 {
+            let row = toy_row(history);
+            let key = |i: usize| (crate::sampler::key_of_bits(row[i] as u32), std::cmp::Reverse(i));
+            let greedy = (0..VOCAB).max_by_key(|&i| key(i)).unwrap() as i32;
+            w.shortlist(greedy, &extract_shortlist_cpu(&row, SHORTLIST_CH)).unwrap();
+            match w.code().unwrap() {
+                TOKEN => w.id().unwrap(),
+                NEED_ROW => {
+                    w.row(greedy, &row).unwrap();
+                    assert_eq!(w.code().unwrap(), TOKEN);
+                    w.id().unwrap()
+                }
+                code => panic!("unexpected parent reply {code}"),
+            }
+        };
+        let mut history = prompt.clone();
+        let mut done = vec![pick(&mut w, &history)];
+        history.push(done[0]);
+        w.tag(BLOCK).unwrap();
+        w.send(0).unwrap();
+        w.ids(&done).unwrap();
+        w.respond(END).unwrap();
+        assert!(!w.cancelled().unwrap());
+        let mut steps = 0;
+        while done.len() < max_new && done.last() != Some(&TOY_END) {
+            let at = done.len();
+            let drafts: Vec<i32> = (0..3)
+                .map(|j| if (at + j) % 4 == 2 { b'x' as i32 } else { k0.get(at + j).copied().unwrap_or(0) })
+                .collect();
+            let mut block = Vec::new();
+            for i in 0..4 {
+                let id = pick(&mut w, &history);
+                block.push(id);
+                history.push(id);
+                if id == TOY_END || done.len() + block.len() == max_new || i == 3 || drafts[i] != id {
+                    break;
+                }
+            }
+            w.tag(BLOCK).unwrap();
+            w.send(3).unwrap();
+            w.ids(&block).unwrap();
+            w.respond(END).unwrap();
+            assert!(!w.cancelled().unwrap());
+            done.extend(block);
+            steps += 1;
+        }
+        let report = GenReport {
+            method: "dflash2 K=3 BF16 Direct-SCAL sampled".into(),
+            prompt_tokens: prompt.len(),
+            generated_tokens: done.clone(),
+            launches: steps,
+            drafted: 3 * steps,
+            draft_accepted: done.len() as u64 - 1 - steps,
+            stopped_by_eos: done.last() == Some(&TOY_END),
+            ..Default::default()
+        };
+        send_report(&mut w, &report, None).unwrap();
+    }
+
+    /// [host picks] A DFlash2 request with a grammar and penalties keeps the drafter: the
+    /// parent picks every verified row with the request's picker (from the shortlist when it
+    /// proves the pick, from the whole row otherwise), the block stops at the first draft that
+    /// differs, and the stream equals the request's `K = 0` stream, greedy and seeded.
+    #[test]
+    fn a_host_picked_dflash2_request_keeps_the_drafter_and_its_k0_stream() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        let penalties = Penalties {
+            presence: 0.6,
+            bias: TokenMask::new(vec![(b'1' as u32, Bias::Ban), (b'7' as u32, Bias::Add(2.0))]),
+            ..Penalties::for_vocab(VOCAB as u64)
+        };
+        let prompt = vec![7, 9, 11];
+        for temperature in [0.0, 0.8] {
+            let p = toy_request(temperature, penalties.clone());
+            assert!(p.host_picked());
+            assert_eq!(dflash_widths(&prompt, &p).unwrap().0, [3]);
+            let k0 = toy_k0(&p, &prompt);
+            assert_eq!(k0.last(), Some(&TOY_END), "T={temperature}: {k0:?}");
+            let (a, b) = UnixStream::pair().unwrap();
+            let worker = {
+                let (prompt, k0, n) = (prompt.clone(), k0.clone(), p.max_new as usize);
+                std::thread::spawn(move || toy_worker(Link::new(b).unwrap(), prompt, k0, n))
+            };
+            let live = LiveReporter::in_memory("test", "0", "df");
+            let mut client = seed_client();
+            (client.kind, client.seed, client.widths) = (Kind::DFlash2, false, vec![1, 3, 7]);
+            let mut state = State::Idle;
+            let mut streamed = Vec::new();
+            let r = client
+                .generate(&mut state, &mut Link::new(a).unwrap(), &live, &prompt, &p, None, &mut |id| {
+                    streamed.push(id)
+                })
+                .unwrap();
+            worker.join().unwrap();
+            assert_eq!(r.generated_tokens, k0, "T={temperature}");
+            assert_eq!(streamed, k0, "T={temperature}");
+            // drafts were taken and refused, rows proven by the shortlist and read whole
+            assert!(r.launches > 0 && r.draft_accepted > 0 && r.draft_accepted < r.drafted, "{r:?}");
+            assert!(r.shortlist_rows > 0 && r.full_rows > 0, "T={temperature}: {} {}", r.shortlist_rows, r.full_rows);
+            assert!(state == State::Idle);
+        }
     }
 
     #[test]

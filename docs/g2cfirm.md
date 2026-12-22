@@ -490,7 +490,11 @@ before selecting the maximum.
   the parent picks from one verified target row at a time. Each pick
   uses the same seed and position as K=0. A mismatch ends the block.
   Only committed rows advance the lane and feed optional readouts.
-* Penalties, grammars, forced tokens and log probabilities use K=0.
+* Penalties, `logit_bias` and grammars keep the drafter: the parent
+  picks each verified row with the request's picker, from the row's
+  top-64 shortlist when that proves the whole row's pick and from the
+  full row otherwise. A mismatch ends the block, as for sampling.
+* Forced tokens and log probabilities use K=0.
   Set `gaudium_method` to `"0"` to disable speculation explicitly.
   A DFlash2 ID uses [batched prefill](measurements/qwen4-direct-prompt/README.md)
   even at K=0. The available prompt widths depend on the context plan.

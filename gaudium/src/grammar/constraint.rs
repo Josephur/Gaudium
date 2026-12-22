@@ -94,6 +94,16 @@ impl Mask {
     pub fn count(&self) -> u64 {
         self.count
     }
+
+    /// A mask of `len` ids admitting `ids` (tests of mask consumers).
+    #[cfg(test)]
+    pub(crate) fn of(len: usize, ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut m = Self::new(len);
+        for id in ids {
+            m.set(id);
+        }
+        m
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
