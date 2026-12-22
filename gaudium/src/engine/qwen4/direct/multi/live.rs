@@ -653,7 +653,6 @@ impl Setup {
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
                 replay::GDN_F32RC_FILE
             );
-            #[cfg(feature = "q4-direct-t64-trim")]
             eprintln!(
                 "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
                 group::GROUP_TRIM,

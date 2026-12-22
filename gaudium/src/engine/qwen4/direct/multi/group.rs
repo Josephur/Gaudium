@@ -19,14 +19,11 @@ pub(super) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
 pub(super) const COPY: &str = "direct_rows_copy_gaudi2.o";
 const GROUP128_TEXT_SHA384: [u8; 48] = abi::pin("a684bab1f312144a8c9fa582c94d3eff6e366ef100f1c34cd105f8b0c4116e6d8d8790528762071af3c6d3a76b71046d");
 const GROUP256_TEXT_SHA384: [u8; 48] = abi::pin("9fec78a23459ca22d0b01c14581bc021e78f5050b19c9669f48cb64db23f242c207a1ed3f87734a0926bc56dfcc27623");
-#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = abi::pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
-#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
 const COMB_PAD_TEXT_SHA384: [u8; 48] = abi::pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
-/// Opt-in compile-time gate for single-user T=64 padded-row route trimming.
-/// Activates ONLY when built with `--features q4-direct-t64-trim` AND T=64 GDN
-/// prefill commit is active on a non-batched single-user replay plan.
+/// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
+/// commit is active on a non-batched single-user replay plan.
 // TODO(rusty-bends-overhaul): T=64 route trimming never enables on batched, wide-prompt,
 // non-commit, or non-64-row steps.
 pub(super) const fn t64_route_trim(
@@ -35,8 +32,7 @@ pub(super) const fn t64_route_trim(
     batched: bool,
     prompt_only: bool,
 ) -> bool {
-    cfg!(feature = "q4-direct-t64-trim")
-        && prefill_commit
+    prefill_commit
         && rows == 64
         && !batched
         && !prompt_only
@@ -71,7 +67,6 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
     rows::dense(words, &[slots], 4)?;
     rows::dense(count, &[slots], 4)
 }
-#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
 fn validate_group_trim(
     a: &[Tensor],
     s: &[u32],
@@ -89,7 +84,6 @@ fn validate_group_trim(
     rows::dense(words, &[320], 4)?;
     rows::dense(count, &[320], 4)
 }
-#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
 fn validate_comb_pad(
     a: &[Tensor],
     s: &[u32],
@@ -916,12 +910,11 @@ mod tests {
 
     #[test]
     fn t64_route_trim_guard_is_strict_and_contract_validates_exact_shapes() {
-        let feat = cfg!(feature = "q4-direct-t64-trim");
         for rows in [1u64, 2, 4, 8, 16, 32, 64, 128, 256] {
             for commit in [false, true] {
                 for batched in [false, true] {
                     for prompt_only in [false, true] {
-                        let expected = feat && commit && rows == 64 && !batched && !prompt_only;
+                        let expected = commit && rows == 64 && !batched && !prompt_only;
                         assert_eq!(
                             t64_route_trim(rows, commit, batched, prompt_only),
                             expected

@@ -7168,6 +7168,52 @@ fn responses_refusals_name_the_field() {
 }
 
 #[test]
+fn responses_input_tokens_count_what_the_request_runs_and_store_nothing() {
+    let h = harness();
+    let count = |body: &str| {
+        let (status, text) = h.post("/v1/responses/input_tokens", body);
+        assert_eq!(status, 200, "{text}");
+        let j = json::parse_json(&text).unwrap();
+        assert_eq!(s(&j, &["object"]), "response.input_tokens", "{text}");
+        at(&j, &["input_tokens"]).as_u64().unwrap()
+    };
+    let usage = |text: &str| {
+        let r = json::parse_json(text).unwrap();
+        (s(&r, &["id"]).to_string(), at(&r, &["usage", "input_tokens"]).as_u64().unwrap())
+    };
+    let held = h.state.responses.held();
+    // plain input, then instructions and a tool on top: each equals the generation's usage
+    let plain = r#"{"model":"any","input":"Hi"}"#;
+    let n_plain = count(plain);
+    assert_eq!(h.state.responses.held(), held, "a count stores nothing");
+    h.script("</think>\n\nHello.");
+    let (status, text) = h.post("/v1/responses", plain);
+    assert_eq!(status, 200, "{text}");
+    let (first, used) = usage(&text);
+    assert_eq!(n_plain, used);
+    let rich = r#"{"model":"any","instructions":"Be brief.","input":"Hi","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#;
+    let n_rich = count(rich);
+    assert!(n_rich > n_plain, "{n_rich} vs {n_plain}");
+    h.script("</think>\n\nOk.");
+    assert_eq!(usage(&h.post("/v1/responses", rich).1).1, n_rich);
+    // continuing from a stored response counts its history too
+    let next = format!(r#"{{"model":"any","previous_response_id":"{first}","input":"And again?"}}"#);
+    let n_next = count(&next);
+    assert!(n_next > n_plain, "{n_next} vs {n_plain}");
+    h.script("</think>\n\nAgain.");
+    assert_eq!(usage(&h.post("/v1/responses", &next).1).1, n_next);
+    // errors in the Responses shape: an unknown previous response, bad JSON
+    let (status, text) = h.post(
+        "/v1/responses/input_tokens",
+        r#"{"previous_response_id":"resp_missing","input":"Hi"}"#,
+    );
+    assert!(status == 400 || status == 404, "{status}: {text}");
+    assert!(text.contains("resp_missing"), "{text}");
+    let (status, text) = h.post("/v1/responses/input_tokens", "{");
+    assert_eq!(status, 400, "{text}");
+}
+
+#[test]
 fn responses_store_off_keeps_nothing_and_refuses_chaining() {
     let Harness {
         state,
@@ -8937,47 +8983,19 @@ fn api_key_compare_matches_equality() {
 }
 
 #[test]
-fn responses_input_tokens_count_what_the_request_runs_and_store_nothing() {
+fn detokenize_refuses_ids_outside_the_vocabulary_with_400() {
     let h = harness();
-    let count = |body: &str| {
-        let (status, text) = h.post("/v1/responses/input_tokens", body);
-        assert_eq!(status, 200, "{text}");
-        let j = json::parse_json(&text).unwrap();
-        assert_eq!(s(&j, &["object"]), "response.input_tokens", "{text}");
-        at(&j, &["input_tokens"]).as_u64().unwrap()
-    };
-    let usage = |text: &str| {
-        let r = json::parse_json(text).unwrap();
-        (s(&r, &["id"]).to_string(), at(&r, &["usage", "input_tokens"]).as_u64().unwrap())
-    };
-    let held = h.state.responses.held();
-    // plain input, then instructions and a tool on top: each equals the generation's usage
-    let plain = r#"{"model":"any","input":"Hi"}"#;
-    let n_plain = count(plain);
-    assert_eq!(h.state.responses.held(), held, "a count stores nothing");
-    h.script("</think>\n\nHello.");
-    let (status, text) = h.post("/v1/responses", plain);
-    assert_eq!(status, 200, "{text}");
-    let (first, used) = usage(&text);
-    assert_eq!(n_plain, used);
-    let rich = r#"{"model":"any","instructions":"Be brief.","input":"Hi","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#;
-    let n_rich = count(rich);
-    assert!(n_rich > n_plain, "{n_rich} vs {n_plain}");
-    h.script("</think>\n\nOk.");
-    assert_eq!(usage(&h.post("/v1/responses", rich).1).1, n_rich);
-    // continuing from a stored response counts its history too
-    let next = format!(r#"{{"model":"any","previous_response_id":"{first}","input":"And again?"}}"#);
-    let n_next = count(&next);
-    assert!(n_next > n_plain, "{n_next} vs {n_plain}");
-    h.script("</think>\n\nAgain.");
-    assert_eq!(usage(&h.post("/v1/responses", &next).1).1, n_next);
-    // errors in the Responses shape: an unknown previous response, bad JSON
-    let (status, text) = h.post(
-        "/v1/responses/input_tokens",
-        r#"{"previous_response_id":"resp_missing","input":"Hi"}"#,
-    );
-    assert!(status == 400 || status == 404, "{status}: {text}");
-    assert!(text.contains("resp_missing"), "{text}");
-    let (status, text) = h.post("/v1/responses/input_tokens", "{");
-    assert_eq!(status, 400, "{text}");
+    let names = h.state.models[0].tokenizer.vocab_size() as u64;
+    let (status, body) = h.post("/detokenize", r#"{"tokens":[0,1]}"#);
+    assert_eq!(status, 200, "{body}");
+    for (ids, needle) in [
+        (format!("[0,{names}]"), format!("token id {names} is outside")),
+        ("[4294967296]".to_string(), "token id 4294967296 is outside".to_string()),
+        ("[-1]".to_string(), "non-negative integer".to_string()),
+        ("[1.5]".to_string(), "non-negative integer".to_string()),
+    ] {
+        let (status, body) = h.post("/detokenize", &format!("{{\"tokens\":{ids}}}"));
+        assert_eq!(status, 400, "{ids}: {body}");
+        assert!(body.contains(&needle), "{ids}: {body}");
+    }
 }

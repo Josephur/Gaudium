@@ -2666,7 +2666,7 @@ mod tests {
                 assert_eq!(count_file(&classic, group::GROUP_TRIM), 0);
                 assert_eq!(count_file(&classic, group::COMB_PAD), 0);
 
-                if t == 64 && cfg!(feature = "q4-direct-t64-trim") {
+                if t == 64 {
                     assert_eq!(count_file(&fast, group::GROUP), 0);
                     assert_eq!(count_file(&fast, group::GROUP_TRIM), LAYERS);
                     assert_eq!(count_file(&fast, combine::NAME), 0);

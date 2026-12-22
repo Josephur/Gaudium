@@ -61,6 +61,10 @@ struct SinkState {
     /// What a failed keep-alive cancels: the request's entry in the cancel table (every
     /// generation it runs, whichever runs now), or, in tests, a flag.
     cancel: Option<Arc<dyn Cancel>>,
+    /// In tests: when each chunk was written (`last_write` after it) and whether it was a
+    /// keep-alive.
+    #[cfg(test)]
+    log: Vec<(Instant, bool)>,
 }
 
 impl SseSink {
@@ -74,6 +78,8 @@ impl SseSink {
                     failed: false,
                     done: false,
                     cancel: None,
+                    #[cfg(test)]
+                    log: vec![(Instant::now(), false)],
                 }),
                 Condvar::new(),
             )),
@@ -93,6 +99,11 @@ impl SseSink {
         match super::write_sse_chunk(&mut s.conn, payload) {
             Ok(()) => {
                 s.last_write = Instant::now();
+                #[cfg(test)]
+                {
+                    let t = s.last_write;
+                    s.log.push((t, false));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -154,6 +165,8 @@ impl SseSink {
                     .0;
                 continue;
             }
+            #[cfg(test)]
+            s.log.push((Instant::now(), true));
             // under the lock: no other chunk is half written
             if super::write_sse_chunk(&mut s.conn, line).is_err() {
                 s.failed = true;
@@ -1235,21 +1248,37 @@ mod tests {
             sink.write(format!("data: {i}\n\n").as_bytes()).unwrap();
             thread::sleep(Duration::from_millis(15));
         }
-        // a quiet stream gets one keep-alive per heartbeat
-        thread::sleep(every * 4);
+        // a quiet stream gets keep-alives: wait for two (a fixed sleep is not enough on a
+        // loaded machine, where the keep-alive thread may not run for a while)
+        let kas = |sink: &SseSink| sink.state().log.iter().filter(|(_, ka)| *ka).count();
+        let waited = Instant::now();
+        while kas(&sink) < 2 {
+            assert!(waited.elapsed() < Duration::from_secs(10), "no keep-alives");
+            thread::sleep(Duration::from_millis(5));
+        }
         sink.end();
         // nothing is written after the end, by the keep-alive or by the writer
         thread::sleep(every * 2);
         assert!(sink.write(b"data: late\n\n").is_err());
         drop(guard);
+        let log = sink.state().log.clone();
         drop(sink);
         let mut raw = String::new();
         rx.read_to_string(&mut raw).unwrap();
-        let first_ka = raw.find(": ka").expect("a keep-alive");
-        let last_data = raw.rfind("data: 9").unwrap();
-        assert!(first_ka > last_data, "{raw:?}");
+        // a keep-alive goes out only after `every` without a write (of data or a keep-alive),
+        // measured where the sink wrote, so the machine's load cannot make this fail: when the
+        // data writes come closer together than `every`, none falls between them
+        for w in log.windows(2) {
+            if w[1].1 {
+                let quiet = w[1].0 - w[0].0;
+                assert!(quiet >= every, "a keep-alive after {quiet:?} of quiet: {log:?}");
+            }
+        }
         let n = raw.matches(": ka").count();
-        assert!((2..=5).contains(&n), "{n} keep-alives: {raw:?}");
+        assert_eq!(n, log.iter().filter(|(_, ka)| *ka).count(), "{raw:?}");
+        assert!(n >= 2, "{n} keep-alives: {raw:?}");
+        let data: Vec<_> = raw.match_indices("data: ").map(|(i, _)| &raw[i..i + 7]).collect();
+        assert_eq!(data, (0..10).map(|i| format!("data: {i}")).collect::<Vec<_>>());
         assert!(raw.ends_with("0\r\n\r\n"), "{raw:?}");
         assert!(!raw.contains("late"));
         assert!(!cancel.load(Ordering::Relaxed));

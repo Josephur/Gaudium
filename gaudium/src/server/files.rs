@@ -16,7 +16,8 @@
 //! - a chat `{"type":"file","file":{"file_id"}}` part becomes an image part for an image, a text
 //!   part for a text file, and else a `file_data` part (the path inline file data takes).
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::json::JsonValue;
 
@@ -40,6 +41,8 @@ const MAX_FIELD_BYTES: u64 = 1024;
 /// How much of a refused upload's body is still read, so the client sees the answer instead of
 /// a reset connection.
 const DRAIN_BYTES: u64 = 64 << 20;
+/// How long an upload may arrive at any rate before `--files-min-rate-kb` applies.
+const UPLOAD_GRACE: Duration = Duration::from_secs(30);
 /// The legacy beta of the Messages-API Files API, whose list pages by `before_id` / `after_id`.
 const LEGACY_BETA: &str = "files-api-2025-04-14";
 
@@ -83,6 +86,7 @@ fn error(shape: Shape, stream: &mut Conn, status: u16, msg: &str) {
             let t = match status {
                 401 => "authentication_error",
                 404 => "not_found_error",
+                429 => "rate_limit_error",
                 s if s >= 500 => "server_error",
                 _ => "invalid_request_error",
             };
@@ -178,6 +182,42 @@ fn refuse_unread(
     }
 }
 
+/// Whether an upload that has received `got` bytes `elapsed` after it began is too slow: past
+/// `grace`, it must average `rate` bytes per second over the time since the grace ended
+/// (`rate` 0: no minimum).
+// TODO(rusty-bends-overhaul): an upload is cut off only when, past the grace period, it has received fewer than rate × (elapsed − grace) bytes.
+fn too_slow(got: u64, elapsed: Duration, grace: Duration, rate: u64) -> bool {
+    let over = elapsed.saturating_sub(grace).as_millis();
+    u128::from(got) * 1000 < u128::from(rate) * over
+}
+
+/// An upload's body that must keep up `--files-min-rate-kb` after [`UPLOAD_GRACE`]: a read that
+/// finds it behind fails, so a slow client cannot hold its reservation and file-count slot (or a
+/// server thread, draining) for longer than its bytes justify.
+struct Paced<R> {
+    inner: R,
+    start: Instant,
+    got: u64,
+    rate: u64,
+}
+
+impl<R: Read> Read for Paced<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.got += n as u64;
+        if too_slow(self.got, self.start.elapsed(), UPLOAD_GRACE, self.rate) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the upload arrived slower than {} KiB/s (--files-min-rate-kb)",
+                    self.rate >> 10
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
 /// `POST /v1/files`: one multipart `file` part, streamed to the store.
 pub(super) fn handle_upload(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
     let shape = shape_of(req);
@@ -191,7 +231,12 @@ pub(super) fn handle_upload(state: &AppState, req: &HttpRequest, stream: &mut Co
     };
     let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let mut body = match BodyReader::new(prefix, conn, &req.headers) {
-        Ok(b) => b,
+        Ok(b) => Paced {
+            inner: b,
+            start: Instant::now(),
+            got: 0,
+            rate: state.cfg.files.min_rate_bytes,
+        },
         Err(e) => return error(shape, stream, 400, &e),
     };
     let Some(store) = state.files.as_deref() else {
@@ -199,6 +244,14 @@ pub(super) fn handle_upload(state: &AppState, req: &HttpRequest, stream: &mut Co
     };
     let Some(owner) = owner_of(state, req) else {
         return refuse_unread(shape, stream, &mut body, expect, 401, NO_OWNER);
+    };
+    let max_uploads = state.cfg.files.max_uploads;
+    let Some(_admitted) = store.begin_upload(max_uploads) else {
+        let msg = format!(
+            "{max_uploads} uploads are in progress, the most this server takes at once \
+             (--files-max-uploads); try again shortly"
+        );
+        return refuse_unread(shape, stream, &mut body, expect, 429, &msg);
     };
     let ct = req.headers.get("content-type").map_or("", String::as_str);
     let b = match boundary(ct) {
@@ -210,7 +263,7 @@ pub(super) fn handle_upload(state: &AppState, req: &HttpRequest, stream: &mut Co
         let _ = stream.flush();
     }
     // the file part is at most the body: the store reserves that much (or its cap) before reading
-    let declared = body.declared_len();
+    let declared = body.inner.declared_len();
     let parsed = read_upload(store, &mut body, &b, shape, declared);
     // what follows the closing delimiter, or the rest of a refused upload
     drain(&mut body);
@@ -881,5 +934,30 @@ mod tests {
         assert_eq!(base64(b"hello"), "aGVsbG8=");
         assert_eq!(base64(b"hi!"), "aGkh");
         assert_eq!(base64(b"h"), "aA==");
+    }
+
+    #[test]
+    fn an_upload_is_cut_off_only_when_it_falls_behind_after_the_grace() {
+        let g = Duration::from_secs(30);
+        let s = |n| Duration::from_secs(n);
+        assert!(!too_slow(0, s(30), g, 1024));
+        assert!(!too_slow(10 * 1024, s(40), g, 1024));
+        assert!(too_slow(10 * 1024 - 1, s(40), g, 1024));
+        assert!(!too_slow(0, s(10_000), g, 0));
+        let mut late = Paced {
+            inner: &b"abc"[..],
+            start: Instant::now() - s(60),
+            got: 0,
+            rate: 1024,
+        };
+        let e = late.read(&mut [0u8; 8]).unwrap_err();
+        assert!(e.to_string().contains("--files-min-rate-kb"), "{e}");
+        let mut early = Paced {
+            inner: &b"abc"[..],
+            start: Instant::now(),
+            got: 0,
+            rate: 1024,
+        };
+        assert_eq!(early.read(&mut [0u8; 8]).unwrap(), 3);
     }
 }

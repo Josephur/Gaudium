@@ -1199,3 +1199,22 @@ fn uploaded_text_files_are_counted_with_the_request_documents() {
     assert!(text.contains("text/plain document is not UTF-8 text"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_upload_past_the_uploads_in_progress_is_refused_with_429() {
+    let dir = tmp_dir("max-uploads");
+    let mut h = with_files_max(harness(), &dir, 1000, 100, 10, None);
+    Arc::get_mut(&mut h.state).unwrap().cfg.files.max_uploads = 1;
+    let st = &h.state;
+    let part = [
+        ("purpose", None, None, &b"batch"[..]),
+        ("file", Some("f"), None, &b"abc"[..]),
+    ];
+    let busy = st.files.as_ref().unwrap().begin_upload(1).expect("the first upload");
+    let (status, body) = upload(st, "", &part);
+    assert_eq!(status, 429, "{body:?}");
+    assert!(format!("{body:?}").contains("--files-max-uploads"), "{body:?}");
+    drop(busy);
+    assert_eq!(upload(st, "", &part).0, 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}

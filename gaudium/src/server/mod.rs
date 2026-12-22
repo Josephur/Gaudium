@@ -3070,7 +3070,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
         spec.validate()
             .map_err(|e| format!("invalid ModelSpec for '{}': {e}", entry.id))?;
         let tok = text
-            .tokenizer()
+            .tokenizer_for(&spec)
             .map_err(|e| format!("load tokenizer for '{}': {e}", entry.id))?;
         let mut extra_eos_ids = Vec::new();
         // `<|tool_response>`: where a Gemma 4 reply hands over to the tool results of its calls
@@ -3755,6 +3755,7 @@ fn write_json(stream: &mut Conn, status: u16, json: &str) {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        429 => "Too Many Requests",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -4496,6 +4497,10 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
     if matches!(action.as_str(), "register" | "heads" | "select_head" | "management") {
         return registry::handle(state, req, loopback, stream, &action, &val);
     }
+    // The model screen's catalog follows the rule of `load` and the other engine actions (the
+    // route's key when one is set), not the stricter one of the registry's editing actions: the
+    // screen reads it to switch models and features from any browser that may switch them, and
+    // it changes nothing (#459).
     if action == "setup" {
         write_json(stream, 200, &setup::catalog(state));
         return;
@@ -4684,12 +4689,26 @@ fn handle_detokenize(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         );
         return;
     };
-    let ids: Vec<i32> = arr
-        .iter()
-        .filter_map(|v| v.as_i64().map(|x| x as i32))
-        .collect();
+    let Some(raw) = arr.iter().map(JsonValue::as_u64).collect::<Option<Vec<u64>>>() else {
+        write_error(
+            stream,
+            400,
+            "invalid_request_error",
+            "'tokens' must hold non-negative integer token ids",
+        );
+        return;
+    };
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
-    let text = state.models[idx].tokenizer.decode(&ids, false);
+    let m = &state.models[idx];
+    // every id a row of the embedding and a token the tokenizer names (`prompt_token_ok`)
+    let ids = match completion::vocab_ids(&raw, m.spec.vocab, m.tokenizer.vocab_size() as u64, "token") {
+        Ok(ids) => ids,
+        Err(e) => {
+            write_error(stream, 400, "invalid_request_error", &e);
+            return;
+        }
+    };
+    let text = m.tokenizer.decode(&ids, false);
     write_json(stream, 200, &format!("{{\"content\":{}}}", jq(&text)));
 }
 
