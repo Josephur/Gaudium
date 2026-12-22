@@ -3556,8 +3556,6 @@ pub(super) fn read_i32s(eng: &mut Qwen3Engine, addr: u64, n: usize) -> Result<Ve
     crate::engine::graph_shared::read_i32s(&eng.dev, &mut eng.stage_io, addr, n)
 }
 
-/// [gate] The drafts a step of width `k` may accept: the gate's bound on its valid rows
-/// (`ds_accept_cap`) when the gate is on, else every draft it verifies.
 /// [host picks] Row `i` of the verify step at `cursor` read back (its logits at `addr_logits`)
 /// and picked by `reader` (`Readout::pick`: penalties, `logit_bias` and the grammar's mask, then
 /// greedy or the position's sample) as the request's generated token `index0 + i` at sequence
@@ -3593,31 +3591,49 @@ fn host_pick_row(
     Ok((c.token, c.probabilities))
 }
 
-/// [host picks] Corrects the inputs the card left for the next step (parity `q`) to the host's
-/// tokens `host` of the step at `cursor` (`fix` from [`host_fix`]): the row its DeltaNet state
-/// resumes from, its cursor, its row 0, and, with prompt-lookup rows, the history the host's
-/// tokens take (the token at sequence index `i` is history element `i`). The drafts the card
-/// wrote after row 0 stay: a draft only proposes.
-fn write_host_fix(
-    eng: &mut Qwen3Engine,
-    q: usize,
-    (a, next_cursor, anchor): (u64, u64, i32),
-    cursor: u64,
-    host: &[i32],
-) -> Result<(), String> {
-    let (a_addr, cur_addr, ids_addr, hist) = {
-        let rt = eng.specdec.as_ref().expect("spec runtime");
+/// [host picks] The step buffers of one parity a host fix writes: the row the DeltaNet state
+/// resumes from (`sp_a`), the cursor (`sp_cur`), the ids (`sp_ids`, row 0) and, with
+/// prompt-lookup rows, the history (`sp_hist`: address and bytes).
+pub(super) struct FixBufs {
+    pub a: u64,
+    pub cur: u64,
+    pub ids: u64,
+    pub hist: Option<(u64, u64)>,
+}
+
+impl FixBufs {
+    /// The single stream's buffers of parity `q`.
+    fn single(rt: &SpecRuntime, q: usize) -> Self {
         let hist = rt
             .addr
             .get(&format!("sp_hist{q}"))
             .map(|&h| (h, rt.act_specs.get(&format!("sp_hist{q}")).copied().unwrap_or(0)));
-        (rt.addr[&format!("sp_a{q}")], rt.addr[&format!("sp_cur{q}")], rt.addr[&format!("sp_ids{q}")], hist)
-    };
+        Self {
+            a: rt.addr[&format!("sp_a{q}")],
+            cur: rt.addr[&format!("sp_cur{q}")],
+            ids: rt.addr[&format!("sp_ids{q}")],
+            hist,
+        }
+    }
+}
+
+/// [host picks] Corrects the inputs the card left for the next step (buffers `bufs`) to the
+/// host's tokens `host` of the step at `cursor` (`fix` from [`host_fix`]): the row its DeltaNet
+/// state resumes from, its cursor, its row 0, and, with prompt-lookup rows, the history the
+/// host's tokens take (the token at sequence index `i` is history element `i`). The drafts the
+/// card wrote after row 0 stay: a draft only proposes.
+pub(super) fn write_host_fix(
+    eng: &mut Qwen3Engine,
+    bufs: FixBufs,
+    (a, next_cursor, anchor): (u64, u64, i32),
+    cursor: u64,
+    host: &[i32],
+) -> Result<(), String> {
     let a = [i32::try_from(a).map_err(|_| "host pick: row exceeds i32")?];
     let cur = [i32::try_from(next_cursor).map_err(|_| "host pick: cursor exceeds i32")?];
     let row0 = [anchor];
-    let mut writes: Vec<(u64, &[i32])> = vec![(a_addr, &a), (cur_addr, &cur), (ids_addr, &row0)];
-    if let Some((h, bytes)) = hist {
+    let mut writes: Vec<(u64, &[i32])> = vec![(bufs.a, &a), (bufs.cur, &cur), (bufs.ids, &row0)];
+    if let Some((h, bytes)) = bufs.hist {
         // TODO(rusty-bends-overhaul): the history write lies inside the history buffer.
         let (off, end) = host_hist_span(cursor, host.len() as u64)?;
         if end > bytes {
@@ -3636,6 +3652,8 @@ fn host_hist_span(cursor: u64, n: u64) -> Result<(u64, u64), String> {
     off.zip(end).ok_or_else(|| "host pick: history offset overflows".to_string())
 }
 
+/// [gate] The drafts a step of width `k` may accept: the gate's bound on its valid rows
+/// (`ds_accept_cap`) when the gate is on, else every draft it verifies.
 fn accept_cap(gate_on: bool, gate_rows: u64, k: u64) -> u64 {
     if gate_on {
         crate::verified::ds_accept_cap(gate_rows, k + 1)
@@ -4476,7 +4494,8 @@ pub(super) fn decode(
                 }
             ));
             if let Some(fix) = tryd!(host_fix(&emitted[..n_emit], &host, cursor, t)) {
-                tryd!(write_host_fix(eng, f.p ^ 1, fix, cursor, &host));
+                let bufs = FixBufs::single(eng.specdec.as_ref().expect("spec runtime"), f.p ^ 1);
+                tryd!(write_host_fix(eng, bufs, fix, cursor, &host));
             }
             host_lps = Some(lps);
             let n = host.len();

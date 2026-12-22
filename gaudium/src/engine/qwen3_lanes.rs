@@ -1803,6 +1803,9 @@ struct Run {
     want_logprobs: bool,
     pen: crate::sampler_penalty::PenaltyState,
     gram: Option<crate::grammar::constraint::Constraint>,
+    /// [host picks] The log-probability entries of the rows a host-picked speculative step
+    /// picked, one per token it emits, handed over with them (`apply_spec`).
+    host_lps: Vec<Option<crate::logprobs::TokenLogprob>>,
     generated: Vec<i32>,
     stopped_by_eos: bool,
     stopped_by_cancel: bool,
@@ -1862,6 +1865,12 @@ impl Run {
             self.t_decode = Some(Instant::now());
         }
         self.hand_over(tok);
+    }
+
+    /// Does the card sample this lane's tokens? A host-picked lane's card picks greedily (its
+    /// sampler parameters are the defaults, `lane_sampler_params`): the host picks its tokens.
+    fn card_sampled(&self) -> bool {
+        k0_on_card_sampled(self.sampled, self.host_picked)
     }
 
     fn commit_host_picked(&mut self, tok: i32) -> Result<(), String> {
@@ -1946,6 +1955,34 @@ fn lane_sampler_params(
     } else {
         samp_rt::dev_params(params, vocab)
     }
+}
+
+/// Whether a lane's request runs speculative steps ([`slot_uses_spec_req`]). A host-picked
+/// request (penalties, `logit_bias`, a grammar) keeps the drafter when the spec runtime verifies
+/// host picks (`host_verified`, `SpecRuntime::verifies_host_picks`): the card picks greedily for
+/// it and the host picks every row the step emits (`host_pick_slots`), its samples and
+/// log-probabilities included, so it needs neither the on-card sampler nor a spec logprob
+/// readout.
+// TODO(rusty-bends-overhaul): a host-picked slot speculates only on a runtime that verifies host picks.
+fn lane_uses_spec(
+    spec_off: bool,
+    drafter_loaded: bool,
+    host_verified: bool,
+    host_picked: bool,
+    spec_sampled_ok: bool,
+    sampled: bool,
+    want_logprobs: bool,
+) -> bool {
+    let host_spec = host_picked && host_verified;
+    slot_uses_spec_req(
+        spec_off,
+        drafter_loaded,
+        host_picked && !host_spec,
+        spec_sampled_ok,
+        sampled && !host_spec,
+        want_logprobs && !host_spec,
+        false,
+    )
 }
 
 /// Resolves whether a prefill failure (`run_prefill`, `commit_host_picked`, or `lp_rt::row_now`)
@@ -2034,14 +2071,14 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     }
     let spec_sampled_ok = eng.specdec.as_ref().is_some_and(|sd| sd.handles_sampled());
     // a request that opted out of speculation (`gaudium_method: "0"`) runs batched K=0
-    let uses_spec = slot_uses_spec_req(
+    let uses_spec = lane_uses_spec(
         params.non_speculative,
         eng.specdec.is_some(),
+        eng.specdec.as_ref().is_some_and(|sd| sd.verifies_host_picks()),
         host_picked,
         spec_sampled_ok,
         sampled,
         want_logprobs,
-        false,
     );
     let mut eos = eng.spec.eos_token_ids.clone();
     for &tok in &params.extra_eos_ids {
@@ -2159,6 +2196,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         want_logprobs,
         pen,
         gram,
+        host_lps: Vec::new(),
         generated: Vec::new(),
         stopped_by_eos: false,
         stopped_by_cancel: false,
@@ -2286,7 +2324,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
                 // of this parity (row 0 = the first token, at the cursor)
                 // (the first step's ids at the widest rows a lane may verify at)
                 let t = eng.lanes.as_ref().expect("lanes").family.rows().1 as usize;
-                let drafts = spec::lane_block0(eng, f.first_tok, run.cursor, t, run.sampled)?;
+                let drafts = spec::lane_block0(eng, f.first_tok, run.cursor, t, run.card_sampled())?;
                 let mut ids = vec![f.first_tok];
                 ids.extend_from_slice(&drafts);
                 ids.resize(t, 0);
@@ -2933,31 +2971,151 @@ fn land_k0(
                         .map_err(|e| format!("lanes: {e}"))?;
                 }
             }
-            Err(e) => {
-                let sync_res = eng.dev.sync_all();
-                let undrained = eng.dev.is_undrained() || sync_res.is_err();
-                if undrained {
-                    eng.preserve_resources_for_teardown();
-                }
-                let drain_err = sync_res.as_ref().err().map(|se| se.to_string());
-                let (msg, ends_session) = classify_prefill_failure(
-                    super::PrefillErr::RequestLocal(e),
-                    drain_err.as_deref(),
-                    !undrained,
-                );
-                if let Some(run) = runs[lane].take() {
-                    fail_active_lane(eng, lane, run, msg.clone());
-                }
-                let t = &mut eng.lanes.as_mut().expect("lanes").table;
-                t.fail(lane).map_err(|le| format!("lanes: {le}"))?;
-                t.release(lane).map_err(|le| format!("lanes: {le}"))?;
-                if ends_session {
-                    return Err(msg);
-                }
-            }
+            Err(e) => fail_lane_local(eng, runs, lane, e)?,
         }
     }
     Ok((taps, committed))
+}
+
+/// A request-local failure of lane `lane` mid-step (a host pick): the streams drain, the lane's
+/// request fails alone and the lane is released, unless the drain failed, which ends the session
+/// (the verified `prefill_err_ends_session`).
+fn fail_lane_local(eng: &mut Qwen3Engine, runs: &mut [Option<Run>], lane: usize, e: String) -> Result<(), String> {
+    let sync_res = eng.dev.sync_all();
+    let undrained = eng.dev.is_undrained() || sync_res.is_err();
+    if undrained {
+        eng.preserve_resources_for_teardown();
+    }
+    let drain_err = sync_res.as_ref().err().map(|se| se.to_string());
+    let (msg, ends_session) =
+        classify_prefill_failure(super::PrefillErr::RequestLocal(e), drain_err.as_deref(), !undrained);
+    if let Some(run) = runs[lane].take() {
+        fail_active_lane(eng, lane, run, msg.clone());
+    }
+    let t = &mut eng.lanes.as_mut().expect("lanes").table;
+    t.fail(lane).map_err(|le| format!("lanes: {le}"))?;
+    t.release(lane).map_err(|le| format!("lanes: {le}"))?;
+    if ends_session {
+        return Err(msg);
+    }
+    Ok(())
+}
+
+/// The address of lane `lane`'s own speculative step buffer `name` (the engine's, while the lane
+/// is the active one).
+fn lane_buf(eng: &Qwen3Engine, lane: usize, name: &str) -> u64 {
+    let rt = eng.lanes.as_ref().expect("lanes");
+    if rt.active == lane {
+        eng.specdec.as_ref().expect("spec runtime").step_addr(name)
+    } else {
+        rt.bufs[lane].spec.as_ref().expect("lane spec buffers").addr[name]
+    }
+}
+
+/// The batched steps' logits rows (every slot's rows packed one after another).
+fn step_logits(eng: &Qwen3Engine) -> Result<u64, String> {
+    eng.lanes
+        .as_ref()
+        .expect("lanes")
+        .base
+        .get("logits")
+        .copied()
+        .ok_or_else(|| "batched step: missing persistent logits buffer".to_string())
+}
+
+/// [host picks] A host-picked speculative lane's tokens of a collected step: the step's rows
+/// `ids` (row 0 = the lane's token at `cursor`, then its drafts) picked in order by `pick_row`
+/// (row `i` at sequence index `cursor + i + 1`: the lanes' `K = 0` host pick, `run_k0_host_pick`,
+/// on that row's logits), up to the first draft that differs from its pick, an end token or the
+/// request's budget (`spec::host_chain_emit`); `card`: what the card's accept emitted. Returns the
+/// host's tokens and the fix of the next step's inputs (`spec::host_fix`, `None` when the card
+/// agreed). The rows' log-probability entries wait in `run.host_lps` for `apply_spec`.
+fn host_pick_slot(
+    run: &mut Run,
+    ids: &[i32],
+    card: &[i32],
+    mut pick_row: impl FnMut(&mut Run, u64, u32) -> Result<(i32, Option<crate::logprobs::TokenLogprob>), String>,
+) -> Result<(Vec<i32>, Option<(u64, u64, i32)>), String> {
+    let (cursor, rows) = (run.cursor, ids.len() as u64);
+    let n = rows.min(run.budget.remaining().max(1)) as usize;
+    let eos: Vec<i32> = if run.params.stop_on_eos { run.eos.clone() } else { Vec::new() };
+    let mut lps = Vec::with_capacity(n);
+    let host = spec::host_chain_emit(&ids[..n], |t| eos.contains(&t), |i| {
+        let pos = cursor + i as u64 + 1;
+        let pos = u32::try_from(pos).map_err(|_| format!("host pick: position {pos} exceeds u32"))?;
+        let (tok, lp) = pick_row(run, i as u64, pos)?;
+        lps.push(lp);
+        Ok(tok)
+    })?;
+    let card_n = card.iter().take_while(|&&t| t >= 0).count();
+    let fix = spec::host_fix(&card[..card_n], &host, cursor, rows)?;
+    run.host_lps = lps;
+    Ok((host, fix))
+}
+
+/// [host picks] The host's picks for every host-picked lane of a collected speculative step:
+/// `slots` (lane and rows, in launch order, at the step parities `parities`) wrote their logits
+/// rows packed one after another from `logits`, `total` rows in all. Each host-picked lane's rows
+/// are read back and picked in order (`host_pick_slot`); where its tokens differ from the card's,
+/// the inputs the step left for the lane's next one (the other parity) are corrected before
+/// anything reads them (no step is queued behind a host-picked lane). `em[j]` becomes slot `j`'s
+/// tokens. A lane whose pick fails fails alone, as a `K = 0` lane's does (its run is taken).
+fn host_pick_slots(
+    eng: &mut Qwen3Engine,
+    runs: &mut [Option<Run>],
+    slots: &[(usize, u64)],
+    parities: &[usize],
+    logits: u64,
+    total: u64,
+    em: &mut [Vec<i32>],
+) -> Result<(), String> {
+    let vocab = eng.spec.vocab;
+    let mut first = 0u64;
+    for (j, (&(lane, t), &p)) in slots.iter().zip(parities).enumerate() {
+        let row0 = first;
+        first += t;
+        let Some(run) = runs[lane].as_mut().filter(|r| r.host_picked) else {
+            continue;
+        };
+        let picked = (|| {
+            let ids = spec::read_i32s(eng, lane_buf(eng, lane, &format!("sp_ids{p}")), t as usize)?;
+            let cursor = run.cursor;
+            let (host, fix) = host_pick_slot(run, &ids, &em[j], |run, i, pos| {
+                let (off, bytes) = logits_col_span(row0 + i, total, vocab)
+                    .ok_or_else(|| format!("host pick: logits row {}/{total} out of bounds", row0 + i))?;
+                if bytes > eng.stage_io.len() {
+                    return Err(format!(
+                        "host pick: a {bytes}-byte row does not fit the {}-byte staging buffer",
+                        eng.stage_io.len()
+                    ));
+                }
+                eng.dev
+                    .copy_d2h_pinned_sync(logits + off, &mut eng.stage_io, bytes)
+                    .map_err(|e| format!("host pick: read lane verify row D2H: {e}"))?;
+                run_k0_host_pick(run, eng.stage_io.as_slice(), bytes, vocab, pos)
+            })?;
+            if let Some(fix) = fix {
+                let q = crate::verified::ln_lane_parity_next(p as u64) as usize;
+                let bufs = spec::FixBufs {
+                    a: lane_buf(eng, lane, &format!("sp_a{q}")),
+                    cur: lane_buf(eng, lane, &format!("sp_cur{q}")),
+                    ids: lane_buf(eng, lane, &format!("sp_ids{q}")),
+                    // (lanes take no prompt-lookup rows)
+                    hist: None,
+                };
+                spec::write_host_fix(eng, bufs, fix, cursor, &host)?;
+            }
+            Ok::<_, String>(host)
+        })();
+        match picked {
+            Ok(host) => em[j] = host,
+            Err(e) => {
+                em[j] = Vec::new();
+                fail_lane_local(eng, runs, lane, e)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Before every batched launch: the device-trace windows of `--profile-steps` (by the count of
@@ -3132,15 +3290,7 @@ fn spec_collect(eng: &mut Qwen3Engine, l: &LaneLaunch) -> Result<Vec<Vec<i32>>, 
             out.push(spec::read_i32s(eng, addr, 1)?);
             continue;
         }
-        let name = format!("sp_emit{p}");
-        let addr = {
-            let rt = eng.lanes.as_ref().expect("lanes");
-            if rt.active == lane {
-                eng.specdec.as_ref().expect("spec runtime").step_addr(&name)
-            } else {
-                rt.bufs[lane].spec.as_ref().expect("lane spec buffers").addr[&name]
-            }
-        };
+        let addr = lane_buf(eng, lane, &format!("sp_emit{p}"));
         out.push(spec::read_i32s(eng, addr, t as usize)?);
     }
     let rt = eng.lanes.as_mut().expect("lanes");
@@ -3191,7 +3341,7 @@ fn pair_step(
     let rt = eng.lanes.as_ref().expect("lanes");
     let verify = runs[s].as_ref().expect("decoding speculative lane");
     let plain = runs[k].as_ref().expect("decoding K=0 lane");
-    let sampled = verify.sampled || k0_on_card_sampled(plain.sampled, plain.host_picked);
+    let sampled = verify.card_sampled() || plain.card_sampled();
     if !rt.family.pairs_plain(rt.n) {
         return Ok(false);
     }
@@ -3217,8 +3367,11 @@ fn pair_step(
     eng.dev.copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 4, rt.io_ids), (off, 4, rt.io_cursor[1])])
         .map_err(|e| format!("write paired K=0 token and cursor: {e}"))?;
     let launch = spec_launch(eng, &[(s, rows), (k, 1)], &cursors, &parities, sampled)?;
-    let out = spec_collect(eng, &launch)?;
+    let mut out = spec_collect(eng, &launch)?;
     let before = tap_before(eng, runs, s);
+    // [host picks] the speculative slot's rows come first, the plain slot's row after them
+    let logits = step_logits(eng)?;
+    host_pick_slots(eng, runs, &[(s, rows)], &parities[..1], logits, rows + 1, &mut out[..1])?;
     let (mut taps, committed) = land_k0(eng, runs, &[k], out[1].clone(), rows)?;
     apply_spec(eng, runs, vec![(s, rows, out[0].clone())], Some(&launch.key()), committed)?;
     taps.insert(0, ins_rt::SlotStep {
@@ -3257,6 +3410,9 @@ fn spec_group_step(
     let (narrow, _) = eng.lanes.as_ref().expect("lanes").family.rows();
     let max_ctx = eng.max_ctx;
     let parity = |runs: &[Option<Run>], l: usize| runs[l].as_ref().expect("a decoding lane runs").parity;
+    // [host picks] a host-picked lane's next step reads inputs the host may correct once this
+    // step is collected: no step is queued behind it, so the group steps one launch at a time
+    let host = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.host_picked));
     if let Some(a) = ahead.take() {
         // the step in flight: queue the one after it (same lanes, at most its rows further on,
         // the other state parity) unless the group changed or a lane may leave the batched steps
@@ -3272,7 +3428,7 @@ fn spec_group_step(
         let need_next = another_step_needed(a.lanes.iter().map(|&(l, t)| {
             (runs[l].as_ref().expect("a decoding lane runs").budget.remaining(), t)
         }));
-        let next = if need_next && crate::core::lanes::queue_ahead(
+        let next = if need_next && !host && crate::core::lanes::queue_ahead(
             waiting,
             // Land a pending launch on its original readout before changing recipes.
             one_group && lanes_a == lanes_g && a.sampled == sampled,
@@ -3340,13 +3496,18 @@ fn spec_group_step(
         let parities: Vec<usize> = with_rows.iter().map(|&(l, _)| parity(runs, l)).collect();
         let a = spec_launch(eng, &with_rows, &cursors, &parities, sampled)?;
         // (every lane's rows of this step fit its context: it is in `stepping`)
-        if crate::core::lanes::queue_ahead(waiting, one_group && single.is_empty(), true) {
+        if !host && crate::core::lanes::queue_ahead(waiting, one_group && single.is_empty(), true) {
             // collected (and the next step queued) by the next call
             *ahead = Some(a);
             return Ok(());
         }
-        let em = spec_collect(eng, &a)?;
+        let mut em = spec_collect(eng, &a)?;
         let before = taps_before(eng, runs, &a);
+        if host {
+            let total = with_rows.iter().map(|&(_, t)| t).sum();
+            let logits = step_logits(eng)?;
+            host_pick_slots(eng, runs, &with_rows, &parities, logits, total, &mut em)?;
+        }
         emitted.extend(with_rows.iter().zip(&em).map(|(&(l, t), e)| (l, t, e.clone())));
         launched = Some((a, em, before));
     }
@@ -3354,7 +3515,13 @@ fn spec_group_step(
     let mut singles = Vec::with_capacity(single.len());
     for &lane in &single {
         let before = tap_before(eng, runs, lane);
-        let (em, tl) = single_row_step(eng, lane, runs)?;
+        let p = parity(runs, lane);
+        let (mut em, tl) = single_row_step(eng, lane, runs)?;
+        if runs[lane].as_ref().is_some_and(|r| r.host_picked) {
+            // (the single-stream verify step's logits row: the lane is the active one)
+            let logits = eng.specdec.as_ref().expect("spec runtime").step_addr("logits");
+            host_pick_slots(eng, runs, &[(lane, 1)], &[p], logits, 1, std::slice::from_mut(&mut em))?;
+        }
         emitted.push((lane, 1, em.clone()));
         singles.push((lane, tl, before, em));
     }
@@ -3385,8 +3552,11 @@ fn apply_spec(
     // the launch's totals over its lanes, for the live record (report-only)
     let (mut live_emitted, mut live_drafted, mut live_kept, mut landed) = (plain_emitted, 0u64, 0u64, false);
     for (lane, rows, em) in emitted {
+        // (a lane whose host pick failed has been released)
+        let Some(run) = runs[lane].as_mut() else {
+            continue;
+        };
         landed = true;
-        let run = runs[lane].as_mut().expect("a decoding lane runs");
         let n_emit = em.iter().take_while(|&&v| v >= 0).count();
         if n_emit == 0 {
             return Err(format!(
@@ -3410,9 +3580,14 @@ fn apply_spec(
             }
         }
         run.observe_cancel();
+        // [host picks] the entries of the rows the host picked, one per token
+        let mut lps = std::mem::take(&mut run.host_lps).into_iter();
         for &tok in &em[..n_emit] {
             if run.done() {
                 break;
+            }
+            if let Some(lp) = lps.next() {
+                lp_rt::push(&run.params, lp);
             }
             run.emit(tok);
             live_emitted += 1;
@@ -3520,7 +3695,7 @@ fn single_row_step(
     }
     activate(eng, lane);
     let samp = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
-    let (sampled, parity) = (run.sampled, run.parity);
+    let (sampled, parity) = (run.card_sampled(), run.parity);
     // (the single-stream verify step's buffers, which every lane's single-row steps share)
     let tl = ins_rt::launch_lanes(eng);
     let em = spec::lane_single_row_step(eng, sampled, parity, nch, samp, tl.slot)?;
@@ -3739,7 +3914,7 @@ fn serve_loop(
         if !paired && !spec_live.is_empty() {
             // The sampled graph reads independent flags per slot. DSpine's coupled walk
             // also falls back to its ordinary greedy walk when F_COUPLED is clear.
-            let sampled = spec_live.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
+            let sampled = spec_live.iter().any(|&l| runs[l].as_ref().is_some_and(Run::card_sampled));
             spec_group_step(eng, runs, &spec_live, sampled, waiting, k0_batch.is_empty(), &mut ahead)?;
         }
         if !spec_live.is_empty() {
@@ -4694,6 +4869,7 @@ mod tests {
             want_logprobs: true,
             pen: pen_lane,
             gram: None,
+            host_lps: Vec::new(),
             generated: vec![4],
             stopped_by_eos: false,
             stopped_by_cancel: false,
@@ -4726,6 +4902,249 @@ mod tests {
                 .collect(),
         );
         assert!(run_k0_host_pick(&mut run, &stage, stage.len(), vocab, seq_pos + 1).is_err());
+    }
+
+    #[test]
+    fn host_picked_lanes_speculate_only_on_a_runtime_that_verifies_host_picks() {
+        // (spec_off, drafter, host_verified, host_picked, spec_sampled_ok, sampled, logprobs)
+        let u = lane_uses_spec;
+        // a host-picked request: the drafter only where host picks are verified
+        assert!(!u(false, true, false, true, true, false, false));
+        assert!(u(false, true, true, true, false, false, false));
+        // sampled or with log-probabilities, it needs neither the on-card sampler nor a readout
+        assert!(u(false, true, true, true, false, true, true));
+        // `gaudium_method: "0"` and a missing drafter still run it at K = 0
+        assert!(!u(true, true, true, true, true, false, false));
+        assert!(!u(false, false, true, true, true, false, false));
+        // a request the host does not pick is decided as before
+        for bits in 0..64u32 {
+            let b = |i: u32| bits >> i & 1 == 1;
+            for hv in [false, true] {
+                assert_eq!(
+                    u(b(0), b(1), hv, false, b(2), b(3), b(4)),
+                    slot_uses_spec_req(b(0), b(1), false, b(2), b(3), b(4), false)
+                );
+            }
+        }
+    }
+
+    /// [host picks] A toy vocabulary: the 128 single bytes, then an end token (`HP_END`).
+    const HP_END: i32 = 128;
+
+    /// A host-picked lane's run at `cursor` (the first token `first` handed over and committed),
+    /// constrained by `schema`, with a budget of `max` tokens.
+    fn hp_run(schema: &str, temperature: f32, first: i32, cursor: u64, max: u64) -> Run {
+        use crate::grammar::constraint::{Constraint, Plan};
+        use crate::grammar::vocab::{Kind, TokenTable};
+        let mut bytes: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let mut kinds = vec![Kind::Text; bytes.len()];
+        bytes.push(Vec::new());
+        kinds.push(Kind::End);
+        let table = Arc::new(TokenTable::new(bytes, kinds));
+        let g = crate::grammar::build::schema_doc(&crate::json::parse_json(schema).unwrap()).unwrap();
+        let start = g.start().unwrap();
+        let mut params = Qwen3GenParams { temperature, seed: 9, ..Default::default() };
+        params.penalties = crate::sampler_penalty::Penalties::for_vocab((HP_END + 1) as u64);
+        params.penalties.presence = 0.5;
+        params.logprobs = Some(crate::logprobs::LogprobTap::new(2));
+        let mut gram = Constraint::begin(Arc::new(Plan::new(g, table, None, start, "test".into())));
+        let mut pen = crate::sampler_penalty::PenaltyState::begin(cursor as usize);
+        gram.commit(first).unwrap();
+        pen.commit(&params.penalties, first).unwrap();
+        let budget = SequenceBudget::admit(cursor, Some(max), 4096).unwrap();
+        let mut run = Run {
+            id: 1,
+            params,
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| {}),
+            vision_report: None,
+            prompt_len: cursor,
+            budget,
+            eos: vec![HP_END],
+            cursor,
+            cur_tok: first,
+            parity: 0,
+            first_pending: false,
+            sampled: temperature > 0.0,
+            uses_spec: true,
+            host_picked: true,
+            want_logprobs: true,
+            pen,
+            gram: Some(gram),
+            host_lps: Vec::new(),
+            generated: Vec::new(),
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            t_start: Instant::now(),
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            reused: 0,
+            drafted: 0,
+            accepted: 0,
+            policy: None,
+            lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
+        };
+        run.budget.record_emitted(1);
+        run.generated.push(first);
+        run
+    }
+
+    /// The scripted target's logits row at sequence index `pos` (it depends on the index only,
+    /// as the target's would on an agreed prefix): its argmax is `want[pos]`, the end token is
+    /// every row's second choice, every other byte has a distinct lower score.
+    fn hp_row(want: &[i32], pos: u64) -> Vec<u8> {
+        let top = want.get(pos as usize).copied().unwrap_or(HP_END);
+        (0..=HP_END)
+            .flat_map(|t| {
+                let v = if t == top {
+                    12.0
+                } else if t == HP_END {
+                    11.0
+                } else {
+                    (t % 37) as f32 * 0.25 - (t / 37) as f32
+                };
+                crate::fp8::f32_to_bf16_rne(v).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// The lane's `K = 0` stream: one row a step, the lanes' host pick on each.
+    fn hp_k0(mut run: Run, want: &[i32]) -> (Vec<i32>, usize) {
+        let vocab = (HP_END + 1) as u64;
+        let mut lps = 0;
+        while !run.done() {
+            let pos = run.cursor + 1;
+            let row = hp_row(want, pos);
+            let (tok, lp) = run_k0_host_pick(&mut run, &row, row.len(), vocab, pos as u32).unwrap();
+            lps += usize::from(lp.is_some());
+            run.advance(1, 1);
+            run.emit(tok);
+        }
+        (run.generated, lps)
+    }
+
+    /// The same lanes in speculative steps of `k` drafts, every step's slots packed into one
+    /// logits matrix: drafts are the target's unmasked argmax continuation (a drafter that never
+    /// sees the mask), the card's accept is the unmasked argmax, the host's picks and fix go on
+    /// top, and the lanes take the tokens as `apply_spec` does. Returns each lane's tokens, the
+    /// rows read per lane, its log-probability entries, and the steps the host corrected.
+    fn hp_spec(mut runs: Vec<Run>, wants: &[&[i32]], k: u64) -> Vec<(Vec<i32>, usize, usize, usize)> {
+        let vocab = (HP_END + 1) as u64;
+        let mut stats = vec![(0usize, 0usize, 0usize); runs.len()];
+        while runs.iter().any(|r| !r.done()) {
+            let live: Vec<usize> = (0..runs.len()).filter(|&j| !runs[j].done()).collect();
+            let slots: Vec<(usize, u64)> = live.iter().map(|&j| (j, k + 1)).collect();
+            let total: u64 = slots.iter().map(|&(_, t)| t).sum();
+            // the launch's packed logits matrix: slot after slot, each its lane's rows
+            let mut matrix = Vec::new();
+            for &j in &live {
+                for i in 0..=k {
+                    matrix.extend(hp_row(wants[j], runs[j].cursor + i + 1));
+                }
+            }
+            let mut first = 0u64;
+            for &(j, t) in &slots {
+                let row0 = first;
+                first += t;
+                let (want, cursor) = (wants[j], runs[j].cursor);
+                let mut ids = vec![runs[j].cur_tok];
+                ids.extend((1..t).map(|i| want.get((cursor + i) as usize).copied().unwrap_or(HP_END)));
+                let card = spec::chain_emit::<()>(&ids, |i| {
+                    Ok(want.get((cursor + i as u64 + 1) as usize).copied().unwrap_or(HP_END))
+                })
+                .unwrap();
+                let rows_read = &mut stats[j].0;
+                let (host, fix) = host_pick_slot(&mut runs[j], &ids, &card, |run, i, pos| {
+                    *rows_read += 1;
+                    assert_eq!(u64::from(pos), cursor + i + 1);
+                    let (off, bytes) = logits_col_span(row0 + i, total, vocab).unwrap();
+                    let row = &matrix[off as usize..off as usize + bytes];
+                    run_k0_host_pick(run, row, bytes, vocab, pos)
+                })
+                .unwrap();
+                if let Some((a, next, anchor)) = fix {
+                    stats[j].2 += 1;
+                    assert_eq!((a, next, anchor), (host.len() as u64 - 1, cursor + host.len() as u64, *host.last().unwrap()));
+                } else {
+                    assert_eq!(host, card);
+                }
+                let run = &mut runs[j];
+                assert_eq!(run.host_lps.len(), host.len());
+                run.advance(host.len() as u64, t);
+                let lps = std::mem::take(&mut run.host_lps);
+                for (&tok, lp) in host.iter().zip(lps) {
+                    if run.done() {
+                        break;
+                    }
+                    stats[j].1 += usize::from(lp.is_some());
+                    run.emit(tok);
+                }
+                assert_eq!(run.cursor, cursor + host.len() as u64);
+            }
+        }
+        runs.into_iter()
+            .zip(stats)
+            .map(|(r, (rows, lps, fixed))| (r.generated, rows, lps, fixed))
+            .collect()
+    }
+
+    fn bytes_of(s: &str) -> Vec<i32> {
+        s.bytes().map(i32::from).collect()
+    }
+
+    #[test]
+    fn host_picked_lanes_keep_their_k0_streams_when_the_grammar_refuses_a_draft() {
+        // two lanes in one launch: one whose target writes a byte its enum refuses in the middle
+        // of a step, one whose target follows its schema
+        let enum_s = r#"{"enum":["abc","abd"]}"#;
+        let obj_s = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
+        let pre = [0i32; 4];
+        let want_a: Vec<i32> = pre.iter().copied().chain(bytes_of(r#""abXd"zz"#)).collect();
+        let want_b: Vec<i32> = pre.iter().copied().chain(bytes_of(r#"{"n":42}"#)).collect();
+        for temperature in [0.0, 0.7] {
+            for k in [1u64, 3, 7] {
+                let a = || hp_run(enum_s, temperature, want_a[4], 4, 32);
+                let b = || hp_run(obj_s, temperature, want_b[4], 4, 32);
+                let (k0_a, lps_a) = hp_k0(a(), &want_a);
+                let (k0_b, lps_b) = hp_k0(b(), &want_b);
+                let got = hp_spec(vec![a(), b()], &[&want_a, &want_b], k);
+                assert_eq!(got[0].0, k0_a, "T={temperature} k={k}");
+                assert_eq!(got[1].0, k0_b, "T={temperature} k={k}");
+                // one entry per token, from the rows the host picked
+                assert_eq!((got[0].2, got[1].2), (lps_a, lps_b));
+                if temperature == 0.0 {
+                    assert_eq!(k0_a, bytes_of(r#""abd""#).into_iter().chain([HP_END]).collect::<Vec<_>>());
+                    assert_eq!(k0_b, bytes_of(r#"{"n":42}"#).into_iter().chain([HP_END]).collect::<Vec<_>>());
+                    // the refused draft made the host correct the card at least once
+                    assert!(got[0].3 >= 1, "k={k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_picked_lane_ends_inside_a_step_and_reads_no_row_past_it() {
+        let schema = r#"{"type":"integer","minimum":10,"maximum":99}"#;
+        let want: Vec<i32> = [0i32; 4].into_iter().chain(bytes_of("4777777777")).collect();
+        for k in [3u64, 7] {
+            let (k0, _) = hp_k0(hp_run(schema, 0.0, want[4], 4, 32), &want);
+            assert_eq!(k0, bytes_of("47").into_iter().chain([HP_END]).collect::<Vec<_>>());
+            let got = hp_spec(vec![hp_run(schema, 0.0, want[4], 4, 32)], &[&want], k);
+            assert_eq!(got[0].0, k0, "k={k}");
+            // the step picks '7' and the end token: no row after the end is read
+            assert_eq!(got[0].1, 2, "k={k}");
+        }
+        // a budget that ends inside a step: no row past it is picked
+        let schema = r#"{"type":"string"}"#;
+        let want: Vec<i32> = [0i32; 4].into_iter().chain(bytes_of(r#""abcdefghij""#)).collect();
+        let (k0, _) = hp_k0(hp_run(schema, 0.0, want[4], 4, 3), &want);
+        let got = hp_spec(vec![hp_run(schema, 0.0, want[4], 4, 3)], &[&want], 7);
+        assert_eq!(got[0].0, k0);
+        assert_eq!((k0.len(), got[0].1), (3, 2));
     }
 
     #[test]
@@ -4857,6 +5276,7 @@ mod tests {
             want_logprobs: true,
             pen: PenaltyState::begin(prompt0.len()),
             gram: None,
+            host_lps: Vec::new(),
             generated: Vec::new(),
             stopped_by_eos: false,
             stopped_by_cancel: false,
@@ -5024,6 +5444,7 @@ mod tests {
                 start,
                 "strict_json".into(),
             )))),
+            host_lps: Vec::new(),
             generated: Vec::new(),
             stopped_by_eos: false,
             stopped_by_cancel: false,
