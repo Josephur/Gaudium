@@ -147,8 +147,8 @@ enum Work {
 impl Work {
     fn kernel(p: Program, args: Vec<Tensor>, offset: Option<u32>) -> Result<Self> {
         let scalars = match (p.file, offset) {
-            (rows::PLAN | rows::PLAN8 | group::COPY, Some(v)) => vec![v],
-            (rows::PLAN | rows::PLAN8 | group::COPY, None) | (_, Some(_)) => {
+            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8, Some(v)) => vec![v],
+            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8, None) | (_, Some(_)) => {
                 return Err("invalid route publication".into())
             }
             _ => p.scalars.to_vec(),
@@ -208,13 +208,19 @@ impl Library {
                 let image = match out.entry(p.file) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(Image(*p, experts::object(dir, p.file)?))
+                        let bytes = match super::fp8::cast_lanes(p.file) {
+                            Some(lanes) => crate::engine::direct_fp8::cast_kernel(lanes)?.1,
+                            None => experts::object(dir, p.file)?,
+                        };
+                        e.insert(Image(*p, bytes))
                     }
                 };
+                // The channel scale launches one grid per product width.
+                let launch = p.file == crate::engine::direct_fp8::CHSCALE_FILE
+                    || (image.0.space == p.space && image.0.scalars == p.scalars);
                 if image.0.spec.text_sha384 != p.spec.text_sha384
                     || image.0.spec.operands != p.spec.operands
-                    || image.0.space != p.space
-                    || image.0.scalars != p.scalars
+                    || !launch
                 {
                     return Err(format!("inconsistent kernel contract {}", p.file).into());
                 }
@@ -236,6 +242,15 @@ impl Library {
                 p.spec
                     .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, width.slice())
                     .map_err(|e| format!("row publisher: {e}"))?
+            } else if let Some(lanes) = super::fp8::cast_lanes(name) {
+                let k = crate::engine::direct_fp8::cast_plan(lanes)
+                    .authenticate(Kernel::binary(bytes)?)
+                    .map_err(|e| format!("native cast {lanes}: {e:?}"))?;
+                if k.needs_h6() {
+                    return Err("native cast H6".into());
+                }
+                out.insert(name, k);
+                continue;
             } else {
                 experts::checked(bytes, name, p.spec)?
             };
@@ -421,12 +436,128 @@ impl Bound<'_> {
         };
         Ok(Work::Matrix(op))
     }
+    // TODO(rusty-bends-overhaul): each dense product covers its output rows
+    // once; an FP8 product with a channel table is scaled in place after it.
+    fn dense_ops(&self, d: &super::planner::Dense, ops: &mut Vec<Work>) -> Result<Option<String>> {
+        let t = self.p.rows;
+        let mut split = None;
+        if d.shape.operands != "bf16" {
+            self.fp8_dense(d, ops)?;
+            return Ok(None);
+        }
+        let [a, b, c] = &d.operands;
+        if let Some(prefix) = b.strip_suffix("_W_dn_inj") {
+            if d.shape.n != 260
+                || d.shape.k != 8192
+                || !prefix.ends_with("_ahc")
+                || c != &format!("{prefix}_joint_y")
+            {
+                return Err("unknown injection form".into());
+            }
+            for (key, n) in [("dn", 256), ("inj", 4)] {
+                let w_name = format!("{prefix}_W_{key}");
+                let c_name = format!("{prefix}_{key}");
+                if t > 64 && t.is_multiple_of(64) {
+                    // TODO(rusty-bends-overhaul): split rows into disjoint M=64 slices
+                    // so every BF16 Kn dense GEMM remains eligible for SDK mixed_tiles.
+                    for j in 0..t / 64 {
+                        let a_s = self.t(a)?.subspan(j * 64 * 8192 * 2, 64 * 8192 * 2)?;
+                        let c_s = self.t(&c_name)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
+                        ops.push(Self::projection(a_s, self.b.bank(&w_name)?, c_s, 64, 8192, n)?);
+                    }
+                } else {
+                    ops.push(self.project(a, &w_name, &c_name, 8192, n)?);
+                }
+            }
+            split = Some(format!("{prefix}_joint_split"));
+        } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
+            // TODO(rusty-bends-overhaul): split rows only, retaining the same
+            // reduction for each row and disjoint full-width stores.
+            for j in 0..t / 16 {
+                let a = self.t(a)?.subspan(j * 16 * 4096 * 2, 16 * 4096 * 2)?;
+                let c = self.t(c)?.subspan(j * 16 * 2048 * 2, 16 * 2048 * 2)?;
+                ops.push(Self::projection(a, self.b.bank(b)?, c, 16, 4096, 2048)?);
+            }
+        } else if t >= 64 && t.is_multiple_of(32) && (d.shape.k, d.shape.n) == (2048, 248320)
+        {
+            // TODO(rusty-bends-overhaul): disjoint sets of 32 rows each keep
+            // every readout slice within one 64-WD list (61 tiles) and m <= 64.
+            for j in 0..t / 32 {
+                let a = self.t(a)?.subspan(j * 32 * 2048 * 2, 32 * 2048 * 2)?;
+                let c = self.t(c)?.subspan(j * 32 * 248320 * 2, 32 * 248320 * 2)?;
+                ops.push(Self::projection(a, self.b.bank(b)?, c, 32, 2048, 248320)?);
+            }
+        } else if t > 64 && t.is_multiple_of(64) {
+            // TODO(rusty-bends-overhaul): split M > 64 dense BF16 Kn products into
+            // disjoint M = 64 row halves so every multi-tile product stays eligible
+            // for SDK prepare_tiled_mixed_pipeline (mixed_tiles requires m <= 64).
+            let (k, n) = (d.shape.k, d.shape.n);
+            for j in 0..t / 64 {
+                let a_s = self.t(a)?.subspan(j * 64 * k * 2, 64 * k * 2)?;
+                let c_s = self.t(c)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
+                ops.push(Self::projection(a_s, self.b.bank(b)?, c_s, 64, k, n)?);
+            }
+        } else {
+            ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
+        }
+        Ok(split)
+    }
+
+    fn fp8_dense(&self, d: &super::planner::Dense, ops: &mut Vec<Work>) -> Result<()> {
+        let [a, b, c] = &d.operands;
+        let (t, k, n) = (self.p.rows, d.shape.k, d.shape.n);
+        let (a, w, c) = (self.t(a)?, self.b.bank(b)?, self.t(c)?);
+        if (a.bytes(), w.bytes(), c.bytes()) != (t * k, k * n, 2 * t * n) {
+            return Err(format!("incorrect FP8 operand extent at {}", d.node).into());
+        }
+        // Keep each product within 64 rows, as the BF16 path does.
+        let m = t.min(64);
+        for j in 0..t / m {
+            let g = crate::engine::direct_fp8::product(
+                m.try_into()?,
+                k.try_into()?,
+                n.try_into()?,
+                a.subspan(j * m * k, m * k)?,
+                w,
+                c.subspan(j * m * n * 2, m * n * 2)?,
+            )?;
+            ops.push(Work::Matrix(Operation::Gemm(g)));
+        }
+        if d.shape.operands == "fp8_scaled" {
+            let table = self.b.bank(&crate::engine::direct_fp8::table_name(b))?;
+            let (p, args) = super::fp8::scale(t.try_into()?, n.try_into()?, c, table)?;
+            ops.push(Work::kernel(p, args, None)?);
+        }
+        Ok(())
+    }
+
+    fn cast(&self, n: &NodeIoView<'_>) -> Result<Work> {
+        let ([x, cs], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
+            return Err("cast arity".into());
+        };
+        let &[k, r] = x.dims else {
+            return Err("cast extent".into());
+        };
+        if cs.dims != [1] || y.dims != x.dims || y.bytes * 2 != x.bytes {
+            return Err(format!("unexpected cast {}", n.name).into());
+        }
+        let table = self.b.bank(&crate::engine::direct_fp8::cast_name(cs.name))?;
+        let (p, args) =
+            super::fp8::cast(r.try_into()?, k.try_into()?, self.t(x.name)?, table, self.t(y.name)?)?;
+        Work::kernel(p, args, None)
+    }
+
     fn experts(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
         let key = |s: &str| format!("L{l}_{s}");
         let t = |s: &str| self.t(&key(s));
+        let fp8 = self.p.layout.fp8_experts();
         if self.p.rows > 8 {
+            if fp8 {
+                return Err("FP8 Direct experts run in steps of up to 8 rows".into());
+            }
             return self.grouped(l, storage, offset);
         }
+        let (xg, act) = if fp8 { ("mw_xg8", "mw_ACT8") } else { ("mw_xg2", "mw_ACT") };
         let layer = rows::Layer {
             rid: t("rid")?,
             rw: t("rw")?,
@@ -435,13 +566,25 @@ impl Bound<'_> {
             out: t("mlp_sr")?,
             pos: t("mw_pos")?,
             count: t("mw_scnt")?,
-            xg: t("mw_xg2")?,
+            xg: t(xg)?,
             gu: t("mw_GU")?,
-            act: t("mw_ACT")?,
+            act: t(act)?,
             yb: t("mw_yb2")?,
             w12: self.b.bank(&key("EW12"))?,
             w3: self.b.bank(&key("EW3"))?,
+            fp8: if fp8 {
+                Some(rows::Fp8 {
+                    xs: t("mw_xs2")?,
+                    scale: t("mw_AS3")?,
+                    s12: self.b.bank(&key("EW12_scale"))?,
+                    s3: self.b.bank(&key("EW3_scale"))?,
+                })
+            } else {
+                None
+            },
         };
+        // FP8 codes take one byte per value.
+        let code = if fp8 { 1 } else { 2 };
         let width = rows::Rows::new(self.p.rows.min(8).try_into()?)?;
         if l >= LAYERS {
             return Err("bad expert layer".into());
@@ -465,10 +608,17 @@ impl Bound<'_> {
             out: layer.out.subspan(0, t * 4096)?,
             pos: layer.pos.subspan(0, t * 32)?,
             count: layer.count.subspan(0, t * 32)?,
-            xg: layer.xg.subspan(0, positions * 4096)?,
+            xg: layer.xg.subspan(0, positions * 2048 * code)?,
             gu: layer.gu.subspan(0, positions * 2048)?,
-            act: layer.act.subspan(0, positions * 1024)?,
+            act: layer.act.subspan(0, positions * 512 * code)?,
             yb: layer.yb.subspan(0, positions * 4096)?,
+            fp8: layer.fp8.map(|f| -> Result<_> {
+                Ok(rows::Fp8 {
+                    xs: f.xs.subspan(0, positions * 4)?,
+                    scale: f.scale.subspan(0, positions * 4)?,
+                    ..f
+                })
+            }).transpose()?,
             ..layer
         };
         let steps = rows::lower_with_mirror(width, &layer, storage, offset, mirror)
@@ -478,6 +628,7 @@ impl Bound<'_> {
             .map(|step| match step {
                 rows::Step::Publish(a, v) => Work::kernel(publisher(width.get()), a, Some(v)),
                 rows::Step::Tpc(p, a) => Work::kernel(p, a, None),
+                rows::Step::Words(p, a, v) => Work::kernel(p, a, Some(v)),
                 rows::Step::Compact(train) => Ok(Work::Routed(train, width.slots())),
             })
             .collect()
@@ -525,6 +676,8 @@ impl Bound<'_> {
         let mut expected_split = None;
         let mut seen_ids_cat = false;
         let mut ready = BTreeSet::new();
+        let mut hoisted = BTreeSet::new();
+        let fp8 = self.p.layout.fp8_experts();
         let nodes = self.p.graph.node_io_views();
         for (node_idx, n) in nodes.iter().enumerate() {
             if let Some(x) = expected_split.take() {
@@ -542,11 +695,33 @@ impl Bound<'_> {
                 if let Some(suffix) = op.strip_prefix("mw_") {
                     let l = usize::try_from(layer)?;
                     if suffix == "plan" {
-                        if l != published.len()
-                            || active.is_some()
-                            || n.guid != "gaudium_moe_wave_plan"
-                        {
+                        let plan = if fp8 {
+                            "gaudium_moe_wave_plan_fp8"
+                        } else {
+                            "gaudium_moe_wave_plan"
+                        };
+                        if l != published.len() || active.is_some() || n.guid != plan {
                             return Err("bad layer order".into());
+                        }
+                        // The FP8 graph defers the shared-expert W_down behind the
+                        // expert products. The combine reads it, so it runs first.
+                        let mo = format!("L{l}_mo_gemm");
+                        if let Some(d) = dense.remove(mo.as_str()) {
+                            let start = ops.len();
+                            if self.dense_ops(d, &mut ops)?.is_some() {
+                                return Err("split shared expert".into());
+                            }
+                            for j in 0..ops.len() - start {
+                                labels.push(if ops.len() == start + 1 {
+                                    mo.clone()
+                                } else {
+                                    format!("{mo}_{j}")
+                                });
+                            }
+                            for op in &ops[start..] {
+                                cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+                            }
+                            hoisted.insert(mo);
                         }
                         let set = self.experts(l, storage, 4 * u64::from(cursor))?;
                         if set.iter().map(Work::wds).sum::<u32>() != batches * width.words() {
@@ -586,10 +761,12 @@ impl Bound<'_> {
                         return Err(format!("unexpected expert operation {}", n.name).into());
                     }
                     if suffix == "comb" {
-                        if w12 != batches * width.slots()
-                            || w3 != w12
-                            || n.guid != "gaudium_moe_mcomb"
-                        {
+                        let comb = if fp8 {
+                            "gaudium_moe_wave_comb_fp8"
+                        } else {
+                            "gaudium_moe_mcomb"
+                        };
+                        if w12 != batches * width.slots() || w3 != w12 || n.guid != comb {
                             return Err(format!(
                                 "missing expert slots w12={w12} w3={w3} width={t}"
                             )
@@ -620,6 +797,9 @@ impl Bound<'_> {
                         "gaudium_moe_wave_plan"
                             | "gaudium_moe_mgather"
                             | "gaudium_moe_wave_swiglu"
+                            | "gaudium_moe_wave_plan_fp8"
+                            | "gaudium_moe_wave_gather_fp8"
+                            | "gaudium_moe_wave_swiglu_fp8"
                             | "concat"
                             | "reshape"
                             | "split"
@@ -630,6 +810,9 @@ impl Bound<'_> {
                 }
             }
             if active.is_some() {
+                if hoisted.contains(n.name) && n.guid == "fp8_gemm_bf16" {
+                    continue;
+                }
                 return Err(format!("interleaved operation {}", n.name).into());
             }
             let start = ops.len();
@@ -666,61 +849,7 @@ impl Bound<'_> {
                     return Err("unexpected embedding expansion".into());
                 }
             } else if let Some(d) = dense.remove(n.name) {
-                let [a, b, c] = &d.operands;
-                if let Some(prefix) = b.strip_suffix("_W_dn_inj") {
-                    if d.shape.n != 260
-                        || d.shape.k != 8192
-                        || !prefix.ends_with("_ahc")
-                        || c != &format!("{prefix}_joint_y")
-                    {
-                        return Err("unknown injection form".into());
-                    }
-                    for (key, n) in [("dn", 256), ("inj", 4)] {
-                        let w_name = format!("{prefix}_W_{key}");
-                        let c_name = format!("{prefix}_{key}");
-                        if t > 64 && t.is_multiple_of(64) {
-                            // TODO(rusty-bends-overhaul): split rows into disjoint M=64 slices
-                            // so every BF16 Kn dense GEMM remains eligible for SDK mixed_tiles.
-                            for j in 0..t / 64 {
-                                let a_s = self.t(a)?.subspan(j * 64 * 8192 * 2, 64 * 8192 * 2)?;
-                                let c_s = self.t(&c_name)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
-                                ops.push(Self::projection(a_s, self.b.bank(&w_name)?, c_s, 64, 8192, n)?);
-                            }
-                        } else {
-                            ops.push(self.project(a, &w_name, &c_name, 8192, n)?);
-                        }
-                    }
-                    expected_split = Some(format!("{prefix}_joint_split"));
-                } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
-                    // TODO(rusty-bends-overhaul): split rows only, retaining the same
-                    // reduction for each row and disjoint full-width stores.
-                    for j in 0..t / 16 {
-                        let a = self.t(a)?.subspan(j * 16 * 4096 * 2, 16 * 4096 * 2)?;
-                        let c = self.t(c)?.subspan(j * 16 * 2048 * 2, 16 * 2048 * 2)?;
-                        ops.push(Self::projection(a, self.b.bank(b)?, c, 16, 4096, 2048)?);
-                    }
-                } else if t >= 64 && t.is_multiple_of(32) && (d.shape.k, d.shape.n) == (2048, 248320)
-                {
-                    // TODO(rusty-bends-overhaul): disjoint sets of 32 rows each keep
-                    // every readout slice within one 64-WD list (61 tiles) and m <= 64.
-                    for j in 0..t / 32 {
-                        let a = self.t(a)?.subspan(j * 32 * 2048 * 2, 32 * 2048 * 2)?;
-                        let c = self.t(c)?.subspan(j * 32 * 248320 * 2, 32 * 248320 * 2)?;
-                        ops.push(Self::projection(a, self.b.bank(b)?, c, 32, 2048, 248320)?);
-                    }
-                } else if t > 64 && t.is_multiple_of(64) {
-                    // TODO(rusty-bends-overhaul): split M > 64 dense BF16 Kn products into
-                    // disjoint M = 64 row halves so every multi-tile product stays eligible
-                    // for SDK prepare_tiled_mixed_pipeline (mixed_tiles requires m <= 64).
-                    let (k, n) = (d.shape.k, d.shape.n);
-                    for j in 0..t / 64 {
-                        let a_s = self.t(a)?.subspan(j * 64 * k * 2, 64 * k * 2)?;
-                        let c_s = self.t(c)?.subspan(j * 64 * n * 2, 64 * n * 2)?;
-                        ops.push(Self::projection(a_s, self.b.bank(b)?, c_s, 64, k, n)?);
-                    }
-                } else {
-                    ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
-                }
+                expected_split = self.dense_ops(d, &mut ops)?;
             } else if attn.remove(n.name) {
                 for m in self.b.attention(n.name)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
@@ -730,6 +859,8 @@ impl Bound<'_> {
                     return Err(format!("non-view {} ({}) in multi-slot replay", n.name, n.guid).into());
                 }
                 // Zero-copy view aliased by planner::connect()
+            } else if n.guid == "convert_to_fp8_bf16" {
+                ops.push(self.cast(n).map_err(|e| format!("{}: {e}", n.name))?);
             } else {
                 ops.push(self.kernel(n).map_err(|e| format!("{}: {e}", n.name))?);
             }
@@ -1004,6 +1135,86 @@ fn proof_with_taps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn fp8_steps_authenticate_and_pack_their_windows() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS").map_err(|e| e.to_string())?;
+        for dense in [true, false] {
+            let mut spec = crate::engine::qwen4::tests::spec_35b();
+            spec.fp8_weights = dense;
+            spec.fp8_moe_experts = !dense;
+            for t in [1, 2, 4, 8] {
+                let p = RowsPlan::build_ctx_capped(&spec, t, 8192, 8)?;
+                let lib = proof(&p, Path::new(&dir), false)?;
+                let auth = lib.authenticate(rows::Rows::new(t as u32)?)?;
+                let [model, scratch, id_lines, routes] = storage(&p)?;
+                let seq = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch)?,
+                    odd: false,
+                    id_lines,
+                    prefill_commit: false,
+                }
+                .lower(routes)?;
+                let layout = window::pack(&seq.ops, &auth)?;
+                window::entries(&layout, &auth)?;
+            }
+        }
+        Ok(())
+    }
+
+    // TODO(rusty-bends-overhaul): an FP8 step lowers every FP8 product, cast
+    // and expert layer once, on the same schedule for both parities.
+    #[test]
+    fn fp8_rows_lower_products_casts_and_experts() -> Result<()> {
+        for dense in [true, false] {
+            let mut spec = crate::engine::qwen4::tests::spec_35b();
+            spec.fp8_weights = dense;
+            spec.fp8_moe_experts = !dense;
+            for t in [1, 2, 4, 8] {
+                let p = RowsPlan::build_ctx_capped(&spec, t, 8192, 8)?;
+                let [model, scratch, id_lines, routes] = storage(&p)?;
+                let mut last = None;
+                for odd in [false, true] {
+                    let seq = Bound {
+                        p: &p,
+                        b: p.bind(model, scratch)?,
+                        odd,
+                        id_lines,
+                        prefill_commit: false,
+                    }
+                    .lower(routes)
+                    .map_err(|e| format!("T{t} dense={dense}: {e}"))?;
+                    let files = |f: &str| {
+                        seq.ops
+                            .iter()
+                            .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == f))
+                            .count()
+                    };
+                    assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 } else { 0 });
+                    assert_eq!(files("#native_cast_2048"), if dense { 80 } else { 0 });
+                    for f in [rows::GATHER_FP8, rows::SWIGLU_FP8, rows::COMB_FP8] {
+                        assert_eq!(files(f), 40, "{f}");
+                    }
+                    let fp8_kernels = [
+                        "gdn_postd_fp8_k16r2s_gaudi2.o",
+                        "attn_post_f32_fp8_g2q8_gaudi2.o",
+                        "moe_act_fp8_gaudi2.o",
+                        "hc_comb_norm_fp8_gaudi2.o",
+                    ];
+                    let fused: usize = fp8_kernels.iter().map(|f| files(f)).sum();
+                    assert_eq!(fused, if dense { 30 + 10 + 40 + 40 } else { 0 });
+                    let routed = seq.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count();
+                    assert_eq!(routed, 80);
+                    let shape = (seq.published.clone(), seq.stock, edges(&seq.ops));
+                    assert!(last.as_ref().is_none_or(|l| *l == shape));
+                    last = Some(shape);
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn long_replay_stripes_whole_rows_and_drains_between_sections() {
         let spec = crate::engine::qwen4::tests::spec_35b();

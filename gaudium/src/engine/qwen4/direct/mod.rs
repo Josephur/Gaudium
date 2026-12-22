@@ -9,6 +9,7 @@ mod dag;
 mod decode;
 pub(crate) mod device;
 mod experts;
+mod fp8;
 mod hc;
 mod hot;
 mod nic_profile;

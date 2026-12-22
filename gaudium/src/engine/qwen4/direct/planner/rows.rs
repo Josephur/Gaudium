@@ -186,6 +186,21 @@ fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
+// TODO(rusty-bends-overhaul): every FP8 cast site owns one BF16 vector of its
+// scale and every scaled FP8 product one BF16 table of its output channels;
+// a name shared by two nodes keeps one size.
+/// The derived Direct constants of an FP8 graph, added to its model weights.
+fn fp8_constants(g: &GraphBuilder, weights: &mut BTreeMap<String, u64>) -> Result<()> {
+    for n in g.node_io_views() {
+        if let Some((name, bytes, _)) = crate::engine::direct_fp8::Derived::of_node(&n)? {
+            if *weights.entry(name.clone()).or_insert(bytes) != bytes {
+                return Err(format!("inconsistent FP8 constant {name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gather(name: &str) -> bool {
     let rest = crate::core::lanes::slot_bound(name).map_or(name, |(_, r)| r);
     split_layer(rest).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
@@ -634,6 +649,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let mut own = None;
         for width in WIDTHS {
             let g = step(spec, width, max_ctx);
@@ -831,6 +847,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let g = graphs::build_q4_batched_decode_step_graph_mode(
             spec,
             max_ctx,
@@ -1062,6 +1079,7 @@ impl RowsPlan {
             ..Default::default()
         };
         plain_plan.add_model_graph(&plain);
+        fp8_constants(&plain, &mut plain_plan.weights)?;
         // Retain only model weights from the single-lane reference graph so no
         // unused unprefixed third lane is allocated in KV, pairs, or step I/O.
         let mut src = Q4Plan {
@@ -1796,6 +1814,10 @@ impl Tile {
 mod tests;
 
 impl Layout {
+    /// Whether the routed banks hold FP8 codes with stacked channel scales.
+    pub(in super::super) fn fp8_experts(&self) -> bool {
+        self.fixed.contains_key("L0_EW12_scale")
+    }
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed
             .iter()

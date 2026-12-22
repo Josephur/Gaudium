@@ -2,7 +2,7 @@
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{
     layout::{Feed, Layout},
-    Error, ModelSpec, Result,
+    ModelSpec, Result,
 };
 use crate::engine::{
     direct_fp8,
@@ -191,23 +191,12 @@ impl Uploader<'_> {
             self.copies
                 .get(k)
                 .map(Vec::as_slice)
-                .ok_or_else(|| Error::from(format!("missing scale: {k}")))
+                .ok_or_else(|| format!("missing scale: {k}"))
         };
         let mut values = vec![];
         for (name, feed) in &self.layout.constants {
             let bytes = match feed {
-                Feed::Cast { scale, lanes } => {
-                    let &[x] = get(scale)? else {
-                        return Err("activation scale rank".into());
-                    };
-                    direct_fp8::cast_table(x, *lanes)?
-                }
-                Feed::Channel { input, columns } => {
-                    let &[x] = get(input)? else {
-                        return Err("activation inverse rank".into());
-                    };
-                    direct_fp8::channel_table(x, get(columns)?)?
-                }
+                Feed::Derived(d) => d.bytes(get)?,
                 Feed::Plain => continue,
             };
             values.push((name, bytes));
@@ -282,11 +271,8 @@ impl Weights<'_> {
         let mut weights = BTreeMap::new();
         for (name, feed) in &l.constants {
             match feed {
-                Feed::Cast { scale, .. } => {
-                    up.scales.insert(scale.clone());
-                }
-                Feed::Channel { input, columns } => {
-                    up.scales.extend([input.clone(), columns.clone()]);
+                Feed::Derived(d) => {
+                    up.scales.extend(d.sources().into_iter().map(str::to_owned));
                 }
                 Feed::Plain => {
                     weights.insert(name.clone(), l.fields[name].bytes);

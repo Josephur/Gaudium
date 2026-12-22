@@ -1,6 +1,5 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
-use super::CastShape;
 use crate::engine::direct_fp8;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
@@ -19,8 +18,7 @@ enum Life {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Feed {
     Plain,
-    Cast { scale: String, lanes: u32 },
-    Channel { input: String, columns: String },
+    Derived(direct_fp8::Derived),
 }
 #[derive(Clone, Debug)]
 pub(super) struct Field {
@@ -280,49 +278,18 @@ impl Declare {
                 }
             }
             if n.guid == "fp8_gemm_bf16" {
-                let ([_, w, a, b], [v]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
+                let [.., v] = n.outputs.as_slice() else {
                     return Err("FP8 signature".into());
                 };
-                let [channels, _] = *v.dims else {
-                    return Err("bad product shape".into());
-                };
-                if b.dims != [channels] || a.dims != [1] {
-                    return Err("misaligned per-channel table".into());
-                }
                 self.work(
                     t,
                     &format!("#raw.{}", v.name),
                     v.bytes,
                     layer(v.name) != layer(n.name),
                 )?;
-                self.constant(
-                    &direct_fp8::table_name(w.name),
-                    channels * 2,
-                    Feed::Channel {
-                        input: a.name.into(),
-                        columns: b.name.into(),
-                    },
-                )?;
             }
-            if n.guid == "convert_to_fp8_bf16" {
-                let ([x, cs], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
-                    return Err("conversion signature".into());
-                };
-                let [k, r] = *x.dims else {
-                    return Err("conversion extent".into());
-                };
-                if cs.dims != [1] || x.dims != y.dims {
-                    return Err("bad cast input".into());
-                }
-                let c = CastShape::of(r.try_into()?, k.try_into()?)?;
-                self.constant(
-                    &direct_fp8::cast_name(cs.name),
-                    2 * u64::from(c.lanes),
-                    Feed::Cast {
-                        scale: cs.name.into(),
-                        lanes: c.lanes,
-                    },
-                )?;
+            if let Some((name, bytes, d)) = direct_fp8::Derived::of_node(n)? {
+                self.constant(&name, bytes, Feed::Derived(d))?;
             }
         }
         Ok(())

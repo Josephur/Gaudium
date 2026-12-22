@@ -4,6 +4,7 @@ use g2cf_exec::tpc::{KernelWindow, WindowPacking};
 
 const REVIEWED: &[(&str,[u8;48])]=&[
     ("accept_t_gaudi2.o",abi::pin("4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45")),
+("attn_post_f32_fp8_g2q8_gaudi2.o",abi::pin("7c22b739c0d5bbe52d206467f2f8931bd85ccc4834862a6b083433cbe1c2ceb6a0486f0c1cf1b093d1cf1bdcc3829dbd")),
 ("attn_post_f32_g2q8_gaudi2.o",abi::pin("cbcf6544252939a7aea78611f32393bce553ade229470fe43cd5d2fe8684c20b1c545def48342c0c05b5b3c8bc9271a1")),
 ("attn_prep_g2q8_gaudi2.o",abi::pin("b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee")),
 ("df_attn_prep_g2q8_gaudi2.o",abi::pin("beb4f4342fcd2b48fdbfdd3297d73fbaed5dc06c1df66bee1ad28a24f874032ae7afa9fdfe02dd29e7ccb359659fb2b1")),
@@ -16,6 +17,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("df_topk1_gaudi2.o",abi::pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8")),
 ("df_topk2_gaudi2.o",abi::pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7")),
 ("df_walk_gaudi2.o",abi::pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951")),
+("direct_chscale_gaudi2.o",abi::pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db")),
 ("direct_df_add_gaudi2.o",abi::pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d")),
 ("direct_df_cast_gaudi2.o",abi::pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f")),
 ("direct_df_dvmap_gaudi2.o",abi::pin("8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313")),
@@ -27,6 +29,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("direct_rows_plan8_gaudi2.o",abi::pin("f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae")),
 ("direct_rows_plan_gaudi2.o",abi::pin("a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c")),
 ("direct_silu_gaudi2.o",abi::pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5")),
+("direct_swiglu_fp8_gaudi2.o",abi::pin("dd25607c0ac673e627f9937c557e85648e1a7858a79224c2289e6175d7c5988d31a157d1fe658cd221a1e1abcaa3ac0e")),
 ("direct_wave_plan_gaudi2.o",abi::pin("95845a76afcba4641e4c2082e1824a3662bc0476002765ab42548c2cee2a0d69c914b6430d3e25a193da962ce749061f")),
 ("ds_ctxr_gaudi2.o",abi::pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b")),
 ("ds_softmax_gaudi2.o",abi::pin("97320d1ce18e2045de693cd0a7d6bc267f5a1fd855979c1074ca901fd8ee4bed0f356af5ac3c58a4bc304b33f678ed86")),
@@ -35,15 +38,20 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("ga_rmsnorm_gaudi2.o",abi::pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161")),
 ("gdn_f32r_gaudi2.o",abi::pin("8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b")),
 ("gdn_gate_gaudi2.o",abi::pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03")),
+("gdn_postd_fp8_k16r2s_gaudi2.o",abi::pin("2fe01932c9249a8f578cc662f2445ca33b3a105594376d07fe2090f985e3b6eb671d09581572d264a0371b2db4aa4a8f")),
 ("gdn_postd_k16r2s_gaudi2.o",abi::pin("69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb")),
 ("gdn_prepsd_k16r2_gaudi2.o",abi::pin("07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4")),
+("hc_comb_norm_fp8_gaudi2.o",abi::pin("be1f97a64b656f7daa899a5c0ba59e6baf4e9e31bb49fee380aa6b6dc545cdb0afd65f771b59077366330a91895cbbc9")),
 ("hc_comb_norm_gaudi2.o",abi::pin("b8b924bc7c9f7449425cbdb21b3e839a5388713efda02fe553c154db20490619b8ec840874918bd66c252c7bc22145bf")),
 ("hc_mix_gaudi2.o",abi::pin("74eb6291999772a2318a5744fd1935eb6c9d2293d264a2d9a3cd36ea37c53fd43a7fd2a19ca82d7c03d751582f9cd150")),
 ("hc_norm_gaudi2.o",abi::pin("1e12d106dd238d94c42ac9c2eb84be1d89e7646e7cd9210c515b178b139f2c654529bd34f0ea3f9a9b9414dfe21b0b0d")),
+("moe_act_fp8_gaudi2.o",abi::pin("e906d2f4256c21e94d248353b0c5cd557f0143a99445ba1106a6ace4a773aeca947cd88e9a7892b4b3c0c274e4bcae1a")),
 ("moe_act_gaudi2.o",abi::pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f")),
 ("moe_mcomb_gaudi2.o",abi::pin("82720268f6f68894b58c7081af2c11ebfbf282be413f8ab9408ed7e20bd8d9b593ee2b08b0f8c4612844058f306fd465")),
 ("moe_mgather_gaudi2.o",abi::pin("f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45")),
 ("moe_routesg_gaudi2.o",abi::pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38")),
+("moe_wave_comb_fp8_gaudi2.o",abi::pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3")),
+("moe_wave_gather_fp8_gaudi2.o",abi::pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915")),
 ("moe_wave_swiglu_gaudi2.o",abi::pin("f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486")),
 ("ple_conv_gaudi2.o",abi::pin("420a65b3b8616e2a0bccba0620cbe3acb52dbcdb8587186986cd098a96945a19767acd0cef22cbc6295c521f73e323fd")),
 ("ple_gate_gaudi2.o",abi::pin("eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6")),
@@ -69,7 +77,7 @@ fn standalone(name: &str) -> bool {
             | group::COPY
             | "gdn_postdp_k16r2s_gaudi2.o"
             | "gdn_f32v_gaudi2.o"
-    )
+    ) || super::super::fp8::cast_lanes(name).is_some()
 }
 
 pub(super) struct Placement {

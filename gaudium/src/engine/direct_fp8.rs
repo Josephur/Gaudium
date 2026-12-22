@@ -13,7 +13,8 @@ use g2cf_exec::{
         IndexSpace,
     },
 };
-use g2cf_mme_desc::Fp8Matrix;
+use crate::synapse::graph::NodeIoView;
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -26,6 +27,24 @@ const TPC_ENGINES: u32 = 24;
 /// An FP8-143 matrix view with `pitch` elements per row.
 pub(crate) fn fp8(b: Span, pitch: u32) -> Fp8Matrix {
     Fp8Matrix::new(b.address(), b.bytes(), pitch, FP8_BIAS)
+}
+
+// TODO(rusty-bends-overhaul): A {rows, k}, B {columns, k} Nk and C {rows, columns}
+// are dense and exactly cover the product.
+/// The unscaled FP8 product `C = A B^T` of the Direct engines, B in Nk storage. Wide
+/// reductions and the long outputs take the long-K walk; the rest take the plain one.
+pub(crate) fn product(rows: u32, k: u32, columns: u32, a: Span, b: Span, c: Span) -> Result<Gemm> {
+    let long = k > 8192
+        || columns == 248320
+        || (rows <= 16 && k >= 4096 && columns >= 2048 && columns.is_multiple_of(512))
+        || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512));
+    let c = Bf16Matrix::new(c.address(), c.bytes(), columns);
+    if long {
+        Gemm::fp8_143_long_nk(rows, k, columns, fp8(a, k), fp8(b, k), c)
+    } else {
+        Gemm::fp8_143(rows, k, columns, BLayout::Nk, fp8(a, k), fp8(b, k), c)
+    }
+    .map_err(|e| format!("FP8 M{rows} K{k} N{columns}: {e:?}"))
 }
 
 // TODO(rusty-bends-overhaul): the cast's complete vectors exactly cover the input.
@@ -73,14 +92,19 @@ impl CastShape {
     }
 }
 
-/// The native BF16 -> FP8 cast of `lanes`-wide vectors and its code.
-/// The cast never needs the H6 coefficient table.
-pub(crate) fn cast_kernel(lanes: u32) -> Result<(Plan, Vec<u8>)> {
-    let p = Plan {
+/// The native BF16 -> FP8 cast plan of `lanes`-wide vectors.
+pub(crate) const fn cast_plan(lanes: u32) -> Plan {
+    Plan {
         kernel: Operation::Bf16Quant,
         lanes,
         unroll: 1,
-    };
+    }
+}
+
+/// The native BF16 -> FP8 cast of `lanes`-wide vectors and its code.
+/// The cast never needs the H6 coefficient table.
+pub(crate) fn cast_kernel(lanes: u32) -> Result<(Plan, Vec<u8>)> {
+    let p = cast_plan(lanes);
     let code = p.emit().map_err(|e| format!("native cast {lanes}: {e:?}"))?;
     let k = p
         .authenticate(Kernel::binary(&code).map_err(|e| format!("native cast {lanes}: {e:?}"))?)
@@ -147,6 +171,79 @@ pub(crate) fn scales(data: &[u8]) -> Result<Vec<f32>> {
             Ok(x)
         })
         .collect()
+}
+
+/// A Direct constant computed from checkpoint scale tensors at load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Derived {
+    /// `lanes` copies of the site cast scale `scale`, the cast input.
+    Cast { scale: String, lanes: u32 },
+    /// The activation inverse scale `input` times each channel scale of `columns`.
+    Channel { input: String, columns: String },
+}
+
+impl Derived {
+    // TODO(rusty-bends-overhaul): a cast site has one scalar scale and a vector
+    // that divides its width; a scaled product has one scale per output column.
+    /// The constant of an FP8 cast or scaled product node: its name, bytes and source.
+    pub(crate) fn of_node(n: &NodeIoView<'_>) -> Result<Option<(String, u64, Self)>> {
+        Ok(match (n.guid, n.inputs.as_slice(), n.outputs.as_slice()) {
+            ("convert_to_fp8_bf16", [x, cs], [y]) => {
+                let &[k, rows] = x.dims else {
+                    return Err(format!("cast extent at {}", n.name));
+                };
+                if cs.dims != [1] || x.dims != y.dims {
+                    return Err(format!("bad cast input at {}", n.name));
+                }
+                let c = CastShape::of(
+                    u32::try_from(rows).map_err(|e| e.to_string())?,
+                    u32::try_from(k).map_err(|e| e.to_string())?,
+                )?;
+                let scale = cs.name.to_owned();
+                Some((cast_name(cs.name), 2 * u64::from(c.lanes), Self::Cast { scale, lanes: c.lanes }))
+            }
+            ("fp8_gemm_bf16", [_, w, a, b], [v]) => {
+                let &[channels, _] = v.dims else {
+                    return Err(format!("bad product shape at {}", n.name));
+                };
+                if b.dims != [channels] || a.dims != [1] {
+                    return Err(format!("misaligned per-channel table at {}", n.name));
+                }
+                let (input, columns) = (a.name.to_owned(), b.name.to_owned());
+                Some((table_name(w.name), 2 * channels, Self::Channel { input, columns }))
+            }
+            ("convert_to_fp8_bf16" | "fp8_gemm_bf16", ..) => {
+                return Err(format!("unexpected FP8 arity at {}", n.name))
+            }
+            _ => None,
+        })
+    }
+
+    /// The checkpoint scale tensors it reads.
+    pub(crate) fn sources(&self) -> Vec<&str> {
+        match self {
+            Self::Cast { scale, .. } => vec![scale],
+            Self::Channel { input, columns } => vec![input, columns],
+        }
+    }
+
+    /// Its BF16 bytes from the parsed scale tensors.
+    pub(crate) fn bytes<'a>(&self, get: impl Fn(&str) -> Result<&'a [f32]>) -> Result<Vec<u8>> {
+        match self {
+            Self::Cast { scale, lanes } => {
+                let &[x] = get(scale)? else {
+                    return Err("activation scale rank".into());
+                };
+                cast_table(x, *lanes)
+            }
+            Self::Channel { input, columns } => {
+                let &[x] = get(input)? else {
+                    return Err("activation inverse rank".into());
+                };
+                channel_table(x, get(columns)?)
+            }
+        }
+    }
 }
 
 /// The pinned per-channel scale after a full-K FP8 product: `y = x * s` for

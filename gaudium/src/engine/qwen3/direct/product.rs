@@ -274,33 +274,7 @@ impl Dense {
                                 bf(c, columns),
                             )?
                         } else if kind == Format::Quant {
-                            if k > 8192
-                                || columns == 248320
-                                || (rows <= 16
-                                    && k >= 4096
-                                    && columns >= 2048
-                                    && columns.is_multiple_of(512))
-                                || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512))
-                            {
-                                Gemm::fp8_143_long_nk(
-                                    rows,
-                                    k,
-                                    columns,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            } else {
-                                Gemm::fp8_143(
-                                    rows,
-                                    k,
-                                    columns,
-                                    BLayout::Nk,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            }
+                            crate::engine::direct_fp8::product(rows, k, columns, a, b, c)?
                         } else if k >= 4096 && columns.is_multiple_of(512) {
                             Gemm::bf16_long_nk(
                                 rows,
