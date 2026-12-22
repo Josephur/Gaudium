@@ -315,7 +315,6 @@ fn rmsnorm_weightless(x: &mut [f32], rows: usize, dim: usize, eps: f32) {
     }
 }
 
-/// Abramowitz & Stegun 7.1.26 erf (max error < 1.5e-7), as in the Qwen host tower.
 // ---------------------------------------------------------------------------
 // Grid index helpers (ports of `transformers/vision_utils.py`)
 // ---------------------------------------------------------------------------
@@ -570,7 +569,6 @@ impl GlimmerVision {
         }
         let back = layernorm(&back, &self.ln_post, n, run);
 
-        // Pixel-shuffle merge: token (bh, bw) = 4 patches x 1536 channels.
         // Pixel-shuffle merge: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),
         // so merged[token, c * 4 + j] is patch j's channel c of the 2x2 block.
         let tokens = n / (MERGE * MERGE);
