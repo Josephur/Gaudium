@@ -203,6 +203,19 @@ mod tests {
             assert!(!target.overlaps(rows) && !target.overlaps(model.subspan(0, l.weights).unwrap()));
             assert_eq!(&spans[1..], &[[lines].as_slice(), &drafter].concat()[..]);
         }
+        // At 1,048,576 positions, where the rest of the plan nearly fills the card, the default
+        // count gives way to the context with the sizes the plan gives a position, and an
+        // explicit count is left to the refusal that names them.
+        let ctx = 1 << 20;
+        let l = RowsPlan::build_ctx_capped(&spec, 8, ctx, 8).unwrap().layout;
+        let draft = 13_107_968 + 19_961_856 + 1_310_720;
+        let each = slot_bytes(&l, line_bytes(RING), draft).unwrap();
+        let rest = l.bytes() + draft;
+        let usable = rest + each * 5 / 2;
+        let plan = |n: u64| Ok(rest + n * each);
+        let fit = |asked| direct_prefix::fit_kept("test", 8, asked, || Some(usable), plan).unwrap();
+        assert_eq!((fit(false), fit(true)), (2, 8));
+        assert!(plan(8).unwrap() > usable && plan(2).unwrap() <= usable);
         // a layout without rows or state past them has no kept position
         let plan = RowsPlan::build_ctx_capped(&spec, 8, 4096, RING).unwrap();
         let mut l = plan.layout.clone();

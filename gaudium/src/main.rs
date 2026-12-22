@@ -557,9 +557,11 @@ fn print_usage() {
          \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
          \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
          \x20                       recurrent state with its replay copies and the drafter's\n\
-         \x20                       context; the attention rows stay in place). An alias whose\n\
-         \x20                       positions do not fit beside the rest is refused with the\n\
-         \x20                       numbers and the count that fits\n\
+         \x20                       context; the attention rows stay in place). On Qwen4 and\n\
+         \x20                       Qwen3.8 Direct the context comes first: without this flag the\n\
+         \x20                       default count shrinks to what fits beside the context, down\n\
+         \x20                       to 0 (logged); an explicit N that does not fit is refused\n\
+         \x20                       with the numbers and the count that fits\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -4967,6 +4969,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut vdec = gaudium::media::VdecConfig::default();
     let mut loop_guard = gaudium::server::loop_guard::Config::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
+    let mut prefix_cache_asked = false;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut ple_tier = None;
     let mut cache_ram_bytes: Option<u64> = None;
@@ -5463,6 +5466,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     .ok_or_else(|| {
                         format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
                     })?;
+                prefix_cache_asked = true;
             }
             "--parallel" => {
                 let s = next_val(&mut i, "--parallel")?;
@@ -5947,6 +5951,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         vision_host_mb,
         audio_max_tokens,
         prefix_slots,
+        prefix_cache_asked,
         mcp_proxy,
         pdf,
         tls_cert,

@@ -237,6 +237,9 @@ pub struct ServerConfig {
     /// Prefix reuse across requests: positions of the previous prompt whose recurrent state an
     /// engine keeps on the card (0 = off; a load keeps as many as fit beside the context).
     pub prefix_slots: u64,
+    /// `prefix_slots` was given with `--prefix-cache` (the default is not): a Direct load keeps
+    /// an explicit count as asked, or is refused, where it shrinks the default to what fits.
+    pub prefix_cache_asked: bool,
     /// The MCP proxy (`--mcp-proxy` and its options).
     pub mcp_proxy: ProxyOptions,
     /// What one PDF in a request may cost (`--pdf-max-mb`, `--pdf-max-pages`,
@@ -2868,6 +2871,7 @@ fn engine_config_of(
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
     qcfg.prefix_slots = cfg.prefix_slots;
+    qcfg.prefix_cache_asked = cfg.prefix_cache_asked;
     qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
     qcfg.ple_tier = cfg
         .per_model

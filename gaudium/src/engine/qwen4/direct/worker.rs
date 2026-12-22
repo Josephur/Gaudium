@@ -194,6 +194,8 @@ pub(crate) fn start(
         return Err("Direct NIC observations require --q4-direct-nic".into());
     }
     let options = Options::parse(Some("reports"), Some("token"))?;
+    // (the kept positions are decided here, once, and the worker plans them as told)
+    let cfg = &options.kept_config(&spec, cfg, profile.is_some())?;
     let park = options.park_plan(&spec, cfg, profile.is_some())?;
     let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
         Some(_) => {

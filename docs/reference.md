@@ -552,9 +552,11 @@ Serve options:
                         Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
                         a time, 913 MiB each with DFlash2 at 4,096 positions (the
                         recurrent state with its replay copies and the drafter's
-                        context; the attention rows stay in place). An alias whose
-                        positions do not fit beside the rest is refused with the
-                        numbers and the count that fits
+                        context; the attention rows stay in place). On Qwen4 and
+                        Qwen3.8 Direct the context comes first: without this flag the
+                        default count shrinks to what fits beside the context, down
+                        to 0 (logged); an explicit N that does not fit is refused
+                        with the numbers and the count that fits
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a

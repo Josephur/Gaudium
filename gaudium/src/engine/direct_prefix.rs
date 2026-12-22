@@ -698,6 +698,53 @@ fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Pr
     Ok(program)
 }
 
+/// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
+/// (`asked`) is kept as asked: a plan it does not fit is refused by its caller with the numbers.
+/// The default count gives way to the context: it shrinks to as many as fit beside the rest of
+/// the plan in the card's `usable` bytes (asked for only then), down to none, and logs how many
+/// it kept and why. A plan that does not fit even without them is left to its caller's refusal,
+/// which then names what the positions take. `plan(n)`: the plan's bytes with `n` positions.
+// TODO(rusty-bends-overhaul): the result is the ask when it was explicit, the plan fits, the
+// card is unknown or even no position fits; otherwise it is the most positions, at most the
+// ask, whose plan fits the usable bytes.
+pub(crate) fn fit_kept(
+    what: &str,
+    ask: u64,
+    asked: bool,
+    usable: impl FnOnce() -> Option<u64>,
+    plan: impl Fn(u64) -> std::result::Result<u64, String>,
+) -> std::result::Result<u64, String> {
+    if ask == 0 || asked {
+        return Ok(ask);
+    }
+    let Some(usable) = usable() else { return Ok(ask) };
+    if plan(ask)? <= usable {
+        return Ok(ask);
+    }
+    let rest = plan(0)?;
+    if rest > usable {
+        return Ok(ask);
+    }
+    let each = plan(1)?.saturating_sub(rest);
+    let mut n = crate::core::hbm::grant_prefix_slots(ask, each, rest, usable).min(ask - 1);
+    // (the estimate assumes equal positions: a plan that pads them is checked whole)
+    while n > 0 && plan(n)? > usable {
+        n -= 1;
+    }
+    while n + 1 < ask && plan(n + 1)? <= usable {
+        n += 1;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    eprintln!(
+        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has){}; --prefix-cache N asks for an exact count",
+        gib(each),
+        gib(rest),
+        gib(usable),
+        if n == 0 { ", so every request reads its whole prompt" } else { "" },
+    );
+    Ok(n)
+}
+
 /// What a prompt block that drained the rows `from .. to` does with the positions `plan` keeps in
 /// tiles of `tile` rows: the slot to copy the state into (a position at the block's end, when the
 /// block is `eligible`), and the slots of the positions it went by or cannot keep, to drop.
@@ -974,6 +1021,28 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The default count gives way to the context, down to none; an explicit count, a plan that
+    // fits, a card that is not known and a plan that fits no way are left as asked.
+    #[test]
+    fn the_default_kept_positions_give_way_to_the_context() {
+        // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count
+        let plan = |n: u64| Ok(100 + 10 * n + (n % 2) * 4);
+        let card = |b: u64| move || Some(b);
+        let fit = |ask, asked, usable| fit_kept("test", ask, asked, card(usable), plan).unwrap();
+        assert_eq!(fit(8, false, 1000), 8, "a plan that fits keeps the ask");
+        assert_eq!(fit(8, false, 160), 6, "the default shrinks to what fits");
+        assert_eq!(fit(8, false, 153), 4, "a padded count is checked whole");
+        assert_eq!(fit(8, false, 105), 0, "down to none");
+        assert_eq!(fit(8, false, 99), 8, "a plan that fits no way is the caller's refusal");
+        assert_eq!(fit(8, true, 160), 8, "an explicit count is kept as asked");
+        assert_eq!(fit_kept("test", 8, false, || None, plan).unwrap(), 8, "an unknown card");
+        // the card is asked only when the default count could have to give way
+        let never = || -> Option<u64> { panic!("the card was asked") };
+        assert_eq!(fit_kept("test", 8, true, never, plan).unwrap(), 8);
+        assert_eq!(fit_kept("test", 0, false, never, plan).unwrap(), 0);
+        assert!(fit_kept("test", 8, false, card(160), |_| Err("no plan".into())).is_err());
+    }
     use g2cf_exec::arena::Arena;
 
     #[test]

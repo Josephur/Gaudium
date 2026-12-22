@@ -532,16 +532,34 @@ impl super::Options {
     }
 
     /// Validate the exact per-alias DFlash2 reservation before queue admission.
-    /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps.
+    /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
+    /// (as many as [`Self::kept_config`] plans).
     pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, u64)> {
+        let cfg = &self.kept_config(spec, cfg, profile)?;
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
         let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
-        let total = report
-            .totals()
-            .into_iter()
-            .try_fold(0u64, u64::checked_add)
-            .ok_or("Direct DFlash2 serving allocation overflow")?;
-        Ok((total, kept))
+        Ok((plan_total(&report)?, kept))
+    }
+
+    /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
+    /// `--prefix-cache` count as asked, or the default count shrunk to what fits beside the
+    /// context in the card's HBM. The worker is told this count and plans it as told.
+    /// `profile`: whether the load was given a staged NIC profile.
+    pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
+        // (the taps each plan below runs, as its load plans them)
+        let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
+        let taps = taps.as_ref();
+        let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+        let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
+        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), cfg.prefix_cache_asked, usable, |n| {
+            match &cfg.spec {
+                Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
+                None => plan_total(&self.serving_plan(spec, n, None, taps)?),
+            }
+            .map_err(|e| e.to_string())
+        })?;
+        Ok(with(slots))
     }
 
     /// Check the same resident plan as the worker without opening a device.
@@ -636,6 +654,11 @@ impl super::Options {
         };
         cache::park(&plan, slots, told, ask, base, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}"))
     }
+}
+
+/// The HBM bytes of a memory plan.
+fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
+    Ok(report.totals().into_iter().try_fold(0u64, u64::checked_add).ok_or("Direct serving allocation overflow")?)
 }
 
 /// Prompt positions a load of `cfg` keeps (`--prefix-cache`), one row at a time or with a block

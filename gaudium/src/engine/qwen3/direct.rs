@@ -160,7 +160,7 @@ pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
-    descriptor, load_with_transport, park_told, request_widths, seed_descriptor,
+    descriptor, kept_config, load_with_transport, park_told, request_widths, seed_descriptor,
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;

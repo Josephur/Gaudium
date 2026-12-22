@@ -213,8 +213,10 @@ the ones a request with `cache_prompt: false` gets.
   after an image that leaves the blocks off the 64-row boundaries at 4,096 positions. A
   cancelled prompt pass keeps its stop position only between two such blocks.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
-  positions`). A served alias whose plan does not fit is refused with the numbers and the
-  count that would fit. Each position adds two eDMA programs, prepared at load; the start log
+  positions`). The context comes first: without `--prefix-cache` the default count shrinks
+  to as many as fit beside the rest of the plan, down to none, and the load logs how many it
+  keeps and why. An explicit `--prefix-cache N` is kept as asked, and an alias it does not
+  fit is refused with the numbers and the count that would fit. Each position adds two eDMA programs, prepared at load; the start log
   gives their command pages and the pages still free.
 
 ## Qwen3.8 Direct
