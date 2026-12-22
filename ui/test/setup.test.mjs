@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { choose, features, profiles, whenFree } from '../js/lib/setup.js';
+import { readFileSync } from 'node:fs';
+import { choose, contextLine, features, profiles, slotContext, whenFree } from '../js/lib/setup.js';
 
 const ids = ['Base', 'Base-DFlash2', 'Base-Long', 'Base-FP8', 'Other'];
 const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16' })),
@@ -38,4 +39,18 @@ test('a load waits for a busy engine, can be stopped, and reports every other er
   assert.deepEqual(await run([fail(409), fail(409), 'ok']), { value:'ok', calls:3 });
   assert.deepEqual(await run([fail(400), 'ok']), { status:400, calls:1 });
   assert.deepEqual(await run([fail(409), fail(409), 'ok'], 1), { status:409, calls:1 });
+});
+test('the registration form previews the server\'s context split, from the same table', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../gaudium/tests/data/server/ctx_split.json', import.meta.url), 'utf8'));
+  for (const c of cases) {
+    const s = slotContext(c.total, c.slots);
+    assert.equal(s.error ? null : s.perSlot, c.per_slot, `${c.total} over ${c.slots}`);
+    if (!s.error) assert.ok(s.perSlot * s.slots <= c.total, 'never above the total');
+  }
+  assert.match(slotContext(8192, 4).error, /at least 16,384/);
+  assert.equal(slotContext(1000000, 3).unused, 4672);
+  assert.equal(slotContext('', 1).error, 'Enter a context length.');
+  assert.equal(contextLine(262144, { total:1048576, slots:4, per_slot:262144 }), '262,144 tokens per slot · 4 slots sharing 1,048,576');
+  assert.equal(contextLine(65536, { total:65536, slots:1, per_slot:65536 }), '65,536 tokens');
+  assert.equal(contextLine(65536, undefined), '65,536 tokens', 'an older server sends no budget');
 });

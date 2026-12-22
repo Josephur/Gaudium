@@ -8,6 +8,7 @@ import { placementOf, drafterNames } from '../lib/model.js';
 import { busyInfo } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
 import { ModelSetup } from './setup.js';
+import { contextLine } from '../lib/setup.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
 import { isFileWriteTool, mcpToolEnabled } from '../lib/mcp.js';
@@ -224,7 +225,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
       ${desc && desc.known && desc.drafters.length ? html`<dt>drafters</dt><dd>${drafterNames(desc).map((n) => (n === 'MTP head' && desc.precision.mtp ? `MTP head (${desc.precision.mtp})` : n)).join(', ')}</dd>` : null}
       ${desc && desc.known && (desc.features.qsa || desc.features.ple || desc.features.hc) ? html`<dt>features</dt><dd>${[desc.features.qsa ? `QSA sparse attention (dense below ${fmtInt(desc.features.qsa.denseBelow)} visible tokens)` : null, desc.features.ple ? `n-gram embedding before layer ${desc.features.ple.layer}, gathered on the host` : null, desc.features.hc ? `${desc.features.hc.streams} hyper-connection streams` : null].filter(Boolean).join(' · ')}</dd>` : null}
       <dt>precision</dt><dd>${(desc && desc.precision.weights) || info.precision || (hello && hello.precision) || '–'}${desc && desc.precision.weights && info.precision ? ` · engine ${info.precision}` : ''}${desc && desc.precision.kv ? ` · KV ${desc.precision.kv}` : ''}</dd>
-      <dt>context</dt><dd>${fmtInt((hello && hello.n_ctx) || info.n_ctx)} tokens</dd>
+      <dt>context</dt><dd>${contextLine((hello && hello.n_ctx) || info.n_ctx, info.context_budget)}</dd>
       <dt>greedy</dt><dd>${methodInfo(info.greedy || (hello && hello.methods && hello.methods.greedy)).label} (${info.greedy || (hello && hello.methods && hello.methods.greedy) || '–'})</dd>
       <dt>sampled</dt><dd>${methodInfo(info.sampled || (hello && hello.methods && hello.methods.sampled)).label} (${info.sampled || (hello && hello.methods && hello.methods.sampled) || '–'})</dd>
       <dt>loaded</dt><dd>${info.methods || (hello && hello.methods && hello.methods.loaded) || '–'}</dd>

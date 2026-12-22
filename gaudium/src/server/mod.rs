@@ -76,6 +76,7 @@ mod choices;
 pub use choices::{DEFAULT_MAX_CHOICES, MAX_CHOICES};
 mod completion;
 mod conn;
+mod ctx_budget;
 mod embeddings;
 pub mod file_store;
 mod files;
@@ -390,6 +391,9 @@ struct RegisteredModel {
     tokenizer: Arc<Tokenizer>,
     extra_eos_ids: Vec<i32>,
     max_ctx: u64,
+    /// The configured context (the total of the model's parallel slots) and the slots it is
+    /// split over; `max_ctx` is one slot's share.
+    ctx_budget: ctx_budget::CtxBudget,
     /// Gemma 4 only: the model's template closes an empty thought channel after the generation
     /// prompt of a non-thinking request.
     gemma_closes_thought: bool,
@@ -948,7 +952,7 @@ impl AppState {
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
              \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
-             \"model_desc\":{desc}}}",
+             \"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}},\"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
             m.max_ctx,
@@ -963,6 +967,9 @@ impl AppState {
             jq_list(&selectable),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
+            m.ctx_budget.total,
+            m.ctx_budget.slots,
+            m.max_ctx,
         )
     }
 
@@ -1309,6 +1316,14 @@ impl AppState {
             m.is_embedding,
             jq(m.pooling.as_str())
         ));
+        if !m.is_embedding {
+            // the configured total, the slots it is split over and one slot's share
+            // (`context_length` above is that share, the limit of one request)
+            out.push_str(&format!(
+                ",\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
+                m.ctx_budget.total, m.ctx_budget.slots, m.max_ctx
+            ));
+        }
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
         }
@@ -2519,8 +2534,10 @@ fn template_family(family: ModelFamily) -> &'static str {
     }
 }
 
-/// The context the served model `id` runs at: `--max-ctx` (or the model's own `--model-ctx`) in
-/// whole KV chunks, clamped to the model's own limit.
+/// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
+/// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
+/// KV chunks, clamped to the model's own limit. An embedding model's context is its input limit
+/// and is not split.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     if let Ok(mt) = ModelText::open(dir) {
         if let Ok(spec) = mt.spec() {
@@ -2545,15 +2562,11 @@ fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
             }
         }
     }
-    let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
+    // The configured context is the model's total; each parallel slot gets its share
+    // (`ctx_budget`). A budget too small to split is refused at registration.
+    let per_slot = ctx_budget::CtxBudget::of(cfg, id).per_slot().unwrap_or(KV_CHUNK);
     crate::engine::clamp_ctx_to_model(
-        cfg.per_model
-            .iter()
-            .find(|(k, _)| k == id)
-            .and_then(|(_, o)| o.max_ctx)
-            .map_or(max_ctx, |c| {
-                crate::verified::align_up(c.max(KV_CHUNK), KV_CHUNK)
-            }),
+        crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
         dir,
     )
 }
@@ -3229,7 +3242,15 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
                 extra_eos_ids.push(id);
             }
         }
-        // `--max-ctx` (or the model's own `--model-ctx`), clamped to the model's own limit.
+        // `--max-ctx` (or the model's own `--model-ctx`), the total of its parallel slots: each
+        // slot's share, clamped to the model's own limit.
+        let budget = ctx_budget::CtxBudget::of(&cfg, &entry.id);
+        if !embed_settings_of(&cfg, &entry.id, &spec).is_ok_and(|(emb, _, _)| emb) {
+            budget.per_slot().map_err(|e| format!("model '{}': {e}", entry.id))?;
+            if let Some(line) = budget.log_line(&entry.id) {
+                eprintln!("{line}");
+            }
+        }
         let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
@@ -3292,6 +3313,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             tokenizer: Arc::new(tok),
             extra_eos_ids,
             max_ctx,
+            ctx_budget: budget,
             vision,
             gen_defaults: text
                 .generation_config()

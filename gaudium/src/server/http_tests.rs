@@ -412,6 +412,7 @@ fn harness_with(
             tokenizer: Arc::clone(&tok),
             extra_eos_ids: Vec::new(),
             max_ctx: 16384,
+            ctx_budget: super::ctx_budget::CtxBudget { total: 16384, slots: 1 },
             gemma_closes_thought: false,
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
@@ -1250,6 +1251,7 @@ fn model_harness_edit(
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: vec![m.tokenizer.token_id("<|tool_response>").unwrap()],
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -1404,6 +1406,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: Some(
@@ -3653,6 +3656,110 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--max-ctx` / `--model-ctx` is the total of a model's `--parallel` slots: it is split once, and
+/// the engine is planned with the per-slot context and the slot count, never divided again.
+#[test]
+fn the_context_budget_is_split_once_over_the_parallel_slots() {
+    let dir = std::env::temp_dir().join(format!("gaudium-ctx-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        crate::vision::test_util::QWEN38_27B_CONFIG,
+    )
+    .unwrap();
+    let opt = |f: &dyn Fn(&mut ModelRunOptions)| {
+        let mut o = ModelRunOptions::default();
+        f(&mut o);
+        o
+    };
+    let cfg = ServerConfig {
+        dfusion: None,
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 524_288,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: vec![
+            ("own".into(), opt(&|o| o.max_ctx = Some(65_536))),
+            ("solo".into(), opt(&|o| o.parallel = Some(1))),
+            (
+                "uneven".into(),
+                opt(&|o| {
+                    o.max_ctx = Some(100_000);
+                    o.parallel = Some(3)
+                }),
+            ),
+        ],
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: true,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        http_head: Default::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
+        cache_ram_bytes: Some(0),
+        parallel: 4,
+        cache_trim: None,
+        profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
+    };
+    // (id, total, slots, per slot): the server-wide budget over four slots, a model's own
+    // total over the server's four slots, one slot keeping the whole server budget, and an
+    // uneven split rounded down to whole chunks
+    for (id, total, slots, per) in [
+        ("plain", 524_288, 4, 131_072),
+        ("own", 65_536, 4, 16_384),
+        ("solo", 524_288, 1, 524_288),
+        ("uneven", 100_000, 3, 32_768),
+    ] {
+        let budget = super::ctx_budget::CtxBudget::of(&cfg, id);
+        assert_eq!((budget.total, budget.slots), (total, slots), "{id}");
+        let served = served_max_ctx(&cfg, id, &dir);
+        assert_eq!(served, per, "{id}");
+        assert!(served * slots <= total, "{id}: the slots exceed the budget");
+        // the engine plans that context per lane: nothing divides it again
+        let (engine, _) = engine_config_of(&cfg, id, &dir, served);
+        assert_eq!(engine.max_ctx, per, "{id}");
+        assert_eq!(served_max_ctx(&cfg, id, &dir), served, "{id}: the split is stable");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ------------------------------------------------------------------------------------------------
 // The MCP proxy route and the HTTPS listener, through the server's connection handler
 // ------------------------------------------------------------------------------------------------
@@ -4210,6 +4317,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: m.extra_eos_ids.clone(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -4603,6 +4711,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: m.extra_eos_ids.clone(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -4731,6 +4840,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: m.extra_eos_ids.clone(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -5413,6 +5523,7 @@ fn two_model_harness() -> Harness {
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -6326,6 +6437,7 @@ fn three_model_harness() -> Harness {
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
@@ -8417,6 +8529,7 @@ fn qwen4_model() -> RegisteredModel {
         tokenizer: Arc::new(crate::tokenizer::test_tokenizer(&tokens)),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
+        ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         gen_defaults: m.gen_defaults,
         vision: None,
