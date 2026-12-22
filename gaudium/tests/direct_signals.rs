@@ -135,5 +135,12 @@ fn q4_batch_installs_standalone_stop_handling_before_parsing() {
         .status()
         .unwrap();
     assert!(sent.success());
-    assert!(signals::term_requested());
+    // `kill` returning does not mean the signal was handled yet: it is delivered to this process
+    // asynchronously, to any of its threads. Wait for the handler (a process without one would
+    // be ended by the signal instead).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !signals::term_requested() {
+        assert!(std::time::Instant::now() < deadline, "SIGTERM was not handled within 10 s");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }

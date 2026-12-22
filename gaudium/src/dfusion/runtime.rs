@@ -1600,9 +1600,13 @@ mod tests {
     struct Lab(PathBuf);
     impl Lab {
         fn new() -> Self {
+            // a per-process sequence number as well as the time: tests running at once can
+            // read the same clock value
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "dfusion-runtime-{}-{}",
+                "dfusion-runtime-{}-{}-{}",
                 std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
