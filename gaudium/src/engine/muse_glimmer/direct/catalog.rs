@@ -20,7 +20,7 @@ pub(super) const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("da61e9a7e7c7454a28f7929b7
 const MG_ATTN_PREP_PIN: [u8; 48] = pin("799f5a61330bf812fa91b418e191497c01ee0e8883966ef67e1b6611e5aaa046d188fe5ccc15018407ed79f7dbec110d");
 /// Paired-KV variant (`-DVPAIR`): natural `k_cache`, sequential paired `v_cache [256, 4096, pages]`
 /// (full) or `[256, SWA_RING]` (SWA) with zero `vp` interleaving.
-const MG_ATTN_PREP_VP_PIN: [u8; 48] = pin("48e708497c414a7b576d68b3bde11ed896242218b913f84f2d8b2460b1cab3ad1dc5b586bbf055d52fadcdf61edba067");
+pub(super) const MG_ATTN_PREP_VP_PIN: [u8; 48] = pin("48e708497c414a7b576d68b3bde11ed896242218b913f84f2d8b2460b1cab3ad1dc5b586bbf055d52fadcdf61edba067");
 const MG_SOFTMAX_PIN: [u8; 48] = pin("e7d3252acec6e50918e69cc6a860da88434968359e5f4373a2e8d5b141b114c9173565241fa4e56d9693bee675c47c61");
 /// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
 /// rows are independent, so the split only decides how many cores work, and 24 boxes use
@@ -67,7 +67,7 @@ const ATTN_SCALE_BITS: u32 = ATTN_SCALE.to_bits();
 /// score by 128 times this factor, 32,343 units: inside the 2^15 the fixed-reference weights need.
 // TODO(rusty-bends-overhaul): prove 128 * PF_SCORE_UNITS < 32768 from the unit-RMS norms.
 const PF_SCORE_UNITS: f32 = QK_SCALE * ATTN_SCALE * 512.0 * std::f32::consts::LOG2_E;
-const PF_SCORE_UNITS_BITS: u32 = PF_SCORE_UNITS.to_bits();
+pub(super) const PF_SCORE_UNITS_BITS: u32 = PF_SCORE_UNITS.to_bits();
 const OUT_MULT_BITS: u32 = OUT_MULT.to_bits();
 const SOFTCAP_BITS: u32 = SOFTCAP.to_bits();
 
@@ -1263,13 +1263,18 @@ pub(super) struct Fp8Slots {
 const AG8: &str = "mg_attn_gate_fp8_gaudi2.o";
 const AG8_F32: &str = "mg_attn_gate_f32_fp8_gaudi2.o";
 
+/// One-row FP8 gate over the F32 paged-attention output (`attn_gate_f32_pages`), for a batched lane.
+pub(super) fn attn_gate_f32_fp8_t1() -> Program {
+    attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 16, 1, 1, 1)
+}
+
 impl Fp8Slots {
     pub(super) fn load_all(texts: &mut Texts, dir: &Path) -> Result<Self> {
         Ok(Self {
             norm_in: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::ATTN_IN), dir)?,
             norm_mlp: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::MLP_IN), dir)?,
             attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 16, 1, 1, 1), dir)?,
-            attn_gate_f32_pages: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 16, 1, 1, 1), dir)?,
+            attn_gate_f32_pages: texts.load(attn_gate_f32_fp8_t1(), dir)?,
             swiglu: texts.load(swiglu_fp8_prog!(1, 4, 1), dir)?,
             norm_in_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::ATTN_IN), dir)?,
             norm_mlp_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::MLP_IN), dir)?,

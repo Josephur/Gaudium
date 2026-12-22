@@ -500,11 +500,12 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
 }
 
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
+    if (2..=64).contains(&cfg.lanes) {
+        super::batch::lane_context(cfg.lanes as u32, cfg.max_ctx)?;
+    }
     if cfg.max_ctx > u64::from(MAX_CTX)
         || cfg.lanes == 0
         || cfg.lanes > 64
-        || (cfg.lanes > 1
-            && (!(512..=8_192).contains(&cfg.max_ctx) || !cfg.max_ctx.is_multiple_of(512)))
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.kv_calibrate || cfg.kv_scales.is_some()
@@ -513,7 +514,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         || cfg.steer_file.is_some()
     {
         return Err(
-            "Direct Muse Glimmer supports BF16 K/V and lm_head, max_ctx <= 1048576 on 1 lane (512..=8192 in lanes), without patches"
+            "Direct Muse Glimmer supports BF16 K/V and lm_head, 1 to 64 lanes, max_ctx <= 1048576, without patches"
                 .into(),
         );
     }
