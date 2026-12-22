@@ -180,6 +180,54 @@ pub fn chain_emit<E>(ids: &[i32], mut pick: impl FnMut(usize) -> Result<i32, E>)
     Ok(toks)
 }
 
+/// [host picks] The tokens a chain verify step emits for a host-picked request (penalties,
+/// `logit_bias`, a grammar): [`chain_emit`] over the step's rows `ids` (at most the rows the step
+/// computed and the tokens the budget leaves), each row's token from `pick(i)`, the shared
+/// per-position pick (`Readout::pick` on row `i`'s logits). An end token ends the step: no row
+/// after it is picked, so the grammar and the penalty ledger never see a token past it.
+pub(crate) fn host_chain_emit(
+    ids: &[i32],
+    is_end: impl Fn(i32) -> bool,
+    mut pick: impl FnMut(usize) -> Result<i32, String>,
+) -> Result<Vec<i32>, String> {
+    let mut ended = false;
+    let mut toks = chain_emit(ids, |i| {
+        if ended {
+            // (only reached when the next draft is the end token too: no row is read)
+            return Ok::<i32, String>(-1);
+        }
+        let tok = pick(i)?;
+        ended = is_end(tok);
+        Ok(tok)
+    })?;
+    if let Some(e) = toks.iter().position(|&t| t < 0) {
+        toks.truncate(e);
+    }
+    Ok(toks)
+}
+
+/// [host picks] What the host's tokens `host` of a step at `cursor` change in the inputs the
+/// card left for the next step, whose accept emitted `card`: `None` when they agree; otherwise
+/// the row the next step resumes from (`a_in`, the host's accepted drafts), its cursor and its
+/// row 0 (the host's last token).
+// TODO(rusty-bends-overhaul): a fix resumes from a row the step computed (a < rows) and moves the cursor by exactly the tokens emitted.
+pub(crate) fn host_fix(card: &[i32], host: &[i32], cursor: u64, rows: u64) -> Result<Option<(u64, u64, i32)>, String> {
+    let Some(&last) = host.last() else {
+        return Err("host pick: a verify step emitted no token".into());
+    };
+    let a = host.len() as u64 - 1;
+    if a >= rows {
+        return Err(format!("host pick: {} tokens from a step of {rows} rows", host.len()));
+    }
+    if card == host {
+        return Ok(None);
+    }
+    let next = cursor
+        .checked_add(host.len() as u64)
+        .ok_or("host pick: the next cursor overflows")?;
+    Ok(Some((a, next, last)))
+}
+
 /// Verify-width policy of a chain drafter: the candidate widths as chain shapes of the shared
 /// tree policy (`crate::tree`: per-position conditional acceptance with a pooled tail for depths
 /// not tested yet, expected tokens per millisecond).
@@ -1883,6 +1931,22 @@ impl SpecRuntime {
         self.sampled_steps
     }
 
+    /// [host picks] A host-picked request (penalties, `logit_bias`, a grammar) keeps this
+    /// runtime's drafter: one step in flight, its rows read back and picked on the host
+    /// (`host_chain_emit`), and the next step's inputs corrected where the host's tokens differ
+    /// from the card's (`host_fix`). That needs a chain whose DeltaNet state the next step
+    /// selects by the accepted row (the checkpoint and replay forms, or no DeltaNet layer) and a
+    /// device drafter in the step recipe (DSpine, DFlash2). Draft trees, MTP chains, the
+    /// layer-skip drafter, the host oracle, DFusion and MME verify rows (whose state update runs
+    /// inside the launch) keep such requests at `K = 0`.
+    pub fn verifies_host_picks(&self) -> bool {
+        matches!(self.cfg.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })
+            && self.tree.is_none()
+            && self.mtp.is_none()
+            && self.layer_skip.is_none()
+            && !vmme::enabled(&self.elf_hashes)
+    }
+
     /// Its decode loop reads each emitted token's logits row out for log-probabilities: the
     /// chain verify loop, and the tree loop (the rows of the accepted path, `tree_step`).
     pub fn has_logprob_readout(&self) -> bool {
@@ -3503,6 +3567,84 @@ pub(super) fn read_i32s(eng: &mut Qwen3Engine, addr: u64, n: usize) -> Result<Ve
 
 /// [gate] The drafts a step of width `k` may accept: the gate's bound on its valid rows
 /// (`ds_accept_cap`) when the gate is on, else every draft it verifies.
+/// [host picks] Row `i` of the verify step at `cursor` read back (its logits at `addr_logits`)
+/// and picked by `reader` (`Readout::pick`: penalties, `logit_bias` and the grammar's mask, then
+/// greedy or the position's sample) as the request's generated token `index0 + i` at sequence
+/// index `cursor + i + 1`; with its log-probability entry when the request asks.
+fn host_pick_row(
+    eng: &mut Qwen3Engine,
+    reader: &mut super::direct::Readout<'_>,
+    addr_logits: u64,
+    cursor: u64,
+    i: usize,
+    index0: usize,
+) -> Result<(i32, Option<crate::logprobs::TokenLogprob>), String> {
+    let rb = eng.spec.vocab as usize * 2;
+    if rb > eng.stage_io.len() {
+        return Err(format!("host pick: a {rb}-byte row does not fit the {}-byte staging buffer", eng.stage_io.len()));
+    }
+    let pos = cursor + i as u64 + 1;
+    let pos32 = u32::try_from(pos).map_err(|_| format!("host pick: position {pos} exceeds u32"))?;
+    eng.dev
+        .copy_d2h_pinned_sync(addr_logits + (i * rb) as u64, &mut eng.stage_io, rb)
+        .map_err(|e| format!("host pick: read verify row {i} D2H: {e}"))?;
+    let mut row: Vec<u16> = eng.stage_io.as_slice()[..rb]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    eng.breaker_logits(&row, pos32)?;
+    // (a forced token's fork record belongs to the K = 0 loop, which forced requests run)
+    let mut scratch = Qwen3GenReport::default();
+    // (`argmax` is read only by a request that is not host-picked)
+    let c = reader.pick(&mut scratch, index0 + i, pos32, 0, &mut row)?;
+    Ok((c.token, c.probabilities))
+}
+
+/// [host picks] Corrects the inputs the card left for the next step (parity `q`) to the host's
+/// tokens `host` of the step at `cursor` (`fix` from [`host_fix`]): the row its DeltaNet state
+/// resumes from, its cursor, its row 0, and, with prompt-lookup rows, the history the host's
+/// tokens take (the token at sequence index `i` is history element `i`). The drafts the card
+/// wrote after row 0 stay: a draft only proposes.
+fn write_host_fix(
+    eng: &mut Qwen3Engine,
+    q: usize,
+    (a, next_cursor, anchor): (u64, u64, i32),
+    cursor: u64,
+    host: &[i32],
+) -> Result<(), String> {
+    let (a_addr, cur_addr, ids_addr, hist) = {
+        let rt = eng.specdec.as_ref().expect("spec runtime");
+        let hist = rt
+            .addr
+            .get(&format!("sp_hist{q}"))
+            .map(|&h| (h, rt.act_specs.get(&format!("sp_hist{q}")).copied().unwrap_or(0)));
+        (rt.addr[&format!("sp_a{q}")], rt.addr[&format!("sp_cur{q}")], rt.addr[&format!("sp_ids{q}")], hist)
+    };
+    let a = [i32::try_from(a).map_err(|_| "host pick: row exceeds i32")?];
+    let cur = [i32::try_from(next_cursor).map_err(|_| "host pick: cursor exceeds i32")?];
+    let row0 = [anchor];
+    let mut writes: Vec<(u64, &[i32])> = vec![(a_addr, &a), (cur_addr, &cur), (ids_addr, &row0)];
+    if let Some((h, bytes)) = hist {
+        // TODO(rusty-bends-overhaul): the history write lies inside the history buffer.
+        let (off, end) = host_hist_span(cursor, host.len() as u64)?;
+        if end > bytes {
+            return Err(format!("host pick: history bytes {off}..{end} past its {bytes}-byte buffer"));
+        }
+        writes.push((h + off, host));
+    }
+    write_i32s(eng, &writes)
+}
+
+/// [host picks] Byte span of the history elements the host's `n` tokens after the token at
+/// `cursor` take (elements `cursor + 1 ..= cursor + n`).
+fn host_hist_span(cursor: u64, n: u64) -> Result<(u64, u64), String> {
+    let off = cursor.checked_add(1).and_then(|c| c.checked_mul(4));
+    let end = off.and_then(|o| n.checked_mul(4).and_then(|b| o.checked_add(b)));
+    off.zip(end).ok_or_else(|| "host pick: history offset overflows".to_string())
+}
+
 fn accept_cap(gate_on: bool, gate_rows: u64, k: u64) -> u64 {
     if gate_on {
         crate::verified::ds_accept_cap(gate_rows, k + 1)
@@ -3566,6 +3708,11 @@ pub(super) fn decode(
     // family; everything else in this loop is the same.
     let sampled = params.temperature > 0.0;
     let check = sampled && params.sample_check;
+    // [host picks] a penalised or constrained request: the host picks every emitted row
+    let host_picks = params.host_picked();
+    if host_picks && !eng.specdec.as_ref().is_some_and(|rt| rt.verifies_host_picks()) {
+        return Err("internal: a host-picked request reached a speculative loop that does not verify host picks".into());
+    }
     // --- mtptree: tree steps have their own loop ---
     if eng.specdec.as_ref().is_some_and(|rt| rt.tree.is_some()) {
         return tree_step::decode(
@@ -3585,6 +3732,11 @@ pub(super) fn decode(
     }
     let t_decode = Instant::now();
     let first_tok = *generated.last().expect("prefill produced the first token");
+    // [host picks] the request's penalty ledger and grammar as the prefill left them (its first
+    // token committed), taken over by the shared per-position pick
+    let mut reader = host_picks.then(|| {
+        super::direct::Readout::resume(params, eng.spec.vocab, std::mem::take(&mut eng.pen), eng.gram.take())
+    });
     let n0 = generated.len();
     let mut p = gdn_parity;
     let df2_fusion = dfusion_wave::BlockTap::attach(eng, params, first_tok)?;
@@ -3879,7 +4031,7 @@ pub(super) fn decode(
     // their predecessor has drained and its accepted prefix is known.
     let depth = dfusion_wave::queue_depth(
         fusion.is_some() || df2_fusion.as_ref().is_some_and(|d| d.active()),
-        oracle.is_some() || check || calibrating || gate_fresh || lookup_check,
+        oracle.is_some() || check || calibrating || gate_fresh || lookup_check || host_picks,
     );
     let mut lookup_stat = LookupCheckStat::default();
     let emit_addr = {
@@ -4210,8 +4362,9 @@ pub(super) fn decode(
                     tryd!(ls.enqueue_draft(&eng.dev, sampled, p ^ 1, drafts_next, ls_nch_d));
                 }
             }
-            if lp_rt::wanted(params) {
-                // the launch's verify rows, before the next launch overwrites them
+            if lp_rt::wanted(params) && !host_picks {
+                // the launch's verify rows, before the next launch overwrites them (a host-picked
+                // request's entries come from the rows its picks read)
                 tryd!(lp_rt::enqueue_rows(eng, addr_logits, logits_bytes, t, p));
             }
             if let Some(ev) = &events {
@@ -4311,6 +4464,37 @@ pub(super) fn decode(
         if calibrating && t > 1 {
             tryd!(calibrate_drafter(eng));
         }
+        // [host picks] the host's tokens replace the card's: the rows the step computed are read
+        // back in order and picked with the shared per-position pick, and where the tokens differ
+        // the inputs the card left for the next step are corrected (one step in flight: nothing
+        // has read them yet)
+        let mut host_lps: Option<Vec<crate::logprobs::TokenLogprob>> = None;
+        let (emitted, n_emit, a) = if let Some(reader) = reader.as_mut() {
+            let cap = accept_cap(gate_on, gate_rows, k);
+            let rows = (cap + 1).min(t).min(budget.remaining().max(1)) as usize;
+            let ids = tryd!(read_i32s(eng, ids_addrs[f.p], rows));
+            let index0 = generated.len();
+            let mut lps = Vec::new();
+            let host = tryd!(host_chain_emit(
+                &ids,
+                |tok| params.stop_on_eos && is_eos(tok),
+                |i| {
+                    let (tok, lp) = host_pick_row(eng, reader, addr_logits, cursor, i, index0)?;
+                    lps.extend(lp);
+                    Ok(tok)
+                }
+            ));
+            if let Some(fix) = tryd!(host_fix(&emitted[..n_emit], &host, cursor, t)) {
+                tryd!(write_host_fix(eng, f.p ^ 1, fix, cursor, &host));
+            }
+            host_lps = Some(lps);
+            let n = host.len();
+            let mut em = host;
+            em.push(-1);
+            (em, n, n - 1)
+        } else {
+            (emitted, n_emit, a)
+        };
         stats.host_ms[2] += t_read.elapsed().as_secs_f64() * 1000.0;
         // steady state: one step per completion interval; the first step counts from its launch
         let now = Instant::now();
@@ -4366,7 +4550,10 @@ pub(super) fn decode(
         }
 
         // row `i` of the verify gave emitted token `i` (the accepted drafts, then the bonus)
-        let lps = tryd!(lp_rt::slot_entries(eng, f.p, t, &emitted[..n_emit], params));
+        let lps = match host_lps.take() {
+            Some(v) => v,
+            None => tryd!(lp_rt::slot_entries(eng, f.p, t, &emitted[..n_emit], params)),
+        };
         // step taps: row 0 read the last token emitted before this step, row i the draft it
         // accepted as emitted token i - 1
         // (reported once the loop below has handed the tokens over)
@@ -4921,6 +5108,179 @@ mod tests {
         assert_eq!(chain_accept(&[5], &[6]), 0);
         // a later match after a miss must not extend the prefix
         assert_eq!(chain_accept(&[5, 1, 7, 8], &[6, 7, 8, 9]), 0);
+    }
+
+    /// [host picks] A toy vocabulary for the host-pick tests: the 128 single bytes, then an end
+    /// token (`HP_END`).
+    const HP_END: i32 = 128;
+
+    fn hp_params(schema: &str, temperature: f32) -> Qwen3GenParams {
+        use crate::grammar::vocab::{Kind, TokenTable};
+        let mut bytes: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let mut kinds = vec![Kind::Text; bytes.len()];
+        bytes.push(Vec::new());
+        kinds.push(Kind::End);
+        let table = std::sync::Arc::new(TokenTable::new(bytes, kinds));
+        let g = crate::grammar::build::schema_doc(&crate::json::parse_json(schema).unwrap()).unwrap();
+        let start = g.start().unwrap();
+        let plan = crate::grammar::constraint::Plan::new(g, table, None, start, "test".into());
+        let mut p = Qwen3GenParams {
+            grammar: Some(std::sync::Arc::new(plan)),
+            temperature,
+            seed: 5,
+            ..Default::default()
+        };
+        p.penalties.vocab = (HP_END + 1) as u64;
+        p
+    }
+
+    /// The scripted target: the logits row at sequence index `pos` (it depends on the index
+    /// only, as the target's would on an agreed prefix). Its argmax is `want[pos]` (a byte the
+    /// grammar may refuse); every byte has a distinct lower score, so a mask leaves one best.
+    fn hp_row(want: &[i32], pos: u64) -> Vec<u16> {
+        let top = want.get(pos as usize).copied().unwrap_or(HP_END);
+        (0..=HP_END)
+            .map(|t| {
+                // (the end token is every row's second choice: a refused top ends the reply
+                // where the grammar lets it end)
+                let v = if t == top {
+                    12.0
+                } else if t == HP_END {
+                    11.0
+                } else {
+                    (t % 37) as f32 * 0.25 - (t / 37) as f32
+                };
+                crate::fp8::f32_to_bf16_rne(v)
+            })
+            .collect()
+    }
+
+    /// The `K = 0` stream of a host-picked request: one row at a time, each picked by the shared
+    /// per-position pick, until the end token or `n` tokens.
+    fn hp_k0(params: &Qwen3GenParams, want: &[i32], start: u64, n: usize) -> Vec<i32> {
+        let mut r = super::super::direct::Readout::new(params, start as usize, (HP_END + 1) as u64);
+        let mut rep = Qwen3GenReport::default();
+        let mut out = Vec::new();
+        for i in 0..n as u64 {
+            let mut row = hp_row(want, start + i);
+            let tok = r.pick(&mut rep, i as usize, (start + i) as u32, 0, &mut row).unwrap().token;
+            out.push(tok);
+            if tok == HP_END {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The speculative stream of the same request: chain steps whose drafts are the target's
+    /// unmasked argmax continuation (what a drafter that never sees the mask proposes), the
+    /// card's accept on the unmasked argmax, and the host's picks and fix on top. Returns the
+    /// tokens, the rows picked, and the steps the host corrected.
+    fn hp_spec(params: &Qwen3GenParams, want: &[i32], start: u64, n: usize, k: usize) -> (Vec<i32>, usize, usize) {
+        let mut r = super::super::direct::Readout::new(params, start as usize, (HP_END + 1) as u64);
+        let mut rep = Qwen3GenReport::default();
+        // the first token: the prefill's row, picked by the K = 0 rule
+        let mut row = hp_row(want, start);
+        let first = r.pick(&mut rep, 0, start as u32, 0, &mut row).unwrap().token;
+        let mut out = vec![first];
+        let (mut picked, mut fixed) = (1, 0);
+        // `cursor`: sequence index of the step's row 0 (the last token emitted)
+        let mut cursor = start;
+        while out.len() < n && *out.last().unwrap() != HP_END {
+            let mut ids = vec![*out.last().unwrap()];
+            for j in 1..=k as u64 {
+                ids.push(want.get((cursor + j) as usize).copied().unwrap_or(HP_END));
+            }
+            let card = chain_emit::<()>(&ids, |i| {
+                Ok(want.get((cursor + i as u64 + 1) as usize).copied().unwrap_or(HP_END))
+            })
+            .unwrap();
+            let room = (n - out.len()).min(ids.len());
+            let index0 = out.len();
+            let host = host_chain_emit(&ids[..room], |t| t == HP_END, |i| {
+                picked += 1;
+                let pos = cursor + i as u64 + 1;
+                let mut row = hp_row(want, pos);
+                Ok(r.pick(&mut rep, index0 + i, pos as u32, 0, &mut row)?.token)
+            })
+            .unwrap();
+            if let Some((a, next, anchor)) = host_fix(&card, &host, cursor, ids.len() as u64).unwrap() {
+                fixed += 1;
+                assert_eq!((a, next, anchor), (host.len() as u64 - 1, cursor + host.len() as u64, *host.last().unwrap()));
+            }
+            cursor += host.len() as u64;
+            out.extend_from_slice(&host);
+        }
+        (out, picked, fixed)
+    }
+
+    /// [host picks] A grammar that refuses the drafts in the middle of a step: the host's picks
+    /// stop the step at the first refused draft, the next step resumes from the host's token,
+    /// and the stream equals the `K = 0` stream of the same request, greedy and sampled.
+    #[test]
+    fn host_picks_keep_the_k0_stream_when_the_grammar_refuses_a_draft() {
+        // the target wants `"abXd"` then text; the grammar admits only `"ab` + c or d + `"`
+        let mut want = vec![b' ' as i32; 10];
+        for (i, b) in b"\"abXd\"zz".iter().enumerate() {
+            want[i] = *b as i32;
+        }
+        for temperature in [0.0, 0.7] {
+            let params = hp_params(r#"{"enum":["abc","abd"]}"#, temperature);
+            let k0 = hp_k0(&params, &want, 0, 16);
+            assert_eq!(*k0.last().unwrap(), HP_END, "{k0:?}");
+            for k in [1, 3, 7] {
+                let (spec, picked, fixed) = hp_spec(&params, &want, 0, 16, k);
+                assert_eq!(spec, k0, "T={temperature} k={k}");
+                // a row is picked once per emitted token: never one past a miss
+                assert_eq!(picked, spec.len(), "T={temperature} k={k}");
+                assert!(fixed > 0, "the card's unmasked accept differs somewhere");
+            }
+        }
+        // greedy: `X` is refused, its best admitted byte is the grammar's `c` or `d`
+        let k0 = hp_k0(&hp_params(r#"{"enum":["abc","abd"]}"#, 0.0), &want, 0, 16);
+        assert_eq!(&k0[..3], &[b'"' as i32, b'a' as i32, b'b' as i32]);
+        assert!([b'c' as i32, b'd' as i32].contains(&k0[3]));
+    }
+
+    /// [host picks] A grammar that ends inside a step: the end token is the step's last token,
+    /// no row after it is read even when the drafts go on (or are end tokens too), and the
+    /// budget limits the rows read as the `K = 0` loop's would.
+    #[test]
+    fn host_picks_end_inside_a_step_and_read_no_row_past_it() {
+        let mut want = vec![b'7' as i32; 12];
+        want[0] = b'4' as i32;
+        let params = hp_params(r#"{"type":"integer","maximum":99,"minimum":10}"#, 0.0);
+        let k0 = hp_k0(&params, &want, 0, 16);
+        let (spec, picked, _) = hp_spec(&params, &want, 0, 16, 7);
+        assert_eq!(spec, k0);
+        assert_eq!(*spec.last().unwrap(), HP_END, "{spec:?}");
+        assert_eq!(picked, spec.len());
+        // drafts that are end tokens after the end: the pick stops at the first
+        let mut calls = 0;
+        let toks = host_chain_emit(&[5, HP_END, HP_END, HP_END], |t| t == HP_END, |i| {
+            calls += 1;
+            Ok([HP_END, HP_END, HP_END, HP_END][i])
+        })
+        .unwrap();
+        assert_eq!((toks, calls), (vec![HP_END], 1));
+        // a budget of 2 tokens: two rows read, whatever the drafts
+        let (spec2, picked2, _) = hp_spec(&params, &want, 0, 2, 7);
+        assert_eq!(spec2, k0[..2].to_vec());
+        assert_eq!(picked2, 2);
+    }
+
+    /// [host picks] The fix of the next step's inputs: none when the card's accept agrees, a
+    /// resume row inside the step otherwise, and the history span the host's tokens take.
+    #[test]
+    fn a_host_fix_resumes_inside_the_step() {
+        assert_eq!(host_fix(&[4, 5, 6], &[4, 5, 6], 10, 4).unwrap(), None);
+        assert_eq!(host_fix(&[4, 5, 6], &[4, 9], 10, 4).unwrap(), Some((1, 12, 9)));
+        // the host may keep more rows than the card's argmax did
+        assert_eq!(host_fix(&[4], &[3, 5, 6], 10, 4).unwrap(), Some((2, 13, 6)));
+        assert!(host_fix(&[4], &[1, 2, 3, 4, 5], 10, 4).is_err());
+        assert!(host_fix(&[4], &[], 10, 4).is_err());
+        assert_eq!(host_hist_span(10, 3).unwrap(), (44, 56));
+        assert!(host_hist_span(u64::MAX, 1).is_err());
     }
 
     #[test]
