@@ -660,6 +660,10 @@ Serve options:
                         --card-fair-pause seconds is enough to yield (default 600; 0 =
                         off)
   --card-fair-pause <secs> See --card-fair-wait (default 10)
+  --card-fair-max-wait <secs> Once the oldest waiting job has waited this long, no
+                        request starts until the card has gone back: it goes as soon
+                        as the running ones end, whatever the pause, and the chats
+                        that wait queue again behind that job (default 0 = off)
   --card-telemetry <src> Card power, temperature and utilization in the readout,
                         sampled every 2 s off the request path (default off). src:
                         hlml or hlml:<library> (the vendor management library,

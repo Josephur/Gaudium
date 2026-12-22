@@ -674,12 +674,14 @@ impl AppState {
             return None;
         }
         let embed_sessions = self.embeds.sessions();
-        let (admitted, hold, idle_s, lifecycle_state) = {
+        let (running, queued, hold, idle_s, lifecycle_state) = {
             let s = self.slot.lock().unwrap();
             let own = u64::from(batch.is_some());
             (
-                // admitted requests that wait for their turn run next: busy, too
-                s.active_requests.saturating_sub(own) + s.waiting.iter().sum::<u64>() + embed_sessions,
+                s.active_requests.saturating_sub(own) + embed_sessions,
+                // admitted requests that wait for their turn run next: busy, too (until the
+                // max wait is due)
+                s.waiting.iter().sum::<u64>(),
                 s.hold,
                 batch.unwrap_or(s.last_activity).elapsed().as_secs(),
                 s.lifecycle.as_card_state(),
@@ -687,13 +689,14 @@ impl AppState {
         };
         match &self.card {
             // a member of the queue: the verified idle rules over what the queue shows
-            Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+            Some(cq) => cq.idle_verdict(running, queued, hold, idle_s),
             None => {
                 // outside the card queue the server cannot see who waits: release after the
                 // idle time
                 let limits = IdleLimits::release_only(self.cfg.idle_park_secs);
                 let facts = IdleFacts {
-                    active: admitted,
+                    active: running,
+                    queued,
                     hold,
                     idle_s,
                     ..IdleFacts::default()
@@ -702,6 +705,13 @@ impl AppState {
                     .then(|| "idle auto-release (will reload on next chat)".to_string())
             }
         }
+    }
+
+    /// The card queue's oldest job has waited `--card-fair-max-wait`: no request starts until
+    /// the card has gone back between two requests.
+    fn max_wait_due(&self) -> bool {
+        let hold = self.slot.lock().unwrap().hold;
+        self.card.as_ref().is_some_and(|cq| cq.max_wait_due(hold))
     }
 
     /// An interactive request waits for its turn.
@@ -3564,6 +3574,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     break;
                 }
                 thread::sleep(every);
+                // past the max wait no request starts (those that wait keep their turn), so the
+                // card goes back once the running ones end, however close the chats come
+                st.turns.set_gate(st.max_wait_due());
                 let verdict = || st.idle_verdict(None);
                 if verdict().is_some() {
                     // asked again once no other card operation runs: a load that came first is not
@@ -4971,6 +4984,9 @@ impl Default for TurnQueue {
 #[derive(Default)]
 struct TurnState {
     busy: bool,
+    /// The card is to go back between two requests (`--card-fair-max-wait`): no turn starts and
+    /// no lane session admits more.
+    gate: bool,
     next_id: u64,
     waiting: Vec<TurnWaiter>,
 }
@@ -5122,6 +5138,18 @@ impl TurnQueue {
         .expect("a waiter that never gives up gets its turn")
     }
 
+    /// Closes (`true`) or opens the gate that stops every turn from starting while the card is to
+    /// go back between two requests.
+    // TODO(rusty-bends-overhaul): while the gate is closed no waiter is granted a turn and blocks()
+    // is true; opening it grants the next turn by the unchanged turn rules.
+    fn set_gate(&self, closed: bool) {
+        let mut st = self.mu.lock().unwrap();
+        if std::mem::replace(&mut st.gate, closed) && !closed {
+            drop(st);
+            self.cv.notify_all();
+        }
+    }
+
     /// Wakes every waiter, so one whose request was cancelled leaves the queue now.
     fn wake(&self) {
         self.cv.notify_all();
@@ -5158,7 +5186,7 @@ impl TurnQueue {
             }
             let now = Instant::now();
             let res = resident();
-            if !st.busy {
+            if !st.busy && !st.gate {
                 if let Some(pos) = next_turn_with_hold(&st.waiting, res, now, limits()) {
                     if st.waiting[pos].id == id {
                         // the waiters it takes the card before, that arrived first, were passed
@@ -5205,6 +5233,9 @@ impl TurnQueue {
     /// first: a lane session that queued again stands among them in arrival order.
     fn blocks(&self, since: Instant, lim: TurnLimits) -> bool {
         let st = self.mu.lock().unwrap();
+        if st.gate {
+            return true;
+        }
         let now = Instant::now();
         st.waiting.iter().any(|w| {
             crate::core::lanes::admission_blocked(
@@ -9417,6 +9448,30 @@ mod tests {
         }
         assert!(q.blocks(t0 + Duration::from_millis(9), lim), "a due waiter second in line blocks");
         assert!(!q.blocks(t0 + Duration::from_millis(5), lim), "not a request as old as it");
+    }
+
+    // #263: past the max wait no turn starts and no lane session admits more, until the gate opens
+    #[test]
+    fn a_closed_gate_starts_no_turn_until_it_opens() {
+        let q = std::sync::Arc::new(TurnQueue::default());
+        let lim = TurnLimits::default();
+        q.set_gate(true);
+        assert!(q.blocks(Instant::now(), lim), "a lane session admits nothing more");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q2 = std::sync::Arc::clone(&q);
+        let h = std::thread::spawn(move || {
+            let turn = q2.acquire(0, || Some(0), || lim);
+            tx.send(()).unwrap();
+            drop(turn);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the card is free, yet the waiter waits behind the gate"
+        );
+        q.set_gate(false);
+        rx.recv_timeout(Duration::from_secs(5)).expect("the open gate grants the turn");
+        h.join().unwrap();
+        assert!(!q.blocks(Instant::now(), lim));
     }
 
     #[test]
