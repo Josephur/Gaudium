@@ -810,6 +810,31 @@ fn malformed_device_parameters_cannot_choose_a_token() {
 }
 
 #[test]
+fn signed_zero_cutoff_crossing_the_shortlist_needs_the_full_row() {
+    let mut logits = vec![f32_to_bf16_rne(-10.); 2048];
+    logits[0] = f32_to_bf16_rne(1.);
+    logits[1..4].fill(0);
+    logits[1024..1124].fill(0x8000);
+    let row = extract_shortlist_cpu(&logits, 4);
+    assert_eq!(row.tail_max_bits, 0x8000);
+    for top_p in [0., 0.99999994, 1.] {
+        let dev = SampleParams {
+            temperature: 0.7,
+            top_k: 4,
+            top_p,
+            min_p: 0.,
+            seed: 42,
+            ..SampleParams::default()
+        }
+        .to_dev(logits.len() as u64);
+        assert_eq!(
+            sample_shortlist(&row, logits.len(), &dev, 0),
+            ShortlistOutcome::Fallback(FallbackReason::TiedOrTruncatedSupport)
+        );
+    }
+}
+
+#[test]
 fn signed_zero_maximum_is_safe_in_both_id_orders_and_across_blocks() {
     for (a, b) in [(0, 1), (1, 0), (0, 1500), (1500, 0)] {
         let mut logits = vec![f32_to_bf16_rne(-10.); 2048];
