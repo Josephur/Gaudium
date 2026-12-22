@@ -442,7 +442,7 @@ impl Resident {
             if last {
                 seq.push(&pr.readout);
             }
-            session.run_sequence(&seq)?;
+            crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 tile")?;
             progress((p0 as usize + rows.len()) as u64);
         }
         self.put_words(self.layout.sel, &[0])?;
@@ -468,7 +468,7 @@ impl Resident {
                 seq.push(&pr.step_merge[nch - 1]);
             }
         }
-        session.run_sequence(&seq)?;
+        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
         Ok(())
     }
 
