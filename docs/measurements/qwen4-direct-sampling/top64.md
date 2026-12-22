@@ -1,6 +1,61 @@
 # Exact sampled verification with 64 candidates
 
-These results describe a separate worker experiment. The integrated 0.0.3 worker uses its original full-row protocol.
+The served Qwen4 Direct worker uses this path for sampled K=0 and DFlash2
+requests ([served result](#served-worker)). The paired card screen further
+down is the separate worker experiment that first measured it.
+
+## Served worker
+
+One Gaudi 2, one HTTP request at a time, native BF16 target, head and KV,
+FP32 recurrent state, 4,096 positions, one lane, the token plan and the same
+DFlash2 checkpoint. The same build served three fresh server loads in turn:
+with both shortlist kernels, without them (every host-sampled row read in
+full), and with them again. Each load ran the paired sampled screen: 25 timed
+settings twice, boundary, penalty and grammar controls, and a cancelled
+request followed by a recovery request. Each pair ran K=0 and DFlash2 with
+the same seed.
+
+All 122 requests returned the same IDs, text and stop reason on all three
+loads, and DFlash2 matched K=0 in every pair. Step counts and acceptance were
+identical (1,798 of 3,504 drafts in 1,368 steps).
+
+| Load | Target | Decode tokens/s | ms/step | Median TTFT (ms) | Prefill tokens/s | Client tokens/s |
+|---|---|---:|---:|---:|---:|---:|
+| Shortlist | DFlash2 | 200.35 | 11.551 | 49.69 | 875 | 151.24 |
+| Full rows | DFlash2 | 169.76 | 13.633 | 49.81 | 874 | 130.68 |
+| Shortlist again | DFlash2 | 207.78 | 11.139 | 49.51 | 876 | 155.76 |
+| Shortlist | K=0 | 135.68 | 7.370 | 48.39 | 898 | 122.41 |
+| Full rows | K=0 | 128.32 | 7.793 | 48.39 | 894 | 113.81 |
+| Shortlist again | K=0 | 137.31 | 7.283 | 48.24 | 898 | 124.63 |
+
+Decode rates sum work and time over the 50 timed pairs. TTFT, prefill and
+client rates are medians. On the 40 eligible timed pairs (top-k 5, 32 or 40),
+the median paired DFlash2 decode ratio was 1.132 against full rows for both
+shortlist loads; K=0 gained 3.3% and 3.9%. The 10 ineligible timed pairs
+(top-k 0) moved by under 0.6%.
+
+The final `timings` of each reply count the rows: `shortlist_rows` were drawn
+from the 64 candidates, `full_rows` were read in full. On each shortlist load
+the 88 eligible requests drew 5,224 rows from the shortlist and read 40 in
+full after an ambiguous draw. The 34 ineligible requests (top-k 0 or above
+64, penalties, grammar) read all their 1,876 rows in full. Without the
+kernels, all 7,140 rows were read in full. The plan held 79.43 GiB of HBM
+including 0.15 MiB of shortlist scratch. Peak host RSS was 2.27 GB with the
+shortlist and 2.25 GB without it. Physical HBM traffic and engine activity
+were not sampled.
+
+The alias without a drafter runs the standalone K=0 worker, which uses the
+same exchange with a one-row shortlist. Two fresh loads of that alias, with
+and without the kernels, served the same 35 sampled cases twice each. All 70
+replies had the same IDs. With the kernels, 2,704 rows came from the
+shortlist and 1,156 rows of ineligible requests were read in full; the
+eligible requests needed no full-row fallback. On the 40 eligible timed
+requests, the median paired decode ratio was 1.032; on the 10 ineligible
+ones it was 0.986, the spread between two loads. Summed timed decode went
+from 149.72 to 153.53 tokens/s. The plan held 65.61 GiB of HBM including
+0.02 MiB of shortlist scratch.
+
+## What is read
 
 Qwen4-35B-A3B Direct reads 496,640 bytes for one BF16 vocabulary row.
 The two-stage TPC path reads 768 bytes for the 64 candidates and their
@@ -32,7 +87,7 @@ full vocabulary. The two kernel objects are authenticated as a pair.
 An old kernel directory missing both objects continues to serve full
 rows. A partial or modified pair fails authentication.
 
-## Paired card screen
+## Paired card screen (separate worker)
 
 One Gaudi 2, one HTTP request at a time, native BF16 target, head and
 KV, FP32 recurrent state, 4,096 allocated positions and the same DFlash2

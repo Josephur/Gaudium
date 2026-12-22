@@ -519,7 +519,12 @@ impl Remote {
             let extra_eos_ids = w.recv_ids(VOCAB)?;
             let cache_prompt = w.flag()?;
             let rows = w.flag()?;
+            let shortlist = w.flag()?;
+            if shortlist && (!rows || kind != Kind::DFlash2) {
+                return Err(bad("unsupported Direct shortlist request"));
+            }
             self.rows.store(rows, Ordering::Release);
+            self.shortlist.store(shortlist, Ordering::Release);
             let mut sampler = GenParams::default();
             if w.flag()? {
                 let mut float = || -> io::Result<f32> {
@@ -711,6 +716,9 @@ impl Client {
             .as_ref()
             .map_or_else(|| q4_needs_row(p), ds::Readout::needs_logits)
             && !sampled;
+        let shortlist_ok = self.kind == Kind::DFlash2
+            && rows
+            && super::super::shortlist::eligible(p, VOCAB as u64);
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -732,6 +740,7 @@ impl Client {
         w.ids(&p.extra_eos_ids)?;
         w.tag(p.cache_prompt as u8)?;
         w.tag(rows as u8)?;
+        w.tag(shortlist_ok as u8)?;
         w.tag(sampled as u8)?;
         if sampled {
             for x in [p.temperature, p.top_p, p.min_p] {
@@ -755,6 +764,7 @@ impl Client {
         w.respond((control() == CANCEL) as u8)?;
         let mut rejected = None;
         let mut picked = VecDeque::new();
+        let mut pending_row = None;
         let mut step = 0;
         let mut total_drafted = 0;
         let mut preview_width = None;
@@ -764,7 +774,7 @@ impl Client {
         let mut progress = None;
         loop {
             let pos = r.generated_tokens.len();
-            match w.code()? {
+            match w.response(pending_row)? {
                 OBSERVATION => w.observation()?,
                 fusion::REFINE
                     if !self.seed
@@ -888,6 +898,7 @@ impl Client {
                         && pos < limit
                         && preview_width.is_none()
                         && picked.is_empty()
+                        && pending_row.is_none()
                         && pin != 0 =>
                 {
                     let tap = p
@@ -908,8 +919,24 @@ impl Client {
                     tap.preview_inputs(&inputs, (limit - pos) as u64);
                     preview_width = Some(k);
                 }
+                SHORTLIST
+                    if shortlist_ok
+                        && rejected.is_none()
+                        && pending_row.is_none()
+                        && picked.len() < MAX_WIDTH =>
+                {
+                    let i = pos + picked.len();
+                    if i >= limit {
+                        return Err(bad("Direct host pick beyond budget"));
+                    }
+                    match w.compact_reply(p, prompt.len(), i, &mut r)? {
+                        CompactReply::Token(id) => picked.push_back((id, None)),
+                        CompactReply::NeedRow(id) => pending_row = Some(id),
+                        CompactReply::Rejected(reason) => rejected = Some(reason),
+                    }
+                }
                 ROW if rows && rejected.is_none() && picked.len() < MAX_WIDTH => {
-                    let greedy = w.id()?;
+                    let greedy = w.row_prediction(&mut pending_row, &mut r)?;
                     let mut row = w.recv_row()?;
                     let i = pos + picked.len();
                     if i >= limit {
@@ -962,7 +989,7 @@ impl Client {
                         }
                     }
                 }
-                BLOCK if rejected.is_none() => {
+                BLOCK if rejected.is_none() && pending_row.is_none() => {
                     let drafted = w.recv()?;
                     let ids = w.recv_ids(MAX_WIDTH)?;
                     let emitted = ids.len() as u64;
@@ -1068,7 +1095,7 @@ impl Client {
                     }
                     w.respond(control())?;
                 }
-                DONE if rejected.is_none() && picked.is_empty() => {
+                DONE if rejected.is_none() && picked.is_empty() && pending_row.is_none() => {
                     self.last = recv_report(w, &mut r, step)?;
                     if self.kind == Kind::DFlash2
                         && pin == 0
@@ -1263,6 +1290,7 @@ mod tests {
             assert!(w.recv_ids(VOCAB).unwrap().is_empty());
             assert!(w.flag().unwrap()); // allow prefix reuse
             assert!(!w.flag().unwrap()); // no host picks
+            assert!(!w.flag().unwrap()); // no shortlist
             assert!(!w.flag().unwrap()); // greedy, no sampler parameters
             assert!(w.flag().unwrap()); // previews
             assert!(!w.flag().unwrap()); // no taps
@@ -1390,8 +1418,8 @@ mod tests {
                 w.recv()?;
                 w.flag()?;
                 w.recv_ids(VOCAB)?;
-                for _ in 0..5 {
-                    w.flag()?; // cache, rows, sampler, previews, taps
+                for _ in 0..6 {
+                    w.flag()?; // cache, rows, shortlist, sampler, previews, taps
                 }
                 assert_eq!((w.recv()?, w.recv()?), (0, u64::MAX));
                 assert_eq!(w.recv()?, 0);
@@ -1578,6 +1606,7 @@ mod tests {
             assert!(w.recv_ids(VOCAB)?.is_empty());
             assert!(w.flag()?);
             assert_eq!(w.flag()?, sampled);
+            assert!(!w.flag()?); // no shortlist
             assert!(!w.flag()?);
             assert_eq!(w.flag()?, hot); // previews only with a verified chain
             assert!(!w.flag()?);
@@ -1821,5 +1850,203 @@ mod tests {
         assert_eq!((r.launches, r.drafted, r.draft_accepted), (2, 0, 0));
         let (result, state, _) = seed_round_trip(Fault::Unsolicited, false);
         assert!(result.is_err() && state != State::Idle);
+    }
+
+    #[test]
+    fn dflash2_worker_shortlist_and_need_row_fallback_match_full_row_sampling() {
+        use crate::engine::qwen4::direct::shortlist::{extract_shortlist_cpu, SHORTLIST_CH};
+        use crate::sampler::{sample_row, SampleParams};
+
+        let make_row = |tied: bool| {
+            let mut row = vec![0xC1A0u16; VOCAB]; // -20.0 lies beyond the sampling window
+            if tied {
+                for k in 0..80 {
+                    row[k * 2000 + 5] = 0x4060; // 3.5 -> 80-way tie spills past 64
+                }
+            } else {
+                row[11] = 0x4080; // 4.0
+                row[22] = 0x4060; // 3.5
+                row[33] = 0x4040; // 3.0
+            }
+            row
+        };
+
+        let p = GenParams {
+            max_new: 4,
+            temperature: 0.75,
+            top_k: 32,
+            top_p: 0.93,
+            seed: 9001,
+            spec_k: Some(3),
+            ..Default::default()
+        };
+        let dev = SampleParams {
+            temperature: p.temperature,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            min_p: p.min_p,
+            seed: p.seed,
+            ..SampleParams::default()
+        }
+        .to_dev(VOCAB as u64);
+
+        let rows_data = [
+            make_row(false), // pos 0 (prompt anchor): SHORTLIST exact
+            make_row(false), // pos 1 (block row 0): SHORTLIST exact
+            make_row(true),  // pos 2 (block row 1): SHORTLIST -> NEED_ROW -> ROW fallback
+            make_row(false), // pos 3 (block row 2): SHORTLIST exact
+        ];
+        let expected: Vec<i32> = (0..4)
+            .map(|i| sample_row(&rows_data[i], &dev, 0, i as u32, true).token as i32)
+            .collect();
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let rows_clone = rows_data.clone();
+        let peer = std::thread::spawn(move || {
+            let mut w = Link::new(b).unwrap();
+            assert_eq!(w.code().unwrap(), GENERATE);
+            assert_eq!(w.recv_ids(MAX_CTX).unwrap(), [7]);
+            assert_eq!(w.recv().unwrap(), 4);
+            let _ = w.flag().unwrap(); // stop_on_eos
+            assert!(w.recv_ids(VOCAB).unwrap().is_empty());
+            let _ = w.flag().unwrap(); // cache_prompt
+            assert!(w.flag().unwrap()); // rows = true
+            assert!(w.flag().unwrap()); // shortlist_ok = true
+            assert!(!w.flag().unwrap()); // sampled (DSpine on-card) = false
+            assert!(!w.flag().unwrap()); // previews = false
+            assert!(!w.flag().unwrap()); // insight = false
+            assert_eq!(w.recv().unwrap(), 0); // base
+            assert_eq!(w.recv().unwrap(), 3); // pin K=3
+            assert_eq!(w.recv().unwrap(), 0); // images = 0
+            assert!(!w.flag().unwrap()); // cancelled = false
+
+            // Prefill anchor (pos 0): SHORTLIST -> TOKEN
+            let sl0 = extract_shortlist_cpu(&rows_clone[0], SHORTLIST_CH);
+            w.shortlist(11, &sl0).unwrap();
+            assert_eq!(w.code().unwrap(), TOKEN);
+            let t0 = w.id().unwrap();
+            w.tag(BLOCK).unwrap();
+            w.send(0).unwrap();
+            w.ids(&[t0]).unwrap();
+            w.respond(END).unwrap();
+            assert!(!w.cancelled().unwrap());
+
+            // Verify block (K=3 -> 3 committed tokens):
+            // row 0: SHORTLIST -> TOKEN
+            let sl1 = extract_shortlist_cpu(&rows_clone[1], SHORTLIST_CH);
+            w.shortlist(11, &sl1).unwrap();
+            assert_eq!(w.code().unwrap(), TOKEN);
+            let t1 = w.id().unwrap();
+
+            // row 1: 80-way tie SHORTLIST -> NEED_ROW -> full ROW -> TOKEN
+            let sl2 = extract_shortlist_cpu(&rows_clone[2], SHORTLIST_CH);
+            w.shortlist(5, &sl2).unwrap();
+            assert_eq!(w.code().unwrap(), NEED_ROW);
+            w.row(5, &rows_clone[2]).unwrap();
+            assert_eq!(w.code().unwrap(), TOKEN);
+            let t2 = w.id().unwrap();
+
+            // row 2: SHORTLIST -> TOKEN
+            let sl3 = extract_shortlist_cpu(&rows_clone[3], SHORTLIST_CH);
+            w.shortlist(11, &sl3).unwrap();
+            assert_eq!(w.code().unwrap(), TOKEN);
+            let t3 = w.id().unwrap();
+
+            let committed = vec![t1, t2, t3];
+            w.tag(BLOCK).unwrap();
+            w.send(3).unwrap();
+            w.ids(&committed).unwrap();
+            w.respond(END).unwrap();
+            assert!(!w.cancelled().unwrap());
+
+            let report = GenReport {
+                method: "dflash2 K=3 BF16 Direct-SCAL sampled".into(),
+                prompt_tokens: 1,
+                generated_tokens: vec![t0, t1, t2, t3],
+                launches: 1,
+                drafted: 3,
+                draft_accepted: 2,
+                ..Default::default()
+            };
+            send_report(&mut w, &report, None).unwrap();
+        });
+
+        let live = LiveReporter::in_memory("test", "0", "df");
+        let mut client = seed_client();
+        (client.kind, client.seed, client.widths) = (Kind::DFlash2, false, vec![1, 3, 7]);
+        let mut state = State::Idle;
+        let mut streamed = Vec::new();
+        let r = client
+            .generate(
+                &mut state,
+                &mut Link::new(a).unwrap(),
+                &live,
+                &[7],
+                &p,
+                None,
+                &mut |id| streamed.push(id),
+            )
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(r.generated_tokens, expected);
+        assert_eq!(streamed, expected);
+        // three rows drawn from the shortlist, the tie read in full
+        assert_eq!((r.shortlist_rows, r.full_rows), (3, 1));
+        assert!(state == State::Idle);
+    }
+
+    #[test]
+    fn dflash2_worker_rejects_unsolicited_shortlist_on_ineligible_request() {
+        use crate::engine::qwen4::direct::shortlist::{extract_shortlist_cpu, SHORTLIST_CH};
+
+        let p = GenParams {
+            max_new: 1,
+            temperature: 0.75,
+            top_k: 0, // ineligible for shortlist!
+            top_p: 0.93,
+            seed: 1,
+            spec_k: Some(3),
+            ..Default::default()
+        };
+        let (a, b) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut w = Link::new(b).unwrap();
+            assert_eq!(w.code().unwrap(), GENERATE);
+            let _ = w.recv_ids(MAX_CTX).unwrap();
+            let _ = w.recv().unwrap();
+            let _ = w.flag().unwrap();
+            let _ = w.recv_ids(VOCAB).unwrap();
+            let _ = w.flag().unwrap();
+            assert!(w.flag().unwrap()); // rows = true
+            assert!(!w.flag().unwrap()); // shortlist_ok = false!
+            let _ = w.flag().unwrap();
+            let _ = w.flag().unwrap();
+            let _ = w.flag().unwrap();
+            let _ = w.recv().unwrap();
+            let _ = w.recv().unwrap();
+            let _ = w.recv().unwrap();
+            let _ = w.flag().unwrap();
+
+            // Send unsolicited SHORTLIST anyway -> parent MUST fail closed.
+            let sl = extract_shortlist_cpu(&vec![0x3F80u16; VOCAB], SHORTLIST_CH);
+            let _ = w.shortlist(0, &sl);
+        });
+        let live = LiveReporter::in_memory("test", "0", "df");
+        let mut client = seed_client();
+        (client.kind, client.seed, client.widths) = (Kind::DFlash2, false, vec![1, 3, 7]);
+        let mut state = State::Idle;
+        let err = client
+            .generate(
+                &mut state,
+                &mut Link::new(a).unwrap(),
+                &live,
+                &[7],
+                &p,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        peer.join().unwrap();
+        assert!(err.contains("unexpected Direct block worker response"), "{err}");
     }
 }

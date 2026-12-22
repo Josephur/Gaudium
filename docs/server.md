@@ -211,6 +211,7 @@ Cumulative, in every streamed chunk and the final body:
 | `prompt_ms`, `prompt_per_second` | the engine's prefill time (its own clock, to the first token) |
 | `predicted_n`, `predicted_ms`, `predicted_per_second` | tokens generated so far (the first included), first token to the newest launch |
 | `launches`, `draft_n`, `draft_n_accepted` | decode launches, drafted and accepted tokens (absent for an engine without a launch feed) |
+| `shortlist_rows`, `full_rows` | Qwen4 Direct, final timings only: rows the host sampled from the card's top-64 shortlist, and rows it read in full because the request or the row is outside what the shortlist decides exactly (absent when the host sampled no row) |
 
 ### 7.2 `gaudium`
 

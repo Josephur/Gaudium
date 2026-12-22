@@ -258,6 +258,7 @@ struct Session<'s, 'p> {
     buf: Buffers,
     ple: &'s HostPle,
     pairs: Vec<Pair<'p>>,
+    shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
     prefill_commit: bool,
 }
@@ -340,6 +341,9 @@ impl Session<'_, '_> {
         }
         for p in &self.pairs {
             p.verify(self.s)?;
+        }
+        if let Some(sl) = &self.shortlist {
+            sl.verify(self.s)?;
         }
         Ok(())
     }
@@ -509,6 +513,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     plans: Vec<RowsPlan>,
     libraries: Vec<Library>,
     draft: Option<speculate::Plans>,
+    shortlist: Option<super::super::shortlist::Objects>,
     scratch: u64,
     prefill_commit: bool,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
@@ -544,6 +549,8 @@ impl Setup {
             .iter()
             .map(|p| proof(p, pins, prefill_commit))
             .collect::<Result<Vec<_>>>()?;
+        let shortlist = super::super::shortlist::Objects::load_if_present(pins)?;
+        let shortlist_bytes = super::super::shortlist::reserved_bytes(8);
         let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
         let [weights, state, temp] = draft.as_ref().map_or([0; 3], speculate::Plans::memory);
         let scratch = plans
@@ -553,7 +560,7 @@ impl Setup {
             .ok_or("missing target widths")?;
         let ids = line_bytes(super::super::planner::RING);
         // TODO(rusty-bends-overhaul): reserved model, largest target step,
-        // draft and zero storage cover each allocation once, including page rounding.
+        // draft, shortlist and zero storage cover each allocation once, including page rounding.
         let nic = taps.map_or(0, DirectPlan::hbm_bytes);
         let projection = if taps.is_some_and(DirectPlan::observes) {
             taps::check_object(pins)?;
@@ -566,6 +573,7 @@ impl Setup {
             projection,
             layout.bytes(),
             scratch,
+            shortlist_bytes,
             weights,
             state,
             temp,
@@ -592,6 +600,7 @@ impl Setup {
             (CatScratch, "target", "step I/O", layout.step_io),
             (CatScratch, "target", "reusable activations", scratch),
             (CatScratch, "target", "token and route staging", ids),
+            (CatScratch, "shortlist", "Direct logit shortlist", shortlist_bytes),
             (CatWeights, "DFlash2", "weights and vocabulary", weights),
             (CatCheckpoints, "DFlash2", "context and block state", state),
             (CatScratch, "DFlash2", "activations and residual taps", temp),
@@ -626,6 +635,7 @@ impl Setup {
             plans,
             libraries,
             draft,
+            shortlist,
             scratch,
             prefill_commit,
             config,
@@ -672,6 +682,32 @@ impl Setup {
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
+        let shortlist = match &self.shortlist {
+            Some(objs) => {
+                let mut logits_by_width =
+                    Vec::with_capacity(super::super::shortlist::SHORTLIST_WIDTHS.len());
+                for t in super::super::shortlist::SHORTLIST_WIDTHS {
+                    let pair = pairs
+                        .iter()
+                        .find(|p| p.plan.rows == t)
+                        .ok_or("missing shortlist target width")?;
+                    let logits = pair.bindings.tensor("logits", false)?;
+                    if logits != pair.bindings.tensor("logits", true)? {
+                        return Err("parity-dependent DFlash2 logits span".into());
+                    }
+                    logits_by_width.push((t, logits));
+                }
+                Some(super::super::shortlist::DeviceShortlist::prepare(
+                    s,
+                    lease,
+                    objs,
+                    &logits_by_width,
+                    8,
+                    super::super::shortlist::PrepareMode::TiledMixedPipeline,
+                )?)
+            }
+            None => None,
+        };
         let mut session = Session {
             live,
             s,
@@ -679,6 +715,7 @@ impl Setup {
             buf,
             ple,
             pairs,
+            shortlist,
             counters: None,
             prefill_commit: self.prefill_commit,
         };

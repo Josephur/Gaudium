@@ -38,10 +38,10 @@ use std::{
     time::Instant,
 };
 
-pub(crate) use owner::Remote;
+pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER9");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERA");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -436,6 +436,7 @@ impl Worker {
         let reply = || if cancelled() { CANCEL } else { CONTINUE };
         let sampled = p.temperature > 0. || p.host_picked();
         let needs_row = sampled || p.logprobs.is_some() || p.force_tokens.is_some();
+        let shortlist_ok = needs_row && super::shortlist::eligible(p, VOCAB as u64);
         let mut picker = Picker::begin(p, prompt.len());
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let w = &mut self.link;
@@ -446,6 +447,7 @@ impl Worker {
         w.tag(p.stop_on_eos as u8)?;
         w.ids(&p.extra_eos_ids)?;
         w.tag(needs_row as u8)?;
+        w.tag(shortlist_ok as u8)?;
         w.tag(p.sample_check as u8)?;
         w.tag(p.insight.is_some() as u8)?;
         w.send(base)?;
@@ -457,9 +459,10 @@ impl Worker {
         };
         let mut rejection = None;
         let mut picked = None;
+        let mut pending_row = None;
         loop {
             let pos = r.generated_tokens.len();
-            let tag = w.code()?;
+            let tag = w.response(pending_row)?;
             match tag {
                 OBSERVATION => w.observation()?,
                 PREFILL => {
@@ -470,8 +473,23 @@ impl Worker {
                     self.live.prefill_progress(n);
                     w.respond(reply())?;
                 }
+                SHORTLIST
+                    if shortlist_ok
+                        && picked.is_none()
+                        && rejection.is_none()
+                        && pending_row.is_none() =>
+                {
+                    if pos as u64 >= p.max_new {
+                        return Err(bad("Direct host pick beyond budget"));
+                    }
+                    match w.compact_reply(p, prompt.len(), pos, &mut r)? {
+                        CompactReply::Token(id) => picked = Some(id),
+                        CompactReply::NeedRow(id) => pending_row = Some(id),
+                        CompactReply::Rejected(reason) => rejection = Some(reason),
+                    }
+                }
                 ROW if needs_row && picked.is_none() && rejection.is_none() => {
-                    let predicted = w.id()?;
+                    let predicted = w.row_prediction(&mut pending_row, &mut r)?;
                     let mut row = w.recv_row()?;
                     let next = if sampled {
                         picker.pick(p, &mut row, (prompt.len() + pos - 1) as u64)
@@ -507,7 +525,7 @@ impl Worker {
                         .ok_or_else(|| bad("unsolicited worker readout"))?;
                     tap.push(w.recv_frame(tag, base, pos)?);
                 }
-                TOKEN => {
+                TOKEN if pending_row.is_none() => {
                     let id = w.id()?;
                     if pos as u64 >= p.max_new
                         || (needs_row && picked.take() != Some(id))
@@ -528,7 +546,7 @@ impl Worker {
                     on_token(id);
                     w.respond(reply())?;
                 }
-                DONE if picked.is_none() && rejection.is_none() => {
+                DONE if picked.is_none() && rejection.is_none() && pending_row.is_none() => {
                     if w.recv_ids(super::super::KV_CHUNK as usize)? != r.generated_tokens {
                         return Err(bad("Direct worker final IDs disagree"));
                     }

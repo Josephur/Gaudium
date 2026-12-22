@@ -461,6 +461,7 @@ struct Model<'a> {
     readout: Option<&'a Path>,
     live: &'a crate::live_report::LiveReporter,
     programs: Programs,
+    shortlist: Option<super::shortlist::DeviceShortlist>,
     streamed: bool,
     resume: Option<super::prefix::Archive>,
     save: Option<super::prefix::Archive>,
@@ -477,13 +478,19 @@ struct Model<'a> {
 pub(super) const SETUP: u64 = 3 * 4096;
 pub(super) const COMPACT: u64 = 3 << 20;
 
-fn allocation(plan: &DecodePlan, cache: cache::Layout, nic_bytes: u64) -> Result<DagConfig> {
+fn allocation(
+    plan: &DecodePlan,
+    cache: cache::Layout,
+    nic_bytes: u64,
+    shortlist_bytes: u64,
+) -> Result<DagConfig> {
     Ok(DagConfig {
         hbm_bytes: plan
             .storage
             .bytes()
             .checked_add(cache.total)
             .and_then(|n| n.checked_add(nic_bytes))
+            .and_then(|n| n.checked_add(shortlist_bytes))
             .ok_or("Direct HBM budget overflow")?
             .checked_next_multiple_of(4096)
             .ok_or("HBM plan overflow")?,
@@ -531,14 +538,15 @@ impl super::Options {
         -> Reply<crate::engine::mem_report::MemReport>
     {
         let nic_bytes = taps.map_or(0, DirectPlan::hbm_bytes);
+        let shortlist_bytes = super::shortlist::reserved_bytes(1);
         let (plan, _) = if self.schedule == Schedule::Token {
             DecodePlan::token(spec)?
         } else {
             DecodePlan::resident(spec)?
         };
         let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
-        allocation(&plan, cache, nic_bytes)
-            .and_then(|config| memory_plan(&plan, config, cache, nic_bytes))
+        allocation(&plan, cache, nic_bytes, shortlist_bytes)
+            .and_then(|config| memory_plan(&plan, config, cache, nic_bytes, shortlist_bytes))
             .map_err(|e| e.to_string())
     }
 }
@@ -548,8 +556,9 @@ fn memory_plan(
     config: DagConfig,
     cache: cache::Layout,
     nic_bytes: u64,
+    shortlist_bytes: u64,
 ) -> Result<crate::engine::mem_report::MemReport> {
-    use crate::verified::HbmCat::{CatCheckpoints, CatOther};
+    use crate::verified::HbmCat::{CatCheckpoints, CatOther, CatScratch};
     let s = &plan.storage;
     let mut report = s.report();
     // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
@@ -558,12 +567,19 @@ fn memory_plan(
         .checked_sub(s.bytes())
         .and_then(|p| p.checked_sub(cache.total))
         .and_then(|p| p.checked_sub(nic_bytes))
+        .and_then(|p| p.checked_sub(shortlist_bytes))
         .ok_or("short HBM allocation")?;
     report.add(
         CatCheckpoints,
         "prefix-cache",
         "Direct prompt states",
         cache.total,
+    );
+    report.add(
+        CatScratch,
+        "shortlist",
+        "Direct logit shortlist",
+        shortlist_bytes,
     );
     for (part, name, bytes) in [
         ("model", "page padding", padding),
@@ -583,7 +599,7 @@ fn memory_plan(
                 s.weights,
                 s.kv,
                 s.recurrent + cache.total,
-                s.step_io,
+                s.step_io + shortlist_bytes,
                 padding + extra + nic_bytes,
             ]
         || !report.unclassified().is_empty()
@@ -714,6 +730,7 @@ fn run(
     }
     let objects = Objects::load(&plan, kernels)?;
     let authenticated = objects.authenticate()?;
+    let shortlist_objs = super::shortlist::Objects::load_if_present(kernels)?;
     let mut bytes = Vec::new();
     File::open(load.h6)?
         .take(H6_BYTES + 1)
@@ -722,8 +739,9 @@ fn run(
     let (_exclusive, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r|r.queue_member))?;
     let layout = cache::Layout::new(&plan, load.prefix_slots)?;
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
-    let config = allocation(&plan, layout, nic_bytes)?;
-    let mem_report = memory_plan(&plan, config, layout, nic_bytes)?;
+    let shortlist_bytes = super::shortlist::reserved_bytes(1);
+    let config = allocation(&plan, layout, nic_bytes, shortlist_bytes)?;
+    let mem_report = memory_plan(&plan, config, layout, nic_bytes, shortlist_bytes)?;
     if let Some(remote) = &load.remote {
         remote.inherit_queue_membership();
     }
@@ -800,6 +818,29 @@ fn run(
         programs
             .verify(&mut session)
             .map_err(|e| format!("verify resident commands: {e}"))?;
+        let shortlist = match &shortlist_objs {
+            Some(objs) => {
+                let bound = plan.bind_storage(hbm.span())?;
+                let logits = bound.tensor("logits", false)?;
+                if logits != bound.tensor("logits", true)? {
+                    return Err("parity-dependent Direct logits span".into());
+                }
+                let mode = if token {
+                    super::shortlist::PrepareMode::MixedPipeline
+                } else {
+                    super::shortlist::PrepareMode::Grouped
+                };
+                Some(super::shortlist::DeviceShortlist::prepare(
+                    &mut session,
+                    &lease,
+                    objs,
+                    &[(1, logits)],
+                    1,
+                    mode,
+                )?)
+            }
+            None => None,
+        };
         cache.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
@@ -820,6 +861,7 @@ fn run(
             readout: load.readout.as_deref(),
             live: &live,
             programs,
+            shortlist,
             streamed: load.options.streamed(),
             resume,
             save,
@@ -1057,13 +1099,22 @@ fn direct_model_memory_matches_the_resident_allocation() {
         hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
         shared_bytes: SHARED,
     };
-    let report = memory_plan(&plan, config, cache::Layout::default(), 0).unwrap();
+    let report = memory_plan(&plan, config, cache::Layout::default(), 0, 0).unwrap();
     assert_eq!(
         report.totals(),
         [70_069_836_416, 96_993_280, 198_475_776, 384, 54_309_888]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
-    assert!(memory_plan(&plan, config, cache::Layout::default(), 0).is_err());
+    assert!(memory_plan(&plan, config, cache::Layout::default(), 0, 0).is_err());
+    // Accounted non-zero shortlist scratch increases CatScratch by its exact reservation.
+    let sl = super::shortlist::ScratchLayout::for_max_rows(1)
+        .unwrap()
+        .total_bytes;
+    let cfg_sl = allocation(&plan, cache::Layout::default(), 0, sl).unwrap();
+    let with_sl = memory_plan(&plan, cfg_sl, cache::Layout::default(), 0, sl)
+        .unwrap()
+        .totals();
+    assert_eq!(with_sl[3], 384 + sl);
 }
 
 #[cfg(test)]
@@ -1073,11 +1124,9 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let (base, _) = DecodePlan::resident(&spec).unwrap();
     let (plan, _) = DecodePlan::token(&spec).unwrap();
     let totals = |plan: &DecodePlan| {
-        let config = DagConfig {
-            hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
-            shared_bytes: SHARED,
-        };
-        memory_plan(plan, config, cache::Layout::default(), 0)
+        let sl = super::shortlist::reserved_bytes(1);
+        let config = allocation(plan, cache::Layout::default(), 0, sl).unwrap();
+        memory_plan(plan, config, cache::Layout::default(), 0, sl)
             .unwrap()
             .totals()
     };
@@ -1092,9 +1141,10 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
         token.serving_bytes(&spec, 0, None, false).unwrap(),
         new.iter().sum::<u64>()
     );
+    let sl = super::shortlist::reserved_bytes(1);
     let layout = cache::Layout::new(&plan, 4).unwrap();
-    let cfg = allocation(&plan, layout, 0).unwrap();
-    let with = memory_plan(&plan, cfg, layout, 0).unwrap().totals();
+    let cfg = allocation(&plan, layout, 0, sl).unwrap();
+    let with = memory_plan(&plan, cfg, layout, 0, sl).unwrap().totals();
     assert_eq!(with[2], new[2] + layout.total);
     assert_eq!(
         token.serving_bytes(&spec, 4, None, false).unwrap(),
@@ -1103,9 +1153,10 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     assert!(token.serving_bytes(&spec, 17, None, false).is_err());
     assert!(memory_plan(
         &plan,
-        allocation(&plan, cache::Layout::default(), 0).unwrap(),
+        allocation(&plan, cache::Layout::default(), 0, sl).unwrap(),
         layout,
-        0
+        0,
+        sl
     )
     .is_err());
     assert_eq!(new[..3], old[..3]);

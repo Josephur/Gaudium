@@ -392,6 +392,10 @@ pub struct Qwen3GenReport {
     /// `sample_check`: rows sampled again on the host, and how many differed from the card.
     pub sample_check_rows: u64,
     pub sample_check_mismatches: u64,
+    /// Host-sampled rows the parent drew from the card's top-64 shortlist, and rows it read in
+    /// full (a request or row the shortlist cannot decide exactly). Qwen4 Direct only.
+    pub shortlist_rows: u64,
+    pub full_rows: u64,
     /// Part of `ttft_ms` spent loading or compiling recipes this request used for the first
     /// time in the process (a prefill tile length, a step family).
     pub ttft_recipe_ms: f64,
@@ -5640,6 +5644,8 @@ impl Qwen3Engine {
             return Ok(Qwen3GenReport {
                 sample_check_rows,
                 sample_check_mismatches,
+                shortlist_rows: 0,
+                full_rows: 0,
                 ttft_recipe_ms,
                 prompt_tokens: prompt_ids.len(),
                 generated_tokens: generated,

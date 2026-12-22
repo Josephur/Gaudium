@@ -45,12 +45,37 @@ impl GenEngine for TestDecode {
                 break;
             }
             let id = if self.remote.needs_row() {
-                let mut row = vec![0; VOCAB];
-                row[10] = 0x4080;
-                self.remote
-                    .pick(10, &row)
-                    .unwrap()
-                    .ok_or("host picker error")?
+                let mut row = vec![0xC1A0u16; VOCAB]; // -20.0 lies beyond the sampling window
+                if prompt == [202] && pos == 1 {
+                    // 80-way tie at 3.5 -> spills past top-64, MUST trigger NEED_ROW exact fallback!
+                    for k in 0..80 {
+                        row[k * 2000 + 5] = 0x4060; // 3.5
+                    }
+                } else {
+                    row[10] = 0x4080; // 4.0
+                    row[25] = 0x4060; // 3.5
+                    row[40] = 0x4040; // 3.0
+                }
+                if self.remote.wants_shortlist() {
+                    let sl = crate::engine::qwen4::direct::shortlist::extract_shortlist_cpu(
+                        &row,
+                        crate::engine::qwen4::direct::shortlist::SHORTLIST_CH,
+                    );
+                    match self.remote.pick_shortlist(10, &sl).unwrap() {
+                        PickReply::Token(tok) => tok,
+                        PickReply::NeedRow => self
+                            .remote
+                            .pick(10, &row)
+                            .unwrap()
+                            .ok_or("host picker error")?,
+                        PickReply::Rejected => return Err("host picker error".into()),
+                    }
+                } else {
+                    self.remote
+                        .pick(10, &row)
+                        .unwrap()
+                        .ok_or("host picker error")?
+                }
             } else {
                 10 + pos as i32
             };
@@ -94,6 +119,7 @@ fn protocol_peer() {
     let remote = Arc::new(Remote {
         wire: Mutex::new(Link::new(socket).unwrap()),
         rows: AtomicBool::new(false),
+        shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         queue_member: None,
     });
@@ -281,6 +307,7 @@ fn reporter_peer() {
         queue_member: read_open(&mut wire).unwrap(),
         wire: Mutex::new(wire),
         rows: AtomicBool::new(false),
+        shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
     };
     remote.inherit_queue_membership();
@@ -339,4 +366,69 @@ fn worker_reports_live_but_only_external_leases_update_the_holder() {
         }
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn k0_worker_shortlist_and_need_row_fallback_match_full_row_bit_for_bit() {
+    use crate::sampler::{sample_row, SampleParams};
+
+    let mut engine = test_worker("normal");
+    let p_short = GenParams {
+        max_new: 3,
+        temperature: 0.7,
+        top_k: 32,
+        top_p: 0.95,
+        seed: 4242,
+        ..Default::default()
+    };
+    let r = engine
+        .generate_cancellable(&[202], &p_short, None, &mut |_| {})
+        .unwrap();
+    assert_eq!(r.generated_tokens.len(), 3);
+
+    // Independently compute exact full-row `sample_row` for every position:
+    // pos 0 & 2 use SHORTLIST fast path; pos 1 has an 80-way tie triggering NEED_ROW -> ROW fallback.
+    let dev = SampleParams {
+        temperature: p_short.temperature,
+        top_k: p_short.top_k,
+        top_p: p_short.top_p,
+        min_p: p_short.min_p,
+        seed: p_short.seed,
+        ..SampleParams::default()
+    }
+    .to_dev(VOCAB as u64);
+    for pos in 0..3usize {
+        let mut row = vec![0xC1A0u16; VOCAB];
+        if pos == 1 {
+            for k in 0..80 {
+                row[k * 2000 + 5] = 0x4060;
+            }
+        } else {
+            row[10] = 0x4080;
+            row[25] = 0x4060;
+            row[40] = 0x4040;
+        }
+        let expected = sample_row(&row, &dev, 0, pos as u32, true).token as i32;
+        assert_eq!(r.generated_tokens[pos], expected, "pos={pos}");
+    }
+    assert_eq!((r.shortlist_rows, r.full_rows), (2, 1));
+
+    // Ineligible request (top_k = 0) stays on full-row readout cleanly.
+    let p_full = GenParams {
+        max_new: 2,
+        temperature: 0.7,
+        top_k: 0,
+        top_p: 0.95,
+        seed: 4242,
+        ..Default::default()
+    };
+    let r_full = engine
+        .generate_cancellable(&[202], &p_full, None, &mut |_| {})
+        .unwrap();
+    assert_eq!(r_full.generated_tokens.len(), 2);
+    assert_eq!((r_full.shortlist_rows, r_full.full_rows), (0, 2));
+
+    let td = engine.teardown_status().unwrap();
+    drop(engine);
+    assert_eq!(*td.lock().unwrap(), None);
 }

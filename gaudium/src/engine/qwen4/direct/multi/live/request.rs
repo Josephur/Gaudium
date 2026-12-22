@@ -1,6 +1,10 @@
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
-use super::super::super::{decode::PickRejected, worker::Remote};
+use super::super::super::{
+    decode::PickRejected,
+    shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
+    worker::{PickReply, Remote},
+};
 use super::*;
 use crate::{
     core::budget::SequenceBudget,
@@ -210,6 +214,20 @@ impl<'a> Readout<'a> {
 }
 
 impl Session<'_, '_> {
+    fn extract_shortlists(
+        &mut self,
+        remote: Option<&Remote>,
+        t: usize,
+    ) -> Result<Option<Vec<ShortlistRow>>> {
+        if !remote.is_some_and(Remote::wants_shortlist) || !SHORTLIST_WIDTHS.contains(&(t as u64)) {
+            return Ok(None);
+        }
+        let Some(sl_dev) = &self.shortlist else {
+            return Ok(None);
+        };
+        Ok(Some(sl_dev.extract(self.s, self.lease, t as u64)?))
+    }
+
     fn pick(
         &mut self,
         reader: &mut Readout<'_>,
@@ -217,9 +235,29 @@ impl Session<'_, '_> {
         t: usize,
         odd: bool,
         row: usize,
+        shortlist: Option<&ShortlistRow>,
     ) -> Result<i32> {
         if !reader.needs_row() {
             return Ok(predicted);
+        }
+        // The compact top-64 readout answers the host's draw when it can prove the draw exact;
+        // otherwise the host asks for the full row below (`NeedRow`).
+        if let (Some(host), Some(sl)) = (reader.remote.filter(|h| h.wants_shortlist()), shortlist) {
+            if sl.nonfinite {
+                return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
+            }
+            match host.pick_shortlist(predicted, sl)? {
+                PickReply::Token(token) => {
+                    if !(0..VOCAB as i32).contains(&token) {
+                        return Err("bad host pick".into());
+                    }
+                    return Ok(token);
+                }
+                PickReply::Rejected => {
+                    return Err(PickRejected("host rejected Direct row".into()).into());
+                }
+                PickReply::NeedRow => {}
+            }
         }
         self.lease.verify()?;
         let p = self
@@ -383,7 +421,9 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let anchor = if last && !budget.is_exhausted() {
-                s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1)?
+                let block_shortlists = s.extract_shortlists(reader.remote, input.len())?;
+                let sl = block_shortlists.as_deref().map(|v| &v[n - 1]);
+                s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1, sl)?
             } else {
                 r.tokens[n - 1]
             };
@@ -531,12 +571,14 @@ impl Resident<'_, '_> {
             };
             let block = next.as_slice();
             let t = block.len();
+            let block_shortlists = s.extract_shortlists(reader.remote, t)?;
             let n = r.verify(block, |row, predicted| {
                 if cancelled() {
                     report.stopped_by_cancel = true;
                     return Ok(None);
                 }
-                let id = s.pick(&mut reader, predicted, t, lane.odd, row)?;
+                let sl = block_shortlists.as_deref().map(|v| &v[row]);
+                let id = s.pick(&mut reader, predicted, t, lane.odd, row, sl)?;
                 report.generated_tokens.push(id);
                 budget.record_emitted(1);
                 if remote.is_none() {

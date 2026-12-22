@@ -129,13 +129,13 @@ mod tests {
         assert!(retained(&plan, hbm(&plan), "L3_qb").is_err());
         let cache = cache::Layout::new(&plan, 0).unwrap();
         let bytes = 4 << 20;
-        let config = allocation(&plan, cache, bytes).unwrap();
+        let config = allocation(&plan, cache, bytes, 0).unwrap();
         assert!(config.hbm_bytes >= plan.storage.bytes() + cache.total + bytes);
-        let report = memory_plan(&plan, config, cache, bytes).unwrap();
+        let report = memory_plan(&plan, config, cache, bytes, 0).unwrap();
         assert_eq!(
             report.totals().into_iter().sum::<u64>(),
             config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT
         );
-        assert!(memory_plan(&plan, config, cache, config.hbm_bytes).is_err());
+        assert!(memory_plan(&plan, config, cache, config.hbm_bytes, 0).is_err());
     }
 }

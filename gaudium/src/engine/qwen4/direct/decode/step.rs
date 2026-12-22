@@ -151,6 +151,9 @@ impl Model<'_> {
         if self.row("zero_slot")?.read(session)? != [0; 4] {
             return Err("direct state slot must be zero".into());
         }
+        if let Some(shortlist) = &self.shortlist {
+            shortlist.verify(session)?;
+        }
         Ok(())
     }
 
@@ -253,6 +256,62 @@ impl Model<'_> {
         let trace = forced.is_some() && self.verbose;
         let sample = params.temperature > 0.0 || params.host_picked();
         let remote = self.remote.filter(|host| host.needs_row());
+        // Exact compact shortlist path: runs only when pinned objects are loaded and
+        // the request belongs to the proven subset. Falls through to exact full-row
+        // readback on any boundary tie, truncation, or uncertainty (`logits` stays live).
+        if let Some(sl_dev) = self.shortlist.as_ref().filter(|_| !params.sample_check && capture.is_none()) {
+            if let Some(host) = remote.filter(|h| h.wants_shortlist()) {
+                let rows = sl_dev.extract(session, self.lease, 1)?;
+                let sl = &rows[0];
+                if sl.nonfinite {
+                    return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
+                }
+                match host.pick_shortlist(predicted, sl)? {
+                    super::super::worker::PickReply::Token(id) => {
+                        if !valid_id(id) {
+                            return Err("bad host pick".into());
+                        }
+                        return Ok(id);
+                    }
+                    super::super::worker::PickReply::Rejected => {
+                        return Err(PickRejected("host rejected the row".into()).into());
+                    }
+                    super::super::worker::PickReply::NeedRow => {}
+                }
+            } else if remote.is_none()
+                && sample
+                && forced.is_none()
+                && super::super::shortlist::eligible(params, VOCAB)
+            {
+                let rows = sl_dev.extract(session, self.lease, 1)?;
+                let sl = &rows[0];
+                let input = report.prompt_tokens + pos - 1;
+                match super::super::shortlist::pick_from_shortlist(
+                    params,
+                    VOCAB as usize,
+                    sl,
+                    input as u64,
+                )
+                .map_err(PickRejected)?
+                {
+                    super::super::shortlist::ShortlistOutcome::Exact(res) => {
+                        return Ok(super::super::super::record_pick(
+                            params,
+                            VOCAB,
+                            pos,
+                            res.token as i32,
+                            None,
+                            &mut report.forks,
+                            false,
+                        ));
+                    }
+                    super::super::shortlist::ShortlistOutcome::NonFinite => {
+                        return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
+                    }
+                    super::super::shortlist::ShortlistOutcome::Fallback(_) => {}
+                }
+            }
+        }
         let mut row = if sample || remote.is_some()
             || params.logprobs.is_some()
             || params.sample_check
