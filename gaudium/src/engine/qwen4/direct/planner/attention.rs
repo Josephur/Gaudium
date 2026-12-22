@@ -54,6 +54,7 @@ impl Attention {
     ) -> Result<Option<Self>> {
         let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
         if width(shape, allow_wide_prompt) != Some(rows)
+            || shape.operands != "bf16"
             || a.persistent
             || c.persistent
             || b.persistent != (shape.batch == 1)

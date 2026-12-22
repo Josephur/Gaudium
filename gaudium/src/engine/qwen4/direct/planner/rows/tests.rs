@@ -30,7 +30,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         assert!(RowsPlan::build(&spec, rows).is_err());
     }
     let mut fp8 = spec.clone();
-    fp8.fp8_moe_experts = true;
+    fp8.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(RowsPlan::build(&fp8, 2).is_err());
 
     let plans = plans();

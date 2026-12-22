@@ -217,7 +217,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
     ];
     let rest = crate::core::lanes::slot_bound(node.name).map_or(node.name, |(_, r)| r);
     kernel.iter().any(|p| node.guid.starts_with(p))
-        || matches!(node.guid, "gemm" | "batch_gemm")
+        || super::is_product(node.guid)
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
@@ -563,7 +563,7 @@ impl RowsPlan {
             }
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -775,7 +775,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -987,7 +987,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -1232,7 +1232,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;

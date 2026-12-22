@@ -179,3 +179,19 @@ fn full_checkpoint() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn fp8_requests_fail_before_staging() {
+    assert!(fp8_unsupported(&spec_35b()).is_ok());
+    for set in [
+        |s: &mut ModelSpec| s.fp8_weights = true,
+        |s: &mut ModelSpec| s.fp8_moe_experts = true,
+        |s: &mut ModelSpec| s.fp8_quantized = true,
+        |s: &mut ModelSpec| s.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8,
+    ] {
+        let mut spec = spec_35b();
+        set(&mut spec);
+        let e = fp8_unsupported(&spec).unwrap_err().to_string();
+        assert!(e.contains("FP8"), "{e}");
+    }
+}

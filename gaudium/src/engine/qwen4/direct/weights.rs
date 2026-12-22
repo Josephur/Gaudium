@@ -79,7 +79,18 @@ pub(super) fn upload(
 // The shared packer checks shapes but some transformations index into the
 // source before returning. Check the actual mapped byte counts first.
 // TODO(rusty-bends-overhaul): Shape products fit and equal the complete, mapped source extents.
+/// The planner sizes FP8 layouts, but no Direct program runs an FP8 product,
+/// activation cast or FP8 expert bank yet. Fail before any weight is staged.
+// TODO(rusty-bends-overhaul): no FP8 weight request reaches a BF16 Direct program.
+pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
+    if spec.has_fp8_moe() || spec.fp8_quantized || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
+        return Err("direct Qwen4 does not run FP8 weights yet; serve the BF16 checkpoint at BF16".into());
+    }
+    Ok(())
+}
+
 fn check_store(store: &SafetensorsStore, spec: &ModelSpec) -> Result<()> {
+    fp8_unsupported(spec)?;
     if spec.fp8_quantized
         || spec.autoround.is_some()
         || spec.autoround_plan.is_some()
