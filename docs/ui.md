@@ -34,8 +34,9 @@ keep a valid combination. The running model remains visible above your selection
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
 **Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`). The server
-tries each size with the checks of its own start, so the largest one offered fits the model, its engine
-and the card's memory. A typed size rounds up to a multiple of 4,096. Applying a new size saves it,
+tries each size with the checks of its own start, so the largest one offered is one the model and its
+engine support. On Direct models it also fits the card's memory. A Wave model plans its memory while it
+loads, so a large size can still fail there. Choose a smaller one if it does. A typed size rounds up to a multiple of 4,096. Applying a new size saves it,
 restarts the supervised server and loads the model. The size stays after later restarts. Changing it
 needs the same access as **Add model**.
 

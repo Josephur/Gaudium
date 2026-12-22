@@ -52,7 +52,7 @@ function Registration({ initial, cancel, apply, pending, folders }) {
 }
 
 // The slider steps through sizes the server admits. The field takes any size up to the largest.
-function ContextSize({ row, limits, error, text, disabled, onChange }) {
+function ContextSize({ row, limits, error, access, text, disabled, onChange }) {
   const current = row.context;
   const typed = parseContext(text ?? current, limits, current);
   const stops = contextStops(limits, current);
@@ -70,8 +70,8 @@ function ContextSize({ row, limits, error, text, disabled, onChange }) {
       <span>tokens</span>
     </div>
     <small id="setup-context-help">${error ? 'Context sizes could not be read: ' + error :
-      !limits ? disabled ? 'Open Gaudium over HTTPS on the local network to change the context.' : 'Reading what this model supports…' :
-      top ? html`Up to ${tokens(top)} on this server.${top < limits.model && ` The model itself allows ${tokens(limits.model)}.`}
+      !limits ? !access ? 'Open Gaudium over HTTPS on the local network to change the context.' : 'Reading what this model supports…' :
+      top ? html`Up to ${tokens(top)}${limits.planned ? ' on this server.' : ' for this model. Its memory use is checked when it loads, so a large size may still not fit.'}${top < limits.model && ` The model itself allows ${tokens(limits.model)}.`}
         ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}` :
       limits.reason || 'This model\'s context cannot be changed.'}</small>
     ${top < limits?.model && limits.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
@@ -147,7 +147,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
   }, [row.id, row.fusion, supported, access, revision, !!pending]);
   // One read per model and server start: the limits follow the options the server runs with.
   const limitKey = catalog?.instance + ' ' + row.id;
-  const wantLimits = access && !!row.context && !pending;
+  const wantLimits = access && !!row.context && !busy;
   useEffect(() => {
     if (!wantLimits || bounds[limitKey]?.stops) return;
     let alive = true;
@@ -277,7 +277,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${field('Quantization', 'quant', ['BF16', 'FP8', 'Q8_0'])}
       ${field('Backend', 'backend', ['Direct', 'Wave'])}
     </div>
-    ${!!row.context && html`<${ContextSize} row=${row} limits=${limits} error=${bounds[limitKey]?.error} text=${size}
+    ${!!row.context && html`<${ContextSize} row=${row} limits=${limits} error=${bounds[limitKey]?.error} access=${access} text=${size}
       disabled=${!access || !!pending || !!edit} onChange=${value => setSizes({ ...sizes, [row.id]:value })} />`}
     <nav aria-label="Model options">${['Drafter', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>

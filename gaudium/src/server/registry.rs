@@ -12,6 +12,9 @@ static TRIAL: AtomicBool = AtomicBool::new(false);
 /// This server read the registry at start, so an edit takes effect after its restart.
 static RESTORED: AtomicBool = AtomicBool::new(false);
 static EDIT: Mutex<()> = Mutex::new(());
+/// The configuration as the registry left it, before the Direct owners adjusted it. A change is
+/// checked on it because the next start begins there too.
+static BASE: std::sync::OnceLock<ServerConfig> = std::sync::OnceLock::new();
 
 fn root() -> Option<PathBuf> {
     std::env::var_os("GAUDIUM_MODEL_REGISTRY")
@@ -225,6 +228,7 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
+    let _ = BASE.set(cfg.clone());
     RESTORED.store(true, Ordering::Release);
     Ok(())
 }
@@ -412,8 +416,18 @@ pub(super) fn handle(
             &format!(r#"{{"ok":true,"folders":[{}]}}"#, choices.join(",")),
         );
     }
+    let settled = || {
+        let slot = state.slot.lock().unwrap();
+        slot.switching_for.is_none()
+            && matches!(slot.lifecycle, Lifecycle::Ready(_) | Lifecycle::Parked | Lifecycle::Failed(_))
+    };
+    let served = BASE.get().unwrap_or(&state.cfg);
     if action == "context_limits" {
-        return match context::describe(state, field(v, "id")) {
+        // (the checks note which features a model can take, as its load does)
+        if !settled() {
+            return write_error(stream, 409, "invalid_request_error", "Wait for the model to load.");
+        }
+        return match context::describe(state, served, field(v, "id")) {
             Ok(data) => write_json(stream, 200, &data),
             Err(msg) => write_error(stream, 400, "invalid_request_error", &msg),
         };
@@ -428,6 +442,28 @@ pub(super) fn handle(
                 r#"{{"heads":[{}]}}"#,
                 rows.into_iter().map(|r| r.1).collect::<Vec<_>>().join(",")
             )));
+        }
+        // TODO(rusty-bends-overhaul): refuse edits during active work, then
+        // use the normal shutdown path to drain every owner before reopening.
+        let idle = || {
+            let slot = state.slot.lock().unwrap();
+            if slot.active_requests != 0
+                || slot.waiting.iter().any(|&n| n != 0)
+                || slot.switching_for.is_some()
+                || !matches!(
+                    slot.lifecycle,
+                    Lifecycle::Ready(_) | Lifecycle::Parked | Lifecycle::Failed(_)
+                )
+                || crate::signals::term_requested()
+            {
+                return Err("Wait for generation or switching to finish.".to_string());
+            }
+            Ok(slot)
+        };
+        // A client that waits asks again and again: refuse before the slow checks.
+        if let Err(e) = idle() {
+            refused = 409;
+            return Err(e);
         }
         let mut lines = active(&base)?;
         let record = if action == "register" {
@@ -463,7 +499,11 @@ pub(super) fn handle(
         if action != "register" && (action == "set_context" || v.get("context").is_some()) {
             let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
-            let (next, ctx) = context::with(&state.cfg, id, asked)?;
+            let mut next = served.clone();
+            if !record.is_empty() {
+                apply(&mut next, &base, &record)?;
+            }
+            let (next, ctx) = context::with(&next, id, asked)?;
             context::check(&next, id)?;
             lines = lines
                 .lines()
@@ -472,21 +512,8 @@ pub(super) fn handle(
                 .collect();
             lines += &format!("{{\"context\":{ctx},\"id\":{}}}\n", jq(id));
         }
-        // TODO(rusty-bends-overhaul): refuse edits during active work, then
-        // use the normal shutdown path to drain every owner before reopening.
-        let slot = state.slot.lock().unwrap();
-        if slot.active_requests != 0
-            || slot.waiting.iter().any(|&n| n != 0)
-            || slot.switching_for.is_some()
-            || !matches!(
-                slot.lifecycle,
-                Lifecycle::Ready(_) | Lifecycle::Parked | Lifecycle::Failed(_)
-            )
-            || crate::signals::term_requested()
-        {
-            refused = 409;
-            return Err("Wait for generation or switching to finish.".into());
-        }
+        // (held until the trial is written, so no request starts in between)
+        let _slot = idle().inspect_err(|_| refused = 409)?;
         publish(&base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();

@@ -34,10 +34,12 @@ fn card_hbm() -> Option<u64> {
 
 /// Runs the checks of a server start for model `id` as `cfg` has it.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<(), String> {
-    check_on(cfg, id, card_hbm())
+    check_on(cfg, id, card_hbm()).map(|_| ())
 }
 
-fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<(), String> {
+/// `true` when the device memory of the load was planned in full. A graph engine plans it only
+/// while it loads, so there a passed check does not promise that the size fits.
+fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<bool, String> {
     let mut cfg = cfg.clone();
     let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
     crate::nic::options::set_several_models(serves_several_models(&cfg));
@@ -45,13 +47,13 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<(), String
     let ctx = served_max_ctx(&cfg, id, &dir);
     vision_serve_of(&cfg, id, &dir, ctx)?;
     if direct || cfg.mock_engine.is_some() {
-        return Ok(());
+        return Ok(direct);
     }
     let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
     match crate::engine::launch_check(&engine, hbm) {
         Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
         // a plan that cannot be made here is reported by the load, as at a start
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
@@ -95,17 +97,22 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String>) -> Limits {
 }
 
 /// What the model screen needs to offer contexts for model `id`.
-pub(super) fn describe(state: &AppState, id: &str) -> Result<String, String> {
+pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Result<String, String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
     let hbm = card_hbm();
     let cap = model_cap(m.n_ctx_train).unwrap_or(state.cfg.max_ctx.max(m.max_ctx).next_multiple_of(KV_CHUNK));
-    let l = limits(cap, |n| with(&state.cfg, &m.id, n).and_then(|(cfg, _)| check_on(&cfg, &m.id, hbm)));
+    let planned = std::cell::Cell::new(true);
+    let l = limits(cap, |n| {
+        let (cfg, _) = with(base, &m.id, n)?;
+        check_on(&cfg, &m.id, hbm).map(|full| planned.set(planned.get() && full))
+    });
     Ok(format!(
-        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"exact":{},"reason":{}}}"#,
+        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"exact":{},"planned":{},"reason":{}}}"#,
         jq(&m.id),
         l.stops.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
         l.exact,
+        planned.get() && hbm.is_some(),
         l.reason.as_deref().map_or("null".into(), jq)
     ))
 }
