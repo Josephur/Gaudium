@@ -262,7 +262,6 @@ pub(super) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> b
 // TODO(rusty-bends-overhaul): Every routed WD is either patched or skipped, both W12 and W3
 // patch identically, and per-layer active slots lie in `[max(8, active_rows), d + (8*active_rows - d)/8]`
 // with `d = min(256, 8*active_rows)`.
-#[cfg_attr(not(any(feature = "q4-direct-t64-trim", test)), allow(dead_code))]
 pub(super) fn trimmed_t64_counters(
     section_layers: u32,
     active_rows: usize,

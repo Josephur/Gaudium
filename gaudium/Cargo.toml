@@ -16,7 +16,8 @@ rusty-bends = ["dep:rusty-bends-build"]
 q4-direct-lookup = []
 # Adaptive single-stream Direct DFlash2. The batched executor is unchanged.
 q4-direct-single = ["q4-direct-lookup"]
-# Skip padded MoE assignments in single-stream 64-row GDN commit panels.
+# No effect: padded MoE assignments of single-stream 64-row GDN commit panels are always
+# skipped now. Kept so that existing `--features` lists still build; remove after one release.
 q4-direct-t64-trim = []
 
 [dependencies]
