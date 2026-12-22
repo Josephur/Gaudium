@@ -7439,9 +7439,11 @@ fn run_prompt(
                 if g.parser.stopped() {
                     break;
                 }
+                // a token the launch delivers after the client cancelled is not read either: the
+                // cancel ends the reply, not a repeat in the launch's tail (#351)
                 let take = guards.borrow_mut()[r]
                     .as_mut()
-                    .map(|x| x.token(tok_id, g.parser.stopped()));
+                    .map(|x| x.token(tok_id, g.parser.stopped() || group.cancelled()));
                 if take == Some(loop_guard::Take::Dropped) {
                     break;
                 }
@@ -7951,11 +7953,19 @@ fn run_prompt(
     }
     // The reply's launches as its feed reported them: the engine's reporter, or (a lane) the
     // lane's launch events of the first generation.
-    let lane_summary = lane_launches.borrow()[0].summary(rep);
-    let summary = live
+    let mut lane_summary = lane_launches.borrow()[0].summary(rep);
+    let mut summary = live
         .as_ref()
         .and_then(|h| h.request_summary())
         .or_else(|| lane_summary.clone());
+    // A reply that ended inside its decode (a stop string, the call limit, the repetition guard)
+    // counts its steps up to its last kept token, whatever ran after it (#351).
+    let ended_inside = parser.stopped() || loop_cut(0).is_some();
+    let decode_kept = n_gen.saturating_sub(1);
+    let keep = |s: Option<&mut crate::live_report::RequestSummary>| {
+        ended_inside && s.is_some_and(|s| readout::keep_launches(s, decode_kept))
+    };
+    let (lane_covers, summary_covers) = (keep(lane_summary.as_mut()), keep(summary.as_mut()));
     // Launches: the engine's report; an engine whose report carries none is taken at its
     // launch feed; with neither, the count is unknown and left out. A lane's report counts the
     // lane's steps, its feed the launches that committed tokens of the reply (the `aseq`
@@ -7966,6 +7976,15 @@ fn run_prompt(
         Some(rep.launches)
     } else {
         summary.as_ref().map(|s| s.launches)
+    };
+    // the steps of a reply that ended inside its decode: its kept log's, or (no log covers it)
+    // at most one per kept decode token
+    let lane_path = lane_summary.is_some() && n_gen > 1;
+    let launches = match (ended_inside, lane_path) {
+        (false, _) => launches,
+        (true, true) if lane_covers => lane_summary.as_ref().map(|s| s.launches),
+        (true, false) if summary_covers => summary.as_ref().map(|s| s.launches),
+        (true, _) => launches.map(|l| l.min(decode_kept)),
     };
     let timings = Timings {
         prompt_ms: rep.ttft_ms,

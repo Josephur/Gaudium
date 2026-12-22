@@ -212,7 +212,10 @@ The final chunk or body's `gaudium` object: `method` (the label the request ran,
 `decode_tok_s`, `aseq` (one base-32 digit per decode launch: the tokens that launch committed minus one,
 at most `v` for 32; the first token is the prefill's and has no digit, so the digits plus one each add up to
 `predicted_n - 1` when no launch committed more than 32; absent without a launch feed; in a lane, `steps`
-counts the same launches as the digits),
+counts the same launches as the digits; a reply that ended inside a launch, at a stop string, a tool call
+or the repetition guard, counts its launches and their tokens up to its last kept token, so `usage`,
+`predicted_n` and the digits do not depend on the method, the lane count or whether the engine ran past
+the end),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
 
@@ -347,7 +350,8 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   depend on the speculative method, on `K`, on the lane or on how many tokens a launch commits: a
   launch that commits tokens past the cut has them dropped, and `usage.completion_tokens` and
   `gaudium.tokens` are the same as without speculation. The tokens a launch still delivers after the
-  reply ended at a stop string or at a tool call are not read: they never cut a reply.
+  reply ended at a stop string or at a tool call, or after the client cancelled, are not read: they
+  never cut a reply, and a cancelled reply ends as `cancelled`.
 - **Settings.** `--loop-guard <repeats>,<tokens>` sets the server's thresholds, `--loop-guard off`
   watches no reply. A request sets its own with `gaudium_loop_guard`: `false` (off: for work that asks
   for the same text many times), `true`, or `{"repeats": R, "tokens": T}` (each optional; 1 to 1024 and

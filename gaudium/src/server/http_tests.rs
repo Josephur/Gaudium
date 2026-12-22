@@ -70,6 +70,8 @@ struct ScriptedTier {
     /// while it waits).
     hold_after: Option<usize>,
     paused: bool,
+    /// Tokens per launch: a cancel is seen only between launches (0 or 1: between tokens).
+    launch: usize,
     poisoned: bool,
     drop_teardown_err: Option<String>,
     teardown_slot: Arc<Mutex<Option<String>>>,
@@ -273,7 +275,8 @@ impl GenEngine for ScriptedEngine {
                 g.commit(id)?;
             }
             // as an engine: cancellation is seen between launches
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let launch = self.tier.lock().unwrap().launch.max(1);
+            if rep.generated_tokens.len() % launch == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 rep.stopped_by_cancel = true;
                 return Ok(rep);
             }

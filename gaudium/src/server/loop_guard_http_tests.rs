@@ -362,3 +362,86 @@ fn a_reply_that_repeats_a_tool_call_is_cut_and_reports_its_calls() {
         at(g, &["at_token"]).as_u64()
     );
 }
+
+/// A reply that ends at a stop string inside a launch reports the same usage, streamed or not,
+/// whatever serves it and however many tokens a launch commits, and its details count the steps
+/// up to its last kept token: the step engine here runs on past the stop flag, as a card engine's
+/// launch runs to its end (#351).
+#[test]
+fn a_stop_inside_a_launch_counts_tokens_and_steps_up_to_the_match() {
+    let script = "hm</think>\n\nab!xy!!!!!!!!!!!";
+    let mut reference = None;
+    for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+        for k in [1, 4, 16] {
+            for stream in [false, true] {
+                let label = format!("{mode:?} k={k} stream={stream}");
+                let h = step_harness(ModelFamily::Qwen35Dense, mode, k);
+                h.script(script);
+                let (status, body) = h.post(
+                    "/v1/chat/completions",
+                    &format!(
+                        r#"{{"stream":{stream},"stream_options":{{"include_usage":true}},"stop":["!xy"],"gaudium_loop_guard":false,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+                    ),
+                );
+                assert_eq!(status, 200, "{label}: {body}");
+                let evs: Vec<JsonValue> = if stream {
+                    body.lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .filter(|l| *l != "[DONE]")
+                        .map(|l| json::parse_json(l).unwrap())
+                        .collect()
+                } else {
+                    vec![json::parse_json(&body).unwrap()]
+                };
+                let usage = evs
+                    .iter()
+                    .find_map(|e| e.get("usage").filter(|u| !matches!(u, JsonValue::Null)))
+                    .unwrap_or_else(|| panic!("{label}: no usage in {body}"));
+                let fin = evs.iter().find(|e| e.get("gaudium").is_some()).unwrap();
+                let n = at(usage, &["completion_tokens"]).as_u64().unwrap();
+                assert_eq!(n, *reference.get_or_insert(n), "{label}");
+                assert_eq!(at(fin, &["timings", "predicted_n"]).as_u64(), Some(n), "{label}");
+                let g = at(fin, &["gaudium"]);
+                let aseq = s(g, &["aseq"]);
+                let steps = at(g, &["steps"]).as_u64().unwrap();
+                assert_eq!(aseq.len() as u64, steps, "{label}: {}", g.dump());
+                let sum: u64 = aseq.chars().map(|c| u64::from(c.to_digit(32).unwrap()) + 1).sum();
+                assert_eq!(sum, n - 1, "{label}: aseq {aseq}");
+                assert_eq!(at(fin, &["timings", "launches"]).as_u64(), Some(steps), "{label}");
+                if k == 1 {
+                    assert_eq!(steps, n - 1, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// A client cancel ends the reply as a cancel, also when the tail of the launch that was running
+/// repeats itself enough to trip the guard: the guard does not read the tokens a launch delivers
+/// after the cancel (#351).
+#[test]
+fn a_cancel_is_not_turned_into_a_guard_cut_by_the_launch_tail() {
+    let h = harness();
+    let lead = h.state.models[0].tokenizer.encode(LEAD, true).len();
+    // the guard under LOW would trip 37 tokens into the loop, inside this launch
+    h.tier.lock().unwrap().launch = 128;
+    assert!(lead + 37 < 128);
+    h.script(&looping_reply());
+    h.hold_after(lead + 2);
+    thread::scope(|sc| {
+        let run = sc.spawn(|| h.chat(&format!(r#","max_tokens":4000,{LOW}"#)));
+        let id = h.held_request();
+        let (status, ok) = h.post(
+            "/v1/chat/completions/control",
+            &format!(r#"{{"id":{}}}"#, jq(&id)),
+        );
+        assert_eq!(status, 200, "{ok}");
+        h.release();
+        let (status, r) = run.join().unwrap();
+        assert_eq!(status, 200, "{}", r.dump());
+        assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "cancelled", "{}", r.dump());
+        assert!(at(&r, &["gaudium"]).get("loop_guard").is_none(), "{}", r.dump());
+        // the launch that was running delivered its tokens; the engine saw the cancel after it
+        assert_eq!(at(&r, &["usage", "completion_tokens"]).as_u64(), Some(128));
+    });
+}
