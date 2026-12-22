@@ -8,6 +8,8 @@ use super::{
 };
 use crate::{
     engine::mem_report::MemReport,
+    engine::qwen3::KV_CHUNK,
+    engine::rope::{Positions, RopePlan},
     engine::{
         lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams,
         GenReport,
@@ -92,6 +94,9 @@ pub(super) struct Load {
     pub h6: PathBuf,
     pub nic: Option<PathBuf>,
     pub teardown: Teardown,
+    /// The forms of the load's positions (`--rope-scaling`): the model's own, and past them the
+    /// extension its card gives when the context reaches beyond the model's own.
+    pub rope: RopePlan,
 }
 
 pub(super) struct Prepared {
@@ -113,10 +118,13 @@ pub(super) struct Request {
     pub reply: SyncSender<Reply<Event>>,
     pub max_new: usize,
     pub widths: Vec<u64>,
+    /// The form of this request's positions (`RopePlan::choose`).
+    pub positions: Positions,
 }
 
 struct Engine {
     max_ctx: u64,
+    rope: RopePlan,
     model: ModelSpec,
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
@@ -458,6 +466,8 @@ pub(crate) fn load_with_transport(
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
+    let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
+    rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     let load = Load {
         remote,
         cfg: cfg.clone(),
@@ -467,6 +477,7 @@ pub(crate) fn load_with_transport(
         h6: h6.to_owned(),
         nic: nic.map(Path::to_owned),
         teardown: teardown.clone(),
+        rope: rope.clone(),
     };
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
@@ -488,6 +499,7 @@ pub(crate) fn load_with_transport(
     };
     Ok(Box::new(Engine {
         max_ctx: cfg.max_ctx,
+        rope,
         model,
         vision,
         pending: vec![],
@@ -672,10 +684,13 @@ impl GenEngine for Engine {
             return Err("the Direct NIC profile has no active taps".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
+        // a request that fits the model's own context keeps its own positions, also on a longer
+        // load; its reply and verify windows stay inside the context of the form it takes
+        let (positions, ctx) = self.rope.choose(prompt.len() as u64, p.max_new, self.max_ctx);
         let (widths, max_new) = match self.widths.as_slice() {
-            &[width] if self.seed => seed_request_widths(self.max_ctx, width, prompt.len(), p)?,
+            &[width] if self.seed => seed_request_widths(ctx, width, prompt.len(), p)?,
             _ if self.seed => return Err("invalid Direct DFusion seed engine".into()),
-            choices => request_widths(self.max_ctx, choices, prompt.len(), p)?,
+            choices => request_widths(ctx, choices, prompt.len(), p)?,
         };
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(stopped()));
@@ -688,6 +703,7 @@ impl GenEngine for Engine {
             reply,
             max_new,
             widths,
+            positions,
         };
         if self
             .tx
