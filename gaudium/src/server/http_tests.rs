@@ -5357,11 +5357,18 @@ fn unbacked_lane_sampling_options_are_rejected_before_generation() {
     for extra in [r#","presence_penalty":0.5"#.to_owned(), format!(",{PERSON}")] {
         let (status, r) = h.chat(&extra);
         assert_eq!(status, 400, "{}", r.dump());
-        // Gemma 4 applies them on no lane count, so the refusal must not send the user to --parallel
+        // Gemma 4 applies them on one lane only, and the refusal says so
         let msg = s(&r, &["error", "message"]);
-        assert!(msg.contains("its engine does not apply them yet") && !msg.contains("--parallel"), "{}", r.dump());
+        assert!(msg.contains("while it is served with lanes (--parallel)"), "{}", r.dump());
     }
     assert!(h.prompts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn penalties_and_structured_output_reach_gemma4_and_inkling2_on_one_lane() {
+    for family in [ModelFamily::Gemma4, ModelFamily::Inkling2] {
+        check_lane_sampling(lane_harness_family(1, family));
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -8022,10 +8029,9 @@ fn logprob_fields_out_of_range_are_refused() {
         let (status, r) = h.chat(extra);
         assert_eq!(status, 200, "{extra}: {}", r.dump());
     }
-    // a model whose engine has no readout (Muse Glimmer on one lane) refuses rather than answering
-    // without logprobs
+    // a model whose engine has no readout refuses rather than answering without logprobs
     let h = model_harness_edit("moe", CALL_FORM_TEMPLATE, Some(CALL_FORM_CONFIG), None, |_| {}, |m| {
-        m.spec.family = crate::model_spec::ModelFamily::MuseGlimmer;
+        m.spec.family = crate::model_spec::ModelFamily::Gemma4Assistant;
     });
     let (status, r) = h.chat(",\"logprobs\":true");
     assert_eq!(status, 400, "{}", r.dump());
