@@ -1836,35 +1836,6 @@ fn build_mem_report_with_lanes(
     r
 }
 
-/// Refuses a teacher-forced reference stream holding an id the model cannot emit (negative, or at
-/// or past `vocab_out`) before anything is generated: each forced id is emitted in place of the
-/// engine's token and fed back to the embedding gather.
-///
-/// A sampled request is refused as well: the forks and the top-1 agreement teacher forcing
-/// reports compare the reference stream with the greedy token, which a sampled pick is not.
-fn check_forced_tokens(
-    force: Option<&[i32]>,
-    vocab_out: u64,
-    temperature: f32,
-) -> Result<(), String> {
-    if force.is_some() && temperature > 0.0 {
-        return Err(format!(
-            "teacher forcing compares the reference stream with the greedy token: it needs temperature 0, got {temperature}"
-        ));
-    }
-    match force
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .find(|&(_, &id)| id < 0 || id as u64 >= vocab_out)
-    {
-        Some((pos, &bad)) => Err(format!(
-            "forced token id {bad} at position {pos} is outside the model's output vocabulary (0..{vocab_out})"
-        )),
-        None => Ok(()),
-    }
-}
-
 fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
@@ -2243,6 +2214,10 @@ pub struct Inkling2Engine {
     step_samp_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
     step_k0_pipeline: bool,
+    /// `--sample-check`: on-card sampled rows the host re-sampled this request, and how many
+    /// of those picked another token.
+    samp_check_rows: u64,
+    samp_check_bad: u64,
     /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
     step_k0_hold: u64,
     embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
@@ -4049,6 +4024,8 @@ impl Inkling2Engine {
             step_fb: BTreeMap::new(),
             step_samp_fb: BTreeMap::new(),
             step_k0_pipeline: cfg.step.k0_pipeline,
+            samp_check_rows: 0,
+            samp_check_bad: 0,
             step_k0_hold: cfg.step.k0_hold,
             embed_recipes: HashMap::new(),
             final_recipes: HashMap::new(),
@@ -4955,8 +4932,22 @@ impl Inkling2Engine {
             let logits = self.step_act_addr["logits"].0;
             self.sample_from_logits(logits, params, cursor as u32)
         } else {
+            if sampled_card && params.sample_check {
+                self.sample_check(self.step_act_addr["logits"].0, params, cursor as u32, tok)?;
+            }
             Ok(tok)
         }
+    }
+
+    /// `--sample-check`: samples the raw logits row at `logits_hbm` on the host with the card's
+    /// parameters and counts whether the card's pick `card_tok` differs.
+    fn sample_check(&mut self, logits_hbm: u64, params: &GenParams, seq_pos: u32, card_tok: i32) -> Result<(), String> {
+        let host = self.sample_from_logits(logits_hbm, params, seq_pos)?;
+        self.samp_check_rows += 1;
+        if host != card_tok {
+            self.samp_check_bad += 1;
+        }
+        Ok(())
     }
 
     /// Reads back the raw logits of the first `rows` rows of the last step pass.
@@ -5045,6 +5036,8 @@ impl Inkling2Engine {
     ) -> Result<SpecOutcome, String> {
         let rows = self.spec_rows as usize;
         let k = rows - 1;
+        // [step] this engine verifies one width: a request may pin only that one
+        crate::engine::option_support::pinned_widths(&[k as u64], params)?;
         let req = self.requests;
         let use_mtp = self.mtp.is_some();
         let oracle = match self.draft.as_ref().map(|s| &s.method) {
@@ -5227,6 +5220,8 @@ impl Inkling2Engine {
                 "Inkling2 engine is poisoned after a failed stream drain; reload the model".into(),
             );
         }
+        self.samp_check_rows = 0;
+        self.samp_check_bad = 0;
         lanes::activate(self, 0);
         // vision: the request's images (taken even when the request fails) against its
         // placeholder rows
@@ -5249,7 +5244,7 @@ impl Inkling2Engine {
                 self.dims.vocab_in
             ));
         }
-        check_forced_tokens(
+        crate::engine::teacher_force::check_forced_tokens(
             params.force_tokens.as_deref(),
             self.dims.vocab_out,
             params.temperature,
@@ -5504,7 +5499,11 @@ impl Inkling2Engine {
                 (prompt_ids.len() - 1) as u32,
             )?
         } else {
-            self.read_i32_scalar(self.pf_scratch["tokens"])?
+            let tok = self.read_i32_scalar(self.pf_scratch["tokens"])?;
+            if sampled_card && params.sample_check {
+                self.sample_check(self.pf_scratch["logits"], params, (prompt_ids.len() - 1) as u32, tok)?;
+            }
+            tok
         };
         Ok(Some((first_tok, recipe_ms)))
     }
@@ -5535,48 +5534,22 @@ impl Inkling2Engine {
 
     /// Under teacher forcing, records exact soft-capped f64 NLL of `force_tokens[pos]`,
     /// logs a `ForkRecord` when `engine_tok` differs, and returns the forced token.
-    #[allow(clippy::too_many_arguments)]
     fn apply_force(
         &mut self,
         params: &GenParams,
         pos: usize,
         engine_tok: i32,
         logits_hbm: u64,
-        forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
-        nll_sum: &mut f64,
-        nll_count: &mut u64,
+        forcing: &mut crate::engine::teacher_force::Forcing,
     ) -> Result<i32, String> {
-        let Some(forced) = params
-            .force_tokens
-            .as_ref()
-            .and_then(|f| f.get(pos).copied())
-        else {
+        let Some(forced) = crate::engine::teacher_force::Forcing::forced_at(params, pos) else {
             return Ok(engine_tok);
         };
         let bytes = self.dims.vocab_out as usize * 2;
         self.dev
             .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
             .map_err(|e| format!("read logits D2H (teacher force): {e}"))?;
-        let (nll, engine_logit, forced_logit) = softcap_nll_and_logits(
-            &self.stage_io.as_slice()[..bytes],
-            self.dims.logit_softcap,
-            engine_tok,
-            forced,
-        );
-        if let Some(v) = nll {
-            *nll_sum += v;
-            *nll_count += 1;
-        }
-        if forced != engine_tok {
-            forks.push(crate::engine::qwen3::ForkRecord {
-                pos,
-                engine_token: engine_tok,
-                forced_token: forced,
-                engine_logit,
-                forced_logit,
-            });
-        }
-        Ok(forced)
+        Ok(forcing.record(pos, engine_tok, forced, &self.stage_io.as_slice()[..bytes], self.dims.logit_softcap))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5592,9 +5565,7 @@ impl Inkling2Engine {
     ) -> Result<GenReport, String> {
         let t_prefill = Instant::now();
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
-        let mut forks = Vec::new();
-        let mut nll_sum = 0.0f64;
-        let mut nll_count = 0u64;
+        let mut forcing = crate::engine::teacher_force::Forcing::default();
         let mut stopped_by_eos = false;
         let mut stopped_by_cancel = false;
         let cancelled_report = |ttft_ms: f64| GenReport {
@@ -5668,9 +5639,7 @@ impl Inkling2Engine {
                     0,
                     first_tok,
                     first_logits_hbm,
-                    &mut forks,
-                    &mut nll_sum,
-                    &mut nll_count,
+                    &mut forcing,
                 )?;
             }
             budget.record_emitted(1);
@@ -5688,7 +5657,7 @@ impl Inkling2Engine {
 
         // ---- DECODE, speculative: an engine loaded with a drafter, unless the request asks
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
-        if crate::verified::ik_decode_runs_drafter(self.draft.is_some(), params.non_speculative)
+        if crate::verified::spec_request_runs_drafter(self.draft.is_some(), params.non_speculative)
             && params.force_tokens.is_none()
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()
@@ -5833,9 +5802,7 @@ impl Inkling2Engine {
                     decode_steps + 1,
                     next_tok,
                     logits_hbm,
-                    &mut forks,
-                    &mut nll_sum,
-                    &mut nll_count,
+                    &mut forcing,
                 )?
             } else {
                 next_tok
@@ -5865,9 +5832,9 @@ impl Inkling2Engine {
             reused_tokens: start as u64,
             prefix_common: prefix_common as u64,
             generated_tokens: generated,
-            forks,
-            teacher_nll_sum: nll_sum,
-            teacher_nll_count: nll_count,
+            forks: forcing.forks,
+            teacher_nll_sum: forcing.nll_sum,
+            teacher_nll_count: forcing.nll_count,
             ttft_ms,
             prefill_tok_s,
             decode_ms,
@@ -5878,47 +5845,11 @@ impl Inkling2Engine {
             launches: decode_steps as u64,
             tokens_per_launch: rates.tokens_per_launch,
             method: method.to_string(),
+            sample_check_rows: self.samp_check_rows,
+            sample_check_mismatches: self.samp_check_bad,
             ..GenReport::default()
         })
     }
-}
-
-/// Exact `f64` negative log-likelihood of `forced` and soft-capped logits `(eng, forced)` over one
-/// `vocab_out` row stored as little-endian BF16 bytes.
-fn softcap_nll_and_logits(
-    raw_bf16: &[u8],
-    cap: f32,
-    eng: i32,
-    forced: i32,
-) -> (Option<f64>, f32, f32) {
-    let cap64 = f64::from(cap);
-    let n = raw_bf16.len() / 2;
-    let mut vals = Vec::with_capacity(n);
-    let mut max_v = f64::NEG_INFINITY;
-    for ch in raw_bf16.chunks_exact(2) {
-        let x = f64::from(crate::fp8::bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
-        let v = if cap > 0.0 {
-            (x / cap64).tanh() * cap64
-        } else {
-            x
-        };
-        if v > max_v {
-            max_v = v;
-        }
-        vals.push(v);
-    }
-    let eng_v = if eng >= 0 && (eng as usize) < n {
-        vals[eng as usize] as f32
-    } else {
-        f32::NAN
-    };
-    let Some(fi) = usize::try_from(forced).ok().filter(|&i| i < n) else {
-        return (None, eng_v, f32::NAN);
-    };
-    let fv = vals[fi];
-    let sum_exp: f64 = vals.iter().map(|&v| (v - max_v).exp()).sum();
-    let lse = max_v + sum_exp.ln();
-    (Some(lse - fv), eng_v, fv as f32)
 }
 
 #[cfg(test)]
@@ -6157,37 +6088,6 @@ mod tests {
     }
 
     #[test]
-    fn softcap_nll_matches_exact_log_softmax() {
-        let mut raw = Vec::new();
-        for &x in &[0.0f32, 30.0f32, -30.0f32, 15.0f32] {
-            raw.extend_from_slice(&crate::fp8::f32_to_bf16_rne(x).to_le_bytes());
-        }
-        let (nll_none, e0, f0) = softcap_nll_and_logits(&raw, 0.0, 1, 3);
-        let exp_none = {
-            let m = 30.0f64;
-            let lse = m + ((0.0 - m).exp() + 1.0 + (-60.0f64).exp() + (-15.0f64).exp()).ln();
-            lse - 15.0
-        };
-        assert!((nll_none.unwrap() - exp_none).abs() < 1e-12);
-        assert!((e0 - 30.0).abs() < 1e-5);
-        assert!((f0 - 15.0).abs() < 1e-5);
-
-        let (nll_cap, e1, f1) = softcap_nll_and_logits(&raw, 30.0, 1, 3);
-        let c = 30.0f64;
-        let vs = [
-            0.0f64,
-            (30.0 / c).tanh() * c,
-            (-30.0 / c).tanh() * c,
-            (15.0 / c).tanh() * c,
-        ];
-        let m = vs[1];
-        let lse = m + vs.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
-        assert!((nll_cap.unwrap() - (lse - vs[3])).abs() < 1e-12);
-        assert!((e1 - vs[1] as f32).abs() < 1e-5);
-        assert!((f1 - vs[3] as f32).abs() < 1e-5);
-    }
-
-    #[test]
     fn routed_and_sampled_graphs_have_unique_tensor_names() {
         let mut fmts = vec![packer::IkExpertFmt::W4; 24];
         for f in fmts.iter_mut().skip(20) {
@@ -6285,22 +6185,6 @@ mod tests {
         assert_eq!(p.weights.get("L0_W13_s"), Some(&gu_w4.scale_bytes));
         assert_eq!(p.weights.get("L20_W2_c"), Some(&dn_w8.code_bytes));
         assert_eq!(p.weights.get("L20_W2_s"), Some(&dn_w8.scale_bytes));
-    }
-
-    #[test]
-    fn forced_tokens_outside_the_vocabulary_are_refused() {
-        assert!(check_forced_tokens(None, 10, 0.0).is_ok());
-        assert!(check_forced_tokens(Some(&[]), 10, 0.0).is_ok());
-        assert!(check_forced_tokens(Some(&[0, 5, 9]), 10, 0.0).is_ok());
-        let e = check_forced_tokens(Some(&[1, -1, 2]), 10, 0.0).unwrap_err();
-        assert!(e.contains("-1") && e.contains("position 1"), "{e}");
-        let e = check_forced_tokens(Some(&[1, 2, 10]), 10, 0.0).unwrap_err();
-        assert!(e.contains("10 at position 2") && e.contains("(0..10)"), "{e}");
-        assert!(check_forced_tokens(Some(&[i32::MAX]), 10, 0.0).is_err());
-        // a sampled request is refused, an unforced one is not
-        let e = check_forced_tokens(Some(&[1, 2]), 10, 0.7).unwrap_err();
-        assert!(e.contains("temperature 0"), "{e}");
-        assert!(check_forced_tokens(None, 10, 0.7).is_ok());
     }
 
     #[test]

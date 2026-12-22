@@ -308,6 +308,17 @@ pub fn set_several_models(several: bool) {
     SEVERAL_MODELS.store(several, Ordering::Relaxed);
 }
 
+/// Whether this process serves several models (set by [`set_several_models`]).
+pub fn several_models() -> bool {
+    SEVERAL_MODELS.load(Ordering::Relaxed)
+}
+
+/// Records that the load running now serves its model without `flag`, which was asked for
+/// (`engine::option_support`): the start log and `/props` say so.
+pub fn note_off(flag: &'static str, why: String) {
+    let _ = note(Ok(Some(Unavailable { flag, why })));
+}
+
 /// A feature asked for that a model is served without, and why: the server shows it in `/props`
 /// and the Web UI, so that a feature is never silently absent.
 #[derive(Debug, Clone, PartialEq, Eq)]

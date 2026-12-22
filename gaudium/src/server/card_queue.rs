@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::card_share::{
-    abandons_open, device_free, granted, idle_releases, lock_lost, release_done, state_name,
+    abandons_open, device_free, granted, idle_releases, lock_lost, max_wait_due, release_done, state_name,
     wants_ticket, CardMember, Closing, IdleFacts, IdleLimits,
 };
 use crate::verified::{CsEvent, CsState};
@@ -117,6 +117,8 @@ impl CardQueueConfig {
     pub const DEFAULT_RELEASE_S: u64 = 1800;
     pub const DEFAULT_FAIR_WAIT_S: u64 = 600;
     pub const DEFAULT_FAIR_PAUSE_S: u64 = 10;
+    /// Off: a job may wait as long as the chats leave no pause (`docs/card-sharing.md` 7).
+    pub const DEFAULT_MAX_WAIT_S: u64 = 0;
 
     /// The state directory of `tool` when none is given: `GAUDI_CARDLOCK_DIR`, else the parent
     /// of the directory the tool lives in (a bare name found on `PATH`, links resolved).
@@ -1042,32 +1044,53 @@ impl CardQueue {
         }
     }
 
-    /// What the idle rules see now, and their verdict.
-    pub fn idle_verdict(&self, active: u64, hold: bool, idle_s: u64) -> Option<String> {
-        let mut g = self.lock();
-        self.refresh_view(&mut g, Duration::from_secs(2));
+    /// What the idle rules see: `active` requests run, `queued` wait for their turn.
+    fn idle_facts(&self, g: &mut Inner, active: u64, queued: u64, hold: bool, idle_s: u64) -> IdleFacts {
+        self.refresh_view(g, Duration::from_secs(2));
         let (waiters, waited_s) = g
             .view
             .others(&self.cfg.owner, std::process::id(), now_unix());
-        let facts = IdleFacts {
+        IdleFacts {
             // a load that has begun or waits (a model switch from the engine endpoint included)
             // counts like a request
             active: active.saturating_add(g.wanted),
+            queued,
             hold,
             // a lock that was broken from outside goes like an explicit park
             park: g.lost,
             waiters,
             idle_s,
             waited_s,
-        };
+        }
+    }
+
+    /// The oldest waiting job has waited `--card-fair-max-wait`: no request may start until
+    /// the card has gone back ([`max_wait_due`]).
+    pub fn max_wait_due(&self, hold: bool) -> bool {
+        let mut g = self.lock();
+        let facts = self.idle_facts(&mut g, 0, 0, hold, 0);
+        max_wait_due(g.member.state(), &facts, &self.cfg.limits)
+    }
+
+    /// What the idle rules see now, and their verdict: `active` requests run, `queued` wait for
+    /// their turn.
+    pub fn idle_verdict(&self, active: u64, queued: u64, hold: bool, idle_s: u64) -> Option<String> {
+        let mut g = self.lock();
+        let facts = self.idle_facts(&mut g, active, queued, hold, idle_s);
         if !idle_releases(g.member.state(), &facts, &self.cfg.limits) {
             return None;
         }
+        let between = max_wait_due(g.member.state(), &facts, &self.cfg.limits);
+        let (waiters, waited_s) = (facts.waiters, facts.waited_s);
         if g.lost {
             return Some("the queue no longer lists this server as the holder".into());
         }
         Some(
             match g.view.tickets.iter().find(|t| t.owner != self.cfg.owner) {
+                Some(t) if waiters > 0 && between => format!(
+                    "yielded the card to {} between two requests: it had waited {} s, the most --card-fair-max-wait allows",
+                    t.owner, waited_s
+                ),
                 Some(t) if waiters > 0 => format!(
                     "yielded the card to {} (waiting {} s) after {idle_s} s idle",
                     t.owner, waited_s
@@ -1128,11 +1151,12 @@ impl CardQueue {
             None => out.push_str(",\"holder\":null"),
         }
         out.push_str(&format!(
-            ",\"limits\":{{\"idle_yield_s\":{},\"fair_wait_s\":{},\"fair_pause_s\":{},\"idle_release_s\":{}}}",
+            ",\"limits\":{{\"idle_yield_s\":{},\"fair_wait_s\":{},\"fair_pause_s\":{},\"idle_release_s\":{},\"fair_max_wait_s\":{}}}",
             self.cfg.limits.yield_s,
             self.cfg.limits.fair_s,
             self.cfg.limits.pause_s,
-            self.cfg.limits.release_s
+            self.cfg.limits.release_s,
+            self.cfg.limits.max_wait_s
         ));
         if let Some(e) = &g.error {
             out.push_str(&format!(",\"last_error\":{}", jq(e)));
@@ -1690,6 +1714,7 @@ esac
                 pause_s: 10,
                 fair_s: 600,
                 release_s: 0,
+                max_wait_s: 0,
             },
             control: Control::Scan(d.join("accel0")),
             beat_s: 1,
@@ -2110,18 +2135,54 @@ esac
         q.begin_load().unwrap();
         q.end_load(true);
         drop(w);
-        assert_eq!(q.idle_verdict(0, true, 0), None);
+        assert_eq!(q.idle_verdict(0, 0, true, 0), None);
         fs::write(
             d.join("holder"),
             "owner=dev/other\npid=1\nsince=1\nlease_until=2\n",
         )
         .unwrap();
-        until("noticed", || q.idle_verdict(0, true, 0).is_some());
+        until("noticed", || q.idle_verdict(0, 0, true, 0).is_some());
         assert_eq!(
-            q.idle_verdict(1, true, 0),
+            q.idle_verdict(1, 0, true, 0),
             None,
             "never while a request runs"
         );
+        q.shutdown();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // #263: with a max wait set, chats that leave no pause still let a job in, between two of them
+    #[test]
+    fn past_the_max_wait_the_card_goes_back_between_two_requests() {
+        let d = dir("maxwait");
+        let mut cfg = test_config(&d);
+        cfg.limits.max_wait_s = 1800;
+        let q = CardQueue::new(cfg);
+        q.start();
+        let w = q.want();
+        fs::write(d.join("grant"), "").unwrap();
+        q.wait_turn(&|| false).unwrap();
+        q.begin_load().unwrap();
+        q.end_load(true);
+        drop(w);
+        let job = |waited: u64| {
+            fs::write(
+                d.join("queue/5.5.5"),
+                format!("owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={}\n", now_unix() - waited),
+            )
+            .unwrap();
+            q.lock().view_at = None;
+        };
+        // a chat runs or waits for its turn at every look: no pause ever comes
+        job(1799);
+        assert!(!q.max_wait_due(false));
+        assert_eq!(q.idle_verdict(0, 1, false, 0), None, "the fair pause never comes");
+        job(1800);
+        assert!(q.max_wait_due(false));
+        assert!(!q.max_wait_due(true), "hold beats it");
+        assert_eq!(q.idle_verdict(1, 1, false, 0), None, "never while a request runs");
+        let why = q.idle_verdict(0, 1, false, 0).unwrap();
+        assert!(why.contains("dev/a") && why.contains("between two requests"), "{why}");
         q.shutdown();
         let _ = fs::remove_dir_all(&d);
     }
@@ -2135,7 +2196,7 @@ esac
         q.begin_load().unwrap();
         q.end_load(true);
         drop(w);
-        assert_eq!(q.idle_verdict(0, false, 99_999), None, "nobody waits");
+        assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
         let now = now_unix();
         fs::write(
             d.join("queue/5.5.5"),
@@ -2143,12 +2204,12 @@ esac
         )
         .unwrap();
         q.lock().view_at = None;
-        assert_eq!(q.idle_verdict(0, false, 59), None);
-        let why = q.idle_verdict(0, false, 60).unwrap();
+        assert_eq!(q.idle_verdict(0, 0, false, 59), None);
+        let why = q.idle_verdict(0, 0, false, 60).unwrap();
         assert!(why.contains("dev/a"), "{why}");
-        assert_eq!(q.idle_verdict(0, true, 99_999), None, "hold");
+        assert_eq!(q.idle_verdict(0, 0, true, 99_999), None, "hold");
         let w = q.want();
-        assert_eq!(q.idle_verdict(0, false, 60), None, "a load wants the card");
+        assert_eq!(q.idle_verdict(0, 0, false, 60), None, "a load wants the card");
         drop(w);
         q.shutdown();
         let _ = fs::remove_dir_all(&d);

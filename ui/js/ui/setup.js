@@ -1,7 +1,7 @@
 import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { engineAction, getEngine, getDFusion, setDFusion, manage } from '../lib/api.js';
-import { choose, features, profiles, whenFree } from '../lib/setup.js';
+import { choose, features, profiles, slotContext, whenFree } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
 const unique = values => [...new Set(values)];
@@ -22,6 +22,7 @@ async function reconnect(instance) {
 
 function Registration({ initial, cancel, apply, pending, folders }) {
   const [form, update] = useState(initial);
+  const split = slotContext(form.context, form.parallel);
   const pick = path => {
     const name = value => value.split('/').pop().replace(/\.gguf$/i, '');
     const auto = !form.id || form.id === name(form.path);
@@ -38,16 +39,21 @@ function Registration({ initial, cancel, apply, pending, folders }) {
     <label>Display name<input type="text" value=${form.id} placeholder="A unique name for this model" disabled=${!!pending}
       onInput=${e => update({ ...form,id:e.target.value })} /></label>
     <details class="engine-details"><summary>Context and optional drafter</summary>
-      <div class="setup-fields"><label>Context length<input type="number" min="1" value=${form.context}
+      <div class="setup-fields"><label>Context length (total of all slots)<input type="number" min="1" value=${form.context}
         onInput=${e => update({ ...form,context:e.target.value })} /></label>
+      <label>Parallel slots<input type="number" min="1" step="1" value=${form.parallel}
+        onInput=${e => update({ ...form,parallel:e.target.value })} /></label>
+      <small aria-live="polite">${split.error || (split.slots > 1
+        ? `${split.perSlot.toLocaleString('en-US')} tokens per slot${split.unused ? ` (${split.unused.toLocaleString('en-US')} unused: a slot holds whole chunks of 4,096)` : ''}`
+        : `${split.perSlot.toLocaleString('en-US')} tokens for the one slot`)}</small>
       <label>Drafter folder<input type="text" list="draft-choices" value=${form.draft}
         onInput=${e => update({ ...form,draft:e.target.value })} /></label>
       <datalist id="draft-choices">${folders.map(path => html`<option value=${path} />`)}</datalist></div>
     </details>
-    <small>Gaudium checks the files, saves the model and restarts the server to load it. New models use Wave, automatic precision and one lane.</small>
+    <small>Gaudium checks the files, saves the model and restarts the server to load it. New models use Wave and automatic precision; the slots share the context.</small>
     <div class="setup-load"><button class="btn" disabled=${!!pending} onClick=${cancel}>Cancel</button>
-      <button class="btn primary" disabled=${!!pending || !form.id.trim() || !form.path.trim() || !(Number(form.context)>0)}
-        onClick=${() => apply({ ...form, id:form.id.trim(), context:Number(form.context) })}>Add and load</button></div>
+      <button class="btn primary" disabled=${!!pending || !form.id.trim() || !form.path.trim() || !!split.error}
+        onClick=${() => apply({ ...form, id:form.id.trim(), context:Number(form.context), parallel:split.slots })}>Add and load</button></div>
   </div>`;
 }
 
@@ -137,7 +143,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
   if (!catalog) return html`<div class="notice">${error || 'Reading model settings…'}</div>`;
   const begin = (path='', draft='') => {
     setError(''); setEdit(null);
-    add({ id:path.split('/').pop().replace(/\.gguf$/i,''), path, draft, context:'4096' });
+    add({ id:path.split('/').pop().replace(/\.gguf$/i,''), path, draft, context:'4096', parallel:'1' });
   };
   const load = async (registration = null) => {
     const target = registration?.id || row.id;

@@ -196,6 +196,7 @@ pub(super) fn build_embed_harness(
             tokenizer: tok,
             extra_eos_ids: Vec::new(),
             max_ctx: mctx,
+            ctx_budget: super::ctx_budget::CtxBudget { total: mctx, slots: 1 },
             gemma_closes_thought: false,
             chat: None,
             qwen4_protocol: false,

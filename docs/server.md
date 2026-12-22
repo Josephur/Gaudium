@@ -394,19 +394,23 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
   `display_name`, `owned_by`, `context_length`, `architecture.input_modalities` (the inputs it takes),
   and `meta` (`n_ctx_train`, `speculative`, `precision`, the greedy and sampled method labels, `family`,
-  `layers`, `hidden`, `drafter`); with several models served also `status.value` and `resident`.
+  `layers`, `hidden`, `drafter`, and for a generation model `context_budget`, see 8.3); with several
+  models served also `status.value` and `resident`.
 - `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
   (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
-  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`,
-  and which optional features the server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts,
-  `cors_proxy_enabled`).
+  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
+  (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
+  server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts, `cors_proxy_enabled`). After the
+  model's first load, `options_off` lists each load option asked for that its engine does not honour
+  (`{"flag", "why"}`): a server of several models serves that model without it, and a process that
+  serves one model refuses the option at the start instead.
 - `POST /models/load` loads the named model on the card and answers when it is ready (503 when the load
   fails); `POST /models/unload` parks the engine (409 while a request runs).
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
   (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
   the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
-  model's run facts and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
+  model's run facts, `context_budget` and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
   old model starts releasing the card until the new one is ready (null otherwise). The `hello` names
   the model the card holds until the switch releases it, then the new one. A server started with `--card-queue` (8.1) adds the states
   `queued` (waiting for the card) and `stuck`, and the object `card_queue`.
@@ -419,7 +423,8 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 
 With `--card-queue <tool>` the server is an ordinary member of the site's card queue
 (`card-sharing.md`, the protocol): it opens the card only after the queue granted it, and gives it back
-by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--idle-release`). Without
+by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--card-fair-max-wait`,
+`--idle-release`). Without
 the flag nothing changes (`--idle-park`).
 
 A request that finds the card with another job queues for it in the user lane: next after the running
@@ -463,6 +468,32 @@ give is `null`.
 - A source that cannot be read leaves serving alone. `error` gives the reason and the readout shows it.
   A library that fails to load or open is tried again after 30 s.
 
+### 8.3 Context and parallel slots
+
+`--max-ctx` (or a model's own `--model-ctx <id>=N`) is the **total** context of a model, shared by its
+`--parallel` slots. Each slot gets an even share in whole chunks of 4,096 tokens: `--max-ctx 1048576
+--parallel 4` serves four slots of 262,144 tokens, and one request may use up to one slot's share. One
+slot keeps the whole budget. The slots are the lanes the model is really served with: a model that
+falls back to one lane (its engine or drafter has no batched steps; the start log says why) keeps the
+whole budget, and a Direct alias serves the lanes asked or refuses to start. The server splits the budget once, before memory planning, and plans,
+admits and reports with the per-slot figure; the slots together never exceed the total. A split that
+leaves part of the budget unused (whole chunks per slot) is logged at start with the nearest totals that
+split exactly. A total below one chunk per slot is refused at start with the smallest total that works.
+An embedding model's context is its input limit and is not split.
+
+The API reports the split: `context_length` in `GET /v1/models` and `n_ctx` elsewhere are one slot's
+share, and `meta.context_budget` (also in `info` of `GET /gaudium/engine`) is
+`{"total", "slots", "per_slot"}`. The Web UI's model registration form takes the total and the number
+of slots, and shows the per-slot figure as either is edited, before anything loads.
+
+**Migrating a deployment that gave the context per lane.** Until this change each lane received the
+whole `--max-ctx` / `--model-ctx`, so `--max-ctx 262144 --parallel 2` planned two lanes of 262,144
+tokens. The same flags now plan two lanes of 131,072. To keep the old per-lane context, multiply the
+configured value by the lane count (`--max-ctx 524288 --parallel 2`); the memory plan is then the same
+as before. A server with one lane, and a model registered from the Web UI before this change (saved with
+one slot), is unaffected.
+
+## 9. The live protocol
 
 `GET /gaudium/events` is a server-sent event stream of JSON objects, each with a `type`. On connect it
 sends `hello`, then `engine`, then the last `live` record if a request ran; after that every event as it

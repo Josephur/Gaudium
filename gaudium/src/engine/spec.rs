@@ -155,11 +155,29 @@ impl SpecConfig {
 
 /// Host twin of the chain branch of `gaudium_accept_t`: accepted draft count for one step.
 pub fn chain_accept(ids: &[i32], tokens: &[i32]) -> usize {
-    let mut a = 0usize;
-    while a + 1 < ids.len() && a < tokens.len() && ids[a + 1] == tokens[a] {
-        a += 1;
+    // the tokens run out at row `i`: every row before it matched its draft
+    match chain_emit(ids, |i| tokens.get(i).copied().ok_or(i)) {
+        Ok(toks) => toks.len().saturating_sub(1),
+        Err(i) => i,
     }
-    a
+}
+
+/// The tokens a chain verify step of rows `ids` (`ids[0]` the last token, `ids[1..]` the drafts)
+/// emits: row `i`'s token, `pick(i)`, for each row up to and including the first whose token is
+/// not the next draft, or the last row. `pick` is called in row order and only for the rows
+/// emitted, so a host sampler reads no row past the first miss. The one host form of the accept
+/// rule (`chain_accept` is its count of accepted drafts).
+// TODO(rusty-bends-overhaul): len(emit) == 1 + the longest i with ids[1..=i] == picks[0..i], at most ids.len().
+pub fn chain_emit<E>(ids: &[i32], mut pick: impl FnMut(usize) -> Result<i32, E>) -> Result<Vec<i32>, E> {
+    let mut toks = Vec::with_capacity(ids.len());
+    for i in 0..ids.len() {
+        let tok = pick(i)?;
+        toks.push(tok);
+        if i + 1 >= ids.len() || ids[i + 1] != tok {
+            break;
+        }
+    }
+    Ok(toks)
 }
 
 /// Verify-width policy of a chain drafter: the candidate widths as chain shapes of the shared
@@ -4894,6 +4912,25 @@ mod tests {
         assert_eq!(chain_accept(&[5], &[6]), 0);
         // a later match after a miss must not extend the prefix
         assert_eq!(chain_accept(&[5, 1, 7, 8], &[6, 7, 8, 9]), 0);
+    }
+
+    #[test]
+    fn chain_emit_reads_rows_only_up_to_the_first_miss() {
+        let rows = [6, 9, 8, 9];
+        let mut read = Vec::new();
+        let toks = chain_emit::<()>(&[5, 6, 7, 8], |i| {
+            read.push(i);
+            Ok(rows[i])
+        })
+        .unwrap();
+        assert_eq!(toks, vec![6, 9]);
+        assert_eq!(read, vec![0, 1]);
+        // every draft accepted: the last row's token is the bonus
+        assert_eq!(chain_emit::<()>(&[5, 6, 7], |i| Ok([6, 7, 1][i])).unwrap(), vec![6, 7, 1]);
+        assert!(chain_emit::<()>(&[], |_| Ok(0)).unwrap().is_empty());
+        assert_eq!(chain_accept(&[], &[1]), 0);
+        assert_eq!(chain_accept(&[5, 6, 7], &[6]), 1);
+        assert_eq!(chain_emit(&[5], |_| Err::<i32, _>("bad")).unwrap_err(), "bad");
     }
 
     #[test]

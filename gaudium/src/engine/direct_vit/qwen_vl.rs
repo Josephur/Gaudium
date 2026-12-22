@@ -27,6 +27,7 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         adapter: vec![n(vs.merged_width())?, n(vs.merged_width())?, n(vs.out_hidden)?],
         adapter_tanh: false,
         activations: 1,
+        routed: false,
     })
 }
 
@@ -134,6 +135,24 @@ pub(crate) enum Fault {
 impl From<String> for Fault {
     fn from(e: String) -> Self {
         Fault::Request(e)
+    }
+}
+
+/// Where a load places its encoder, decided before the card is opened.
+#[derive(Clone)]
+pub(crate) enum Site {
+    Card(Tower),
+    /// Host memory it may hold.
+    Host(u64),
+}
+
+impl Site {
+    /// HBM of the encoder's weights and its scratch.
+    pub(crate) fn hbm_split(&self) -> super::Result<[u64; 2]> {
+        match self {
+            Site::Card(tower) => DirectVit::hbm_split(tower),
+            Site::Host(_) => Ok([0; 2]),
+        }
     }
 }
 

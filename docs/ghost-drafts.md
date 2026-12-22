@@ -16,7 +16,9 @@ images).
 gaudium --serve ... --ghost-drafts
 ```
 
-`GET /props` then carries `"ghost_drafts": {"enabled": true}`, and the Web UI shows a
+`GET /props` then carries `"ghost_drafts": {"enabled": true}` for each model whose engine reports
+its drafts (the Qwen3 / Qwen3.5 / Qwen3.8 and Qwen4 engines and the Direct engines that preview
+them; not Gemma 4 or Inkling 2), and the Web UI shows a
 **Ghost drafts** checkbox in its settings (on by default once offered). A server without the
 flag adds nothing to `/props`, and the checkbox is not shown.
 

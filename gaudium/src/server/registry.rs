@@ -139,6 +139,19 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
             cfg.max_ctx
         ));
     }
+    // The context above is the model's total; `parallel` slots share it (`ctx_budget`).
+    let slots = match v.get("parallel") {
+        None => 1,
+        Some(p) => p
+            .as_u64()
+            .filter(|&n| crate::verified::ln_lanes_arg_ok(n, crate::engine::MAX_EMBED_LANES))
+            .ok_or_else(|| {
+                format!(
+                    "Parallel slots must be between 1 and {}.",
+                    crate::engine::MAX_EMBED_LANES
+                )
+            })?,
+    };
     let text = ModelText::open(&dir)?;
     let spec = text.spec()?;
     spec.validate().map_err(|e| e.to_string())?;
@@ -167,10 +180,13 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
         ModelRunOptions {
             draft_model,
             max_ctx: Some(ctx),
-            parallel: Some(1),
+            parallel: Some(slots),
             ..Default::default()
         },
     ));
+    if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+        super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
+    }
     if cfg.mock_engine.is_none() {
         let (engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         let cap = crate::media::probe::probe_hw_media()
@@ -183,7 +199,7 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
         }
     }
     Ok(format!(
-        r#"{{"id":{},"path":{},"draft":{},"context":{ctx}}}"#,
+        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{slots}}}"#,
         jq(id),
         jq(field(v, "path")),
         jq(draft)

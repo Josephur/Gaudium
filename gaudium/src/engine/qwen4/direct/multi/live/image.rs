@@ -1,9 +1,11 @@
-//! Host vision for the replay owner. A projected prompt tile enters the
+//! Images of the replay owner, encoded on the card or the host. A projected prompt tile enters the
 //! same target program after the token lookups. PLE still sees the pad IDs.
 use super::*;
 use crate::engine::qwen4::direct::decode::PickRejected;
+use crate::engine::direct_vit::qwen_vl::{Encoder, Fault, QwenVision, Site};
 use crate::vision::{
-    host_vit::{HostEncodeOutcome, HostVision},
+    host_vit::HostVision,
+    kept::KeptImages,
     mrope::{layout_prompt, mrope_rows},
     PreparedImage, PromptLayout, VisionReport, VisionSpec,
 };
@@ -36,18 +38,37 @@ pub(super) fn split_lookup<'a>(section: &mut Section<'a>, rows: u64) -> Result<&
 
 pub(super) struct Tower {
     spec: VisionSpec,
-    host: HostVision,
-    active: Option<(PromptLayout, usize, VisionReport)>,
+    encoder: Encoder,
+    /// The last request's encoded images: a conversation sends them again with every turn.
+    kept: KeptImages,
+    active: Option<Active>,
+}
+
+struct Active {
+    layout: PromptLayout,
+    /// The end of the rewritten rotary rows.
+    hi: usize,
+    report: VisionReport,
+    /// The projected rows of every image, in prompt order.
+    rows: Vec<u8>,
 }
 
 impl Tower {
-    pub(super) fn load(store: &SafetensorsStore, spec: VisionSpec, budget: u64) -> Result<Self> {
-        let host = HostVision::load(store, &spec, budget)?;
-        Ok(Self {
-            spec,
-            host,
-            active: None,
-        })
+    pub(super) fn load(
+        s: &mut DagSession,
+        kernels: &Path,
+        store: &SafetensorsStore,
+        spec: VisionSpec,
+        site: Site,
+    ) -> Result<Self> {
+        let encoder = match site {
+            Site::Card(tower) => Encoder::Card(
+                QwenVision::load(s, kernels, store, &spec, tower)
+                    .map_err(|e| format!("Direct vision encoder: {e}"))?,
+            ),
+            Site::Host(budget) => Encoder::Host(Box::new(HostVision::load(store, &spec, budget)?)),
+        };
+        Ok(Self { spec, encoder, kept: KeptImages::default(), active: None })
     }
 
     pub(super) fn begin(
@@ -82,20 +103,23 @@ impl Tower {
             return Err("invalid Direct vision layout".into());
         }
         let start = Instant::now();
-        self.host.begin_request(n).map_err(PickRejected)?;
-        for (img, span) in images.iter().zip(&layout.spans) {
-            s.lease.verify()?;
-            if img.n_tokens() != span.len {
-                return Err(PickRejected("image span does not match its projection".into()).into());
+        s.lease.verify()?;
+        if images.iter().zip(&layout.spans).any(|(img, span)| img.n_tokens() != span.len) {
+            return Err(PickRejected("image span does not match its projection".into()).into());
+        }
+        let encoder = &mut self.encoder;
+        let rows = match self.kept.rows(images.to_vec(), |missing| encoder.encode(s.s, missing, cancelled)) {
+            Ok((rows, _)) => {
+                let bytes: Vec<u8> = rows.iter().flat_map(|(_, r)| r.iter()).flat_map(|v| v.to_le_bytes()).collect();
+                bytes
             }
-            if self
-                .host
-                .encode_image(img, span.emb_row, cancelled)
-                .map_err(PickRejected)?
-                == HostEncodeOutcome::Cancelled
-            {
-                return Ok(false);
-            }
+            Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
+            Err(Fault::Request(_)) if cancelled() => return Ok(false),
+            Err(Fault::Request(e)) => return Err(PickRejected(e).into()),
+        };
+        // The spans follow the images in order, so their rows are consecutive.
+        if rows.len() != n * ROW || layout.spans.iter().try_fold(0, |at, sp| (sp.emb_row == at).then_some(at + sp.len)) != Some(n) {
+            return Err("Direct vision encoder returned other rows than the prompt holds".into());
         }
         let encode_ms = start.elapsed().as_secs_f64() * 1000.;
         let start = Instant::now();
@@ -110,7 +134,7 @@ impl Tower {
             rope_delta: layout.delta,
             ..Default::default()
         };
-        self.active = Some((layout, hi, report));
+        self.active = Some(Active { layout, hi, report, rows });
         Ok(true)
     }
 
@@ -154,8 +178,7 @@ impl Tower {
         s: &mut Session<'_, '_>,
         model: &ModelSpec,
     ) -> Result<Option<VisionReport>> {
-        self.host.release_request_embeddings();
-        let Some((layout, hi, report)) = self.active.take() else {
+        let Some(Active { layout, hi, report, .. }) = self.active.take() else {
             return Ok(None);
         };
         let lo = layout.first_image_slot().ok_or("missing image range")?;
@@ -164,8 +187,8 @@ impl Tower {
     }
 
     pub(super) fn overlaps(&self, pos: usize, n: usize) -> bool {
-        self.active.as_ref().is_some_and(|(layout, _, _)| {
-            layout
+        self.active.as_ref().is_some_and(|a| {
+            a.layout
                 .spans
                 .iter()
                 .any(|span| pos < span.end() && span.start < pos + n)
@@ -178,13 +201,13 @@ impl Tower {
         pos: usize,
         ids: &[i32],
     ) -> Result<Vec<u8>> {
-        let (layout, _, _) = self.active.as_ref().ok_or("missing projected rows")?;
+        let Active { layout, rows, .. } = self.active.as_ref().ok_or("missing projected rows")?;
         let table = s.pairs[0].bindings.bank("embed_table")?;
         projected(
             layout,
             pos,
             ids,
-            |row| Ok(self.host.embeddings_bytes_slice(row, 1)?.to_vec()),
+            |row| Ok(rows.get(row * ROW..(row + 1) * ROW).ok_or("image row outside its projection")?.to_vec()),
             |id| {
                 s.buf
                     .read(s.s, table.subspan(id as u64 * ROW as u64, ROW as u64)?)
