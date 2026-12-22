@@ -357,6 +357,50 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
     Ok(())
 }
 
+/// `--build-cache`: compiles into the recipe cache the routed-experts recipe of every padded row
+/// count the tiles of `widths` launch (`moe::routed_prefill_rows`), so a prompt's last tile
+/// finds it there. Returns how many it compiled (the others were in the cache). No-op unless the
+/// load runs the routed MoE form.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_widths(
+    spec: &ModelSpec,
+    prefill_tile: u64,
+    widths: &std::collections::BTreeSet<u64>,
+    api: &Arc<SynapseApi>,
+    cache: &RecipeCache,
+    driver_version: &str,
+    verbose: bool,
+) -> Result<u64, String> {
+    if !(spec.is_moe() && spec.moe_routed) {
+        return Ok(0);
+    }
+    let rows: std::collections::BTreeSet<u64> = widths
+        .iter()
+        .map(|&w| moe::routed_prefill_rows(w, prefill_tile))
+        .collect();
+    let mut compiled = 0u64;
+    for &t in &rows {
+        for stage in [false, true] {
+            if stage && !staged_form(spec) {
+                continue;
+            }
+            let r = moe::build_prefill_routed_graph(spec, t, stage)
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile routed-experts prefill T={t}: {e}"))?;
+            compiled += u64::from(!r.from_cache);
+            if verbose || !r.from_cache {
+                eprintln!(
+                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                    r.name,
+                    r.from_cache,
+                    r.ws_size as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+    }
+    Ok(compiled)
+}
+
 impl RoutedPrefill {
     /// End of the rows of a layer output buffer a tile of `tile_len` rows may leave undefined:
     /// rows `tile_len..` up to this end hold no defined row. With routed experts the recipe of a
@@ -485,12 +529,16 @@ impl RoutedPrefill {
         prefill_tile: u64,
         l: usize,
         tile_len: u64,
+        width: u64,
         xout: u64,
     ) -> Result<(), String> {
         if !self.on {
             return Ok(());
         }
-        let rows = moe::routed_prefill_rows(tile_len, prefill_tile);
+        // `tile_len` prompt rows of a tile `width` rows wide (wider when its last rows are padded
+        // past the prompt's end): the padded rows take the zeroed ids below and are left out of
+        // the staging's expert counts, like the rows past the tile
+        let rows = moe::routed_prefill_rows(width.max(tile_len), prefill_tile);
         // the padded rows' routing ids: whatever the scratch held, made valid expert ids
         if rows > tile_len {
             let &rid = scratch
@@ -655,7 +703,7 @@ pub(super) fn run_super(
         let t_super = prefill::now();
         // recipes of every tile (the last tiles of a long prompt read more cache chunks)
         let (p0s, maxc) = (pos as u64, eng.max_chunks);
-        let nch_of = move |t: u64| (p0s + (t + 1) * tile).div_ceil(KV_CHUNK).clamp(1, maxc);
+        let nch_of = move |t: u64| chunks_for(p0s + (t + 1) * tile, maxc);
         eng.ensure_embed_recipe(tile)?;
         for t in 0..n_tiles {
             eng.ensure_attn_layer_recipe(tile, nch_of(t))?;
@@ -678,6 +726,10 @@ pub(super) fn run_super(
             let at = host.cursor(t)? as usize;
             eng.stage_prefill_cursor(at, p0, resume)?;
             xfers.push((at, 8, sb.cursor(t)?));
+            // the tile's `pf_rows` pair beside its cursor: every row of a full tile is valid
+            let ar = at + PF_ROWS_OFF as usize;
+            stage_pf_rows(&mut eng.stage_io.as_mut_slice()[ar..ar + 8], tile)?;
+            xfers.push((ar, 8, sb.cursor(t)? + PF_ROWS_OFF));
         }
         eng.dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &xfers)
@@ -761,6 +813,7 @@ pub(super) fn run_super(
                         *gdn_parity,
                     )?;
                     pool.insert("zero_slot".to_string(), eng.weights_addr["zero_slot"]);
+                    pool.insert("pf_rows".to_string(), sb.cursor(t)? + PF_ROWS_OFF);
                     pool.insert("L_S_in".to_string(), io.s_in);
                     pool.insert("L_S_out".to_string(), io.s_out);
                     pool.insert("L_cs_in".to_string(), io.cs_in);

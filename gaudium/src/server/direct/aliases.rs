@@ -304,6 +304,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
@@ -369,6 +370,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
@@ -701,8 +703,9 @@ pub fn run_routed_server(
                 if par == 1 && req_ctx > 1_048_576 {
                     return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
                 }
-                if par > 1 && (!(512..=8_192).contains(&req_ctx) || req_ctx % 512 != 0) {
-                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires a context of 512..=8192 per lane (multiple of 512; 1-lane supports up to 1048576), got {req_ctx} per lane"));
+                if par > 1 {
+                    crate::engine::muse_glimmer::direct::batch::lane_context(par as u32, req_ctx)
+                        .map_err(|e| format!("Direct alias {id} batched mode (--parallel {par}): {e}"))?;
                 }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);

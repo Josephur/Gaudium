@@ -851,6 +851,8 @@ fn print_usage() {
          \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
          \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
          \x20                       if present, else analytical)\n\
+         \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
+         \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\
          \x20                       Only the Web UI's files, GET /health and OPTIONS go without it\n\
          \x20 --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that\n\
@@ -1387,9 +1389,12 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
-         \x20                       text batches at 512 to 8192 tokens in multiples of 512, or\n\
-         \x20                       images up to 1048576 tokens on one lane. Images are encoded on\n\
+         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.\n\
+         \x20                       One lane holds up to 1048576 tokens of text or images. Two or\n\
+         \x20                       more lanes hold text, a multiple of 512 tokens each; above\n\
+         \x20                       8192 their full-attention layers read keys in 16384-key\n\
+         \x20                       chunks, at most 64 chunks over all lanes (4 x 32768 or\n\
+         \x20                       2 x 131072). Images are encoded on\n\
          \x20                       the card (up to 8192 patches each), or on the host with\n\
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
@@ -1434,6 +1439,7 @@ fn print_usage() {
          \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
+         \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
          \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
@@ -1768,12 +1774,15 @@ fn print_usage() {
          \x20 --build-cache         Compile every recipe an engine load with these options uses\n\
          \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
          \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
-         \x20                       Gemma 4: also the decode steps of every context bucket, the\n\
-         \x20                       text prefill tiles of every ladder width (a prompt's last tile\n\
-         \x20                       is padded to 8, 16, 32, ... rows) at every chunk count, and\n\
-         \x20                       what the given prompts and images launch (a last tile near the\n\
-         \x20                       context's end runs unpadded; image tiles and image sizes); it\n\
-         \x20                       plans the widest prefill tile\n\
+         \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
+         \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
+         \x20                       end it splits into such pieces), and the build compiles every\n\
+         \x20                       width at every chunk count, so a text prompt of any length\n\
+         \x20                       compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma\n\
+         \x20                       4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and\n\
+         \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
+         \x20                       steps of every context bucket and what the given images launch\n\
+         \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
          \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
          \x20                       --generate load with --spec: compile the speculative step\n\
          \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
@@ -1814,6 +1823,15 @@ fn print_usage() {
          \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
          \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
+         \x20 --rope-scaling <s>    Positions past the context the model was trained on: auto\n\
+         \x20                       (default) runs a request that fits that context with the model's\n\
+         \x20                       own positions and a longer one with the YaRN extension its model\n\
+         \x20                       card gives (Qwen3: 4 x 32,768; Qwen3.5 / 3.6 / 3.8: 4 x 262,144),\n\
+         \x20                       when --max-ctx allows more than the model's own context; off\n\
+         \x20                       keeps the model's own positions and its own context; yarn runs\n\
+         \x20                       every request extended, yarn:FACTOR with a factor of your own\n\
+         \x20                       (yarn:2 suits texts of about twice the trained context). Qwen3,\n\
+         \x20                       Qwen3.5, Qwen3.6 and Qwen3.8 models\n\
          \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and\n\
          \x20                       Qwen4-MoE when the geometry fits, else dense), dense (one\n\
          \x20                       masked wide MLP per layer) or routed (only the selected experts\n\
@@ -2412,6 +2430,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut fp8_cache: Option<PathBuf> = None;
     let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
     let mut kv_scales: Option<PathBuf> = None;
+    let mut rope_scaling = gaudium::engine::rope::RopeScaling::default();
     let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
@@ -2965,6 +2984,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                     .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, fp8, k8v4)"))?;
             }
             "--kv-scales" => kv_scales = Some(PathBuf::from(next_val(&mut i, "--kv-scales")?)),
+            "--rope-scaling" => {
+                rope_scaling = gaudium::engine::rope::RopeScaling::parse(&next_val(&mut i, "--rope-scaling")?)?;
+            }
             "--moe-form" => {
                 moe_form = match next_val(&mut i, "--moe-form")?.as_str() {
                     "auto" => gaudium::verified::IkMoeForm::IkMoeAuto,
@@ -3373,6 +3395,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;
     cfg.kv_scales = kv_scales;
+    cfg.rope_scaling = rope_scaling;
     cfg.moe_form = moe_form;
     cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
     cfg.moe_cache_mb = moe_cache_mb;
@@ -5298,6 +5321,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 let raw = next_val(&mut i, "--kv-scales")?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--kv-scales")?;
                 opts.kv_scales = Some(path);
+            }
+            "--rope-scaling" => {
+                let raw = next_val(&mut i, "--rope-scaling")?;
+                let (opts, s) = model_opt(&mut per_model, &raw, "--rope-scaling")?;
+                opts.rope_scaling = gaudium::engine::rope::RopeScaling::parse(&s.to_string_lossy())?;
             }
             "--draft-k" => {
                 draft_k = next_val(&mut i, "--draft-k")?

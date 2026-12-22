@@ -274,19 +274,9 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
             sizes.extend(r.images.iter().map(|im| v.image_rows(im)));
         }
     }
-    // every text tile a prompt runs: the ladder widths at each chunk count. What is left to a
-    // first use: the unpadded tails of prompts that end within one tile of the context (their
-    // padding would pass it), unless a request above runs them
-    let mut req_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for r in requests.iter().filter(|r| r.images.is_empty()) {
-        for tl in text_tiles(r.prompt.len() as u64, c.tile, c.max_ctx) {
-            req_keys.insert((tl.t, tile_chunks(tl.end(), c.max_chunks)));
-        }
-    }
-    let every = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
-    let ladder = |t: u64| crate::engine::prefill_shapes::padded_width(t, c.tile, u64::MAX) == t;
-    let (ready, later): (BTreeSet<_>, BTreeSet<_>) =
-        every.into_iter().partition(|k| ladder(k.0) || req_keys.contains(k));
+    // every text tile a prompt runs: the ladder widths at each chunk count, and the smaller
+    // ladder tiles a tail at the context's end splits into (`text_tile_at`)
+    let ready = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
     for &(t, nch) in &ready {
         pf.insert(embed_recipe(false, t));
         pf.insert(PfRecipe::Final(t));
@@ -364,18 +354,8 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
         mib(ws),
         mib(c.ws_bytes)
     );
-    crate::engine::prefill_shapes::report(
-        "gemma4 text",
-        c.max_ctx,
-        ready.len(),
-        &[(
-            later.len(),
-            format!(
-                "unpadded last tiles of prompts that end within {} rows of the context (one recipe set per width and chunk count; an image prompt's last tiles run unpadded too)",
-                c.tile
-            ),
-        )],
-    );
+    // (an image prompt's units are keyed by the image blocks they hold: the requests above)
+    crate::engine::prefill_shapes::report("gemma4 text", c.max_ctx, ready.len(), &[]);
     if ws > c.ws_bytes {
         eprintln!(
             "[gaudium] build-cache: a further recipe needs a workspace of {ws} bytes, more than the {} bytes the load plans: a request that launches it is refused",
@@ -390,9 +370,9 @@ mod tests {
     use super::*;
 
     /// The key set is every `(width, chunks)` a text prefill runs: each prompt's tiles, for every
-    /// length up to the context. Every width is a ladder width, except the unpadded tails of
-    /// prompts that end within one tile of the context; a padded tile takes exactly the prompt's
-    /// rows, ends inside the context, and is the narrowest ladder width that holds them.
+    /// length up to the context. Every width is a ladder width or a smaller ladder piece of a tail
+    /// at the context's end (the build compiles them all); a padded tile takes exactly the
+    /// prompt's rows, ends inside the context, and is the narrowest ladder width that holds them.
     #[test]
     fn text_tile_keys_are_every_tile_a_prompt_runs() {
         for (max_ctx, tile, max_chunks) in [(2 * G4_CHUNK, 256u64, 2u64), (3 * G4_CHUNK, 128, 3), (G4_CHUNK, 200, 1)] {
@@ -403,13 +383,16 @@ mod tests {
                 let mut pos = 0;
                 for tl in text_tiles(len, tile, max_ctx) {
                     assert_eq!(tl.pos, pos);
-                    let rows = (len - pos).min(tile);
-                    assert!(tl.t >= rows && tl.t <= tile.max(rows) && tl.end() <= max_ctx, "len {len}: {tl:?}");
-                    if ladder(rows) || tl.t != rows {
+                    let left = (len - pos).min(tile);
+                    let (rows, _) = text_tile_at(pos, len - pos, tile, max_ctx, true);
+                    assert!(rows >= 1 && rows <= left && tl.t >= rows && tl.t <= tile && tl.end() <= max_ctx, "len {len}: {tl:?}");
+                    if ladder(left) || tl.t != rows {
                         assert!(ladder(tl.t) && (tl.t == 8 || tl.t == tile || tl.t / 2 < rows), "len {len}: {tl:?}");
+                        assert_eq!(rows, left);
                     } else {
-                        // an unpadded tail: its padding would pass the context
-                        assert!(pos + crate::engine::prefill_shapes::padded_width(rows, tile, u64::MAX) > max_ctx);
+                        // a piece of a tail whose padding would pass the context
+                        assert!(pos + crate::engine::prefill_shapes::padded_width(left, tile, u64::MAX) > max_ctx);
+                        assert!(crate::engine::prefill_shapes::is_ladder_width(tl.t, tile), "len {len}: {tl:?}");
                     }
                     let k = (tl.t, tile_chunks(tl.end(), max_chunks));
                     assert!(keys.contains(&k), "len {len}: {k:?}");
@@ -420,8 +403,9 @@ mod tests {
             }
             assert_eq!(keys, run);
             // a prompt's tails are a handful of widths, not one per row count
-            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).filter(|&t| ladder(t)).collect();
-            assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64, "{widths:?}");
+            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+            assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{widths:?}");
+            assert!(widths.iter().all(|&t| crate::engine::prefill_shapes::is_ladder_width(t, tile)));
         }
     }
 
@@ -507,12 +491,16 @@ mod tests {
         assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 8, 2)));
         assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 256, 1)));
         assert!(out.contains(&PfRecipe::Final(8)));
-        // a tail whose padding would pass the context runs unpadded (31 tiles, then 153 rows
-        // with 156 rows of room)
+        // a tail whose padding would pass the context splits into smaller ladder tiles (31 tiles,
+        // then 153 rows with 156 rows of room: 128, 16, 8 and 1 rows)
         let s = PrefillShape { max_ctx: 2 * G4_CHUNK - 100, ..s };
         let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
         request_recipes(&s, &vec![7; 2 * G4_CHUNK as usize - 103], false, &mut out, &mut rows).unwrap();
-        assert!(out.contains(&PfRecipe::Final(153)));
+        assert!(out.contains(&PfRecipe::Final(1)));
+        for t in [128, 16, 8, 1] {
+            assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, t, 2)), "{t}");
+        }
+        assert!(!out.iter().any(|r| matches!(r, PfRecipe::Final(t) if *t != 1)));
     }
 
     #[test]

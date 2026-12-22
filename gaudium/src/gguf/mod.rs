@@ -965,6 +965,32 @@ impl Gguf {
         self.kv(&format!("{}.{suffix}", self.arch()))
     }
 
+    /// The positions the file asks for past the context its model was trained on
+    /// (`<arch>.rope.scaling.*`), as fields of a `config.json` rotary object; empty for the
+    /// model's own. The model description refuses a form it has no positions for.
+    pub(crate) fn rope_scaling_fields(&self) -> String {
+        let kind = match self.arch_kv("rope.scaling.type").and_then(|v| v.as_str()) {
+            None | Some("" | "none") => return String::new(),
+            Some(k) => k,
+        };
+        let mut out = format!("\"rope_type\":\"{}\"", kind.escape_default());
+        for (key, field) in [
+            ("rope.scaling.factor", "factor"),
+            ("rope.scaling.attn_factor", "attention_factor"),
+            ("rope.scaling.yarn_beta_fast", "beta_fast"),
+            ("rope.scaling.yarn_beta_slow", "beta_slow"),
+        ] {
+            if let Some(x) = self.arch_kv(key).and_then(|v| v.as_f64()).filter(|x| x.is_finite() && *x > 0.0) {
+                // (an f32 written as the shortest decimal that gives it back)
+                out.push_str(&format!(",\"{field}\":{}", x as f32));
+            }
+        }
+        if let Some(n) = self.arch_kv("rope.scaling.original_context_length").and_then(|v| v.as_u64()) {
+            out.push_str(&format!(",\"original_max_position_embeddings\":{n}"));
+        }
+        out
+    }
+
     /// All tensors, shard by shard in file order.
     pub fn tensors(&self) -> impl Iterator<Item = &TensorInfo> {
         self.files.iter().flat_map(|f| f.tensors.iter())

@@ -1009,6 +1009,15 @@ fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), Strin
     Ok(())
 }
 
+/// Refuses `--rope-scaling yarn` for a model whose engine has no extended positions.
+fn check_rope_scaling(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
+    match spec.family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+            if !(spec.is_embedding || cfg.embed_mode) => Ok(()),
+        other => rope::check_setting_taken(cfg.rope_scaling, &format!("{other:?}")),
+    }
+}
+
 /// Loads the engine matching the model family declared in `<model_dir>/config.json` or GGUF metadata.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
@@ -1041,6 +1050,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
                 spec.family
             ));
         }
+        check_rope_scaling(cfg, &spec)?;
         return Ok(Box::new(embed::Qwen3EmbedEngine::load(cfg)?));
     }
     if cfg.embed_pooling.is_some() {
@@ -1049,6 +1059,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     // an option this model's engine cannot honour is refused (one model) or reported off (a
     // server of several), never dropped silently
     option_support::check_load(cfg, spec.family)?;
+    check_rope_scaling(cfg, &spec)?;
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
         let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
         if inkling2::gguf_source::is_family(&g) {
@@ -1210,11 +1221,13 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
                 spec.family
             ));
         }
+        check_rope_scaling(cfg, &spec)?;
         return embed::Qwen3EmbedEngine::build_cache(cfg);
     }
     if cfg.embed_pooling.is_some() {
         return Err("--pooling requires an embedding model (or --embeddings)".into());
     }
+    check_rope_scaling(cfg, &spec)?;
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             qwen3::Qwen3Engine::build_cache(cfg)
@@ -1274,12 +1287,26 @@ pub fn model_max_positions(model_dir: &std::path::Path) -> Option<u64> {
         .max_positions()
 }
 
-/// Clamps a requested context capacity to what the model supports, in whole KV chunks
-/// (never below one chunk). Used where one `--max-ctx` applies to several models.
-pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path) -> u64 {
+/// The longest context the model in `model_dir` offers with `scaling` (`--rope-scaling`): its
+/// own limit, or the one its model card gives with YaRN (Qwen3 trained on 32,768: 131,072; Qwen3.5
+/// / 3.6 / 3.8: 1,048,576), or the one a checkpoint whose configuration carries a rope scaling
+/// states (`rope::context_limit`). `None`: the model states none. Every caller that sizes,
+/// offers or clamps a context asks this.
+pub fn offered_ctx(model_dir: &std::path::Path, scaling: rope::RopeScaling) -> Option<u64> {
+    match model_spec(model_dir) {
+        Ok(spec) => rope::context_limit(&spec, scaling),
+        // (a configuration this build cannot read in full may still state a context)
+        Err(_) => model_max_positions(model_dir),
+    }
+}
+
+/// Clamps a requested context capacity to what the model offers with `scaling`
+/// ([`offered_ctx`]), in whole KV chunks (never below one chunk). Used where one `--max-ctx`
+/// applies to several models.
+pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path, scaling: rope::RopeScaling) -> u64 {
     let chunk = qwen3::KV_CHUNK;
     let want = crate::verified::align_up(requested.max(chunk), chunk);
-    match model_max_positions(model_dir) {
+    match offered_ctx(model_dir, scaling) {
         Some(max_pos) => want.min((max_pos / chunk).max(1) * chunk),
         None => want,
     }
@@ -1323,11 +1350,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(model_max_positions(&dir), Some(40960));
-        assert_eq!(clamp_ctx_to_model(262144, &dir), 40960);
-        assert_eq!(clamp_ctx_to_model(16384, &dir), 16384);
-        assert_eq!(clamp_ctx_to_model(1, &dir), 4096);
+        let clamp = |n| clamp_ctx_to_model(n, &dir, rope::RopeScaling::Auto);
+        assert_eq!(clamp(262144), 40960);
+        assert_eq!(clamp(16384), 16384);
+        assert_eq!(clamp(1), 4096);
         std::fs::write(dir.join("config.json"), "{}").unwrap();
-        assert_eq!(clamp_ctx_to_model(262144, &dir), 262144);
+        assert_eq!(clamp(262144), 262144);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

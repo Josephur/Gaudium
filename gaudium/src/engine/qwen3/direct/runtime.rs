@@ -190,6 +190,10 @@ pub(super) struct Runner<'a> {
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
+    /// The form of positions the rotary tables hold (the load's: the model's own), and whether
+    /// they hold it whole (an upload cut short leaves them to be written again).
+    positions: crate::engine::rope::Positions,
+    positions_held: bool,
     observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
     // The conversions of the retained FP8 values in this request.
@@ -260,16 +264,27 @@ impl Runner<'_> {
         self.reports.as_ref().map(|_| Instant::now())
     }
 
-    fn install_images(
+    /// Makes the rotary tables hold this request's positions: its form (`positions`) and its
+    /// images' M-RoPE rows. Rewritten only when the tables hold another form or a request with
+    /// images is entered or left; a text request of the form they hold costs nothing.
+    // TODO(rusty-bends-overhaul): no launch of a request reads a table row of another form or
+    // of another request's images; the record of what the tables hold changes only after both
+    // tables were written.
+    fn install_positions(
         &mut self,
         model: &super::ModelSpec,
-        vs: &crate::vision::VisionSpec,
+        rope: &crate::engine::rope::RopePlan,
+        positions: crate::engine::rope::Positions,
+        sections: Option<[u64; 3]>,
         images: Option<Images>,
     ) -> Result<()> {
-        if self.images.is_none() && images.is_none() {
+        if self.positions_held && self.images.is_none() && images.is_none() && self.positions == positions {
             return Ok(());
         }
-        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.program())?;
+        let (cos, sin) =
+            image::positions(model, rope.rope(positions), sections, images.as_ref(), self.layout.program())?;
+        // until both tables are written they hold neither form
+        self.positions_held = false;
         for (name, data) in [("rope_c", cos), ("rope_s", sin)] {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
             if f.bytes != data.len() as u64 || f.offset + f.bytes > self.layout.weight_bytes {
@@ -278,6 +293,8 @@ impl Runner<'_> {
             self.lease.before_program()?;
             self.s.upload_range(self.slab, f.offset, &data)?;
         }
+        self.positions = positions;
+        self.positions_held = true;
         self.images = images;
         Ok(())
     }
@@ -1520,6 +1537,8 @@ pub(super) fn run(
             clear,
             cache,
             images: None,
+            positions: crate::engine::rope::Positions::Native,
+            positions_held: true,
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
@@ -1800,15 +1819,17 @@ impl Runner<'_> {
                 Some(im)
             };
             let before = Instant::now();
-            self.install_images(&load.model, vs, images)?;
+            self.install_positions(&load.model, &load.rope, r.positions, Some(vs.mrope_section), images)?;
             if let Some(v) = vision.as_mut() {
                 v.rope_ms = before.elapsed().as_secs_f64() * 1000.0
             }
+        } else {
+            self.install_positions(&load.model, &load.rope, r.positions, None, None)?;
         }
         let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
-            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed)?;
+            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed, r.positions)?;
             report.park = cache.park_last();
         }
         self.reset()?;
@@ -1827,7 +1848,7 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed, r.positions)?;
             report.prefix_common = found.common as u64;
             report.reused_tokens = found.rows as u64;
             if found.rows > 0 {
