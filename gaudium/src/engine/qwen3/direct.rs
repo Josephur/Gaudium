@@ -122,36 +122,7 @@ fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> Gr
     spec::dspine::append_ctx_pass(&mut g, dc, &hs, rows, cursor, depth, fix, rc, rs, ctx);
     g
 }
-const LANES: [u32; 5] = [4096, 2048, 1024, 512, 256];
-const TPC_ENGINES: u32 = 24;
-
-// TODO(rusty-bends-overhaul): the cast's complete vectors exactly cover the input.
-/// How the site cast walks `{k, rows}`: as `vectors` dense rows of `lanes` elements, a box of
-/// `box_rows` of them per TPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CastShape {
-    pub lanes: u32,
-    pub vectors: u32,
-    pub box_rows: u32,
-}
-
-/// The widest cast vector that divides `k`. The cast scale is one value, so any division of
-/// the activation into equal vectors gives the same codes.
-fn cast_shape(rows: u32, k: u32) -> Result<CastShape> {
-    let lanes = LANES
-        .into_iter()
-        .find(|&l| k != 0 && k.is_multiple_of(l))
-        .ok_or_else(|| format!("activation width {k} is not a positive multiple of 256"))?;
-    let vectors = (k / lanes)
-        .checked_mul(rows)
-        .filter(|&v| v != 0)
-        .ok_or_else(|| format!("cast of {rows} rows of {k} is empty or too large"))?;
-    Ok(CastShape {
-        lanes,
-        vectors,
-        box_rows: vectors.div_ceil(TPC_ENGINES),
-    })
-}
+use crate::engine::direct_fp8::CastShape;
 
 mod engine;
 mod runtime;

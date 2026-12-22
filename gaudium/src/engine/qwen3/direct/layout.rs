@@ -1,6 +1,7 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
-use super::cast_shape;
+use super::CastShape;
+use crate::engine::direct_fp8;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
 use g2cf_exec::arena::{Span, CACHE_LINE};
@@ -107,9 +108,7 @@ fn launch_input(name: &str) -> bool {
 /// Storage that only a drafter reads or writes: its weights, caches, rings,
 /// rotary tables, proposal block and readouts.
 pub(super) fn drafter_field(name: &str) -> bool {
-    let name = name
-        .strip_prefix("#table.")
-        .or_else(|| name.strip_prefix("#cast."))
+    let name = direct_fp8::table_source(name)
         .or_else(|| name.strip_prefix("#raw."))
         .or_else(|| name.strip_prefix("#late."))
         .unwrap_or(name);
@@ -297,7 +296,7 @@ impl Declare {
                     layer(v.name) != layer(n.name),
                 )?;
                 self.constant(
-                    &format!("#table.{}", w.name),
+                    &direct_fp8::table_name(w.name),
                     channels * 2,
                     Feed::Channel {
                         input: a.name.into(),
@@ -315,9 +314,9 @@ impl Declare {
                 if cs.dims != [1] || x.dims != y.dims {
                     return Err("bad cast input".into());
                 }
-                let c = cast_shape(r.try_into()?, k.try_into()?)?;
+                let c = CastShape::of(r.try_into()?, k.try_into()?)?;
                 self.constant(
-                    &format!("#cast.{}", cs.name),
+                    &direct_fp8::cast_name(cs.name),
                     2 * u64::from(c.lanes),
                     Feed::Cast {
                         scale: cs.name.into(),

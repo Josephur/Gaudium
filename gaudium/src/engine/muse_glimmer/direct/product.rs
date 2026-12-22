@@ -8,7 +8,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
@@ -50,9 +50,7 @@ fn bf(b: Span, pitch: u32) -> Bf16Matrix {
 
 /// FP8-143 view at the standard exponent bias 7: the only bias the repeated-N and panel
 /// walks are qualified with. The scales live in the TPC producers and consumers instead.
-fn fp(b: Span, pitch: u32) -> Fp8Matrix {
-    Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
-}
+use crate::engine::direct_fp8::fp8 as fp;
 
 impl Dense {
     pub(super) const fn bf16_nk(m: u32, k: u32, n: u32) -> Self {
