@@ -26,6 +26,8 @@
 pub mod build;
 mod calendar;
 mod range;
+mod merge;
+pub mod regex;
 pub mod constraint;
 pub mod vocab;
 
@@ -196,6 +198,10 @@ pub enum Node {
     Str { forbid: Vec<Pat>, min: u32, max: u32 },
     Calendar(calendar::Calendar),
     Bounded(range::Range),
+    /// A JSON string whose value matches a DFA (`pattern`, fixed-shape `format`s and their
+    /// length bounds: [`regex`], index into `dfas`) and whose raw bytes hold none of `forbid`.
+    /// Escapes are the short ones (`\uXXXX` is not admitted).
+    Pattern { dfa: u32, forbid: Vec<Pat> },
     /// A JSON number (`integer`: no fraction, no exponent).
     Num { integer: bool },
     /// Literal alternatives (a trie root): enum values, a const, a tool name.
@@ -224,6 +230,8 @@ pub struct Frame {
     pub ph: u8,
     /// Run of whitespace (containers), escape state (strings) or bound flags (numbers).
     pub w: u8,
+    /// A bounded number's remainder modulo its `multipleOf` step (`range::Range`).
+    pub z: u16,
     pub x: u32,
     /// An object's position while its key is read; a string's matched lengths of its forbidden
     /// patterns (one byte each).
@@ -232,7 +240,7 @@ pub struct Frame {
 
 impl Frame {
     fn new(node: NodeId, ph: u8, x: u32) -> Self {
-        Self { node, ph, w: 0, x, y: 0 }
+        Self { node, ph, w: 0, z: 0, x, y: 0 }
     }
 }
 
@@ -365,6 +373,8 @@ pub struct Grammar {
     pub nodes: Vec<Node>,
     pub tries: Vec<TrieNode>,
     pub objs: Vec<ObjDef>,
+    /// The DFAs of pattern-held strings ([`Node::Pattern`]).
+    pub dfas: Vec<regex::Dfa>,
     pub root: NodeId,
 }
 
@@ -645,6 +655,52 @@ impl Grammar {
             Node::Bounded(range) => {
                 if let Some(next) = range.step(f, b) {
                     Self::set_top(st, next, out);
+                }
+            }
+            Node::Pattern { dfa, forbid } => {
+                let d = &self.dfas[*dfa as usize];
+                if f.ph != S_START {
+                    // every raw byte of the body, escapes included, is what a parser searches
+                    match Self::forbid_next(forbid, f.y, b) {
+                        Some(y) => g.y = y,
+                        None => return,
+                    }
+                }
+                // the DFA reads the value's bytes: a raw byte, or the one a short escape writes
+                let value = match f.ph {
+                    S_START if b == b'"' => {
+                        g.ph = S_NORMAL;
+                        g.x = 0;
+                        return Self::set_top(st, g, out);
+                    }
+                    S_NORMAL if b == b'"' => {
+                        if d.accepts(f.x) {
+                            g.ph = DONE;
+                            Self::set_top(st, g, out);
+                        }
+                        return;
+                    }
+                    S_NORMAL if b == b'\\' => {
+                        g.ph = S_ESC;
+                        return Self::set_top(st, g, out);
+                    }
+                    S_NORMAL if b >= 0x20 => b,
+                    S_ESC => match b {
+                        b'"' | b'\\' | b'/' => b,
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        _ => return,
+                    },
+                    _ => return,
+                };
+                let next = d.next(f.x, value);
+                if next != regex::DEAD {
+                    g.x = next;
+                    g.ph = S_NORMAL;
+                    Self::set_top(st, g, out);
                 }
             }
             Node::Str { forbid, min, max } => {
