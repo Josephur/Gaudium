@@ -407,6 +407,7 @@ fn encode_response(
 
 /// `POST /v1/embeddings` and `POST /embeddings`.
 pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    super::batches::note_generation(state);
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(val) = crate::json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON body");

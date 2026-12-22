@@ -982,6 +982,17 @@ Serve options:
                         slower upload is cut off, so slow clients cannot hold the
                         quota or the file count. An upload of unknown size (chunked)
                         reserves 4 MiB and grows its reservation as its bytes arrive
+  --batch-dir <dir>     Serve request batches (/v1/messages/batches and /v1/batches, the
+                        latter reading its input from and writing its results to the
+                        Files API) with every batch kept in <dir>, also across restarts.
+                        A batch's requests run one at a time behind interactive ones, only
+                        on a resident model, and never keep the card from the idle rules
+                        (docs/batches.md). Off by default: the paths answer 400
+  --batch-quota-gb <N>  With --batch-dir: GiB all batches may hold together, requests
+                        and results (decimals allowed; default: 8)
+  --batch-max-requests <N>  With --batch-dir: most requests in one batch (default: 10000)
+  --batch-max-mb <N>    With --batch-dir: most MiB of requests in one batch (default: 256)
+  --batch-keep-days <N> With --batch-dir: days an ended batch is kept (default: 29)
 
   GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.
 Live status environment variables:

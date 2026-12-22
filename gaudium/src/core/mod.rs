@@ -1,6 +1,7 @@
 //! Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`).
 
 pub mod a2ui;
+pub mod batch;
 pub mod budget;
 pub mod card_share;
 pub mod cert;

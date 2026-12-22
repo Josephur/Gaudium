@@ -74,6 +74,8 @@ models, drafters, media and active NIC services.
 | `POST /gaudium/patch` | yes | `{"enabled"?, "mode"?: "auto" \| "manual", "alpha"?, "model"?}` → `{"model", "steer"}`: the live control of activation steering (`--steer`, `steering.md`); a 400 with the reason on a model served without it |
 | `GET /gaudium/insight/passage?from&to[&job]` | yes | the text of a span of a NIC-core readout request's context, by its `job` (the last 8 are kept; `context-radar.md`) |
 | `POST /v1/files`; `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`[`/content`] | yes | the Files API (`--files-dir`, `files-api.md`) |
+| `POST`, `GET /v1/messages/batches`; `GET`, `DELETE /v1/messages/batches/{id}`; `GET .../{id}/results`; `POST .../{id}/cancel` | yes | request batches, Messages-API shape (`--batch-dir`, `batches.md`) |
+| `POST`, `GET /v1/batches`; `GET /v1/batches/{id}`; `POST /v1/batches/{id}/cancel` | yes | request batches, OpenAI shape, input and output in the Files API (`batches.md`) |
 | `/cors-proxy` (any method), `GET /gaudium/proxy` | yes | the MCP proxy and its status (`--mcp-proxy`, `mcp-proxy-https.md`) |
 | any other `GET` / `HEAD` | never | a Web UI file (`--ui-dir`, default `./ui`) |
 | anything else | | `404 unknown endpoint` |

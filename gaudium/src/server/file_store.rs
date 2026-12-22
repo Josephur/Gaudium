@@ -139,6 +139,16 @@ impl Owner {
     fn is(&self, file_owner: &str) -> bool {
         self.0 == file_owner
     }
+
+    /// The recorded form (a digest, never a key), as other stores keep it.
+    pub(super) fn recorded(&self) -> &str {
+        &self.0
+    }
+
+    /// The owner of a recorded form ([`Self::recorded`]).
+    pub(super) fn from_recorded(r: &str) -> Owner {
+        Owner(r.to_string())
+    }
 }
 
 /// A stored file's metadata.

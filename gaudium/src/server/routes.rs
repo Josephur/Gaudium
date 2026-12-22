@@ -133,6 +133,36 @@ pub const ROUTES: &[Route] = &[
         path: RoutePath::Prefix("/v1/files/"),
         kind: Inference,
     },
+    // request batches: made, read, cancelled and deleted by their own client
+    route("POST", "/v1/messages/batches", Inference),
+    route("GET", "/v1/messages/batches", Inference),
+    Route {
+        method: Some("GET"),
+        path: RoutePath::Prefix("/v1/messages/batches/"),
+        kind: Inference,
+    },
+    Route {
+        method: Some("POST"),
+        path: RoutePath::Prefix("/v1/messages/batches/"),
+        kind: Inference,
+    },
+    Route {
+        method: Some("DELETE"),
+        path: RoutePath::Prefix("/v1/messages/batches/"),
+        kind: Inference,
+    },
+    route("POST", "/v1/batches", Inference),
+    route("GET", "/v1/batches", Inference),
+    Route {
+        method: Some("GET"),
+        path: RoutePath::Prefix("/v1/batches/"),
+        kind: Inference,
+    },
+    Route {
+        method: Some("POST"),
+        path: RoutePath::Prefix("/v1/batches/"),
+        kind: Inference,
+    },
     route("POST", "/v1/embeddings", Inference),
     route("POST", "/embeddings", Inference),
 ];

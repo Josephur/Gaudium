@@ -67,6 +67,7 @@ mod callback_clock;
 mod card_queue;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
+pub mod batches;
 mod audio_in;
 mod documents;
 mod chat;
@@ -270,6 +271,9 @@ pub struct ServerConfig {
     /// The file store of the Files API (`--files-dir`, `--files-quota-gb`, `--files-max-mb`,
     /// `--files-max-count`).
     pub files: file_store::FileStoreOptions,
+    /// Request batches (`--batch-dir`, `--batch-quota-gb`, `--batch-max-requests`,
+    /// `--batch-max-mb`, `--batch-keep-days`; `batches.rs`).
+    pub batches: batches::BatchOptions,
     /// `--turn-prefill`: after a reply, prefill the opening of the conversation's next turn while
     /// the card is idle (`turn_prefill.rs`).
     pub turn_prefill: bool,
@@ -647,6 +651,8 @@ struct AppState {
     responses: response_store::ResponseStore,
     /// The file store of the Files API; `None`: off (no `--files-dir`).
     files: Option<Arc<file_store::FileStore>>,
+    /// The batch queue (`--batch-dir`); `None`: off.
+    batches: Option<Arc<batches::BatchStore>>,
     /// The pending and running turn prefill (`--turn-prefill`, `turn_prefill.rs`).
     turn: turn_prefill::TurnPrefill,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
@@ -656,6 +662,76 @@ struct AppState {
 }
 
 impl AppState {
+    /// The idle rules' verdict now: `Some(why)` when the card is to be given back. `batch`: a
+    /// batch request runs now, and the idle clock stood there before it (the request is neither
+    /// activity nor a busy request to the rules).
+    fn idle_verdict(&self, batch: Option<Instant>) -> Option<String> {
+        if self.cfg.idle_park_secs == 0 && self.card.is_none() {
+            return None;
+        }
+        let embed_sessions = self.embeds.sessions();
+        let (admitted, hold, idle_s, lifecycle_state) = {
+            let s = self.slot.lock().unwrap();
+            let own = u64::from(batch.is_some());
+            (
+                // admitted requests that wait for their turn run next: busy, too
+                s.active_requests.saturating_sub(own) + s.waiting.iter().sum::<u64>() + embed_sessions,
+                s.hold,
+                batch.unwrap_or(s.last_activity).elapsed().as_secs(),
+                s.lifecycle.as_card_state(),
+            )
+        };
+        match &self.card {
+            // a member of the queue: the verified idle rules over what the queue shows
+            Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+            None => {
+                // outside the card queue the server cannot see who waits: release after the
+                // idle time
+                let limits = IdleLimits::release_only(self.cfg.idle_park_secs);
+                let facts = IdleFacts {
+                    active: admitted,
+                    hold,
+                    idle_s,
+                    ..IdleFacts::default()
+                };
+                idle_releases(lifecycle_state, &facts, &limits)
+                    .then(|| "idle auto-release (will reload on next chat)".to_string())
+            }
+        }
+    }
+
+    /// An interactive request waits for its turn.
+    fn interactive_waiting(&self) -> bool {
+        self.slot.lock().unwrap().waiting.iter().sum::<u64>() > 0
+    }
+
+    /// A batch request for `model` (`None`: the resident one) may start now: its model is
+    /// resident and ready, nothing else runs or waits, and the idle rules keep the card.
+    // TODO(rusty-bends-overhaul): a batch request starts only on a resident, idle, unparked engine.
+    fn batch_may_run(&self, model: Option<&str>) -> bool {
+        let idx = match model.filter(|m| !m.is_empty()) {
+            Some(name) => match self.model_named(name) {
+                Some(i) => i,
+                // the handler refuses it, without the card
+                None => return true,
+            },
+            None => match self.slot.lock().unwrap().resident_idx {
+                Some(i) => i,
+                None => return false,
+            },
+        };
+        let ready = {
+            let s = self.slot.lock().unwrap();
+            s.teardown_failed.is_none()
+                && !s.admin_parked
+                && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == idx)
+                && s.engine.is_some()
+                && s.active_requests == 0
+                && s.waiting.iter().sum::<u64>() == 0
+        };
+        ready && self.embeds.sessions() == 0 && self.idle_verdict(None).is_none()
+    }
+
     /// Snapshot of the currently resident model and its active switch-hold deadline.
     fn resident_state(&self) -> ResidentState {
         let s = self.slot.lock().unwrap();
@@ -1511,6 +1587,18 @@ impl AppState {
         prepare_stopping: &dyn Fn() -> bool,
         load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
     ) -> Result<(), String> {
+        // a batch request never loads a model or waits for the card: it runs on a resident one
+        if batches::in_batch() {
+            let s = self.slot.lock().unwrap();
+            let ready = !s.admin_parked
+                && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
+                && s.engine.is_some();
+            if !ready {
+                drop(s);
+                batches::defer();
+                return Err("a batch request waits for its model to be resident".into());
+            }
+        }
         // a member of the card queue waits for its turn before it takes the card's operations; a
         // turn that went again in between (the idle rules, a park) is waited for once more
         let _claim = self.cancel_turn_prefill();
@@ -3272,6 +3360,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         None => None,
     };
 
+    let batches = match &cfg.batches.dir {
+        Some(_) => {
+            let st = batches::BatchStore::open(cfg.batches.clone())?;
+            eprintln!("[server] batches on: {}", batches::summary(&st));
+            Some(Arc::new(st))
+        }
+        None => None,
+    };
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let _ = listener.set_nonblocking(true);
@@ -3331,6 +3428,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         tls,
         host_cache,
         files,
+        batches,
         turn: turn_prefill::TurnPrefill::default(),
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
@@ -3374,6 +3472,10 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         );
     }
 
+    if state.batches.is_some() {
+        batches::spawn_runner(Arc::clone(&state));
+    }
+
     let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
         Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
     } else {
@@ -3408,8 +3510,6 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // Idle auto-park watchdog thread (keeps card free when unused!).
     if cfg.idle_park_secs > 0 || state.card.is_some() {
         let st = Arc::clone(&state);
-        // outside the card queue the server cannot see who waits: release after the idle time
-        let limits = IdleLimits::release_only(cfg.idle_park_secs);
         // a member of the queue looks every second: its pauses are short
         let every = Duration::from_secs(if state.card.is_some() { 1 } else { 5 });
         thread::Builder::new()
@@ -3419,34 +3519,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     break;
                 }
                 thread::sleep(every);
-                let verdict = || {
-                    let embed_sessions = st.embeds.sessions();
-                    let (_active, admitted, hold, idle_s, lifecycle_state) = {
-                        let s = st.slot.lock().unwrap();
-                        (
-                            s.active_requests + embed_sessions,
-                            // admitted requests that wait for their turn run next: busy, too
-                            s.active_requests + s.waiting.iter().sum::<u64>() + embed_sessions,
-                            s.hold,
-                            s.last_activity.elapsed().as_secs(),
-                            s.lifecycle.as_card_state(),
-                        )
-                    };
-                    match &st.card {
-                        // a member of the queue: the verified idle rules over what the queue shows
-                        Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
-                        None => {
-                            let facts = IdleFacts {
-                                active: admitted,
-                                hold,
-                                idle_s,
-                                ..IdleFacts::default()
-                            };
-                            idle_releases(lifecycle_state, &facts, &limits)
-                                .then(|| "idle auto-release (will reload on next chat)".to_string())
-                        }
-                    }
-                };
+                let verdict = || st.idle_verdict(None);
                 if verdict().is_some() {
                     // asked again once no other card operation runs: a load that came first is not
                     // undone
@@ -4157,6 +4230,19 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             files::handle_file(&state, &req, &mut stream)
         }
         ("POST", "/v1/messages/count_tokens") => handle_messages_count(&state, &req, &mut stream),
+        ("POST", "/v1/messages/batches") => batches::handle(&state, &req, &mut stream),
+        ("GET", "/v1/messages/batches") => batches::handle(&state, &req, &mut stream),
+        ("GET", p) if p.starts_with("/v1/messages/batches/") => batches::handle(&state, &req, &mut stream),
+        ("POST", p) if p.starts_with("/v1/messages/batches/") => {
+            batches::handle(&state, &req, &mut stream)
+        }
+        ("DELETE", p) if p.starts_with("/v1/messages/batches/") => {
+            batches::handle(&state, &req, &mut stream)
+        }
+        ("POST", "/v1/batches") => batches::handle(&state, &req, &mut stream),
+        ("GET", "/v1/batches") => batches::handle(&state, &req, &mut stream),
+        ("GET", p) if p.starts_with("/v1/batches/") => batches::handle(&state, &req, &mut stream),
+        ("POST", p) if p.starts_with("/v1/batches/") => batches::handle(&state, &req, &mut stream),
         ("POST", "/v1/responses") => handle_responses(&state, &req, &mut stream),
         ("POST", "/v1/responses/input_tokens") => handle_responses_count(&state, &req, &mut stream),
         ("GET", p) if p.starts_with("/v1/responses/") => {
@@ -6502,6 +6588,7 @@ fn run_prompt(
         req_max,
         mut ignored,
     } = p;
+    batches::note_generation(state);
     let m = &state.models[idx];
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
@@ -6913,6 +7000,7 @@ fn run_prompt(
             entry
         }
     };
+    batches::note_cancel(&entry);
     let cancel: Arc<dyn stream_out::Cancel> = entry.clone();
     let _cancel_slot = own_cancel.then(|| CancelSlot {
         cancels: &state.cancels,
