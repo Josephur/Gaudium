@@ -425,7 +425,8 @@ impl StreamOut {
     /// characters its bytes complete. A character spread over several tokens is the text of the
     /// token that ends it, and the tokens before it have an empty text.
     pub fn insight_token(&mut self, bytes: &[u8]) {
-        if self.ins_want_tokens {
+        // (a Messages or Responses stream carries no readouts: nothing is kept for them)
+        if self.ins_want_tokens && self.anth.is_none() && self.resp.is_none() {
             self.ins_partial.extend_from_slice(bytes);
             self.ins_tokens.push(take_whole_chars(&mut self.ins_partial));
         }
@@ -689,6 +690,12 @@ impl StreamOut {
         let has_text = !self.pending.is_empty();
         // blocks and items were built as the output came (`take_in`): a launch's events go out
         if self.anth.is_some() || self.resp.is_some() {
+            // these streams carry no `gaudium_insight`: the readouts that arrived are let go
+            // here, not held until the reply ends
+            if let Some(t) = &self.insight {
+                drop(t.drain());
+                drop(t.take_no_readout());
+            }
             let events = std::mem::take(&mut self.held);
             if !events.is_empty() {
                 self.chunks += 1;

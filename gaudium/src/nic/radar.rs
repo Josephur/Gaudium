@@ -154,6 +154,9 @@ pub struct Radar {
     thread: Option<JoinHandle<()>>,
     /// Chunks summarised so far, by lane (of the context the thread last heard of).
     summarised: Arc<Vec<AtomicU64>>,
+    /// Requests begun, by lane: raised before a `Begin` is queued, so the thread can tell that a
+    /// chunk it summarised while one was queued may hold rows the new request rewrote.
+    epochs: Arc<Vec<AtomicU64>>,
 }
 
 impl Radar {
@@ -162,13 +165,14 @@ impl Radar {
     pub fn start(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, launched: Arc<AtomicU64>) -> Result<Self, String> {
         super::cores::configure_at_start(&core, "the context radar", |c| geo.setup.configure(c))?;
         let (tx, rx) = channel();
-        let summarised: Arc<Vec<AtomicU64>> = Arc::new((0..geo.kcaches.len()).map(|_| AtomicU64::new(0)).collect());
-        let (g2, s2) = (geo.clone(), Arc::clone(&summarised));
+        let counters = || -> Arc<Vec<AtomicU64>> { Arc::new((0..geo.kcaches.len()).map(|_| AtomicU64::new(0)).collect()) };
+        let (summarised, epochs) = (counters(), counters());
+        let (g2, s2, e2) = (geo.clone(), Arc::clone(&summarised), Arc::clone(&epochs));
         let thread = std::thread::Builder::new()
             .name("gdm-radar".into())
-            .spawn(move || run(g2, core, rx, launched, s2))
+            .spawn(move || run(g2, core, rx, launched, s2, e2))
             .map_err(|e| format!("start the radar thread: {e}"))?;
-        Ok(Self { geo, tx, thread: Some(thread), summarised })
+        Ok(Self { geo, tx, thread: Some(thread), summarised, epochs })
     }
 
     pub fn summarised(&self, lane: usize) -> u64 {
@@ -176,6 +180,9 @@ impl Radar {
     }
 
     pub fn begin(&self, lane: usize, keep: u64, valid: u64) {
+        if let Some(e) = self.epochs.get(lane) {
+            e.fetch_add(1, Ordering::AcqRel);
+        }
         let _ = self.tx.send(Job::Begin { lane, keep, valid });
     }
 
@@ -206,6 +213,8 @@ impl Drop for Radar {
 struct LaneState {
     summarised: u64,
     valid: u64,
+    /// `Begin` jobs taken in (the engine raises the lane's epoch before it sends one).
+    begun: u64,
     /// The newest step reported and not scored yet.
     step: Option<StepJob>,
 }
@@ -216,7 +225,24 @@ impl LaneState {
     }
 }
 
-fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launched: Arc<AtomicU64>, shared: Arc<Vec<AtomicU64>>) {
+/// Whether a chunk just summarised counts, with `handled` requests begun on its lane that the
+/// thread has taken in and `begun` raised by the engine when the summary ended: a request begun
+/// and not yet taken in may have rewritten the key rows it read (a torn summary), so it does not,
+/// and the chunk is summarised again once the new request's rows are final.
+// TODO(rusty-bends-overhaul): a summary counts only if every request begun on its lane was taken in before it was read
+fn chunk_counts(handled: u64, begun: u64) -> bool {
+    handled == begun
+}
+
+fn run(
+    geo: RadarGeometry,
+    core: Arc<Mutex<CoreLink>>,
+    rx: Receiver<Job>,
+    launched: Arc<AtomicU64>,
+    shared: Arc<Vec<AtomicU64>>,
+    epochs: Arc<Vec<AtomicU64>>,
+) {
+    let epoch = |j: usize| epochs.get(j).map_or(0, |e| e.load(Ordering::Acquire));
     let mut lanes: Vec<LaneState> = (0..geo.kcaches.len()).map(|_| LaneState::default()).collect();
     let per = geo.per_lane();
     // whether the core takes work, as its link said when this thread last held it (the link's
@@ -237,6 +263,7 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
                             old.tap.done();
                         }
                         l.summarised = l.summarised.min(keep);
+                        l.begun += 1;
                         l.valid = valid;
                     }
                 }
@@ -292,7 +319,7 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
                                 core_us: (f64::from(ack.value) / CORE_HZ * 1e6) as f32,
                             }));
                         } else {
-                            s.tap.note_stale();
+                            s.tap.note_stale(super::insight::Feature::Radar);
                         }
                     }
                     Err(_) => dead = !c.may_work(),
@@ -307,7 +334,7 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
             let c_lane = lanes[j].summarised;
             let at = v::rd_lane_chunk(j as u64, per, c_lane);
             match geo.chunk_pieces(j, c_lane).map(|p| wire::radar_chunk(&mut c, at, &p)) {
-                Some(Ok(_)) => lanes[j].summarised += 1,
+                Some(Ok(_)) => lanes[j].summarised += u64::from(chunk_counts(lanes[j].begun, epoch(j))),
                 // a chunk that does not lie in the cache is never asked for; a core that refused
                 // or missed the answer is out of use by its link
                 _ => dead = true,
@@ -320,6 +347,13 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_read_across_a_new_request_is_not_kept() {
+        assert!(chunk_counts(3, 3));
+        // a request begun while the chunk was read, not yet taken in
+        assert!(!chunk_counts(3, 4));
+    }
 
     #[test]
     fn launches_made_ahead_write_four_buffers_in_turn() {

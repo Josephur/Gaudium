@@ -432,7 +432,7 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                 if dead || idle || !v::nc_fresh(s.launch, launched.load(Ordering::Acquire), s.ring) {
                     if !dead && !idle {
                         if let Some(t) = t {
-                            t.note_stale();
+                            t.note_stale(super::insight::Feature::Steer);
                         }
                     }
                     done();
@@ -472,7 +472,7 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                         let core_us = (cycles / CORE_HZ * 1e6) as f32;
                         t.push(Item::Steer(frame(&steering, &s, &cells, alpha_in, &doses, &last, fired, l.lane.0, sat, core_us)));
                     } else {
-                        t.note_stale();
+                        t.note_stale(super::insight::Feature::Steer);
                     }
                 }
                 done();
