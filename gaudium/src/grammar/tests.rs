@@ -1251,7 +1251,10 @@ fn patterns_and_fixed_shape_formats_hold_strings() {
         (r#"{"type":"string","pattern":"(a)\\1"}"#, "pattern", "backreferences"),
         (r#"{"type":"string","pattern":"^[ab]*a[ab]{20}$"}"#, "pattern", "automaton states"),
         (r#"{"type":"string","pattern":"^a{5}$","maxLength":3}"#, "pattern", "admits no string"),
-        (r#"{"type":"string","format":"date","pattern":"^2"}"#, "format", "date"),
+        (r#"{"type":"string","format":"date","maxLength":9}"#, "format", "admits no string"),
+        (r#"{"type":"string","format":"time","pattern":"^24"}"#, "format", "admits no string"),
+        // a loose bound on a time counts every length up to it past the automaton's states
+        (r#"{"type":"string","format":"time","maxLength":1000}"#, "format", "automaton states"),
         (r#"{"type":"string","format":"email"}"#, "format", "uuid or ipv4"),
         (r#"{"type":"string","pattern":7}"#, "pattern", "must be a string"),
     ] {
@@ -1414,6 +1417,72 @@ fn calendar_format_enforces_calendar_days_and_offset() {
     assert!(accepts(&date, r#""2024-02-29""#));
     let time = build::schema_doc(&schema(r#"{"type":"string","format":"time"}"#)).unwrap();
     assert!(accepts(&time, r#""12:34:56Z""#));
+}
+
+#[test]
+fn a_calendar_format_beside_bounds_admits_what_it_admits_alone() {
+    // the calendar's automaton alone against its pattern inside a string's DFA (a length bound
+    // past every case puts it there), over every month and day of years of each leap kind,
+    // and times at and past each field's range
+    let mut dates = Vec::new();
+    for y in ["0000", "1900", "2000", "2023", "2024", "2100", "2400", "9996", "9999"] {
+        for m in 0..=13 {
+            for d in [0, 1, 9, 10, 19, 20, 28, 29, 30, 31, 32] {
+                dates.push(format!("{y}-{m:02}-{d:02}"));
+            }
+        }
+    }
+    dates.extend(["2024-2-01", "2024-02-1", "202-02-01", "2024/02/01", "2024-02-010"].map(String::from));
+    let mut times = Vec::new();
+    for h in [0, 9, 10, 19, 20, 23, 24, 29] {
+        for (mi, se) in [(0, 0), (59, 59), (60, 0), (0, 60)] {
+            for frac in ["", ".5", ".", ".123456"] {
+                for zone in ["Z", "z", "+00:00", "-23:59", "+24:00", "+05:60", "+0500", ""] {
+                    times.push(format!("{h:02}:{mi:02}:{se:02}{frac}{zone}"));
+                }
+            }
+        }
+    }
+    let datetimes: Vec<String> = ["2024-02-29", "2023-02-29", "2026-04-30"]
+        .iter()
+        .flat_map(|d| ["T", "t", " ", ""].map(|sep| format!("{d}{sep}12:00:00Z")))
+        .collect();
+    for (format, cases) in [("date", &dates), ("time", &times), ("date-time", &datetimes)] {
+        let alone = build::schema_doc(&schema(&format!(r#"{{"type":"string","format":"{format}"}}"#))).unwrap();
+        let bounded =
+            build::schema_doc(&schema(&format!(r#"{{"type":"string","format":"{format}","maxLength":64}}"#)))
+                .unwrap();
+        let mut admitted = 0;
+        for x in cases.iter() {
+            let q = format!(r#""{x}""#);
+            assert_eq!(accepts(&bounded, &q), accepts(&alone, &q), "{format}: {x}");
+            admitted += usize::from(accepts(&alone, &q));
+        }
+        assert!(admitted > 0 && admitted < cases.len(), "{format}");
+    }
+}
+
+#[test]
+fn a_calendar_format_holds_beside_length_bounds_and_a_pattern() {
+    // a pattern narrows the dates; the calendar still refuses impossible ones
+    let g = build::schema_doc(&schema(r#"{"type":"string","format":"date","pattern":"^202[0-9]-02"}"#)).unwrap();
+    for (x, ok) in [("2024-02-29", true), ("2025-02-28", true), ("2023-02-29", false), ("2024-03-01", false), ("1999-02-01", false)] {
+        assert_eq!(accepts(&g, &format!(r#""{x}""#)), ok, "{x}");
+    }
+    // length bounds: a time without fraction or offset minutes, or a date-time with a fraction
+    let g = build::schema_doc(&schema(r#"{"type":"string","format":"time","maxLength":9}"#)).unwrap();
+    for (x, ok) in [("12:00:00Z", true), ("23:59:59z", true), ("12:00:00.5Z", false), ("12:00:00+01:00", false), ("24:00:00Z", false)] {
+        assert_eq!(accepts(&g, &format!(r#""{x}""#)), ok, "{x}");
+    }
+    let g = build::schema_doc(&schema(r#"{"type":"string","format":"date-time","minLength":22}"#)).unwrap();
+    for (x, ok) in [("2024-02-29T00:00:00.5Z", true), ("2024-02-29T00:00:00Z", false), ("2024-02-30T00:00:00.5Z", false)] {
+        assert_eq!(accepts(&g, &format!(r#""{x}""#)), ok, "{x}");
+    }
+    // `allOf` merging a pattern into a calendar format
+    let g = build::schema_doc(&schema(r#"{"allOf":[{"type":"string","format":"date"},{"pattern":"-12-"}]}"#)).unwrap();
+    assert!(accepts(&g, r#""2026-12-25""#));
+    assert!(refuses(&g, r#""2026-11-25""#));
+    assert!(refuses(&g, r#""2026-12-32""#));
 }
 
 #[test]
