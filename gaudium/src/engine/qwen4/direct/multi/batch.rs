@@ -937,6 +937,13 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             steps += 1;
             for (lane, rep) in res.dones {
                 replies.complete(lane, &rep)?;
+                // One timing record per completed request, in completion order.
+                // tools/quality/sixlet/lanes.py and prefill.py replay these.
+                eprintln!(
+                    "[q4-batch] lane={lane} prompt={} generated={} ttft_ms={:.3} prefill_tok_s={:.3} decode_ms={:.3} decode_tok_s={:.3}",
+                    rep.prompt_tokens, rep.generated_tokens.len(), rep.ttft_ms, rep.prefill_tok_s,
+                    rep.decode_ms, rep.decode_tok_s,
+                );
                 completed += 1;
                 total_prompt += rep.prompt_tokens as u64;
                 total_gen += rep.generated_tokens.len() as u64;
