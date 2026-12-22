@@ -14,7 +14,8 @@
 //  out0 s bf16 {R, U}: read and rewritten, R a multiple of 128. Row j holds the scores of the program's key koff + j; with
 //                      perm, of the key whose interleaved place in its 128-key block is koff + j (place ((k & 63) << 1) |
 //                      (k >> 6 & 1) holds key k).
-//  out1 sums f32 {R, NB}: row n holds, for each query row, the sum of the weights written over keys n * ksplit ..
+//  out1 sums f32 {live_R, NB}: live_R <= R, a multiple of 128; only rows 0..live_R - 1 are weighed and summed. Row n holds,
+//                      for each live query row, the sum of the weights written over keys n * ksplit ..
 //                      (n + 1) * ksplit - 1. Within each 128 rows the even rows come first, then the odd ones (the order
 //                      of the two f32 halves of a bf16 vector).
 // index space {U}: keys. Box n must be the keys n * ksplit .. (n + 1) * ksplit - 1 (the last one may be shorter).
@@ -45,11 +46,16 @@
     v_##2 = v_bf16_ld_tnsr_b(_c, s); ++_c[1]; v_##3 = v_bf16_ld_tnsr_b(_c, s); ++_c[1]; \
     v_##4 = v_bf16_ld_tnsr_b(_c, s); ++_c[1]; v_##5 = v_bf16_ld_tnsr_b(_c, s); ++_c[1]; \
     v_##6 = v_bf16_ld_tnsr_b(_c, s); ++_c[1]; v_##7 = v_bf16_ld_tnsr_b(_c, s); }
+#ifdef EXP_SPLIT_OUT
+#define COLS_OUT p
+#else
+#define COLS_OUT s
+#endif
 #define COLS_ST8(v_, c_) { int5 _c = c_; \
-    v_bf16_st_tnsr(_c, s, v_##0); ++_c[1]; v_bf16_st_tnsr(_c, s, v_##1); ++_c[1]; \
-    v_bf16_st_tnsr(_c, s, v_##2); ++_c[1]; v_bf16_st_tnsr(_c, s, v_##3); ++_c[1]; \
-    v_bf16_st_tnsr(_c, s, v_##4); ++_c[1]; v_bf16_st_tnsr(_c, s, v_##5); ++_c[1]; \
-    v_bf16_st_tnsr(_c, s, v_##6); ++_c[1]; v_bf16_st_tnsr(_c, s, v_##7); }
+    v_bf16_st_tnsr(_c, COLS_OUT, v_##0); ++_c[1]; v_bf16_st_tnsr(_c, COLS_OUT, v_##1); ++_c[1]; \
+    v_bf16_st_tnsr(_c, COLS_OUT, v_##2); ++_c[1]; v_bf16_st_tnsr(_c, COLS_OUT, v_##3); ++_c[1]; \
+    v_bf16_st_tnsr(_c, COLS_OUT, v_##4); ++_c[1]; v_bf16_st_tnsr(_c, COLS_OUT, v_##5); ++_c[1]; \
+    v_bf16_st_tnsr(_c, COLS_OUT, v_##6); ++_c[1]; v_bf16_st_tnsr(_c, COLS_OUT, v_##7); }
 // One instruction adds a vector of weights to the f32 accumulator pair (MAC with a 32-bit accumulator, times one).
 #define COLS_ADD(v_) { acc = v_bf16_mac_acc32_b((v_), 1.0f, acc, 0, 1, 0); }
 // The weights of a key whose first seeing token sits d_ positions into the block: zero below d_ and from d_ + window on.
@@ -60,11 +66,19 @@
 #define COLS_ADD8(v_) COLS_ADD(v_##0) COLS_ADDB(v_##1) COLS_ADD(v_##2) COLS_ADDB(v_##3) \
     COLS_ADD(v_##4) COLS_ADDB(v_##5) COLS_ADD(v_##6) COLS_ADDB(v_##7)
 
+#ifdef EXP_SPLIT_OUT
+void main(tensor cursor, tensor origin, tensor s, tensor p, tensor sums, int T, int t0, int koff, int window, int ring, int tile, int perm, int ksplit)
+{
+    const int5 idx = get_index_space_offset();
+    const int5 isz = get_index_space_size();
+    const int R = get_dim_size(p, 0);
+#else
 void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, int koff, int window, int ring, int tile, int perm, int ksplit)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const int R = get_dim_size(s, 0);
+#endif
     // c0: ring keys, the tile's first row position; else that position relative to the program's key 0.
     int c0 = s_i32_ld_g((__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), cursor));
     if (!ring) c0 -= s_i32_ld_g((__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), origin));
@@ -116,7 +130,7 @@ void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, in
             }
             int q = j;
             if (whole == 2) {
-                for (; q < je; ++q) v_bf16_st_tnsr(((int5){rb, q, 0, 0, 0}), s, zb);
+                for (; q < je; ++q) v_bf16_st_tnsr(((int5){rb, q, 0, 0, 0}), COLS_OUT, zb);
             } else if (whole == 1) {
                 if (q + 8 <= je) {
                     bfloat128 x0, x1, x2, x3, x4, x5, x6, x7, n0, n1, n2, n3, n4, n5, n6, n7;
@@ -134,7 +148,7 @@ void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, in
                 for (; q < je; ++q) {
                     const int5 c = {rb, q, 0, 0, 0};
                     const bfloat128 x = COLS_EXP(v_bf16_ld_tnsr_b(c, s));
-                    v_bf16_st_tnsr(c, s, x);
+                    v_bf16_st_tnsr(c, COLS_OUT, x);
                     COLS_ADD(x)
                 }
             } else if (T <= 128 && plain) {
@@ -161,7 +175,7 @@ void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, in
                     const int5 c = {rb, q, 0, 0, 0};
                     COLS_KEY_MASK(m, q)
                     const bfloat128 x = COLS_MASK(COLS_EXP(v_bf16_ld_tnsr_b(c, s)), m);
-                    v_bf16_st_tnsr(c, s, x);
+                    v_bf16_st_tnsr(c, COLS_OUT, x);
                     COLS_ADD(x)
                 }
             } else if (T <= 128) {
@@ -185,7 +199,7 @@ void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, in
                     const int5 c = {rb, q, 0, 0, 0};
                     COLS_KEY_MASK(m, q)
                     const bfloat128 x = COLS_MASK(COLS_EXP(v_bf16_ld_tnsr_b(c, s)), m);
-                    v_bf16_st_tnsr(c, s, x);
+                    v_bf16_st_tnsr(c, COLS_OUT, x);
                     COLS_ADD(x)
                 }
             } else {
@@ -198,14 +212,14 @@ void main(tensor cursor, tensor origin, tensor s, tensor sums, int T, int t0, in
                     const int hi = (window && d + window < T) ? d + window : T;
                     const int5 c = {rb, q, 0, 0, 0};
                     if (lo >= hi) {
-                        v_bf16_st_tnsr(c, s, zb);
+                        v_bf16_st_tnsr(c, COLS_OUT, zb);
                         continue;
                     }
                     const short128 e = (short128)COLS_EXP(v_bf16_ld_tnsr_b(c, s));
                     short128 m = v_i16_sel_less_i16_b(tok, (short128)(short)hi, e, zero);
                     m = v_i16_sel_less_i16_b(tok, (short128)(short)lo, zero, m);
                     const bfloat128 x = (bfloat128)m;
-                    v_bf16_st_tnsr(c, s, x);
+                    v_bf16_st_tnsr(c, COLS_OUT, x);
                     COLS_ADD(x)
                 }
             }

@@ -1034,7 +1034,7 @@ Engine environment variables:
                         (mg_*_gaudi2.o). Overrides the default build/mg-kernels
                         lookup beside the binary.
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
-                        draft/selector/target token comparisons to stderr.
+                        draft/target token comparisons to stderr.
   GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
                         host and device time split of single prefill tiles there
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse

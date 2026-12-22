@@ -1048,6 +1048,23 @@ static std::string case_attn_cols_exp(Glue& g) {
     for (size_t i = 0; i < wide.count(); ++i) wide.bf16()[i] = f32_to_bf16(value(rng));
     std::string err = simulate(g, "attn_cols_exp", {&cursor, &origin}, {&wide, &wsum}, {uint32_t(T), 0, 0, 0, 0, 0, 1, 8}, nullptr, false, 96);
     if (!err.empty()) return err;
+    // Split-output narrow live rows (attn_cols_exp_out: s [512, K] -> dense p [128, K] + sums [128, NB]).
+    {
+        Buf ns(DATA_BF16, {512, 64}), np(DATA_BF16, {128, 64}), nsum(DATA_F32, {128, 8});
+        Buf fs(DATA_BF16, {512, 64}), fsum(DATA_F32, {512, 8});
+        for (size_t i = 0; i < ns.count(); ++i) {
+            const uint16_t v = f32_to_bf16(value(rng));
+            ns.bf16()[i] = v; fs.bf16()[i] = v;
+        }
+        std::string e1 = simulate(g, "attn_cols_exp_out", {&cursor, &origin, &ns}, {&np, &nsum}, {1, 0, 0, 0, 0, 1, 1, 8}, nullptr, false, 64);
+        if (!e1.empty()) return "exp_out: " + e1;
+        std::string e2 = simulate(g, "attn_cols_exp", {&cursor, &origin}, {&fs, &fsum}, {1, 0, 0, 0, 0, 1, 1, 8}, nullptr, false, 64);
+        if (!e2.empty()) return "wide exp ref: " + e2;
+        for (size_t k = 0; k < 64; ++k) for (size_t r = 0; r < 128; ++r)
+            if (np.bf16()[r + 128 * k] != fs.bf16()[r + 512 * k]) return "exp_out weight mismatch";
+        for (size_t n = 0; n < 8; ++n) for (size_t r = 0; r < 128; ++r)
+            if (nsum.f32()[r + 128 * n] != fsum.f32()[r + 512 * n]) return "exp_out sum mismatch";
+    }
     char note[80];
     snprintf(note, sizeof(note), "%.1f cycles per 128 scores of a whole block", g_cycles / (8.0 * 96));
     g_note = note;
@@ -1091,6 +1108,21 @@ static std::string case_attn_cols_tail(Glue& g) {
         if (!err.empty()) return err;
         for (size_t i = 0; i < want.size(); ++i) for (size_t p = 0; p < P; ++p) want[i] += part.f32()[i + want.size() * p];
         for (size_t i = 0; i < want.size(); ++i) if (acc.f32()[i] != want[i]) return "wrong running sum in pass " + std::to_string(pass);
+    }
+    // Also exercise R = 128 (one-row decode width: a single 128-lane strip per channel).
+    {
+        constexpr size_t R1 = 128;
+        Buf acc1(DATA_F32, {R1, C, B});
+        std::fill(acc1.bytes.begin(), acc1.bytes.end(), 0x7f);
+        std::vector<float> want1(acc1.count(), 0.f);
+        for (int pass = 0; pass < 2; ++pass) {
+            Buf part1(DATA_F32, {R1, C, B, P});
+            for (size_t i = 0; i < part1.count(); ++i) part1.f32()[i] = value(rng);
+            std::string err1 = simulate(g, "attn_cols_fold", {&part1}, {&acc1}, {uint32_t(pass == 0)}, nullptr, false, C, B);
+            if (!err1.empty()) return "R=128 fold: " + err1;
+            for (size_t i = 0; i < want1.size(); ++i) for (size_t p = 0; p < P; ++p) want1[i] += part1.f32()[i + want1.size() * p];
+            for (size_t i = 0; i < want1.size(); ++i) if (acc1.f32()[i] != want1[i]) return "R=128 wrong running sum in pass " + std::to_string(pass);
+        }
     }
     Buf out(DATA_F32, {D, R, B});
     std::string err = simulate(g, "attn_cols_finish", {&acc}, {&out}, {}, nullptr, false, R / 64, B);
@@ -1271,6 +1303,69 @@ static std::string case_direct_wave_plan(Glue& g) {
 static const int32_t MG_SIG_UNITS = 1;
 static const uint64_t MG_SILU_DIGEST = 0xf3db7ede66a84ce0ull;
 static const uint64_t MG_GATE_DIGEST = 0x7934032ac1795853ull;
+static std::string case_mg_logit_softcap(Glue& g) {
+    constexpr size_t V = 512, T = 2, VOCAB = 320;
+    const float mult = 0.19611613513818404f, cap = 20.0f;
+    uint32_t mb = 0, cb = 0;
+    std::memcpy(&mb, &mult, 4);
+    std::memcpy(&cb, &cap, 4);
+    Buf x(DATA_BF16, {V, T}), y(DATA_BF16, {V, T});
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-200.f, 200.f);
+    for (size_t i = 0; i < V * T; ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
+    std::string e = simulate(g, "mg_logit_softcap", {&x}, {&y}, {mb, cb, static_cast<uint32_t>(VOCAB)}, nullptr, false, V / 256, T);
+    if (!e.empty()) return e;
+    const uint16_t pad_val = f32_to_bf16(-1000.0f);
+    int32_t worst = 0;
+    for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < V; ++c) {
+        const uint16_t got = y.bf16()[t * V + c];
+        if (c >= VOCAB) {
+            if (got != pad_val) return "padded logit at col " + std::to_string(c) + " not masked to -1000";
+            continue;
+        }
+        const float xf = bf16_to_f32(x.bf16()[t * V + c]);
+        const float m = bf16_to_f32(f32_to_bf16(xf * mult));
+        const float d = bf16_to_f32(f32_to_bf16(m / cap));
+        const float h = bf16_to_f32(f32_to_bf16(std::tanh(d)));
+        const uint16_t want = f32_to_bf16(h * cap);
+        const int32_t u = bf16_ulps(want, got);
+        if (u > worst) worst = u;
+        if (u > 1) return "softcap mismatch at col " + std::to_string(c) + ": ulps=" + std::to_string(u);
+    }
+    // Uncapped drafter passthrough: mult=1.0, cap=65536.0 leaves normal BF16 logits bit-identical
+    // (0 ULPs across [-1024, +1024]) via the small-value tanh branch while masking padded columns.
+    {
+        const float u_mult = 1.0f, u_cap = 65536.0f;
+        uint32_t umb = 0, ucb = 0;
+        std::memcpy(&umb, &u_mult, 4);
+        std::memcpy(&ucb, &u_cap, 4);
+        Buf ux(DATA_BF16, {V, T}), uy(DATA_BF16, {V, T});
+        std::uniform_real_distribution<float> udist(-1024.f, 1024.f);
+        for (size_t i = 0; i < V * T; ++i) ux.bf16()[i] = f32_to_bf16(udist(rng));
+        const float edges[] = {0.0f, -0.0f, 1e-4f, -1e-4f, 0.01f, -0.01f, 1.0f, -1.0f, 16.0f, -16.0f, 50.0f, -50.0f, 512.0f, -512.0f, 1024.0f, -1024.0f};
+        for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) ux.bf16()[i] = f32_to_bf16(edges[i]);
+        std::string ue = simulate(g, "mg_logit_softcap", {&ux}, {&uy}, {umb, ucb, static_cast<uint32_t>(VOCAB)}, nullptr, false, V / 256, T);
+        if (!ue.empty()) return "uncapped passthrough: " + ue;
+        for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < V; ++c) {
+            const uint16_t got = uy.bf16()[t * V + c];
+            if (c >= VOCAB) {
+                if (got != pad_val) return "uncapped padded logit at col " + std::to_string(c) + " not masked to -1000";
+                continue;
+            }
+            const uint16_t want = ux.bf16()[t * V + c];
+            const int32_t u = bf16_ulps(want, got);
+            if (u != 0) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "uncapped passthrough col %zu: in=%04x (%g) got=%04x (%g) ulps=%d",
+                         c, want, bf16_to_f32(want), got, bf16_to_f32(got), u);
+                return msg;
+            }
+        }
+    }
+    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked, uncapped passthrough 0 ulps";
+    return "";
+}
+
 static std::string case_mg_sigmoid(Glue& g) {
     constexpr size_t N = 65536, T = 16;
     Buf gate(DATA_BF16, {N, 2}), up(DATA_BF16, {N, 2}), silu(DATA_BF16, {N, 2});
@@ -1335,6 +1430,7 @@ static const Case CASES[] = {
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
     {"moe_hot", case_moe_hot},
     {"mg_sigmoid", case_mg_sigmoid},
+    {"mg_logit_softcap", case_mg_logit_softcap},
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
     {"attn_vnat8", case_attn_vnat8},

@@ -30,9 +30,11 @@ pub(crate) enum PageKernel {
     Fold = 2,
     /// Running sums to the normalised output, one row per query row.
     Finish = 3,
+    /// Scores `[rows, keys]` to dense narrow weights `[live, keys]` and row sums `[live, boxes]`.
+    ExpOut = 4,
 }
 
-const COUNT: usize = 4;
+const COUNT: usize = 5;
 
 struct Def {
     file: &'static str,
@@ -61,7 +63,7 @@ const DEFS: [Def; COUNT] = [
     },
     Def {
         file: "attn_cols_fold_gaudi2.o",
-        pin: pin("4df30c2ca723c038c2634a33fb0218265490181c2ccccccd307cabf59811813318e96263bcabffb777b5560654257353"),
+        pin: pin("4444b6689ffa97bdc84e4182f0863309a2f2e6f1cb838b85e52992445178f1678c4bf63f11d14d9211d09bedb1692d9d"),
         operands: &[Input(F32), Output(F32)],
         scalars: 1,
         validate: fold_contract,
@@ -72,6 +74,13 @@ const DEFS: [Def; COUNT] = [
         operands: &[Input(F32), Output(F32)],
         scalars: 0,
         validate: finish_contract,
+    },
+    Def {
+        file: "attn_cols_exp_out_gaudi2.o",
+        pin: pin("b9fbd2593fea397c364dc01ba70c94c742046a7ee9f7924b75f432e97cde1037f600c889806bde9f95d6ca80d4e1c373"),
+        operands: &[Input(I32), Input(I32), Input(Bf16), Output(Bf16), Output(F32)],
+        scalars: 8,
+        validate: exp_out_contract,
     },
 ];
 
@@ -173,6 +182,33 @@ pub(crate) const fn sum_rows(keys: u32) -> u32 {
 /// TPC cores a launch may spread over.
 pub(crate) const CORES: u32 = 24;
 
+fn exp_common(rows: u32, live: u32, keys: u32, sum_rows_dim: u32, scalars: &[u32], space: &IndexSpace) -> Result<bool, PacketError> {
+    let &[block, first_token, key_offset, window, ring, tile, interleaved, box_keys] = scalars else {
+        return Err(PacketError::Job);
+    };
+    let end = key_offset.checked_add(keys).ok_or(PacketError::Job)?;
+    Ok(rows.is_multiple_of(128)
+        && rows <= 16384
+        && live != 0
+        && live.is_multiple_of(128)
+        && live <= rows
+        && box_keys != 0
+        && space.box_size == [box_keys, 1, 1, 1, 1]
+        && sum_rows_dim == keys.div_ceil(box_keys)
+        && block.is_power_of_two()
+        && block <= live
+        && first_token.is_multiple_of(block)
+        && first_token < tile
+        && (1..=16384).contains(&tile)
+        && interleaved <= 1
+        && (interleaved == 0 || (key_offset.is_multiple_of(128) && keys.is_multiple_of(128)))
+        && end <= 1 << 30
+        // the kernel compares 16-bit lane tokens against d + window
+        && window <= 16384
+        && (ring == 0 || (ring.is_multiple_of(128) && end <= ring && tile <= ring && window <= ring))
+        && covers(space, [keys, 1, 1, 1, 1]))
+}
+
 // TODO(rusty-bends-overhaul): prove that the pinned exp text reads word 0 of cursor and
 // origin, rewrites exactly the rows of s inside its index space (whole 128-lane vectors of
 // a row count that is a multiple of 128) and writes sums row `first key / box_keys` of each
@@ -185,29 +221,8 @@ fn exp_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(),
     else {
         return Err(PacketError::Job);
     };
-    let &[block, first_token, key_offset, window, ring, tile, interleaved, box_keys] = scalars else {
-        return Err(PacketError::Job);
-    };
-    let (rows, keys) = (sd[0], sd[1]);
-    let end = key_offset.checked_add(keys).ok_or(PacketError::Job)?;
-    ok(rows.is_multiple_of(128)
-        && rows <= 16384
-        && box_keys != 0
-        && space.box_size == [box_keys, 1, 1, 1, 1]
-        && ud[0] == rows
-        && ud[1] == keys.div_ceil(box_keys)
-        && block.is_power_of_two()
-        && block <= rows
-        && first_token.is_multiple_of(block)
-        && first_token < tile
-        && (1..=16384).contains(&tile)
-        && interleaved <= 1
-        && (interleaved == 0 || (key_offset.is_multiple_of(128) && keys.is_multiple_of(128)))
-        && end <= 1 << 30
-        // the kernel compares 16-bit lane tokens against d + window
-        && window <= 16384
-        && (ring == 0 || (ring.is_multiple_of(128) && end <= ring && tile <= ring && window <= ring))
-        && covers(space, [keys, 1, 1, 1, 1])
+    ok(sd[0] == ud[0]
+        && exp_common(sd[0], ud[0], sd[1], ud[1], scalars, space)?
         && disjoint(cursor, s)
         && disjoint(origin, s)
         && disjoint(cursor, sums)
@@ -215,8 +230,29 @@ fn exp_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(),
         && disjoint(s, sums))
 }
 
+// TODO(rusty-bends-overhaul): prove that attn_cols_exp_out reads only rows 0..live <= rows
+// from s and writes dense p ([live, keys]) and sums ([live, boxes]) inside their dense views.
+fn exp_out_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
+    let [cursor, origin, s, p, sums] = t else { return Err(PacketError::Job) };
+    let (Some(_), Some(_), Some(sd), Some(pd), Some(ud)) =
+        (dims(cursor, I32, 1), dims(origin, I32, 1), dims(s, Bf16, 2), dims(p, Bf16, 2), dims(sums, F32, 2))
+    else {
+        return Err(PacketError::Job);
+    };
+    ok(pd[1] == sd[1]
+        && pd[0] == ud[0]
+        && exp_common(sd[0], pd[0], sd[1], ud[1], scalars, space)?
+        && disjoint(cursor, p)
+        && disjoint(origin, p)
+        && disjoint(s, p)
+        && disjoint(cursor, sums)
+        && disjoint(origin, sums)
+        && disjoint(s, sums)
+        && disjoint(p, sums))
+}
+
 // TODO(rusty-bends-overhaul): prove that the pinned fold text reads part and rewrites acc
-// only inside these dense views, four 64-lane vectors a step, for every admitted launch.
+// only inside these dense views (256-row main loop plus 128-row tail) for every admitted launch.
 fn fold_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [part, acc] = t else { return Err(PacketError::Job) };
     let (Some(pd), Some(ad)) = (dims(part, F32, 4), dims(acc, F32, 3)) else {
@@ -224,7 +260,8 @@ fn fold_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<()
     };
     ok(matches!(scalars, [0 | 1])
         && pd[..3] == ad[..3]
-        && ad[0].is_multiple_of(256)
+        && ad[0] != 0
+        && ad[0].is_multiple_of(128)
         && covers(space, [ad[1], ad[2], 1, 1, 1])
         && disjoint(part, acc))
 }
@@ -394,6 +431,14 @@ mod tests {
         // one row of sums a box: boxes of another size than the scalar says, or a row too few
         let (cursor, origin) = (view(A, I32, &[8]), view(B, I32, &[64]));
         assert_eq!(exp_contract(&[cursor, origin, s, sums], &PAGE.words(171), &sp), Ok(()));
+        // split-output narrow live rows (exp_out: s [512, K] -> dense p [live, K] + sums [live, NB])
+        let narrow = ExpArgs { block: 1, first_token: 0, tile: 1, ..PAGE };
+        let e_base = D + 0x0400_0000;
+        let s512 = view(C, Bf16, &[512, 4096]);
+        assert_eq!(exp_out_contract(&[cursor, origin, s512, view(D, Bf16, &[128, 4096]), view(e_base, F32, &[128, 24])], &narrow.words(171), &sp), Ok(()));
+        assert_eq!(exp_out_contract(&[cursor, origin, s512, view(D, Bf16, &[256, 4096]), view(e_base, F32, &[256, 24])], &narrow.words(171), &sp), Ok(()));
+        assert!(exp_out_contract(&[cursor, origin, s512, view(D, Bf16, &[640, 4096]), view(e_base, F32, &[640, 24])], &narrow.words(171), &sp).is_err());
+        assert!(exp_out_contract(&[cursor, origin, s512, view(C, Bf16, &[128, 4096]), view(e_base, F32, &[128, 24])], &narrow.words(171), &sp).is_err());
         assert!(exp_contract(&[cursor, origin, s, sums], &PAGE.words(172), &sp).is_err());
         assert!(exp_contract(&[cursor, origin, s, view(D, F32, &[1024, 23])], &PAGE.words(171), &sp).is_err());
         assert!(exp_contract(&[cursor, origin, s, view(C, F32, &[1024, 24])], &PAGE.words(171), &sp).is_err());
@@ -431,6 +476,10 @@ mod tests {
         let sp = space([152, 16], [51, 2]);
         assert_eq!(fold_contract(&[part, acc], &[1], &sp), Ok(()));
         assert_eq!(fold_contract(&[part, acc], &[0], &sp), Ok(()));
+        // 128-row fold tail (T=1 decode)
+        let part128 = view(A, F32, &[128, 152, 2, 4]);
+        let acc128 = view(B, F32, &[128, 152, 2]);
+        assert_eq!(fold_contract(&[part128, acc128], &[1], &space([152, 2], [13, 1])), Ok(()));
         assert!(fold_contract(&[part, acc], &[2], &sp).is_err());
         assert!(fold_contract(&[part, acc], &[1], &space([128, 16], [43, 2])).is_err());
         assert!(fold_contract(&[view(A, F32, &[1024, 152, 8, 4]), acc], &[1], &sp).is_err());

@@ -129,6 +129,7 @@ pub(crate) fn run(session: &mut DagSession, kernels_dir: &std::path::Path) -> Re
             "tpc" => tpc(session, &kernels, &s),
             "unit" => units(session, &kernels, &s),
             "shapes" => shapes(session)?,
+            "narrow" => narrow(session, &kernels, &s)?,
             "rows" => rows(session, &s)?,
             "dense" => dense(session)?,
             "trace" => trace(session, &kernels, &s),
@@ -305,7 +306,7 @@ fn tpc(session: &mut DagSession, k: &PageKernels<'_>, s: &Scratch) {
 }
 
 fn units(session: &mut DagSession, k: &PageKernels<'_>, s: &Scratch) {
-    let geometry = Geometry { rows: ROWS, dim: DIM, cursor: (s.cursor, 64), origin: (s.origin, 64) };
+    let geometry = Geometry { rows: ROWS, live_rows: ROWS, dim: DIM, cursor: (s.cursor, 64), origin: (s.origin, 64) };
     let mut cases: Vec<(String, Vec<Span>, u32, ExpArgs)> = vec![];
     // A product of more than 2,048 rows takes HBM operands only: SRAM slots serve 2,048 keys.
     for n in [2usize, 4] {
@@ -604,6 +605,107 @@ fn shapes(session: &mut DagSession) -> Result<(), Error> {
             let kind = if fp8 { "fp8" } else { "bf16" };
             time(session, &format!("values {kind} {rows}x{k}x{n}"), &[part], &|_, c| chain(pv(), c));
         }
+    }
+    Ok(())
+}
+
+/// Time one 4,096-key page across decode query counts (16, 128, 256, 512):
+/// - `K Q^T` (`4096 x 128 x q`) showing G2CFirm's N % 512 == 0 planner cap,
+/// - `Q K^T` (`q x 128 x 4096`) where the query count is M (allowed to be small),
+/// - `V^T P^T` (`128 x 4096 x q`) and `P V` (`q x 4096 x 128`),
+/// - `exp_out` (`512 -> live`) and full decode page units (`rows=512, live=128/256/512`).
+fn narrow(session: &mut DagSession, k: &PageKernels<'_>, s: &Scratch) -> Result<(), Error> {
+    let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
+    let slot = s.hbm_slots[0];
+    // 1) K Q^T: keys as M=4096, queries as N=q
+    for q in [16u32, 128, 256, 512] {
+        let out = sub(slot, matrix_bytes(4096, q, 2))?;
+        let qk = || -> Result<Operation, Error> {
+            let g = Gemm::bf16_nk(4096, DIM, q, bf(sub(s.keys, matrix_bytes(4096, DIM, 2))?, DIM), bf(sub(s.queries, matrix_bytes(q, DIM, 2))?, DIM), bf(out, q))?;
+            Ok(Operation::Gemm(g.with_row_loop().or_else(|| g.with_row_block(512)).unwrap_or(g)))
+        };
+        time(session, &format!("narrow KQt 4096x128x{q}"), &[out], &|_, c| chain(qk(), c));
+    }
+    // 2) Q K^T: queries as M=q, keys as N=4096 (HBM and SRAM)
+    for (place, block) in [("hbm", Some(slot)), ("sram", s.sram_slots.first().copied())] {
+        let Some(block) = block else { continue };
+        for q in [16u32, 128, 256, 512] {
+            let out = sub(block, matrix_bytes(q, 4096, 2))?;
+            let qk = || -> Result<Operation, Error> {
+                let g = Gemm::bf16_nk(q, DIM, 4096, bf(sub(s.queries, matrix_bytes(q, DIM, 2))?, DIM), bf(sub(s.keys, matrix_bytes(4096, DIM, 2))?, DIM), bf(out, 4096))?;
+                Ok(Operation::Gemm(g))
+            };
+            time(session, &format!("narrow QKt {q}x128x4096 {place}"), &[out], &|_, c| chain(qk(), c));
+        }
+    }
+    // 3) V^T P^T (128 x 4096 x q) and P V (q x 4096 x 128)
+    for q in [16u32, 128, 256, 512] {
+        let part = sub(s.partials, matrix_bytes(DIM, q, 4))?;
+        let pv_t = || -> Result<Operation, Error> {
+            Ok(Operation::Fp32(Fp32Gemm::new(
+                DIM, 4096, q, BLayout::Kn,
+                bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                bf(sub(slot, matrix_bytes(4096, q, 2))?, q),
+                Fp32Matrix::new(part.address(), part.bytes(), q),
+            )?))
+        };
+        time(session, &format!("narrow VtPt 128x4096x{q}"), &[part], &|_, c| chain(pv_t(), c));
+        if matches!(q, 256 | 512) {
+            let pv_tall = || -> Result<Operation, Error> {
+                let g = Fp32Gemm::new(
+                    DIM, 4096, q, BLayout::Kn,
+                    bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                    bf(sub(slot, matrix_bytes(4096, q, 2))?, q),
+                    Fp32Matrix::new(part.address(), part.bytes(), q),
+                )?;
+                Ok(Operation::Fp32(g.with_tall_rows().ok_or("no tall rows")?))
+            };
+            time(session, &format!("narrow VtPt tall 128x4096x{q}"), &[part], &|_, c| chain(pv_tall(), c));
+        }
+        if q == 256 {
+            let pv_split = || -> Result<Operation, Error> {
+                let g = Fp32Gemm::new(
+                    DIM, 4096, q, BLayout::Kn,
+                    bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                    bf(sub(slot, matrix_bytes(4096, q, 2))?, q),
+                    Fp32Matrix::new(part.address(), part.bytes(), q),
+                )?;
+                Ok(Operation::Fp32(g.with_split_rows().ok_or("no split rows")?))
+            };
+            time(session, &format!("narrow VtPt split 128x4096x{q}"), &[part], &|_, c| chain(pv_split(), c));
+        }
+        let part_r = sub(s.partials, matrix_bytes(q, DIM, 4))?;
+        let pv = || -> Result<Operation, Error> {
+            Ok(Operation::Fp32(Fp32Gemm::new(
+                q, 4096, DIM, BLayout::Kn,
+                bf(sub(slot, matrix_bytes(q, 4096, 2))?, 4096),
+                bf(sub(s.values, matrix_bytes(4096, DIM, 2))?, DIM),
+                Fp32Matrix::new(part_r.address(), part_r.bytes(), DIM),
+            )?))
+        };
+        time(session, &format!("narrow PV {q}x4096x128"), &[part_r], &|_, c| chain(pv(), c));
+    }
+    // 4) Full decode page unit (K Q^T 4096x512 + exp_out/exp + V^T P^T 128x4096xlive)
+    for live in [128u32, 256, 512] {
+        let reuse = [s.hbm_slots[0], s.hbm_slots[1]];
+        let g = Geometry { rows: 512, live_rows: live, dim: DIM, cursor: (s.cursor, 64), origin: (s.origin, 64) };
+        time(session, &format!("narrow unit 4096 rows=512 live={live}"), &reuse, &|b, n| {
+            let mut pipe = Pipeline::new(k, g, &reuse)?;
+            let mut nodes = Vec::with_capacity(n * 3);
+            let pbytes = matrix_bytes(CHANNELS, live, 4);
+            for i in 0..n {
+                pipe.unit(b, &mut nodes, &Unit {
+                    keys: sub(s.staged, matrix_bytes(4096, DIM, 2))?,
+                    key_rows: 4096,
+                    queries: sub(s.queries, matrix_bytes(512, DIM, 2))?,
+                    values_t: s.values_t,
+                    partial: s.partials.subspan(i as u64 * pbytes, pbytes)?,
+                    mask: ExpArgs { block: if live == 128 { 1 } else { 16 }, first_token: 0, key_offset: 0, window: 0, ring: 0, tile: if live == 128 { 1 } else { 16 }, interleaved: true },
+                })?;
+            }
+            pipe.finish(&mut nodes);
+            Ok(nodes)
+        });
     }
     Ok(())
 }

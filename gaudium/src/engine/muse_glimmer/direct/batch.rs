@@ -312,7 +312,7 @@ fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
         dyn_prog(
             "mg_logit_softcap_gaudi2.o", MG_LOGIT_SOFTCAP_PIN,
             space([VOCAB_PAD / 256, lanes, 1, 1, 1], [VOCAB_PAD / 256, sb, 1, 1, 1]),
-            vec![OUT_MULT_BITS, SOFTCAP_BITS],
+            vec![OUT_MULT_BITS, SOFTCAP_BITS, VOCAB as u32],
             vec![(Input(Bf16), vec![VOCAB_PAD, lanes]), (Output(Bf16), vec![VOCAB_PAD, lanes])],
         ),
         dyn_prog(

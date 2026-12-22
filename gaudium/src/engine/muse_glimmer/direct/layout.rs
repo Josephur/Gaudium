@@ -4,32 +4,28 @@ use super::{
     is_full_layer, Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_Q_DIM, HEAD_DIM, HIDDEN,
     INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB,
     PF_SUBS, PF_SWA_SUB, PREFILL_ROWS, PV_CHUNK, Q_DIM, ROWS,
-    SWA_RING, VOCAB_PAD,
+    SWA_RING, VOCAB, VOCAB_PAD,
 };
 use crate::engine::direct_pages::program;
+use crate::engine::direct_select::{SelectGeometry, SelectScratch, SelectWeights, DEFAULT_CHUNKS};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
 
-/// Number of 16K chunks fused into one online-softmax pair DAG (2 chunks = 32,768 keys).
-pub(super) const PAIR_SLOTS: usize = 1;
+/// Query rows per KV head for `Gemm::bf16_nk` in paged decode (padded to 512 so T=1 and T=16
+/// share the exact same `K Q^T` tile geometry).
+pub(super) const DECODE_Q_ROWS: u32 = 512;
+/// Live query rows processed after `K Q^T` (`attn_cols_exp`, `V^T P^T`, `fold`, `finish`):
+/// 128 for `T = 1` (16 active query heads), 256 for `T = 16` (16 * 16 active query rows).
+pub(super) const T1_LIVE_ROWS: u32 = 128;
+pub(super) const BLOCK_LIVE_ROWS: u32 = 16 * ROWS;
 
-/// Per-slot scratch buffers for one 16,384-key online-softmax chunk (with two 8,192-key PV halves).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ChunkScratch {
-    pub(super) scores: Span,   // [KV_CHUNK, R, 2] F32
-    pub(super) probs0: Span,   // [PV_CHUNK, R, 2] BF16 (keys 0..8192)
-    pub(super) probs1: Span,   // [PV_CHUNK, R, 2] BF16 (keys 8192..16384)
-    pub(super) chunk_ml: Span, // [HEAD_DIM, R, 2] F32 (0..63 = m, 64..127 = l)
-    pub(super) pv0: Span,      // [HEAD_DIM, R, 2] BF16
-    pub(super) pv1: Span,      // [HEAD_DIM, R, 2] BF16
-}
-
-/// Three F32 accumulator registers (`[A, B, C]`) supporting zero-WAR-hazard
-/// single-chunk (`C -> A`, `A -> B`) and pair (`B -> C -> A` / `A -> C -> B`) DAGs.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct OnlineAccums {
-    pub(super) o: [Span; 3],  // [HEAD_DIM, R, 2] F32 (deinterleaved even/odd)
-    pub(super) ml: [Span; 3], // [HEAD_DIM, R, 2] F32 (0..63 = m, 64..127 = l)
-}
+/// On-card selector geometry of Muse Glimmer's DFlash2 drafter.
+pub(super) const DRAFT_SELECT_GEOM: SelectGeometry = SelectGeometry {
+    vocab_pad: VOCAB_PAD,
+    vocab: VOCAB as u32,
+    rows: ROWS,
+    hidden: HIDDEN,
+    chunks: DEFAULT_CHUNKS,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LayerSpans<S = Span> {
@@ -78,12 +74,7 @@ pub(super) struct ScratchSpans {
     pub(super) q_buf: Span,       // [4096] BF16
     pub(super) kv_buf: Span,      // [512] BF16
     pub(super) gate_buf: Span,    // [4096] BF16
-    pub(super) q_grouped: Span,   // [2, 16, 128] BF16
-    pub(super) scores_swa: Span,  // [2, 16, SWA_RING] F32
-    pub(super) probs_swa: Span,   // [2, 16, SWA_RING] BF16
-    pub(super) ao_grouped: Span,  // [2, 16, 128] BF16
-    pub(super) chunks: [ChunkScratch; PAIR_SLOTS],
-    pub(super) accum: OnlineAccums,
+    pub(super) q_grouped: Span,   // [128, DECODE_Q_ROWS, 2] BF16 (rows 0..16 active, 16..512 zero)
     pub(super) ao_flat: Span,     // [4096] BF16
     pub(super) o_buf: Span,       // [6656] BF16
     pub(super) mlp_gate: Span,    // [19968] BF16
@@ -108,14 +99,7 @@ pub(super) struct BlockScratch {
     pub(super) q_buf: Span,       // [Q_DIM, ROWS] BF16
     pub(super) kv_buf: Span,      // [512, ROWS] BF16
     pub(super) gate_buf: Span,    // [Q_DIM, ROWS] BF16
-    pub(super) q_grouped: Span,   // [128, 256, N_KV_HEADS] BF16
-    pub(super) scores_swa: Span,  // [SWA_RING, 256, N_KV_HEADS] F32
-    pub(super) probs_swa: Span,   // [SWA_RING, 256, N_KV_HEADS] BF16
-    pub(super) ao_grouped: Span,  // [128, 256, N_KV_HEADS] BF16
-    pub(super) scores_swa_all: Vec<Span>,
-    pub(super) ao_grouped_all: Vec<Span>,
-    pub(super) chunks: [ChunkScratch; PAIR_SLOTS],
-    pub(super) accum: OnlineAccums,
+    pub(super) q_grouped: Span,   // [128, DECODE_Q_ROWS, 2] BF16 (rows 0..256 active, 256..512 zero)
     pub(super) ao_flat: Span,     // [Q_DIM, ROWS] BF16
     pub(super) o_buf: Span,       // [HIDDEN, ROWS] BF16
     pub(super) mlp_gate: Span,    // [INTER, ROWS] BF16
@@ -176,6 +160,7 @@ impl BlockScratch {
 
     /// Where `layer` writes its grouped queries: its own kept block, or the
     /// scratch every other full-attention layer shares.
+    #[cfg(test)]
     pub(super) fn query(&self, layer: usize) -> Span {
         self.kept.and_then(|k| k.query(layer)).unwrap_or(self.q_grouped)
     }
@@ -345,6 +330,92 @@ impl PagesScratch {
         let bytes = u64::from(N_KV_HEADS) * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4;
         Ok(out.subspan(s as u64 * bytes, bytes)?)
     }
+    /// Byte layout inside `partials` (38 MiB, prefill-sized) during decode:
+    /// - `[0 .. 8 MiB)`: up to 16 contiguous decode pages (`4 chunks * 4 pages * 2 heads`, at most
+    ///   `4.98 MiB` for `BLOCK_LIVE_ROWS = 256` and `2.49 MiB` for `T1_LIVE_ROWS = 128`).
+    /// - `[8 MiB .. 24 MiB + 256 B)`: secondary staged-chunk buffer (`stage_k`, `stage_vt`,
+    ///   `stage_org`) used for zero-extra-HBM double-buffering inside pipelined multi-chunk DAGs.
+    // TODO(rusty-bends-overhaul): prove decode partials [0..8 MiB) and secondary stage buffers
+    // [8 MiB..24 MiB + 256) are 128-byte aligned, disjoint, and fit inside `partials`.
+    const DECODE_STAGE2_BASE: u64 = 8 << 20;
+    const STAGE_K_BYTES: u64 = N_KV_HEADS as u64 * KV_CHUNK as u64 * HEAD_DIM as u64 * 2;
+    const STAGE_VT_BYTES: u64 = N_KV_HEADS as u64 * PF_PAGES as u64 * Self::VT_PAGE_BYTES;
+
+    /// Partial `[PAGE_CHANNELS x rows]` f32 of decode page `page` (`0..16`), KV head `head`.
+    pub(super) fn decode_partial(&self, rows: u32, page: usize, head: usize) -> Result<Span> {
+        let unit_bytes = u64::from(Self::PAGE_CHANNELS) * u64::from(rows) * 4;
+        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
+        let end = (idx + 1) * unit_bytes;
+        if end > Self::DECODE_STAGE2_BASE {
+            return Err("decode partial exceeds scratch budget before secondary stage buffer".into());
+        }
+        Ok(self.partials.subspan(idx * unit_bytes, unit_bytes)?)
+    }
+    /// All partials `[rows, PAGE_CHANNELS, N_KV_HEADS, pages]` f32 of a decode page program (`1..=16` pages).
+    pub(super) fn decode_parts(&self, rows: u32, pages: usize) -> Result<Span> {
+        let bytes = pages as u64 * u64::from(N_KV_HEADS) * u64::from(Self::PAGE_CHANNELS) * u64::from(rows) * 4;
+        if bytes > Self::DECODE_STAGE2_BASE {
+            return Err("decode partials exceed scratch budget before secondary stage buffer".into());
+        }
+        Ok(self.partials.subspan(0, bytes)?)
+    }
+    /// Staged key chunk `[128, KV_CHUNK, 2]` bf16 for decode stage slot `slot` (0 = `stage_k`, 1 = inside `partials`).
+    pub(super) fn decode_stage_k(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_k),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE, Self::STAGE_K_BYTES)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
+    }
+    /// Whole staged `V^T` buffer (`2 * PF_PAGES * VT_PAGE_BYTES`) for decode stage slot `slot`.
+    pub(super) fn decode_stage_vt_all(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_vt),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE + Self::STAGE_K_BYTES, Self::STAGE_VT_BYTES)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
+    }
+    /// Staged `V^T` operand of page `page`, KV head `head` for decode stage slot `slot`.
+    pub(super) fn decode_stage_vt(&self, slot: usize, head: usize, page: usize) -> Result<Span> {
+        if head >= N_KV_HEADS as usize || page >= PF_PAGES {
+            return Err("staged value page out of range".into());
+        }
+        let all = self.decode_stage_vt_all(slot)?;
+        Ok(all.subspan((head * PF_PAGES + page) as u64 * Self::VT_PAGE_BYTES, Self::VT_PAGE_BYTES)?)
+    }
+    /// Staged origin `[64] i32` for decode stage slot `slot`.
+    pub(super) fn decode_stage_org(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_org),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE + Self::STAGE_K_BYTES + Self::STAGE_VT_BYTES, 256)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
+    }
+    /// Running sums `[rows, PAGE_CHANNELS, N_KV_HEADS]` f32 of a decode full layer (inside `sums`).
+    pub(super) fn decode_sums(&self, rows: u32) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * u64::from(Self::PAGE_CHANNELS) * u64::from(rows) * 4;
+        Ok(self.sums.subspan(0, bytes)?)
+    }
+    /// Normalised F32 output `[HEAD_DIM, rows, N_KV_HEADS]` of a decode full layer (inside `out`).
+    pub(super) fn decode_out(&self, rows: u32) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * u64::from(rows) * u64::from(HEAD_DIM) * 4;
+        Ok(self.out.subspan(0, bytes)?)
+    }
+    /// Partial `[RING_CHANNELS x rows]` f32 of fused SWA layer `idx`, KV head `head`.
+    pub(super) fn decode_swa_partial(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
+        let unit_bytes = u64::from(Self::RING_CHANNELS) * u64::from(rows) * 4;
+        Ok(self.swa_sums[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
+    }
+    /// Sums `[rows, RING_CHANNELS, N_KV_HEADS]` f32 of fused SWA layer `idx`.
+    pub(super) fn decode_swa_sums(&self, idx: usize, rows: u32) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * u64::from(Self::RING_CHANNELS) * u64::from(rows) * 4;
+        Ok(self.swa_sums[idx].subspan(0, bytes)?)
+    }
+    /// Normalised F32 output `[HEAD_DIM, rows, N_KV_HEADS]` of fused SWA layer `idx`.
+    pub(super) fn decode_swa_out(&self, idx: usize, rows: u32) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * u64::from(rows) * u64::from(HEAD_DIM) * 4;
+        Ok(self.swa_out[idx].subspan(0, bytes)?)
+    }
 }
 
 /// FP8-143 A operands of the FP8 dense projections for one tile height `T`.
@@ -464,16 +535,14 @@ pub(super) struct DraftLayout {
     pub(super) pf_ctx_nrm: Span,
     pub(super) pf_ctx_k: Span,
     pub(super) pf_ctx_v: Span,
+    /// On-card DFlash2 candidate-selector weights and scratch (`engine::direct_select`).
+    pub(super) select_w: SelectWeights,
+    pub(super) select_sc: SelectScratch,
 }
 
 impl ScratchSpans {
     pub(super) fn residual(&self, idx: usize) -> Span {
         Kept::residual(&self.kept, idx, [self.res_a, self.res_b, self.res_c])
-    }
-
-    /// As [`BlockScratch::query`], for the one-row program.
-    pub(super) fn query(&self, layer: usize) -> Span {
-        self.kept.and_then(|k| k.query(layer)).unwrap_or(self.q_grouped)
     }
 
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
@@ -503,11 +572,6 @@ pub(super) struct ModelLayout {
     pub(super) rope_sin: Span,
     /// Pre-uploaded `[64] i32` constants `c * KV_CHUNK` for `c in 0..MAX_CHUNKS`.
     pub(super) chunk_starts: Vec<Span>,
-    /// Shared staging buffers for one 16,384-key global KV chunk (K + V0 + V1 + chunk_start).
-    pub(super) stage_k: Span,
-    pub(super) stage_v0: Span,
-    pub(super) stage_v1: Span,
-    pub(super) stage_cs: Span,
     pub(super) layers: Vec<LayerSpans>,
     pub(super) scratch: ScratchSpans,
     pub(super) block: BlockScratch,
@@ -540,34 +604,10 @@ impl Allocator {
         Ok(sp)
     }
 
-    fn alloc_online_scratch(&mut self, m_rows: u64) -> Result<([ChunkScratch; PAIR_SLOTS], OnlineAccums)> {
-        let nkv = u64::from(N_KV_HEADS);
-        let kchunk = u64::from(KV_CHUNK);
-        let pchunk = u64::from(PV_CHUNK);
-        let dh = u64::from(HEAD_DIM);
-        let mut chunks_v = Vec::with_capacity(PAIR_SLOTS);
-        for _ in 0..PAIR_SLOTS {
-            chunks_v.push(ChunkScratch {
-                scores: self.alloc(nkv * m_rows * kchunk * 4)?,
-                probs0: self.alloc(bf16_bytes(nkv * m_rows * pchunk))?,
-                probs1: self.alloc(bf16_bytes(nkv * m_rows * pchunk))?,
-                chunk_ml: self.alloc(nkv * m_rows * dh * 4)?,
-                pv0: self.alloc(bf16_bytes(nkv * m_rows * dh))?,
-                pv1: self.alloc(bf16_bytes(nkv * m_rows * dh))?,
-            });
+    fn sync_used(&mut self, spans: &[Span]) {
+        for sp in spans {
+            self.used = self.used.max((sp.address() - self.base) + sp.bytes());
         }
-        let chunks: [ChunkScratch; PAIR_SLOTS] = chunks_v.try_into().unwrap();
-        let mut o_v = Vec::with_capacity(3);
-        let mut ml_v = Vec::with_capacity(3);
-        for _ in 0..3 {
-            o_v.push(self.alloc(nkv * m_rows * dh * 4)?);
-            ml_v.push(self.alloc(nkv * m_rows * dh * 4)?);
-        }
-        let accum = OnlineAccums {
-            o: o_v.try_into().unwrap(),
-            ml: ml_v.try_into().unwrap(),
-        };
-        Ok((chunks, accum))
     }
 }
 
@@ -720,15 +760,7 @@ impl ModelLayout {
         let q_buf = a.alloc(bf16_bytes(q))?;
         let kv_buf = a.alloc(bf16_bytes(2 * kv))?;
         let gate_buf = a.alloc(bf16_bytes(q))?;
-        let q_grouped = a.alloc(bf16_bytes(nkv * 16 * dh))?;
-        let scores_swa = a.alloc(nkv * 16 * ring * 4)?;
-        let probs_swa = a.alloc(bf16_bytes(nkv * 16 * ring))?;
-        let ao_grouped = a.alloc(bf16_bytes(nkv * 16 * dh))?;
-        let stage_k = a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?;
-        let stage_v0 = a.alloc(bf16_bytes(nkv * u64::from(PV_CHUNK) * dh))?;
-        let stage_v1 = a.alloc(bf16_bytes(nkv * u64::from(PV_CHUNK) * dh))?;
-        let stage_cs = a.alloc(256)?;
-        let (chunks, accum) = a.alloc_online_scratch(16)?;
+        let q_grouped = a.alloc(bf16_bytes(nkv * u64::from(DECODE_Q_ROWS) * dh))?;
         let ao_flat = a.alloc(bf16_bytes(q))?;
         let o_buf = a.alloc(bf16_bytes(h))?;
         let mlp_gate = a.alloc(bf16_bytes(inter))?;
@@ -752,19 +784,7 @@ impl ModelLayout {
         let b_q_buf = a.alloc(bf16_bytes(q * r))?;
         let b_kv_buf = a.alloc(bf16_bytes(2 * kv * r))?;
         let b_gate_buf = a.alloc(bf16_bytes(q * r))?;
-        let b_q_grouped = a.alloc(bf16_bytes(nkv * m256 * dh))?;
-        let b_scores_swa = a.alloc(nkv * m256 * ring * 4)?;
-        let b_probs_swa = a.alloc(bf16_bytes(nkv * m256 * ring))?;
-        let b_ao_grouped = a.alloc(bf16_bytes(nkv * m256 * dh))?;
-        let mut b_scores_swa_all = Vec::with_capacity(N_LAYERS);
-        let mut b_ao_grouped_all = Vec::with_capacity(N_LAYERS);
-        b_scores_swa_all.push(b_scores_swa);
-        b_ao_grouped_all.push(b_ao_grouped);
-        for _ in 1..N_LAYERS {
-            b_scores_swa_all.push(a.alloc(nkv * m256 * ring * 4)?);
-            b_ao_grouped_all.push(a.alloc(bf16_bytes(nkv * m256 * dh))?);
-        }
-        let (b_chunks, b_accum) = a.alloc_online_scratch(m256)?;
+        let b_q_grouped = a.alloc(bf16_bytes(nkv * u64::from(DECODE_Q_ROWS) * dh))?;
         let b_ao_flat = a.alloc(bf16_bytes(q * r))?;
         let b_o_buf = a.alloc(bf16_bytes(h * r))?;
         let b_mlp_gate = a.alloc(bf16_bytes(inter * r))?;
@@ -946,6 +966,16 @@ impl ModelLayout {
                 pf_ctx_nrm: a.alloc(bf16_bytes(h * pr))?,
                 pf_ctx_k: a.alloc(bf16_bytes(dkvd * pr))?,
                 pf_ctx_v: a.alloc(bf16_bytes(dkvd * pr))?,
+                select_w: {
+                    let w = SelectWeights::alloc(&mut a.ar, DRAFT_SELECT_GEOM)?;
+                    a.sync_used(&[w.hidden_proj_t, w.pred, w.succ]);
+                    w
+                },
+                select_sc: {
+                    let sc = SelectScratch::alloc(&mut a.ar, DRAFT_SELECT_GEOM)?;
+                    a.sync_used(&sc.spans());
+                    sc
+                },
             };
             let used = a.used - d_start;
             (dl, used)
@@ -1011,6 +1041,18 @@ impl ModelLayout {
                 pf_ctx_nrm: zero,
                 pf_ctx_k: zero,
                 pf_ctx_v: zero,
+                select_w: SelectWeights { hidden_proj_t: zero, pred: zero, succ: zero },
+                select_sc: SelectScratch {
+                    pv: zero,
+                    pi: zero,
+                    cand: zero,
+                    unary: zero,
+                    hproj: zero,
+                    scores: zero,
+                    drafts: zero,
+                    alts: zero,
+                    alts2: zero,
+                },
             };
             (dl, 0)
         };
@@ -1063,10 +1105,6 @@ impl ModelLayout {
             rope_cos,
             rope_sin,
             chunk_starts,
-            stage_k,
-            stage_v0,
-            stage_v1,
-            stage_cs,
             layers,
             scratch: ScratchSpans {
                 tok_id,
@@ -1080,11 +1118,6 @@ impl ModelLayout {
                 kv_buf,
                 gate_buf,
                 q_grouped,
-                scores_swa,
-                probs_swa,
-                ao_grouped,
-                chunks,
-                accum,
                 ao_flat,
                 o_buf,
                 mlp_gate,
@@ -1107,13 +1140,6 @@ impl ModelLayout {
                 kv_buf: b_kv_buf,
                 gate_buf: b_gate_buf,
                 q_grouped: b_q_grouped,
-                scores_swa: b_scores_swa,
-                probs_swa: b_probs_swa,
-                ao_grouped: b_ao_grouped,
-                scores_swa_all: b_scores_swa_all,
-                ao_grouped_all: b_ao_grouped_all,
-                chunks: b_chunks,
-                accum: b_accum,
                 ao_flat: b_ao_flat,
                 o_buf: b_o_buf,
                 mlp_gate: b_mlp_gate,
@@ -1220,5 +1246,34 @@ mod tests {
         assert_eq!(l.draft.layers.len(), DG_LAYERS);
         assert!(l.draft_bytes > 4 * (1u64 << 30), "got {}", l.draft_bytes);
         assert!(l.total_bytes < 78 * (1u64 << 30), "got {}", l.total_bytes);
+    }
+
+    #[test]
+    fn decode_quad_partials_and_secondary_stage_are_aligned_and_disjoint() {
+        let bytes = ModelLayout::required_hbm_bytes();
+        let l = ModelLayout::build(0x1001_6000_8000_0000, bytes).unwrap();
+        let pg = &l.pages;
+        for rows in [T1_LIVE_ROWS, BLOCK_LIVE_ROWS] {
+            let parts16 = pg.decode_parts(rows, 16).unwrap();
+            let k1 = pg.decode_stage_k(1).unwrap();
+            let vt1 = pg.decode_stage_vt_all(1).unwrap();
+            let org1 = pg.decode_stage_org(1).unwrap();
+            let spans = [parts16, k1, vt1, org1];
+            for s in spans {
+                assert_eq!(s.address() % 128, 0, "unaligned span {:?}", s);
+                assert!(pg.partials.contains(s), "span {:?} outside partials", s);
+            }
+            for i in 0..spans.len() {
+                for j in (i + 1)..spans.len() {
+                    assert!(!spans[i].overlaps(spans[j]), "overlapping quad decode spans {i} and {j}");
+                }
+            }
+            assert!(!pg.decode_stage_k(0).unwrap().overlaps(k1));
+            assert!(!pg.decode_stage_vt_all(0).unwrap().overlaps(vt1));
+            assert!(!pg.decode_stage_org(0).unwrap().overlaps(org1));
+            let last = pg.decode_partial(rows, 15, N_KV_HEADS as usize - 1).unwrap();
+            assert!(parts16.contains(last));
+            assert_eq!(last.address() + last.bytes(), parts16.address() + parts16.bytes());
+        }
     }
 }

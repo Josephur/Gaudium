@@ -847,6 +847,19 @@ fn owner_loop(
     let tapped_load = plan.is_some();
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let (planned, planned_total) = plan_report_for(load.mode.has_drafter(), load.fp8.is_some(), plan.as_ref())?;
+    let draft_scale = match (&load.draft_dir, load.mode.has_drafter()) {
+        (Some(dir), true) => {
+            let s = super::spec::read_draft_logit_scale(dir)
+                .map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?;
+            if s.capped {
+                eprintln!("[mg-direct] drafter logit scaling: output_multiplier={} final_logit_softcapping={}", s.mult, s.cap);
+            } else {
+                eprintln!("[mg-direct] drafter logit scaling: output_multiplier={} final_logit_softcapping=none (cap={})", s.mult, s.cap);
+            }
+            s
+        }
+        _ => super::spec::DraftLogitScale::default(),
+    };
     let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
         &load.kernels_dir,
@@ -854,6 +867,8 @@ fn owner_loop(
         &load.spec,
         load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
+        load.calib.is_some(),
+        draft_scale,
         load.fp8.as_ref(),
         Tapping {
             plan,
