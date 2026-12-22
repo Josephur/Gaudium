@@ -11,7 +11,7 @@ use std::time::Instant;
 
 /// Device bytes a load may reserve unless `--hbm-gib` says otherwise: the Gaudi 2 card's 96 GiB
 /// less the driver's own reserve, as the other Direct owners budget it.
-const DEFAULT_HBM_GIB: u64 = 93;
+pub(crate) const DEFAULT_HBM_GIB: u64 = 93;
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     crate::signals::run_direct_command(|| run(args))
@@ -54,6 +54,7 @@ fn run(args: &[String]) -> Result<(), String> {
         max_ctx,
         hbm_budget: hbm_gib.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
         verbose,
+        parent: None,
     };
     let tokenizer = crate::tokenizer::Tokenizer::from_model_dir(&o.model_dir).ok();
     // Everything is checked before the card: the requests, the model, the plan.
@@ -116,19 +117,19 @@ fn run(args: &[String]) -> Result<(), String> {
             return Err("stop requested during the Direct Inkling 2 batch".into());
         }
         replies.assign(0, id.clone(), &ids)?;
-        e.live.begin_request(ids.len() as u64, "direct", "");
+        e.owner.live.begin_request(ids.len() as u64, "direct", "");
         let t = Instant::now();
         let mut next = 0;
         if step_prompt {
             for (pos, &tok) in ids.iter().enumerate() {
                 next = e.step(tok, pos as u64)?;
-                e.live.prefill_progress(pos as u64 + 1);
+                e.owner.live.prefill_progress(pos as u64 + 1);
             }
         } else {
             next = e.prefill(&ids)?;
         }
         let first = t.elapsed().as_secs_f64();
-        e.live.first_token(Some(first * 1e3), 1);
+        e.owner.live.first_token(Some(first * 1e3), 1);
         if let Some(dir) = &dump {
             e.dump(&dir.join(&id))?;
         }
@@ -145,11 +146,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 break;
             }
             next = e.step(next, pos)?;
-            e.live.step(1, 0, 0);
+            e.owner.live.step(1, 0, 0);
             pos += 1;
         }
         let decode = t.elapsed().as_secs_f64();
-        e.live.end_request();
+        e.owner.live.end_request();
         let steps = report.generated_tokens.len().saturating_sub(1).max(1);
         eprintln!(
             "[ik2-direct] {id}: prompt {} tok in {:.1} ms ({:.1} tok/s {}), {} new in {:.1} ms ({:.2} ms/step, {:.1} tok/s){}",

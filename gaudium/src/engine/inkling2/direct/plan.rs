@@ -14,7 +14,9 @@ use crate::engine::inkling2::{
     is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
     CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
+use crate::engine::mem_report::MemReport;
 use crate::synapse::graph::GraphBuilder;
+use crate::verified::HbmCat;
 use g2cf_exec::tpc::KERNEL_BYTES;
 use std::collections::BTreeMap;
 
@@ -61,6 +63,34 @@ impl Plan {
     /// The memory plan as a session reserves it (the arena plus the SDK's pools and headroom).
     pub(crate) fn serving_bytes(&self) -> Result<u64, String> {
         crate::engine::direct_owner::stock_total(self.total()?)
+    }
+
+    /// The plan itemised by category, with the session's reserve and page padding, and the
+    /// bytes it adds up to ([`Plan::serving_bytes`]).
+    // TODO(rusty-bends-overhaul): the report's items add up to serving_bytes(), category by
+    // category as total() counts them.
+    pub(crate) fn mem_report(&self) -> Result<(MemReport, u64), String> {
+        let mut r = MemReport::default();
+        for (name, &bytes) in &self.buffers {
+            let b = up(bytes)?;
+            let (cat, part) = if is_weight_name(name) {
+                (HbmCat::CatWeights, "weights")
+            } else if is_kv_name(name) && !name.ends_with("ring") {
+                (HbmCat::CatKv, "global K/V")
+            } else if is_kv_name(name) || is_hist_name(name) {
+                (HbmCat::CatCheckpoints, "rings and histories")
+            } else {
+                (HbmCat::CatOther, "step activations")
+            };
+            r.add(cat, part, name, b);
+        }
+        let named: u64 = self.buffers.iter().filter(|(n, _)| !is_weight_name(n) && !is_kv_name(n) && !is_hist_name(n)).map(|(_, &b)| up(b)).sum::<Result<u64, String>>()?;
+        r.add(HbmCat::CatOther, "prompt rows", "row buffers, ids and cursor", self.acts - named);
+        r.add(HbmCat::CatScratch, "prompt scratch", "lifetime-packed intermediates", self.scratch);
+        r.add(HbmCat::CatOther, "kernel code", "instruction windows", self.code);
+        r.set_source("weights", "checkpoint");
+        let (r, total) = crate::engine::direct_owner::stock_report(r, self.total()?)?;
+        Ok((r, total))
     }
 }
 
@@ -201,6 +231,18 @@ mod tests {
         let p = fit(&d, 256 * IK_CHUNK, 94 << 30).unwrap();
         eprintln!("1M fit: tile {} serving {}", p.tile, p.serving_bytes().unwrap());
         assert!(p.tile >= MIN_TILE);
+    }
+
+    #[test]
+    fn the_memory_report_adds_up_to_the_serving_bytes() {
+        let d = mini_routed(MAX_TILE);
+        let p = build(&d, 4 * IK_CHUNK, MAX_TILE).unwrap();
+        let (r, total) = p.mem_report().unwrap();
+        assert_eq!(total, p.serving_bytes().unwrap());
+        assert!(r.matches_plan(total));
+        let t = r.totals();
+        assert_eq!((t[0], t[1], t[2], t[3]), (p.weights, p.kv, p.rings, p.scratch));
+        assert!(t[4] >= p.acts + p.code);
     }
 
     #[test]

@@ -1437,7 +1437,8 @@ Generate options:
                         tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
                         --plan-only prints the memory plan and packs every weight
                         against it without opening the card.
-  --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
+  --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are
+                        internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture

@@ -22,8 +22,7 @@ use crate::engine::inkling2::{
     is_weight_name, packer::{self, IkSource}, read_model_limits, source_buffers_keep, step_bucket, try_build_app_graph,
     try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
-use crate::engine::qwen4::direct::device::{Exclusive, Lease};
-use crate::live_report::LiveReporter;
+use crate::engine::direct_owner::Owner;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -52,6 +51,8 @@ pub(crate) struct Options {
     /// Device bytes the load may reserve (arena, the SDK's pools and headroom).
     pub hbm_budget: u64,
     pub verbose: bool,
+    /// The queue ticket of the parent a served worker opens for (none: the process's own lease).
+    pub parent: Option<u32>,
 }
 
 /// The model as Direct runs it, from the checkpoint alone (no device).
@@ -161,6 +162,8 @@ pub(crate) fn weights(model_dir: &Path, m: &Model, put: &mut dyn FnMut(&str, &[u
 struct Step {
     programs: Vec<PreparedDag>,
     nodes: usize,
+    /// Where the graph leaves its logits (an intermediate keeps its own bytes until the next run).
+    logits: Option<Span>,
 }
 
 /// One use of a prompt graph: the graph and where its tensors are bound.
@@ -280,7 +283,8 @@ fn prepare(
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
-    let mut step = Step { programs: Vec::new(), nodes: 0 };
+    let logits = l.buffers.iter().position(|b| b.name == "logits").map(|i| spans[i]);
+    let mut step = Step { programs: Vec::new(), nodes: 0, logits };
     let release = |session: &mut DagSession, step: &mut Step| {
         for prog in step.programs.drain(..) {
             let _ = session.release(prog);
@@ -332,11 +336,16 @@ pub(crate) struct Engine {
     prompt: BTreeMap<PromptKey, Step>,
     rows: Rows,
     max_chunks: u64,
-    pub live: LiveReporter,
-    lease: Lease,
-    _exclusive: Exclusive,
+    /// The logits the last step or prompt tile's head left.
+    last_logits: Option<Span>,
+    /// The card lease, the live record and the lanes' progress; declared after the session so
+    /// the grant outlives the last drain.
+    pub(in crate::engine) owner: Owner,
     verbose: bool,
 }
+
+/// A logit no pick can choose: the most negative finite BF16.
+const MASKED: u16 = 0xff7f;
 
 /// Bytes of one transfer while zeroing (the SDK's SRAM zero tile).
 const ZERO_BYTES: u64 = ZERO_TILE;
@@ -351,9 +360,10 @@ impl Engine {
         let texts: &'static TableTexts = Box::leak(Box::new(TableTexts::load(&kernels::DEFS, &o.kernels_dir).map_err(s)?));
         let total = model.plan.total()?;
         let config = crate::engine::direct_owner::stock_config(total)?;
-        let (exclusive, lease) = Lease::acquire().map_err(s)?;
-        let live = LiveReporter::for_active_device(&o.model_dir);
-        live.set_phase("loading", "opening Direct Inkling 2");
+        let (report, _) = model.plan.mem_report()?;
+        let owner = Owner::open(&o.model_dir, 1, &report, o.parent)?;
+        owner.live.set_phase("loading", "opening Direct Inkling 2");
+        let lease = &owner.lease;
         let mut session = DagSession::open_stock_sram(config).map_err(|e| format!("open Direct SCAL: {e}"))?;
         let loaded = (|| -> Result<(TableKernels<'static>, ResidentBuffer)> {
             lease.verify().map_err(s)?;
@@ -395,9 +405,8 @@ impl Engine {
                 cursor: hbm.span(),
                 hid: 0,
             },
-            live,
-            lease,
-            _exclusive: exclusive,
+            last_logits: None,
+            owner,
             verbose: o.verbose,
         };
         match e.load(o, t0) {
@@ -415,7 +424,6 @@ impl Engine {
 
     fn load(&mut self, o: &Options, t0: Instant) -> Result<()> {
         let p = &self.model.plan;
-        self.live.set_hbm_bytes(p.weights, p.kv, p.rings, p.scratch, p.acts + p.code);
         // The arena: every persistent buffer by name, then the prompt scratch.
         // Whole cache lines each, as the plan counts them, so a buffer is cleared by whole lines.
         let mut arena = Arena::hbm(self.hbm.address(), self.hbm.bytes()).map_err(s)?;
@@ -432,11 +440,11 @@ impl Engine {
                 p.max_ctx, p.tile, p.weights, p.kv, p.rings, p.acts, p.scratch, p.code, self.hbm.bytes()
             );
         }
-        self.live.set_phase("loading", "uploading Inkling 2 weights");
+        self.owner.live.set_phase("loading", "uploading Inkling 2 weights");
         let t_up = Instant::now();
         let base = self.hbm.address();
         let (hbm, bufs) = (self.hbm, &self.bufs);
-        let (session, lease) = (self.session.as_mut().expect("an open engine has a session"), &self.lease);
+        let (session, lease) = (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease);
         let w = weights(&o.model_dir, &self.model, &mut |name, data| {
             lease.before_program().map_err(s)?;
             let dst = bufs[name].subspan(0, data.len() as u64).map_err(s)?;
@@ -453,7 +461,7 @@ impl Engine {
             );
         }
         // Every other buffer starts at zero: K/V caches, rings, histories and the step's tensors.
-        self.live.set_phase("loading", "zeroing Inkling 2 state");
+        self.owner.live.set_phase("loading", "zeroing Inkling 2 state");
         let t_zero = Instant::now();
         let r = &self.rows;
         let zero: Vec<Span> = p
@@ -465,7 +473,7 @@ impl Engine {
             .collect();
         let zeroed: u64 = zero.iter().map(|z| z.bytes()).sum::<u64>() + self.scratch.bytes();
         let scratch = self.scratch;
-        self.lease.before_program().map_err(s)?;
+        self.owner.lease.before_program().map_err(s)?;
         let sram = self.session().alloc_sram_aligned(ZERO_BYTES, CACHE_LINE).map_err(s)?;
         zero_spans(self.session(), sram, zero.into_iter().chain([scratch])).map_err(|e| format!("zero state: {e}"))?;
         if self.verbose {
@@ -476,9 +484,9 @@ impl Engine {
                 t0.elapsed().as_secs_f64()
             );
         }
-        self.live.set_phase("loading", "preparing Inkling 2 Direct programs");
+        self.owner.live.set_phase("loading", "preparing Inkling 2 Direct programs");
         self.ensure(1)?;
-        self.live.set_phase("idle", "");
+        self.owner.live.set_phase("idle", "");
         Ok(())
     }
 
@@ -543,46 +551,88 @@ impl Engine {
     /// Reads `ids` from position 0 in prompt tiles and returns the arg-max after the last one,
     /// reporting the positions done after every tile.
     pub(crate) fn prefill(&mut self, ids: &[i32]) -> Result<i32> {
+        let mut pos = 0;
+        loop {
+            let (next, token) = self.prefill_tile(ids, pos)?;
+            self.owner.live.prefill_progress(next);
+            if let Some(token) = token {
+                return Ok(token);
+            }
+            pos = next;
+        }
+    }
+
+    /// Reads the prompt tile of `ids` that starts at `pos` (the positions before it are read):
+    /// returns the position after it and, after the last tile, the arg-max of the last row.
+    // TODO(rusty-bends-overhaul): pos < next <= ids.len() <= max_ctx, and the token is returned
+    // iff next == ids.len().
+    pub(crate) fn prefill_tile(&mut self, ids: &[i32], pos: u64) -> Result<(u64, Option<i32>)> {
         let len = ids.len() as u64;
-        if len == 0 || len > self.model.plan.max_ctx {
-            return Err(format!("a prompt of {len} tokens does not fit the context of {}", self.model.plan.max_ctx));
+        if len == 0 || len > self.model.plan.max_ctx || pos >= len {
+            return Err(format!(
+                "a prompt of {len} tokens from position {pos} does not fit the context of {}",
+                self.model.plan.max_ctx
+            ));
         }
         let (tile, n_apps) = (self.model.plan.tile, self.model.d.n_apps);
-        let mut pos = 0u64;
-        while pos < len {
-            let (tv, t, nch) = ik_tile_at(pos, len - pos, tile, self.model.plan.max_ctx, self.max_chunks);
-            let last = pos + tv >= len;
-            let mut keys = vec![PromptKey::Embed(t)];
-            for a in 0..n_apps {
-                let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
-                keys.push(PromptKey::App(a, t, nkey));
-            }
-            if last {
-                keys.push(PromptKey::Final(t));
-                keys.push(PromptKey::Head(ik_tile_last_row(tv)));
-            }
-            for &k in &keys {
-                self.ensure_prompt(k)?;
-            }
-            let mut tile_ids = vec![0u8; 4 * t as usize];
-            for (k, id) in ids[pos as usize..(pos + tv) as usize].iter().enumerate() {
-                tile_ids[4 * k..4 * k + 4].copy_from_slice(&id.to_le_bytes());
-            }
-            let (hbm, base) = (self.hbm, self.hbm.address());
-            let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
-            let session = self.session.as_mut().expect("an open engine has a session");
-            session.upload_range(hbm, ids_at, &tile_ids).map_err(|e| format!("write tile ids: {e}"))?;
-            session
-                .upload_range(hbm, cursor_at, &i32::try_from(pos).map_err(s)?.to_le_bytes())
-                .map_err(|e| format!("write tile cursor: {e}"))?;
-            self.lease.before_program().map_err(s)?;
-            let seq: Vec<&PreparedDag> = keys.iter().flat_map(|k| self.prompt[k].programs.iter()).collect();
-            direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("prompt tile at {pos}: {e}"))?;
-            pos += tv;
-            self.live.prefill_progress(pos);
+        let (tv, t, nch) = ik_tile_at(pos, len - pos, tile, self.model.plan.max_ctx, self.max_chunks);
+        let last = pos + tv >= len;
+        let mut keys = vec![PromptKey::Embed(t)];
+        for a in 0..n_apps {
+            let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
+            keys.push(PromptKey::App(a, t, nkey));
         }
+        if last {
+            keys.push(PromptKey::Final(t));
+            keys.push(PromptKey::Head(ik_tile_last_row(tv)));
+        }
+        for &k in &keys {
+            self.ensure_prompt(k)?;
+        }
+        let mut tile_ids = vec![0u8; 4 * t as usize];
+        for (k, id) in ids[pos as usize..(pos + tv) as usize].iter().enumerate() {
+            tile_ids[4 * k..4 * k + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        let (hbm, base) = (self.hbm, self.hbm.address());
+        let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
+        let session = self.session.as_mut().expect("an open engine has a session");
+        session.upload_range(hbm, ids_at, &tile_ids).map_err(|e| format!("write tile ids: {e}"))?;
+        session
+            .upload_range(hbm, cursor_at, &i32::try_from(pos).map_err(s)?.to_le_bytes())
+            .map_err(|e| format!("write tile cursor: {e}"))?;
+        self.owner.lease.before_program().map_err(s)?;
+        let seq: Vec<&PreparedDag> = keys.iter().flat_map(|k| self.prompt[k].programs.iter()).collect();
+        self.last_logits = None;
+        direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("prompt tile at {pos}: {e}"))?;
+        if !last {
+            return Ok((pos + tv, None));
+        }
+        self.last_logits = keys.last().and_then(|k| self.prompt[k].logits);
         let out = self.download("tokens", 4)?;
-        Ok(i32::from_le_bytes(out[..4].try_into().map_err(s)?))
+        Ok((len, Some(i32::from_le_bytes(out[..4].try_into().map_err(s)?))))
+    }
+
+    /// The logits row the last step or last prompt tile left, soft-capped as the sampled readout
+    /// sees it, one entry per vocabulary token: the tokens the model cannot emit hold the most
+    /// negative finite BF16, as the card's sampler masks them. A row with a NaN or an infinity is
+    /// refused.
+    // TODO(rusty-bends-overhaul): the row has exactly spec.vocab entries and no token at or past
+    // vocab_out can win a pick.
+    pub(crate) fn logits_row(&mut self) -> Result<Vec<u16>> {
+        let span = self.last_logits.ok_or("no logits row to read")?;
+        let bytes = 2 * self.model.d.vocab_out;
+        if span.bytes() < bytes {
+            return Err(format!("logits of {} bytes hold no row of {bytes}", span.bytes()));
+        }
+        let (hbm, off) = (self.hbm, span.address() - self.hbm.address());
+        let raw = self.session().download_range(hbm, off, bytes).map_err(|e| format!("read logits: {e}"))?;
+        let mut row: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+        if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+            return Err("nonfinite logit row".into());
+        }
+        crate::engine::graph_shared::softcap_bf16(&mut row, self.model.d.logit_softcap);
+        row.resize(row.len().max(self.model.spec.vocab as usize), MASKED);
+        Ok(row)
     }
 
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -607,11 +657,13 @@ impl Engine {
         self.ensure(bucket)?;
         self.upload("ids", &tok.to_le_bytes())?;
         self.upload("cursor", &i32::try_from(pos).map_err(s)?.to_le_bytes())?;
-        self.lease.before_program().map_err(s)?;
+        self.owner.lease.before_program().map_err(s)?;
         let session = self.session.as_mut().expect("an open engine has a session");
         let step = &self.steps[&bucket];
         let seq: Vec<&PreparedDag> = step.programs.iter().collect();
+        self.last_logits = None;
         direct_trace::run_marked(session, &seq, false, "ik2 step").map_err(|e| format!("step at {pos}: {e}"))?;
+        self.last_logits = step.logits;
         let out = self.download("tokens", 4)?;
         Ok(i32::from_le_bytes(out[..4].try_into().map_err(s)?))
     }
@@ -656,7 +708,7 @@ impl Engine {
         if let Err(e) = session.close() {
             first.get_or_insert(e.to_string());
         }
-        self.live.set_phase("idle", "closed");
+        self.owner.live.set_phase("idle", "closed");
         first.map_or(Ok(()), Err)
     }
 }

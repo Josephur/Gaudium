@@ -14,6 +14,7 @@ pub(crate) mod plan;
 pub(crate) mod program;
 pub(crate) mod prompt;
 pub(crate) mod runtime;
+pub mod worker;
 
 #[cfg(test)]
 mod tests {
