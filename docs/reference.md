@@ -137,8 +137,8 @@ Usage:
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
   gaudium --build-cache [generate options]  Compile every recipe of that configuration into
                                             the recipe cache and print its exact HBM plan,
-                                            without opening the card (Qwen and Gemma 4
-                                            engines)
+                                            without opening the card (every engine with an
+                                            off-card build; others say so)
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
   gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
@@ -467,7 +467,10 @@ Serve options:
                         chat template, context limit and sampling defaults from its metadata
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --ui-dir <dir>        Gaudium Web UI bundle directory (or GAUDIUM_UI_DIR)
-  --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
+  --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total
+                        of a model's --parallel slots, each of which gets an equal
+                        share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
+                        262144 per slot); an embedding model's input limit is not split
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache
   --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the
@@ -545,9 +548,11 @@ Serve options:
                         arrival order; a request with images runs alone; one with
                         sampling penalties, logit_bias, structured output or logprobs
                         decodes in its lane at K = 0 alongside other K = 0 lanes.
-                        Each lane holds the full
-                        context (--max-ctx / --model-ctx): a load that cannot plan N
-                        lanes of it is refused with the numbers. A request goes to the
+                        The lanes share the
+                        context (--max-ctx / --model-ctx is their total; each lane gets
+                        an equal share in whole chunks of 4096, and a total below 4096
+                        per lane is refused): a load that cannot plan N lanes of their
+                        share is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
                         Qwen3.5 / Qwen3.8 models and Qwen3.5-MoE (dense or routed,
@@ -660,6 +665,10 @@ Serve options:
                         --card-fair-pause seconds is enough to yield (default 600; 0 =
                         off)
   --card-fair-pause <secs> See --card-fair-wait (default 10)
+  --card-fair-max-wait <secs> Once the oldest waiting job has waited this long, no
+                        request starts until the card has gone back: it goes as soon
+                        as the running ones end, whatever the pause, and the chats
+                        that wait queue again behind that job (default 0 = off)
   --card-telemetry <src> Card power, temperature and utilization in the readout,
                         sampled every 2 s off the request path (default off). src:
                         hlml or hlml:<library> (the vendor management library,
@@ -714,7 +723,8 @@ Serve options:
                         request waits for them: run --serve --build-cache
                         with the same options first. Several streams gain with K=0
                         or MTP; with a DFlash2 drafter one lane serves as many tokens
-  --model-ctx <id=N>    Context size for model <id> instead of --max-ctx. A context
+  --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of
+                        its --parallel slots, as for --max-ctx. A context
                         that no load of the model can run refuses the start, with the
                         numbers (a Qwen4-MoE model: one past what its block selection
                         ranks, or whose memory plan for the served lanes, counted with
@@ -1308,8 +1318,9 @@ Generate options:
   --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.
   --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.
                         Plain --generate uses text at context 4096 by default.
-                        One-lane DFlash2 and DFusion runs support host vision
-                        and multiples of 4096 through 1048576, subject to HBM.
+                        One-lane DFlash2 and DFusion runs take images (encoded on the
+                        card, or on the host with --model-vision id=host) and
+                        multiples of 4096 through 1048576, subject to HBM.
                         With --dfusion-file, omit --draft-model to learn a seed.
                         The verifier uses --q4-direct-g2r1 reports and
                         --q4-direct-plan token (both default with DFusion).

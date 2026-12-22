@@ -2259,12 +2259,8 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         ));
         return Ok(None);
     }
-    if params.force_tokens.is_some() {
-        out(done_event(
-            Err("teacher forcing (force_tokens) is only available on one lane (without --parallel)".into()),
-            eng,
-            exclusive,
-        ));
+    if let Some(why) = crate::engine::option_support::lane_refusal(&params) {
+        out(done_event(Err(why.into()), eng, exclusive));
         return Ok(None);
     }
     if let Some(&bad) = prompt.iter().find(|&&tok| tok < 0 || (tok as u64) >= eng.dims.vocab_in) {
@@ -3354,7 +3350,7 @@ fn lane_uses_mtp(
     spec_rows: u64,
     max_ctx: u64,
 ) -> bool {
-    crate::verified::ik_decode_runs_drafter(has_draft, non_speculative)
+    crate::verified::spec_request_runs_drafter(has_draft, non_speculative)
         && !has_force_tokens
         && ln_spec_batched(cursor, spec_rows, max_ctx)
 }

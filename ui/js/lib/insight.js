@@ -191,8 +191,11 @@ export function mindSnapshot(m, info) {
 
 // What a mind-reader panel shows: a streaming reply's values with the server's probes; a saved reply's values
 // with the probes saved beside them, and nothing of a reply saved without them (its columns cannot be named).
-export function mindView(streaming, saved, offeredMind) {
+// While a reply streams (`live`) and its first readout has not arrived, nothing: the previous reply's saved
+// strip would show under the live dot.
+export function mindView(streaming, saved, offeredMind, live = false) {
   if (streaming) return { mind: streaming, info: offeredMind };
+  if (live) return { mind: null, info: offeredMind };
   if (saved && saved.info && Array.isArray(saved.info.probes) && saved.info.probes.length) return { mind: saved, info: saved.info };
   return { mind: null, info: offeredMind };
 }

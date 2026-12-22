@@ -6,6 +6,7 @@ mod speculate;
 mod taps;
 use super::super::planner::WIDTHS;
 use super::*;
+use crate::engine::direct_vit::qwen_vl::Site;
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
@@ -526,6 +527,7 @@ impl Setup {
         dir: Option<&Path>,
         max_ctx: u64,
         taps: Option<&DirectPlan>,
+        site: Option<&Site>,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -568,7 +570,10 @@ impl Setup {
         } else {
             0
         };
+        let [tower, encoding] = site.map(Site::hbm_split).transpose()?.unwrap_or_default();
         let used = [
+            tower,
+            encoding,
             nic,
             projection,
             layout.bytes(),
@@ -604,6 +609,8 @@ impl Setup {
             (CatWeights, "DFlash2", "weights and vocabulary", weights),
             (CatCheckpoints, "DFlash2", "context and block state", state),
             (CatScratch, "DFlash2", "activations and residual taps", temp),
+            (CatWeights, "vision tower", "BF16 encoder and merger", tower),
+            (CatScratch, "vision workspace", "encoder activations", encoding),
             (CatOther, "NIC", "attention and probe staging", nic),
             (
                 CatOther,
@@ -651,7 +658,8 @@ impl Setup {
         ple: &'a HostPle,
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
-        vision: Option<(crate::vision::VisionSpec, u64)>,
+        vision: Option<(crate::vision::VisionSpec, Site)>,
+        kernels: &Path,
     ) -> Result<Resident<'a, 'b>> {
         lease.verify()?;
         let cap = self.plans[0].layout.bytes();
@@ -743,7 +751,12 @@ impl Setup {
             live.set_notes("loading DFlash2 weights");
             plans.load(&mut session, device, spec, store)?;
         }
-        let vision = vision.map(|(vs, budget)| image::Tower::load(store, vs, budget)).transpose()?;
+        let vision = vision
+            .map(|(vs, site)| {
+                live.set_notes("loading the vision encoder");
+                image::Tower::load(session.s, kernels, store, vs, site)
+            })
+            .transpose()?;
         let model = Resident {
             vision,
             session,

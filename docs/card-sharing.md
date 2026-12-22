@@ -78,6 +78,10 @@ server gives the card back by its own rules, which are a verified state machine
 - never while a request runs or a model loads;
 - with a job waiting, after `--idle-yield` seconds without a request; once the oldest waiting job
   has waited `--card-fair-wait` seconds, at the next pause of `--card-fair-pause` seconds;
+- once it has waited `--card-fair-max-wait` seconds (off by default), between two requests, whatever the
+  pause: no request starts any more (lane sessions admit no more either), the card goes back as soon as
+  the running ones end, and the chats that waited queue for the card again behind that job. The chat user
+  pays one reload (about 30 s for the 27B, section 8) plus the job's time, each time the rule acts;
 - with nobody waiting, after `--idle-release` seconds (0: keep the card);
 - `hold` (from the engine endpoint) beats every idle rule; an explicit park does not;
 - every release ends with P2;
@@ -140,7 +144,7 @@ started to load on goes back at once.
 | T9 | Two waiters enqueue in the same second from places with different locales | Each sorted the queue its own way and waited for the other. | P8: bytewise order everywhere. | queue tests |
 | T10 | Two waiters race for a free card | | The queue lock serialises decisions; only the first ticket of the run order is granted. | queue tests, stress harness |
 | T11 | The owner chats while an agent's job holds the card | The server did not queue: it could open the device beside the job, or the chat failed. | P7: user lane, next after the job, never interrupting it; position and estimate shown. | server tests, stress harness |
-| T12 | An agent waits while the owner chats | | P6: the card is yielded at the first idle gap of `--idle-yield`, shorter once the agent has waited `--card-fair-wait`. | verified laws, stress harness |
+| T12 | An agent waits while the owner chats | | P6: the card is yielded at the first idle gap of `--idle-yield`, shorter once the agent has waited `--card-fair-wait`; between two requests once it has waited `--card-fair-max-wait`. | verified laws, stress harness, server tests |
 | T13 | The owner's next message arrives just after a yield | The server got the card back before the waiting job had looked (first card run of this protocol). | P6: the job the card was yielded to still runs next. P7: the message is queued at once in the user lane; the conversation's rows come back from host memory when the host-RAM tier holds them. | queue tests, stress harness, card run |
 | T14 | Every request waiting for the card is cancelled | | P5: the waiter leaves the queue. | verified laws, server tests |
 | T15 | The grant arrives just after the last request was cancelled | | The server releases at once without opening the device. | verified laws |
@@ -167,7 +171,8 @@ overlaps and nothing stands still.
 ## 7. Known limits
 
 - Nothing is ever taken from a holder, so a job that holds the card keeps a chat waiting until it
-  ends, and a server under unbroken traffic has no pause at which the fairness rule can yield.
+  ends. Under unbroken traffic a server yields only with `--card-fair-max-wait` set; without it, a
+  server whose chats never leave a pause of `--card-fair-pause` keeps the card for as long as they last.
 - The owner name is the queue's only credential: a program that uses another's name can renew or
   release that lock.
 - A program that opens the device without the lock is noticed (P9), not stopped.

@@ -200,6 +200,14 @@ pub fn config_json(g: &Gguf) -> Result<String, String> {
     ))
 }
 
+/// The `config.json` text of the drafter at `path` (a GGUF file, or a directory of one), read
+/// from its metadata without registering its tensors.
+pub fn config_text(path: &Path) -> Result<String, String> {
+    let file = drafter_file(path)
+        .ok_or_else(|| format!("{}: not a drafter GGUF file or a directory of one", path.display()))?;
+    config_json(&Gguf::open(&file).map_err(|e| e.to_string())?)
+}
+
 /// The drafter at `path` (a GGUF file, or a directory of one): its `config.json` text and its
 /// tensors under the checkpoint names (decoded when read). A tensor the map does not know is
 /// refused, so a file of another layout is never half-read.

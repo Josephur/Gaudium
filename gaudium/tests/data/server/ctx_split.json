@@ -1,0 +1,11 @@
+[
+  {"total": 1048576, "slots": 1, "per_slot": 1048576},
+  {"total": 1048576, "slots": 4, "per_slot": 262144},
+  {"total": 253952, "slots": 2, "per_slot": 126976},
+  {"total": 1000000, "slots": 3, "per_slot": 331776},
+  {"total": 65536, "slots": 16, "per_slot": 4096},
+  {"total": 65535, "slots": 16, "per_slot": null},
+  {"total": 8192, "slots": 4, "per_slot": null},
+  {"total": 16384, "slots": 4, "per_slot": 4096},
+  {"total": 5000, "slots": 1, "per_slot": 5000}
+]

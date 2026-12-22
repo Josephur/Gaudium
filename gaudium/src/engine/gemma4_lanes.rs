@@ -1257,6 +1257,10 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         ));
         return Ok(None);
     }
+    if let Some(why) = crate::engine::option_support::lane_refusal(&params) {
+        out(done_event(Err(why.into()), eng, false));
+        return Ok(None);
+    }
     // A batched step runs every slot with the engine's drafter or none (no per-request opt-out),
     // so a request that opted out of speculation (`gaudium_method: "0"`) can not be served in a
     // lane of a speculative engine (the server refuses it first: `engine::spec_off_per_request`).

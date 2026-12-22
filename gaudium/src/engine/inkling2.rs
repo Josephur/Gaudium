@@ -302,6 +302,7 @@ impl IkDims {
             .as_ref()
             .ok_or("Inkling 2 engine: config.json is not an Inkling 2 model")?;
         spec.validate().map_err(|e| e.to_string())?;
+        ik_vocab_ok(spec.vocab, ik.unpadded_vocab)?;
         let apps = schedule(spec, ik);
         let (wires, fin) = wiring(&apps);
         debug_assert_eq!(fin.len() as u64, final_states(spec, ik));
@@ -911,6 +912,10 @@ fn append_ik_app(
         &[kc, vc],
         &u32_params(&kvprep_params),
     );
+    // the node writes some rows of the ring or cache: kept from the compiler's persistent-output
+    // reuse, in BF16 as in FP8
+    gb.mark_kept(kc);
+    gb.mark_kept(vc);
 
     // relative-position bias of every head against the backward distance (reversed, padded)
     let rs3 = ik_view(gb, rs, &format!("{a}rs3"), bf, &[128, ng * t, 1]);
@@ -1605,13 +1610,16 @@ fn try_load_ledger(
     let over = || "Inkling 2 load HBM ledger total overflows u64".to_string();
     let base = p.ledger();
     let mut total = ikh_bytes_add(base.total_bytes(), ws).ok_or_else(over)?;
+    // the tower's and the drafter's buffers come from their checkpoints, not from `IkPlan`: each
+    // is checked here, so that recording them below cannot overflow (a refusal, not a panic)
     if let Some(v) = vision {
-        let mut vl = HbmLedgerGuard::new();
-        v.record(&mut vl);
-        total = ikh_bytes_add(total, vl.total_bytes()).ok_or_else(over)?;
+        let sizes = v.weights.values().chain(v.acts.values()).copied();
+        let sizes = sizes.chain([v.xbuf_bytes, v.xbuf_bytes, v.feat_bytes]);
+        total = ikh_bytes_add(total, checked_bytes(sizes)?).ok_or_else(over)?;
     }
     if let Some((mp, _)) = drafter {
-        total = ikh_bytes_add(total, mp.total()).ok_or_else(over)?;
+        let sizes = mp.weights.values().chain(mp.state.values()).chain(mp.acts.values()).copied();
+        total = ikh_bytes_add(total, checked_bytes(sizes)?).ok_or_else(over)?;
     }
     if ring_copy {
         total = ikh_bytes_add(total, p.ring_bytes()).ok_or_else(over)?;
@@ -1836,35 +1844,6 @@ fn build_mem_report_with_lanes(
     r
 }
 
-/// Refuses a teacher-forced reference stream holding an id the model cannot emit (negative, or at
-/// or past `vocab_out`) before anything is generated: each forced id is emitted in place of the
-/// engine's token and fed back to the embedding gather.
-///
-/// A sampled request is refused as well: the forks and the top-1 agreement teacher forcing
-/// reports compare the reference stream with the greedy token, which a sampled pick is not.
-fn check_forced_tokens(
-    force: Option<&[i32]>,
-    vocab_out: u64,
-    temperature: f32,
-) -> Result<(), String> {
-    if force.is_some() && temperature > 0.0 {
-        return Err(format!(
-            "teacher forcing compares the reference stream with the greedy token: it needs temperature 0, got {temperature}"
-        ));
-    }
-    match force
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .find(|&(_, &id)| id < 0 || id as u64 >= vocab_out)
-    {
-        Some((pos, &bad)) => Err(format!(
-            "forced token id {bad} at position {pos} is outside the model's output vocabulary (0..{vocab_out})"
-        )),
-        None => Ok(()),
-    }
-}
-
 fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
@@ -1915,6 +1894,36 @@ fn checked_tensor_bytes(name: &str, elem_bytes: u64, dims: &[u64]) -> Result<u64
 fn checked_align256(n: u64) -> Result<u64, String> {
     crate::verified::ikh_buf_bytes(n)
         .ok_or_else(|| format!("buffer size {n} aligned to 256 overflows u64"))
+}
+
+/// The next prefill tile the fit search tries after `tile` did not fit: half of it, never below
+/// one row; `None` once `tile` is the smallest it tries (#157).
+// TODO(rusty-bends-overhaul): Some(n) => 1 <= n < tile; None iff tile <= IK_MIN_PREFILL_TILE.
+fn ik_prefill_tile_next(tile: u64) -> Option<u64> {
+    (tile > IK_MIN_PREFILL_TILE).then(|| (tile / 2).max(1))
+}
+
+/// Every token the head can emit must have an embedding row: an emitted (or forced) token is fed
+/// back to the gather of `vocab_in` rows, so a model whose output vocabulary is wider is refused
+/// at load (#157).
+// TODO(rusty-bends-overhaul): Ok iff 0 < vocab_out <= vocab_in.
+fn ik_vocab_ok(vocab_in: u64, vocab_out: u64) -> Result<(), String> {
+    if vocab_out == 0 || vocab_out > vocab_in {
+        return Err(format!(
+            "Inkling 2: the output vocabulary ({vocab_out}) must be non-empty and no wider than the embedding rows ({vocab_in})"
+        ));
+    }
+    Ok(())
+}
+
+/// The plan's bytes of the buffers `sizes` (each as [`checked_align256`] gives it), refused on
+/// u64 overflow: the fallible form of [`record_map`]'s total.
+// TODO(rusty-bends-overhaul): Ok(t) => t == sum of ikh_buf_bytes(b); Err iff a buffer or the sum overflows.
+fn checked_bytes(sizes: impl IntoIterator<Item = u64>) -> Result<u64, String> {
+    sizes.into_iter().try_fold(0u64, |acc, b| {
+        crate::verified::ikh_bytes_add(acc, checked_align256(b)?)
+            .ok_or_else(|| "Inkling 2 load HBM ledger total overflows u64".to_string())
+    })
 }
 
 impl IkPlan {
@@ -2126,7 +2135,9 @@ impl IkPlan {
 
 /// Host-only device-memory plan of an Inkling 2 configuration, in bytes:
 /// `[weights + tables, global K/V caches, rings, activations]` (the shared recipe workspace comes
-/// on top). Exactly what `Inkling2Engine::load` allocates for the same inputs.
+/// on top), for the dense expert form and its prefill tile: what `Inkling2Engine::load` allocates
+/// for the same inputs when it runs the experts dense (the routed form, which `--moe-form`
+/// decides at load, plans another tile and expert layout).
 pub fn hbm_plan_bytes(spec: &ModelSpec, max_ctx: u64, prefill_tile: u64) -> Result<[u64; 4], String> {
     let max_ctx = align_up(max_ctx.max(IK_CHUNK), IK_CHUNK);
     let tile = crate::verified::ikr_prefill_tile(
@@ -2243,6 +2254,10 @@ pub struct Inkling2Engine {
     step_samp_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
     step_k0_pipeline: bool,
+    /// `--sample-check`: on-card sampled rows the host re-sampled this request, and how many
+    /// of those picked another token.
+    samp_check_rows: u64,
+    samp_check_bad: u64,
     /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
     step_k0_hold: u64,
     embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
@@ -2414,9 +2429,10 @@ fn select_tile_for_ws(
         } else {
             Ok(())
         };
+        let next_tile = ik_prefill_tile_next(tile);
         match fit_res {
             Ok(()) => return Ok((tile, d, p, mtp_geo, mp, lp_opt, snap_on)),
-            Err(e) if tile <= IK_MIN_PREFILL_TILE => {
+            Err(e) if next_tile.is_none() => {
                 if lanes_n > 1 && snap_on {
                     snap_on = false;
                     tile = init_tile;
@@ -2448,10 +2464,12 @@ fn select_tile_for_ws(
                         "[gaudium] inkling2: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {}",
                         gib(total),
                         gib(p.act_bytes()),
-                        tile / 2
+                        next_tile.unwrap_or(tile)
                     );
                 }
-                tile /= 2;
+                if let Some(n) = next_tile {
+                    tile = n;
+                }
             }
         }
     }
@@ -4049,6 +4067,8 @@ impl Inkling2Engine {
             step_fb: BTreeMap::new(),
             step_samp_fb: BTreeMap::new(),
             step_k0_pipeline: cfg.step.k0_pipeline,
+            samp_check_rows: 0,
+            samp_check_bad: 0,
             step_k0_hold: cfg.step.k0_hold,
             embed_recipes: HashMap::new(),
             final_recipes: HashMap::new(),
@@ -4950,8 +4970,22 @@ impl Inkling2Engine {
             let logits = self.step_act_addr["logits"].0;
             self.sample_from_logits(logits, params, cursor as u32)
         } else {
+            if sampled_card && params.sample_check {
+                self.sample_check(self.step_act_addr["logits"].0, params, cursor as u32, tok)?;
+            }
             Ok(tok)
         }
+    }
+
+    /// `--sample-check`: samples the raw logits row at `logits_hbm` on the host with the card's
+    /// parameters and counts whether the card's pick `card_tok` differs.
+    fn sample_check(&mut self, logits_hbm: u64, params: &GenParams, seq_pos: u32, card_tok: i32) -> Result<(), String> {
+        let host = self.sample_from_logits(logits_hbm, params, seq_pos)?;
+        self.samp_check_rows += 1;
+        if host != card_tok {
+            self.samp_check_bad += 1;
+        }
+        Ok(())
     }
 
     /// Logprobs: `token`'s entry from the row at `logits_hbm` (synchronised), soft-capped as the
@@ -5056,6 +5090,8 @@ impl Inkling2Engine {
     ) -> Result<SpecOutcome, String> {
         let rows = self.spec_rows as usize;
         let k = rows - 1;
+        // [step] this engine verifies one width: a request may pin only that one
+        crate::engine::option_support::pinned_widths(&[k as u64], params)?;
         let req = self.requests;
         let use_mtp = self.mtp.is_some();
         let oracle = match self.draft.as_ref().map(|s| &s.method) {
@@ -5238,6 +5274,8 @@ impl Inkling2Engine {
                 "Inkling2 engine is poisoned after a failed stream drain; reload the model".into(),
             );
         }
+        self.samp_check_rows = 0;
+        self.samp_check_bad = 0;
         lanes::activate(self, 0);
         // vision: the request's images (taken even when the request fails) against its
         // placeholder rows
@@ -5260,7 +5298,7 @@ impl Inkling2Engine {
                 self.dims.vocab_in
             ));
         }
-        check_forced_tokens(
+        crate::engine::teacher_force::check_forced_tokens(
             params.force_tokens.as_deref(),
             self.dims.vocab_out,
             params.temperature,
@@ -5515,7 +5553,11 @@ impl Inkling2Engine {
                 (prompt_ids.len() - 1) as u32,
             )?
         } else {
-            self.read_i32_scalar(self.pf_scratch["tokens"])?
+            let tok = self.read_i32_scalar(self.pf_scratch["tokens"])?;
+            if sampled_card && params.sample_check {
+                self.sample_check(self.pf_scratch["logits"], params, (prompt_ids.len() - 1) as u32, tok)?;
+            }
+            tok
         };
         Ok(Some((first_tok, recipe_ms)))
     }
@@ -5546,48 +5588,22 @@ impl Inkling2Engine {
 
     /// Under teacher forcing, records exact soft-capped f64 NLL of `force_tokens[pos]`,
     /// logs a `ForkRecord` when `engine_tok` differs, and returns the forced token.
-    #[allow(clippy::too_many_arguments)]
     fn apply_force(
         &mut self,
         params: &GenParams,
         pos: usize,
         engine_tok: i32,
         logits_hbm: u64,
-        forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
-        nll_sum: &mut f64,
-        nll_count: &mut u64,
+        forcing: &mut crate::engine::teacher_force::Forcing,
     ) -> Result<i32, String> {
-        let Some(forced) = params
-            .force_tokens
-            .as_ref()
-            .and_then(|f| f.get(pos).copied())
-        else {
+        let Some(forced) = crate::engine::teacher_force::Forcing::forced_at(params, pos) else {
             return Ok(engine_tok);
         };
         let bytes = self.dims.vocab_out as usize * 2;
         self.dev
             .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
             .map_err(|e| format!("read logits D2H (teacher force): {e}"))?;
-        let (nll, engine_logit, forced_logit) = softcap_nll_and_logits(
-            &self.stage_io.as_slice()[..bytes],
-            self.dims.logit_softcap,
-            engine_tok,
-            forced,
-        );
-        if let Some(v) = nll {
-            *nll_sum += v;
-            *nll_count += 1;
-        }
-        if forced != engine_tok {
-            forks.push(crate::engine::qwen3::ForkRecord {
-                pos,
-                engine_token: engine_tok,
-                forced_token: forced,
-                engine_logit,
-                forced_logit,
-            });
-        }
-        Ok(forced)
+        Ok(forcing.record(pos, engine_tok, forced, &self.stage_io.as_slice()[..bytes], self.dims.logit_softcap))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5603,9 +5619,7 @@ impl Inkling2Engine {
     ) -> Result<GenReport, String> {
         let t_prefill = Instant::now();
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
-        let mut forks = Vec::new();
-        let mut nll_sum = 0.0f64;
-        let mut nll_count = 0u64;
+        let mut forcing = crate::engine::teacher_force::Forcing::default();
         let mut stopped_by_eos = false;
         let mut stopped_by_cancel = false;
         let cancelled_report = |ttft_ms: f64| GenReport {
@@ -5679,9 +5693,7 @@ impl Inkling2Engine {
                     0,
                     first_tok,
                     first_logits_hbm,
-                    &mut forks,
-                    &mut nll_sum,
-                    &mut nll_count,
+                    &mut forcing,
                 )?;
             }
             let first_logits_hbm = if self.step_prefill {
@@ -5705,7 +5717,7 @@ impl Inkling2Engine {
 
         // ---- DECODE, speculative: an engine loaded with a drafter, unless the request asks
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
-        if crate::verified::ik_decode_runs_drafter(self.draft.is_some(), params.non_speculative)
+        if crate::verified::spec_request_runs_drafter(self.draft.is_some(), params.non_speculative)
             && params.force_tokens.is_none()
             // logprobs: read in the plain loop, which synchronises on every row
             && params.logprobs.is_none()
@@ -5852,9 +5864,7 @@ impl Inkling2Engine {
                     decode_steps + 1,
                     next_tok,
                     logits_hbm,
-                    &mut forks,
-                    &mut nll_sum,
-                    &mut nll_count,
+                    &mut forcing,
                 )?
             } else {
                 next_tok
@@ -5885,9 +5895,9 @@ impl Inkling2Engine {
             reused_tokens: start as u64,
             prefix_common: prefix_common as u64,
             generated_tokens: generated,
-            forks,
-            teacher_nll_sum: nll_sum,
-            teacher_nll_count: nll_count,
+            forks: forcing.forks,
+            teacher_nll_sum: forcing.nll_sum,
+            teacher_nll_count: forcing.nll_count,
             ttft_ms,
             prefill_tok_s,
             decode_ms,
@@ -5898,47 +5908,11 @@ impl Inkling2Engine {
             launches: decode_steps as u64,
             tokens_per_launch: rates.tokens_per_launch,
             method: method.to_string(),
+            sample_check_rows: self.samp_check_rows,
+            sample_check_mismatches: self.samp_check_bad,
             ..GenReport::default()
         })
     }
-}
-
-/// Exact `f64` negative log-likelihood of `forced` and soft-capped logits `(eng, forced)` over one
-/// `vocab_out` row stored as little-endian BF16 bytes.
-fn softcap_nll_and_logits(
-    raw_bf16: &[u8],
-    cap: f32,
-    eng: i32,
-    forced: i32,
-) -> (Option<f64>, f32, f32) {
-    let cap64 = f64::from(cap);
-    let n = raw_bf16.len() / 2;
-    let mut vals = Vec::with_capacity(n);
-    let mut max_v = f64::NEG_INFINITY;
-    for ch in raw_bf16.chunks_exact(2) {
-        let x = f64::from(crate::fp8::bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
-        let v = if cap > 0.0 {
-            (x / cap64).tanh() * cap64
-        } else {
-            x
-        };
-        if v > max_v {
-            max_v = v;
-        }
-        vals.push(v);
-    }
-    let eng_v = if eng >= 0 && (eng as usize) < n {
-        vals[eng as usize] as f32
-    } else {
-        f32::NAN
-    };
-    let Some(fi) = usize::try_from(forced).ok().filter(|&i| i < n) else {
-        return (None, eng_v, f32::NAN);
-    };
-    let fv = vals[fi];
-    let sum_exp: f64 = vals.iter().map(|&v| (v - max_v).exp()).sum();
-    let lse = max_v + sum_exp.ln();
-    (Some(lse - fv), eng_v, fv as f32)
 }
 
 #[cfg(test)]
@@ -6177,37 +6151,6 @@ mod tests {
     }
 
     #[test]
-    fn softcap_nll_matches_exact_log_softmax() {
-        let mut raw = Vec::new();
-        for &x in &[0.0f32, 30.0f32, -30.0f32, 15.0f32] {
-            raw.extend_from_slice(&crate::fp8::f32_to_bf16_rne(x).to_le_bytes());
-        }
-        let (nll_none, e0, f0) = softcap_nll_and_logits(&raw, 0.0, 1, 3);
-        let exp_none = {
-            let m = 30.0f64;
-            let lse = m + ((0.0 - m).exp() + 1.0 + (-60.0f64).exp() + (-15.0f64).exp()).ln();
-            lse - 15.0
-        };
-        assert!((nll_none.unwrap() - exp_none).abs() < 1e-12);
-        assert!((e0 - 30.0).abs() < 1e-5);
-        assert!((f0 - 15.0).abs() < 1e-5);
-
-        let (nll_cap, e1, f1) = softcap_nll_and_logits(&raw, 30.0, 1, 3);
-        let c = 30.0f64;
-        let vs = [
-            0.0f64,
-            (30.0 / c).tanh() * c,
-            (-30.0 / c).tanh() * c,
-            (15.0 / c).tanh() * c,
-        ];
-        let m = vs[1];
-        let lse = m + vs.iter().map(|v| (v - m).exp()).sum::<f64>().ln();
-        assert!((nll_cap.unwrap() - (lse - vs[3])).abs() < 1e-12);
-        assert!((e1 - vs[1] as f32).abs() < 1e-5);
-        assert!((f1 - vs[3] as f32).abs() < 1e-5);
-    }
-
-    #[test]
     fn routed_and_sampled_graphs_have_unique_tensor_names() {
         let mut fmts = vec![packer::IkExpertFmt::W4; 24];
         for f in fmts.iter_mut().skip(20) {
@@ -6308,22 +6251,6 @@ mod tests {
     }
 
     #[test]
-    fn forced_tokens_outside_the_vocabulary_are_refused() {
-        assert!(check_forced_tokens(None, 10, 0.0).is_ok());
-        assert!(check_forced_tokens(Some(&[]), 10, 0.0).is_ok());
-        assert!(check_forced_tokens(Some(&[0, 5, 9]), 10, 0.0).is_ok());
-        let e = check_forced_tokens(Some(&[1, -1, 2]), 10, 0.0).unwrap_err();
-        assert!(e.contains("-1") && e.contains("position 1"), "{e}");
-        let e = check_forced_tokens(Some(&[1, 2, 10]), 10, 0.0).unwrap_err();
-        assert!(e.contains("10 at position 2") && e.contains("(0..10)"), "{e}");
-        assert!(check_forced_tokens(Some(&[i32::MAX]), 10, 0.0).is_err());
-        // a sampled request is refused, an unforced one is not
-        let e = check_forced_tokens(Some(&[1, 2]), 10, 0.7).unwrap_err();
-        assert!(e.contains("temperature 0"), "{e}");
-        assert!(check_forced_tokens(None, 10, 0.7).is_ok());
-    }
-
-    #[test]
     fn prefill_tile_start_today() {
         use crate::verified::ikr_prefill_tile as tile;
         // today's limits (the laws only bound the result)
@@ -6347,6 +6274,19 @@ mod tests {
         assert_eq!(ikh_buf_bytes(u64::MAX - 254), None);
         assert_eq!(align256(1000), 1024);
         assert_eq!(checked_align256(u64::MAX).ok(), None);
+        // a hostile tower or drafter size is refused before the (panicking) ledger sees it (#157)
+        assert_eq!(checked_bytes([1, 256, 257]), Ok(256 + 256 + 512));
+        assert!(ik_vocab_ok(10, 10).is_ok() && ik_vocab_ok(12, 10).is_ok());
+        assert_eq!(ik_prefill_tile_next(IK_MIN_PREFILL_TILE), None);
+        assert_eq!(ik_prefill_tile_next(256), Some(128));
+        assert_eq!(ik_prefill_tile_next(IK_MIN_PREFILL_TILE + 1), Some((IK_MIN_PREFILL_TILE + 1) / 2));
+        for t in IK_MIN_PREFILL_TILE + 1..1024 {
+            let n = ik_prefill_tile_next(t).unwrap();
+            assert!(n >= 1 && n < t);
+        }
+        assert!(ik_vocab_ok(10, 11).is_err() && ik_vocab_ok(10, 0).is_err());
+        assert!(checked_bytes([u64::MAX]).is_err());
+        assert!(checked_bytes([u64::MAX - 1024, u64::MAX - 1024]).is_err());
         // dense extents
         assert_eq!(ikh_stack(2, 3), Some(6));
         assert_eq!(ikh_stack(1 << 33, 1 << 31), None);
@@ -6442,9 +6382,10 @@ mod tests {
                 }
                 let mut step = try_build_step_graph(&d, 8192, 2, 8, &[]).unwrap();
                 assert_eq!(step.fp8_weights(), fp8);
-                let step_fp = step.fingerprint("d");
+                // the K/V ring and cache are kept: reuse off in BF16 as in FP8 (#198)
                 step.set_noreuse(false);
-                assert_eq!(step.fingerprint("d") != step_fp, fp8);
+                assert!(step.persistent_reuse_off());
+                assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&step) > 0);
                 let specs: BTreeMap<String, SynDataType> = step
                     .persistent_tensor_specs()
                     .into_iter()
@@ -6485,9 +6426,9 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(app.fp8_weights(), fp8);
-                let app_fp = app.fingerprint("d");
                 app.set_noreuse(false);
-                assert_eq!(app.fingerprint("d") != app_fp, fp8);
+                assert!(app.persistent_reuse_off());
+                assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&app) > 0);
             }
         }
         let d_fp8 = IkDims::from_spec(&mini(), 8).unwrap().with_fp8(true);

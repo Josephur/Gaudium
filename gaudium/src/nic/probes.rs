@@ -330,7 +330,7 @@ fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Re
         // a step whose buffer's next writer is already launched is not worth the core's time
         if dead || !v::nc_fresh(s.launch, launched.load(Ordering::Acquire), s.ring) {
             if !dead {
-                t.note_stale();
+                t.note_stale(super::insight::Feature::Probes);
             }
             t.done();
             continue;
@@ -346,7 +346,7 @@ fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Re
                         let values = raw.iter().map(|row| row.iter().enumerate().map(|(p, &x)| set.value(p, x)).collect()).collect();
                         t.push(Item::Probes(ProbeFrame { step: s.step, base: s.base, gen_from: s.gen_from, values, core_us: (f64::from(ack.value) / CORE_HZ * 1e6) as f32 }));
                     } else {
-                        t.note_stale();
+                        t.note_stale(super::insight::Feature::Probes);
                     }
                 }
                 Err(_) => dead = !c.may_work(),

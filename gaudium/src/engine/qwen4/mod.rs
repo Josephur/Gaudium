@@ -206,7 +206,12 @@ fn resolve_q4_prefill_tile(cfg: &EngineConfig) -> Result<u64, String> {
         },
     };
     if opt_tile > 0 {
-        return Ok(ladder_tile(opt_tile));
+        let tile = ladder_tile(opt_tile);
+        if tile != opt_tile {
+            // (never rounded silently)
+            eprintln!("[gaudium] qwen4: --prefill tile={opt_tile} runs as {tile} rows (this engine's tile ladder)");
+        }
+        return Ok(tile);
     }
     if cfg.prefill_tile == 0 || cfg.prefill_tile == crate::engine::qwen3::MAX_PREFILL_TILE {
         Ok(Q4_MAX_PREFILL_TILE)
@@ -218,6 +223,12 @@ fn resolve_q4_prefill_tile(cfg: &EngineConfig) -> Result<u64, String> {
 // ------------------------------------------------------------------------------------------------
 // Buffer naming
 // ------------------------------------------------------------------------------------------------
+
+/// The other of the two buffer parities: the lanes' verified rule (`ln_lane_parity_next`) on
+/// this engine's boolean parity.
+fn next_parity(p: bool) -> bool {
+    crate::verified::ln_lane_parity_next(u64::from(p)) != 0
+}
 
 /// `(layer, suffix)` of a per-layer name `L<layer>_<suffix>`.
 fn split_layer(name: &str) -> Option<(usize, &str)> {
@@ -5154,7 +5165,7 @@ impl Qwen4Engine {
         if let Some(cal) = self.calib.as_mut() {
             cal.add_rows(t);
         }
-        st.parity = crate::verified::q4_next_parity(st.parity);
+        st.parity = next_parity(st.parity);
         st.pos += t as usize;
         st.next += 1;
         Ok(())
@@ -5276,7 +5287,7 @@ impl Qwen4Engine {
             }
             self.launch_k0(parity)?;
             self.sync()?;
-            parity = crate::verified::q4_next_parity(parity);
+            parity = next_parity(parity);
             done += 1;
             self.live.prefill_tile(done, 1, readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
@@ -5713,7 +5724,7 @@ impl Qwen4Engine {
             if run.stopped_by_eos {
                 break;
             }
-            parity = crate::verified::q4_next_parity(parity);
+            parity = next_parity(parity);
             a_in = a as i32;
             cursor += a as u64 + 1;
             ids = next;
@@ -6109,7 +6120,7 @@ impl Qwen4Engine {
             }
             self.live.launch_submitted();
             self.sync()?;
-            parity = crate::verified::q4_next_parity(parity);
+            parity = next_parity(parity);
             steps += 1;
             // after a circuit breaker's nudge the host samples the row, hotter
             let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
@@ -6294,6 +6305,12 @@ unsafe impl Send for Qwen4Engine {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_parity_alternates() {
+        assert!(super::next_parity(false));
+        assert!(!super::next_parity(true));
+    }
+
     use super::graphs::{
         build_q4_decode_step_graph, build_q4_spec_dflash2_step_graph,
         build_q4_spec_dflash2_step_graph_with, qwen4_required_elfs_with,

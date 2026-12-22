@@ -127,13 +127,27 @@ pub(super) fn enqueue_rows(
 
 /// The entries of the `tokens` of a collected launch whose `t` rows are in slot `p` (row `i`
 /// gave token `i`).
-///
-/// The other launch (and its copy) may still be queued when this runs: a panic in the
-/// reduction drains the device before it unwinds out of the decode loop, as every error does.
 pub(super) fn slot_entries(
     eng: &Qwen3Engine,
     p: usize,
     t: u64,
+    tokens: &[i32],
+    params: &Qwen3GenParams,
+) -> Result<Vec<TokenLogprob>, String> {
+    let rows: Vec<usize> = (0..tokens.len()).collect();
+    path_entries(eng, p, t, &rows, tokens, params)
+}
+
+/// [`slot_entries`] of a draft-tree step: row `rows[i]` gave token `i` (the accepted path from
+/// the root, in tree node order).
+///
+/// The other launch (and its copy) may still be queued when this runs: a panic in the
+/// reduction drains the device before it unwinds out of the decode loop, as every error does.
+pub(super) fn path_entries(
+    eng: &Qwen3Engine,
+    p: usize,
+    t: u64,
+    rows: &[usize],
     tokens: &[i32],
     params: &Qwen3GenParams,
 ) -> Result<Vec<TokenLogprob>, String> {
@@ -151,7 +165,7 @@ pub(super) fn slot_entries(
     let dev = samp_rt::dev_params(params, eng.spec.vocab);
     let rb = ring.row_bytes as usize;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        logprobs::step_logprobs(copy, rb, t, tokens, &dev, tap.top)
+        logprobs::path_logprobs(copy, rb, t, rows, tokens, &dev, tap.top)
     }))
     .map_err(|panic| {
         // nothing may stay queued against the device when the panic leaves the loop
