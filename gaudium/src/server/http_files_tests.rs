@@ -1097,6 +1097,84 @@ fn a_messages_documents_notes_reach_the_reply() {
     assert!(ignored.contains("citations"), "{ignored}");
 }
 
+/// A one-page PDF whose page is a scan: a 64 x 64 grey image (Flate samples), no text.
+fn scanned_pdf() -> Vec<u8> {
+    let samples: Vec<u8> = (0..64 * 64).map(|i| (i % 251) as u8).collect();
+    let mut z = vec![0x78, 0x01, 1];
+    let n = samples.len() as u16;
+    z.extend_from_slice(&n.to_le_bytes());
+    z.extend_from_slice(&(!n).to_le_bytes());
+    z.extend_from_slice(&samples);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &samples {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    let content = "q 612 0 0 792 0 0 cm /Im1 Do Q";
+    let mut out = format!(
+        "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+         4 0 obj << /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        z.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&z);
+    out.extend_from_slice(
+        format!(
+            "\nendstream endobj\n5 0 obj << /Length {} >>\nstream\n{content}\nendstream endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_scanned_pdf_page_reaches_a_vision_model_as_an_image() {
+    // #115: a page without text is read as the image it draws, on every API shape; the text
+    // says which image shows it
+    let data = b64(&scanned_pdf());
+    let bodies = [
+        (
+            "/v1/messages",
+            format!(
+                r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{data}"}}}},{{"type":"text","text":"Read it."}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            format!(
+                r#"{{"model":"vl","messages":[{{"role":"user","content":[{{"type":"file","file":{{"filename":"scan.pdf","file_data":"data:application/pdf;base64,{data}"}}}},{{"type":"text","text":"Read it."}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/responses",
+            format!(
+                r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_file","filename":"scan.pdf","file_data":"data:application/pdf;base64,{data}"}},{{"type":"input_text","text":"Read it."}}]}}]}}"#
+            ),
+        ),
+    ];
+    for (path, body) in &bodies {
+        let h = vision_harness(4096, 4096);
+        h.script("A scan.");
+        let (status, text) = h.post(path, body);
+        assert_eq!(status, 200, "{path}: {text}");
+        let prompt = h.last_prompt();
+        assert!(prompt.contains("--- Page 1 ---\n[this page is scanned: it is shown as image 1 of this document]"), "{path}: {prompt}");
+        // the image follows the document's text, before the question
+        let (doc_at, pad_at) = (prompt.find("--- Page 1").unwrap(), prompt.find("<|image_pad|>").unwrap());
+        assert!(doc_at < pad_at && pad_at < prompt.find("Read it.").unwrap(), "{path}: {prompt}");
+        assert_eq!(h.images.lock().unwrap().last().unwrap().len(), 1, "{path}");
+    }
+    // a text-only model refuses the scan, and says why
+    let h = harness();
+    let (status, text) = h.post("/v1/messages", &bodies[0].1.replace(r#""model":"vl""#, r#""model":"m""#));
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("read as images only by a model that takes images"), "{text}");
+}
+
 /// `h` with the request document limits `limits`.
 fn with_pdf_limits(h: Harness, limits: crate::pdf::Limits) -> Harness {
     let Harness {

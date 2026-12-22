@@ -815,6 +815,25 @@ impl<'a> Doc<'a> {
     /// The decoded data of a stream, charged to the decompression budget. Each read costs a
     /// step, and each filter and parameter entry another (so each stage run is paid for).
     pub fn decode(&mut self, s: &Stream, depth: u64) -> Result<Vec<u8>, Fail> {
+        let dict = self.filter_dict(s, depth)?;
+        let data = self.data.get(s.start..s.end).unwrap_or(&[]);
+        super::filter::decode(&dict, data, &mut self.budget)
+    }
+
+    /// An image XObject's data, as [`Doc::decode`] reads it, up to the image filter that ends
+    /// its list (`super::filter::decode_image`).
+    pub fn decode_image(
+        &mut self,
+        s: &Stream,
+        depth: u64,
+    ) -> Result<(Vec<u8>, Option<&'static str>), Fail> {
+        let dict = self.filter_dict(s, depth)?;
+        let data = self.data.get(s.start..s.end).unwrap_or(&[]);
+        super::filter::decode_image(&dict, data, &mut self.budget)
+    }
+
+    /// A stream's filters and their parameters, resolved.
+    fn filter_dict(&mut self, s: &Stream, depth: u64) -> Result<Dict, Fail> {
         self.work.take(1)?;
         // filters and their parameters may be indirect, each name of a filter list, each
         // dictionary of a parameter list and each number of a parameter dictionary too: the
@@ -832,7 +851,6 @@ impl<'a> Doc<'a> {
                 dict.set(key.to_vec(), val);
             }
         }
-        let data = self.data.get(s.start..s.end).unwrap_or(&[]);
-        super::filter::decode(&dict, data, &mut self.budget)
+        Ok(dict)
     }
 }

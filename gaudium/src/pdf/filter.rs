@@ -7,7 +7,8 @@
 //! small stream that expands without end (a zip bomb) stops at the cap, and a stream read again
 //! (a page listing it many times, a form drawn again) costs again. A PNG predictor's work is
 //! checked against the room and charged before it starts (`pdf_predict_fits`). Image filters
-//! (DCT, JPX, CCITT, JBIG2) hold no text and are refused.
+//! (DCT, JPX, CCITT, JBIG2) hold no text and are refused, except at the end of an image's list
+//! (`decode_image`), where they are left undone for the page-image reader (`image.rs`).
 
 use super::lex::{Dict, Obj};
 use super::{Budget, Fail};
@@ -16,6 +17,37 @@ use crate::verified as v;
 /// Decodes `data` through the filters named in `dict`. The raw bytes are charged first; each
 /// stage may produce the bytes the budget still has room for, and its output is charged.
 pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<Vec<u8>, Fail> {
+    decode_stages(dict, data, budget, false).map(|(out, _)| out)
+}
+
+/// The image filters: their output is an image file's data or a bitmap, not bytes a reader of
+/// text decodes further.
+pub(crate) fn image_filter(name: &[u8]) -> Option<&'static str> {
+    match name {
+        b"DCTDecode" | b"DCT" => Some("DCTDecode"),
+        b"JPXDecode" => Some("JPXDecode"),
+        b"CCITTFaxDecode" | b"CCF" => Some("CCITTFaxDecode"),
+        b"JBIG2Decode" => Some("JBIG2Decode"),
+        _ => None,
+    }
+}
+
+/// An image XObject's data: [`decode`] up to an image filter that ends the list, which is left
+/// undone and named (`None`: the data are the samples themselves).
+pub(crate) fn decode_image(
+    dict: &Dict,
+    data: &[u8],
+    budget: &mut Budget,
+) -> Result<(Vec<u8>, Option<&'static str>), Fail> {
+    decode_stages(dict, data, budget, true)
+}
+
+fn decode_stages(
+    dict: &Dict,
+    data: &[u8],
+    budget: &mut Budget,
+    image: bool,
+) -> Result<(Vec<u8>, Option<&'static str>), Fail> {
     // the names are borrowed: an array may list one shared name many times
     let filters: Vec<&[u8]> = match dict.get(b"Filter").or_else(|| dict.get(b"F")) {
         None | Some(Obj::Null) => Vec::new(),
@@ -34,6 +66,10 @@ pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<Ve
     for (i, f) in filters.iter().enumerate() {
         let parm = parms.get(i).copied().flatten();
         let input: &[u8] = cur.as_deref().unwrap_or(data);
+        // an image filter that ends the list leaves the data as the image file's
+        if let Some(name) = image_filter(f).filter(|_| image && i + 1 == filters.len()) {
+            return Ok((input.to_vec(), Some(name)));
+        }
         let room = budget.room();
         let cap = usize::try_from(room).unwrap_or(usize::MAX);
         let (stage, predicted) = match *f {
@@ -69,7 +105,7 @@ pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<Ve
         }
         cur = Some(out);
     }
-    Ok(cur.unwrap_or_else(|| data.to_vec()))
+    Ok((cur.unwrap_or_else(|| data.to_vec()), None))
 }
 
 fn over(room: u64) -> Fail {
