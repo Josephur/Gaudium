@@ -8935,3 +8935,21 @@ fn api_key_compare_matches_equality() {
         assert_eq!(key_matches(a, b), a == b, "{a:?} vs {b:?}");
     }
 }
+
+#[test]
+fn detokenize_refuses_ids_outside_the_vocabulary_with_400() {
+    let h = harness();
+    let names = h.state.models[0].tokenizer.vocab_size() as u64;
+    let (status, body) = h.post("/detokenize", r#"{"tokens":[0,1]}"#);
+    assert_eq!(status, 200, "{body}");
+    for (ids, needle) in [
+        (format!("[0,{names}]"), format!("token id {names} is outside")),
+        ("[4294967296]".to_string(), "token id 4294967296 is outside".to_string()),
+        ("[-1]".to_string(), "non-negative integer".to_string()),
+        ("[1.5]".to_string(), "non-negative integer".to_string()),
+    ] {
+        let (status, body) = h.post("/detokenize", &format!("{{\"tokens\":{ids}}}"));
+        assert_eq!(status, 400, "{ids}: {body}");
+        assert!(body.contains(&needle), "{ids}: {body}");
+    }
+}
