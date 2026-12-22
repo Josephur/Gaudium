@@ -77,29 +77,34 @@ pub(super) fn cast(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<(
 
 const ROWS: [u32; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 
-// TODO(rusty-bends-overhaul): one table entry per output column; the scaled
-// output is the product itself or a disjoint span of the same extent.
+/// The channel scale built to read and overwrite one tensor (`-DIN_PLACE`).
+/// A launch never lets a written view overlap another view, so the product
+/// is passed once.
+pub(super) const CHSCALE_IN_PLACE: &str = "direct_chscale_inplace_gaudi2.o";
+pub(super) const CHSCALE_IN_PLACE_PIN: &str = "3cd8f86955bab72aa57af1a9ceb3ea54224e564d29fff9bec06bc285a360eec8689ec5792895b55f410a185db8f132de";
+
+// TODO(rusty-bends-overhaul): one table entry per output column, and the
+// product is the only written view.
 fn validate_scale(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let ([x, s, y], [rows]) = (args, scalars) else {
+    let ([y, s], [rows]) = (args, scalars) else {
         return Err(PacketError::Job);
     };
-    let columns = x.size[0];
+    let columns = y.size[0];
     if direct_fp8::chscale_space(columns).ok().as_ref() != Some(space) {
         return Err(PacketError::Job);
     }
-    dense(x, &[columns, *rows], 2)?;
-    dense(s, &[columns], 2)?;
-    dense(y, &[columns, *rows], 2)
+    dense(y, &[columns, *rows], 2)?;
+    dense(s, &[columns], 2)
 }
 
 /// Scale the raw product `c {columns, rows}` in place by its channel table.
 pub(super) fn scale(rows: u32, columns: u32, c: Span, table: Span) -> Result<(Program, Vec<Tensor>)> {
     let at = ROWS.iter().position(|&r| r == rows).ok_or("no scale width")?;
     let p = Program {
-        file: direct_fp8::CHSCALE_FILE,
+        file: CHSCALE_IN_PLACE,
         spec: KernelSpec {
-            text_sha384: const { super::abi::pin(direct_fp8::CHSCALE_PIN) },
-            operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
+            text_sha384: const { super::abi::pin(CHSCALE_IN_PLACE_PIN) },
+            operands: &[Output(Bf16), Input(Bf16)],
             scalar_words: 1,
             validate: validate_scale,
         },
@@ -107,11 +112,7 @@ pub(super) fn scale(rows: u32, columns: u32, c: Span, table: Span) -> Result<(Pr
         space: direct_fp8::chscale_space(columns)?,
     };
     let view = |s, d: &[u32]| Tensor::dense(s, d).map_err(|e| format!("channel scale: {e:?}"));
-    let args = vec![
-        view(c, &[columns, rows])?,
-        view(table, &[columns])?,
-        view(c, &[columns, rows])?,
-    ];
+    let args = vec![view(c, &[columns, rows])?, view(table, &[columns])?];
     Ok((p, args))
 }
 
@@ -135,7 +136,7 @@ mod tests {
             (p.spec.validate)(&args, p.scalars, &p.space).map_err(|e| format!("{e:?}"))?;
             // A table of the wrong width is refused.
             let short = Tensor::dense(take(2 * 8192)?, &[8192]).map_err(|e| format!("{e:?}"))?;
-            let bad = [args[0], short, args[2]];
+            let bad = [args[0], short];
             assert!((p.spec.validate)(&bad, p.scalars, &p.space).is_err());
         }
         assert!(scale(3, 12288, take(2 * 12288 * 3)?, take(2 * 12288)?).is_err());

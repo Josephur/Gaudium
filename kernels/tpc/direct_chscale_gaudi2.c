@@ -2,7 +2,14 @@
 // Each point owns one complete 128-channel interval and all rows of it, as before. With 8 or more rows, rows are
 // processed 8 at a time with one coordinate register per row in flight (all loads, then all multiplies, then all
 // stores), so the load -> multiply -> store chains overlap; the remaining rows take the one-row loop.
+// -DIN_PLACE: one tensor is both read and overwritten. Every element is
+// loaded before the same point stores it, and points own disjoint channels.
+#ifdef IN_PLACE
+void main(tensor y, tensor s, int rows)
+#define x y
+#else
 void main(tensor x, tensor s, tensor y, int rows)
+#endif
 {
     const int5 off = get_index_space_offset();
     const int5 size = get_index_space_size();

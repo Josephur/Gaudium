@@ -216,7 +216,7 @@ impl Library {
                     }
                 };
                 // The channel scale launches one grid per product width.
-                let launch = p.file == crate::engine::direct_fp8::CHSCALE_FILE
+                let launch = p.file == super::fp8::CHSCALE_IN_PLACE
                     || (image.0.space == p.space && image.0.scalars == p.scalars);
                 if image.0.spec.text_sha384 != p.spec.text_sha384
                     || image.0.spec.operands != p.spec.operands
@@ -1157,6 +1157,19 @@ mod tests {
                 .lower(routes)?;
                 let layout = window::pack(&seq.ops, &auth)?;
                 window::entries(&layout, &auth)?;
+                // Every kernel binds: no written view overlaps another view.
+                let owned = [Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?.backing()];
+                let code = owned[0].subspan(159 << 30, g2cf_exec::tpc::KERNEL_BYTES)?;
+                for w in &seq.ops {
+                    if let Work::Kernel(p, args, scalars) = w {
+                        let k = &auth[p.file];
+                        if k.needs_h6() {
+                            continue;
+                        }
+                        k.launch(&owned, code, args, scalars, p.space, Cache::Prefetch)
+                            .map_err(|e| format!("T{t} {}: {e}", p.file))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1197,7 +1210,7 @@ mod tests {
                             .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == f))
                             .count()
                     };
-                    assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 } else { 0 });
+                    assert_eq!(files(super::super::fp8::CHSCALE_IN_PLACE), if dense { 100 } else { 0 });
                     assert_eq!(files("#native_cast_2048"), if dense { 80 } else { 0 });
                     for f in [rows::GATHER_FP8, rows::COMB_FP8] {
                         assert_eq!(files(f), 40, "{f}");
