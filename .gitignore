@@ -27,6 +27,7 @@ firmware/signing-keys/
 oldsrc/
 example-app/
 setup-rusty-bends.sh
+references/
 
 # --- Rust / Cargo / Bend / Lean build artifacts ---
 target/
