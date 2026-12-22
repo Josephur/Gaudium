@@ -915,6 +915,8 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             stop_on_eos,
         });
     }
+    // The lane count is an option like the others: refuse it before any file or the card.
+    step_width_for_lanes(lanes)?;
     if wide_prompt != WidePrompt::Off && lanes != 1 {
         return Err(format!("{} requires --q4-direct-batch --lanes 1", wide_prompt.flag()));
     }
@@ -928,7 +930,6 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let kernels_dir = kernels_dir.ok_or("--q4-direct-batch requires --kernels <dir>")?;
     let h6_path = h6_path.ok_or("--q4-direct-batch requires --h6 <path>")?;
 
-    step_width_for_lanes(lanes)?;
     let mut reqs: Vec<(String, Vec<i32>, u64)> = Vec::new();
     if let Some(ref p) = prompts_path {
         let f = File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
@@ -1083,6 +1084,29 @@ mod admission_tests {
         }
         assert_eq!(span([].into_iter()), None);
         assert_eq!(span([5, 2, 9].into_iter()), Some((2, 9)));
+    }
+
+    #[test]
+    fn the_lane_count_is_refused_with_the_other_options() {
+        // No model, kernels or H6 are named: a bad lane count must be the first refusal, so it
+        // comes before any file is read or the card is opened.
+        let run = |extra: &[&str]| {
+            let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+            run_guarded(&args).unwrap_err()
+        };
+        for lanes in ["0", "65"] {
+            let err = run(&["--lanes", lanes]);
+            assert!(err.contains("lanes must be 1..=64"), "{err}");
+            let err = run(&["--lanes", lanes, "--q4-prompt-128"]);
+            assert!(err.contains("lanes must be 1..=64"), "{err}");
+        }
+        assert!(run(&["--lanes", "two"]).contains("bad lanes"));
+        // A valid count moves on to the next missing option.
+        assert!(run(&["--lanes", "64"]).contains("requires --model"));
+        assert!(run(&["--lanes", "2", "--q4-prompt-256"]).contains("requires --q4-direct-batch --lanes 1"));
+        // Paired DFlash2 holds its own fixed lane count, also checked before the card.
+        let err = run(&["--draft-model", "d", "--draft-k", "3", "--lanes", "3"]);
+        assert!(err.contains("requires --lanes 2"), "{err}");
     }
 
     #[test]

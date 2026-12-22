@@ -564,7 +564,7 @@ fn prompt_buffers_keep_every_live_view_disjoint() {
 fn prompt_lifetimes_include_aliased_readers_and_host_access() {
     use super::super::Block;
     let spec = spec_35b();
-    let graph = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 128);
+    let graph = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 128).unwrap();
     let mut nodes = graph.node_io_views();
     let block = |members| Block { first: 0, last: 0, bytes: 256, members, offset: 0 };
     let mut blocks = [
@@ -575,7 +575,7 @@ fn prompt_lifetimes_include_aliased_readers_and_host_access() {
     ];
     prompt_lifetimes(&nodes, &mut blocks, PROMPT_SECTIONS).unwrap();
     assert_eq!(blocks.map(|b| (b.first, b.last)), [(0, 2), (0, 1), (0, 3), (0, 3)]);
-    let graph256 = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 256);
+    let graph256 = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, 256).unwrap();
     let nodes256 = graph256.node_io_views();
     let mut blocks256 = [
         block(vec![("L3_kg", 0, 128), ("L23_vg", 128, 128)]),
@@ -595,4 +595,23 @@ fn prompt_lifetimes_include_aliased_readers_and_host_access() {
     assert!(prompt_lifetimes(&nodes, &mut [], 41).is_err());
     nodes[0].name = "L40_invalid";
     assert!(prompt_lifetimes(&nodes, &mut [], PROMPT_SECTIONS).is_err());
+}
+
+#[test]
+fn a_wide_prompt_plan_refuses_an_unknown_expert_layout_with_an_error() {
+    // A wide prompt plan is built before the card is opened: an expert layout the grouped
+    // routed MoE has no geometry for must come back as an error, not a panic.
+    for (k, ne) in [(4, 256), (8, 128), (10, 512)] {
+        let mut spec = spec_35b();
+        (spec.experts_per_tok, spec.n_experts) = (k, ne);
+        for rows in [128, 256] {
+            let err = graphs::build_q4_direct_prompt_step_graph(&spec, 4096, 1, rows).err().unwrap();
+            assert!(err.contains(&format!("K={k}, NE={ne}")), "{err}");
+            assert!(RowsPlan::build_wide_prompt_ctx(&spec, rows, 4096).is_err());
+        }
+    }
+    let mut fp8 = spec_35b();
+    fp8.fp8_moe_experts = true;
+    assert!(graphs::build_q4_direct_prompt_step_graph(&fp8, 4096, 1, 128).is_err());
+    assert!(graphs::build_q4_direct_prompt_step_graph(&spec_35b(), 4096, 1, 64).is_err());
 }
