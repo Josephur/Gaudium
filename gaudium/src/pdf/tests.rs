@@ -1594,9 +1594,17 @@ fn large_cmap(entries: usize) -> Vec<u8> {
     p.table(catalog, "")
 }
 
-fn quick(what: &str, start: std::time::Instant) {
-    let took = start.elapsed();
-    assert!(took.as_secs() < 30, "{what} took {took:?}");
+/// The CPU time this thread has used so far, for [`quick`].
+fn cpu_start() -> u64 {
+    crate::synapse::flight_recorder::thread_cpu_ns()
+}
+
+/// The work since `start` (from [`cpu_start`]) took under 30 s of this thread's CPU time. CPU
+/// time, not wall time: a loaded machine stretches the wall clock of a run, not the work done,
+/// and the bound is about the work (a refusal that is not reached by quadratic effort).
+fn quick(what: &str, start: u64) {
+    let took = std::time::Duration::from_nanos(cpu_start() - start);
+    assert!(took.as_secs() < 30, "{what} took {took:?} of CPU time");
 }
 
 #[test]
@@ -1635,7 +1643,7 @@ fn unfiltered_streams_are_charged() {
 #[test]
 fn a_form_drawing_itself_stops_at_the_form_cap() {
     // review repro 1b: a form that draws itself 8 times, nested 12 deep (8^11 draws)
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&self_drawing_form(8), &Limits::default()).unwrap_err();
     quick("the self-drawing form", start);
     assert!(
@@ -1670,14 +1678,14 @@ fn overlapping_objects_are_charged_not_copied() {
         max_decoded: 1 << 20,
         ..Limits::default()
     };
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &lim).unwrap_err();
     quick("overlapping streams", start);
     assert!(matches!(e, Fail::NoText { .. }), "{e}");
     // the same with nested strings: each spans the rest of the file, so the parses are
     // charged to the object budget and stop at it
     let file = overlapping_objects(300, true);
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &lim).unwrap_err();
     quick("overlapping strings", start);
     assert!(
@@ -1691,7 +1699,7 @@ fn overlapping_objects_are_charged_not_copied() {
 fn large_dictionaries_stay_linear() {
     // review repro 3: 80,000 keys in one dictionary, each looked up once by `Tf`
     let file = many_keys(80_000);
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let got = extract_text(&file, &Limits::default()).unwrap();
     quick("80,000 keys", start);
     assert_eq!(got.pages[0].trim(), "x");
@@ -1715,7 +1723,7 @@ fn large_dictionaries_stay_linear() {
 #[test]
 fn predictor_work_is_charged_before_it_starts() {
     // review repro 4: a two-byte stream declaring 64 MiB rows, listed 20 times
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let lim = Limits {
         max_decoded: 8 << 20,
         ..Limits::default()
@@ -1772,7 +1780,7 @@ fn a_shared_page_tree_is_walked_once() {
     // deep (10^20 paths in a 5 KB file); a node is read once, whichever way it is reached
     let file = shared_kids(10, 20);
     assert!(file.len() < 6_000, "{}", file.len());
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let got = extract_text(&file, &Limits::default()).unwrap();
     quick("the shared page tree", start);
     assert_eq!(got.pages.len(), 1);
@@ -1794,7 +1802,7 @@ fn a_shared_page_tree_is_walked_once() {
 fn a_long_filter_chain_read_many_times_is_charged() {
     // second review, repro 2: an empty stream with 10,000 filters, read 10,000 times
     let file = long_filter_chain(10_000, 10_000);
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &Limits::default()).unwrap_err();
     quick("the long filter chain", start);
     assert!(e.to_string().contains("(--pdf-max-work)"), "{e}");
@@ -1807,7 +1815,7 @@ fn a_long_filter_chain_read_many_times_is_charged() {
 fn empty_reads_are_charged() {
     // second review, repro 3: 100,000 references to one empty stream, shared by 500 pages
     let file = shared_contents("", b"", 100_000, 500);
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &Limits::default()).unwrap_err();
     quick("the empty reads", start);
     assert!(e.to_string().contains("(--pdf-max-work)"), "{e}");
@@ -1825,7 +1833,7 @@ fn empty_reads_are_charged() {
 fn a_shared_width_list_is_charged_by_its_expanded_size() {
     // second review, repro 4: /W lists 1,000 times one shared array of 100,000 widths
     let file = shared_widths(1_000, 100_000);
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &Limits::default()).unwrap_err();
     quick("the shared width list", start);
     assert!(matches!(e, Fail::TooLarge(_)), "{e}");
@@ -2269,7 +2277,7 @@ fn xref_stream_rows_are_charged() {
     for (w, byte) in [("[0 1 0]", b'a'), ("[1 0 0]", 0u8)] {
         let file = xref_rows(w, byte, 40_000);
         assert!(file.len() < 70_000, "{}", file.len());
-        let start = std::time::Instant::now();
+        let start = cpu_start();
         let (got, peak) = peak_heap(|| extract_text(&file, &lim));
         quick("the xref rows", start);
         let e = got.unwrap_err();
@@ -2449,7 +2457,7 @@ fn composite_glyphs_cost_a_step_each() {
     // ranges; the ranges are indexed, and each code is a step of work
     let file = composite_glyphs(20_000);
     assert!(file.len() < 45_000, "{}", file.len());
-    let start = std::time::Instant::now();
+    let start = cpu_start();
     let e = extract_text(&file, &Limits::default()).unwrap_err();
     quick("the composite glyphs", start);
     assert!(matches!(e, Fail::NoText { pages: 1 }), "{e}");
