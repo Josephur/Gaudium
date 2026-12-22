@@ -132,7 +132,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
     head: checked ? (head || list?.heads?.[0]?.name || '') : current?.name || '' });
   const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead;
-  guard.current = { pending, dirty };
+  // Closing the dialog ends a wait (the effect above); a load that has begun keeps it open.
+  guard.current = { pending: pending && !waiting, dirty };
   if (!catalog) return html`<div class="notice">${error || 'Reading model settings…'}</div>`;
   const begin = (path='', draft='') => {
     setError(''); setEdit(null);
@@ -208,12 +209,12 @@ export function ModelSetup({ engine, guard, onEngine }) {
           <datalist id=${key + '-list'}>${paths.map(v => html`<option value=${v} />`)}</datalist>
           <button class="btn" disabled=${!paths.includes(edit.value.trim())} onClick=${() => change(edit.value.trim())}>Set</button>
           <button class="btn" onClick=${() => setEdit(null)}>Cancel</button>` : html`
-          <select id=${key} value=${row[key] || ''} disabled=${!!edit || !paths.length} title=${row[key] || 'Unavailable'}
+          <select id=${key} value=${row[key] || ''} disabled=${!!edit || !!pending || !paths.length} title=${row[key] || 'Unavailable'}
             onChange=${e => change(e.target.value)}>
             ${!row[key] && html`<option value="" disabled>None selected</option>`}
             ${paths.map(v => html`<option value=${v}>${v}</option>`)}
           </select>
-          <button class="btn" disabled=${!paths.length || !!edit} onClick=${() => setEdit({ key, value:row[key] || '' })}>Edit</button>`}
+          <button class="btn" disabled=${!paths.length || !!edit || !!pending} onClick=${() => setEdit({ key, value:row[key] || '' })}>Edit</button>`}
       </div>
       ${editing && !paths.includes(edit.value.trim()) && html`<small role="alert">Unknown path. <button class="btn" disabled=${!access} onClick=${() => key==='path' ? begin(edit.value.trim()) : begin(row.path,edit.value.trim())}>Add as a new model</button></small>`}
     </div>`;
@@ -241,7 +242,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
 
     </div>`}
     ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
-      <label class="setup-check"><input type="checkbox" disabled=${!f.available} checked=${f.on}
+      <label class="setup-check"><input type="checkbox" disabled=${!f.available || !!pending} checked=${f.on}
         onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ f.bit })} />${f.label}
         ${f.spareNic && html`<span class="badge">Needs a spare NIC engine</span>`}
         ${!f.available && html`<small>Unavailable for this profile</small>`}</label>`)}
