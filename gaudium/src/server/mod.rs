@@ -5320,9 +5320,24 @@ fn handle_chat_control(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
 }
 
 /// Whether a resumed answer (after a thinking budget's forced close) carries the penalties' state
-/// over: their counts of the reasoning and a ban on the end-of-thinking marker. Not yet (#150):
-/// a budgeted request with penalties is refused (`think_penalties_ok`).
-const THINK_RESUME_CARRIES_PENALTIES: bool = false;
+/// over: the answer's generation counts the kept reasoning and the marker as its own tokens
+/// (`Qwen3GenParams::pen_carried`), and a bias that bans a token of the marker is refused with
+/// the budget (`think_marker_banned`).
+const THINK_RESUME_CARRIES_PENALTIES: bool = true;
+
+/// Whether a resumed answer carries a grammar's state over (its reasoning phase). Not yet: a
+/// budgeted request with structured output is refused (`think_penalties_ok`).
+const THINK_RESUME_CARRIES_GRAMMAR: bool = false;
+
+/// Whether `bias` bans a token of the end-of-thinking marker: the forced close would write a
+/// token the request does not allow.
+fn think_marker_banned(bias: &crate::sampler_penalty::TokenMask, marker: &[i32]) -> bool {
+    marker.iter().any(|&t| {
+        u32::try_from(t).map_or(true, |t| {
+            matches!(bias.class(t), crate::verified::PenBias::PbBan)
+        })
+    })
+}
 
 /// Whether a resumed answer (after a thinking budget's forced close) runs for each choice of a
 /// request with `n > 1` on its own. Not yet: such a request is refused (`ch_think_ok`).
@@ -6814,18 +6829,22 @@ fn run_prompt(
         }
         Some(b) => Some(ThinkBudget::new(b, max_new, think_close_ids.len() as u64)),
     };
-    // The answer after a forced close is a second generation: the penalties' counts of the
-    // reasoning and a ban on the end-of-thinking marker would not carry over to it.
-    // (a constrained reply is picked on the host as a penalised one is, and its grammar's
-    // reasoning phase would not carry over either)
-    if !crate::verified::think_penalties_ok(
+    // The answer after a forced close is a second generation. The penalties' counts carry over
+    // to it (it counts the kept reasoning and the marker as its own), but a grammar's reasoning
+    // phase would not: a constrained reply is picked on the host as a penalised one is, and is
+    // refused with a budget.
+    let carried_refused = !crate::verified::think_penalties_ok(
         think_budget.is_some(),
-        penalised,
+        penalties.active(),
         THINK_RESUME_CARRIES_PENALTIES,
-    ) {
+    ) || !crate::verified::think_penalties_ok(
+        think_budget.is_some(),
+        structured_req.is_some(),
+        THINK_RESUME_CARRIES_GRAMMAR,
+    );
+    if carried_refused {
         let what = match &structured_req {
-            Some(r) if !penalties.active() => r.label.clone(),
-            Some(r) => format!("sampling penalties, logit_bias or {}", r.label),
+            Some(r) => r.label.clone(),
             None => "sampling penalties or logit_bias".to_string(),
         };
         refuse(
@@ -6835,6 +6854,20 @@ fn run_prompt(
             400,
             "invalid_request_error",
             &format!("{think_field} can not be combined with {what} yet: send one or the other"),
+        );
+        return;
+    }
+    // the forced close writes the marker whatever the bias says: a bias that bans it is refused
+    if think_budget.is_some() && think_marker_banned(&penalties.bias, &think_close_ids) {
+        refuse(
+            api,
+            stream,
+            begun.as_ref(),
+            400,
+            "invalid_request_error",
+            &format!(
+                "logit_bias bans a token of the end-of-thinking marker, which {think_field} writes when the budget is reached: lift the ban or leave the budget out"
+            ),
         );
         return;
     }
@@ -7869,8 +7902,10 @@ fn run_prompt(
                         .chain(kept.borrow()[0].iter())
                         .copied()
                         .collect();
+                    // the answer's penalties count the kept reasoning and the marker as its own
                     let params2 = Qwen3GenParams {
                         max_new: room,
+                        pen_carried: kept.borrow()[0].clone(),
                         ..run_params(0)
                     };
                     think_cut.set(None);

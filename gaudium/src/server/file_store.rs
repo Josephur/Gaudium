@@ -543,7 +543,7 @@ impl FileStore {
                 // never handed out: placed by hand. Counting it would retire every id; skipping
                 // it would leave its bytes on disk outside the quota.
                 return Err(format!(
-                    "--files-dir {}: '{name}' has an id at or past the id limit, which this server                      never hands out; stop the server and remove {id}.json and {id}.data",
+                    "--files-dir {}: '{name}' has an id at or past the id limit, which this server never hands out; stop the server and remove {id}.json and {id}.data",
                     dir.display()
                 ));
             }

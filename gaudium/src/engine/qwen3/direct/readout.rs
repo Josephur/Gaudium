@@ -27,7 +27,7 @@ impl<'a> Readout<'a> {
         Self {
             params,
             device: samp_rt::dev_params(params, vocab),
-            history: PenaltyState::begin(prompt_len),
+            history: params.pen_begin(prompt_len),
             grammar: params.grammar.clone().map(Constraint::begin),
         }
     }

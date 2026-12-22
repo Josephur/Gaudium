@@ -176,6 +176,9 @@ pub struct PenaltyState {
     counts: HashMap<u32, u64>,
     total: u64,
     prompt_len: u64,
+    /// Of `total`, the tokens of the reply that were already counted when the ledger began
+    /// ([`PenaltyState::resume`]).
+    carried: u64,
 }
 
 impl PenaltyState {
@@ -185,7 +188,31 @@ impl PenaltyState {
             counts: HashMap::new(),
             total: 0,
             prompt_len: prompt_len as u64,
+            carried: 0,
         }
+    }
+
+    /// The ledger of a reply that goes on as a new generation from a prompt whose last tokens
+    /// are its own (`carried`: the reasoning kept before a thinking budget's forced close, and
+    /// the marker): they count as generated, as in one unbroken generation. The prompt the
+    /// ledger counts from is the part before them, so the sequence index of the next pick still
+    /// matches the count (`pen_counts_match`). Each one goes through the verified
+    /// `pen_count_add` / `pen_total_add`, as [`PenaltyState::commit`] counts them. (The server
+    /// refuses up front a bias that bans one of them: a kept token was emitted under the same
+    /// bias, and a ban on the marker is refused with the budget.)
+    pub fn resume(prompt_len: usize, carried: &[i32]) -> Self {
+        // TODO(rusty-bends-overhaul): a resumed ledger holds exactly the carried tokens, its
+        // prompt is the part before them, and `pen_counts_match` holds at the first new pick.
+        let mut st = Self::begin(prompt_len.saturating_sub(carried.len()));
+        for &tok in carried {
+            let id = u64::try_from(tok).unwrap_or(u64::MAX);
+            let key = id as u32;
+            let next = verified::pen_count_add(st.count(key), id, id);
+            st.counts.insert(key, next);
+            st.total = verified::pen_total_add(st.total);
+        }
+        st.carried = st.total;
+        st
     }
 
     /// Records the token the request continues with: the picked one, or one teacher forcing
@@ -212,6 +239,11 @@ impl PenaltyState {
     /// Tokens recorded so far.
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    /// Tokens this generation recorded (the total without the carried ones).
+    pub fn generated(&self) -> u64 {
+        self.total - self.carried
     }
 
     pub fn count(&self, id: u32) -> u64 {
@@ -349,6 +381,46 @@ mod tests {
         let before = l.clone();
         apply(&p, &st, &mut l);
         assert_eq!(l, before);
+    }
+
+    /// A resumed ledger (a reply going on after a thinking budget's forced close) holds what
+    /// one unbroken generation would: the carried tokens, counted from the prompt before them,
+    /// so the next pick's sequence index still matches it and the penalties apply to them.
+    #[test]
+    fn a_resumed_ledger_counts_the_carried_tokens_as_generated() {
+        let p = Penalties {
+            presence: 0.5,
+            frequency: 0.25,
+            ..Penalties::for_vocab(4)
+        };
+        let mut whole = PenaltyState::begin(3);
+        for t in [1, 1, 2] {
+            whole.commit(&p, t).unwrap();
+        }
+        // the prompt now ends with the three tokens of the reply
+        let resumed = PenaltyState::resume(6, &[1, 1, 2]);
+        assert_eq!((resumed.total(), resumed.generated()), (3, 0));
+        assert_eq!(resumed.prompt_len, whole.prompt_len);
+        for id in 0..4 {
+            assert_eq!(resumed.count(id), whole.count(id), "token {id}");
+        }
+        // the first new pick sits at the prompt's end: the ledger matches it
+        assert!(verified::pen_counts_match(resumed.total(), 6, resumed.prompt_len));
+        let (mut a, mut b) = (row(&[4.0, 2.0, 1.0, 3.0]), row(&[4.0, 2.0, 1.0, 3.0]));
+        apply(&p, &whole, &mut a);
+        apply(&p, &resumed, &mut b);
+        assert_eq!(a, b);
+        let mut resumed = resumed;
+        resumed.commit(&p, 3).unwrap();
+        assert_eq!((resumed.total(), resumed.generated()), (4, 1));
+        // nothing carried: the same ledger as `begin`
+        let none = PenaltyState::resume(5, &[]);
+        assert_eq!((none.total(), none.generated(), none.prompt_len), (0, 0, 5));
+        // a budgeted, penalised request whose ledger carries over is admitted
+        // TODO(rusty-bends-overhaul): think_penalties_ok(true, true, true) == true (the carried
+        // case never over-refuses).
+        assert!(verified::think_penalties_ok(true, true, true));
+        assert!(!verified::think_penalties_ok(true, true, false));
     }
 
     #[test]
