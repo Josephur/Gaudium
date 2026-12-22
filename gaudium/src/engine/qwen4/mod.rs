@@ -107,8 +107,7 @@ pub(super) const STAGE_IO_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
 /// 4-byte-per-row pieces one step stages besides the PLE rows: step IDs, cursor, drafter
 /// context cursor, MTP context IDs.
 const STAGE_IO_SMALL_PIECES: u64 = 4;
-/// HBM left free beside the plan.
-const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+use crate::core::hbm::HBM_HEADROOM_BYTES;
 /// Offset alignment of the pieces of one batched host-to-device copy.
 pub(super) const IO_ALIGN: usize = 256;
 
@@ -2602,8 +2601,9 @@ fn launch_verdict(
         crate::core::qwen4::lane_per_lane_bytes(target_kv, state, drafter_kv).ok_or_else(over)?;
     let shared_min =
         crate::core::qwen4::lane_shared_bytes(weights, scratch, ple_required, ws_min).ok_or_else(over)?;
+    // a load with PLE fills the spare HBM with PLE rows, less the parking slots
     let reserve = if ple_required > 0 {
-        (2u64 << 30).saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
+        HBM_HEADROOM_BYTES.saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
     } else {
         HBM_HEADROOM_BYTES
     };
@@ -3642,7 +3642,7 @@ impl Qwen4Engine {
         let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
         let spare = free_hbm
             .saturating_sub(total)
-            .saturating_sub(2 << 30)
+            .saturating_sub(HBM_HEADROOM_BYTES)
             .saturating_sub(park);
         let ple_device_bytes = match ple.as_mut() {
             Some(p) => p.resolve_tiers(cfg, spare, gather_max)?,
@@ -6860,8 +6860,13 @@ mod tests {
             panic!("a card one byte short passed")
         };
         assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
-        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (2 << 30), 0, 1 << 30).unwrap();
+        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30) - 1, 0, 1 << 30).unwrap();
         assert!(matches!(refusal, LaunchCheck::Refused(ref why) if why.contains("PLE 1.000")));
+        // nothing is kept beside a PLE plan but the parking slots (none here): it fits to the byte
+        assert!(matches!(
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30), 0, 1 << 30).unwrap(),
+            LaunchCheck::Passed(_)
+        ));
         // every lane is counted
         assert!(matches!(run(2, total1 + per_lane), LaunchCheck::Passed(_)));
         assert!(matches!(run(2, total1 + per_lane - 1), LaunchCheck::Refused(_)));

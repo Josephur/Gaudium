@@ -2892,7 +2892,7 @@ impl Qwen3Engine {
             specdec.as_ref().map_or([0u64; 3], |sd| sd.planned_bytes()),
             specdec.as_ref().map_or(0, |sd| sd.shared_bytes()),
         );
-        let headroom = 512 * 1024 * 1024;
+        let headroom = crate::core::hbm::HBM_HEADROOM_BYTES;
 
         // [prefill] the widest tile whose recipe scratch fits beside the rest of this plan, and
         // that width's full-tile recipes (their workspaces are part of the plan)
@@ -3278,7 +3278,7 @@ impl Qwen3Engine {
                     None => String::new(),
                 },
                 if plan_only {
-                    " (card not opened: free HBM unknown, headroom 0.50 GiB)".to_string()
+                    format!(" (card not opened: free HBM unknown, headroom {:.2} GiB)", gib(headroom))
                 } else {
                     format!(
                         "; card free {:.2} of {:.2} GiB, headroom {:.2}",

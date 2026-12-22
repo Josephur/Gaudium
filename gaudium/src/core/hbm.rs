@@ -18,6 +18,20 @@ pub enum HbmError {
     },
 }
 
+/// HBM a load keeps free beside its memory plan: what the runtime itself allocates on the card
+/// after a load. A load plans against the free HBM it reads once the device is acquired, so the
+/// runtime's share at acquire (its command, program-download and pool windows) is already outside
+/// that figure. Measured on Gaudi 2 (SynapseAI 1.24, Qwen4 with PLE, 2 lanes of 65,536): free HBM
+/// read in-process stayed byte-identical from the end of the load through the first launches of
+/// 14 lazily prepared recipe buckets, two concurrent long prompts (22,252 and 45,585 tokens), an
+/// image, sampled and logprob requests and both lanes' teardown (issue #322). The runtime's source
+/// agrees: compiling a recipe allocates no device memory and a launch downloads its program into
+/// a window reserved at acquire. Every engine's own allocations are in its plan and sealed before
+/// serving. So nothing is kept beyond the plan; every family uses this one value.
+// TODO(rusty-bends-overhaul): a plan that fits `free - HBM_HEADROOM_BYTES` is admitted, and no
+// allocation happens after the seal (the device guard refuses one).
+pub const HBM_HEADROOM_BYTES: u64 = 0;
+
 /// Computes usable HBM bytes (`total - (driver_base + spare)`), saturating safely at 0.
 pub fn usable_hbm_bytes(total: u64, driver_base: u64, spare: u64) -> u64 {
     hbm_usable(total, driver_base, spare)
