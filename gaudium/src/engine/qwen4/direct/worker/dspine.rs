@@ -55,6 +55,12 @@ impl Kind {
             && (pin == u64::MAX || pin == drafted)
             && (1..=drafted + 1).contains(&emitted)
     }
+
+    // TODO(rusty-bends-overhaul): only the last token of the request may come
+    // from an adaptive DFlash2 step without drafts, and no preview precedes it.
+    fn plain_end(self, pin: u64, left: usize, drafted: u64, previewed: bool) -> bool {
+        self == Self::DFlash2 && pin == u64::MAX && left == 1 && drafted == 0 && !previewed
+    }
 }
 
 pub(super) struct Client {
@@ -969,7 +975,10 @@ impl Client {
                     // needs the parent's explicit decision, never a missing
                     // preview, and can commit just one target token.
                     let single = self.seed && chain.as_ref().is_some_and(|ids| ids.len() == 1);
-                    let expected = if tail || single { 0 } else { pin };
+                    let end = pos > 0
+                        && !self.seed
+                        && self.kind.plain_end(pin, limit - pos.min(limit), drafted, preview_width.is_some());
+                    let expected = if tail || single || end { 0 } else { pin };
                     if p.ghost.is_some()
                         && pos > 0
                         && expected != 0
@@ -1366,6 +1375,67 @@ mod tests {
             [(7, vec![10; 5]), (15, vec![10; 2])]
         );
         assert!(state == State::Idle);
+    }
+
+    // One token left: an adaptive DFlash2 owner commits it with a plain target
+    // step, without drafts and without a preview.
+    #[test]
+    fn the_last_token_of_a_dflash_request_may_come_without_drafts() {
+        let run = |drafted: u64, preview: bool, max_new: u64| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut w = Link::new(b)?;
+                assert_eq!(w.code()?, GENERATE);
+                w.recv_ids(MAX_CTX)?;
+                w.recv()?;
+                w.flag()?;
+                w.recv_ids(VOCAB)?;
+                for _ in 0..5 {
+                    w.flag()?; // cache, rows, sampler, previews, taps
+                }
+                assert_eq!((w.recv()?, w.recv()?), (0, u64::MAX));
+                assert_eq!(w.recv()?, 0);
+                w.flag()?;
+                for (k, id) in [(0, 1), (drafted, 2)] {
+                    if preview && id == 2 {
+                        w.tag(PREVIEW)?;
+                        w.ids(&[1, 9])?;
+                    }
+                    w.tag(BLOCK)?;
+                    w.send(k)?;
+                    w.ids(&[id])?;
+                    w.respond(END)?;
+                    w.cancelled()?;
+                }
+                let r = GenReport {
+                    prompt_tokens: 1,
+                    generated_tokens: vec![1, 2],
+                    drafted,
+                    launches: 1,
+                    ..Default::default()
+                };
+                send_report(&mut w, &r, None)
+            });
+            let mut client = seed_client();
+            (client.kind, client.seed, client.widths) = (Kind::DFlash2, false, vec![1, 3, 7]);
+            let p = GenParams {
+                max_new,
+                temperature: 0.,
+                ghost: Some(crate::ghost::GhostTap::new(|_| ())),
+                ..Default::default()
+            };
+            let live = LiveReporter::in_memory("test", "0", "df");
+            let mut link = Link::new(a).unwrap();
+            let r = client.generate(&mut State::Idle, &mut link, &live, &[42], &p, None, &mut |_| ());
+            drop(link);
+            let _ = peer.join().unwrap();
+            r.map(|r| r.generated_tokens)
+        };
+        assert_eq!(run(0, false, 2).unwrap(), [1, 2]);
+        assert_eq!(run(1, true, 2).unwrap(), [1, 2]);
+        assert!(run(0, true, 2).is_err(), "a preview promises its drafts");
+        assert!(run(0, false, 3).is_err(), "an earlier step always drafts");
+        assert!(!Kind::DFlash2.plain_end(7, 1, 0, false) && !Kind::DSpine.plain_end(u64::MAX, 1, 0, false));
     }
 
     fn seed_client() -> Client {
