@@ -5261,6 +5261,31 @@ mod tests {
         assert!([b'c' as i32, b'd' as i32].contains(&k0[3]));
     }
 
+    /// [host picks] A target that pads its JSON with whitespace: the drafts propose the padding,
+    /// the host's picks hold it to the grammar's whitespace bound as the `K = 0` loop does, and
+    /// both streams end the document.
+    #[test]
+    fn host_picks_hold_whitespace_padding_to_the_k0_bound() {
+        let mut want = vec![b' ' as i32; 48];
+        want[0] = b'{' as i32;
+        want[1] = b'\n' as i32;
+        let schema = r#"{"type":"object","properties":{"a":{"type":"integer","maximum":9}},"required":["a"]}"#;
+        let params = hp_params(schema, 0.0);
+        let k0 = hp_k0(&params, &want, 0, 48);
+        assert_eq!(*k0.last().unwrap(), HP_END, "{k0:?}");
+        // one container open: a newline and 2 * WS_INDENT bytes of indentation, no more
+        let pad = 2 * crate::grammar::WS_INDENT as usize;
+        assert!(k0[2..2 + pad].iter().all(|&t| t == b' ' as i32), "{k0:?}");
+        assert_ne!(k0[2 + pad], b' ' as i32, "{k0:?}");
+        // and every later run is one space at most
+        assert!(!k0[2 + pad..].windows(2).any(|w| w == [b' ' as i32; 2]), "{k0:?}");
+        for k in [1, 3, 7] {
+            let (spec, _, fixed) = hp_spec(&params, &want, 0, 48, k);
+            assert_eq!(spec, k0, "k={k}");
+            assert!(fixed > 0, "k={k}");
+        }
+    }
+
     /// [host picks] A grammar that ends inside a step: the end token is the step's last token,
     /// no row after it is read even when the drafts go on (or are end tokens too), and the
     /// budget limits the rows read as the `K = 0` loop's would.

@@ -38,6 +38,9 @@ A valid reply is `{"at":"2024-02-29T12:34:56Z","result":[0.8,"clear"]}`.
 
 ## What the grammar generates
 
+- Whitespace between JSON tokens is one space or tab, or one newline with at
+  most 4 indentation bytes per open object or array plus 4 (see
+  [server.md](server.md#3-chat-completions)). Strings keep their whitespace.
 - `minimum` and `maximum` are inclusive. `exclusiveMinimum` and
   `exclusiveMaximum` take a number, or `true` beside `minimum` / `maximum` in
   the draft-4 form. Bounded numbers use plain decimal notation with up to 18
