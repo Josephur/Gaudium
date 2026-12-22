@@ -660,6 +660,8 @@ a { color: var(--link); }
 .setup-check small { margin-left:auto; text-align:right; }
 .setup-load { border-top:1px solid var(--line); padding-top:14px; justify-content:space-between; flex-wrap:wrap; overflow-wrap:anywhere; }
 .setup-load small { margin-top:4px; }
+.setup-wait { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.setup-wait .btn { flex:none; }
 .engine-details summary { cursor:pointer; color:var(--fg2); font-size:var(--t-m); }
 .engine-details[open] summary { margin-bottom:12px; }
 .dialog:has(.setup) .dlg-body { grid-template-columns:minmax(0,1fr); }

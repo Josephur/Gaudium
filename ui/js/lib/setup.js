@@ -30,3 +30,16 @@ export function features(row, disabled = 0, spareNic = 0) {
   return FEATURES.map(([bit, label]) => ({ bit, label, available: !!(row.taps & bit),
     on: !!(row.taps & bit & ~disabled), spareNic: !!(spareNic & bit) }));
 }
+
+// Runs `attempt` again while the server answers 409 (a request or a switch holds the engine).
+// `stopped` ends the wait with the server's own message; every other error passes through.
+export async function whenFree(attempt, { waiting, stopped, pause = ms => new Promise(r => setTimeout(r, ms)) }) {
+  for (;;) {
+    try { return await attempt(); } catch (e) {
+      if (e.status !== 409 || stopped()) throw e;
+      waiting(true);
+      await pause(1500);
+      if (stopped()) throw e;
+    }
+  }
+}

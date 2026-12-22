@@ -1,7 +1,7 @@
 import { html } from './h.js';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { engineAction, getEngine, getDFusion, setDFusion, manage } from '../lib/api.js';
-import { choose, features, profiles } from '../lib/setup.js';
+import { choose, features, profiles, whenFree } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
 const unique = values => [...new Set(values)];
@@ -65,6 +65,9 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const [masks, setMasks] = useState({});
   const [edit, setEdit] = useState(null);
   const [pending, setPending] = useState('');
+  const [waiting, setWaiting] = useState(false);
+  const stop = useRef(false);
+  useEffect(() => () => { stop.current = true; }, []);
   const [adding, add] = useState(null);
   const [folders, setFolders] = useState(null);
   const access = !!folders;
@@ -153,7 +156,10 @@ export function ModelSetup({ engine, guard, onEngine }) {
         add(null); select(target); reload();
       }
       setPending('Loading ' + target + '…');
-      const result = await engineAction('load', target, registration ? 0 : disabled);
+      stop.current = false;
+      const result = await whenFree(() => engineAction('load', target, registration ? 0 : disabled),
+        { waiting:setWaiting, stopped:() => stop.current });
+      setWaiting(false);
       if (result.status) onEngine(result.status);
       if (!registration && changeMode) {
         const status = await getDFusion();
@@ -162,9 +168,11 @@ export function ModelSetup({ engine, guard, onEngine }) {
       }
       stage({}); setMasks({}); select(target); reload();
     } catch (e) { setError(e.message); }
-    finally { setPending(''); }
+    finally { setPending(''); setWaiting(false); }
   };
-  const notices = html`${error && html`<small role="alert">${error}</small>`}${pending && html`<strong role="status">${pending}</strong>`}`;
+  const notices = html`${error && html`<small role="alert">${error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
+    ${waiting && html`<div class="setup-wait"><strong role="status">Another request is using the engine. Your settings load as soon as it finishes.</strong>
+      <button class="btn" onClick=${() => { stop.current = true; }}>Stop waiting</button></div>`}`;
   if (adding) return html`<section class="setup">${notices}<${Registration} initial=${adding} folders=${folders || []}
     pending=${pending} cancel=${() => { add(null); setError(''); }} apply=${load} /></section>`;
   const pick = (key, value) => {
@@ -273,6 +281,6 @@ export function ModelSetup({ engine, guard, onEngine }) {
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
         row.quant + ' · ' + (row.draft === 'None' ? 'No drafter' : row.draft) + ' · DFusion off'}</small></div>
       <button class="btn primary" disabled=${!!edit || !!busy || !engine.available || needHead || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
-        onClick=${() => load()}>${busy ? changing ? 'Applying…' : 'Loading…' : changeHead ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
+        onClick=${() => load()}>${busy ? waiting ? 'Waiting…' : changing ? 'Applying…' : 'Loading…' : changeHead ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
   </section>`;
 }
