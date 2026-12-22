@@ -1169,7 +1169,7 @@ fn print_usage() {
          \x20                       eight after every program (token-identical).\n\
          \x20 GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup\n\
          \x20                       in Direct speculative decoding. Default 5 (minimum suffix\n\
-         \x20                       match length; 2..=32 = custom minimum; token-identical).\n\
+         \x20                       match length; 4..=32 = custom minimum; token-identical).\n\
          \x20 GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention\n\
          \x20                       program of a 512-row prompt tile to FP8 again. Default on: a\n\
          \x20                       4 GiB FP8 copy of the attention V caches is kept, and each tile\n\

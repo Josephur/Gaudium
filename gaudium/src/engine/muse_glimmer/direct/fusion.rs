@@ -331,6 +331,8 @@ pub(super) trait Target {
     fn absorb(&mut self) -> Result<()>;
     /// One `T = 1` step. Return the target pick after `token` at `pos`.
     fn step(&mut self, token: u32, pos: u32) -> Result<u32>;
+    /// Positions the target's KV holds. Every launch stays below it.
+    fn context(&self) -> u32;
     /// The step hook: of the `width`-row pass at `pos`, the first `rows`
     /// rows are final (their inputs are the anchor and emitted tokens).
     fn committed(&mut self, _pos: u32, _width: u32, _rows: usize) -> Result<()> {
@@ -433,12 +435,14 @@ pub(super) fn decode(
     if plan.max_new == 0 {
         return Ok(out);
     }
-    // TODO(rusty-bends-overhaul): prompt_len + max_new <= MAX_CTX keeps every committed
-    // position inside the allocated KV; a block is launched only when its 16 rows fit.
-    if plan.prompt_len == 0 || plan.prompt_len + plan.max_new > MAX_CTX as usize {
-        return Err(Fail::Host(
-            "block verification exceeds the 1048576 context".into(),
-        ));
+    // TODO(rusty-bends-overhaul): prompt_len + max_new <= target.context() keeps every
+    // committed position inside the allocated KV; a block is launched only when its 16
+    // rows fit below target.context(), else the tail falls back to T = 1 steps.
+    let limit = target.context().min(MAX_CTX);
+    if plan.prompt_len == 0 || plan.prompt_len + plan.max_new > limit as usize {
+        return Err(Fail::Host(format!(
+            "block verification exceeds the {limit} context"
+        )));
     }
     if plan.first as usize >= VOCAB {
         return Err(Fail::Device(
@@ -482,11 +486,11 @@ pub(super) fn decode(
         }
         let anchor = *out.generated.last().expect("an emitted anchor") as u32;
         let pos = (plan.prompt_len + out.generated.len() - 1) as u32;
-        if pos >= MAX_CTX {
+        if pos >= limit {
             break;
         }
         let t0 = Instant::now();
-        let room = pos + ROWS <= MAX_CTX;
+        let room = pos + ROWS <= limit;
         let seed = if room && plan.source == Source::Seed {
             let answer = fusion.call(Call::SeedChain).map_err(Fail::Host)?;
             if let Some(t) = &twin {
@@ -673,6 +677,8 @@ mod tests {
         absorbs: usize,
         draft_noise: u32,
         poison_at: Option<u64>,
+        /// Positions the toy KV holds (`Target::context`).
+        limit: u32,
     }
 
     fn next(prev: u32, cur: u32, pos: u32) -> u32 {
@@ -694,12 +700,13 @@ mod tests {
                 absorbs: 0,
                 draft_noise: 3,
                 poison_at: None,
+                limit: MAX_CTX,
             }
         }
         fn write(&mut self, pos: u32, tok: u32) -> u32 {
             let p = pos as usize;
             assert!(p <= self.kv.len(), "a row was fed past a gap at {p}");
-            assert!(p < MAX_CTX as usize);
+            assert!(p < self.limit as usize);
             if p == self.kv.len() {
                 self.kv.push(tok);
             } else {
@@ -741,7 +748,7 @@ mod tests {
             Ok(path)
         }
         fn verify(&mut self, block: &[u32; BLOCK], pos: u32) -> Result<[u32; BLOCK]> {
-            assert!(pos + ROWS <= MAX_CTX, "block past the context");
+            assert!(pos + ROWS <= self.limit, "block past the context");
             assert!(block.iter().all(|&t| (t as usize) < VOCAB));
             self.verifies.push((pos, *block));
             let mut out = [0u32; BLOCK];
@@ -760,6 +767,9 @@ mod tests {
         fn step(&mut self, token: u32, pos: u32) -> Result<u32> {
             self.steps += 1;
             Ok(self.write(pos, token))
+        }
+        fn context(&self) -> u32 {
+            self.limit
         }
     }
 
@@ -1295,11 +1305,19 @@ mod tests {
 
     #[test]
     fn the_last_rows_of_the_context_fall_back_to_single_steps() {
+        // A KV sized below MAX_CTX (from --max-ctx) and the full 1M both bound blocks.
+        for limit in [262_144u32, MAX_CTX] {
+            last_rows_fall_back_at(limit);
+        }
+    }
+
+    fn last_rows_fall_back_at(limit: u32) {
         // 20 positions before the limit: one block fits, the rest are T=1 steps.
-        let start = MAX_CTX as usize - 20;
+        let start = limit as usize - 20;
         let tail = [91u32, 92];
         let mut toy = Toy {
             kv: vec![5; start],
+            limit,
             ..Toy::new(&[])
         };
         toy.kv[start - 1] = tail[0];
@@ -1307,6 +1325,7 @@ mod tests {
         let reference = {
             let mut t = Toy {
                 kv: toy.kv.clone(),
+                limit,
                 ..Toy::new(&[])
             };
             let mut tok = first;
@@ -1323,6 +1342,7 @@ mod tests {
             let mut run_toy = Toy {
                 kv: toy.kv.clone(),
                 draft_noise: 2,
+                limit,
                 ..Toy::new(&[])
             };
             let plan = Plan {
@@ -1354,7 +1374,7 @@ mod tests {
             let mut on_token = |t: i32| seen.borrow_mut().push(t);
             let out = decode(&mut run_toy, &mut flat, &plan, &live(), 1.0, &mut on_token).unwrap();
             assert_eq!(out.generated, reference[..19]);
-            assert!(run_toy.verifies.iter().all(|(p, _)| p + ROWS <= MAX_CTX));
+            assert!(run_toy.verifies.iter().all(|(p, _)| p + ROWS <= limit));
             assert!(run_toy.steps > 0, "{source:?}");
             assert_eq!(out.launches, out.blocks + run_toy.steps as u64);
             assert_eq!(out.drafted, out.blocks * WIDTH);

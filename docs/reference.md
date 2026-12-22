@@ -1164,7 +1164,7 @@ Qwen prefill environment variables:
                         eight after every program (token-identical).
   GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup
                         in Direct speculative decoding. Default 5 (minimum suffix
-                        match length; 2..=32 = custom minimum; token-identical).
+                        match length; 4..=32 = custom minimum; token-identical).
   GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention
                         program of a 512-row prompt tile to FP8 again. Default on: a
                         4 GiB FP8 copy of the attention V caches is kept, and each tile

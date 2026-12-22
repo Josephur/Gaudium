@@ -1400,7 +1400,7 @@ impl super::fusion::Target for BlockTarget<'_> {
     }
 
     fn verify(&mut self, block: &[u32; ROWS as usize], pos: u32) -> Result<[u32; ROWS as usize]> {
-        // TODO(rusty-bends-overhaul): the 16 rows land at pos..pos+16 <= MAX_CTX and
+        // TODO(rusty-bends-overhaul): the 16 rows land at pos..pos+16 <= max_kv and
         // every token indexes inside the embedding table.
         let max_kv = self.resident.layout.max_kv_tokens();
         if pos > max_kv - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
@@ -1440,6 +1440,10 @@ impl super::fusion::Target for BlockTarget<'_> {
         }
         self.resident.step_token(token, pos, true)?;
         self.resident.pick_logits(self.pick, pos)
+    }
+
+    fn context(&self) -> u32 {
+        self.resident.layout.max_kv_tokens()
     }
 
     fn committed(&mut self, pos: u32, width: u32, rows: usize) -> Result<()> {
