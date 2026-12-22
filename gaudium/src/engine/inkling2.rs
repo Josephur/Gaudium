@@ -2199,6 +2199,41 @@ fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
 // Live Gaudi 2 Inkling 2 engine
 // ============================================================================
 
+/// The prompt tiles of a prefill of `rows` rows in tiles of at most `tile` rows (the loop of
+/// [`ik_tile_take`]: every tile but the last takes `tile` rows).
+// TODO(rusty-bends-overhaul): the count equals the iterations of the `ik_tile_take` ladder over
+// `rows`, and is zero exactly when `rows` is.
+pub(super) fn ik_prefill_tiles(rows: u64, tile: u64) -> u64 {
+    if tile == 0 {
+        return 0;
+    }
+    rows.div_ceil(tile)
+}
+
+/// A prompt's prefill between two tiles (lanes run it slice by slice): the rows done, the tiles
+/// left, and what the readout after the last tile needs.
+pub(super) struct IkPrefill {
+    pos: usize,
+    tiles_left: u64,
+    last_tile: u64,
+    last_valid: u64,
+    recipe_ms: f64,
+    /// The first tile ran (and the vision tower before it).
+    begun: bool,
+}
+
+impl IkPrefill {
+    /// Tiles not run yet.
+    pub(super) fn tiles_left(&self) -> u64 {
+        self.tiles_left
+    }
+
+    /// First-use recipe compile time inside the tiles and readout run so far, in ms.
+    pub(super) fn recipe_ms(&self) -> f64 {
+        self.recipe_ms
+    }
+}
+
 /// Live Intel Gaudi 2 execution engine for Inkling 2 decoders (BF16 weights, `K = 0`).
 ///
 /// Field declaration order ensures all `CompiledRecipe`s and `PinnedBuf`s are dropped
@@ -5358,114 +5393,152 @@ impl Inkling2Engine {
         params: &GenParams,
         is_cancelled: &impl Fn() -> bool,
     ) -> Result<Option<(i32, f64)>, String> {
-        let n_apps = self.dims.n_apps;
-        let hid = self.dims.hid;
-        let kinds = self.dims.kinds();
-        // reuse: the rows before `start` are taken over from the card
-        let mut pos = start;
-        let mut last_tile = 0u64;
-        let mut last_valid = 0u64;
-        let mut recipe_ms = 0.0f64;
-        // vision: the tower runs first, its features land in the feature buffer
-        self.ikv_run_tower()?;
-        // step taps: the rows taken over hold this prompt's keys
-        if start > 0 {
-            insight_rt::prefill_rows(self, start as u64);
-        }
-        while pos < prompt_ids.len() {
+        let mut st = self.prefill_begin(prompt_ids.len(), start);
+        while st.tiles_left() > 0 {
             if is_cancelled() {
                 return Ok(None);
             }
-            // `tv` prompt rows run as a tile of `t` rows (a ladder of sizes: the rows past the prompt
-            // are computed, written past the cursor and never read; the next pass writes them again)
-            let tv = ik_tile_take((prompt_ids.len() - pos) as u64, self.prefill_tile);
-            let t = ik_tile_rows(tv, self.prefill_tile, self.max_ctx.saturating_sub(pos as u64));
-            let end_pos = pos as u64 + t;
-            let nch = step_bucket(end_pos.div_ceil(IK_CHUNK), self.max_chunks);
-            self.reuse.will_write(end_pos);
-            last_tile = t;
-            last_valid = tv;
-
-            let t_rec = Instant::now();
-            self.ensure_embed(t)?;
-            for &kind in &kinds {
-                self.ensure_app(kind, t, nch)?;
-            }
-            recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
-
-            let tile_bytes = (t as usize) * 4;
-            self.stage_io.as_mut_slice()[..tile_bytes].fill(0);
-            for (k, &id) in prompt_ids[pos..pos + tv as usize].iter().enumerate() {
-                self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
-            }
-            self.dev
-                .copy_h2d_pinned_sync(&self.stage_io, tile_bytes, self.pf_ids)
-                .map_err(|e| format!("upload prefill ids: {e}"))?;
-            self.write_i32_scalar(self.pf_cursor, pos as i32)?;
-
-            // embedding of the tile's rows into the buffer of source 0 (vision: image rows take
-            // their features)
-            if !self.ikv_embed_tile(prompt_ids, pos, t)? {
-                let mut pool = self.pf_scratch.clone();
-                for name in ["embed", "w_embed"] {
-                    pool.insert(name.to_string(), self.weights_addr[name]);
-                }
-                pool.insert("ids".into(), self.pf_ids);
-                pool.insert("x0".into(), self.src_buf(0));
-                let r = &self.embed_recipes[&t];
-                let bind = select_exact_bindings(r, &pool)?;
-                r.launch_checked(&self.dev, &bind)
-                    .map_err(|e| format!("launch embed T={t}: {e}"))?;
-            }
-            for a in 0..n_apps {
-                self.launch_prefill_app(a, t, nch)?;
-                if self.cal.is_some() {
-                    self.sync_compute("fp8 calibrate")?;
-                    let app = &self.dims.apps[a];
-                    let cal = self.cal.as_mut().expect("checked");
-                    fp8::calibrate_ik_app(
-                        cal,
-                        &self.dev,
-                        &self.dims,
-                        &self.pf_scratch,
-                        a,
-                        app.sliding,
-                        app.msgs,
-                        tv,
-                    )?;
-                }
-            }
-            if self.mtp.is_some() {
-                // the drafter's context of the tile's rows, while its taps are in the tile's buffers
-                let t_rec = Instant::now();
-                self.ensure_final(t)?;
-                recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
-                self.launch_final_mix(t)?;
-                recipe_ms += self.mtp_ctx(t, false)?;
-            }
-            self.sync_compute("prefill tile")?;
-            if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
-                self.mtp_calibrate_ctx(tv)?;
-            }
-            pos += tv as usize;
-            self.reuse.rows_in(pos);
-            // step taps: the tile's key rows are in (synchronised above)
-            insight_rt::prefill_rows(self, pos as u64);
-            // readout: the tile's launches (the last one also carries the prompt's readout)
-            let (d, lmax, g) = (&self.dims, self.max_ctx, self.mtp.as_ref().map(|m| &m.g));
-            let last = pos >= prompt_ids.len();
-            self.live.prefill_tile(
-                pos as u64,
-                readout::prefill_tile_launches(d, g.is_some(), last),
-                readout::tile_key(t, nch, g.is_some(), last),
-                || readout::prefill_tile(d, lmax, t, nch, g, last),
-            );
+            self.prefill_run_tile(&mut st, prompt_ids)?;
         }
+        let first_tok = self.prefill_readout(&mut st, prompt_ids, params)?;
+        Ok(Some((first_tok, st.recipe_ms)))
+    }
 
-        // final mix and norm over the last tile, then the readout of its last row
+    /// Starts the prefill of a prompt of `prompt_len` rows whose rows before `start` are taken
+    /// over (prefix reuse). Nothing is launched.
+    pub(super) fn prefill_begin(&self, prompt_len: usize, start: usize) -> IkPrefill {
+        IkPrefill {
+            pos: start,
+            tiles_left: ik_prefill_tiles(prompt_len.saturating_sub(start) as u64, self.prefill_tile),
+            last_tile: 0,
+            last_valid: 0,
+            recipe_ms: 0.0,
+            begun: false,
+        }
+    }
+
+    /// One prompt tile of `st` (the first also runs the vision tower), synchronised: only the
+    /// active lane's caches carry anything to the next tile.
+    pub(super) fn prefill_run_tile(&mut self, st: &mut IkPrefill, prompt_ids: &[i32]) -> Result<(), String> {
+        if st.tiles_left == 0 {
+            return Err("internal: inkling2 prefill tile past the prompt".into());
+        }
+        let n_apps = self.dims.n_apps;
+        if !st.begun {
+            st.begun = true;
+            // vision: the tower runs first, its features land in the feature buffer
+            self.ikv_run_tower()?;
+            // step taps: the rows taken over hold this prompt's keys
+            if st.pos > 0 {
+                insight_rt::prefill_rows(self, st.pos as u64);
+            }
+        }
+        let pos = st.pos;
+        // `tv` prompt rows run as a tile of `t` rows (a ladder of sizes: the rows past the prompt
+        // are computed, written past the cursor and never read; the next pass writes them again)
+        let tv = ik_tile_take((prompt_ids.len() - pos) as u64, self.prefill_tile);
+        let t = ik_tile_rows(tv, self.prefill_tile, self.max_ctx.saturating_sub(pos as u64));
+        let end_pos = pos as u64 + t;
+        let nch = step_bucket(end_pos.div_ceil(IK_CHUNK), self.max_chunks);
+        self.reuse.will_write(end_pos);
+        st.last_tile = t;
+        st.last_valid = tv;
+
+        let t_rec = Instant::now();
+        self.ensure_embed(t)?;
+        for kind in self.dims.kinds() {
+            self.ensure_app(kind, t, nch)?;
+        }
+        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+
+        let tile_bytes = (t as usize) * 4;
+        self.stage_io.as_mut_slice()[..tile_bytes].fill(0);
+        for (k, &id) in prompt_ids[pos..pos + tv as usize].iter().enumerate() {
+            self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.dev
+            .copy_h2d_pinned_sync(&self.stage_io, tile_bytes, self.pf_ids)
+            .map_err(|e| format!("upload prefill ids: {e}"))?;
+        self.write_i32_scalar(self.pf_cursor, pos as i32)?;
+
+        // embedding of the tile's rows into the buffer of source 0 (vision: image rows take
+        // their features)
+        if !self.ikv_embed_tile(prompt_ids, pos, t)? {
+            let mut pool = self.pf_scratch.clone();
+            for name in ["embed", "w_embed"] {
+                pool.insert(name.to_string(), self.weights_addr[name]);
+            }
+            pool.insert("ids".into(), self.pf_ids);
+            pool.insert("x0".into(), self.src_buf(0));
+            let r = &self.embed_recipes[&t];
+            let bind = select_exact_bindings(r, &pool)?;
+            r.launch_checked(&self.dev, &bind)
+                .map_err(|e| format!("launch embed T={t}: {e}"))?;
+        }
+        for a in 0..n_apps {
+            self.launch_prefill_app(a, t, nch)?;
+            if self.cal.is_some() {
+                self.sync_compute("fp8 calibrate")?;
+                let app = &self.dims.apps[a];
+                let cal = self.cal.as_mut().expect("checked");
+                fp8::calibrate_ik_app(
+                    cal,
+                    &self.dev,
+                    &self.dims,
+                    &self.pf_scratch,
+                    a,
+                    app.sliding,
+                    app.msgs,
+                    tv,
+                )?;
+            }
+        }
+        if self.mtp.is_some() {
+            // the drafter's context of the tile's rows, while its taps are in the tile's buffers
+            let t_rec = Instant::now();
+            self.ensure_final(t)?;
+            st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+            self.launch_final_mix(t)?;
+            st.recipe_ms += self.mtp_ctx(t, false)?;
+        }
+        self.sync_compute("prefill tile")?;
+        if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
+            self.mtp_calibrate_ctx(tv)?;
+        }
+        st.pos += tv as usize;
+        st.tiles_left -= 1;
+        self.reuse.rows_in(st.pos);
+        // step taps: the tile's key rows are in (synchronised above)
+        insight_rt::prefill_rows(self, st.pos as u64);
+        // readout: the tile's launches (the last one also carries the prompt's readout)
+        let (d, lmax, g) = (&self.dims, self.max_ctx, self.mtp.as_ref().map(|m| &m.g));
+        let last = st.tiles_left == 0;
+        self.live.prefill_tile(
+            st.pos as u64,
+            readout::prefill_tile_launches(d, g.is_some(), last),
+            readout::tile_key(t, nch, g.is_some(), last),
+            || readout::prefill_tile(d, lmax, t, nch, g, last),
+        );
+        Ok(())
+    }
+
+    /// After the prompt's last tile, in the same slice (the final mix reads that tile's buffers):
+    /// the final mix and norm over the last tile, then the readout of its last row. Returns the
+    /// first generated token.
+    pub(super) fn prefill_readout(
+        &mut self,
+        st: &mut IkPrefill,
+        prompt_ids: &[i32],
+        params: &GenParams,
+    ) -> Result<i32, String> {
+        if st.tiles_left > 0 || st.last_tile == 0 {
+            return Err("internal: inkling2 prefill readout before the prompt's last tile".into());
+        }
+        let hid = self.dims.hid;
+        let (last_tile, last_valid) = (st.last_tile, st.last_valid);
         let t_rec = Instant::now();
         self.ensure_final(last_tile)?;
-        recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
         if self.mtp.is_some() {
             // the last tile's final mix ran with the drafter's context; the next block's
             // recurrent context is the prompt's last row
@@ -5475,7 +5548,7 @@ impl Inkling2Engine {
         }
         let sampled_card = params.temperature > 0.0 && self.samp_ready;
         if sampled_card {
-            recipe_ms += self.ensure_head_samp()?;
+            st.recipe_ms += self.ensure_head_samp()?;
         }
         {
             let mut pool = self.pf_scratch.clone();
@@ -5497,16 +5570,15 @@ impl Inkling2Engine {
             }
         }
         self.sync_compute("prefill readout")?;
-        let first_tok = if params.temperature > 0.0 && !sampled_card {
+        if params.temperature > 0.0 && !sampled_card {
             self.sample_from_logits(
                 self.pf_scratch["logits"],
                 params,
                 (prompt_ids.len() - 1) as u32,
-            )?
+            )
         } else {
-            self.read_i32_scalar(self.pf_scratch["tokens"])?
-        };
-        Ok(Some((first_tok, recipe_ms)))
+            self.read_i32_scalar(self.pf_scratch["tokens"])
+        }
     }
 
     /// Launches the final mix and norm over the prefill tile of `t` rows into `pf_hfin` (the
@@ -5925,6 +5997,20 @@ fn softcap_nll_and_logits(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_prefill_tile_count_is_the_tile_ladders_length() {
+        for tile in [1u64, 7, 64, 4096] {
+            for rows in [0u64, 1, 6, 7, 8, 63, 64, 65, 4096, 100_000] {
+                let (mut left, mut n) = (rows, 0u64);
+                while left > 0 {
+                    left -= ik_tile_take(left, tile);
+                    n += 1;
+                }
+                assert_eq!(ik_prefill_tiles(rows, tile), n, "rows {rows} tile {tile}");
+            }
+        }
+        assert_eq!(ik_prefill_tiles(10, 0), 0);
+    }
 
     #[test]
     fn prompt_free_build_covers_the_padded_inkling_tail_widths() {

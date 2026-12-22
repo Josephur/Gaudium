@@ -108,6 +108,14 @@ sampler's chosen token. If a mask leaves no valid continuation, the request ends
 with an error and its lane is released. The batched K = 0 recipe reserves one BF16
 vocabulary row per slot and copies only requested rows back to the host.
 
+**Prompts beside decoding lanes.** With `--parallel`, a request joins a free lane without
+running its prompt. The lanes then share the card turn by turn: one prefill slice of one lane,
+or one step of every decoding lane. After a slice the decoding lanes are owed a share of its
+time (at most 4 s) before the next slice. On Qwen4-MoE, Inkling 2 and Gemma 4 a slice is one
+prompt tile, so a decoding lane keeps producing tokens while a long prompt is read in; on Qwen3 /
+Qwen3.5 / Qwen3.8 a slice is a whole prompt. A request with images or audio holds the card alone
+until its prompt is in.
+
 **Audio.** Check `modalities.audio` in `/props` before sending a clip. The
 [Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
 12B with the image path loaded. The Web UI sends 16 kHz mono 16-bit WAV. Set

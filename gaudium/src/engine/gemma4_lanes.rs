@@ -4,6 +4,8 @@
 //!
 //! This is a child module of `engine::gemma4` (declared there with `#[path]`), so it shares
 //! `Gemma4Engine`'s graph builders and device state without widening public visibility.
+//! Prompts are prefilled slice by slice through the shared driver (`engine::lane_slices`), so
+//! decoding lanes keep stepping while another lane's prompt is in.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +24,7 @@ use crate::sampler::{DevSampleParams, SampleParams};
 use crate::synapse::device::DeviceEvent;
 use crate::verified::g4v_add_part;
 use crate::engine::graph_shared;
+use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 
 const IO_SCALAR: u64 = 256;
 const LAUNCH_CACHE: usize = 64;
@@ -1080,7 +1083,7 @@ pub(super) fn activate(eng: &mut Gemma4Engine, lane: usize) {
     eng.lanes = Some(rt);
 }
 
-struct Run {
+pub(crate) struct Run {
     id: u64,
     params: GenParams,
     cancel: Arc<AtomicBool>,
@@ -1138,9 +1141,13 @@ fn report_steps(runs: &mut [Option<Run>]) {
     }
 }
 
-fn view(rt: &G4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
+fn view(rt: &G4LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
     graph_shared::lane_views(&rt.table, rt.n, |i| {
-        runs[i].as_ref().map(|r| graph_shared::LaneJobView {
+        // (a lane whose prompt is being prefilled holds its run in `pre`)
+        let r = runs[i]
+            .as_ref()
+            .or_else(|| pre.get(i).and_then(Option::as_ref).map(|p| &p.run));
+        r.map(|r| graph_shared::LaneJobView {
             id: r.id,
             prompt_tokens: r.prompt_len,
             generated: r.generated.len() as u64,
@@ -1149,8 +1156,8 @@ fn view(rt: &G4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
     })
 }
 
-fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>], pre: &[Option<Prefilling>]) {
+    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
     eng.live.lane_view(&v);
     feed.lanes(&v);
 }
@@ -1185,7 +1192,20 @@ fn dev_sample_params(params: &GenParams, vocab: u64) -> DevSampleParams {
     .to_dev(vocab)
 }
 
-fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
+/// A lane's request while its prompt is prefilled, tile by tile (the lane is in its prefill
+/// state): its run as `begin_lane` set it up, its media, and where the prefill stands.
+pub(crate) struct Prefilling {
+    run: Run,
+    prompt: Vec<i32>,
+    /// The request's images and audio clips (an exclusive request), encoded in its first slice.
+    media: Vec<(MediaItem, u64)>,
+    st: G4Prefill,
+}
+
+/// Admits `job` into the free lane `lane`: checks it, writes its sampler parameters and begins
+/// its taps and steering. No prompt tile runs yet. `Ok(None)`: the request already ended (its
+/// `Done` is sent).
+fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Option<Prefilling>, String> {
     let has_images = job.images.as_ref().is_some_and(|v| !v.is_empty());
     let has_media = has_images || job.audio.as_ref().is_some_and(|v| !v.is_empty());
     let LaneJob {
@@ -1339,7 +1359,6 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         out(done_event(Err(e), eng, false));
         return Ok(None);
     }
-    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     let media = match eng.begin_media(&prompt) {
         Ok(m) => m,
         Err(e) => {
@@ -1351,16 +1370,13 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             return Ok(None);
         }
     };
-    let pre = eng.prefill_only(&prompt, &media, &params, &is_cancelled);
+    // (each prefill slice gives the engine the lane's breaker again)
     eng.breaker = None;
-    if let Some(v) = eng.vision.as_mut() {
-        v.req = None;
-    }
-
-    let mut run = Run {
+    let st = eng.prefill_begin(Instant::now());
+    let run = Run {
         id,
         params,
-        cancel: Arc::clone(&cancel),
+        cancel,
         out,
         has_images,
         prompt_len: prompt.len() as u64,
@@ -1382,28 +1398,74 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         lane_steps: crate::engine::LaneSteps::default(),
         breaker,
     };
+    Ok(Some(Prefilling {
+        run,
+        prompt,
+        media,
+        st,
+    }))
+}
 
-    match pre {
-        Err(e) => {
-            let _ = eng.dev.sync_all();
-            fail_start(eng, lane, run.breaker.as_deref(), &e);
-            if live_alone(eng) {
-                eng.live.end_request();
+/// Lane `lane`'s next prefill slice: one tile (a request with media: its media and its whole
+/// prompt), and after the prompt's last tile the readout of its last row. A request cancelled
+/// since the slice before runs no tile. Each tile is synchronised: nothing is in flight after a
+/// slice; a failed one drains the streams.
+fn prefill_slice(eng: &mut Gemma4Engine, lane: usize, p: &mut Prefilling) -> Result<Slice<G4PrefillOut>, String> {
+    activate(eng, lane);
+    let is_cancelled =
+        || p.run.cancel.load(Ordering::Relaxed) || p.run.breaker.as_ref().is_some_and(|b| b.ended());
+    let cancelled = || G4PrefillOut::Cancelled {
+        ttft_ms: p.st.t_prefill.elapsed().as_secs_f64() * 1000.0,
+    };
+    if is_cancelled() {
+        return Ok(Slice::Ready(cancelled()));
+    }
+    eng.live.select_prefill_lane(lane);
+    // (the engine's breaker during the prefill: the host's read of its first logits row)
+    eng.breaker = p.run.breaker.clone();
+    let res = (|| {
+        if !p.media.is_empty() {
+            let media = std::mem::take(&mut p.media);
+            if !eng.prefill_media(&mut p.st, &p.prompt, &media, &is_cancelled)? {
+                return Ok(Slice::Ready(G4PrefillOut::Cancelled {
+                    ttft_ms: p.st.t_prefill.elapsed().as_secs_f64() * 1000.0,
+                }));
             }
-            (run.out)(done_event(Err(e), eng, false));
-            Ok(None)
+        } else if p.st.tiles_left(p.prompt.len()) > 0 {
+            eng.prefill_run_tile(&mut p.st, &p.prompt)?;
         }
-        Ok(G4PrefillOut::Cancelled { ttft_ms }) => {
+        if p.st.tiles_left(p.prompt.len()) > 0 {
+            return Ok(Slice::More);
+        }
+        eng.prefill_readout(&mut p.st, &p.prompt, &p.run.params).map(Slice::Ready)
+    })();
+    eng.breaker = None;
+    if res.is_err() {
+        let _ = eng.dev.sync_all();
+    }
+    res
+}
+
+/// After lane `lane`'s last prefill slice: its first token and, for a speculative lane, its
+/// first block staged. `Ok(None)`: the request already ended (its `Done` is sent).
+fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4PrefillOut) -> Result<Option<Run>, String> {
+    activate(eng, lane);
+    if let Some(v) = eng.vision.as_mut() {
+        v.req = None;
+    }
+    let mut run = p.run;
+    match out {
+        G4PrefillOut::Cancelled { ttft_ms } => {
             run.stopped_by_cancel = true;
             run.ttft_ms = ttft_ms;
             Ok(Some(run))
         }
-        Ok(G4PrefillOut::Done {
+        G4PrefillOut::Done {
             first_tok,
             h_addr,
             ttft_ms,
             prefill_tok_s,
-        }) => {
+        } => {
             run.ttft_ms = ttft_ms;
             run.prefill_tok_s = prefill_tok_s;
             run.t_decode = Some(Instant::now());
@@ -1441,6 +1503,60 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             }
             Ok(Some(run))
         }
+    }
+}
+
+impl SlicedLanes for Gemma4Engine {
+    type Pre = Prefilling;
+    type Ready = G4PrefillOut;
+    type Run = Run;
+
+    fn lane_table(&self) -> &LaneTable {
+        &self.lanes.as_ref().expect("lanes").table
+    }
+
+    fn lane_table_mut(&mut self) -> &mut LaneTable {
+        &mut self.lanes.as_mut().expect("lanes").table
+    }
+
+    fn tiles_left(p: &Prefilling) -> u64 {
+        // (the media path runs a whole prompt in one slice)
+        if !p.media.is_empty() {
+            return 1;
+        }
+        p.st.tiles_left(p.prompt.len())
+    }
+
+    fn prefill_slice(&mut self, lane: usize, p: &mut Prefilling) -> Result<Slice<G4PrefillOut>, String> {
+        prefill_slice(self, lane, p)
+    }
+
+    fn finish_prefill(&mut self, lane: usize, p: Prefilling, out: G4PrefillOut) -> Result<Option<Run>, String> {
+        finish_prefill(self, lane, p, out)
+    }
+
+    fn fail_prefill(&mut self, lane: usize, p: Prefilling, e: String) -> Result<Option<Run>, String> {
+        activate(self, lane);
+        if let Some(v) = self.vision.as_mut() {
+            v.req = None;
+        }
+        let mut run = p.run;
+        let _ = self.dev.sync_all();
+        fail_start(self, lane, run.breaker.as_deref(), &e);
+        if live_alone(self) {
+            self.live.end_request();
+        }
+        (run.out)(done_event(Err(e), self, false));
+        Ok(None)
+    }
+
+    fn drain_prefill(&mut self) -> Result<(), String> {
+        // (every tile is synchronised: nothing is in flight)
+        Ok(())
+    }
+
+    fn run_done(run: &Run) -> bool {
+        run.done()
     }
 }
 
@@ -2104,11 +2220,14 @@ fn spec_group_step(
 pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
-    let res = serve_loop(eng, feed, &mut runs);
+    let mut pre: Vec<Option<Prefilling>> = (0..n).map(|_| None).collect();
+    let res = serve_loop(eng, feed, &mut runs, &mut pre);
     if let Err(e) = &res {
         let _ = eng.dev.sync_all();
-        for (lane, slot) in runs.iter_mut().enumerate() {
-            if let Some(mut run) = slot.take() {
+        // (the requests whose prompts were still being prefilled end with the same error)
+        let prefilling = pre.iter_mut().map(|p| p.take().map(|p| p.run));
+        for (lane, slot) in runs.iter_mut().map(Option::take).zip(prefilling).enumerate() {
+            if let Some(mut run) = slot.0.or(slot.1) {
                 activate(eng, lane);
                 let _ = ins_rt::end_request_on(eng, lane);
                 if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
@@ -2123,7 +2242,7 @@ pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(
             eprintln!("[gaudium] internal: gemma4 lanes: {le}; resetting lane table");
             rt.table = LaneTable::new(n);
         }
-        let v = view(rt, &runs);
+        let v = view(rt, &runs, &pre);
         eng.live.lane_view(&v);
         feed.lanes(&v);
     }
@@ -2134,8 +2253,10 @@ fn serve_loop(
     eng: &mut Gemma4Engine,
     feed: &mut dyn LaneFeed,
     runs: &mut [Option<Run>],
+    pre: &mut [Option<Prefilling>],
 ) -> Result<(), String> {
     let mut ahead: Option<G4LaneLaunch> = None;
+    let mut drv = SliceDriver::new(runs.len());
     loop {
         let spec_active = eng.specrt.is_some() && eng.spec_on;
         let mut waiting = false;
@@ -2174,6 +2295,8 @@ fn serve_loop(
                 }
             }
             let Some(job) = feed.take() else { break };
+            // (every tile is synchronised, so this only charges the last slice to the schedule)
+            drv.settle(eng, None, pre)?;
             let lane = match eng
                 .lanes
                 .as_ref()
@@ -2201,25 +2324,20 @@ fn serve_loop(
                 out(done_event(Err(msg.clone()), eng, false));
                 return Err(msg);
             }
-            publish(eng, feed, runs);
-            match start_lane(eng, lane, job)? {
+            publish(eng, feed, runs, pre);
+            match begin_lane(eng, lane, job)? {
                 None => {
                     let t = &mut eng.lanes.as_mut().expect("lanes").table;
                     t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
                     t.release(lane).map_err(|e| format!("lanes: {e}"))?;
                 }
-                Some(run) => {
-                    let done = run.done();
-                    runs[lane] = Some(run);
-                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
-                    if done {
-                        t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
-                    } else {
-                        t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
-                    }
+                // (its prompt runs slice by slice from the next pass on)
+                Some(p) => {
+                    pre[lane] = Some(p);
+                    drv.admitted(lane);
                 }
             }
-            publish(eng, feed, runs);
+            publish(eng, feed, runs, pre);
         }
 
         if let Some(a) = ahead.take() {
@@ -2257,16 +2375,27 @@ fn serve_loop(
             }
         }
 
+        // the card's turn: one prefill slice of one lane, or one step of all decoding lanes
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
+        let turn = drv.turn(eng, pre, !batch.is_empty(), ahead.is_some())?;
+        if let Turn::Prefill(lane) = turn {
+            if drv.prefill(eng, runs, pre, lane)? {
+                publish(eng, feed, runs, pre);
+            }
+        }
+        let t_step = Instant::now();
         let group: Vec<usize> = batch
             .iter()
             .copied()
+            .filter(|_| turn == Turn::Decode)
             .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
             .collect();
         let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
         if !group.is_empty() && spec_active {
             let one_group = batch.len() == group.len();
-            spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
+            // no step is queued ahead while a lane prefills: its next tile waits for it
+            let hold = crate::core::lanes::ahead_held(waiting, any_prefilling(pre));
+            spec_group_step(eng, runs, &group, sampled, hold, one_group, &mut ahead)?;
             report_steps(runs);
         } else if !group.is_empty() {
             let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
@@ -2292,6 +2421,9 @@ fn serve_loop(
             eng.live.step(group.len() as u64, 0, 0);
             report_steps(runs);
         }
+        if turn == Turn::Decode {
+            drv.step_ended(t_step);
+        }
 
         let drained = eng.lanes.as_ref().expect("lanes").table.drained();
         for lane in drained.iter().copied() {
@@ -2305,8 +2437,8 @@ fn serve_loop(
                 .release(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
-        if !drained.is_empty() || !batch.is_empty() {
-            publish(eng, feed, runs);
+        if !drained.is_empty() || (!batch.is_empty() && turn == Turn::Decode) {
+            publish(eng, feed, runs, pre);
         }
     }
 }
