@@ -77,6 +77,8 @@ pub(super) struct Client {
     pub(super) max_patches: u64,
     pending: Vec<PreparedImage>,
     pub(super) last: Option<VisionReport>,
+    /// The worker's prefix cache counters after its last request (`None`: it keeps nothing).
+    pub(super) prefix: Option<PrefixStats>,
     /// The prefix parking the parent planned and admitted: `(slots, rows per slot)`.
     park: (u64, u64),
 }
@@ -144,6 +146,7 @@ pub(crate) fn start_dspine(
         max_patches: cfg.vision_max_patches,
         pending: vec![],
         last: None,
+        prefix: None,
         park,
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
@@ -183,6 +186,7 @@ impl Client {
             max_patches: cfg.vision_max_patches,
             pending: Vec::new(),
             last: None,
+            prefix: None,
             park: (0, 0),
         })
     }
@@ -317,7 +321,13 @@ fn recv_images(
     Ok(out)
 }
 
+#[cfg(test)]
 fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io::Result<()> {
+    send_report_with(w, r, vision, None)
+}
+
+/// A finished request's report, with the worker's prefix cache counters.
+fn send_report_with(w: &mut Link, r: &GenReport, vision: Option<VisionReport>, prefix: Option<PrefixStats>) -> io::Result<()> {
     w.tag(DONE)?;
     w.ids(&r.generated_tokens)?;
     w.text(r.method.as_bytes())?;
@@ -347,6 +357,7 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
     w.tag(r.stopped_by_eos as u8)?;
     w.tag(r.stopped_by_cancel as u8)?;
     w.send_park(r.park)?;
+    w.send_prefix(prefix)?;
     w.tag(vision.is_some() as u8)?;
     if let Some(v) = vision {
         for n in [
@@ -363,7 +374,7 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
     }
     w.flush()
 }
-fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option<VisionReport>> {
+fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<(Option<VisionReport>, Option<PrefixStats>)> {
     if w.recv_ids(r.generated_tokens.len().min(MAX_CTX))? != r.generated_tokens {
         return Err(bad("Direct final IDs disagree"));
     }
@@ -393,6 +404,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
     r.stopped_by_eos = w.flag()?;
     r.stopped_by_cancel = w.flag()?;
     r.park = w.recv_park()?;
+    let prefix = w.recv_prefix()?;
     // TODO(rusty-bends-overhaul): all returned rows after the first are
     // either target anchors or accepted proposals in the reported launches.
     if r.launches != steps
@@ -404,9 +416,9 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
         return Err(bad("Direct block accounting mismatch"));
     }
     if !w.flag()? {
-        return Ok(None);
+        return Ok((None, prefix));
     }
-    Ok(Some(VisionReport {
+    let vision = VisionReport {
         images: w.count(256)?,
         patches: w.recv()?,
         image_tokens: w.recv()?,
@@ -415,7 +427,8 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
         rope_rows: w.recv()?,
         rope_delta: w.recv()? as i64,
         ..Default::default()
-    }))
+    };
+    Ok((Some(vision), prefix))
 }
 
 fn request_seed(w: &mut Link, rows: usize) -> io::Result<Option<Vec<i32>>> {
@@ -615,7 +628,7 @@ impl Remote {
             w = self.link()?;
             w.observations()?;
             match result {
-                Ok(r) => send_report(&mut w, &r, engine.last_vision_report())?,
+                Ok(r) => send_report_with(&mut w, &r, engine.last_vision_report(), engine.prefix_stats())?,
                 Err(reason) if engine.is_poisoned() => {
                     w.error(ERROR, &reason)?;
                     return Ok(());
@@ -1124,7 +1137,7 @@ impl Client {
                     w.respond(control())?;
                 }
                 DONE if rejected.is_none() && picked.is_empty() && pending_row.is_none() => {
-                    self.last = recv_report(w, &mut r, step)?;
+                    (self.last, self.prefix) = recv_report(w, &mut r, step)?;
                     if self.kind == Kind::DFlash2
                         && pin == 0
                         && (p.temperature > 0.0 || p.host_picked())
@@ -1408,6 +1421,7 @@ mod tests {
             max_patches: 0,
             pending: Vec::new(),
             last: None,
+            prefix: None,
             park: (0, 0),
         };
         let mut ids = Vec::new();
@@ -1519,6 +1533,7 @@ mod tests {
             max_patches: 0,
             pending: Vec::new(),
             last: None,
+            prefix: None,
             park: (0, 0),
         }
     }
@@ -1530,11 +1545,14 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let (mut w, mut r) = (Link::new(a).unwrap(), Link::new(b).unwrap());
             let sent = GenReport { generated_tokens: vec![5], prompt_tokens: 9, park, ..GenReport::default() };
-            send_report(&mut w, &sent, None).unwrap();
+            // and the worker's prefix cache counters
+            let stats = park.map(|_| PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 3)));
+            send_report_with(&mut w, &sent, None, stats).unwrap();
             assert_eq!(r.code().unwrap(), DONE);
             let mut got = GenReport { generated_tokens: vec![5], prompt_tokens: 9, ..GenReport::default() };
-            recv_report(&mut r, &mut got, 0).unwrap();
+            let (_, prefix) = recv_report(&mut r, &mut got, 0).unwrap();
             assert_eq!(got.park, park);
+            assert_eq!(prefix, stats);
         }
     }
 

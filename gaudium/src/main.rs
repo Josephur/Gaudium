@@ -460,8 +460,8 @@ fn print_usage() {
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
-         \x20                       block verifiers, which keep no prompt positions (see\n\
-         \x20                       docs/prefix-park.md)\n\
+         \x20                       block verifiers, which keep their prompt positions on the card\n\
+         \x20                       only (see docs/prefix-park.md)\n\
          \x20 --prefix-park-rows <N|id=N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
          \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
@@ -553,7 +553,13 @@ fn print_usage() {
          \x20                       card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
-         \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\
+         \x20                       prompt is in, 0.6 GiB, covers a long generation after it).\n\
+         \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
+         \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
+         \x20                       recurrent state with its replay copies and the drafter's\n\
+         \x20                       context; the attention rows stay in place). An alias whose\n\
+         \x20                       positions do not fit beside the rest is refused with the\n\
+         \x20                       numbers and the count that fits\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -1353,7 +1359,8 @@ fn print_usage() {
          \x20                       Standalone block verification excludes prefix caching,\n\
          \x20                       NIC taps, captures and --profile-steps.\n\
          \x20                       Plain Direct prefix reuse is off by default. With\n\
-         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot.\n\
+         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot\n\
+         \x20                       (913 MiB with a served DFlash2 alias at 4096).\n\
          \x20                       Use cache_prompt=false for a fresh prefill. Run archive\n\
          \x20                       and readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\

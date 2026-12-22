@@ -1,5 +1,6 @@
 mod confidence;
 mod image;
+mod kept;
 mod request;
 pub(super) mod reset;
 mod speculate;
@@ -283,6 +284,7 @@ struct Reply {
     /// The chosen prefix differs from the greedy tokens still on the device.
     repicked: bool,
 }
+#[derive(Clone)]
 struct Lane {
     limit: usize,
     pos: usize,
@@ -517,6 +519,8 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     shortlist: Option<super::super::shortlist::Objects>,
     scratch: u64,
     prefill_commit: bool,
+    /// Kept prompt positions, their bytes each, and the rows of the widest prompt block.
+    kept: [u64; 3],
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -528,6 +532,7 @@ impl Setup {
         max_ctx: u64,
         taps: Option<&DirectPlan>,
         site: Option<&Site>,
+        slots: u64,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -561,6 +566,11 @@ impl Setup {
             .max()
             .ok_or("missing target widths")?;
         let ids = line_bytes(super::super::planner::RING);
+        let slot = match slots {
+            0 => 0,
+            _ => kept::slot_bytes(layout, ids, draft.as_ref().map_or(0, speculate::Plans::kept_bytes))?,
+        };
+        let prefix = slots.checked_mul(slot).ok_or("Direct prefix cache overflow")?;
         // TODO(rusty-bends-overhaul): reserved model, largest target step,
         // draft, shortlist and zero storage cover each allocation once, including page rounding.
         let nic = taps.map_or(0, DirectPlan::hbm_bytes);
@@ -583,6 +593,7 @@ impl Setup {
             state,
             temp,
             ids,
+            prefix,
             reset::BYTES,
         ]
         .into_iter()
@@ -605,6 +616,7 @@ impl Setup {
             (CatScratch, "target", "step I/O", layout.step_io),
             (CatScratch, "target", "reusable activations", scratch),
             (CatScratch, "target", "token and route staging", ids),
+            (CatCheckpoints, "prefix cache", "kept prompt positions", prefix),
             (CatScratch, "shortlist", "Direct logit shortlist", shortlist_bytes),
             (CatWeights, "DFlash2", "weights and vocabulary", weights),
             (CatCheckpoints, "DFlash2", "context and block state", state),
@@ -645,9 +657,15 @@ impl Setup {
             shortlist,
             scratch,
             prefill_commit,
+            kept: [slots, slot, widest],
             config,
             report,
         })
+    }
+
+    /// Bytes of one kept prompt position (0: this load keeps none).
+    pub(in crate::engine::qwen4::direct) fn kept_bytes(&self) -> u64 {
+        self.kept[1]
     }
 
     pub(in crate::engine::qwen4::direct) fn load<'a, 'b>(
@@ -736,6 +754,20 @@ impl Setup {
                     .map_err(|e| format!("Direct target reset setup: {e}"))?,
             ),
         };
+        let kept = match self.kept {
+            [0, ..] => kept::Kept::off(),
+            [slots, bytes, tile] => {
+                let draft = match &draft {
+                    Proposer::Flash(device) => device.kept().to_vec(),
+                    Proposer::Seed(_) => Vec::new(),
+                };
+                let live = kept::live(session.buf.model.span(), session.buf.ids.span(), &self.plans[0].layout, &draft)?;
+                if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
+                    return Err("a Direct prefix slot differs from its plan".into());
+                }
+                kept::Kept::prepare(&mut session, slots, tile, &live)?
+            }
+        };
         session.verify()?;
         packed::upload(
             &self.plans[0],
@@ -761,6 +793,7 @@ impl Setup {
             vision,
             session,
             draft,
+            kept,
             spec,
         };
         Ok(model)
@@ -786,10 +819,16 @@ impl Proposer {
 pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
     session: Session<'a, 'b>,
     draft: Proposer,
+    kept: kept::Kept,
     vision: Option<image::Tower>,
     spec: &'a ModelSpec,
 }
 impl Resident<'_, '_> {
+    /// The prefix cache's counters (`None`: this load keeps no prompt position).
+    pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+        self.kept.stats()
+    }
+
     pub(in crate::engine::qwen4::direct) fn finish_vision(&mut self) -> Result<Option<crate::vision::VisionReport>> {
         match self.vision.as_mut() {
             Some(tower) => tower.finish(&mut self.session, self.spec),
@@ -799,6 +838,7 @@ impl Resident<'_, '_> {
 
     pub(in crate::engine::qwen4::direct) fn verify(&mut self) -> Result<()> {
         self.session.verify()?;
+        self.kept.verify(&mut self.session)?;
         match &self.draft {
             Proposer::Flash(device) => device.verify(&mut self.session),
             Proposer::Seed(reset) => reset.verify(&mut self.session),

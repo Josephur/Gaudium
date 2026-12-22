@@ -281,8 +281,31 @@ impl Session<'_, '_> {
 }
 
 impl Resident<'_, '_> {
+    /// Run one request. A request that fails forgets the kept prompt positions: its rows and
+    /// slots may be partly written.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn generate(
+        &mut self,
+        prompt: &[i32],
+        images: &[crate::vision::PreparedImage],
+        params: &GenParams,
+        k: usize,
+        adaptive: bool,
+        budget: SequenceBudget,
+        remote: Option<&Remote>,
+        taps: Option<&mut Taps>,
+        cancelled: impl Fn() -> bool + Sync,
+        token: impl FnMut(i32) -> std::result::Result<(), String>,
+    ) -> Result<GenReport> {
+        let done = self.run(prompt, images, params, k, adaptive, budget, remote, taps, cancelled, token);
+        if done.is_err() {
+            self.kept.failed();
+        }
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
         &mut self,
         prompt: &[i32],
         images: &[crate::vision::PreparedImage],
@@ -332,31 +355,60 @@ impl Resident<'_, '_> {
         s.live
             .begin_request(prompt.len() as u64, &report.method, "");
         let start = Instant::now();
+        if cancelled() {
+            report.stopped_by_cancel = true;
+            return Ok(report);
+        }
+        let ids = match &self.vision {
+            Some(tower) => tower.image_ids(prompt, images)?,
+            None if images.is_empty() => Vec::new(),
+            None => return Err(PickRejected("Direct vision is disabled".into()).into()),
+        };
+        // From here on the request ends the kept positions' table: finished, stopped or failed.
+        let kept = &mut self.kept;
+        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
+        let mut lane = match restored {
+            Some(lane) => lane,
+            None => self.draft.fresh(s)?,
+        };
+        let resume = lane.pos;
+        if plan.resume != resume as u64 {
+            return Err("a Direct prefix resume left the lane elsewhere".into());
+        }
+        report.reused_tokens = plan.resume;
+        report.prefix_common = plan.lcp.max(plan.resume);
+        if resume > 0 {
+            s.live.set_cached(plan.resume);
+        }
         if let Some(tap) = taps.as_deref_mut() {
-            tap.begin(s, prompt.len(), params)?;
+            tap.begin(s, prompt.len(), params, resume)?;
         }
         let progress = |n: usize| -> Result<bool> {
             Ok(if let Some(r) = remote {
-                r.prompt_progress(n as u64, 0)?
+                r.prompt_progress(n as u64, resume as u64)?
             } else {
                 false
             })
         };
-        if cancelled() || progress(0)? {
+        if cancelled() || progress(resume)? {
+            kept.stopped(s, prompt, &ids, &lane, true)?;
             report.stopped_by_cancel = true;
             return Ok(report);
         }
         if let Some(vision) = &mut self.vision {
             if !vision.begin(s, self.spec, prompt, budget.max_new(), images, &cancelled)? {
+                kept.stopped(s, prompt, &ids, &lane, true)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
-        } else if !images.is_empty() {
-            return Err(PickRejected("Direct vision is disabled".into()).into());
         }
-        let mut lane = self.draft.fresh(s)?;
         let mut lookup =
             use_lookup.then(|| SuffixLookup::new(host));
+        if let Some(index) = &mut lookup {
+            index.push_committed(&prompt[..resume])?;
+        }
+        // the device state is the one a cold read of any longer prompt reaches at the cursor
+        let mut consistent = true;
         let single = cfg!(feature = "q4-direct-single") && adaptive && !host && use_lookup;
         let mut pending_proposal = Proposal::Empty;
         let mut hits = vec![0u64; k];
@@ -399,12 +451,16 @@ impl Resident<'_, '_> {
         };
         while lane.pos < prompt.len() {
             if cancelled() {
+                kept.stopped(s, prompt, &ids, &lane, consistent)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
+            let from = lane.pos;
             let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, largest)?;
             let mut residual = None;
+            let mut image = false;
             if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
+                image = true;
                 n = image::ROWS.min(prompt.len() - lane.pos);
                 input = prompt[lane.pos..lane.pos+n].to_vec();
                 input.resize(image::ROWS, input[n-1]);
@@ -418,6 +474,8 @@ impl Resident<'_, '_> {
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
             if cancelled() || progress(committed)? {
+                // the target has run this block, the drafter has not read it
+                kept.stopped(s, prompt, &ids, &lane, false)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
@@ -446,6 +504,15 @@ impl Resident<'_, '_> {
                 }
             }
             lane.advance(&input, n, committed_gdn)?;
+            // TODO(rusty-bends-overhaul): a position is kept only behind a full text block that is
+            // not the prompt's last: every block before it is the one a cold read runs.
+            let eligible = !image && n == largest && !last;
+            kept.drained(s, &plan, from, &lane, eligible)?;
+            consistent = eligible;
+            if last {
+                // generation writes behind the prompt only, and never a slot
+                kept.finished(prompt, &ids);
+            }
             if last && !budget.is_exhausted() {
                 // TODO(rusty-bends-overhaul): a successful host ROW needs one
                 // matching BLOCK before DONE, even if shutdown intervenes.
@@ -725,6 +792,40 @@ mod tests {
         }
         assert!(!Readout::new(None, &GenParams::default(), 13).needs_row());
         Ok(())
+    }
+
+    // A position the block verifier keeps is the end of a full block that is not the prompt's
+    // last: every longer prompt that starts the same way runs the same blocks up to it, so its
+    // cold read reaches the state the kept position holds (images aside: an image block is
+    // never such a block, and the blocks before one depend only on the rows before it).
+    #[test]
+    fn a_kept_block_end_is_a_block_end_of_every_longer_prompt() {
+        let blocks = |len: usize, limit: usize, largest: usize| {
+            let prompt = vec![1; len];
+            let (mut out, mut pos) = (Vec::new(), 0);
+            while pos < len {
+                let (tile, n) = prompt_block(&prompt, pos, limit, largest).unwrap();
+                out.push((pos, tile.len(), n));
+                pos += n;
+            }
+            out
+        };
+        for (limit, largest) in [(4096, 64), (8192, 8)] {
+            let near_end = (limit - 300..limit).step_by(7);
+            for short in (1..400).chain(near_end) {
+                let a = blocks(short, limit, largest);
+                let kept: Vec<usize> = (0..a.len())
+                    .filter(|&i| a[i].2 == largest && a[i].0 + largest < short)
+                    .collect();
+                for long in [short + 1, short + 9, short + 64, limit].into_iter().filter(|&l| l <= limit) {
+                    let b = blocks(long, limit, largest);
+                    for &i in kept.iter().rev().take(3) {
+                        assert_eq!(&b[..=i], &a[..=i], "{short} and {long} rows differ before row {}", a[i].0 + largest);
+                        assert!((a[i].0 + largest).is_multiple_of(largest));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -133,7 +133,7 @@ pub(super) fn run(
         kept.capture(&mut resident.session, &plan, rows as u64, guard)
     })?;
     if rows < ids.len() {
-        kept.stopped(&mut resident.session, &ids, images, rows as u64, guard)?;
+        kept.stopped(&mut resident.session, &ids, images, rows as u64, true, guard)?;
     } else {
         // Generation writes behind the prompt only, and never a slot.
         kept.finished(&ids, images, rows as u64);

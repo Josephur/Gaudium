@@ -34,6 +34,8 @@ pub(in crate::server) enum Route {
         h6: PathBuf,
         profile: Option<PathBuf>,
         bytes: u64,
+        /// Prompt positions a block verifier keeps, and the bytes of each (part of `bytes`).
+        kept: [u64; 2],
     },
     Q4Batch {
         h6: PathBuf,
@@ -60,8 +62,22 @@ impl Route {
             Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } => *bytes,
         };
         if let Some(cap) = capacity.filter(|&n| n < bytes) {
+            let kept = match self {
+                Self::Qwen4 { kept: [n, each], .. } if *n > 0 => Some((*n, *each)),
+                _ => None,
+            };
+            let hint = match kept {
+                None => String::new(),
+                Some((n, each)) => match bytes.checked_sub(n * each).filter(|&rest| rest <= cap) {
+                    Some(rest) => format!(
+                        "; its {n} kept prompt positions take {each} bytes each, so --prefix-cache {} fits",
+                        (cap - rest) / each.max(1)
+                    ),
+                    None => format!("; its {n} kept prompt positions take {} bytes of it, and even --prefix-cache 0 does not fit", n * each),
+                },
+            };
             return Err(format!(
-                "Direct alias {id} needs {bytes} bytes, card has {cap}"
+                "Direct alias {id} needs {bytes} bytes, card has {cap}{hint}"
             ));
         }
         eprintln!(
@@ -211,9 +227,9 @@ fn select_families<'a>(
     Ok(())
 }
 
+// A block verifier keeps --prefix-cache positions on the card (each holds the drafter's
+// context with the rest of the state); it keeps none in host memory.
 fn configure_dflash(cfg: &mut Qwen3Config) {
-    // The token-only snapshots do not contain the draft context ring.
-    cfg.prefix_slots = 0;
     cfg.prefix_ram_reservation = Some(0);
     cfg.host_cache = None;
 }
@@ -648,12 +664,13 @@ pub fn run_routed_server(
                 if requested != qcfg.spec.is_some() {
                     return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
                 }
-                let bytes = if requested {
+                let (bytes, kept) = if requested {
                     configure_dflash(&mut qcfg);
-                    options.dflash_bytes(&spec, &qcfg, profile.is_some())?
+                    let (bytes, each) = options.dflash_bytes(&spec, &qcfg, profile.is_some())?;
+                    (bytes, [direct::prefix_slots(&qcfg), each])
                 } else {
                     let park = options.park_plan(&spec, &qcfg, profile.is_some())?;
-                    options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?
+                    (options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?, [0; 2])
                 };
                 routes.insert(
                     id.clone(),
@@ -662,6 +679,7 @@ pub fn run_routed_server(
                         h6: h6.clone(),
                         profile,
                         bytes,
+                        kept,
                     },
                 );
             }
@@ -773,6 +791,7 @@ mod tests {
                 h6: "unused-h6".into(),
                 profile: Some("unused-profile".into()),
                 bytes: 1,
+                kept: [0; 2],
             },
         )]));
         assert!(routes.direct_alias("q4-direct"));
@@ -848,6 +867,7 @@ mod tests {
             h6: "h".into(),
             profile: Some("nic".into()),
             bytes: 16,
+            kept: [0; 2],
         };
         q4.configure(&mut c);
         assert_eq!(c.prefix_slots, 3);
@@ -856,6 +876,7 @@ mod tests {
             h6: "h".into(),
             profile: Some("nic".into()),
             bytes: 16,
+            kept: [0; 2],
         };
         c.spec = Some(SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -865,7 +886,7 @@ mod tests {
         });
         validate_options(&c).unwrap();
         q4.configure(&mut c);
-        assert_eq!(c.prefix_slots, 0);
+        assert_eq!(c.prefix_slots, 3, "a block verifier keeps --prefix-cache positions on the card");
         assert_eq!(c.prefix_ram_reservation, Some(0));
         c.spec.as_mut().unwrap().draft_k = vec![7];
         assert!(validate_options(&c).is_err());
@@ -943,6 +964,7 @@ mod tests {
             h6: "h6".into(),
             profile: Some("q4".into()),
             bytes: 9,
+            kept: [0; 2],
         };
         let q3 = Route::DSpine {
             h6: "h6".into(),
@@ -952,6 +974,13 @@ mod tests {
         };
         assert!(q3.check_memory("bf", Some(10)).is_err());
         assert!(q3.check_memory("bf", Some(11)).is_ok());
+        // a block verifier that does not fit says what its kept positions take, and how many fit
+        let kept = |bytes| Route::Qwen4 { dflash: true, h6: "h6".into(), profile: None, bytes, kept: [8, 10] };
+        let e = kept(100).check_memory("df", Some(75)).unwrap_err();
+        assert_eq!(e, "Direct alias df needs 100 bytes, card has 75; its 8 kept prompt positions take 10 bytes each, so --prefix-cache 5 fits");
+        let e = kept(100).check_memory("df", Some(15)).unwrap_err();
+        assert!(e.ends_with("its 8 kept prompt positions take 80 bytes of it, and even --prefix-cache 0 does not fit"), "{e}");
+        assert!(kept(100).check_memory("df", Some(100)).is_ok());
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let mut c = Qwen3Config::new("model".into(), "kernels".into());
             c.precision = precision;

@@ -532,14 +532,16 @@ impl super::Options {
     }
 
     /// Validate the exact per-alias DFlash2 reservation before queue admission.
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps.
+    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, u64)> {
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        let (_, report) = dflash_plan(self, cfg, spec, taps.as_ref())?;
-        report
+        let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
+        let total = report
             .totals()
             .into_iter()
             .try_fold(0u64, u64::checked_add)
-            .ok_or_else(|| "Direct DFlash2 serving allocation overflow".into())
+            .ok_or("Direct DFlash2 serving allocation overflow")?;
+        Ok((total, kept))
     }
 
     /// Check the same resident plan as the worker without opening a device.
@@ -617,7 +619,7 @@ impl super::Options {
             eprintln!(
                 "[gaudium] Qwen4 Direct prefix park: off ({})",
                 if block {
-                    "the block verifiers keep no prompt positions"
+                    "the block verifiers keep their prompt positions on the card only"
                 } else {
                     "it parks the positions prefix reuse keeps, and this load keeps none: --prefix-cache 0"
                 }
@@ -636,10 +638,10 @@ impl super::Options {
     }
 }
 
-/// Prompt positions a load of `cfg` keeps. The block verifiers keep none: a copy holds no
-/// drafter context.
+/// Prompt positions a load of `cfg` keeps (`--prefix-cache`), one row at a time or with a block
+/// verifier (whose copies also hold the drafter's context).
 pub(crate) fn prefix_slots(cfg: &EngineConfig) -> u64 {
-    if cfg.spec.is_some() { 0 } else { cfg.prefix_slots.min(crate::engine::direct_prefix::MAX_SLOTS) }
+    cfg.prefix_slots.min(crate::engine::direct_prefix::MAX_SLOTS)
 }
 
 fn memory_plan(

@@ -3080,6 +3080,7 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
             h6: "unused".into(),
             profile: Some("unused".into()),
             bytes: 1,
+            kept: [0; 2],
         };
         direct::Comparison::Aliases([(name, worker)].into())
     };

@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERE");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERF");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -197,7 +197,7 @@ pub(crate) fn start(
     let park = options.park_plan(&spec, cfg, profile.is_some())?;
     let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
         Some(_) => {
-            let (draft, report) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
+            let (draft, report, _) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
             (report, Some(dspine::Client::qwen4(cfg, draft)?))
         }
         None => (options.serving_plan(&spec, decode::prefix_slots(cfg), park, plan.as_ref())?, None),
@@ -366,7 +366,8 @@ impl GenEngine for Worker {
         self.ledger
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
-        self.prefix
+        // A block verifier worker reports its kept positions with each request.
+        self.ds.as_ref().map_or(self.prefix, |ds| ds.prefix)
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())
