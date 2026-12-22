@@ -5,6 +5,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod panels;
+mod spec;
 use panels::{Panel, Plans, WidePrompt};
 use super::live::{reset::Reset, Buffers, Pair};
 use super::{line_bytes, packed, rows, Lease, Library, Result, RowsPlan};
@@ -163,6 +164,70 @@ pub struct Q4BatchLaneServer {
     ledger: [u64; 5],
 }
 
+fn load_h6(h6: &Path) -> std::result::Result<Vec<u8>, String> {
+    let mut h6_bytes = Vec::new();
+    File::open(h6)
+        .and_then(|f| f.take(H6_BYTES + 1).read_to_end(&mut h6_bytes))
+        .map_err(|e| format!("read H6: {e}"))?;
+    if h6_bytes.len() as u64 != H6_BYTES {
+        return Err(format!("H6 size {}, expected {H6_BYTES}", h6_bytes.len()));
+    }
+    Ok(h6_bytes)
+}
+
+fn verify_h6(bytes: &[u8]) -> std::result::Result<Coefficients<'_>, String> {
+    Coefficients::verify(H6_VERSION, bytes).map_err(|e| e.to_string())
+}
+
+fn open_ple(
+    model_dir: &Path,
+    store: &SafetensorsStore,
+    spec: &ModelSpec,
+) -> std::result::Result<HostPle, String> {
+    let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))
+        .map_err(|e| format!("read config.json: {e}"))?;
+    let root = crate::json::parse_json(&cfg_text)
+        .map_err(|e| format!("parse config.json: {e}"))?;
+    let ple = HostPle::open(
+        model_dir,
+        store,
+        root.get("text_config").unwrap_or(&root),
+        &[1],
+        spec.n_layers,
+    )?
+    .ok_or_else(|| "missing Direct-SCAL PLE table".to_string())?;
+    if ple.dim != HIDDEN || ple.tables.len() != 1 || ple.tables[0].0 != 1 {
+        return Err("unexpected Direct-SCAL PLE layout".into());
+    }
+    Ok(ple)
+}
+
+fn open_compact_session(
+    dcfg: DagConfig,
+    lease: &Lease,
+) -> std::result::Result<DagSession, String> {
+    // TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
+    // a second device open after an authentication or initialization failure.
+    let reports = match g2cf_exec::runtime::dag_report_preflight() {
+        Ok(()) => true,
+        Err(reports) => {
+            g2cf_exec::runtime::dag_compact_preflight().map_err(|compact|
+                format!("unverified batch firmware (Reports: {reports}, Compact: {compact})"))?;
+            false
+        }
+    };
+    lease.before_program().map_err(|e| e.to_string())?;
+    let mut session = if reports {
+        DagSession::open_compact_mme_reports(dcfg)
+    } else {
+        DagSession::open_compact_mme(dcfg)
+    }.map_err(|e| format!("open Compact MME SCAL: {e}"))?;
+    if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
+        let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
+    }
+    Ok(session)
+}
+
 impl Q4BatchLaneServer {
     pub fn open(cfg: &EngineConfig, h6: &Path, lanes: u32) -> std::result::Result<Self, String> {
         Self::open_with_parent(cfg, h6, lanes, None)
@@ -199,29 +264,12 @@ impl Q4BatchLaneServer {
             .map_err(|e| format!("q4 batch offline preflight: {e}"))?;
         let (report, planned) = ledger(&plans);
 
-        let mut h6_bytes = Vec::new();
-        File::open(h6)
-            .and_then(|f| f.take(H6_BYTES + 1).read_to_end(&mut h6_bytes))
-            .map_err(|e| format!("read H6: {e}"))?;
-        if h6_bytes.len() as u64 != H6_BYTES {
-            return Err(format!("H6 size {}, expected {H6_BYTES}", h6_bytes.len()));
-        }
-        let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes).map_err(|e| e.to_string())?;
+        let h6_bytes = load_h6(h6)?;
+        let coeffs = verify_h6(&h6_bytes)?;
 
         let store = SafetensorsStore::open(&cfg.model_dir)
             .map_err(|e| format!("open safetensors: {e}"))?;
-        let cfg_text = std::fs::read_to_string(cfg.model_dir.join("config.json"))
-            .map_err(|e| format!("read config.json: {e}"))?;
-        let root = crate::json::parse_json(&cfg_text)
-            .map_err(|e| format!("parse config.json: {e}"))?;
-        let ple = HostPle::open(
-            &cfg.model_dir,
-            &store,
-            root.get("text_config").unwrap_or(&root),
-            &[1],
-            spec.n_layers,
-        )?
-        .ok_or_else(|| "missing Direct-SCAL PLE table".to_string())?;
+        let ple = open_ple(&cfg.model_dir, &store, &spec)?;
 
         let dcfg = plans.dag()?;
         if !report.matches_plan(planned) {
@@ -229,25 +277,7 @@ impl Q4BatchLaneServer {
         }
         crate::signals::register_direct()?;
         let mut owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, lanes, &report, parent)?;
-        // TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
-        // a second device open after an authentication or initialization failure.
-        let reports = match g2cf_exec::runtime::dag_report_preflight() {
-            Ok(()) => true,
-            Err(reports) => {
-                g2cf_exec::runtime::dag_compact_preflight().map_err(|compact|
-                    format!("unverified batch firmware (Reports: {reports}, Compact: {compact})"))?;
-                false
-            }
-        };
-        owner.lease.before_program().map_err(|e| e.to_string())?;
-        let mut session = if reports {
-            DagSession::open_compact_mme_reports(dcfg)
-        } else {
-            DagSession::open_compact_mme(dcfg)
-        }.map_err(|e| format!("open Compact MME SCAL: {e}"))?;
-        if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
-            let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
-        }
+        let mut session = open_compact_session(dcfg, &owner.lease)?;
         let mut panels = Vec::with_capacity(plans.steps.len());
         let opened = (|| -> std::result::Result<_, String> {
             session.install_h6(&coeffs).map_err(|e| e.to_string())?;
@@ -793,6 +823,8 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let mut h6_path: Option<PathBuf> = None;
     let mut prompts_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut draft_model: Option<PathBuf> = None;
+    let mut draft_k: Option<String> = None;
     let mut lanes: u32 = 8;
     let mut wide_prompt = WidePrompt::Off;
     let mut max_ctx: u64 = KV_CHUNK;
@@ -801,6 +833,8 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let mut top_k: u64 = 0;
     let mut top_p: f32 = 1.0;
     let mut seed: u64 = 42;
+    let mut seed_set = false;
+    let mut dfusion_set = false;
     let mut stop_on_eos = true;
 
     let mut i = 0;
@@ -813,7 +847,12 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match a {
-            flag if flag.starts_with("--dfusion-") => df_args.set(flag, next(&mut i, flag)?)?,
+            flag if flag.starts_with("--dfusion-") => {
+                dfusion_set = true;
+                df_args.set(flag, next(&mut i, flag)?)?
+            }
+            "--draft-model" => draft_model = Some(PathBuf::from(next(&mut i, a)?)),
+            "--draft-k" => draft_k = Some(next(&mut i, a)?),
             "--model" => model_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--h6" => h6_path = Some(PathBuf::from(next(&mut i, a)?)),
@@ -831,7 +870,10 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             "--temperature" => temperature = next(&mut i, a)?.parse().map_err(|e| format!("bad temperature: {e}"))?,
             "--top-k" => top_k = next(&mut i, a)?.parse().map_err(|e| format!("bad top-k: {e}"))?,
             "--top-p" => top_p = next(&mut i, a)?.parse().map_err(|e| format!("bad top-p: {e}"))?,
-            "--seed" => seed = next(&mut i, a)?.parse().map_err(|e| format!("bad seed: {e}"))?,
+            "--seed" => {
+                seed = next(&mut i, a)?.parse().map_err(|e| format!("bad seed: {e}"))?;
+                seed_set = true;
+            }
             "--no-eos" => stop_on_eos = false,
             "--q4-prompt-128" => {
                 if wide_prompt == WidePrompt::Rows256 {
@@ -848,6 +890,30 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             _ => return Err(format!("unknown --q4-direct-batch option: {a}")),
         }
         i += 1;
+    }
+    if draft_model.is_some() || draft_k.is_some() {
+        if wide_prompt != WidePrompt::Off || dfusion_set {
+            return Err(
+                "paired Qwen4 DFlash2 refuses --q4-prompt-128/256 and --dfusion-* options".into(),
+            );
+        }
+        return spec::run_cli(spec::SpecCliArgs {
+            model_dir,
+            kernels_dir,
+            h6_path,
+            prompts_path,
+            out_path,
+            draft_model,
+            draft_k,
+            lanes,
+            max_ctx,
+            max_new,
+            temperature,
+            top_k,
+            top_p,
+            seed: seed_set.then_some(seed),
+            stop_on_eos,
+        });
     }
     if wide_prompt != WidePrompt::Off && lanes != 1 {
         return Err(format!("{} requires --q4-direct-batch --lanes 1", wide_prompt.flag()));

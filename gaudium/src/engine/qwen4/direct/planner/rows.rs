@@ -23,9 +23,9 @@ use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Rows of every replay ring and checkpoint pair, shared by all widths.
+/// Rows of every single-lane replay ring and checkpoint pair, shared by all widths.
 pub const RING: u64 = 64;
-/// Packed target rows of one step. One row is the replay form of a plain token.
+/// Packed target rows of one single-lane step. One row is the replay form of a plain token.
 pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
 /// Largest replay context: 256 KV chunks of 4096 positions.
 pub const MAX_CTX: u64 = 1_048_576;
@@ -33,6 +33,24 @@ pub const MAX_CTX: u64 = 1_048_576;
 const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
 /// MME tiles of one launched product: a single descriptor list.
 pub(in super::super) const LIST_TILES: u32 = 64;
+/// Independent lanes in the two-slot speculative replay layout.
+pub const TWO_SLOT_LANES: u64 = 2;
+/// Ring rows per slot in the two-slot speculative replay layout (`K = 3` -> 4 verify rows).
+pub const TWO_SLOT_RING: u64 = 4;
+/// Per-slot target widths sharing the two-slot replay layout: `1` (exact 1-row/slot tail or
+/// prefill, 2 packed rows) and `4` (`K = 3` speculative verify, 8 packed rows).
+pub const TWO_SLOT_WIDTHS: [u64; 2] = [1, 4];
+
+/// Multi-slot speculative replay geometry recorded on [`RowsPlan`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SlotSpecConfig {
+    /// Number of independent slots (lanes).
+    pub lanes: u64,
+    /// Target rows per slot in this step (`1` or `4`).
+    pub slot_rows: u64,
+    /// Replay/checkpoint ring rows per slot shared across the layout (`4`).
+    pub ring: u64,
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Region {
@@ -112,7 +130,9 @@ pub struct RowsPlan {
     /// exceed one completion window. Its products bind as row panels, and its
     /// scratch is reused only across drained layer sections.
     pub(in super::super) striped_indexer: bool,
+    pub(in super::super) slot_spec: Option<SlotSpecConfig>,
     pub(in super::super) graph: GraphBuilder,
+    pub(in super::super) views: BTreeSet<usize>,
     activations: BTreeMap<String, Region>,
     sizes: BTreeMap<String, u64>,
     plain: BTreeMap<String, u64>,
@@ -148,8 +168,27 @@ fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
+fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(format!(
+        "direct_q4_replay_B{TWO_SLOT_LANES}_W{slot_rows}_{slot_rows}"
+    ));
+    graphs::append_q4_spec_trunk_verify_slots_split_head(
+        &mut gb,
+        spec,
+        ctx,
+        ctx / KV_CHUNK,
+        &[slot_rows, slot_rows],
+        TWO_SLOT_RING,
+        true,
+        true,
+        true,
+    );
+    gb
+}
+
 fn gather(name: &str) -> bool {
-    split_layer(name).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
+    let rest = crate::core::lanes::slot_bound(name).map_or(name, |(_, r)| r);
+    split_layer(rest).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
 }
 
 /// Recurrent, embedding and attention work: its kernels, its fixed-weight
@@ -176,9 +215,10 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
         "qk",
         "pv",
     ];
+    let rest = crate::core::lanes::slot_bound(node.name).map_or(node.name, |(_, r)| r);
     kernel.iter().any(|p| node.guid.starts_with(p))
         || matches!(node.guid, "gemm" | "batch_gemm")
-            && split_layer(node.name).is_some_and(|(_, field)| product.contains(&field))
+            && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
 // A grouped Direct pass publishes 64 slots of eight rows per list,
@@ -325,6 +365,31 @@ fn classify_slot_step(name: &str) -> (BufKind, String) {
     }
 }
 
+// TODO(rusty-bends-overhaul): in a multi-slot replay step, per-slot checkpoints
+// (`cs_ckpt`, `ps_ck`) are side 1 of each slot's ping-pong pair, unused one-row
+// outputs (`cs_out`, `ps_out`) map to fixed throwaway checkpoints, `rp_first` is
+// fixed in `ckpts`, and slot prefixes partition all mutable regions disjointly.
+fn classify_slot_replay(name: &str) -> (BufKind, String) {
+    if let Some((j, rest)) = crate::core::lanes::slot_bound(name) {
+        let pfx = format!("s{j}_");
+        if rest == "rp_first" {
+            return (BufKind::Ckpt, format!("{pfx}rp_first"));
+        }
+        match classify_step(rest) {
+            (BufKind::Pair { pair, side }, _) => (
+                BufKind::Pair {
+                    pair: format!("{pfx}{pair}"),
+                    side,
+                },
+                format!("{pfx}{rest}"),
+            ),
+            (kind, planned) => (kind, format!("{pfx}{planned}")),
+        }
+    } else {
+        classify_step(name)
+    }
+}
+
 impl RowsPlan {
     /// Layer sections drained one at a time because their scratch is reused
     /// across sections, or `None` when every buffer lives for the whole step.
@@ -452,6 +517,8 @@ impl RowsPlan {
             batched: false,
             prompt_only: true,
             striped_indexer: false,
+            slot_spec: None,
+            views,
             activations,
             sizes: BTreeMap::new(),
             plain: base.plain,
@@ -685,6 +752,8 @@ impl RowsPlan {
             batched: false,
             prompt_only: false,
             striped_indexer,
+            slot_spec: None,
+            views,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -895,6 +964,8 @@ impl RowsPlan {
             batched: true,
             prompt_only: false,
             striped_indexer: false,
+            slot_spec: None,
+            views,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -950,6 +1021,499 @@ impl RowsPlan {
         Ok(plan)
     }
 
+    /// Plan a two-slot (`B = 2`) replay-form Direct BF16 Qwen4 step at 4096 context.
+    /// `slot_rows == 4` packs two independent 4-row (`K = 3`) speculative verification
+    /// slots (8 target rows); `slot_rows == 1` packs two independent 1-row/slot replay
+    /// steps (2 target rows) sharing the exact same persistent [`Layout`] for short tails,
+    /// 1-row/slot prefill, and per-slot K=0 transitions.
+    pub fn build_two_slot_replay(spec: &ModelSpec, slot_rows: u64) -> Result<Self> {
+        Self::build_two_slot_replay_ctx(spec, slot_rows, KV_CHUNK)
+    }
+
+    /// Guarded two-slot (`B = 2`) replay planner with explicit context check.
+    /// Currently admits only `max_ctx == 4096` (`KV_CHUNK`) and `slot_rows` in `{1, 4}`,
+    /// failing closed on every other context, width, or model precision.
+    // TODO(rusty-bends-overhaul): prove `[1, 1]` and `[4, 4]` share an identical persistent
+    // `Layout`, every slot-0 and slot-1 mutable region is cache-line aligned and disjoint,
+    // and every step-width tensor cleanly divides its reserved model region.
+    pub fn build_two_slot_replay_ctx(
+        spec: &ModelSpec,
+        slot_rows: u64,
+        max_ctx: u64,
+    ) -> Result<Self> {
+        if max_ctx != KV_CHUNK {
+            return Err(format!(
+                "unsupported Direct two-slot replay context {max_ctx} (expected {KV_CHUNK})"
+            ));
+        }
+        if !TWO_SLOT_WIDTHS.contains(&slot_rows) {
+            return Err(format!(
+                "unsupported Direct two-slot width {slot_rows} rows/slot (expected 1 or 4)"
+            ));
+        }
+        let rows = TWO_SLOT_LANES
+            .checked_mul(slot_rows)
+            .ok_or("two-slot row count overflow")?;
+        // Validate the measured routed BF16 Qwen4-35B-A3B geometry and pull the
+        // full unpacked weight catalog (including separate `ahc_W_dn` / `ahc_W_inj`).
+        let plain = DecodePlan::graph(spec)?;
+        let mut plain_plan = Q4Plan {
+            n_experts: 256,
+            ..Default::default()
+        };
+        plain_plan.add_model_graph(&plain);
+        // Retain only model weights from the single-lane reference graph so no
+        // unused unprefixed third lane is allocated in KV, pairs, or step I/O.
+        let mut src = Q4Plan {
+            weights: plain_plan.weights,
+            n_experts: 256,
+            ..Default::default()
+        };
+
+        let mut own = None;
+        for w in TWO_SLOT_WIDTHS {
+            let g = two_slot_step(spec, w, max_ctx);
+            for (name, _, _, bytes) in g.persistent_tensor_specs() {
+                if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name) {
+                    continue;
+                }
+                if let Some(base) = crate::engine::mme_moe::mme_wave_sentinel_base(&name) {
+                    let e = src.weights.entry(base.to_owned()).or_insert(0);
+                    *e = (*e).max(bytes * src.n_experts.max(1));
+                    continue;
+                }
+                if name.ends_with("_ahc_W_dn_inj") {
+                    continue;
+                }
+                match classify_slot_replay(&name) {
+                    (BufKind::Weight, planned) => {
+                        let e = src.weights.entry(planned).or_insert(0);
+                        *e = (*e).max(bytes);
+                    }
+                    (BufKind::Kv, planned) => {
+                        let e = src.kv.entry(planned).or_insert(0);
+                        *e = (*e).max(bytes);
+                    }
+                    (BufKind::Pair { pair, .. }, _) => {
+                        let e = src.pairs.entry(pair).or_insert(0);
+                        *e = (*e).max(bytes);
+                    }
+                    (BufKind::Ckpt, planned) => {
+                        let e = src.ckpts.entry(planned).or_insert(0);
+                        *e = (*e).max(bytes);
+                    }
+                    (BufKind::Scratch, planned) => {
+                        let e = src.scratch.entry(planned).or_insert(0);
+                        *e = (*e).max(bytes);
+                    }
+                }
+            }
+            if w == slot_rows {
+                own = Some(g);
+            }
+        }
+        let g = own.ok_or("missing two-slot replay graph")?;
+        let nodes = g.node_io_views();
+
+        let mut links = Links::new();
+        let mut views = BTreeSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if connect(&g, i, node, &mut links)? {
+                views.insert(i);
+            }
+        }
+        let order = schedule(&g, &nodes, &views)?;
+        // TODO(rusty-bends-overhaul): every scratch and gather plane fits the checked upper bound.
+        let mut blocks = lifetimes(
+            &nodes,
+            &order,
+            &links,
+            (256 * 2176 * 2 * 2 * rows)
+                .max(4 * rows * max_ctx)
+                .max(SRAM_BYTES),
+        )?;
+        let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
+        let touched: BTreeSet<&str> = nodes
+            .iter()
+            .filter(|n| sequence(n))
+            .flat_map(|n| n.inputs.iter().chain(&n.outputs).map(|t| t.name))
+            .collect();
+        let mut moved = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
+        let mut gather_bytes = 0u64;
+        let mut sequence_bytes = 0u64;
+        let mut kept = Vec::with_capacity(blocks.len());
+        for mut b in blocks {
+            b.first = 0;
+            b.last = order.levels.len();
+            if b.members.iter().any(|(name, _, _)| gather(name)) {
+                let [(name, 0, bytes)] = b.members.as_slice() else {
+                    return Err("aliased cache gather in two-slot replay plan".into());
+                };
+                if *bytes != b.bytes
+                    || !bytes.is_multiple_of(slot_rows)
+                    || moved
+                        .insert((*name).to_string(), *bytes / slot_rows * TWO_SLOT_RING)
+                        .is_some()
+                {
+                    return Err(format!("unexpected two-slot cache gather {name}"));
+                }
+                sizes.insert((*name).to_string(), *bytes);
+                gather_bytes += *bytes;
+            } else {
+                if b.members.iter().any(|(name, _, _)| touched.contains(name)) {
+                    sequence_bytes += b.bytes.next_multiple_of(CACHE_LINE);
+                }
+                kept.push(b);
+            }
+        }
+        let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
+        let mut activations = BTreeMap::new();
+        for b in &kept {
+            for &(name, off, bytes) in &b.members {
+                let r = Region {
+                    offset: b.offset + off,
+                    bytes,
+                };
+                if activations.insert(name.to_owned(), r).is_some() {
+                    return Err(format!("ambiguous two-slot tensor {name}"));
+                }
+            }
+        }
+        // Packed PLE rows (`[2048, total_rows]`) live in the width-dependent scratch slab.
+        src.scratch.remove("L1_ple_emb");
+
+        let mut layout = Layout::default();
+        layout.weights = layout.fixed(src.weights)?;
+        layout.kv = layout.fixed(src.kv)?;
+        let start = layout.bytes;
+        for (name, bytes) in src.pairs {
+            let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
+            layout.pairs.insert(name, pair);
+        }
+        layout.fixed(src.ckpts)?;
+        layout.recurrent = layout.bytes - start;
+        layout.step_io = layout.fixed(src.scratch)?;
+        // TODO(rusty-bends-overhaul): every per-slot QSA gather plane lies past `gather_offset`.
+        layout.gather_offset = layout.bytes;
+        layout.step_io += layout.fixed(moved)?;
+
+        let cfg = SlotSpecConfig {
+            lanes: TWO_SLOT_LANES,
+            slot_rows,
+            ring: TWO_SLOT_RING,
+        };
+        let mut plan = Self {
+            rows,
+            max_ctx,
+            batched: true,
+            prompt_only: false,
+            striped_indexer: false,
+            slot_spec: Some(cfg),
+            views,
+            activations,
+            sizes,
+            plain: BTreeMap::new(),
+            layout,
+            scratch_bytes,
+            sequence_bytes,
+            peak_bytes,
+            gather_bytes,
+            shapes: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            dense: vec![],
+            routed: 0,
+            graph: g.clone(),
+        };
+        for (name, _, _, bytes) in g.persistent_tensor_specs() {
+            plan.sizes.insert(name, bytes);
+        }
+        for (name, _, _, bytes) in plain.persistent_tensor_specs() {
+            plan.plain.insert(name, bytes);
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if !matches!(node.guid, "gemm" | "batch_gemm") {
+                continue;
+            }
+            let shape = geometry(&g, i, node)?;
+            *plan.shapes.entry(shape.clone()).or_default() += 1;
+            let attn_rows = if crate::core::lanes::slot_bound(node.name).is_some() {
+                slot_rows
+            } else {
+                rows
+            };
+            if let Some(op) = Attention::from_graph_rows(node, &shape, attn_rows)? {
+                plan.attention.insert(node.name.to_owned(), op);
+                continue;
+            }
+            let [a, b_t, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
+            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+                && b_t.persistent
+                && (is_q4_weight_or_table(b_t.name) || b_t.name.ends_with("_ahc_W_dn_inj"))
+                && (!a.persistent || a.name == "L1_ple_emb")
+                && !c.persistent
+            {
+                plan.dense.push(Dense {
+                    node: node.name.to_owned(),
+                    operands: [a, b_t, c].map(|t| t.name.to_owned()),
+                    shape,
+                    sequence: sequence(node),
+                });
+            } else {
+                plan.routed += 1;
+            }
+        }
+        let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
+        let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
+        let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
+        if plan.layout.pairs() != expected_pairs
+            || plan.attention.len() != expected_attn
+            || plan.routed != expected_routed
+        {
+            return Err(format!(
+                "incomplete two-slot replay plan: pairs={}/{expected_pairs}, attn={}/{expected_attn}, routed={}/{expected_routed}",
+                plan.layout.pairs(),
+                plan.attention.len(),
+                plan.routed
+            ));
+        }
+        // TODO(rusty-bends-overhaul): every two-slot tap L{19,23,27,31,35}_R_out lives in
+        // parity-invariant non-reused scratch with exact extent and a single non-view writer.
+        let probe_bytes = plan
+            .layout
+            .bytes
+            .checked_add(plan.scratch_bytes)
+            .and_then(|v| v.checked_add(2 * CACHE_LINE))
+            .ok_or("two-slot tap audit HBM overflow")?;
+        let mut probe = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, probe_bytes)
+            .map_err(|e| e.to_string())?;
+        let model = probe
+            .persistent(plan.layout.bytes, CACHE_LINE)
+            .map_err(|e| e.to_string())?;
+        let scratch = probe
+            .persistent(plan.scratch_bytes, CACHE_LINE)
+            .map_err(|e| e.to_string())?;
+        let bindings = plan.bind(model, scratch)?;
+        plan.verify_two_slot_tap_spans(&bindings)?;
+        Ok(plan)
+    }
+
+    /// Verify against the real two-slot graph and concrete `bindings` that every DFlash2
+    /// residual tap `L{19,23,27,31,35}_R_out` sits in parity-invariant, cache-line-aligned
+    /// scratch with exact `[8192, rows]` BF16 extent, pairwise disjoint from the other taps,
+    /// and has exactly one non-view writer in both parities with no overlapping other writer
+    /// (including through zero-copy aliases or reused scratch), while preserving read-only
+    /// view aliases and intentional output aliases (such as `logits` / `s{j}_logit_col`).
+    // TODO(rusty-bends-overhaul): prove every two-slot tap L{19,23,27,31,35}_R_out has a
+    // single exact non-view writer and zero overlapping other writers across both parities.
+    pub(in super::super) fn verify_two_slot_tap_spans(
+        &self,
+        bindings: &RowsBindings<'_>,
+    ) -> Result<([Span; 5], [String; 5])> {
+        const TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+        const RESIDUAL_ROW_BYTES: u64 = 8192 * 2;
+        if self.slot_spec.is_none() {
+            return Err("verify_two_slot_tap_spans requires a two-slot replay plan".into());
+        }
+        if !std::ptr::eq(bindings.plan, self) {
+            return Err("two-slot tap audit bindings do not belong to this RowsPlan".into());
+        }
+        let expected_bytes = RESIDUAL_ROW_BYTES
+            .checked_mul(self.rows)
+            .ok_or("two-slot tap byte size overflow")?;
+        let mut tap_names = Vec::with_capacity(TAP_LAYERS.len());
+        let mut tap_spans = Vec::with_capacity(TAP_LAYERS.len());
+        for &layer in &TAP_LAYERS {
+            let name = format!("L{layer}_R_out");
+            if !self.activations.contains_key(&name) {
+                return Err(format!(
+                    "two-slot tap {name} must reside in scratch activations"
+                ));
+            }
+            let even = bindings.tensor(&name, false)?;
+            let odd = bindings.tensor(&name, true)?;
+            if even != odd {
+                return Err(format!("two-slot tap {name} is parity-dependent"));
+            }
+            if even.bytes() != expected_bytes || !even.address().is_multiple_of(CACHE_LINE) {
+                return Err(format!(
+                    "two-slot tap {name} has invalid span {even:?} (expected {expected_bytes} aligned to {CACHE_LINE})"
+                ));
+            }
+            if !bindings.scratch.contains(even) || bindings.model.overlaps(even) {
+                return Err(format!(
+                    "two-slot tap {name} escapes checked scratch slab"
+                ));
+            }
+            for (prev_idx, &prev) in tap_spans.iter().enumerate() {
+                if even.overlaps(prev) {
+                    return Err(format!(
+                        "two-slot tap {name} overlaps earlier tap {}",
+                        tap_names[prev_idx]
+                    ));
+                }
+            }
+            tap_names.push(name);
+            tap_spans.push(even);
+        }
+
+        let nodes = self.graph.node_io_views();
+        let mut producers_both: [Option<[String; 5]>; 2] = [None, None];
+        for parity in [false, true] {
+            let ple_emb = bindings.tensor("L1_ple_emb", parity)?;
+            for (tap_idx, &tap_span) in tap_spans.iter().enumerate() {
+                if ple_emb.overlaps(tap_span) {
+                    return Err(format!(
+                        "two-slot tap {} overlaps host-written L1_ple_emb on parity={parity}",
+                        tap_names[tap_idx]
+                    ));
+                }
+            }
+            let mut writers: [Option<String>; 5] = std::array::from_fn(|_| None);
+            for (node_idx, node) in nodes.iter().enumerate() {
+                // Zero-copy reshape/split/concat views carry no device writes; skipping their
+                // non-tap outputs preserves intentional read-only tap/output aliases (such as
+                // `logits` <-> `s{j}_logit_col` or a split/reshape of `L{l}_R_out`). Any view
+                // output overlapping a tap must be a strict read-only slice/reshape derived
+                // solely from that tap's span, never an unrelated concat/alias (e.g. `mw_GU`).
+                if self.views.contains(&node_idx) {
+                    for out in &node.outputs {
+                        if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(out.name) {
+                            continue;
+                        }
+                        let out_span = bindings.tensor(out.name, parity)?;
+                        for (tap_idx, &tap_span) in tap_spans.iter().enumerate() {
+                            if !out_span.overlaps(tap_span) {
+                                continue;
+                            }
+                            let derived_from_tap = node.inputs.len() == 1
+                                && tap_span.contains(out_span)
+                                && bindings
+                                    .tensor(node.inputs[0].name, parity)
+                                    .is_ok_and(|in_span| tap_span.contains(in_span));
+                            if !derived_from_tap {
+                                return Err(format!(
+                                    "two-slot tap {} aliased by unrelated view {} output {} ({out_span:?} overlaps {tap_span:?}) on parity={parity}",
+                                    tap_names[tap_idx], node.name, out.name
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for out in &node.outputs {
+                    if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(out.name) {
+                        continue;
+                    }
+                    let span = bindings.tensor(out.name, parity)?;
+                    for (tap_idx, &tap_span) in tap_spans.iter().enumerate() {
+                        if !span.overlaps(tap_span) {
+                            continue;
+                        }
+                        if out.name != tap_names[tap_idx] || span != tap_span {
+                            return Err(format!(
+                                "two-slot tap {} overwritten by {} output {} ({span:?} overlaps {tap_span:?}) on parity={parity}",
+                                tap_names[tap_idx], node.name, out.name
+                            ));
+                        }
+                        if let Some(prev) = &writers[tap_idx] {
+                            return Err(format!(
+                                "two-slot tap {} has duplicate graph writers {prev} and {} on parity={parity}",
+                                tap_names[tap_idx], node.name
+                            ));
+                        }
+                        writers[tap_idx] = Some(node.name.to_owned());
+                    }
+                }
+            }
+            let mut resolved = Vec::with_capacity(TAP_LAYERS.len());
+            for (tap_idx, writer) in writers.into_iter().enumerate() {
+                let prod = writer.ok_or_else(|| {
+                    format!(
+                        "two-slot tap {} has no graph writer on parity={parity}",
+                        tap_names[tap_idx]
+                    )
+                })?;
+                resolved.push(prod);
+            }
+            let resolved: [String; 5] = resolved
+                .try_into()
+                .map_err(|_| "unexpected two-slot tap producer count".to_string())?;
+            producers_both[usize::from(parity)] = Some(resolved);
+        }
+        let even_producers = producers_both[0].take().unwrap();
+        let odd_producers = producers_both[1].take().unwrap();
+        if even_producers != odd_producers {
+            return Err(format!(
+                "two-slot tap producers differ across parities: even={even_producers:?} odd={odd_producers:?}"
+            ));
+        }
+        let tap_spans: [Span; 5] = tap_spans
+            .try_into()
+            .map_err(|_| "unexpected two-slot tap span count".to_string())?;
+        Ok((tap_spans, even_producers))
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn test_overlap_activation(
+        &mut self,
+        writer_tensor: &str,
+        tap_tensor: &str,
+        rel_offset: u64,
+    ) -> Result<()> {
+        if self.slot_spec.is_none() {
+            return Err("test_overlap_activation is B2-only".into());
+        }
+        let tap = *self
+            .activations
+            .get(tap_tensor)
+            .ok_or_else(|| format!("missing tap activation {tap_tensor}"))?;
+        let new_offset = tap
+            .offset
+            .checked_add(rel_offset)
+            .ok_or("test overlap offset overflow")?;
+        let dst = self
+            .activations
+            .get_mut(writer_tensor)
+            .ok_or_else(|| format!("missing activation {writer_tensor}"))?;
+        let end = new_offset
+            .checked_add(dst.bytes)
+            .ok_or("test overlap end overflow")?;
+        if end > self.scratch_bytes {
+            return Err("test overlap exceeds scratch_bytes".into());
+        }
+        dst.offset = new_offset;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn test_insert_read_only_activation_alias(
+        &mut self,
+        alias_name: &str,
+        target_tensor: &str,
+    ) -> Result<()> {
+        if self.slot_spec.is_none() {
+            return Err("test_insert_read_only_activation_alias is B2-only".into());
+        }
+        let target = *self
+            .activations
+            .get(target_tensor)
+            .ok_or_else(|| format!("missing activation {target_tensor}"))?;
+        if self
+            .activations
+            .insert(alias_name.to_owned(), target)
+            .is_some()
+        {
+            return Err(format!("duplicate activation {alias_name}"));
+        }
+        Ok(())
+    }
+
+    /// Multi-slot replay geometry, if this plan was built by [`Self::build_two_slot_replay`].
+    pub fn slot_spec(&self) -> Option<SlotSpecConfig> {
+        self.slot_spec
+    }
+
     /// Whether the whole-step slab alone fits the on-chip memory.
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
@@ -975,6 +1539,7 @@ impl RowsPlan {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct RowsBindings<'a> {
     plan: &'a RowsPlan,
     model: Span,
@@ -1036,7 +1601,12 @@ impl RowsBindings<'_> {
                 _ => self.fixed(name, bytes),
             };
         }
-        match classify_slot_step(name) {
+        let classified = if p.slot_spec.is_some() {
+            classify_slot_replay(name)
+        } else {
+            classify_slot_step(name)
+        };
+        match classified {
             (BufKind::Pair { pair, side }, _) => self.pair(&pair, side, parity, bytes),
             (_, planned) => self.fixed(&planned, bytes),
         }
@@ -1052,6 +1622,35 @@ impl RowsBindings<'_> {
         match classify(name) {
             BufKind::Pair { pair, side } => self.pair(&pair, side, parity, bytes),
             _ => self.fixed(name, bytes),
+        }
+    }
+
+    /// A persistent one-row K=0 state or KV tensor for `slot` inside a multi-slot
+    /// replay layout (`L{l}_S_out`, `L{l}_cs_out`, `L1_ps_out`, `L{l}_{k,v,ik,ib}cache`).
+    /// Writing a plain K=0 row at `!parity` places its output at the exact row-0 prefix
+    /// read by that slot's first replay step at `parity` (with `s{slot}_rp_first = cursor`
+    /// and `s{slot}_a_in = 0`).
+    // TODO(rusty-bends-overhaul): plain slot handoff aliases only row 0 of that slot's
+    // own state pair and its own KV caches, never crossing into another slot.
+    pub fn plain_slot(&self, slot: usize, name: &str, parity: bool) -> Result<Span> {
+        let cfg = self
+            .plan
+            .slot_spec
+            .ok_or("plain_slot requires a multi-slot replay plan")?;
+        if slot >= usize::try_from(cfg.lanes).map_err(|_| "slot overflow")? {
+            return Err(format!("slot {slot} out of range (lanes={})", cfg.lanes));
+        }
+        let bytes = *self
+            .plan
+            .plain
+            .get(name)
+            .ok_or_else(|| format!("unknown plain tensor {name}"))?;
+        let pfx = format!("s{slot}_");
+        match classify(name) {
+            BufKind::Pair { pair, side } => self.pair(&format!("{pfx}{pair}"), side, parity, bytes),
+            BufKind::Kv => self.fixed(&format!("{pfx}{name}"), bytes),
+            BufKind::Weight => self.fixed(name, bytes),
+            _ => Err(format!("non-handoff plain tensor {name} for slot {slot}")),
         }
     }
 }

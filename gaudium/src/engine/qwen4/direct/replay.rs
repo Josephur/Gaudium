@@ -157,10 +157,10 @@ const fn slices(rows: u32) -> u32 {
 }
 
 // GC scalar order and index spaces come from gdn_glue.cpp and st_glue.cpp
-// (f32r). The rings hold 64 rows at every width. Outputs cover the rows
-// of this step only.
+// (f32r). The rings hold `$ring` rows across every width sharing that layout.
+// Outputs cover the rows of this step only.
 macro_rules! width {
-    ($rows:literal) => {
+    ($rows:literal, $ring:literal) => {
         |guid: &str| -> Option<Program> {
             Some(match guid {
                 // Flags: write each row's convolution checkpoint, skip the final state.
@@ -170,7 +170,7 @@ macro_rules! width {
                     boxes([64, 1], [4, 1]), [$rows, 2 | 16],
                     Input(Bf16) => [12288, $rows],
                     Input(F32) => [8192, 4],
-                    Input(F32) => [8192, 3, 64],
+                    Input(F32) => [8192, 3, $ring],
                     Input(F32) => [8192],
                     Input(I32) => [1],
                     Output(F32) => [128, 32, $rows],
@@ -202,9 +202,9 @@ macro_rules! width {
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [64, $rows],
                     Input(F32) => [64, $rows],
-                    Input(F32) => [128, 32, 64],
-                    Input(F32) => [64, 8, 32, 64],
-                    Input(F32) => [64, 64],
+                    Input(F32) => [128, 32, $ring],
+                    Input(F32) => [64, 8, 32, $ring],
+                    Input(F32) => [64, $ring],
                     Input(I32) => [1],
                     Input(I32) => [1],
                     Input(I32) => [1],
@@ -252,7 +252,7 @@ macro_rules! width {
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
-                    Input(F32) => [8192, 9, 64],
+                    Input(F32) => [8192, 9, $ring],
                     Input(F32) => [8192, 4], // The four convolution taps have no replay dimension.
                     Input(I32) => [1],
                     Output(Bf16) => [8192, $rows],
@@ -389,26 +389,39 @@ pub(super) fn wide_prompt_kernel(guid: &str, rows: u64) -> Option<Program> {
         | "gaudium_qsa_sp_softmax"
         | "gaudium_qsa_sp_out"
         | "gaudium_attn_post_f32" => match rows {
-            128 => width!(128)(guid),
-            256 => width!(256)(guid),
+            128 => width!(128, 64)(guid),
+            256 => width!(256, 64)(guid),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// The pinned program of a sequence node in a step of `rows` packed rows.
+/// The pinned program of a sequence node in a step of `rows` packed rows
+/// (64-row single-lane replay ring).
 // TODO(rusty-bends-overhaul): Only the planned widths have a contract, and each
 // one names the row count in its scalars and in every row-shaped view.
 pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
-    match rows {
-        1 => width!(1)(guid),
-        2 => width!(2)(guid),
-        4 => width!(4)(guid),
-        8 => width!(8)(guid),
-        16 => width!(16)(guid),
-        32 => width!(32)(guid),
-        64 => width!(64)(guid),
+    contract_ring(guid, rows, 64)
+}
+
+/// The pinned program of a replay-form sequence node with `rows` step rows and
+/// a `ring`-row checkpoint/replay ring (`ring = 64` for single-lane replay,
+/// `ring = 4` for two-slot B=2 K=3 / 1-row verification).
+// TODO(rusty-bends-overhaul): Ring extent is checked on `cs_in`, `ps_in`, and
+// the three GDN replay ring inputs (`rpk_in`, `rpd_in`, `rpg_in`); every
+// unsupported `(ring, rows)` pair fails closed.
+pub(super) fn contract_ring(guid: &str, rows: u64, ring: u64) -> Option<Program> {
+    match (ring, rows) {
+        (64, 1) => width!(1, 64)(guid),
+        (64, 2) => width!(2, 64)(guid),
+        (64, 4) => width!(4, 64)(guid),
+        (64, 8) => width!(8, 64)(guid),
+        (64, 16) => width!(16, 64)(guid),
+        (64, 32) => width!(32, 64)(guid),
+        (64, 64) => width!(64, 64)(guid),
+        (4, 1) => width!(1, 4)(guid),
+        (4, 4) => width!(4, 4)(guid),
         _ => None,
     }
 }

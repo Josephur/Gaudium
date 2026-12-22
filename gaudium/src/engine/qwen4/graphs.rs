@@ -3466,6 +3466,57 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
     replay: bool,
     mme_wave: bool,
 ) -> Q4SpecTrunkVerifySlots {
+    append_q4_spec_trunk_verify_slots_inner(
+        gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave, false,
+    )
+}
+
+/// [`append_q4_spec_trunk_verify_slots`] with per-slot cache-line-aligned readout views for
+/// Direct-SCAL multi-slot verification: `logits {vocab, total_rows}` splits into per-slot
+/// `s{j}_logit_col {vocab, w}` slices (each `2 * vocab * w` bytes, aligned on 128-byte lines when
+/// `vocab` is a multiple of 64), and each slot runs `s{j}_argmax` into its own persistent
+/// `s{j}_tokens {1, w}` buffer before `s{j}_accept`.
+// TODO(rusty-bends-overhaul): prove each split logit slice `2 * vocab * w` is cache-line aligned
+// and disjoint across slots, and that per-slot argmax + accept match the packed head bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_q4_spec_trunk_verify_slots_split_head(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    ns: u64,
+    gdn_fast: bool,
+    replay: bool,
+    mme_wave: bool,
+) -> Q4SpecTrunkVerifySlots {
+    assert!(
+        widths.len() > 1,
+        "split-head speculative trunk requires multiple slots"
+    );
+    assert!(
+        (spec.vocab * 2).is_multiple_of(128),
+        "split-head logit column bytes must be cache-line aligned (vocab={})",
+        spec.vocab
+    );
+    append_q4_spec_trunk_verify_slots_inner(
+        gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_spec_trunk_verify_slots_inner(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    ns: u64,
+    gdn_fast: bool,
+    replay: bool,
+    mme_wave: bool,
+    split_head: bool,
+) -> Q4SpecTrunkVerifySlots {
     assert!(!widths.is_empty(), "spec trunk verify requires >= 1 slot");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -3540,15 +3591,36 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
         None => append_hc_read(gb, r, "F_hc_", "F_", hid, hc, lr, false, total_rows),
     };
     let logits = crate::engine::lm_head::add_lm_head(gb, spec, h_final, total_rows, "logits", false);
-    let tokens_all = gb.add_intermediate("tokens", i32s, &[1, total_rows]);
-    gb.op_argmax_bf16("argmax", logits, tokens_all, 0);
-
-    let slot_tokens = if multi {
-        split_slot_cols(gb, tokens_all, i32s, 1, widths, "tok", |j| {
-            format!("{}tok_col", slot_pfx(j as u64))
-        })
+    let slot_tokens = if split_head && multi {
+        let slot_logits = split_slot_cols(
+            gb,
+            logits,
+            SynDataType::Bf16,
+            spec.vocab,
+            widths,
+            "logits_split",
+            |j| format!("{}logit_col", slot_pfx(j as u64)),
+        );
+        step_slots
+            .iter()
+            .enumerate()
+            .map(|(j, sl)| {
+                let tok =
+                    gb.add_persistent_tensor(format!("{}tokens", sl.pfx), i32s, &[1, sl.t]);
+                gb.op_argmax_bf16(format!("{}argmax", sl.pfx), slot_logits[j], tok, 0);
+                tok
+            })
+            .collect()
     } else {
-        vec![tokens_all]
+        let tokens_all = gb.add_intermediate("tokens", i32s, &[1, total_rows]);
+        gb.op_argmax_bf16("argmax", logits, tokens_all, 0);
+        if multi {
+            split_slot_cols(gb, tokens_all, i32s, 1, widths, "tok", |j| {
+                format!("{}tok_col", slot_pfx(j as u64))
+            })
+        } else {
+            vec![tokens_all]
+        }
     };
 
     // Chain acceptance tables (`parent[i] = i - 1`, `depth[i] = i`) sized for widest slot
@@ -4419,6 +4491,72 @@ mod tests {
                 for i in 0..dc.taps.len() {
                     assert_eq!(all[&format!("df_tap_{i}")], [spec.hidden, width]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn split_head_two_slot_verify_keeps_exact_trunk_and_aligns_per_slot_head_views() {
+        let spec = spec_35b();
+        for w in [1u64, 4u64] {
+            let mut packed = GraphBuilder::new(format!("packed_{w}"));
+            let _ = append_q4_spec_trunk_verify_slots(
+                &mut packed,
+                &spec,
+                LMAX,
+                1,
+                &[w, w],
+                4,
+                true,
+                true,
+                true,
+            );
+            let mut split = GraphBuilder::new(format!("split_{w}"));
+            let tr = append_q4_spec_trunk_verify_slots_split_head(
+                &mut split,
+                &spec,
+                LMAX,
+                1,
+                &[w, w],
+                4,
+                true,
+                true,
+                true,
+            );
+            assert_eq!(tr.total_rows, 2 * w);
+            assert_eq!(tr.slots.len(), 2);
+
+            // Trunk through logits_gemm is node-for-node identical.
+            let is_trunk = |n: &str| {
+                !matches!(
+                    n,
+                    "argmax" | "tok" | "logits_split" | "s0_argmax" | "s1_argmax" | "s0_accept" | "s1_accept"
+                )
+            };
+            assert_eq!(nodes(&split, is_trunk), nodes(&packed, is_trunk));
+
+            // Split head emits per-slot cache-aligned logit slices and persistent per-slot tokens.
+            let pers = persistent(&split);
+            for j in 0..2 {
+                assert_eq!(pers[&format!("s{j}_tokens")], (SynDataType::Int32, vec![1, w]));
+                assert_eq!(pers[&format!("s{j}_ids")], (SynDataType::Int32, vec![w]));
+                assert_eq!(pers[&format!("s{j}_emitted")], (SynDataType::Int32, vec![w]));
+                assert_eq!(pers[&format!("s{j}_rp_first")], (SynDataType::Int32, vec![1]));
+            }
+            let views = split.node_io_views();
+            let ls = views.iter().find(|n| n.name == "logits_split").unwrap();
+            assert_eq!(ls.guid, "split");
+            assert_eq!(ls.inputs[0].dims, [spec.vocab, 2 * w]);
+            assert_eq!(ls.outputs[0].name, "s0_logit_col");
+            assert_eq!(ls.outputs[1].name, "s1_logit_col");
+            assert_eq!(ls.outputs[0].bytes % 128, 0);
+            assert_eq!(ls.outputs[1].bytes % 128, 0);
+            for j in 0..2 {
+                let am = views.iter().find(|n| n.name == format!("s{j}_argmax")).unwrap();
+                assert_eq!(am.inputs[0].name, format!("s{j}_logit_col"));
+                assert_eq!(am.outputs[0].name, format!("s{j}_tokens"));
+                let ac = views.iter().find(|n| n.name == format!("s{j}_accept")).unwrap();
+                assert_eq!(ac.inputs[1].name, format!("s{j}_tokens"));
             }
         }
     }

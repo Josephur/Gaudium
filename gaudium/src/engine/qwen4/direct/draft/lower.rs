@@ -168,133 +168,142 @@ impl Bindings<'_> {
 
     // TODO(rusty-bends-overhaul): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
     pub fn product(&self, p: &Product) -> Result<Bound> {
-        let (m, k, n) = (p.m, p.k, p.n);
-        let (rows, width, columns) = (u64::from(m), u64::from(k), u64::from(n));
-        let batch = u64::from(p.batch);
-        let wrong = || format!("wrong buffers for the matrix product {}", p.node);
-        let b = self.tensor(&p.b)?;
-        let c = self.tensor(&p.c).ok();
-        let exact = |s: Span, bytes: u64| {
-            if s.bytes() == bytes {
-                Ok(s)
-            } else {
-                Err(wrong())
-            }
-        };
-        // One KV head of a batched tensor.
-        let plane = |s: Span, i: u64| sub(s, i * (s.bytes() / batch), s.bytes() / batch);
-        let bound = match &p.form {
-            Form::Dense => {
-                let a = exact(self.tensor(&p.a)?, 2 * rows * width)?;
-                let b = exact(b, 2 * width * columns)?;
-                let c = exact(c.ok_or_else(wrong)?, 2 * rows * columns)?;
-                Bound::Bf16(vec![Gemm::bf16(
+        lower_product(p, self.scratch, |name| self.tensor(name))
+    }
+}
+
+// TODO(rusty-bends-overhaul): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.
+pub(super) fn lower_product(
+    p: &Product,
+    scratch: Span,
+    tensor: impl Fn(&str) -> Result<Span>,
+) -> Result<Bound> {
+    let (m, k, n) = (p.m, p.k, p.n);
+    let (rows, width, columns) = (u64::from(m), u64::from(k), u64::from(n));
+    let batch = u64::from(p.batch);
+    let wrong = || format!("wrong buffers for the matrix product {}", p.node);
+    let b = tensor(&p.b)?;
+    let c = tensor(&p.c).ok();
+    let exact = |s: Span, bytes: u64| {
+        if s.bytes() == bytes {
+            Ok(s)
+        } else {
+            Err(wrong())
+        }
+    };
+    // One KV head of a batched tensor.
+    let plane = |s: Span, i: u64| sub(s, i * (s.bytes() / batch), s.bytes() / batch);
+    let bound = match &p.form {
+        Form::Dense => {
+            let a = exact(tensor(&p.a)?, 2 * rows * width)?;
+            let b = exact(b, 2 * width * columns)?;
+            let c = exact(c.ok_or_else(wrong)?, 2 * rows * columns)?;
+            Bound::Bf16(vec![Gemm::bf16(
+                m,
+                k,
+                n,
+                bf16(a, k),
+                bf16(b, n),
+                bf16(c, n),
+            )
+            .map_err(|e| e.to_string())?])
+        }
+        Form::Head => {
+            let a = exact(tensor(&p.a)?, 2 * rows * width)?;
+            let b = exact(b, 2 * width * columns)?;
+            let c = exact(c.ok_or_else(wrong)?, 2 * rows * columns)?;
+            let mut plans = vec![];
+            for column in (0..columns).step_by(HEAD_TILE as usize) {
+                let wide = HEAD_TILE.min(columns - column);
+                let block = sub(b, 2 * width * column, 2 * width * wide)?;
+                let store = sub(c, 2 * column, c.bytes() - 2 * column)?;
+                let plan = Gemm::bf16(
                     m,
                     k,
-                    n,
+                    wide as u32,
                     bf16(a, k),
-                    bf16(b, n),
-                    bf16(c, n),
+                    bf16(block, wide as u32),
+                    bf16(store, n),
                 )
-                .map_err(|e| e.to_string())?])
-            }
-            Form::Head => {
-                let a = exact(self.tensor(&p.a)?, 2 * rows * width)?;
-                let b = exact(b, 2 * width * columns)?;
-                let c = exact(c.ok_or_else(wrong)?, 2 * rows * columns)?;
-                let mut plans = vec![];
-                for column in (0..columns).step_by(HEAD_TILE as usize) {
-                    let wide = HEAD_TILE.min(columns - column);
-                    let block = sub(b, 2 * width * column, 2 * width * wide)?;
-                    let store = sub(c, 2 * column, c.bytes() - 2 * column)?;
-                    let plan = Gemm::bf16(
-                        m,
-                        k,
-                        wide as u32,
-                        bf16(a, k),
-                        bf16(block, wide as u32),
-                        bf16(store, n),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    // One activation per engine reads one block of the bank.
-                    if plan.tile_count() != 1 {
-                        return Err(wrong());
-                    }
-                    plans.push(plan);
-                }
-                Bound::Bf16(plans)
-            }
-            Form::Folded { parts, sums } => {
-                if parts.len() != sums.len() || parts.is_empty() {
+                .map_err(|e| e.to_string())?;
+                // One activation per engine reads one block of the bank.
+                if plan.tile_count() != 1 {
                     return Err(wrong());
                 }
-                let b = exact(b, 2 * width * columns * parts.len() as u64)?;
-                let mut plans = vec![];
-                for (i, (part, sum)) in parts.iter().zip(sums).enumerate() {
-                    let a = exact(self.tensor(part)?, 2 * rows * width)?;
-                    let block = sub(b, 2 * width * columns * i as u64, 2 * width * columns)?;
-                    let c = exact(self.tensor(sum)?, 4 * rows * columns)?;
-                    plans.push(
-                        Fp32Gemm::new(
-                            m,
-                            k,
-                            n,
-                            BLayout::Kn,
-                            bf16(a, k),
-                            bf16(block, n),
-                            Fp32Matrix::new(c.address(), c.bytes(), n),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
-                }
-                Fp32Batch::new(&plans).map_err(|e| e.to_string())?;
-                Bound::Fp32(plans)
+                plans.push(plan);
             }
-            Form::Scores => {
-                let a = exact(self.tensor(&p.a)?, 2 * batch * rows * width)?;
-                let b = exact(b, 2 * batch * columns * width)?;
-                let c = exact(c.ok_or_else(wrong)?, 4 * batch * rows * columns)?;
-                let mut plans = vec![];
-                for i in 0..batch {
-                    let (a, b, c) = (plane(a, i)?, plane(b, i)?, plane(c, i)?);
-                    plans.push(
-                        Fp32Gemm::new(
-                            m,
-                            k,
-                            n,
-                            BLayout::Nk,
-                            bf16(a, k),
-                            bf16(b, k),
-                            Fp32Matrix::new(c.address(), c.bytes(), n),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
-                }
-                Fp32Batch::new(&plans).map_err(|e| e.to_string())?;
-                Bound::Fp32(plans)
-            }
-            Form::Mix => {
-                let a = exact(self.tensor(&p.a)?, 2 * batch * rows * width)?;
-                let b = exact(b, 2 * batch * width * columns)?;
-                let c = exact(c.ok_or_else(wrong)?, 2 * batch * rows * columns)?;
-                let mut plans = vec![];
-                for i in 0..batch {
-                    let (a, b, c) = (plane(a, i)?, plane(b, i)?, plane(c, i)?);
-                    plans.push(
-                        Gemm::bf16(m, k, n, bf16(a, k), bf16(b, n), bf16(c, n))
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                Bound::Bf16(plans)
-            }
-        };
-        // A product never stores into a weight, a cache or another owner.
-        for [_, _, (address, bytes)] in bound.spans() {
-            let end = self.scratch.address() + self.scratch.bytes();
-            if address < self.scratch.address() || address + bytes > end {
+            Bound::Bf16(plans)
+        }
+        Form::Folded { parts, sums } => {
+            if parts.len() != sums.len() || parts.is_empty() {
                 return Err(wrong());
             }
+            let b = exact(b, 2 * width * columns * parts.len() as u64)?;
+            let mut plans = vec![];
+            for (i, (part, sum)) in parts.iter().zip(sums).enumerate() {
+                let a = exact(tensor(part)?, 2 * rows * width)?;
+                let block = sub(b, 2 * width * columns * i as u64, 2 * width * columns)?;
+                let c = exact(tensor(sum)?, 4 * rows * columns)?;
+                plans.push(
+                    Fp32Gemm::new(
+                        m,
+                        k,
+                        n,
+                        BLayout::Kn,
+                        bf16(a, k),
+                        bf16(block, n),
+                        Fp32Matrix::new(c.address(), c.bytes(), n),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+            Fp32Batch::new(&plans).map_err(|e| e.to_string())?;
+            Bound::Fp32(plans)
         }
-        Ok(bound)
+        Form::Scores => {
+            let a = exact(tensor(&p.a)?, 2 * batch * rows * width)?;
+            let b = exact(b, 2 * batch * columns * width)?;
+            let c = exact(c.ok_or_else(wrong)?, 4 * batch * rows * columns)?;
+            let mut plans = vec![];
+            for i in 0..batch {
+                let (a, b, c) = (plane(a, i)?, plane(b, i)?, plane(c, i)?);
+                plans.push(
+                    Fp32Gemm::new(
+                        m,
+                        k,
+                        n,
+                        BLayout::Nk,
+                        bf16(a, k),
+                        bf16(b, k),
+                        Fp32Matrix::new(c.address(), c.bytes(), n),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+            Fp32Batch::new(&plans).map_err(|e| e.to_string())?;
+            Bound::Fp32(plans)
+        }
+        Form::Mix => {
+            let a = exact(tensor(&p.a)?, 2 * batch * rows * width)?;
+            let b = exact(b, 2 * batch * width * columns)?;
+            let c = exact(c.ok_or_else(wrong)?, 2 * batch * rows * columns)?;
+            let mut plans = vec![];
+            for i in 0..batch {
+                let (a, b, c) = (plane(a, i)?, plane(b, i)?, plane(c, i)?);
+                plans.push(
+                    Gemm::bf16(m, k, n, bf16(a, k), bf16(b, n), bf16(c, n))
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            Bound::Bf16(plans)
+        }
+    };
+    // A product never stores into a weight, a cache or another owner.
+    for [_, _, (address, bytes)] in bound.spans() {
+        let end = scratch.address() + scratch.bytes();
+        if address < scratch.address() || address + bytes > end {
+            return Err(wrong());
+        }
     }
+    Ok(bound)
 }

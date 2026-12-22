@@ -311,3 +311,36 @@ fn every_replay_grid_fits_and_covers_each_real_query_and_history_chunk() {
         }
     }
 }
+
+#[test]
+fn slot_replay_fails_closed_outside_two_slot_4k_ring4_geometry() {
+    for rows in [1u64, 4u64] {
+        for guid in [
+            "gaudium_gdn_prep",
+            "gaudium_gdn_gate",
+            "gaudium_gdn_f32r",
+            "gaudium_ple_conv",
+            "gaudium_attn_prep",
+            "gaudium_qsa_prep",
+            "gaudium_qsa_score",
+            "gaudium_qsa_select",
+            "gaudium_qsa_gather",
+            "gaudium_qsa_sp_softmax",
+            "gaudium_qsa_sp_out",
+            "gaudium_attn_post_f32",
+            "gaudium_accept_t",
+        ] {
+            assert!(slot_replay(guid, rows, 4, 4096).is_some(), "{guid} r={rows}");
+            assert!(slot_replay(guid, rows, 64, 4096).is_none());
+            assert!(slot_replay(guid, rows, 4, 8192).is_none());
+            assert!(slot_replay(guid, rows, 4, 2048).is_none());
+        }
+        // Shared sequence ops must never bind through per-slot replay.
+        assert!(slot_replay("gaudium_gdn_post", rows, 4, 4096).is_none());
+        assert!(slot_replay("gaudium_ple_gate", rows, 4, 4096).is_none());
+        assert!(slot_replay("gaudium_gdn_f32v", rows, 4, 4096).is_none());
+    }
+    for bad_rows in [0, 2, 3, 8, 32, 64] {
+        assert!(slot_replay("gaudium_gdn_f32r", bad_rows, 4, 4096).is_none());
+    }
+}

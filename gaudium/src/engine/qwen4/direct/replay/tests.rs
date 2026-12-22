@@ -1090,3 +1090,61 @@ fn sixteen_row_release_objects_authenticate_and_match_vlm_mode() {
         assert_eq!(program.small_vlm(), h6, "{guid}");
     }
 }
+
+#[test]
+fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
+    for bad_ring in [0, 1, 2, 3, 5, 8, 16, 32, 128] {
+        assert!(super::contract_ring("gaudium_gdn_f32r", 4, bad_ring).is_none());
+    }
+    for bad_rows in [0, 2, 3, 5, 8, 32, 64] {
+        assert!(super::contract_ring("gaudium_gdn_f32r", bad_rows, 4).is_none());
+    }
+    let spec = spec_35b();
+    for slot_rows in [1u64, 4u64] {
+        let plan = RowsPlan::build_two_slot_replay(&spec, slot_rows).unwrap();
+        let hbm = Arena::hbm(MODEL, 128 << 30).unwrap().backing();
+        let model = hbm.subspan(0, plan.layout.bytes()).unwrap();
+        let scratch = hbm.subspan(SLAB, plan.scratch_bytes).unwrap();
+        let bindings = plan.bind(model, scratch).unwrap();
+        let mut checked = 0usize;
+        for node in plan.graph.node_io_views() {
+            if crate::core::lanes::slot_bound(node.name).is_none() {
+                continue;
+            }
+            let Some(p) = super::contract_ring(node.guid, slot_rows, 4) else {
+                assert!(
+                    matches!(node.guid, "argmax_fwd_bf16" | "gemm" | "batch_gemm")
+                        && !sequence(node.guid),
+                    "missing ring=4 contract for {} ({})",
+                    node.name,
+                    node.guid
+                );
+                continue;
+            };
+            let fields = node.inputs.iter().chain(&node.outputs);
+            for parity in [false, true] {
+                let args: Vec<_> = fields
+                    .clone()
+                    .map(|t| {
+                        let span = bindings.tensor(t.name, parity).unwrap();
+                        let dims: Vec<_> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
+                        Tensor::dense(span, &dims).unwrap()
+                    })
+                    .collect();
+                (p.spec.validate)(&args, p.scalars, &p.space)
+                    .unwrap_or_else(|e| panic!("ring=4 {}: {e}", node.name));
+                // A ring-64 contract must refuse ring-4 buffers on ring-indexed kernels.
+                if matches!(
+                    node.guid,
+                    "gaudium_gdn_prep" | "gaudium_gdn_f32r" | "gaudium_ple_conv"
+                ) {
+                    let ring64 = super::contract(node.guid, slot_rows).unwrap();
+                    assert!((ring64.spec.validate)(&args, ring64.scalars, &ring64.space).is_err());
+                }
+            }
+            checked += 1;
+        }
+        // Two slots * (30 GDN * 3 + 1 PLE conv + 10 QSA * 8 + 1 accept) = 344 slot nodes.
+        assert_eq!(checked, 2 * (30 * 3 + 1 + 10 * 8 + 1));
+    }
+}

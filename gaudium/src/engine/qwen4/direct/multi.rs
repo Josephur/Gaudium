@@ -276,11 +276,50 @@ impl Bound<'_> {
         Ok(Tensor::dense(s, &dims)?)
     }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
-        let replay = !self.p.prompt_only && !self.p.batched
+        let replay = !self.p.prompt_only && !self.p.batched && self.p.slot_spec.is_none()
             && crate::core::lanes::slot_bound(n.name).is_none()
             && replay::contract(n.guid, self.p.rows).is_some();
         let p = if self.p.prompt_only {
             super::wide_prompt::contract(n.guid, self.p.rows, self.p.max_ctx)
+        } else if let Some(cfg) = self.p.slot_spec {
+            if let Some((slot, _)) = crate::core::lanes::slot_bound(n.name) {
+                if u64::try_from(slot).is_ok_and(|s| s >= cfg.lanes) {
+                    return Err(format!("slot {slot} out of range for {}", n.name).into());
+                }
+                if n.guid == "argmax_fwd_bf16" {
+                    if cfg.slot_rows == 1 {
+                        point::contract(n.guid)
+                    } else {
+                        point::rows::Rows::new(cfg.slot_rows)
+                            .ok()
+                            .and_then(|r| point::rows::contract(n.guid, r))
+                    }
+                } else {
+                    super::sequence::slot_replay(n.guid, cfg.slot_rows, cfg.ring, self.p.max_ctx)
+                }
+            } else {
+                // Only shared non-stateful ops may execute across all packed rows of a
+                // multi-slot replay step; per-slot stateful ops must carry a `s{j}_` prefix.
+                if !matches!(
+                    n.guid,
+                    "gaudium_gdn_post"
+                        | "gaudium_ple_gate"
+                        | "gaudium_moe_route"
+                        | "gaudium_moe_act"
+                        | "silu_fwd_bf16"
+                        | "gaudium_hc_norm"
+                        | "gaudium_hc_mix"
+                        | "gaudium_hc_combine"
+                        | "gaudium_hc_comb_norm"
+                ) {
+                    return Err(format!(
+                        "unexpected shared op {} ({}) in multi-slot replay plan",
+                        n.name, n.guid
+                    )
+                    .into());
+                }
+                contract(n.guid, self.p.rows, self.prefill_commit)
+            }
         } else if crate::core::lanes::slot_bound(n.name).is_some() {
             super::sequence::contract_ctx(n.guid, self.p.max_ctx)
         } else if self.p.max_ctx > crate::engine::qwen4::KV_CHUNK
@@ -308,7 +347,15 @@ impl Bound<'_> {
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
         let table = self.b.bank("embed_table")?;
         let residual = self.t("R0")?;
-        if n.inputs.len() != 2 || n.inputs[0].name != "embed_table" || n.inputs[1].name != "ids" {
+        let expected_ids = if self.p.slot_spec.is_some() {
+            "sp_all_ids"
+        } else {
+            "ids"
+        };
+        if n.inputs.len() != 2
+            || n.inputs[0].name != "embed_table"
+            || n.inputs[1].name != expected_ids
+        {
             return Err("unexpected token lookup".into());
         }
         if self.p.rows == 1 {
@@ -447,13 +494,23 @@ impl Bound<'_> {
     // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
     // A route publisher replaces precisely one contiguous expert subgraph.
     fn lower(&self, storage: Span) -> Result<Sequence> {
+        self.lower_with_taps(storage, None)
+    }
+
+    // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
+    // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
+    fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         if storage.bytes() != route_bytes(t)
             || self.id_lines.bytes() != line_bytes(t)
             || !storage.address().is_multiple_of(CACHE_LINE)
+            || !self.id_lines.address().is_multiple_of(CACHE_LINE)
+            || !self.b.disjoint(storage)
+            || !self.b.disjoint(self.id_lines)
+            || storage.overlaps(self.id_lines)
         {
-            return Err("unaligned row plan".into());
+            return Err("unaligned or overlapping row plan".into());
         }
         let mut ops = vec![];
         let mut labels = vec![];
@@ -466,9 +523,10 @@ impl Bound<'_> {
         let mut w12 = 0;
         let mut w3 = 0;
         let mut expected_split = None;
+        let mut seen_ids_cat = false;
         let mut ready = BTreeSet::new();
         let nodes = self.p.graph.node_io_views();
-        for n in &nodes {
+        for (node_idx, n) in nodes.iter().enumerate() {
             if let Some(x) = expected_split.take() {
                 if n.name != x
                     || n.guid != "split"
@@ -575,7 +633,28 @@ impl Bound<'_> {
                 return Err(format!("interleaved operation {}", n.name).into());
             }
             let start = ops.len();
-            if n.name == "embed" {
+            if n.name == "sp_ids_cat" && self.p.slot_spec.is_some() {
+                let cfg = self.p.slot_spec.unwrap();
+                let lanes = usize::try_from(cfg.lanes)?;
+                let expected_inputs = n.inputs.len() == lanes
+                    && n.inputs
+                        .iter()
+                        .enumerate()
+                        .all(|(j, inp)| inp.name == format!("s{j}_ids") && inp.dims == [cfg.slot_rows]);
+                if seen_ids_cat
+                    || n.guid != "concat"
+                    || !expected_inputs
+                    || n.outputs.len() != 1
+                    || n.outputs[0].name != "sp_all_ids"
+                    || n.outputs[0].dims != [t]
+                {
+                    return Err("unexpected multi-slot id concatenation".into());
+                }
+                seen_ids_cat = true;
+            } else if n.name == "embed" {
+                if self.p.slot_spec.is_some() && !seen_ids_cat {
+                    return Err("multi-slot embed preceded sp_ids_cat".into());
+                }
                 self.embedding(n, &mut ops)?;
             } else if n.name == "hc_expand" {
                 if n.guid != "concat"
@@ -647,6 +726,9 @@ impl Bound<'_> {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
                 }
             } else if matches!(n.guid, "split" | "concat" | "reshape") {
+                if self.p.slot_spec.is_some() && !self.p.views.contains(&node_idx) {
+                    return Err(format!("non-view {} ({}) in multi-slot replay", n.name, n.guid).into());
+                }
                 // Zero-copy view aliased by planner::connect()
             } else {
                 ops.push(self.kernel(n).map_err(|e| format!("{}: {e}", n.name))?);
@@ -665,12 +747,28 @@ impl Bound<'_> {
                 cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
             }
         }
+        if let Some(taps_span) = taps {
+            let Some(cfg) = self.p.slot_spec else {
+                return Err("target five-tap capture requires a multi-slot replay plan".into());
+            };
+            let _ = cfg;
+            if !self.b.disjoint(taps_span)
+                || taps_span.overlaps(storage)
+                || taps_span.overlaps(self.id_lines)
+            {
+                return Err("tap capture buffer overlaps target storage".into());
+            }
+            let work = two_slot::lower_taps(&self.b, t, taps_span)?;
+            ops.push(work);
+            labels.push("df_taps".to_owned());
+        }
         let stock = ops.iter().map(Work::stock).sum();
         if published.len() != LAYERS
             || active.is_some()
             || !dense.is_empty()
             || !attn.is_empty()
             || expected_split.is_some()
+            || (self.p.slot_spec.is_some() && !seen_ids_cat)
             || cursor != width.body_words(stock, batches * LAYERS as u32)
             || u64::from(cursor) * 4 > storage.bytes()
         {
@@ -845,20 +943,41 @@ fn panel(label: &str) -> Option<&str> {
     (product.ends_with("_qsa_dot") && index.bytes().all(|b| b.is_ascii_digit())).then_some(product)
 }
 
-// TODO(rusty-bends-overhaul): the model, the slab, the ID lines and the
-// route words are disjoint, aligned spans of one checked HBM range.
-fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
+// TODO(rusty-bends-overhaul): the model, the slab, the ID lines, the
+// route words and the optional drafter tap rows are disjoint, aligned spans
+// of one checked HBM range.
+fn storage_with_taps(p: &RowsPlan, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
-    Ok([
+    let spans = [
         a.persistent(p.layout.bytes(), CACHE_LINE)?,
         a.persistent(p.scratch_bytes, CACHE_LINE)?,
         a.persistent(line_bytes(p.rows), CACHE_LINE)?,
         a.persistent(route_bytes(p.rows), route_bytes(p.rows))?,
-    ])
+    ];
+    let taps = if with_taps {
+        Some(a.persistent(two_slot::tap_bytes(p.rows), CACHE_LINE)?)
+    } else {
+        None
+    };
+    Ok((spans, taps))
+}
+
+#[cfg(test)]
+fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
+    Ok(storage_with_taps(p, false)?.0)
 }
 
 fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
-    let [model, scratch, id_lines, storage] = storage(p)?;
+    proof_with_taps(p, dir, prefill_commit, false)
+}
+
+fn proof_with_taps(
+    p: &RowsPlan,
+    dir: &Path,
+    prefill_commit: bool,
+    with_taps: bool,
+) -> Result<Library> {
+    let ([model, scratch, id_lines, storage], taps) = storage_with_taps(p, with_taps)?;
     let build = |odd| {
         Bound {
             p,
@@ -867,7 +986,7 @@ fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
             id_lines,
             prefill_commit,
         }
-        .lower(storage)
+        .lower_with_taps(storage, taps)
     };
     let first = build(false)?;
     let second = build(true)?;
@@ -2627,4 +2746,5 @@ mod cleanup;
 mod drafter;
 mod group;
 pub(super) mod live;
+pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;

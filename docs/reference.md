@@ -1346,6 +1346,11 @@ Generate options:
                         Requires the matching pinned direct_rows_group128_gaudi2.o or
                         direct_rows_group256_gaudi2.o kernel and a larger workspace.
                         Short tails use the regular panels. Off by default.
+                        For paired Qwen4 greedy DFlash2, add --draft-model <dir>
+                        --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.
+                        Supply an even request count. Each pair finishes before
+                        either lane is reused. Sampling, --seed, --q4-prompt-128,
+                        --q4-prompt-256 and DFusion options are refused here.
   --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation
                         with --model <dir> and --h6 <file>. Supply --prompts-jsonl
                         <file> or --prompt-ids-file <file>. With a token ID file,
