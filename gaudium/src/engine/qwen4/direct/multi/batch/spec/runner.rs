@@ -417,6 +417,8 @@ impl Q4B2SpecRunner {
         stats: &mut AggregateStats,
         mut out_file: Option<&mut File>,
     ) -> Result<()> {
+        // The clock covers the lane reset, as in the K=0 batch.
+        let pair_start = Instant::now();
         if self.needs_pair_reset {
             for slot in 0..LANES {
                 self.reset_target_slot(slot)?;
@@ -445,7 +447,6 @@ impl Q4B2SpecRunner {
         ];
         let idle_ple = PleContext::new(&self.ple.cfg);
         self.live.lane_view(&driver.lane_views());
-        let pair_start = Instant::now();
 
         loop {
             let drafter_pos = {
