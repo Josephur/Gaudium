@@ -70,7 +70,7 @@ pub(in crate::engine::qwen4::direct) fn dflash_plan(
     }
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps).map_err(|e| e.to_string())?;
+        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site)).map_err(|e| e.to_string())?;
     Ok((plan.root, setup.report))
 }
 
@@ -137,7 +137,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref())?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site))?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -183,7 +183,7 @@ pub(super) fn run(
         setup.report.log_plan();
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, load.vision)?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, load.vision, &load.kernels)?;
         owner.verify()?;
         taps = load
             .taps

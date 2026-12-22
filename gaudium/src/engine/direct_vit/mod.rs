@@ -5,8 +5,10 @@
 //! embedding, the merge of neighbouring patches and the rows' final norm. The transformer
 //! layers and the adapter behind the merge run on the card.
 //!
-//! One program over a fixed number of patch slots runs every layer: a copy brings each layer's
-//! weights to where it reads them, because a program per layer would not fit the command memory. A run may hold several images:
+//! The same programs over a fixed number of patch slots run every layer: a copy brings each
+//! layer's weights to where they read them, because a program per layer would not fit the command
+//! memory. A session with routed matrix-engine firmware has less of it, and there the programs
+//! work on one block of rows or one head at a time, with copies in between. A run may hold several images:
 //! every row attends to one contiguous key range (its image, or its window of the image), so
 //! images in one run never see each other. The residual stream stays in f32, scores are f32.
 mod kernels;
@@ -26,7 +28,7 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use kernels::{rows_space, space, CORES, GELU, HEADS, JOIN, KERNELS, LANES, RESIDUAL, SOFTMAX};
-use plan::{Layout, SCORE_ROWS, SCORE_SLOTS};
+use plan::{Layout, Rows, BLOCK_ROWS, SCORE_SLOTS};
 use std::path::Path;
 
 pub(crate) type Error = Box<dyn std::error::Error>;
@@ -58,10 +60,45 @@ fn rows_of(s: Span, width: u32, el: u64, at: u32, rows: u32) -> Result<Span> {
     Ok(s.subspan(u64::from(at) * row, u64::from(rows) * row)?)
 }
 
+/// Completion credits one program may take of a completion group's 128, and those one operation
+/// takes at most: one per tile, or a kernel's signal and the barrier in front of it.
+const CREDITS: u32 = 120;
+
+fn credits_of(op: &Operation) -> u32 {
+    match op {
+        Operation::Gemm(g) => g.tile_count(),
+        Operation::Fp32(g) => g.tile_count(),
+        _ => 2,
+    }
+}
+
+fn shared_bytes(a: Span, b: Span) -> u64 {
+    let end = (a.address() + a.bytes()).min(b.address() + b.bytes());
+    end.saturating_sub(a.address().max(b.address()))
+}
+
+/// How a session takes the encoder's programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    /// Tiled windows: one program for a layer, which writes its score slots again and again.
+    #[default]
+    Windows,
+    /// Without tiled windows a program writes every byte once and completes within one group of
+    /// credits, so a graph is cut into several.
+    Cut,
+}
+
+impl Mode {
+    fn of(tower: &Tower) -> Self {
+        if tower.routed { Self::Cut } else { Self::Windows }
+    }
+}
+
 /// A program's operations with the edges their data needs. The score slots are written again
 /// and again: a write waits for every earlier access to its bytes, a read for the last writes.
 #[derive(Default)]
 struct Graph {
+    mode: Mode,
     nodes: Vec<Node>,
     seen: Vec<(usize, Span, bool)>,
 }
@@ -82,6 +119,33 @@ impl Graph {
         self.nodes.push(Node { op, after });
         self.seen.extend(reads.iter().map(|&s| (id, s, false)));
         self.seen.extend(writes.iter().map(|&s| (id, s, true)));
+    }
+
+    /// The end of the program that starts at node `from`: as many nodes as complete within
+    /// [`CREDITS`], write no byte an earlier one of them reads or writes, and read bytes that
+    /// either all or none of were written in the program.
+    // TODO(rusty-bends-overhaul): consecutive cuts cover every node once, in order; in no program
+    // is an access to a byte followed by a write to it, and no read is written in part.
+    fn cut(&self, from: usize) -> usize {
+        let mut credits = 0;
+        let mut held: Vec<(Span, bool)> = Vec::new();
+        for at in from..self.nodes.len() {
+            credits += credits_of(&self.nodes[at].op);
+            let own: Vec<_> = self.seen.iter().filter(|a| a.0 == at).map(|a| (a.1, a.2)).collect();
+            let clash = own.iter().any(|&(span, write)| {
+                let hits = held.iter().filter(|h| h.0.overlaps(span));
+                if write {
+                    return hits.count() > 0;
+                }
+                let written: u64 = hits.filter(|h| h.1).map(|h| shared_bytes(h.0, span)).sum();
+                written != 0 && written != span.bytes()
+            });
+            if at > from && (credits > CREDITS || clash) {
+                return at;
+            }
+            held.extend(own);
+        }
+        self.nodes.len()
     }
 
     /// Whether `to` is an ancestor of `from`.
@@ -107,7 +171,10 @@ impl Graph {
             let (a, c) = (rows_of(a, k, 2, at, rows)?, rows_of(c, n, 2, at, rows)?);
             let op = if panel {
                 let g = Gemm::bf16_panel_nk(rows, k, n, bf(a, k), bf(w, k), bf(c, n))?;
-                g.with_panel_walk(512, n, false).unwrap_or(g)
+                match self.mode {
+                    Mode::Windows => g.with_panel_walk(512, n, false).unwrap_or(g),
+                    Mode::Cut => g,
+                }
             } else {
                 Gemm::bf16(rows, k, n, bf(a, k), bf(w, n), bf(c, n))?
             };
@@ -153,16 +220,47 @@ pub(crate) struct Patches {
     pub(crate) windows: Vec<usize>,
 }
 
+/// Programs that run over one block of rows or one head after the other.
+struct Stage<P = PreparedDag> {
+    /// Copy `i` brings the results of piece `i - 1` home and piece `i` in. Empty when the programs
+    /// work on the whole.
+    moves: Vec<P>,
+    run: Vec<P>,
+    pieces: usize,
+    /// A piece is a block of rows: blocks without patches are left out.
+    by_rows: bool,
+}
+
+impl<P> Stage<P> {
+    /// Its programs in order, for `patches` used slots.
+    // TODO(rusty-bends-overhaul): every piece that holds a patch runs once, behind its copy in and
+    // in front of its copy out.
+    fn sequence(&self, patches: usize) -> Vec<&P> {
+        let pieces = if self.by_rows { patches.div_ceil(BLOCK_ROWS as usize).min(self.pieces) } else { self.pieces };
+        let mut out = Vec::new();
+        for i in 0..pieces {
+            out.extend(self.moves.get(i));
+            out.extend(&self.run);
+        }
+        out.extend(self.moves.get(pieces));
+        out
+    }
+
+    fn programs(self) -> impl Iterator<Item = P> {
+        self.moves.into_iter().chain(self.run)
+    }
+}
+
 /// An encoder resident on the card.
 pub(crate) struct DirectVit {
     tower: Tower,
     layout: Layout,
     buffer: ResidentBuffer,
-    start: PreparedDag,
+    start: Vec<PreparedDag>,
     /// Brings layer `i`'s weights and key ranges to the layer program.
     fetch: Vec<PreparedDag>,
-    layer: PreparedDag,
-    adapter: PreparedDag,
+    layer: Vec<Stage>,
+    adapter: Vec<PreparedDag>,
 }
 
 /// The kernel files, authenticated. They outlive the session's programs only while those are
@@ -189,12 +287,16 @@ impl DirectVit {
 
     /// Allocate the encoder and prepare its programs. The weights follow in [`Self::load`].
     pub(crate) fn open(session: &mut DagSession, texts: &VitTexts, tower: Tower) -> Result<Self> {
+        if session.has_compact_mme() != tower.routed {
+            return Err("the vision tower was planned for other matrix-engine firmware".into());
+        }
+        let mode = Mode::of(&tower);
         let buffer = session.alloc_hbm_aligned(Self::hbm_bytes(&tower)?, 4096)?;
         let layout = Layout::build(buffer.span(), &tower)?;
         let kernels = texts.0.stage(session)?;
-        let start = prepare(session, &[], |b, g| {
+        let start = prepare(session, mode, &[], |b, g| {
             // The first layer's norm of the rows as uploaded, copied into the residual stream.
-            residual(b, g, &kernels, &tower, layout.input, layout.zero_rows, layout.zero_bias, layout.first_norm, [layout.stream[0], layout.h])
+            residual(b, g, &kernels, &tower, tower.slots, layout.input, layout.zero_rows, layout.zero_bias, layout.first_norm, [layout.stream, layout.h])
         })?;
         let mut fetch = Vec::with_capacity(tower.layers());
         for (from, &whole) in layout.layers.iter().zip(&tower.whole) {
@@ -202,8 +304,8 @@ impl DirectVit {
             nodes.extend(copies(if whole { layout.whole } else { layout.windows }, layout.ranges)?);
             fetch.push(session.prepare(|_| Ok(nodes))?);
         }
-        let layer = prepare(session, &layout.slots(), |b, g| layer(b, g, &kernels, &tower, &layout))?;
-        let adapter = prepare(session, &[], |b, g| adapter(b, g, &kernels, &tower, &layout))?;
+        let layer = stages(session, mode, &kernels, &tower, &layout)?;
+        let adapter = prepare(session, mode, &[], |b, g| adapter(b, g, &kernels, &tower, &layout))?;
         Ok(Self { tower, layout, buffer, start, fetch, layer, adapter })
     }
 
@@ -313,7 +415,7 @@ impl DirectVit {
 
     /// Release the programs, before the session closes.
     pub(crate) fn release(self, session: &mut DagSession) {
-        for program in self.fetch.into_iter().chain([self.start, self.layer, self.adapter]) {
+        for program in self.fetch.into_iter().chain(self.layer.into_iter().flat_map(Stage::programs)).chain(self.start).chain(self.adapter) {
             let _ = session.release(program);
         }
     }
@@ -360,8 +462,9 @@ impl DirectVit {
         self.put(session, self.layout.turn, &turn)?;
         self.put(session, self.layout.whole, &whole)?;
         self.put(session, self.layout.windows, &windows)?;
-        let layers = self.fetch.iter().flat_map(|fetch| [fetch, &self.layer]);
-        let programs: Vec<&PreparedDag> = std::iter::once(&self.start).chain(layers).collect();
+        let layer: Vec<&PreparedDag> = self.layer.iter().flat_map(|s| s.sequence(total)).collect();
+        let layers = self.fetch.iter().flat_map(|fetch| std::iter::once(fetch).chain(layer.iter().copied()));
+        let programs: Vec<&PreparedDag> = self.start.iter().chain(layers).collect();
         session.run_sequence(&programs)?;
         let out = self.get(session, rows_of(self.layout.h, t.width, 2, 0, u32::try_from(total)?)?)?;
         let mut at = 0;
@@ -386,7 +489,7 @@ impl DirectVit {
         }
         let bytes: Vec<u8> = merged.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.put(session, self.layout.merged, &bytes)?;
-        session.run(&self.adapter)?;
+        session.run_sequence(&self.adapter.iter().collect::<Vec<_>>())?;
         let last = t.adapter.len() - 2;
         self.get(session, rows_of(self.layout.adapter[last].out, t.adapter[last + 1], 2, 0, n as u32)?)
     }
@@ -430,16 +533,132 @@ fn copies(from: Span, to: Span) -> Result<Vec<Node>> {
         .collect()
 }
 
+/// The copy between the `heads` parts of `[LANES, blocks * n, heads]` that hold the `n` rows of
+/// block `i`, and a dense `[LANES, n, heads]`.
+fn block_of(whole: Span, block: Span, [n, slots, heads, i]: [u32; 4], out: bool) -> Result<Node> {
+    let [width, pitch] = [n, slots].map(|rows| rows * LANES * 2);
+    let at = u64::from(i * width);
+    let whole = whole.subspan(at, whole.bytes() - at)?;
+    let (from, to, pitches) = if out { (block, whole, [width, pitch]) } else { (whole, block, [pitch, width]) };
+    Ok(Node { op: Operation::Edma(EdmaTransfer::pitched(from, to, heads, width, pitches, Element::Bf16)?), after: vec![] })
+}
+
+/// The copies around `pieces` runs of the same programs: `i` holds the results of piece `i - 1`
+/// and what piece `i` reads.
+fn moves(
+    session: &mut DagSession,
+    pieces: u32,
+    bring: impl Fn(u32) -> Result<Vec<Node>>,
+    take: impl Fn(u32) -> Result<Vec<Node>>,
+) -> Result<Vec<PreparedDag>> {
+    (0..=pieces)
+        .map(|i| {
+            let mut nodes = if i > 0 { take(i - 1)? } else { vec![] };
+            if i < pieces {
+                nodes.extend(bring(i)?);
+            }
+            session.prepare(|_| Ok(nodes))
+        })
+        .collect()
+}
+
+/// The programs of a layer behind its weights' copy.
+fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<Vec<Stage>> {
+    let Some(head) = l.head else {
+        let run = prepare(session, mode, &l.slots(), |b, g| {
+            project_rows(b, g, k, t, l)?;
+            let mut unit = 0;
+            for h in 0..t.heads {
+                let of = |s: Span| rows_of(s, LANES, 2, h * t.slots, t.slots);
+                attend(b, g, k, t, l, [of(l.heads[0])?, of(l.heads[1])?, of(l.heads[2])?, of(l.mixed)?], &mut unit)?;
+            }
+            finish_rows(b, g, k, t, l)
+        })?;
+        return Ok(vec![Stage { moves: vec![], run, pieces: 1, by_rows: false }]);
+    };
+    let (r, blocks) = (&l.rows, t.slots / l.rows.n);
+    let block = |whole: Span, part: Span, width: u32, el: u64, i: u32, out: bool| {
+        let whole = rows_of(whole, width, el, i * r.n, r.n)?;
+        if out { copies(part, whole) } else { copies(whole, part) }
+    };
+    let split = |whole: Span, part: Span, i: u32, out: bool| block_of(whole, part, [r.n, t.slots, t.heads, i], out);
+    let front = Stage {
+        moves: moves(
+            session,
+            blocks,
+            |i| Ok([block(l.h, r.h, t.width, 2, i, false)?, block(l.turn, r.turn, LANES, 4, i, false)?].concat()),
+            |i| l.heads.iter().zip(r.heads).map(|(&whole, part)| split(whole, part, i, true)).collect(),
+        )?,
+        run: prepare(session, mode, &[], |b, g| project_rows(b, g, k, t, l))?,
+        pieces: blocks as usize,
+        by_rows: true,
+    };
+    let of = |s: Span, h: u32| rows_of(s, LANES, 2, h * t.slots, t.slots);
+    let heads = Stage {
+        moves: moves(
+            session,
+            t.heads,
+            |h| Ok([copies(of(l.heads[0], h)?, head[0])?, copies(of(l.heads[1], h)?, head[1])?, copies(of(l.heads[2], h)?, head[2])?].concat()),
+            |h| copies(head[3], of(l.mixed, h)?),
+        )?,
+        run: prepare(session, mode, &[], |b, g| attend(b, g, k, t, l, head, &mut 0))?,
+        pieces: t.heads as usize,
+        by_rows: false,
+    };
+    let back = Stage {
+        moves: moves(
+            session,
+            blocks,
+            |i| {
+                let mut nodes = block(l.stream, r.stream[0], t.width, 4, i, false)?;
+                nodes.push(split(l.mixed, r.mixed, i, false)?);
+                Ok(nodes)
+            },
+            |i| Ok([block(l.stream, r.stream[2], t.width, 4, i, true)?, block(l.h, r.next_h, t.width, 2, i, true)?].concat()),
+        )?,
+        run: prepare(session, mode, &[], |b, g| finish_rows(b, g, k, t, l))?,
+        pieces: blocks as usize,
+        by_rows: true,
+    };
+    Ok(vec![front, heads, back])
+}
+
+/// The programs that run a graph in order: one, or as many as the session's rules need.
 fn prepare(
     session: &mut DagSession,
+    mode: Mode,
     reuse: &[Span],
-    build: impl FnOnce(&DagBinder<'_>, &mut Graph) -> Result<()>,
-) -> Result<PreparedDag> {
-    Ok(session.prepare_tiled_windows_reusing(reuse, |b| {
-        let mut g = Graph::default();
-        build(b, &mut g).map_err(|e| e.to_string())?;
-        b.with_tiled_reuse(g.nodes, reuse)
-    })?)
+    build: impl Fn(&DagBinder<'_>, &mut Graph) -> Result<()>,
+) -> Result<Vec<PreparedDag>> {
+    let graph = |b: &DagBinder<'_>| {
+        let mut g = Graph { mode, ..Graph::default() };
+        build(b, &mut g).map(|()| g).map_err(|e| e.to_string())
+    };
+    if mode == Mode::Windows {
+        return Ok(vec![session.prepare_tiled_windows_reusing(reuse, |b| b.with_tiled_reuse(graph(b)?.nodes, reuse))?]);
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    loop {
+        let mut left = false;
+        out.push(session.prepare_grouped(|b| {
+            let g = graph(b)?;
+            let end = g.cut(from);
+            left = end < g.nodes.len();
+            let part = g.nodes.into_iter().skip(from).take(end - from).map(|mut n| {
+                // what an earlier program ran is complete
+                n.after.retain(|&a| a >= from);
+                n.after.iter_mut().for_each(|a| *a -= from);
+                n
+            });
+            let part = part.collect();
+            from = end;
+            Ok(part)
+        })?);
+        if !left {
+            return Ok(out);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,13 +667,14 @@ fn residual(
     g: &mut Graph,
     k: &TableKernels<'_>,
     t: &Tower,
+    n: u32,
     x: Span,
     y: Span,
     bias: Span,
     norm: [Span; 2],
     [xo, h]: [Span; 2],
 ) -> Result<()> {
-    let (c, n) = (t.width, t.slots);
+    let c = t.width;
     let op = k.launch(
         b,
         RESIDUAL,
@@ -485,56 +705,73 @@ fn gelu(
     Ok(())
 }
 
-/// The layer whose weights are live: from the normed rows `h` and the residual stream to the
-/// next layer's.
-fn layer(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
-    let w = &l.live;
-    let (n, wide) = (t.slots, t.heads * LANES);
+/// Queries, keys and values of the live layer from its normed rows.
+fn project_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
+    let r: &Rows = &l.rows;
+    let (n, wide) = (r.n, t.heads * LANES);
     let scale = (t.head_dim as f32).sqrt().recip();
-    for (j, (weight, bias)) in w.qkv.iter().enumerate() {
-        g.project([n, t.width, wide], l.h, *weight, l.flat[j])?;
-        let turn = if j == 2 { l.no_turn } else { l.turn };
+    for (j, (weight, bias)) in l.live.qkv.iter().enumerate() {
+        g.project([n, t.width, wide], r.h, *weight, r.flat[j])?;
+        let turn = if j == 2 { r.no_turn } else { r.turn };
         let by = if j == 0 { scale } else { 1f32 };
         let op = k.launch(
             b,
             HEADS,
-            &[(l.flat[j], &[wide, n]), (*bias, &[wide]), (turn, &[LANES, n]), (l.heads[j], &[LANES, n, t.heads])],
+            &[(r.flat[j], &[wide, n]), (*bias, &[wide]), (turn, &[LANES, n]), (r.heads[j], &[LANES, n, t.heads])],
             &[by.to_bits(), u32::from(j == 2)],
             rows_space(n),
         )?;
-        g.push(Operation::Tpc(op), &[l.flat[j], *bias, turn], &[l.heads[j]]);
+        g.push(Operation::Tpc(op), &[r.flat[j], *bias, turn], &[r.heads[j]]);
     }
-    let mut unit = 0;
-    for h in 0..t.heads {
-        let head = |s: Span| rows_of(s, LANES, 2, h * n, n);
-        let (q, keys, values, out) = (head(l.heads[0])?, head(l.heads[1])?, head(l.heads[2])?, head(l.mixed)?);
-        for at in (0..n).step_by(SCORE_ROWS as usize) {
-            let rows = SCORE_ROWS.min(n - at);
-            let slot = unit % SCORE_SLOTS;
-            unit += 1;
-            let scores = rows_of(l.scores[slot], n, 4, 0, rows)?;
-            let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
-            let (q, out) = (rows_of(q, LANES, 2, at, rows)?, rows_of(out, LANES, 2, at, rows)?);
-            let range = rows_of(l.ranges, 2, 4, at, rows)?;
-            let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
-            let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
-            g.push(Operation::Fp32(op), &[q, keys], &[scores]);
-            let op = k.launch(b, SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
-            g.push(Operation::Tpc(op), &[scores, range], &[weights]);
-            let op = Gemm::bf16(rows, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
-            g.push(Operation::Gemm(op), &[weights, values], &[out]);
-        }
+    Ok(())
+}
+
+/// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
+/// the score blocks, which take the score slots in turn.
+fn attend(
+    b: &DagBinder<'_>,
+    g: &mut Graph,
+    k: &TableKernels<'_>,
+    t: &Tower,
+    l: &Layout,
+    [q, keys, values, out]: [Span; 4],
+    unit: &mut usize,
+) -> Result<()> {
+    let n = t.slots;
+    let block = t.score_rows();
+    for at in (0..n).step_by(block as usize) {
+        let rows = block.min(n - at);
+        let slot = *unit % SCORE_SLOTS;
+        *unit += 1;
+        let scores = rows_of(l.scores[slot], n, 4, 0, rows)?;
+        let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
+        let (q, out) = (rows_of(q, LANES, 2, at, rows)?, rows_of(out, LANES, 2, at, rows)?);
+        let range = rows_of(l.ranges, 2, 4, at, rows)?;
+        let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
+        let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
+        g.push(Operation::Fp32(op), &[q, keys], &[scores]);
+        let op = k.launch(b, SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
+        g.push(Operation::Tpc(op), &[scores, range], &[weights]);
+        let op = Gemm::bf16(rows, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
+        g.push(Operation::Gemm(op), &[weights, values], &[out]);
     }
-    let op = k.launch(b, JOIN, &[(l.mixed, &[LANES, n, t.heads]), (l.joined, &[wide, n])], &[], rows_space(n))?;
-    g.push(Operation::Tpc(op), &[l.mixed], &[l.joined]);
-    g.project([n, wide, t.width], l.joined, w.out.0, l.attended)?;
-    residual(b, g, k, t, l.stream[0], l.attended, w.out.1, w.norm2, [l.stream[1], l.h2])?;
-    let inner = t.inner();
-    g.project([n, t.width, inner], l.h2, w.up.0, l.up)?;
-    gelu(b, g, k, t.gelu_tanh, [inner, n], [l.up, w.up.1, l.active])?;
-    g.project([n, inner, t.width], l.active, w.down.0, l.down)?;
-    // `h` and the first stream are rewritten: every reader of them ran before this node.
-    residual(b, g, k, t, l.stream[1], l.down, w.down.1, w.next, [l.stream[0], l.h])
+    Ok(())
+}
+
+/// The live layer behind its attention: from the residual stream to the next layer's, and to its
+/// normed rows.
+fn finish_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
+    let (w, r) = (&l.live, &l.rows);
+    let (n, wide, inner) = (r.n, t.heads * LANES, t.inner());
+    let op = k.launch(b, JOIN, &[(r.mixed, &[LANES, n, t.heads]), (r.joined, &[wide, n])], &[], rows_space(n))?;
+    g.push(Operation::Tpc(op), &[r.mixed], &[r.joined]);
+    g.project([n, wide, t.width], r.joined, w.out.0, r.attended)?;
+    residual(b, g, k, t, n, r.stream[0], r.attended, w.out.1, w.norm2, [r.stream[1], r.h2])?;
+    g.project([n, t.width, inner], r.h2, w.up.0, r.up)?;
+    gelu(b, g, k, t.gelu_tanh, [inner, n], [r.up, w.up.1, r.active])?;
+    g.project([n, inner, t.width], r.active, w.down.0, r.down)?;
+    // Without blocks this rewrites `h` and the first stream: every reader ran before this node.
+    residual(b, g, k, t, n, r.stream[1], r.down, w.down.1, w.next, [r.stream[2], r.next_h])
 }
 
 fn adapter(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {

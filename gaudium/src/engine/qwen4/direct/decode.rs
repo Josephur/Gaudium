@@ -23,6 +23,8 @@ use crate::{
     synapse::profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
+use crate::engine::direct_vit::{qwen_vl::{self, Site}, Tower};
+use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
     runtime::dag::{CompactSetupPolicy, DagConfig, DagSession, ResidentBuffer},
@@ -114,8 +116,27 @@ impl Request {
     }
 }
 
+/// The vision tower and where this load places its encoder. Decided the same way where the HBM is
+/// planned and where the card is opened. `None`: images are not taken.
+pub(super) fn vision_site(cfg: &EngineConfig) -> Reply<Option<(VisionSpec, Site)>> {
+    if cfg.vision_max_patches == 0 {
+        return Ok(None);
+    }
+    let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
+    vs.gelu_bf16 = cfg.vision_gelu_bf16;
+    if vs.out_hidden != HIDDEN as u64 || vs.merge != 2 || vs.patch == 0 {
+        return Err("incompatible Qwen4 Direct vision geometry".into());
+    }
+    let site = match cfg.vision_device {
+        // Qwen4 Direct always runs routed matrix-engine firmware.
+        VisDevice::VisCard => Site::Card(Tower { routed: true, ..qwen_vl::tower(&vs, cfg.vision_max_patches)? }),
+        VisDevice::VisHost => Site::Host(cfg.vision_host_budget_bytes),
+    };
+    Ok(Some((vs, site)))
+}
+
 struct Load {
-    vision: Option<(VisionSpec, u64)>,
+    vision: Option<(VisionSpec, Site)>,
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
@@ -243,26 +264,21 @@ pub(super) fn load_with_transport(
         readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
     )?;
     let info = draft.as_ref().map(speculative::Config::info);
-    let vision = if cfg.vision_max_patches > 0 {
-        if draft.is_none() || cfg.vision_device != crate::verified::VisDevice::VisHost {
-            return Err("Qwen4 Direct vision needs the block verifier and host vision".into());
+    let site = vision_site(cfg)?;
+    if site.is_some() {
+        let mrope = site.as_ref().map_or(0, |(vs, _)| vs.mrope_section.iter().sum::<u64>());
+        if draft.is_none() || spec.rotary_dim != 64 || mrope != spec.rotary_dim / 2 {
+            return Err("Qwen4 Direct vision needs the block verifier and its rotary geometry".into());
         }
-        let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
-        vs.gelu_bf16 = cfg.vision_gelu_bf16;
-        if vs.out_hidden != HIDDEN as u64 || vs.merge != 2 || vs.patch == 0
-            || spec.rotary_dim != 64 || vs.mrope_section.iter().sum::<u64>() != spec.rotary_dim / 2
-        {
-            return Err("incompatible Qwen4 Direct vision geometry".into());
-        }
-        Some(vs)
-    } else { None };
+    }
+    let vision = site.as_ref().map(|(vs, _)| vs.clone());
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let stats = cache::Stats::default();
     let load = Load {
-        vision: vision.clone().map(|v| (v, cfg.vision_host_budget_bytes)),
+        vision: site,
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
