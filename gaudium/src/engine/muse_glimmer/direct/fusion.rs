@@ -10,6 +10,7 @@
 //! The owner thread drives the device and holds no learned state. Every call
 //! into the DFusion head travels as a [`Call`] to the thread that issued the
 //! request, which holds the real tap (in a routed worker: the parent process).
+use super::layout::Drafter;
 use super::{Result, DRAFT_K, MAX_CTX, ROWS, VOCAB};
 use crate::dfusion::Tap;
 use std::{
@@ -34,7 +35,7 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub(super) fn info(self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    pub(super) fn info(self, drafter: Drafter) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
         self.has_block()
             .then(|| crate::engine::qwen3::spec::readout::SpecInfo {
                 method: if self.has_drafter() {
@@ -45,9 +46,11 @@ impl Mode {
                 draft_k: vec![WIDTH],
                 samples: true,
                 tree: None,
-                drafter_matrix: self
-                    .has_drafter()
-                    .then_some(crate::synapse::ffi::SynDataType::Bf16),
+                drafter_matrix: match drafter {
+                    Drafter::Absent => None,
+                    Drafter::Bf16 => Some(crate::synapse::ffi::SynDataType::Bf16),
+                    Drafter::Fp8 => Some(crate::synapse::ffi::SynDataType::Fp8_143),
+                },
             })
     }
 

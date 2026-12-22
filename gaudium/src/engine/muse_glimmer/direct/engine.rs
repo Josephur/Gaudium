@@ -9,6 +9,7 @@ use super::super::vision::{
     card::{tower, CardVision},
     Front, GlimmerVision,
 };
+use super::layout::Drafter;
 use super::runtime::EmbedRows;
 use super::{
     default_kernels_dir,
@@ -94,7 +95,10 @@ fn layout_report(
         mem_report.add(
             crate::verified::HbmCat::CatWeights,
             "draft-weights",
-            "DFlash2 drafter weights, KV and scratch",
+            match layout.draft.fp8 {
+                true => "DFlash2 drafter weights (fp8 o_proj / mlp / lm_head), KV and scratch",
+                false => "DFlash2 drafter weights (bf16), KV and scratch",
+            },
             layout.draft_bytes,
         );
     }
@@ -162,7 +166,7 @@ fn layout_report(
 /// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
 // TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
 pub(crate) fn plan_report_for(
-    draft: bool,
+    draft: Drafter,
     fp8: bool,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
@@ -207,6 +211,7 @@ struct Load {
     spec: ModelSpec,
     mode: Mode,
     draft_dir: Option<PathBuf>,
+    drafter: Drafter,
     vision: bool,
     /// The vision encoder on the card; without one it runs on the host.
     vit: Option<Tower>,
@@ -369,6 +374,7 @@ pub(super) struct Engine {
     max_ctx: u64,
     model: ModelSpec,
     mode: Mode,
+    drafter: Drafter,
     vision_spec: Option<VisionSpec>,
     pub(super) limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
@@ -912,7 +918,7 @@ fn owner_loop(
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let (planned, planned_total) = plan_report_for(
-        load.mode.has_drafter(),
+        load.drafter,
         load.fp8.is_some(),
         plan.as_ref(),
         load.vit.as_ref(),
@@ -941,7 +947,7 @@ fn owner_loop(
         &load.spec,
         max_ctx_u32,
         load.mode.has_block() || load.calib.is_some(),
-        load.mode.has_drafter(),
+        load.drafter,
         load.calib.is_some(),
         draft_scale,
         load.fp8.as_ref(),
@@ -1179,14 +1185,19 @@ fn fits_context(prompt: usize, max_new: usize, context: u32) -> bool {
     prompt > 0 && prompt.checked_add(max_new).is_some_and(|n| n <= context as usize)
 }
 
-fn serving_bytes_mode(draft: bool, fp8: bool, max_ctx: u32) -> u64 {
+/// The drafter a load of `cfg` runs and its format: `--draft-fp8`, else the target's.
+pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode, fp8: bool) -> Drafter {
+    Drafter::resolve(mode.has_drafter(), fp8, cfg.step.draft_fp8)
+}
+
+fn serving_bytes_mode(draft: Drafter, fp8: bool, max_ctx: u32) -> u64 {
     super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, None, max_ctx) + SESSION_BYTES
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
 /// without a drafter or taps, with BF16 weights at full 1M context.
 pub fn serving_bytes() -> u64 {
-    serving_bytes_mode(false, false, MAX_CTX)
+    serving_bytes_mode(Drafter::Absent, false, MAX_CTX)
 }
 
 /// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
@@ -1206,7 +1217,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     }
     let taps = tap_plan(cfg, profile)?;
     Ok(plan_report_for(
-        mode.has_drafter(),
+        drafter_of(cfg, mode, fp8),
         fp8,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
@@ -1274,6 +1285,7 @@ pub(super) fn load_owner(
     // Refuse a tap this load cannot run before a thread or the card is taken.
     tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
+    let drafter = drafter_of(cfg, mode, spec.fp8_weights);
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
@@ -1289,6 +1301,7 @@ pub(super) fn load_owner(
         spec: spec.clone(),
         mode,
         draft_dir,
+        drafter,
         vision: cfg.vision_max_patches > 0,
         vit: vision_tower(cfg)?,
         prefix: prompt::slots(cfg),
@@ -1324,6 +1337,7 @@ pub(super) fn load_owner(
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
         model: spec,
         mode,
+        drafter,
         limits: ImageLimits::new(cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
@@ -1539,7 +1553,7 @@ impl GenEngine for Engine {
         Some(cal.lock().unwrap_or_else(|e| e.into_inner()).table())
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
-        self.mode.info()
+        self.mode.info(self.drafter)
     }
     fn max_ctx(&self) -> u64 {
         self.max_ctx
@@ -1588,8 +1602,8 @@ mod tests {
     fn a_request_is_admitted_against_the_configured_context_not_the_allocation() {
         use super::super::layout::ModelLayout;
         // 8,192 configured positions allocate one 16,384-key chunk.
-        let bytes = ModelLayout::required_hbm_bytes_for_ctx(false, false, None, 8192);
-        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, false, false, None, 8192).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, 8192);
+        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, false, None, 8192).unwrap();
         assert_eq!((l.max_kv_tokens(), l.context_tokens()), (16_384, 8192));
         let ctx = l.context_tokens();
         assert!(super::fits_context(8000, 192, ctx));
@@ -1749,15 +1763,16 @@ mod tests {
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for fp8 in [false, true] {
-                let (report, total) = plan_report_for(draft, fp8, None, None, 0, MAX_CTX).unwrap();
+                let drafter = Drafter::resolve(draft, fp8, None);
+                let (report, total) = plan_report_for(drafter, fp8, None, None, 0, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
-                assert_eq!(total, serving_bytes_mode(draft, fp8, MAX_CTX));
+                assert_eq!(total, serving_bytes_mode(drafter, fp8, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(false, false, None, None, 0, MAX_CTX).unwrap();
-        let (draft_plan, _) = plan_report_for(true, false, None, None, 0, MAX_CTX).unwrap();
+        let (plain_plan, _) = plan_report_for(Drafter::Absent, false, None, None, 0, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(Drafter::Bf16, false, None, None, 0, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
@@ -1765,6 +1780,33 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
+    }
+
+    // The drafter follows the target's format unless one was asked for, and
+    // the plan is sized for the format that will be loaded.
+    #[test]
+    fn the_drafter_format_is_chosen_apart_from_the_targets() {
+        assert_eq!(Drafter::resolve(true, true, None), Drafter::Fp8);
+        assert_eq!(Drafter::resolve(true, false, None), Drafter::Bf16);
+        assert_eq!(Drafter::resolve(true, true, Some(false)), Drafter::Bf16);
+        assert_eq!(Drafter::resolve(true, false, Some(true)), Drafter::Fp8);
+        for asked in [None, Some(false), Some(true)] {
+            assert_eq!(Drafter::resolve(false, true, asked), Drafter::Absent);
+        }
+        let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
+        c.max_ctx = 131_072;
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            c.precision = precision;
+            let bytes = |asked| {
+                let mut c = c.clone();
+                c.step.draft_fp8 = asked;
+                serving_bytes_for(&c, false).unwrap()
+            };
+            let (bf16, fp8) = (bytes(Some(false)), bytes(Some(true)));
+            assert!(fp8 < bf16, "{fp8} vs {bf16}");
+            let default = if matches!(c.precision, WeightPrecision::Fp8) { fp8 } else { bf16 };
+            assert_eq!(bytes(None), default);
+        }
     }
 
     #[test]
@@ -1793,6 +1835,7 @@ mod tests {
     fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
         let model = super::super::taps::model;
         for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
+            let draft = Drafter::resolve(draft, fp8, None);
             let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 0, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
