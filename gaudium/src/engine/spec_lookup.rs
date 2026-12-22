@@ -79,49 +79,139 @@ impl LookupOpts {
     }
 }
 
-/// The request's tokens with an index of their 4-grams: does the sequence end in tokens that
-/// occurred before? Image and video positions carry -1 and match nothing.
+/// Ends a 4-gram chain (no earlier occurrence).
+const NO_LINK: u32 = u32::MAX;
+
+/// The one prompt-lookup index every drafter's host search shares: a request's tokens with a
+/// hash chain over their 4-grams, so the longest earlier occurrence of the sequence's end is
+/// found in bounded work per query. Image and video positions carry -1: a gram that holds one is
+/// not indexed, and a match never extends across one.
 #[derive(Debug, Clone, Default)]
-pub struct HostLookup {
+pub struct SuffixIndex {
     seq: Vec<i32>,
-    /// Most recent end position of every 4-gram before the sequence's own last one.
-    last: HashMap<[i32; HostLookup::GRAM], usize>,
+    /// Most recent end position of every 4-gram.
+    head: HashMap<[i32; GRAM], u32>,
+    /// Per position: the previous end position of the gram that ends there (`NO_LINK`: none).
+    prev: Vec<u32>,
 }
 
-impl HostLookup {
-    /// Tokens of the shortest match that counts.
-    pub const GRAM: usize = 4;
+/// Tokens of the shortest match that counts (the indexed gram).
+pub const GRAM: usize = 4;
 
+/// An earlier occurrence of the sequence's end: it ends at `end` and `len` tokens match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuffixMatch {
+    pub end: usize,
+    pub len: usize,
+}
+
+impl SuffixIndex {
     pub fn new(history: &[i32]) -> Self {
-        let mut s = Self::default();
+        let cap = history.len().saturating_add(256);
+        let mut s = Self {
+            seq: Vec::with_capacity(cap),
+            head: HashMap::with_capacity(history.len().min(1 << 18)),
+            prev: Vec::with_capacity(cap),
+        };
         for &t in history {
             s.push(t);
         }
         s
     }
 
-    fn gram(&self, end: usize) -> Option<[i32; Self::GRAM]> {
-        let g: [i32; Self::GRAM] = self.seq.get((end + 1).checked_sub(Self::GRAM)?..=end)?.try_into().ok()?;
+    fn gram(&self, end: usize) -> Option<[i32; GRAM]> {
+        let g: [i32; GRAM] = self.seq.get((end + 1).checked_sub(GRAM)?..=end)?.try_into().ok()?;
         g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
     }
 
+    /// Appends one token (or -1 for an image or video position, which matches nothing).
+    // TODO(rusty-bends-overhaul): every prev[i] is NO_LINK or an earlier position < i whose
+    // gram equals the gram ending at i.
     pub fn push(&mut self, tok: i32) {
-        // the gram that ended the sequence becomes an earlier one
-        if let Some(end) = self.seq.len().checked_sub(1) {
-            if let Some(g) = self.gram(end) {
-                self.last.insert(g, end);
-            }
-        }
+        let idx = self.seq.len();
         self.seq.push(tok);
+        let link = match (self.gram(idx), u32::try_from(idx)) {
+            (Some(g), Ok(at)) if at != NO_LINK => self.head.insert(g, at).unwrap_or(NO_LINK),
+            _ => NO_LINK,
+        };
+        self.prev.push(link);
+    }
+
+    pub fn tokens(&self) -> &[i32] {
+        &self.seq
+    }
+
+    /// Did the sequence's last 4 tokens occur earlier?
+    pub fn seen_before(&self) -> bool {
+        self.prev.last().is_some_and(|&l| l != NO_LINK)
+    }
+
+    /// The longest earlier occurrence of the sequence's end, of at least `GRAM` and at most
+    /// `max_back` tokens, among the `max_chain` most recent occurrences of its last gram; a tie
+    /// goes to the most recent. Also returns the chain hops taken.
+    // TODO(rusty-bends-overhaul): the walk follows strictly decreasing positions for at most
+    // max_chain hops, every comparison stays in bounds, and the match never spans a -1.
+    pub fn longest(&self, max_chain: usize, max_back: usize) -> (Option<SuffixMatch>, usize) {
+        let Some(last) = self.seq.len().checked_sub(1) else {
+            return (None, 0);
+        };
+        let mut cursor = self.prev[last];
+        let (mut best, mut hops) = (None::<SuffixMatch>, 0usize);
+        while cursor != NO_LINK && hops < max_chain {
+            hops += 1;
+            let pos = cursor as usize;
+            let limit = max_back.min(pos + 1);
+            let mut m = GRAM;
+            while m < limit {
+                let a = self.seq[pos - m];
+                if a != self.seq[last - m] || !ds_lookup_extends(a < 0, true) {
+                    break;
+                }
+                m += 1;
+            }
+            if best.is_none_or(|b| m > b.len) {
+                best = Some(SuffixMatch { end: pos, len: m });
+                if m >= max_back {
+                    break;
+                }
+            }
+            cursor = self.prev[pos];
+        }
+        (best, hops)
+    }
+
+    /// The `i`-th token after match `m`, repeating `[m.end + 1 ..= last]` past the sequence's
+    /// end (a repeating span continues itself).
+    // TODO(rusty-bends-overhaul): period = last - m.end >= 1, so the index is in
+    // (m.end + 1)..=last.
+    pub fn continuation(&self, m: SuffixMatch, i: usize) -> i32 {
+        let period = self.seq.len() - 1 - m.end;
+        self.seq[m.end + 1 + i % period]
+    }
+}
+
+/// The request's tokens: does the sequence end in tokens that occurred before? (The gate signal
+/// of a step without a gate.)
+#[derive(Debug, Clone, Default)]
+pub struct HostLookup {
+    index: SuffixIndex,
+}
+
+impl HostLookup {
+    /// Tokens of the shortest match that counts.
+    pub const GRAM: usize = GRAM;
+
+    pub fn new(history: &[i32]) -> Self {
+        Self { index: SuffixIndex::new(history) }
+    }
+
+    pub fn push(&mut self, tok: i32) {
+        self.index.push(tok);
     }
 
     /// Did the last tokens occur earlier in the request?
     pub fn matches(&self) -> bool {
-        self.seq
-            .len()
-            .checked_sub(1)
-            .and_then(|end| self.gram(end))
-            .is_some_and(|g| self.last.contains_key(&g))
+        self.index.seen_before()
     }
 }
 
@@ -141,59 +231,29 @@ fn parse_prompt_lookup_min(value: Option<&str>) -> Option<usize> {
     }
 }
 
-/// Lossless longest-suffix prompt lookup for Direct-SCAL block verifiers.
-///
-/// Maintains an O(1)-per-token hash chain over 4-grams of the request history
-/// (prompt + emitted tokens, ignoring negative/image tokens) and returns a
-/// candidate continuation whenever a suffix of length `>= nmin` occurred earlier.
-/// Because every returned token is still verified by the target's exact block pass,
-/// output tokens remain bit-for-bit identical to K=0 at the same precision.
+/// Lossless longest-suffix prompt lookup for Direct-SCAL block verifiers, on [`SuffixIndex`].
+/// Every returned token is still verified by the target's exact block pass, so output tokens
+/// remain identical to K=0 at the same precision.
 #[derive(Debug, Clone, Default)]
 pub struct SuffixLookup {
-    seq: Vec<i32>,
-    /// Most recent end index of each 4-gram strictly before the current tail.
-    head: HashMap<[i32; SuffixLookup::GRAM], u32>,
-    /// Per-position link to the previous end index of the same 4-gram (`u32::MAX` = none).
-    prev: Vec<u32>,
+    index: SuffixIndex,
 }
 
 impl SuffixLookup {
     /// Indexed anchor n-gram width.
-    pub const GRAM: usize = 4;
+    pub const GRAM: usize = GRAM;
     /// Maximum earlier occurrences inspected per query (most recent first).
     const MAX_CHAIN: usize = 16;
     /// Maximum backward suffix comparison length.
     const MAX_BACK: usize = 64;
 
     pub fn new(history: &[i32]) -> Self {
-        let cap = history.len().saturating_add(256);
-        let mut s = Self {
-            seq: Vec::with_capacity(cap),
-            head: HashMap::with_capacity(history.len().min(1 << 18)),
-            prev: Vec::with_capacity(cap),
-        };
-        for &t in history {
-            s.push(t);
-        }
-        s
-    }
-
-    fn gram_at(&self, end: usize) -> Option<[i32; Self::GRAM]> {
-        let start = (end + 1).checked_sub(Self::GRAM)?;
-        let g: [i32; Self::GRAM] = self.seq.get(start..=end)?.try_into().ok()?;
-        g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
+        Self { index: SuffixIndex::new(history) }
     }
 
     /// Append one committed token (or `-1` for an image/video placeholder that must not match).
     pub fn push(&mut self, tok: i32) {
-        if let Some(end) = self.seq.len().checked_sub(1) {
-            if let (Some(g), Ok(end32)) = (self.gram_at(end), u32::try_from(end)) {
-                let prior = self.head.insert(g, end32).unwrap_or(u32::MAX);
-                self.prev[end] = prior;
-            }
-        }
-        self.seq.push(tok);
-        self.prev.push(u32::MAX);
+        self.index.push(tok);
     }
 
     /// Propose `max_draft` continuation tokens after the current tail token if an earlier
@@ -205,58 +265,214 @@ impl SuffixLookup {
         if max_draft == 0 || vocab <= 0 {
             return None;
         }
-        let nmin = nmin.max(Self::GRAM);
-        let end = self.seq.len().checked_sub(1)?;
-        let g = self.gram_at(end)?;
-        let mut cur = *self.head.get(&g)?;
-        let mut best_len = 0usize;
-        let mut best_p = 0usize;
-        for _ in 0..Self::MAX_CHAIN {
-            if cur == u32::MAX {
-                break;
-            }
-            let p = cur as usize;
-            if p < end {
-                let mut ml = Self::GRAM;
-                while ml < Self::MAX_BACK && p >= ml && end >= ml {
-                    let a = self.seq[p - ml];
-                    let b = self.seq[end - ml];
-                    if a != b || !ds_lookup_extends(a < 0, true) {
-                        break;
-                    }
-                    ml += 1;
-                }
-                if ml > best_len {
-                    best_len = ml;
-                    best_p = p;
-                }
-            }
-            cur = self.prev[p];
-        }
-        if best_len < nmin {
+        let m = self.index.longest(Self::MAX_CHAIN, Self::MAX_BACK).0?;
+        if m.len < nmin.max(GRAM) {
             return None;
         }
-        let period = end - best_p;
-        let mut out = Vec::with_capacity(max_draft);
-        for j in 0..max_draft {
-            let src = best_p + 1 + j;
-            let tok = if src < self.seq.len() {
-                self.seq[src]
-            } else {
-                out[j - period]
-            };
-            if tok < 0 || tok >= vocab {
-                return None;
-            }
-            out.push(tok);
-        }
-        Some(out)
+        (0..max_draft)
+            .map(|j| Some(self.index.continuation(m, j)).filter(|&t| (0..vocab).contains(&t)))
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The host searches as they were before they shared `SuffixIndex`, kept as oracles: the
+    // shared index must give the same answers.
+    #[derive(Debug, Clone, Default)]
+    struct OldHostLookup {
+        seq: Vec<i32>,
+        last: HashMap<[i32; OldHostLookup::GRAM], usize>,
+    }
+
+    impl OldHostLookup {
+        const GRAM: usize = 4;
+
+        fn new(history: &[i32]) -> Self {
+            let mut s = Self::default();
+            for &t in history {
+                s.push(t);
+            }
+            s
+        }
+
+        fn gram(&self, end: usize) -> Option<[i32; Self::GRAM]> {
+            let g: [i32; Self::GRAM] = self.seq.get((end + 1).checked_sub(Self::GRAM)?..=end)?.try_into().ok()?;
+            g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
+        }
+
+        fn push(&mut self, tok: i32) {
+            // the gram that ended the sequence becomes an earlier one
+            if let Some(end) = self.seq.len().checked_sub(1) {
+                if let Some(g) = self.gram(end) {
+                    self.last.insert(g, end);
+                }
+            }
+            self.seq.push(tok);
+        }
+
+        fn matches(&self) -> bool {
+            self.seq
+                .len()
+                .checked_sub(1)
+                .and_then(|end| self.gram(end))
+                .is_some_and(|g| self.last.contains_key(&g))
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct OldSuffixLookup {
+        seq: Vec<i32>,
+        head: HashMap<[i32; OldSuffixLookup::GRAM], u32>,
+        prev: Vec<u32>,
+    }
+
+    impl OldSuffixLookup {
+        pub const GRAM: usize = 4;
+        const MAX_CHAIN: usize = 16;
+        const MAX_BACK: usize = 64;
+
+        fn new(history: &[i32]) -> Self {
+            let cap = history.len().saturating_add(256);
+            let mut s = Self {
+                seq: Vec::with_capacity(cap),
+                head: HashMap::with_capacity(history.len().min(1 << 18)),
+                prev: Vec::with_capacity(cap),
+            };
+            for &t in history {
+                s.push(t);
+            }
+            s
+        }
+
+        fn gram_at(&self, end: usize) -> Option<[i32; Self::GRAM]> {
+            let start = (end + 1).checked_sub(Self::GRAM)?;
+            let g: [i32; Self::GRAM] = self.seq.get(start..=end)?.try_into().ok()?;
+            g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
+        }
+
+        fn push(&mut self, tok: i32) {
+            if let Some(end) = self.seq.len().checked_sub(1) {
+                if let (Some(g), Ok(end32)) = (self.gram_at(end), u32::try_from(end)) {
+                    let prior = self.head.insert(g, end32).unwrap_or(u32::MAX);
+                    self.prev[end] = prior;
+                }
+            }
+            self.seq.push(tok);
+            self.prev.push(u32::MAX);
+        }
+
+        fn propose(&self, max_draft: usize, nmin: usize, vocab: i32) -> Option<Vec<i32>> {
+            if max_draft == 0 || vocab <= 0 {
+                return None;
+            }
+            let nmin = nmin.max(Self::GRAM);
+            let end = self.seq.len().checked_sub(1)?;
+            let g = self.gram_at(end)?;
+            let mut cur = *self.head.get(&g)?;
+            let mut best_len = 0usize;
+            let mut best_p = 0usize;
+            for _ in 0..Self::MAX_CHAIN {
+                if cur == u32::MAX {
+                    break;
+                }
+                let p = cur as usize;
+                if p < end {
+                    let mut ml = Self::GRAM;
+                    while ml < Self::MAX_BACK && p >= ml && end >= ml {
+                        let a = self.seq[p - ml];
+                        let b = self.seq[end - ml];
+                        if a != b || !ds_lookup_extends(a < 0, true) {
+                            break;
+                        }
+                        ml += 1;
+                    }
+                    if ml > best_len {
+                        best_len = ml;
+                        best_p = p;
+                    }
+                }
+                cur = self.prev[p];
+            }
+            if best_len < nmin {
+                return None;
+            }
+            let period = end - best_p;
+            let mut out = Vec::with_capacity(max_draft);
+            for j in 0..max_draft {
+                let src = best_p + 1 + j;
+                let tok = if src < self.seq.len() {
+                    self.seq[src]
+                } else {
+                    out[j - period]
+                };
+                if tok < 0 || tok >= vocab {
+                    return None;
+                }
+                out.push(tok);
+            }
+            Some(out)
+        }
+    }
+
+
+    /// A small-alphabet sequence with repeats, images (-1) and occasional out-of-vocab ids.
+    fn noisy_sequence(seed: u64, n: usize, alphabet: i32, images: bool) -> Vec<i32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut out: Vec<i32> = Vec::with_capacity(n);
+        while out.len() < n {
+            let r = next();
+            if r % 7 == 0 && out.len() > 8 {
+                // copy an earlier span: what prompt lookup is for
+                let from = (next() as usize) % (out.len() - 4);
+                let len = 4 + (next() as usize) % 40;
+                for i in 0..len {
+                    let t = out[from + i % (out.len() - from)];
+                    out.push(t);
+                }
+            } else if images && r % 31 == 0 {
+                out.extend([-1; 3]);
+            } else {
+                out.push((r >> 8) as i32 % alphabet);
+            }
+        }
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn the_shared_index_gives_the_old_host_searches_answers_token_by_token() {
+        for seed in 1..=40u64 {
+            for (alphabet, images) in [(3, true), (5, false), (11, true), (64, false)] {
+                let seq = noisy_sequence(seed, 700, alphabet, images);
+                let split = (seed as usize * 37) % 300;
+                let (mut h, mut oh) = (HostLookup::new(&seq[..split]), OldHostLookup::new(&seq[..split]));
+                let (mut s, mut os) = (SuffixLookup::new(&seq[..split]), OldSuffixLookup::new(&seq[..split]));
+                for &t in &seq[split..] {
+                    h.push(t);
+                    oh.push(t);
+                    s.push(t);
+                    os.push(t);
+                    assert_eq!(h.matches(), oh.matches(), "seed {seed}");
+                    for (draft, nmin, vocab) in [(1, 4, 64), (3, 5, 64), (7, 8, 64), (15, 4, alphabet - 1)] {
+                        assert_eq!(
+                            s.propose(draft, nmin, vocab),
+                            os.propose(draft, nmin, vocab),
+                            "seed {seed} alphabet {alphabet} draft {draft} nmin {nmin}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_host_search_finds_repeated_ends_and_never_an_image_span() {

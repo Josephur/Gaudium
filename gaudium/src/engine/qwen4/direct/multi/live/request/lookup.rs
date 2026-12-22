@@ -8,19 +8,16 @@
 //! skipping the ~1.0 ms block pass and `blk_scores` readout.
 
 use super::{width, Result, KV_CHUNK, VOCAB};
-use std::collections::HashMap;
+use crate::engine::qwen3::spec::lookup::{SuffixIndex, SuffixMatch};
 
 /// Maximum committed token history indexed for one 4K Direct DFlash2 request.
 pub(super) const MAX_HISTORY: usize = KV_CHUNK as usize;
-/// Exact n-gram anchor length for the hash chain.
-pub(super) const GRAM: usize = 4;
+/// Exact n-gram anchor length for the hash chain (the shared index's).
+pub(super) const GRAM: usize = crate::engine::qwen3::spec::lookup::GRAM;
 /// Maximum backward suffix extension measured per candidate occurrence.
 pub(super) const MAX_MATCH: usize = 32;
 /// Hard bound on hash-chain hops per query (guarantees bounded O(1) CPU work).
 pub(super) const MAX_CHAIN: usize = 128;
-
-const NO_PREV: u16 = u16::MAX;
-const _: () = assert!(MAX_HISTORY < NO_PREV as usize);
 
 // Adaptive regime thresholds tuned for a 4K window against Direct BF16 DFlash2
 // step costs (~7.8 / 9.3 / 12.4 ms with Mode::Context vs ~10.7 ms baseline at
@@ -66,17 +63,10 @@ pub(super) enum StepOrigin {
     Lookup(LookupMeta),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Match {
-    end: usize,
-    len: usize,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct SuffixLookup {
-    history: Vec<i32>,
-    prev: Vec<u16>,
-    head: HashMap<[i32; GRAM], u16>,
+    /// Committed tokens and their 4-gram chain (the index every family's lookup shares).
+    index: SuffixIndex,
     closed: bool,
     sampled: bool,
     regime: Regime,
@@ -115,9 +105,7 @@ fn budget_width(need: u64) -> usize {
 impl SuffixLookup {
     pub(super) fn new(sampled: bool) -> Self {
         Self {
-            history: Vec::with_capacity(256),
-            prev: Vec::with_capacity(256),
-            head: HashMap::new(),
+            index: SuffixIndex::new(&[]),
             closed: false,
             sampled,
             regime: Regime::Cold,
@@ -134,95 +122,43 @@ impl SuffixLookup {
     ///
     /// Never pass padded prompt suffixes or speculative draft tokens here.
     // TODO(rusty-bends-overhaul): only validated committed tokens in 0..VOCAB
-    // enter history; history.len() never exceeds MAX_HISTORY and every prev[i]
-    // edge strictly decreases (prev[i] < i or NO_PREV).
+    // enter history, and history.len() never exceeds MAX_HISTORY.
     pub(super) fn push_committed(&mut self, tokens: &[i32]) -> Result<()> {
         for &tok in tokens {
             if !valid_token(tok) {
                 return Err("invalid committed lookup token".into());
             }
-            if self.closed || self.history.len() >= MAX_HISTORY {
+            if self.closed || self.index.tokens().len() >= MAX_HISTORY {
                 // Terminal token at/past KV_CHUNK cannot start a speculative
                 // step anyway; close cleanly without overflowing MAX_HISTORY.
                 self.closed = true;
                 continue;
             }
-            let idx = self.history.len();
-            self.history.push(tok);
-            let link = if idx + 1 >= GRAM {
-                let gram: [i32; GRAM] = self.history[idx + 1 - GRAM..=idx]
-                    .try_into()
-                    .map_err(|_| "invalid lookup gram")?;
-                self.head.insert(gram, idx as u16).unwrap_or(NO_PREV)
-            } else {
-                NO_PREV
-            };
-            debug_assert!(link == NO_PREV || usize::from(link) < idx);
-            self.prev.push(link);
+            self.index.push(tok);
         }
         Ok(())
     }
 
-    /// Finds the longest suffix match ending strictly before `last`, breaking
-    /// ties toward the most recent occurrence, within `MAX_CHAIN` hops.
-    // TODO(rusty-bends-overhaul): chain traversal follows strictly decreasing
-    // indices for at most MAX_CHAIN steps, and every backward extension stays
-    // in bounds (m <= pos < last).
-    fn find_match(&mut self) -> Option<Match> {
-        #[cfg(test)]
-        {
-            self.stats.chain_hops_last = 0;
-        }
-        if self.closed || self.history.len() <= GRAM {
+    /// Finds the longest suffix match ending strictly before the last token, breaking
+    /// ties toward the most recent occurrence, within `MAX_CHAIN` hops (the shared index).
+    fn find_match(&mut self) -> Option<SuffixMatch> {
+        if self.closed || self.index.tokens().len() <= GRAM {
+            #[cfg(test)]
+            {
+                self.stats.chain_hops_last = 0;
+            }
             return None;
         }
-        let last = self.history.len() - 1;
-        let mut cursor = self.prev[last];
-        if cursor == NO_PREV {
-            return None;
-        }
-        let mut best_len = 0usize;
-        let mut best_end = 0usize;
-        let mut hops = 0usize;
-        while cursor != NO_PREV && hops < MAX_CHAIN {
-            hops += 1;
-            let pos = usize::from(cursor);
-            debug_assert!(pos < last && pos + 1 >= GRAM);
-            let mut m = GRAM;
-            let limit = MAX_MATCH.min(pos + 1);
-            while m < limit && self.history[pos - m] == self.history[last - m] {
-                m += 1;
-            }
-            if m > best_len {
-                best_len = m;
-                best_end = pos;
-                if m == MAX_MATCH {
-                    break;
-                }
-            }
-            let next = self.prev[pos];
-            debug_assert!(next == NO_PREV || usize::from(next) < pos);
-            cursor = next;
-        }
+        let (m, _hops) = self.index.longest(MAX_CHAIN, MAX_MATCH);
         #[cfg(test)]
         {
-            self.stats.chain_hops_last = hops;
+            self.stats.chain_hops_last = _hops;
         }
-        (best_len >= GRAM).then_some(Match {
-            end: best_end,
-            len: best_len,
-        })
+        m
     }
 
-    /// Returns the `i`-th continuation token after `m.end`, wrapping
-    /// periodically across `[m.end + 1 ..= last]` for repeating spans.
-    // TODO(rusty-bends-overhaul): period = last - m.end >= 1, so
-    // m.end + 1 + (i % period) is always in (m.end + 1)..=last < history.len().
-    fn continuation_token(&self, m: Match, offset: usize) -> i32 {
-        let last = self.history.len() - 1;
-        let period = last - m.end;
-        let idx = m.end + 1 + (offset % period);
-        self.history[idx]
+    fn continuation_token(&self, m: SuffixMatch, offset: usize) -> i32 {
+        self.index.continuation(m, offset)
     }
 
     fn cold_min_match(&self) -> usize {
@@ -263,7 +199,8 @@ impl SuffixLookup {
         if !matches!(max_width, 2 | 4 | 8) || next_pos + max_width > MAX_HISTORY {
             return Err("invalid lookup schedule width".into());
         }
-        if self.history.len() != next_pos + 1 || self.history.last() != Some(&anchor) {
+        let history = self.index.tokens();
+        if history.len() != next_pos + 1 || history.last() != Some(&anchor) {
             return Err("lookup history cursor drift".into());
         }
         let Some(matched) = self.find_match() else {
@@ -483,7 +420,7 @@ impl SuffixLookup {
 
     #[cfg(test)]
     pub(super) fn history(&self) -> &[i32] {
-        &self.history
+        self.index.tokens()
     }
 
     #[cfg(test)]
@@ -505,6 +442,92 @@ impl SuffixLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Qwen4 search as it was before it shared `SuffixIndex` (a `u16` hash chain over the
+    /// committed tokens), kept as the oracle the shared index must agree with.
+    struct OldChain {
+        history: Vec<i32>,
+        prev: Vec<u16>,
+        head: std::collections::HashMap<[i32; GRAM], u16>,
+    }
+
+    impl OldChain {
+        fn push(&mut self, tok: i32) {
+            let idx = self.history.len();
+            self.history.push(tok);
+            let link = if idx + 1 >= GRAM {
+                let gram: [i32; GRAM] = self.history[idx + 1 - GRAM..=idx].try_into().unwrap();
+                self.head.insert(gram, idx as u16).unwrap_or(u16::MAX)
+            } else {
+                u16::MAX
+            };
+            self.prev.push(link);
+        }
+
+        fn find_match(&self) -> Option<(usize, usize, usize)> {
+            if self.history.len() <= GRAM {
+                return None;
+            }
+            let last = self.history.len() - 1;
+            let mut cursor = self.prev[last];
+            let (mut best_len, mut best_end, mut hops) = (0usize, 0usize, 0usize);
+            while cursor != u16::MAX && hops < MAX_CHAIN {
+                hops += 1;
+                let pos = usize::from(cursor);
+                let mut m = GRAM;
+                let limit = MAX_MATCH.min(pos + 1);
+                while m < limit && self.history[pos - m] == self.history[last - m] {
+                    m += 1;
+                }
+                if m > best_len {
+                    best_len = m;
+                    best_end = pos;
+                    if m == MAX_MATCH {
+                        break;
+                    }
+                }
+                cursor = self.prev[pos];
+            }
+            (best_len >= GRAM).then_some((best_end, best_len, hops))
+        }
+    }
+
+    #[test]
+    fn the_shared_index_finds_the_old_matches_and_continuations() {
+        for seed in 1..=60u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let alphabet = [2u64, 3, 7, 40][seed as usize % 4];
+            let mut lu = SuffixLookup::new(seed % 2 == 0);
+            let mut old = OldChain { history: Vec::new(), prev: Vec::new(), head: Default::default() };
+            while old.history.len() < 1500 {
+                let tok = if next() % 5 == 0 && old.history.len() > 8 {
+                    let from = next() as usize % (old.history.len() - 4);
+                    old.history[from]
+                } else {
+                    (next() % alphabet) as i32
+                };
+                lu.push_committed(&[tok]).unwrap();
+                old.push(tok);
+                let got = lu.find_match();
+                let want = old.find_match();
+                assert_eq!(got.map(|m| (m.end, m.len)), want.map(|(e, l, _)| (e, l)), "seed {seed}");
+                assert_eq!(lu.stats().chain_hops_last, want.map_or(lu.stats().chain_hops_last, |w| w.2));
+                if let Some(m) = got {
+                    let last = old.history.len() - 1;
+                    for j in 0..9 {
+                        let period = last - m.end;
+                        assert_eq!(lu.continuation_token(m, j), old.history[m.end + 1 + j % period]);
+                    }
+                }
+            }
+        }
+    }
 
     fn push_and_propose(
         lu: &mut SuffixLookup,
