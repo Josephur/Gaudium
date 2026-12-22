@@ -4441,6 +4441,10 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
     if matches!(action.as_str(), "register" | "heads" | "select_head" | "management") {
         return registry::handle(state, req, loopback, stream, &action, &val);
     }
+    // The model screen's catalog follows the rule of `load` and the other engine actions (the
+    // route's key when one is set), not the stricter one of the registry's editing actions: the
+    // screen reads it to switch models and features from any browser that may switch them, and
+    // it changes nothing (#459).
     if action == "setup" {
         write_json(stream, 200, &setup::catalog(state));
         return;

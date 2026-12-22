@@ -13,6 +13,15 @@ that committed panel. Smaller panels and speculative decisions keep their
 original replay semantics. The convolution history still uses the true
 previous slot. No BF16 mirror or reassociation is involved.
 
+With the commit on, a single-stream 64-row prompt panel also skips the MoE
+assignments of its padding rows (the rows after the last real one): its route
+plan uses `direct_rows_group_trim_gaudi2.o`, its combine
+`direct_mcomb_pad_gaudi2.o`, which writes zeros for those rows, and the
+engine checks the routed counters against the exact bounds for the real
+rows. Batched, prompt-only and smaller panels keep the full route plan. This
+used to need the `q4-direct-t64-trim` build feature; it is now part of every
+build, and the feature name has no effect.
+
 ## Measurements
 
 The initial card screen used BF16 weights, head, KV and DFlash2, FP32 GDN,
