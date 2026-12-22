@@ -419,7 +419,8 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 
 With `--card-queue <tool>` the server is an ordinary member of the site's card queue
 (`card-sharing.md`, the protocol): it opens the card only after the queue granted it, and gives it back
-by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--idle-release`). Without
+by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--card-fair-max-wait`,
+`--idle-release`). Without
 the flag nothing changes (`--idle-park`).
 
 A request that finds the card with another job queues for it in the user lane: next after the running
