@@ -6712,19 +6712,39 @@ fn a_thinking_budget_closes_the_reasoning_and_the_answer_follows() {
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
     assert_eq!(h.prompts.lock().unwrap().len(), 4);
 
-    // with `reasoning_format: "none"` the budget is not applied, and `ignored` says so
-    h.script(&format!("{thought}\n</think>\n\nshown"));
+    // with `reasoning_format: "none"` the reasoning stays in the content, and the budget still
+    // closes it at the cap: the same tokens and the same second prompt as with the split form
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
     let (status, r) = h.chat(
-        r#","max_tokens":64,"thinking_budget_tokens":4,"reasoning_format":"none""#,
+        r#","max_tokens":64,"thinking_budget_tokens":4,"reasoning_format":"none","gaudium_return_tokens":true"#,
     );
     assert_eq!(status, 200, "{}", r.dump());
-    let ignored = at(&r, &["gaudium", "ignored"]).dump();
-    assert!(
-        ignored.contains("thinking_budget_tokens") && ignored.contains("reasoning_format"),
-        "{ignored}"
+    let ignored = r.get("gaudium").and_then(|g| g.get("ignored")).map(JsonValue::dump);
+    assert!(ignored.is_none(), "{ignored:?}");
+    let msg = at(&r, &["choices", "0", "message"]);
+    assert!(msg.get("reasoning_content").is_none(), "{}", r.dump());
+    assert_eq!(
+        s(msg, &["content"]),
+        format!("{}</think>\n\nThe answer.", tok.decode(&kept, false))
     );
-    assert!(s(&r, &["choices", "0", "message", "content"]).contains("shown"));
-    assert_eq!(h.prompts.lock().unwrap().len(), 5);
+    assert_eq!(at(&r, &["gaudium", "tokens"]).dump(), ids_json(&want));
+    assert_eq!(at(&r, &["gaudium", "thinking", "reasoning_tokens"]).as_u64(), Some(4));
+    assert_eq!(
+        at(&r, &["gaudium", "thinking", "forced_close"]),
+        &JsonValue::Bool(true)
+    );
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 6);
+    assert_eq!(prompts[5], prompts[1]);
+    // a reply that closes its reasoning inside the budget runs once, its text as generated
+    h.script("short\n</think>\n\nDone.");
+    let (status, r) = h.chat(
+        r#","max_tokens":64,"thinking_budget_tokens":40,"reasoning_format":"none""#,
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "short\n</think>\n\nDone.");
+    assert_eq!(h.prompts.lock().unwrap().len(), 7);
 
     // a completion has no reasoning span: the budget is not applied (one generation, the text
     // as generated) and the field is reported as unknown
@@ -6747,7 +6767,7 @@ fn a_thinking_budget_closes_the_reasoning_and_the_answer_follows() {
         "{text}"
     );
     assert!(r.get("gaudium").and_then(|g| g.get("thinking")).is_none(), "{text}");
-    assert_eq!(h.prompts.lock().unwrap().len(), 6);
+    assert_eq!(h.prompts.lock().unwrap().len(), 8);
 }
 
 /// A report whose tokens the server replaced (a thinking-budget cut) or joined gives its rates

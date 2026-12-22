@@ -6742,12 +6742,6 @@ fn run_prompt(
             ));
             None
         }
-        Some(_) if !split_reasoning => {
-            ignored.push(format!(
-                "{think_field} (not applied with reasoning_format \"none\": the reasoning is not tracked apart from the content)"
-            ));
-            None
-        }
         Some(b) => Some(ThinkBudget::new(b, max_new, think_close_ids.len() as u64)),
     };
     // The answer after a forced close is a second generation: the penalties' counts of the
@@ -7244,7 +7238,26 @@ fn run_prompt(
     struct Gen<'t> {
         decoder: StreamDecoder<'t>,
         parser: OutputParser,
+        /// With `reasoning_format: "none"` and a thinking budget: a parser that reads the same
+        /// text with the reasoning split off, only to tell where the reasoning span is (the
+        /// reply's own parser leaves it in the content and does not track it).
+        think_span: Option<OutputParser>,
         choices: Vec<usize>,
+    }
+    impl Gen<'_> {
+        /// The text read so far leaves the reply inside its reasoning span.
+        fn in_reasoning(&self) -> bool {
+            self.think_span
+                .as_ref()
+                .map_or_else(|| self.parser.in_reasoning(), OutputParser::in_reasoning)
+        }
+
+        fn feed(&mut self, text: &str) -> Delta {
+            if let Some(span) = &mut self.think_span {
+                span.feed(text);
+            }
+            self.parser.feed(text)
+        }
     }
     let n_out = n_choices as usize;
     let mut gens: Vec<Gen<'_>> = (0..runs)
@@ -7265,9 +7278,13 @@ fn run_prompt(
             if prompt.single_call {
                 parser.set_max_calls(1);
             }
+            let think_span = (think_budget.is_some() && !split_reasoning).then(|| {
+                OutputParser::new(prompt.reasoning_open, true, None, Vec::new(), m.format.clone())
+            });
             Gen {
                 decoder: StreamDecoder::new(&m.tokenizer),
                 parser,
+                think_span,
                 choices: choices::choices_of(r, runs, n_out),
             }
         })
@@ -7367,7 +7384,7 @@ fn run_prompt(
     // A forced tool call's opening is already in the prompt: each parser reads it first.
     if !prompt.forced_prefix.is_empty() {
         for g in gens.iter_mut() {
-            let d = g.parser.feed(&prompt.forced_prefix);
+            let d = g.feed(&prompt.forced_prefix);
             for &c in &g.choices {
                 outs[c].lock().unwrap().add(d.clone());
             }
@@ -7471,7 +7488,7 @@ fn run_prompt(
                 if think_cut.get().is_some() {
                     return;
                 }
-                match tb.step(g.parser.in_reasoning()) {
+                match tb.step(g.in_reasoning()) {
                     ThinkStep::Keep => {}
                     step @ (ThinkStep::Close | ThinkStep::End) => {
                         // The engine stops this generation; what runs next runs under a fresh
@@ -7541,7 +7558,7 @@ fn run_prompt(
                 let delta = if piece.is_empty() {
                     Delta::default()
                 } else {
-                    g.parser.feed(&piece)
+                    g.feed(&piece)
                 };
                 // a stop string, or the call limit: this generation ends here
                 if g.parser.stopped() {
