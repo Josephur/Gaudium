@@ -108,10 +108,11 @@ sampler's chosen token. If a mask leaves no valid continuation, the request ends
 with an error and its lane is released. The batched K = 0 recipe reserves one BF16
 vocabulary row per slot and copies only requested rows back to the host.
 
-On Gemma 4 and Inkling 2 served one request at a time, a request with `logprobs` runs the
-plain K = 0 loop: no drafter and no enqueue-ahead, so the host reads each token's logits
-row after its launch. Inkling 2's row is soft-capped on the host as its sampler caps it.
-In lanes, both refuse `logprobs` with a 400.
+On Gemma 4 and Inkling 2, a request with `logprobs` runs K = 0 steps and the host reads
+each token's logits row after its launch. Served one request at a time, it runs the plain
+loop: no drafter and no enqueue-ahead. In lanes, its slot runs the batched K = 0 step, which
+keeps one logits row per slot; the other lanes keep their drafter. Inkling 2's row is
+soft-capped on the host as its sampler caps it.
 
 **Audio.** Check `modalities.audio` in `/props` before sending a clip. The
 [Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and

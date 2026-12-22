@@ -1231,11 +1231,30 @@ pub(super) fn append_g4_logits_as(
     t: u64,
     inter: bool,
 ) -> TensorId {
+    append_g4_logits_parts(gb, d, h_final, t, inter, inter)
+}
+
+/// [`append_g4_logits_as`] whose final rows (`logits`, soft-capped when the model caps) are a
+/// persistent tensor the host can read back, the uncapped GEMM output staying an intermediate:
+/// the batched `K = 0` step's rows, read for a slot that asks for logprobs.
+pub(super) fn append_g4_logits_kept(gb: &mut GraphBuilder, d: &G4Dims, h_final: TensorId, t: u64) -> TensorId {
+    append_g4_logits_parts(gb, d, h_final, t, true, false)
+}
+
+fn append_g4_logits_parts(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    h_final: TensorId,
+    t: u64,
+    raw_inter: bool,
+    out_inter: bool,
+) -> TensorId {
     let capped = d.softcap > 0.0;
     let raw_name = if capped { "logits_raw" } else { "logits" };
-    let logits = g4_linear_as(gb, h_final, "embed_table", d.hid, d.vocab, t, raw_name, inter);
+    let raw_as = if capped { raw_inter } else { out_inter };
+    let logits = g4_linear_as(gb, h_final, "embed_table", d.hid, d.vocab, t, raw_name, raw_as);
     if capped {
-        let c = g4_tensor(gb, "logits", SynDataType::Bf16, &[d.vocab, t], inter);
+        let c = g4_tensor(gb, "logits", SynDataType::Bf16, &[d.vocab, t], out_inter);
         gb.add_node(
             "gaudium_ga_softcap",
             "softcap",

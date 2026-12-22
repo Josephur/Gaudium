@@ -96,7 +96,8 @@ pub fn build_batched_step_graph(
         .collect();
     let ts = vec![1; b as usize];
     let (h_final, _) = append_g4_trunk_batched(&mut gb, d, ids, &cursors, &ts, lmax, nch);
-    let logits = append_g4_logits_as(&mut gb, d, h_final, b, true);
+    // (kept: a slot that asks for logprobs reads its row, `lane_logprob`)
+    let logits = append_g4_logits_kept(&mut gb, d, h_final, b);
     let tokens = gb.add_persistent_tensor("tokens", i32t, &[1, b]);
 
     if sampled {
@@ -421,6 +422,16 @@ fn is_lane0_io(name: &str) -> bool {
     name == "io_cursor0" || name == "io_samp_f0" || name == "io_samp_i0" || name == "io_steer0"
 }
 
+/// The kept logits rows of a batched `K = 0` step graph (`append_g4_logits_kept`), with their
+/// bytes.
+fn k0_kept_rows(gb: &GraphBuilder) -> Vec<(String, u64)> {
+    gb.persistent_tensor_specs()
+        .into_iter()
+        .filter(|(name, ..)| name == "logits")
+        .map(|(name, _, _, bytes)| (name, bytes))
+        .collect()
+}
+
 impl G4LaneSpecs {
     pub fn build(
         n: usize,
@@ -458,6 +469,16 @@ impl G4LaneSpecs {
                 continue;
             }
             act_specs.insert(name, bytes);
+        }
+        // A speculative engine's slots that run batched `K = 0` steps (the context's tail, a
+        // request asking for logprobs) bind the `K = 0` step's kept logits rows too, which the
+        // widest (speculative) step does not have.
+        if kd > 0 {
+            let k0 = G4StepKey { t: 1, kd: 0, ..widest_key };
+            for (name, bytes) in k0_kept_rows(&family.graph(dims, sc, max_ctx, &k0)?) {
+                let e = act_specs.entry(name).or_insert(0);
+                *e = (*e).max(bytes);
+            }
         }
         let io_specs = io_specs(n, can_sample, dims.steer.is_some());
         let sp_lane_specs = if sc.is_some() {
@@ -1414,6 +1435,15 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
                 eng.live.lane_first(ttft_ms);
+                if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
+                    let _ = eng.dev.sync_all();
+                    fail_start(eng, lane, run.breaker.as_deref(), &e);
+                    if live_alone(eng) {
+                        eng.live.end_request();
+                    }
+                    (run.out)(done_event(Err(e.clone()), eng, false));
+                    return Err(e);
+                }
                 run.emit(first_tok);
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
@@ -1620,6 +1650,20 @@ fn prepare_launch(
     }
     rt.launches.insert(lk, prepared);
     Ok(())
+}
+
+/// Logprobs: slot `slot` of the `b`-slot batched `K = 0` step just synchronised gave `tok` to
+/// `run` (nothing is read when the request does not ask).
+fn k0_logprob(eng: &mut Gemma4Engine, run: &Run, slot: usize, b: usize, tok: i32) -> Result<(), String> {
+    let Some(tap) = run.params.logprobs.as_ref() else {
+        return Ok(());
+    };
+    let base = eng.lanes.as_ref().expect("lanes").base.get("logits").copied();
+    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
+    let sp = dev_sample_params(&run.params, eng.spec.vocab);
+    let vocab = eng.spec.vocab;
+    // (the head graph soft-capped the rows)
+    graph_shared::push_lane_logprob(&eng.dev, &mut eng.stage_io, Some(tap), base, (slot as u64, b as u64), (vocab, vocab), 0.0, &sp, tok)
 }
 
 fn k0_step(
@@ -2051,11 +2095,13 @@ fn spec_group_step(
         return Ok(());
     }
 
+    // a slot asking for logprobs runs batched `K = 0` steps, whose logits rows are kept
     let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
         let run = runs[l].as_ref().expect("decoding lane");
-        rope_len_opt.is_some_and(|rope_len| {
-            crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
-        })
+        run.params.logprobs.is_none()
+            && rope_len_opt.is_some_and(|rope_len| {
+                crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
+            })
     });
 
     if !stepping.is_empty() {
@@ -2082,11 +2128,12 @@ fn spec_group_step(
         let before = taps_before(eng, runs, &single);
         // (its launch, marked by `k0_step`, reported to the live record)
         eng.live.step(single.len() as u64, 0, 0);
-        for (&lane, &tok) in single.iter().zip(&toks) {
+        for (j, (&lane, &tok)) in single.iter().zip(&toks).enumerate() {
             let run = runs[lane].as_mut().expect("decoding lane");
             run.advance(1, 1);
             run.observe_cancel();
             if !run.done() {
+                k0_logprob(eng, run, j, single.len(), tok)?;
                 run.emit(tok);
             }
             if run.done() {
@@ -2275,11 +2322,12 @@ fn serve_loop(
         } else if !group.is_empty() {
             let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
             let before = taps_before(eng, runs, &group);
-            for (&lane, &tok) in group.iter().zip(&toks) {
+            for (j, (&lane, &tok)) in group.iter().zip(&toks).enumerate() {
                 let run = runs[lane].as_mut().expect("decoding lane");
                 run.advance(1, 1);
                 run.observe_cancel();
                 if !run.done() {
+                    k0_logprob(eng, run, j, group.len(), tok)?;
                     run.emit(tok);
                 }
                 if run.done() {
@@ -2447,6 +2495,8 @@ mod tests {
                     && slot_bound(n).is_none()
                     && !is_step_io(n)
                     && !spec::is_bound_or_spec_state(n)
+                    // the batched `K = 0` step's kept rows, read for logprobs
+                    && n != "logits"
             })
             .collect()
     }
@@ -2560,6 +2610,10 @@ mod tests {
                     bad.is_empty(),
                     "{label} sampled={sampled}: unexpected persistent step acts: {bad:?}"
                 );
+                // the rows a slot asking for logprobs reads: one capped row per slot, the GEMM's
+                // uncapped rows staying in the workspace
+                assert_eq!(k0_kept_rows(&gb), vec![("logits".to_string(), d.vocab * 4 * 2)], "{label}");
+                assert!(!gb.persistent_tensor_specs().iter().any(|t| t.0 == "logits_raw"), "{label}");
                 let kept = gb.kept_names();
                 let mut unshared_kv = 0usize;
                 for l in 0..d.n_layers {
@@ -2697,6 +2751,8 @@ mod tests {
             assert_eq!(cells(&k0).len(), b as usize);
             let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, b, 8, 7, false, &[]);
             assert!(unexpected_persistent(&gb).iter().all(|n| is_slot_block_cache(n)));
+            // a verify's rows stay in the workspace
+            assert!(k0_kept_rows(&gb).is_empty());
             let mut got = cells(&gb);
             got.sort();
             let mut want: Vec<String> = (0..b).map(|j| format!("s{j}_{}", steer_rt::STEER_DOSE)).collect();

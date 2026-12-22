@@ -5273,11 +5273,11 @@ fn streamed_choices_carry_their_own_logprobs() {
     }
 }
 
-/// A lane model without lane logprob readout (`Gemma4`) still refuses `logprobs` with one
+/// A lane model without lane logprob readout (a drafter's family) still refuses `logprobs` with one
 /// choice and with several alike, before any generation runs.
 #[test]
 fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
-    let h = lane_harness_family(3, ModelFamily::Gemma4);
+    let h = lane_harness_family(3, ModelFamily::Gemma4Assistant);
     let before = h.prompts.lock().unwrap().len();
     for extra in [
         r#","logprobs":true"#,
@@ -5292,7 +5292,7 @@ fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
 
 #[test]
 fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
-    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe, ModelFamily::Gemma4, ModelFamily::Inkling2] {
         check_lane_logprobs(lane_harness_family(3, family));
     }
 }
@@ -8022,9 +8022,15 @@ fn logprob_fields_out_of_range_are_refused() {
         let (status, r) = h.chat(extra);
         assert_eq!(status, 200, "{extra}: {}", r.dump());
     }
-    // a model whose engine has no readout (Gemma 4 in lanes) refuses rather than answering
-    // without logprobs; served one request at a time it reads its rows
-    for (lanes, want) in [(2, 400), (1, 200)] {
+    // a model whose engine has no readout (Muse Glimmer on one lane) refuses rather than answering
+    // without logprobs
+    let h = model_harness_edit("moe", CALL_FORM_TEMPLATE, Some(CALL_FORM_CONFIG), None, |_| {}, |m| {
+        m.spec.family = crate::model_spec::ModelFamily::MuseGlimmer;
+    });
+    let (status, r) = h.chat(",\"logprobs\":true");
+    assert_eq!(status, 400, "{}", r.dump());
+    // Gemma 4 reads its rows one request at a time and in lanes
+    for lanes in [1, 2] {
         let h = model_harness_edit(
             "gemma",
             CALL_FORM_TEMPLATE,
@@ -8035,7 +8041,7 @@ fn logprob_fields_out_of_range_are_refused() {
         );
         h.script("Fine.");
         let (status, r) = h.chat(",\"logprobs\":true");
-        assert_eq!(status, want, "lanes {lanes}: {}", r.dump());
+        assert_eq!(status, 200, "lanes {lanes}: {}", r.dump());
     }
 }
 
