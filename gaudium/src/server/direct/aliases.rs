@@ -348,6 +348,14 @@ struct Selection {
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
 
+/// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
+pub(in crate::server) fn family_of(id: &str) -> Option<crate::model_spec::ModelFamily> {
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    let sel = SELECTION.get()?;
+    let f = (0..3).find(|&f| sel.families[f].as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id)))?;
+    Some([Qwen35Dense, Qwen4Moe, MuseGlimmer][f])
+}
+
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
 /// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
 // TODO(rusty-bends-overhaul): an admitted context passes the same checks at the next start.
