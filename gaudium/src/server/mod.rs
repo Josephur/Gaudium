@@ -311,6 +311,9 @@ pub struct ModelRunOptions {
     pub draft_model: Option<PathBuf>,
     /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: the engine's default).
     pub draft_fp8: Option<bool>,
+    /// Lookup rows after this model's draft block instead of the server's
+    /// (`--draft-lookup <id=L>`; 0: none, and no wider step in its device-memory plan).
+    pub draft_lookup: Option<u64>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
@@ -364,6 +367,7 @@ impl Default for ModelRunOptions {
             ple_tier: None,
             draft_model: None,
             draft_fp8: None,
+            draft_lookup: None,
             precision: None,
             lm_head: None,
             own_mtp: false,
@@ -2827,6 +2831,16 @@ fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
     ks
 }
 
+/// The server's draft options as model `id` takes them: its own lookup rows
+/// (`--draft-lookup <id=L>`) win over the server-wide ones.
+// TODO(rusty-bends-overhaul): an own value, 0 included, is never replaced by the server-wide one.
+fn draft_step_of(cfg: &ServerConfig, id: &str) -> crate::engine::step_opts::StepOpts {
+    let mut step = cfg.draft_step.clone();
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_lookup);
+    step.draft_lookup = own.or(step.draft_lookup);
+    step
+}
+
 /// The one place that turns the server's options into an engine configuration: a model load and
 /// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
 /// other looks up.
@@ -2937,14 +2951,16 @@ fn engine_config_of(
             draft_k.clear();
         }
         let mut draft_k = draft_k;
+        let draft_step = draft_step_of(cfg, id);
         if let SpecMethod::DSpine { draft_model } = &method {
             let hybrid = ModelText::open(dir_of_model)
                 .and_then(|t| t.spec())
                 .is_ok_and(|spec| spec.n_linear_layers() > 0);
-            let applied =
-                cfg.draft_step
-                    .apply_draft_options(&mut qcfg.step, hybrid, qcfg.lanes <= 1);
-            if !applied {
+            let applied = draft_step.apply_draft_options(&mut qcfg.step, hybrid, qcfg.lanes <= 1);
+            // a model that opted out of the server's lookup rows leaves out the widths that
+            // only those rows fill
+            let opted_out = draft_step.draft_lookup == Some(0) && draft_step.draft_block.is_none();
+            if !applied || opted_out {
                 // (a width past the checkpoint's block needs the lookup rows or the longer
                 // block of the draft options, which this model does not take)
                 let block = std::fs::read_to_string(draft_model.join("config.json"))
@@ -2977,8 +2993,7 @@ fn engine_config_of(
                 _ => 0,
             };
             let widest = draft_k.iter().copied().max().unwrap_or(1).max(block);
-            let rows = cfg
-                .draft_step
+            let rows = draft_step
                 .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, widest);
             draft_k = widths_with_lookup(draft_k, rows);
         }

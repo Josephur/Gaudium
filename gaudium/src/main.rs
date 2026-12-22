@@ -772,7 +772,9 @@ fn print_usage() {
          \x20                       --draft-lookup-match also apply to DFlash2 drafters and\n\
          \x20                       Qwen MTP heads (one stream, when a step of 32 rows has room\n\
          \x20                       for the block and the rows): they get one more step width\n\
-         \x20                       that verifies the lookup rows. The output is unchanged\n\
+         \x20                       that verifies the lookup rows. The output is unchanged.\n\
+         \x20                       --draft-lookup <id=L> sets it for one model (0: none, so\n\
+         \x20                       that model plans no memory for the wider step)\n\
          \x20 --no-vision           Load no vision tower: every model is served text only. By default\n\
          \x20                       a model whose checkpoint has a vision tower takes images (JPEG,\n\
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
@@ -5287,6 +5289,14 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            // one model's own lookup rows
+            "--draft-lookup" if args.get(i + 1).is_some_and(|v| v.contains('=')) => {
+                let raw = next_val(&mut i, "--draft-lookup")?;
+                let (opts, rows) = model_opt(&mut per_model, &raw, "--draft-lookup")?;
+                let mut own = gaudium::engine::step_opts::StepOpts::default();
+                own.set_draft_option("--draft-lookup", &rows.to_string_lossy())?;
+                opts.draft_lookup = own.draft_lookup;
             }
             // the DSpine draft options (experiments): every DSpine model takes those it can
             f @ ("--draft-gate"
