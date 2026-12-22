@@ -4404,7 +4404,8 @@ impl Gemma4Engine {
             return Err("prompt must contain at least 1 token".into());
         }
         // penalties, logit_bias and a grammar: the host picks each token from the row it reads
-        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 (`run_generate_inner`)
+        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 or walking the verify
+        // rows of the drafter's steps (`run_generate_inner`)
         if let Some(&bad) = prompt_ids
             .iter()
             .find(|&&id| id < 0 || (id as u64) >= self.spec.vocab)
@@ -4459,11 +4460,9 @@ impl Gemma4Engine {
 
         let prec = self.precision_label();
         // the drafter runs unless the request opted out of speculation (`gaudium_method: "0"`)
-        let drafts = crate::verified::spec_request_runs_drafter(
-            self.specrt.is_some() && self.spec_on,
-            // logprobs: read in the plain loop, which synchronises on every row
-            params.non_speculative || params.logprobs.is_some() || params.host_picked(),
-        ) && crate::circuit_breaker::fast_paths_kept();
+        // (a host-picked request keeps it: its verify rows are walked on the host)
+        let drafts = crate::engine::host_pick::walk_keeps_drafter(self.specrt.is_some() && self.spec_on, params)
+            && crate::circuit_breaker::fast_paths_kept();
         let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| drafts) {
             rt.method_label(self.dims.fp8, params.temperature)
         } else if params.temperature > 0.0 {
@@ -4861,8 +4860,8 @@ impl Gemma4Engine {
             };
 
         // penalties, logit_bias, a grammar: the host picks every token from the row it reads
-        // back, with the request's ledger, at K=0 (no drafter, no enqueue-ahead, no on-card
-        // sampler)
+        // back, with the request's ledger: the drafter's verify rows walked one step at a time
+        // (`spec::decode_sampled`), or at K=0 (no enqueue-ahead, no on-card sampler)
         let mut reader = params.host_picked().then(|| {
             crate::engine::host_pick::Picker::begin(params, prompt_ids.len())
         });
@@ -4892,11 +4891,9 @@ impl Gemma4Engine {
         }
 
         // ---- DECODE, speculative: an engine loaded with a drafter ----
-        if crate::verified::spec_request_runs_drafter(
-            self.specrt.is_some() && self.spec_on,
-            // logprobs: read in the plain loop, which synchronises on every row
-            params.non_speculative || params.logprobs.is_some() || reader.is_some(),
-        ) && crate::circuit_breaker::fast_paths_kept()
+        // (logprobs: read in the plain loop, which synchronises on every row)
+        if crate::engine::host_pick::walk_keeps_drafter(self.specrt.is_some() && self.spec_on, params)
+            && crate::circuit_breaker::fast_paths_kept()
             // (a circuit breaker with nudges keeps its requests in the plain loop, and teacher
             // forcing its requests too: the forced token replaces the engine's after every step)
             && params.force_tokens.is_none()
@@ -4910,7 +4907,8 @@ impl Gemma4Engine {
                 .as_ref()
                 .map(|rt| rt.method_label(self.dims.fp8, params.temperature))
                 .unwrap_or_default();
-            let out = if params.temperature > 0.0 {
+            // (a host-picked request: its rows walked on the host, one step at a time)
+            let out = if params.temperature > 0.0 || reader.is_some() {
                 spec::decode_sampled(
                     self,
                     prompt_ids.len(),
@@ -4921,6 +4919,7 @@ impl Gemma4Engine {
                     is_cancelled,
                     on_token,
                     &mut generated,
+                    reader.as_mut(),
                 )?
             } else {
                 spec::decode(

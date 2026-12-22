@@ -2515,9 +2515,12 @@ pub(super) fn decode(
     })
 }
 
-/// Speculative decode of a sampled request.
+/// Speculative decode of a sampled request, or of one the host picks (penalties, `logit_bias`, a
+/// grammar: `picker`).
 ///
 /// The verify recipe is the greedy one without drafter passes; the acceptance moves to the host.
+/// A host-picked request's rows are read back and walked with its own picker
+/// (`host_pick::Picker::walk`, the pick of its `K = 0` loop), so its stream is that loop's.
 /// Per launch the host enqueues the drafts of the next block (first-block recipe, from the last
 /// sampled token and the final-norm row that predicted it) and the verify step behind them, then
 /// samples the verify rows in order with the engine's position-seeded sampler (row `i` samples
@@ -2536,6 +2539,7 @@ pub(super) fn decode_sampled(
     is_cancelled: &impl Fn() -> bool,
     on_token: &mut impl FnMut(i32),
     generated: &mut Vec<i32>,
+    mut picker: Option<&mut crate::engine::host_pick::Picker>,
 ) -> Result<G4SpecOut, String> {
     let n0 = generated.len();
     let mut cursor = prompt_len as u64;
@@ -2612,9 +2616,15 @@ pub(super) fn decode_sampled(
 
         // host-sampled accept: rows are read and sampled only up to the first mismatch
         let ids = read_i32s(eng, ids0, t as usize)?;
-        let toks = crate::engine::qwen3::spec::chain_emit(&ids[..t as usize], |i| {
-            eng.sample_from_logits(logits + i as u64 * row_bytes, params, (cursor + i as u64) as u32)
-        })?;
+        let toks = match picker.as_deref_mut() {
+            Some(r) => r.walk(params, &ids[..t as usize], cursor, |tok| params.stop_on_eos && is_eos(tok), |i, pos| {
+                let pos = u32::try_from(pos).map_err(|_| "host pick: position overflow")?;
+                eng.read_logits_row(logits + i as u64 * row_bytes, pos)
+            })?,
+            None => crate::engine::qwen3::spec::chain_emit(&ids[..t as usize], |i| {
+                eng.sample_from_logits(logits + i as u64 * row_bytes, params, (cursor + i as u64) as u32)
+            })?,
+        };
         let n_emit = toks.len();
         let a = n_emit - 1;
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;

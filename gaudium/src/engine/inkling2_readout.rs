@@ -348,11 +348,7 @@ impl Inkling2Engine {
     /// The live record's method label of a request: what its decode runs (a request that asks
     /// for the plain loop runs `K = 0` on an engine with a drafter).
     pub(super) fn live_method_label(&self, params: &GenParams) -> String {
-        let runs =
-            crate::verified::spec_request_runs_drafter(
-                self.draft.is_some(),
-                params.non_speculative || params.host_picked(),
-            );
+        let runs = crate::engine::host_pick::walk_keeps_drafter(self.draft.is_some(), params);
         let sc = self.draft.as_ref().filter(|_| runs);
         let prec = precision_label(self.dims.fp8, self.dims.kv_fp8);
         live_label_of(sc, self.spec_rows, prec, params.temperature)

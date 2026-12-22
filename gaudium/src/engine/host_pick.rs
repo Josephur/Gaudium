@@ -5,6 +5,20 @@ use super::{qwen3::samp_rt::dev_params, GenParams};
 use crate::grammar::constraint::{Constraint, Mask};
 use crate::sampler_penalty::{pick_masked_at, PenaltyState};
 
+/// Whether a request keeps the drafter of an engine that verifies one step at a time and walks a
+/// host-picked request's rows ([`Picker::walk`]: Gemma 4 and Inkling 2, one request at a time).
+/// It runs the plain `K = 0` loop only when it asks for it (`gaudium_method: "0"`), asks for log
+/// probabilities (read in that loop) or forces its tokens. Penalties, `logit_bias` and a grammar
+/// keep the drafter.
+// TODO(rusty-bends-overhaul): a host-picked request keeps the drafter exactly when the same
+// request without penalties, bias or grammar does.
+pub(super) fn walk_keeps_drafter(drafter_on: bool, params: &GenParams) -> bool {
+    crate::verified::spec_request_runs_drafter(
+        drafter_on,
+        params.non_speculative || params.logprobs.is_some() || params.force_tokens.is_some(),
+    )
+}
+
 pub(super) struct Picker {
     counts: PenaltyState,
     grammar: Option<Constraint>,
@@ -73,6 +87,30 @@ impl Picker {
         };
         self.commit(params, predicted)?;
         Ok(Some(predicted))
+    }
+
+    /// The tokens one chain verify step emits for this request, as the Qwen3 chain walks them
+    /// (`spec::host_chain_emit`). `ids` is the step's row 0 (the last token emitted, at sequence
+    /// index `cursor`) and its drafts. `row(i, pos)` reads back the logits row the step computed
+    /// after `ids[i]`, at sequence index `pos`. Rows are picked in order, each with the ledger and
+    /// grammar of every token before it. The walk stops at the first pick that differs from the
+    /// next draft, or at an end token. The stream is the request's K=0 stream whatever the drafts
+    /// are, and neither a rejected draft nor a token past an end reaches the ledger.
+    // TODO(rusty-bends-overhaul): row i is picked, at sequence index cursor + i, only after every
+    // draft before it was accepted; the ledger advances once per emitted token.
+    pub(super) fn walk(
+        &mut self,
+        params: &GenParams,
+        ids: &[i32],
+        cursor: u64,
+        is_end: impl Fn(i32) -> bool,
+        mut row: impl FnMut(usize, u64) -> Result<Vec<u16>, String>,
+    ) -> Result<Vec<i32>, String> {
+        super::qwen3::spec::host_chain_emit(ids, is_end, |i| {
+            let pos = cursor.checked_add(i as u64).ok_or("host pick: position overflow")?;
+            let mut r = row(i, pos)?;
+            self.pick(params, &mut r, pos)
+        })
     }
 
     fn commit(&mut self, params: &GenParams, predicted: i32) -> Result<(), String> {
@@ -295,6 +333,99 @@ mod tests {
         assert!(out.windows(2).any(|w| w[0] != w[1]));
     }
 
+    /// Penalties, `logit_bias` and a grammar keep the drafter; the plain loop's own reasons do not.
+    #[test]
+    fn a_host_picked_request_keeps_the_drafter() {
+        let picked = request();
+        assert!(picked.host_picked());
+        assert!(walk_keeps_drafter(true, &picked));
+        assert!(walk_keeps_drafter(true, &GenParams::default()));
+        assert!(!walk_keeps_drafter(false, &picked));
+        for off in [
+            GenParams { non_speculative: true, ..request() },
+            GenParams { logprobs: Some(crate::logprobs::LogprobTap::new(1)), ..request() },
+            GenParams { force_tokens: Some(vec![1]), ..request() },
+        ] {
+            assert!(!walk_keeps_drafter(true, &off));
+        }
+    }
+
+    /// An end token ends a walk: no row after it is read, and the ledger and the grammar never
+    /// see a token past it, even when the next draft is the end token too.
+    #[test]
+    fn a_walk_stops_at_an_end_token() {
+        let p = request();
+        let mut pick = Picker::begin(&p, 4);
+        let mut read = Vec::new();
+        // row 0 picks 1 (the end), the draft agrees; row 1 must not be read
+        let toks = pick
+            .walk(&p, &[2, 1, 1, 2], 3, |t| t == 1, |i, _| {
+                read.push(i);
+                Ok(vec![0x3f80, 0x4040, 0x4000])
+            })
+            .unwrap();
+        assert_eq!((toks, read), (vec![1], vec![0]));
+        assert_eq!(pick.counts.total(), 1);
+    }
+
+    /// A schema request: a drafter that never sees the grammar's mask proposes the unmasked
+    /// argmax, and the walk still emits the masked K=0 stream, greedy and seeded.
+    #[test]
+    fn a_constrained_walk_is_the_k0_stream() {
+        use crate::grammar::vocab::{Kind, TokenTable};
+        const END: i32 = 128;
+        let mut bytes: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let mut kinds = vec![Kind::Text; bytes.len()];
+        bytes.push(Vec::new());
+        kinds.push(Kind::End);
+        let table = std::sync::Arc::new(TokenTable::new(bytes, kinds));
+        let schema = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string","maxLength":6}},"required":["a","b"],"additionalProperties":false}"#;
+        let g = crate::grammar::build::schema_doc(&crate::json::parse_json(schema).unwrap()).unwrap();
+        let start = g.start().unwrap();
+        let plan = std::sync::Arc::new(crate::grammar::constraint::Plan::new(g, table, None, start, "test".into()));
+        // what the unconstrained model wants at every index: prose, not JSON
+        let want: Vec<i32> = b"Sure! Here is the object you asked for.".iter().map(|&b| b as i32).collect();
+        let row_at = |pos: u64| -> Vec<u16> {
+            let top = want.get(pos as usize % want.len()).copied().unwrap();
+            (0..=END)
+                .map(|t| {
+                    let v = if t == top { 12.0 } else if t == END { 11.0 } else { (t % 37) as f32 * 0.25 - (t / 37) as f32 };
+                    crate::fp8::f32_to_bf16_rne(v)
+                })
+                .collect()
+        };
+        for temperature in [0.0, 0.7] {
+            let mut p = GenParams { grammar: Some(plan.clone()), temperature, seed: 5, ..GenParams::default() };
+            p.penalties.vocab = (END + 1) as u64;
+            p.penalties.presence = 0.3;
+            assert!(p.host_picked());
+            let start = 10u64;
+            // K=0
+            let mut k0 = Picker::begin(&p, start as usize + 1);
+            let mut ref_out = Vec::new();
+            for i in 0..80u64 {
+                let t = k0.pick(&p, &mut row_at(start + i), start + i).unwrap();
+                ref_out.push(t);
+                if t == END {
+                    break;
+                }
+            }
+            assert_eq!(*ref_out.last().unwrap(), END, "the schema closes");
+            // speculative: the first token from the prefill row, then steps of three drafts
+            let mut pick = Picker::begin(&p, start as usize + 1);
+            let mut out = vec![pick.pick(&p, &mut row_at(start), start).unwrap()];
+            let mut cursor = start + 1;
+            while *out.last().unwrap() != END && out.len() < 80 {
+                let mut ids = vec![*out.last().unwrap()];
+                ids.extend((1..=3).map(|j| want[(cursor + j) as usize % want.len()]));
+                let toks = pick.walk(&p, &ids, cursor, |t| t == END, |_, pos| Ok(row_at(pos))).unwrap();
+                cursor += toks.len() as u64;
+                out.extend(toks);
+            }
+            assert_eq!(out, ref_out, "T={temperature}");
+        }
+    }
+
     /// The verify rows of one speculative step: row `i` was computed by the card from the
     /// history with drafts `0..i` appended, and the host walks them in order with the shared
     /// pick, committing each token before the next row, and stops at the first pick that
@@ -320,25 +451,22 @@ mod tests {
                             if (done + j + 1) % wrong_every == 0 { (right + 1) % V as i32 } else { right }
                         })
                         .collect();
-                    // the card's rows, from the draft-extended history
-                    let rows: Vec<Vec<u16>> = (0..=k)
-                        .map(|i| {
-                            let mut h = history.clone();
-                            h.extend_from_slice(&drafts[..i]);
-                            model_row(&h)
+                    // the step's rows: the last token, then the drafts the budget leaves room for
+                    let room = (want.len() - done).min(k + 1);
+                    let mut ids = vec![*history.last().unwrap()];
+                    ids.extend_from_slice(&drafts[..room - 1]);
+                    let cursor = history.len() as u64 - 1;
+                    // the card's row i, from the draft-extended history
+                    let base = history.clone();
+                    let toks = pick
+                        .walk(&p, &ids, cursor, |_| false, |i, pos| {
+                            assert_eq!(pos, cursor + i as u64);
+                            let mut h = base.clone();
+                            h.extend_from_slice(&ids[1..=i]);
+                            Ok(model_row(&h))
                         })
-                        .collect();
-                    for (i, row) in rows.into_iter().enumerate() {
-                        if history.len() - prompt.len() == want.len() {
-                            break;
-                        }
-                        let pos = history.len() as u64 - 1;
-                        let t = pick.pick(&p, &mut row.clone(), pos).unwrap();
-                        history.push(t);
-                        if drafts.get(i) != Some(&t) {
-                            break;
-                        }
-                    }
+                        .unwrap();
+                    history.extend_from_slice(&toks);
                     steps += 1;
                 }
                 let got = &history[prompt.len()..];

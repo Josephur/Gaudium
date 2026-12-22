@@ -5288,7 +5288,9 @@ impl Inkling2Engine {
     /// drafts in one pass of `spec_rows` rows and emits the tokens the pass itself gives up to and
     /// including the first one a draft missed. Every emitted token is the pass's own arg-max (or
     /// its own sample at that position), and a pass of several rows gives each row the logits a
-    /// one-row step gives it, so the stream is the `K = 0` stream.
+    /// one-row step gives it, so the stream is the `K = 0` stream. A request the host picks
+    /// (penalties, `logit_bias`, a grammar: `picker`) has the pass's rows read back and walked
+    /// with its own picker (`host_pick::Picker::walk`, the pick of its `K = 0` loop).
     #[allow(clippy::too_many_arguments)]
     fn decode_spec(
         &mut self,
@@ -5299,6 +5301,7 @@ impl Inkling2Engine {
         is_cancelled: &impl Fn() -> bool,
         on_token: &mut impl FnMut(i32),
         generated: &mut Vec<i32>,
+        mut picker: Option<&mut crate::engine::host_pick::Picker>,
     ) -> Result<SpecOutcome, String> {
         let rows = self.spec_rows as usize;
         let k = rows - 1;
@@ -5319,7 +5322,7 @@ impl Inkling2Engine {
         let mut bucket = 0u64;
         let t0 = Instant::now();
         let mut compile_ms = 0.0f64;
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        let sampled_card = params.temperature > 0.0 && self.samp_ready && picker.is_none();
         while budget.remaining() > 0 {
             if is_cancelled() {
                 out.stopped_by_cancel = true;
@@ -5337,8 +5340,12 @@ impl Inkling2Engine {
                 }
                 let b1 = step_bucket((cursor + 1).div_ceil(IK_CHUNK), self.max_chunks);
                 self.ensure_step_mode(1, b1, sampled_card)?;
-                let tok = self.run_step(generated[gi], cursor, b1, params)?;
+                let mut tok = self.run_step(generated[gi], cursor, b1, params)?;
                 let tl = insight_rt::last(self);
+                if let Some(r) = picker.as_deref_mut() {
+                    let mut row = self.read_logits_row(logits, 0, cursor as u32)?;
+                    tok = r.pick(params, &mut row, cursor)?;
+                }
                 insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor, &[generated[gi]], &[tok])?;
                 out.launches += 1;
                 budget.record_emitted(1);
@@ -5406,7 +5413,19 @@ impl Inkling2Engine {
             let t_v = Instant::now();
             let mut got = self.run_rows(&toks, cursor, bucket, !use_mtp, sampled_card)?;
             let tl = insight_rt::last(self);
-            if params.temperature > 0.0 && !sampled_card {
+            if let Some(r) = picker.as_deref_mut() {
+                // the host's tokens: the rows walked in order with the request's own pick, up to
+                // the first that differs from its draft or ends the reply
+                // (no row past the tokens the budget leaves is picked)
+                let room = (n_drafts + 1).min(budget.remaining() as usize);
+                let host = r.walk(params, &toks[..room], cursor, |t| params.stop_on_eos && is_eos(t), |i, pos| {
+                    let pos = u32::try_from(pos).map_err(|_| "host pick: position overflow")?;
+                    self.read_logits_row(logits, i, pos)
+                })?;
+                got[..host.len()].copy_from_slice(&host);
+                // (a walk ended by an end token accepts nothing past it)
+                got.truncate(host.len());
+            } else if params.temperature > 0.0 && !sampled_card {
                 // host-sampler fallback when on-card sampler kernels are absent
                 for r in 0..=n_drafts {
                     got[r] = self.sample_logits_row(logits, r, params, (cursor + r as u64) as u32)?;
@@ -5415,7 +5434,11 @@ impl Inkling2Engine {
                     }
                 }
             }
-            let accepted = chain_accept(&toks[..=n_drafts], &got[..=n_drafts]);
+            let accepted = if picker.is_some() {
+                got.len() - 1
+            } else {
+                chain_accept(&toks[..=n_drafts], &got[..=n_drafts])
+            };
             if use_mtp {
                 // the drafter's context of the verify's rows, queued behind it (the rows past the
                 // accepted ones sit at or beyond the next anchor: never read, written again when
@@ -5498,7 +5521,8 @@ impl Inkling2Engine {
             return Err("prompt must contain at least 1 token".into());
         }
         // penalties, logit_bias and a grammar: the host picks each token from the row it reads
-        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 (`run_generate_inner`)
+        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 or walking the verify
+        // rows of the drafter's passes (`run_generate_inner`)
         if let Some(&bad) = prompt_ids
             .iter()
             .find(|&&id| id < 0 || (id as u64) >= self.dims.vocab_in)
@@ -5945,8 +5969,8 @@ impl Inkling2Engine {
         }
 
         // penalties, logit_bias, a grammar: the host picks every token from the row it reads
-        // back, with the request's ledger, at K=0 (no drafter, no enqueue-ahead, no on-card
-        // sampler)
+        // back, with the request's ledger: the drafter's verify rows walked one pass at a time
+        // (`decode_spec`), or at K=0 (no enqueue-ahead, no on-card sampler)
         let mut reader = params.host_picked().then(|| {
             crate::engine::host_pick::Picker::begin(params, prompt_ids.len())
         });
@@ -5991,10 +6015,8 @@ impl Inkling2Engine {
 
         // ---- DECODE, speculative: an engine loaded with a drafter, unless the request asks
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
-        if crate::verified::spec_request_runs_drafter(
-            self.draft.is_some(),
-            params.non_speculative || reader.is_some(),
-        ) && params.force_tokens.is_none()
+        if crate::engine::host_pick::walk_keeps_drafter(self.draft.is_some(), params)
+            && params.force_tokens.is_none()
             // logprobs: read in the plain loop, which synchronises on every row
             && params.logprobs.is_none()
             // a circuit breaker with nudges keeps its requests in the plain loop
@@ -6012,6 +6034,7 @@ impl Inkling2Engine {
                 is_cancelled,
                 on_token,
                 &mut generated,
+                reader.as_mut(),
             )?;
             self.requests += 1;
             let decode_tokens = generated.len().saturating_sub(1);

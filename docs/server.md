@@ -285,9 +285,12 @@ the shortlist proves the whole row's pick and read in full otherwise (`shortlist
 The proof holds for greedy requests, and for sampled ones whose `top_k` is 64 at most, when the best
 admitted entries beat every token outside the shortlist after that token's largest possible penalty
 or bias. When the grammar admits no token outside the shortlist, nothing outside it is compared.
-Every other engine decodes such requests at K = 0. Gemma 4 and
-Inkling 2 served one request at a time, and the Qwen4 Direct block verifier on its own process, read
-every row back and pick with the same per-position pick. Gemma 4 and Inkling 2 in lanes run such a
+Gemma 4 (DFlash or the assistant drafter) and Inkling 2 (its block drafter), served one request at a
+time, keep their drafter too: the verify runs one step at a time, the request's own picker walks the
+step's rows in order (the same walk as the Qwen3 chain, `host_pick::Picker::walk`), stops at the first
+draft that differs from its pick or at an end token, and the next step's drafts start from the host's
+token. Every other engine decodes such requests at K = 0. The Qwen4 Direct block verifier on its own
+process reads every row back and picks with the same per-position pick. Gemma 4 and Inkling 2 in lanes run such a
 request in the lanes' batched K = 0 steps, which keep one logits row per slot: the host reads its
 slot's row and picks with the request's own picker (the other slots of the step are unaffected); a
 pick that fails (a grammar with no way on, a non-finite row) ends only that request. A Qwen4 Direct
