@@ -44,6 +44,8 @@ pub(super) struct Layout {
     pub(super) prompt_rows: u32,
     // A DFusion seed verifier: target programs only, no drafter storage.
     pub(super) seed: bool,
+    // The context served on these programs (0: all they reach), see `serving`.
+    served: u64,
 }
 #[derive(Default)]
 struct Declare {
@@ -373,12 +375,35 @@ impl Layout {
         self.pinned_kv != 0
     }
 
-    pub(super) fn context(&self) -> u64 {
+    /// The positions the programs reach: their RoPE tables, the drafter they plan and the K/V
+    /// extent this layout reserves.
+    pub(super) fn program(&self) -> u64 {
         if self.long() {
             super::LONG
         } else {
             super::KV_CHUNK
         }
+    }
+
+    /// The context served: no position at or past it is admitted, written or read.
+    pub(super) fn context(&self) -> u64 {
+        if self.served == 0 {
+            self.program()
+        } else {
+            self.served
+        }
+    }
+
+    /// This layout serving a context of `ctx` positions on its programs. A context above
+    /// 4,096 runs the long programs, so its memory is that of their layout.
+    // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
+    // reach, and the long programs serve exactly the contexts above one page.
+    pub(super) fn serving(mut self, ctx: u64) -> Result<Self> {
+        if !super::supported_context(ctx) || ctx > self.program() || (ctx > super::KV_CHUNK) != self.long() {
+            return Err(format!("Direct Qwen3.8 programs of {} positions cannot serve a context of {ctx}", self.program()).into());
+        }
+        self.served = ctx;
+        Ok(self)
     }
 
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {

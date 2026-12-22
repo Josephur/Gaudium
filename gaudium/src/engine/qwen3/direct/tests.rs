@@ -594,6 +594,45 @@ fn only_overlapping_full_width_text_prompts_pair() {
     assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
 }
 
+// Every multiple of 4,096 positions up to 262,144 is served: above one page on the long programs
+// and their layout, with no position at or past the context asked.
+#[test]
+fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
+    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + KV_CHUNK, 12_288 + 512, 0] {
+        assert!(!supported_context(n), "{n}");
+    }
+    let (s, mut long) = model(false);
+    plan_context(&mut long, LONG)?;
+    let whole = layout::Layout::plan(&graphs(&s, &long), true)?;
+    let mut p = GenParams::default();
+    p.max_new = 1;
+    for ctx in [KV_CHUNK, 8_192, 12_288, 32_768, 131_072, LONG - KV_CHUNK, LONG] {
+        assert!(supported_context(ctx), "{ctx}");
+        assert_eq!(program_context(ctx), if ctx == KV_CHUNK { KV_CHUNK } else { LONG });
+        let (_, mut d) = model(false);
+        plan_context(&mut d, ctx)?;
+        // the drafter, the programs and their layout are those of the program context
+        assert_eq!(d.ring, if ctx == KV_CHUNK { 0 } else { RING }, "{ctx}");
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?.serving(ctx)?;
+        assert_eq!((l.context(), l.program(), l.long()), (ctx, program_context(ctx), ctx > KV_CHUNK));
+        if ctx > KV_CHUNK {
+            let fields = |l: &layout::Layout| l.fields.iter().map(|(k, f)| (k.clone(), f.offset, f.bytes)).collect::<Vec<_>>();
+            assert_eq!((l.bytes, l.pinned_kv, fields(&l)), (whole.bytes, whole.pinned_kv, fields(&whole)));
+        }
+        // admission stops at the context asked, with the same reply room as at 262,144
+        let edge = crate::core::budget::advertised_served_ctx(ctx) as usize;
+        assert!(request_widths(ctx, &[15, 7], edge - 1, &p).is_ok(), "{ctx}");
+        assert!(request_widths(ctx, &[15, 7], edge, &p).is_err(), "{ctx}");
+        // a layout serves no context it was not built for
+        let other = if ctx == KV_CHUNK { 8_192 } else { KV_CHUNK };
+        assert!(layout::Layout::plan(&gs, true)?.serving(other).is_err(), "{ctx}");
+        assert!(layout::Layout::plan(&gs, true)?.serving(ctx + 1).is_err(), "{ctx}");
+    }
+    assert!(whole.serving(LONG + KV_CHUNK).is_err());
+    Ok(())
+}
+
 #[test]
 fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
     assert!(!supported_context(LONG + 1));
@@ -923,7 +962,10 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     let mut cfg = seed_config(KV_CHUNK, &[7]);
     cfg.step.draft_fp8 = Some(true);
     assert!(engine::seed_shape(&cfg).is_err());
-    assert!(engine::seed_shape(&seed_config(8192, &[7])).is_err());
+    // (a context that is no whole number of pages, or past the long programs)
+    assert!(engine::seed_shape(&seed_config(8192 + 512, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(8192, &[7])).is_ok());
     cfg = seed_config(KV_CHUNK, &[7]);
     cfg.lanes = 2;
     assert!(engine::seed_shape(&cfg).is_err());

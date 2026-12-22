@@ -59,11 +59,16 @@ mod vision_hooks;
 /// KV cache chunk length (matches `CHUNK = 4096` in `attn_prep_gaudi2.c`).
 pub const KV_CHUNK: u64 = 4096;
 
-/// The two Direct layouts have different pinned tensor and draft-cache shapes.
-/// Keep this admission check available to server preflight on every platform.
+/// The two Direct program sets: one page of K/V at 4,096 positions, and the paged attention of
+/// every longer context, built for this many positions (the checkpoint's native RoPE limit).
 pub(crate) const DIRECT_LONG_CTX: u64 = 262_144;
+/// The contexts Qwen3.8 Direct serves: every multiple of 4,096 positions up to the native
+/// limit. A context above 4,096 runs the long programs, limited to the context asked.
+/// Keep this admission check available to server preflight on every platform.
+// TODO(rusty-bends-overhaul): a served context is a whole number of K/V pages, at least one,
+// and no more than the long programs reach.
 pub(crate) fn direct_context_supported(n: u64) -> bool {
-    matches!(n, KV_CHUNK | DIRECT_LONG_CTX)
+    n.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=DIRECT_LONG_CTX).contains(&n)
 }
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;

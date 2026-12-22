@@ -68,15 +68,15 @@ impl Proposals {
         match self {
             Self::DSpine { dc, .. } => {
                 let gs = super::graphs(model, dc);
-                let layout = super::layout::Layout::plan(&gs, cache)?;
+                let layout = super::layout::Layout::plan(&gs, cache)?.serving(ctx)?;
                 Ok((gs, layout))
             }
             Self::Seed { .. } => {
                 if !super::supported_context(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
-                let gs = super::seed_graphs(model, ctx);
-                let layout = super::layout::Layout::plan_seed(&gs, cache)?;
+                let gs = super::seed_graphs(model, super::program_context(ctx));
+                let layout = super::layout::Layout::plan_seed(&gs, cache)?.serving(ctx)?;
                 Ok((gs, layout))
             }
         }
@@ -174,7 +174,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, a context that is a multiple of 4096 up to 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
     Ok(())
 }

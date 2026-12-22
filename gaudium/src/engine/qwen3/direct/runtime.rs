@@ -269,7 +269,7 @@ impl Runner<'_> {
         if self.images.is_none() && images.is_none() {
             return Ok(());
         }
-        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.context())?;
+        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.program())?;
         for (name, data) in [("rope_c", cos), ("rope_s", sin)] {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
             if f.bytes != data.len() as u64 || f.offset + f.bytes > self.layout.weight_bytes {
@@ -1019,6 +1019,14 @@ pub(super) fn run(
             .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0)?;
     if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
+    }
+    if layout.context() < layout.program() {
+        eprintln!(
+            "[gaudium] Direct {source}: a context of {} positions runs the {}-position programs; its memory is that of their layout (K/V for {} positions)",
+            layout.context(),
+            layout.program(),
+            layout.program(),
+        );
     }
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
@@ -1784,7 +1792,7 @@ impl Runner<'_> {
                     patches,
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    rope_rows: self.layout.context(),
+                    rope_rows: self.layout.program(),
                     rope_delta: im.layout.delta,
                     ..Default::default()
                 });
@@ -2447,7 +2455,7 @@ pub(super) fn plans(
                 continue;
             }
             let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
-            choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
+            choices.extend(p.for_context(layout.long())?.into_iter().map(|c| (visual, c)));
         }
         choices
             .into_iter()

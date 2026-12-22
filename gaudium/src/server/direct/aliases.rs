@@ -925,7 +925,7 @@ mod tests {
     #[test]
     fn only_direct_dspine_can_select_the_full_context() {
         let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
-        for (ctx, ok) in [(4096, true), (8192, false), (262_144, true), (262_145, false)] {
+        for (ctx, ok) in [(4096, true), (8192, true), (8192 + 512, false), (262_144, true), (262_145, false)] {
             cfg.max_ctx = ctx;
             assert_eq!(validate_dspine(&cfg).is_ok(), ok);
         }
