@@ -8,6 +8,10 @@ use super::*;
 const KV: u32 = crate::engine::direct_abi::extent(64 * 4);
 /// The group cursor lines, one per 16,384-row group of the served context (up to 16).
 const GROUP_LINES: u32 = crate::engine::direct_abi::extent(16);
+/// The rows of the RoPE tables the long programs are built with: their programs' positions (at
+/// least the native 262,144, and the served context above them), and for the drafter 256 more.
+/// Any count a kernel's 32-bit row index reaches; the layout holds exactly the rows it plans.
+const ROPE: u32 = crate::engine::direct_abi::extent(i32::MAX as u32);
 
 const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
 const DS_CTXR_PIN: [u8; 48] = pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b");
@@ -19,7 +23,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Paired 512-row prompt tiles: the same, with the queries then scaled
@@ -29,7 +33,7 @@ macro_rules! page {
         guid: "gaudium_attn_prepq",
         params: &[0],
         program: signature!("attn_preprq_gaudi2.o",ATTN_PREPRQ_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Prompt tiles: every TPC takes a block of rows of all 28 head points.
@@ -38,7 +42,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
 }
@@ -49,7 +53,7 @@ macro_rules! ring {
         guid: "gaudium_ds_ctxr",
         params: &[],
         program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10496],
-            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
+            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
     }
     };
 }
@@ -298,7 +302,7 @@ static ROWS: &[Entry] = &[
         guid: "gaudium_df_attn_prep",
         params: &[],
         program: signature!("df_attn_prep_gaudi2.o",DF_ATTN_PREP_PIN,space([40,1,1,1,1],[2,1,1,1,1]),[16],
-            Input(Bf16)=>[4096,16],Input(Bf16)=>[1024,16],Input(Bf16)=>[1024,16],Input(F32)=>[128],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Output(Bf16)=>[128,64,8],Output(Bf16)=>[128,128,8],Output(Bf16)=>[128,128,8]),
+            Input(Bf16)=>[4096,16],Input(Bf16)=>[1024,16],Input(Bf16)=>[1024,16],Input(F32)=>[128],Input(F32)=>[128],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[128,64,8],Output(Bf16)=>[128,128,8],Output(Bf16)=>[128,128,8]),
     },
     Entry {
         guid: "gaudium_ds_softr",

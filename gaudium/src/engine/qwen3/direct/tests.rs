@@ -644,6 +644,39 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
     Ok(())
 }
 
+// Above the native positions the programs, their RoPE tables, the K/V caches and the paged
+// attention are planned for the context itself, any whole number of pages: the memory plan says
+// what it takes. A load is refused past the pages one fold of paged attention takes.
+#[test]
+fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
+    assert_eq!(super::REACH, LONG);
+    for ctx in [LONG + KV_CHUNK, 524_288, 999_424] {
+        assert!(!supported_context(ctx) && whole_pages(ctx), "{ctx}");
+        assert_eq!(program_context(ctx), ctx);
+        for fp8 in [false, true] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            assert_eq!(d.ring, RING, "{ctx}");
+            let gs = graphs_at(&s, &d, ctx);
+            let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
+            assert_eq!((l.context(), l.program(), l.long()), (ctx, ctx, true));
+            let rows = ctx.next_multiple_of(4 * KV_CHUNK);
+            assert_eq!((l.kv_rows(), l.pinned_kv), (rows, 32 * rows * 2048), "{ctx}");
+            // both RoPE tables hold a row for every position the programs reach
+            for t in ["rope_c", "rope_s"] {
+                assert_eq!(l.fields[t].bytes, ctx * 128 * 4, "{ctx} {t}");
+            }
+            // and the drafter's 256 more
+            for t in ["rope128_c", "rope128_s"] {
+                assert_eq!(l.fields[t].bytes, (ctx + 256) * 128 * 4, "{ctx} {t}");
+            }
+            // a layout serves no context past its programs
+            assert!(layout::Layout::plan_ctx(&gs, true, ctx + KV_CHUNK).is_err());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
     assert!(!supported_context(LONG + 1));

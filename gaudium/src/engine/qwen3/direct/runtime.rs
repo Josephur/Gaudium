@@ -1798,7 +1798,7 @@ impl Runner<'_> {
                 let patches = r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum();
                 let images = std::mem::take(&mut r.images);
                 self.lease.before_program()?;
-                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, &cancelled) {
+                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, self.layout.context(), &cancelled) {
                     Ok(im) => im,
                     Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
                     Err(_) if cancelled() => {
