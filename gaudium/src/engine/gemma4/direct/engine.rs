@@ -32,6 +32,8 @@ pub(crate) struct Admitted {
     pub(crate) draft: Option<(G4SpecCfg, Draft)>,
     /// The activation scales and the cache of a load with FP8 matrices.
     pub(crate) fp8: Option<Fp8Files>,
+    /// The runs of token ids the checkpoint's generation defaults suppress.
+    pub(crate) suppress: Vec<[u32; 2]>,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -81,7 +83,8 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         None => None,
     };
     let fp8 = Fp8Files::of(cfg, &spec, CALIBRATE)?;
-    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()) };
+    let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
+    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()), suppress: suppress.clone() };
     let (layout, _, base) = plan_for(&d, ctx, &extra, card)?;
     let taps = taps::plan(&d, ctx, layout.rows, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
@@ -96,7 +99,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, draft, fp8, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, draft, fp8, suppress, report, total })
 }
 
 /// Refuses a layout that leaves the step taps no room.

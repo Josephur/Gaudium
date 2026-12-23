@@ -1848,6 +1848,30 @@ static std::string case_direct_swiglu(Glue& g) {
     return "";
 }
 
+// The soft cap that bans tokens writes what the plain one writes, but for the banned ids of every row: the lowest finite value.
+static std::string case_ga_softcap_ban(Glue& g) {
+    constexpr unsigned V = 66048, T = 2;   // past 2^16, where a 16-bit distance would wrap
+    Buf x(DATA_BF16, {V, T}), plain(DATA_BF16, {V, T}), y(DATA_BF16, {V, T});
+    std::mt19937 rng(17);
+    for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = f32_to_bf16(float(int(rng() % 4000) - 2000) * 0.05f);
+    const float cap = 30.0f; uint32_t bits; memcpy(&bits, &cap, 4);
+    std::string e = simulate(g, "ga_softcap", {&x}, {&plain}, {bits}, nullptr, false, V / 256, T);
+    if (!e.empty()) return e;
+    const std::vector<std::vector<uint32_t>> lists = {{0, 0, 0, 0, 0, 0, 0, 0}, {V - 126, 2, 0, 0, 0, 0, 0, 0}, {127, 2, 0, 1, 255, 300, V - 1, 1}, {1000, 32768, 40000, 1, 0, 0, 65535, 2}};
+    for (const auto& l : lists) {
+        std::vector<uint32_t> s = {bits};
+        s.insert(s.end(), l.begin(), l.end());
+        e = simulate(g, "ga_softcap_ban", {&x}, {&y}, s, nullptr, false, V / 256, T);
+        if (!e.empty()) return e;
+        for (unsigned i = 0; i < y.count(); ++i) {
+            const unsigned id = i % V;
+            uint16_t want = plain.bf16()[i];
+            for (unsigned r = 0; r < 4; ++r) if (id >= l[2 * r] && id < l[2 * r] + l[2 * r + 1]) want = 0xFF7F;
+            if (y.bf16()[i] != want) return "from " + std::to_string(l[0]) + ": id " + std::to_string(id) + " holds " + std::to_string(y.bf16()[i]) + ", not " + std::to_string(want);
+        }
+    }
+    return "";
+}
 static std::string case_direct_embed(Glue& g) {
     Buf table(DATA_BF16, {2048, 2}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
     for (unsigned i = 0; i < table.count(); ++i) table.bf16()[i] = i + 1;
@@ -2021,6 +2045,7 @@ static const Case CASES[] = {
     {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
+    {"ga_softcap_ban", case_ga_softcap_ban},
     {"direct_wave", case_direct_wave_plan},
     {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},
     {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},

@@ -422,6 +422,8 @@ struct RegisteredModel {
     format: OutputFormat,
     /// Sampler settings of a request that names none: the model's own `generation_config.json`.
     gen_defaults: SamplerDefaults,
+    /// The tokens the model must never emit (`ModelText::suppressed_ids`).
+    suppressed: Vec<u32>,
     /// Image and video input: what the model's vision tower is loaded for. `None`: text only.
     vision: Option<VisionServe>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
@@ -1391,6 +1393,17 @@ impl AppState {
 
     fn is_direct(&self, idx: usize) -> bool {
         self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
+    }
+
+    /// The tokens a request of model `idx` bans for the model: its suppressed ones, where a
+    /// Direct engine does not mask them on the card. The graph engines do not suppress tokens.
+    fn host_bans(&self, idx: usize) -> &[u32] {
+        let m = &self.models[idx];
+        if self.is_direct(idx) && !crate::engine::direct_masks_suppressed(m.spec.family) {
+            &m.suppressed
+        } else {
+            &[]
+        }
     }
 
     fn offers_ghosts(&self, idx: usize) -> bool {
@@ -3457,6 +3470,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .generation_config()
                 .map(|t| SamplerDefaults::from_generation_config(&t))
                 .unwrap_or(SamplerDefaults::FALLBACK),
+            suppressed: text.suppressed_ids().map_err(|e| format!("model {}: {e}", entry.id))?,
             gemma_closes_thought: text
                 .chat_template_source()
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
@@ -6885,7 +6899,8 @@ fn run_prompt(
     // tokenizer's tokens
     let emit_vocab =
         crate::verified::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
-    let penalties = match penalty_fields::parse(val, emit_vocab) {
+    let penalties = penalty_fields::parse(val, emit_vocab).and_then(|mut p| p.ban(state.host_bans(idx)).map(|()| p));
+    let penalties = match penalties {
         Ok(p) => p,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);

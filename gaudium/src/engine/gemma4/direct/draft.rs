@@ -222,7 +222,7 @@ pub(super) mod tests {
         let (d, draft) = load(&[4, 2]).unwrap();
         assert_eq!(draft.k, 4);
         let plain = Layout::plan(&d, 8192, &Extra::default()).unwrap();
-        let l = Layout::plan(&d, 8192, &Extra { draft: Some(draft), soft: None }).unwrap();
+        let l = Layout::plan(&d, 8192, &Extra { draft: Some(draft), ..Default::default() }).unwrap();
         let dr = l.draft.as_ref().unwrap();
         assert_eq!((plain.rows, l.rows), (1, 5));
         assert!(plain.draft.is_none() && plain.bytes.draft == 0 && l.bytes.draft > 0);
@@ -236,7 +236,7 @@ pub(super) mod tests {
     #[test]
     fn the_tokens_and_states_of_a_step_never_overlap() {
         let (d, draft) = load(&[4]).unwrap();
-        let l = Layout::plan(&d, 4096, &Extra { draft: Some(draft), soft: None }).unwrap();
+        let l = Layout::plan(&d, 4096, &Extra { draft: Some(draft), ..Default::default() }).unwrap();
         let dr = l.draft.as_ref().unwrap();
         let mut spans: Vec<Span> = (0..=dr.k).map(|i| dr.token(i).unwrap()).collect();
         spans.push(dr.picks(l.rows).unwrap());
