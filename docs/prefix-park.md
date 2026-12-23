@@ -129,6 +129,12 @@ the rest of the plan in the card's HBM. The parent decides and tells the worker 
 plan over the worker protocol; a worker that cannot rebuild it from its own layout fails its
 load. `--prefix-park-copy` does not apply: the response reports `copy: "edma"`.
 
+The context comes first. The kept positions (`--prefix-cache`, or the default) shrink to as many
+as fit beside it, down to none, and parking takes what is then left. The copies are prepared after
+the engine's own programs: when the card's command space has no room for those of a slot, the
+load goes on with the slots before it, down to none, and logs the count and the pages. The memory
+of the slots left out stays reserved, as planned.
+
 A request that is about to overwrite the held prompt parks it (rows, then rings); a later
 request whose prompt starts like a parked one gets it back (rows, then rings, then the kept
 position slot) before the table plans its prefill. A failed copy fails the request and frees
@@ -140,8 +146,15 @@ restores.
 | Family | Bytes a parked token | Fixed per parked prompt | Parks today |
 |---|---|---|---|
 | Muse Glimmer Direct | 13,312 | rings at the kept position (~150 MB with the drafter) | yes |
+| Gemma 4 Direct (12B) | 16,384 (global K/V, whole 4,096-row chunks) | sliding rings (640 MiB) | yes |
 | Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
 | Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+
+## Gemma 4 Direct
+
+Gemma 4's Direct engine parks on the same code: the rows are the global layers' K/V in whole
+4,096-row chunks, the live state is every sliding ring, and kept positions are 1,024 rows (two
+prompt tiles) apart, so a resumed prompt runs the tile pairs a cold one runs.
 
 ## Qwen4 Direct
 
@@ -170,8 +183,9 @@ as it does from the card.
 | 0.2 GiB | none: it holds no slot of 0.21 GiB, and the load log says so |
 
 Each slot adds four eDMA programs prepared at load (rows out and back: three copies of at most
-32 MiB each way; state out and back: one copy each way). This engine has one command set, so
-there is nothing slower to fall back to: if the programs do not fit, the load fails. Without
+32 MiB each way; state out and back: one copy each way). They are prepared after the engine's own
+programs, in the command space those leave: when it has no room for the copies of a slot, the
+load goes on with the slots before it, down to none, and logs the count and the pages. Without
 `--prefix-park-gb` for the model the memory plan, the programs and the speed are unchanged.
 
 The parent plans the slots and tells the worker their count and rows over the worker protocol;

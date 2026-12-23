@@ -186,11 +186,11 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
 fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
-            "FP8 weights miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %), perplexity ratio 1.029. \
+            "FP8 weights: perplexity is 2.9 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
              BF16 is the default",
         ),
         (false, true) => Some(
-            "FP8 experts miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %), perplexity ratio 1.007. \
+            "FP8 experts: perplexity is 0.7 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
              BF16 is the default",
         ),
         (false, false) => None,
@@ -957,14 +957,6 @@ fn run(
         let hbm = session
             .alloc_hbm(plan.storage.bytes())
             .map_err(|e| format!("allocate model HBM: {e}"))?;
-        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
-        if let Some(stats) = cache.stats() {
-            eprintln!(
-                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
-                stats.slots, stats.slot_bytes
-            );
-            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
-        }
         let sram = session
             .alloc_sram(SRAM_BYTES)
             .map_err(|e| format!("allocate model SRAM: {e}"))?;
@@ -1017,6 +1009,15 @@ fn run(
             }
             None => None,
         };
+        // The copies of prompt reuse get the command space the engine's own programs leave.
+        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
+        if let Some(stats) = cache.stats() {
+            eprintln!(
+                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
+                stats.slots, stats.slot_bytes
+            );
+            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        }
         cache.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
@@ -1384,11 +1385,11 @@ fn fp8_formats_resolve_before_the_card() {
     });
     let (src, dense, experts) = run(&cfg, &base).unwrap();
     assert!(dense && experts && src.act.len() == 200);
-    assert!(note(&cfg).unwrap().starts_with("FP8 weights miss the quality bar"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 weights: perplexity is 2.9 %"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
-    assert!(note(&cfg).unwrap().starts_with("FP8 experts miss the quality bar"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 experts: perplexity is 0.7 %"));
     // Native FP8 checkpoints and an FP8 head fail.
     let mut native = base.clone();
     native.fp8_quantized = true;

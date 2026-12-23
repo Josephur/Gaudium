@@ -71,7 +71,7 @@ fn the_two_image_paths_parse() {
     assert!(e.clipped && !e.standardize);
     let u = G4vDims::from_config_json(UNIFIED_12B).unwrap();
     assert_eq!((u.kind, u.hid, u.row_len(), u.npos), (G4vKind::Unified, 3840, 6912, 1120));
-    assert_eq!(row_len(&spec(UNIFIED_12B)), 6912);
+    assert_eq!(spec(UNIFIED_12B).row_len(), 6912);
     assert!(is_gemma4_vision(TOWER_31B) && is_gemma4_vision(UNIFIED_12B));
     // a normalising processor or another resampler is refused, not run differently
     assert!(vision_spec(TOWER_31B, Some(r#"{"image_processor": {"do_normalize": true}}"#), None).is_err());

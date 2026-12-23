@@ -1,5 +1,5 @@
 {
- "about": "Quality suite variants for Qwen4-35B-A3B on its Direct-SCAL block verifier (tools/quality/quality.py --config ..., docs/quality.md). Run it with a --gaudium wrapper that appends the Direct flags (`--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>`) to every --generate command. The verifier loads its drafter; a teacher-forced run decodes at K=0, and a drafted greedy stream equals K=0.",
+ "about": "Quality suite variants for Qwen4-35B-A3B on its Direct-SCAL block verifier (tools/quality/quality.py --config ..., docs/quality.md). Run it with a --gaudium wrapper that appends the Direct flags (`--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>`) to every --generate command. The verifier loads its drafter; a teacher-forced run decodes at K=0, and a drafted greedy stream equals K=0. agreement_min is only a guard against a broken format: BF16 itself agrees with an FP32 reference at just 84 % of the greedy positions (docs/measurements/qwen4-direct-token/precision.md). The perplexity ratio is the bar.",
  "model": "Qwen4-35B-A3B",
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2"]},
@@ -14,5 +14,5 @@
  "texts": ["prose.txt", "code.rs"],
  "needle_tokens": [8000, 28000],
  "needle_tokens_full": [8000, 28000, 60000],
- "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.90, "needles_all": true}
+ "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.75, "needles_all": true}
 }

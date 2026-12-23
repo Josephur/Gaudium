@@ -3664,23 +3664,9 @@ impl Gemma4Engine {
         self.live.profile_handle()
     }
 
-    /// The speculative runtime this engine was loaded with (`None`: a `K = 0` engine). The
-    /// size's own drafter drafts one token per pass, as an MTP head does (`mtp`); a block
-    /// drafter is reported under the block drafters' name.
+    /// The speculative runtime this engine was loaded with (`None`: a `K = 0` engine).
     pub fn spec_info(&self) -> Option<super::qwen3::spec::readout::SpecInfo> {
-        let cfg = self.specrt.as_ref()?.cfg();
-        let mut draft_k = cfg.ks.clone();
-        draft_k.sort_unstable_by(|a, b| b.cmp(a));
-        Some(super::qwen3::spec::readout::SpecInfo {
-            method: match cfg.drafter {
-                spec::G4Drafter::Assist(_) => "mtp",
-                spec::G4Drafter::DFlash(_) => "dflash2",
-            },
-            draft_k,
-            samples: true,
-            tree: None,
-            drafter_matrix: None,
-        })
+        Some(self.specrt.as_ref()?.cfg().info())
     }
 
     pub(super) fn synapse_device_id(&self) -> u32 {
@@ -4971,14 +4957,8 @@ impl Gemma4Engine {
                 },
                 method,
                 accept_per_pos: out.stats.accept_per_pos(),
-                drafted: out.stats.widths.iter().map(|(k, n)| k * n).sum(),
-                draft_accepted: out
-                    .stats
-                    .accept_hist
-                    .iter()
-                    .enumerate()
-                    .map(|(a, n)| a as u64 * n)
-                    .sum(),
+                drafted: out.stats.drafts().0,
+                draft_accepted: out.stats.drafts().1,
                 ..GenReport::default()
             });
         }

@@ -1,0 +1,104 @@
+# Quality suite
+
+A precision change (FP8 weights, an FP8 K/V cache) changes tokens, so token identity cannot judge
+it: the regression gate ([docs/gate.md](gate.md)) checks that every method equals its own K=0
+run, and this suite checks how far a precision's K=0 run moves from the BF16 one.
+`tools/quality/quality.py` runs on the card, **by hand**, under the card lock of the site.
+
+## What it measures
+
+Every variant of `tools/quality/variants.json` (Qwen3.8-27B: `bf16`, the reference, and `fp8`;
+`--full` adds `bf16-kv8`, `bf16-kv8-auto`, `fp8-kv8`, `fp8-kv8-auto`, `bf16-k8v4`, `fp8-k8v4`, and
+the opt-in FP8 readout matrix on FP8 weights under both row-scale rules, `fp8-lm8` (`--lm-head fp8`)
+and `fp8-lm8-amax` (`--lm-head fp8-amax`)) runs the same inputs at K = 0, greedy, in three engine processes.
+A variant's optional `"gaudium"` key names the binary it runs instead of `--gaudium`, so a config of its own
+(`--config`) can score two builds of the engine against each other with the same arguments:
+
+| Process | Input | Scores |
+|---|---|---|
+| gen | the agreement prompt, and the needle prompts: a passkey hidden at 10 %, 50 % and 90 % of a seeded synthetic text full of decoy numbers, at about 8K and 28K tokens (`--full`: also 60K) | the greedy stream of the agreement prompt (the reference's is what the others are scored on); whether each answer holds its passkey |
+| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024) | perplexity, and top-1 accuracy on the text |
+| agree | the reference's greedy stream of the agreement prompt, teacher-forced | top-1 agreement (the share of positions where the variant's own greedy choice is the reference's token) and the variant's mean NLL of that stream; the reference scores its own stream too, so `nll delta` is how much less likely the variant finds the reference's tokens |
+
+The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and
+the NLL of the forced tokens, taken from the log-probability readout of each forced position: the
+softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
+true KL divergence; `nll delta` is the cross-entropy measure in its place.
+
+Muse-Glimmer-1.5-30B runs on its Direct-SCAL engine: pass
+`--config tools/quality/variants.muse-glimmer-direct.json` and a `--gaudium` wrapper that appends
+`--mg-direct <H6>` to `--generate` commands. Its `fp8` variant quantises the attention and MLP
+projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_head`, norms and K/V
+stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
+--mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
+
+Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
+`--config tools/quality/variants.qwen4-direct.json` and a `--gaudium` wrapper that appends
+`--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
+`fp8` variant converts the dense projections and the routed experts, `hybrid-moe-fp8` the experts
+only. K/V, recurrent state, the prediction head and the drafter stay BF16.
+
+Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
+and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to
+`--generate` commands (a DFusion seed without a learned head decodes at K = 0). It scores FP8
+against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
+there.
+
+A calibration reads each `--prompt-file` as a request arrives: as a user message in the model's chat
+template, or after the begin token where the model has no template. The begin token and the turn
+markers carry a model's largest activations, and a table measured without them can clip there. The
+table's `# texts:` line says how its texts were framed (`chat template`, `begin token`, `raw`,
+`token ids`). A table without the line still loads, with one notice in the log. Do not calibrate on
+the suite's own texts.
+
+## Long context
+
+`--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's
+real context limit. For each length (tokens, or `max`, `max/2`, `max/4` of the checkpoint's
+`max_position_embeddings`; `--max-context` when the engine stops earlier) it builds one fresh
+prompt that fills the context up to the reply reserve (`--reply-tokens`, default 8192), with a
+labelled passkey at 1, 10, 25, 50, 75, 90 and 99 % of the text (`--depths`), and asks for all of
+them at once. So one prefill tests every depth.
+
+The final answer and the reasoning before it are scored apart, label by label: a number that only
+turns up in the reasoning is not a found needle, and a reply cut off by its reserve has no final
+answer. The config's `final_marker` (default `</think>`) is the printed text that starts the final
+answer. The table also holds the actual input tokens, prefill and decode speed, the planned HBM, the
+engine's peak host RSS (mapped checkpoint pages included), and marks a needle inside the model's
+last sliding window with `*`. Every length is its own engine process, and `long-needles.json` under
+`--out` collects the lengths of several calls, so each can be its own card job:
+
+```bash
+tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> --variants fp8 \
+    --long-needles max/4 --timeout 3600 --out <dir>
+```
+
+## Bars
+
+A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its
+top-1 agreement is below `agreement_min`, or it misses a needle (`bars` in `variants.json`;
+starting values, to tighten as results come in). Qwen4 Direct's `agreement_min` is 0.75, a
+guard against a broken format only: its BF16 form agrees with an FP32 reference at just
+[84 % of the greedy positions](measurements/qwen4-direct-token/precision.md#against-an-fp32-reference). The reference fails only on a missed needle.
+
+## Running it
+
+```bash
+# compile the recipes first, without the card
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+    --gaudium <gaudium binary> --build-cache [--full]
+# the card run (nothing else may hold the card)
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+    --gaudium <gaudium binary> [--full] [--variants bf16,fp8] [--out <dir>]
+```
+
+The needle prompts and token files are made first with the model's own tokenizer
+(`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
+process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is
+outside the bars. `--dry-run` prints the commands; options after `--` go to every engine
+process. An engine that outlives `--timeout`, or is running when the suite is cancelled
+(Ctrl-C, SIGTERM), gets SIGTERM and the suite waits for it to exit; it never sends SIGKILL. A
+scoring process counts only when it exited 0 and scored every token asked for.
+
+`python3 -m unittest discover -s tools/quality -p 'test_*.py'` tests the suite against a fake
+engine; the hosted CI runs it.

@@ -5,7 +5,7 @@
 use super::engine::admit;
 use super::plan::{CHUNK, TILE};
 use super::program::{groups, units, Prog, Unit};
-use super::runtime::{Builder, Probe, Resident};
+use super::runtime::{Beside, Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
 use crate::engine::qwen4::direct::device::Lease;
 use g2cf_exec::runtime::dag::PreparedDag;
@@ -215,7 +215,7 @@ fn rows_of_x(res: &mut Resident, n: usize) -> Reply<Vec<Vec<f32>>> {
 /// Runs the check and then a greedy generation of `max_new` tokens; prints one line per result.
 pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Reply<()> {
     let card = crate::engine::direct_hbm::limit().ok();
-    let adm = admit(cfg, card)?;
+    let adm = admit(cfg, card, false)?;
     adm.report.log_plan();
     if prompt.is_empty() {
         return Err("the check needs a prompt".into());
@@ -230,7 +230,7 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     }
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
+    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.kept.bytes() + adm.tap_bytes, suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, [sliding, global], prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));
@@ -380,7 +380,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
         let long: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
         let mut read = |paired: bool| -> Reply<(Vec<u8>, f64)> {
             let pf = res.prefill(&long, paired, lease).map_err(|e| format!("prompt of {n} (paired {paired}): {e}"))?;
-            Ok((res.logits().map_err(|e| e.to_string())?, pf.ms))
+            Ok((res.logits(0).map_err(|e| e.to_string())?, pf.ms))
         };
         let ((alone, ms1), (pairs, ms2)) = (read(false)?, read(true)?);
         let same = alone == pairs;

@@ -450,8 +450,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the log says why with the numbers: a context is never refused
                         for parking. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
-                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
-                        and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
+                        Gemma 4 Direct (whole 4,096-row chunks) and
+                        Qwen3.8 Direct at 262,144 positions (whole 16,384-row
                         chunks, copied by eDMA programs prepared at load), and Qwen4
                         Direct one row at a time (4,096 positions, a whole prompt in a
                         219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
@@ -468,7 +469,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         network DMA engines, several times faster; experimental, used
                         only with --no-comm-layer and after trial copies at load were
                         read back right, else the load says why and copies by d2d;
-                        Muse Glimmer Direct always copies by its own eDMA programs;
+                        the Direct engines always copy by their own eDMA programs;
                         needs --prefix-park-gb
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
@@ -577,10 +578,10 @@ Serve options:
                         Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
                         a time, 913 MiB each with DFlash2 at 4,096 positions (the
                         recurrent state with its replay copies and the drafter's
-                        context; the attention rows stay in place). On Qwen4 and
-                        Qwen3.8 Direct the context comes first: the count, given or
-                        default, shrinks to what fits beside the context, down to 0
-                        (logged with the numbers)
+                        context; the attention rows stay in place). On Qwen4,
+                        Qwen3.8 and Muse Glimmer Direct the context comes first: the
+                        count, given or default, shrinks to what fits beside the
+                        context, down to 0 (logged with the numbers)
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -800,6 +801,8 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
+                        A request turns drafting off for itself with
+                        "gaudium_method":"0".
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -1369,7 +1372,8 @@ Generate options:
                         --q3-direct-worker is an internal socket entry point.
   --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or
                         observatory on every Direct backend that runs the stock
-                        compute firmware (--q3-direct, --mg-direct). With no taps,
+                        compute firmware (--q3-direct, --mg-direct, --g4-direct).
+                        With no taps,
                         just verify the profile. Without a profile, use stock NICs.
                         Qwen4 Direct has its own profile (--q4-direct-nic): it
                         carries another MME image.
@@ -1402,8 +1406,9 @@ Generate options:
                         guarded reports. The original Compact image is the default.
   --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a
                         drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.
-                        BF16 is the default: both FP8 forms miss the quality bar
-                        (81.6 % of BF16's greedy tokens match, bar 90 %).
+                        BF16 is the default. FP8's perplexity is 2.9 % above
+                        BF16's (experts only: 0.7 %). FP8 reads prompts slower:
+                        it has no wide prompt tiles yet.
                         Use reports and token. Supply a staged --q4-direct-nic
                         profile for NIC taps. On one lane, --draft-model id=dir
                         selects adaptive DFlash2. With --dfusion-file and no
@@ -1447,11 +1452,21 @@ Generate options:
                         turn resumes at the last kept multiple of 1024 tokens.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
                         (--generate first). One lane, BF16 weights, K/V and readout,
-                        K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
+                        greedy or sampled, alone or with the size's own -assistant
+                        drafter (--spec assistant --draft-model <dir>, --draft-k; in
+                        --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, drafters, FP8, images and prefix
-                        reuse are refused for now.
+                        inputs and shared-key layers, block drafters, drafters with
+                        ordered embeddings (the E sizes), FP8, audio and vision
+                        towers are refused for now; 12B, which has no tower, takes
+                        images. In --serve, a follow-up turn resumes at the
+                        last kept multiple of 1024 tokens (--prefix-cache positions,
+                        at most 16, as many as fit behind the context; each holds the
+                        sliding-window K/V, 0.63 GiB on 12B).
+                        With a staged --direct-nic profile it runs the NIC taps
+                        (the radar where a global layer has at most 1,024 key
+                        elements a position: 12B, not 31B).
                         Kernels come from --kernels.
                         With --serve, --g4-direct-model <id> selects a Gemma 4
                         alias it serves (repeatable). --g4-direct-worker is an
@@ -1952,11 +1967,13 @@ Generate options:
                         after it generate freely
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
-FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):
+FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
+and a `# texts:` line that says how the prompts were framed):
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
@@ -1970,7 +1987,8 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)

@@ -422,6 +422,8 @@ struct RegisteredModel {
     format: OutputFormat,
     /// Sampler settings of a request that names none: the model's own `generation_config.json`.
     gen_defaults: SamplerDefaults,
+    /// The tokens the model must never emit (`ModelText::suppressed_ids`).
+    suppressed: Vec<u32>,
     /// Image and video input: what the model's vision tower is loaded for. `None`: text only.
     vision: Option<VisionServe>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
@@ -1391,6 +1393,17 @@ impl AppState {
 
     fn is_direct(&self, idx: usize) -> bool {
         self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
+    }
+
+    /// The tokens a request of model `idx` bans for the model: its suppressed ones, where a
+    /// Direct engine does not mask them on the card. The graph engines do not suppress tokens.
+    fn host_bans(&self, idx: usize) -> &[u32] {
+        let m = &self.models[idx];
+        if self.is_direct(idx) && !crate::engine::direct_masks_suppressed(m.spec.family) {
+            &m.suppressed
+        } else {
+            &[]
+        }
     }
 
     fn offers_ghosts(&self, idx: usize) -> bool {
@@ -2711,6 +2724,13 @@ fn engine_supports_host_vision(family: ModelFamily) -> bool {
     )
 }
 
+/// The audio soft tokens a clip of a request to `id` may take; no Direct owner takes audio.
+// TODO(rusty-bends-overhaul): a Direct alias advertises no audio input.
+fn served_audio_tokens(cfg: &ServerConfig, id: &str) -> u64 {
+    let direct = cfg.per_model.iter().any(|(k, o)| k == id && o.direct_family.is_some());
+    if direct { 0 } else { cfg.audio_max_tokens }
+}
+
 /// Resolved `(largest image in patches, image tokens per request, execution device)` for a served
 /// model, or `None` for text only.
 fn vision_plan_of(
@@ -2925,7 +2945,7 @@ fn engine_config_of(
         }
         // audio input (the encoder's soft tokens land in the image path's feature buffer): the
         // registration's rule, so a load plans what the server advertises
-        if let Ok(Some(_)) = audio_in::audio_serve_of(dir, cfg.audio_max_tokens, true) {
+        if let Ok(Some(_)) = audio_in::audio_serve_of(dir, served_audio_tokens(cfg, id), true) {
             qcfg.audio_max_tokens = cfg.audio_max_tokens;
         }
     }
@@ -3403,7 +3423,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 v.max_tokens,
             );
         }
-        let audio = audio_in::audio_serve_of(&entry.dir, cfg.audio_max_tokens, vision.is_some())
+        let audio = audio_in::audio_serve_of(&entry.dir, served_audio_tokens(&cfg, &entry.id), vision.is_some())
             .map_err(|e| format!("audio input of '{}': {e}", entry.id))?;
         if let Some(a) = &audio {
             eprintln!(
@@ -3450,6 +3470,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .generation_config()
                 .map(|t| SamplerDefaults::from_generation_config(&t))
                 .unwrap_or(SamplerDefaults::FALLBACK),
+            suppressed: text.suppressed_ids().map_err(|e| format!("model {}: {e}", entry.id))?,
             gemma_closes_thought: text
                 .chat_template_source()
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
@@ -6878,7 +6899,8 @@ fn run_prompt(
     // tokenizer's tokens
     let emit_vocab =
         crate::verified::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
-    let penalties = match penalty_fields::parse(val, emit_vocab) {
+    let penalties = penalty_fields::parse(val, emit_vocab).and_then(|mut p| p.ban(state.host_bans(idx)).map(|()| p));
+    let penalties = match penalties {
         Ok(p) => p,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
@@ -9402,14 +9424,22 @@ impl OneTurnTemplate {
 /// The prompt text a chat-completions request body renders to with the chat template of the
 /// model at `model_dir`, a checkpoint directory or a GGUF file (`gaudium --apply-template`).
 pub fn apply_chat_template(model_dir: &Path, body_json: &str) -> Result<String, String> {
+    render_body(model_dir, &json::parse_json(body_json).map_err(|e| e.to_string())?)
+}
+
+/// [`apply_chat_template`] of a conversation.
+pub(crate) fn render_messages(model_dir: &Path, messages: Vec<JsonValue>) -> Result<String, String> {
+    render_body(model_dir, &JsonValue::Object([("messages".to_string(), JsonValue::Array(messages))].into()))
+}
+
+fn render_body(model_dir: &Path, body: &JsonValue) -> Result<String, String> {
     let Some((template, note)) = chat::ChatTemplate::load(model_dir)? else {
         return Err(format!("{} has no chat template", model_dir.display()));
     };
     if let Some(note) = note {
         eprintln!("[template] {note}");
     }
-    let body = json::parse_json(body_json).map_err(|e| e.to_string())?;
-    chat::render_chat(&template, &body).map(|p| p.text)
+    chat::render_chat(&template, body).map(|p| p.text)
 }
 
 /// Parses `--model` spec: either `/path/to/ModelDir` (alias = basename) or `alias=/path/to/ModelDir`.

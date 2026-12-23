@@ -515,6 +515,7 @@ impl Resident<'_, '_> {
                         draft.propose(s, &lane, &r, n, true, true)?;
                     }
                     lane.advance(&input, n, committed_gdn)?;
+                    s.settle(&mut lane, input.len(), committed_gdn)?;
                     kept.drained(s, &plan, from, &lane, true)?;
                 }
                 kept.stopped(s, prompt, &ids, &lane, whole)?;
@@ -546,6 +547,9 @@ impl Resident<'_, '_> {
                 }
             }
             lane.advance(&input, n, committed_gdn)?;
+            if !last {
+                s.settle(&mut lane, input.len(), committed_gdn)?;
+            }
             kept.drained(s, &plan, from, &lane, eligible)?;
             consistent = eligible;
             if last {

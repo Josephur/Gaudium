@@ -1,8 +1,8 @@
 //! The operations of Gemma 4 passes, as Direct programs.
 //!
 //! A decode step runs a group of whole layers per program: the sliding layers up to a global
-//! layer, and that layer. Each layer of a step has buffers of its own, so the only bytes a step
-//! program writes twice are the residual stream's. A step's programs exist once per width of a
+//! layer, and that layer. Each layer of a step has buffers of its own, so a step program writes
+//! no byte twice, and the step taps find every layer's rows after it. A step's programs exist once per width of a
 //! ladder of chunk counts ([`widths`]): the pass runs those of the narrowest width that holds its
 //! positions, and the softmax masks the keys past them. A prompt tile runs one program per unit
 //! ([`Unit`]: a sliding layer, or a global layer's front or tail) over buffers its layers share;
@@ -17,8 +17,8 @@
 //! [`Prog`] records what each operation reads and writes; the shared [`predecessors`] orders it
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
-use super::kernels::{rows, Bind, Front, Kernels};
-use super::plan::{Acts, Layout, CHUNK, TILE};
+use super::kernels::{rows, Bind, Front, Kernels, Query, Sight};
+use super::plan::{Acts, Decoder, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_order::{predecessors, Access};
@@ -159,17 +159,28 @@ impl Prog {
 pub(crate) struct Emit<'a> {
     pub(crate) k: &'a Kernels<'a>,
     pub(crate) l: &'a Layout,
-    /// The final logit soft cap.
-    pub(crate) cap: f32,
+    /// The decoder whose layers the pass runs: the target's or the drafter's.
+    pub(crate) m: &'a Decoder,
+    pub(crate) sight: Sight,
 }
 
-impl Emit<'_> {
+impl<'a> Emit<'a> {
+    /// The target's passes.
+    pub(crate) fn new(k: &'a Kernels<'a>, l: &'a Layout) -> Self {
+        Self { k, l, m: &l.dec, sight: Sight::Causal }
+    }
+
+    /// The drafter's passes.
+    fn drafter(&self, dr: &'a Drafter) -> Self {
+        Self { k: self.k, l: self.l, m: &dr.dec, sight: Sight::Below }
+    }
+
     fn hp(&self) -> u32 {
-        self.l.hp
+        self.m.hp
     }
 
     fn hid(&self) -> u32 {
-        self.l.d.hid as u32
+        self.m.d.hid as u32
     }
 
     /// `n` rows of a hidden-width buffer.
@@ -200,17 +211,29 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// The pass input for `n` rows: `x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
+    /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
     pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        self.gather_rows(p, b, a, n)?;
+        self.first_norm(p, b, layer, a, n)
+    }
+
+    /// `a.x[0] = embed[id] * sqrt(hid)`.
+    pub(crate) fn gather_rows(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
         p.mark("embed");
         let l = self.l;
         let ids = lead(a.flow.ids, u64::from(n) * 4)?;
-        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.flow.x[0], n)?);
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
         let op = self.k.embed(b, l.embed.span, ids, emb, self.hp(), l.embed.n, n)?;
         p.push(op, &[l.embed.span, ids], &[emb]);
         let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
         p.push(op, &[emb, l.embed_scale], &[x0]);
-        let (w, h) = (l.layers[layer].w_in, self.hidden(a.h, n)?);
+        Ok(())
+    }
+
+    /// `layer`'s norm of the pass input.
+    fn first_norm(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark("first norm");
+        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.hidden(a.h, n)?);
         let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp())?;
         p.push(op, &[x0, w], &[h]);
         Ok(())
@@ -220,14 +243,28 @@ impl Emit<'_> {
     /// query block, and the layer's keys and values written into its ring or cache.
     pub(crate) fn pre(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} front"));
-        let (l, d) = (self.l, &self.l.d);
+        let (l, d) = (self.m, &self.m.d);
         let w = &l.layers[layer];
         let glob = d.is_global(layer);
         let (nkv, dh) = d.heads(glob);
         let (nkv, dh, nh) = (nkv as u32, dh as u32, d.nh as u32);
         let gq = nh / nkv;
-        if d.is_shared(layer) || d.ple > 0 {
-            return Err("Gemma 4 Direct: shared-key layers and per-layer inputs come with the E sizes".into());
+        if d.ple > 0 {
+            return Err("Gemma 4 Direct: per-layer inputs come with the E sizes".into());
+        }
+        let qb_bytes = u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * 2;
+        let qb = lead(if glob { a.gqb } else { a.ring.qb }, qb_bytes)?;
+        let qrows = lead(a.q, u64::from(n) * u64::from(w.q.n) * 2)?;
+        let cur = lead(a.flow.cursor, 4)?;
+        let rope = if glob { l.rope_g } else { l.rope_s };
+        let rv = if glob { d.g_pairs } else { d.s_pairs }.div_ceil(128) as u32;
+        let q = rows(qrows, Bf16, nh * dh, n, w.q.n)?;
+        if d.is_shared(layer) {
+            self.project(p, b, a.h, w.q, a.q, n)?;
+            let f = Query { q, qn: w.qn, rope, cursor: a.flow.cursor, qb, dh, nkv, rv, positions: l.ctx };
+            let op = self.k.query(b, &f, n, self.sight)?;
+            p.push(op, &[qrows, w.qn, rope.0, rope.1, cur], &[qb]);
+            return Ok(());
         }
         let (Some(wk), Some(kn), Some(kv)) = (w.k, w.kn, l.kv[layer]) else {
             return Err(format!("layer {layer} has no keys of its own").into());
@@ -237,15 +274,10 @@ impl Emit<'_> {
         if let Some(wv) = w.v {
             self.project(p, b, a.h, wv, a.v, n)?;
         }
-        let qb_bytes = u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * 2;
-        let qb = lead(if glob { l.glob.qb } else { a.ring.qb }, qb_bytes)?;
-        let qrows = lead(a.q, u64::from(n) * u64::from(w.q.n) * 2)?;
         let krows = lead(a.k, u64::from(n) * u64::from(wk.n) * 2)?;
         let vrows = w.v.map(|wv| lead(a.v, u64::from(n) * u64::from(wv.n) * 2)).transpose()?;
-        let rope = if glob { l.rope_g } else { l.rope_s };
-        let pairs = if glob { d.g_pairs } else { d.s_pairs };
         let f = Front {
-            q: rows(qrows, Bf16, nh * dh, n, w.q.n)?,
+            q,
             k: rows(krows, Bf16, nkv * dh, n, wk.n)?,
             v: match (w.v, vrows) {
                 (Some(wv), Some(vr)) => Some(rows(vr, Bf16, nkv * dh, n, wv.n)?),
@@ -263,10 +295,9 @@ impl Emit<'_> {
             cap: if glob { CHUNK } else { d.ring as u32 },
             batches: if glob { nkv * l.chunks() } else { nkv },
             ring: !glob,
-            rv: pairs.div_ceil(128) as u32,
+            rv,
             positions: l.ctx,
         };
-        let cur = lead(a.flow.cursor, 4)?;
         let mut reads = vec![qrows, krows, w.qn, kn, rope.0, rope.1, cur];
         reads.extend(vrows);
         let op = self.k.front(b, &f, n, 0)?;
@@ -277,8 +308,8 @@ impl Emit<'_> {
     /// The attention core of a sliding layer over its ring, into `a.core`.
     pub(crate) fn ring(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} ring"));
-        let (l, d) = (self.l, &self.l.d);
-        let kv = l.kv[layer].ok_or("a sliding layer without a ring")?;
+        let d = &self.m.d;
+        let kv = self.m.seen[layer];
         let (nkv, dh) = d.heads(false);
         let (nkv, dh) = (nkv as u32, dh as u32);
         let gq = d.nh as u32 / nkv;
@@ -293,8 +324,12 @@ impl Emit<'_> {
         let (sc, pr) = (all(rg.scores, 4)?, all(rg.probs, 2)?);
         let st = lead(rg.stats, u64::from(r) * u64::from(nkv) * 512)?;
         let cur = lead(a.flow.cursor, 4)?;
-        let op = self.k.soft_ring(b, [sc, cur, pr, st], ring, r, nkv, n, d.window as u32)?;
-        p.push(op, &[sc, cur], &[pr, st]);
+        // A step's row is text: only a prompt tile holds image rows.
+        let ext = a.flow.ext.filter(|_| n == TILE).map(|e| lead(e, u64::from(n) * 4)).transpose()?;
+        let op = self.k.soft_ring(b, [sc, cur, pr, st], ext, ring, r, nkv, n, d.window as u32, self.sight)?;
+        let mut reads = vec![sc, cur];
+        reads.extend(ext);
+        p.push(op, &reads, &[pr, st]);
         for g in 0..u64::from(nkv) {
             let (pg, v, o) = (part(rg.probs, g * rs * 2, rs * 2)?, part(kv.v, g * rk * 2, rk * 2)?, part(rg.part, g * rq * 4, rq * 4)?);
             p.extend(f32_rows(r, ring, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
@@ -312,7 +347,7 @@ impl Emit<'_> {
     // batches of its own; partials and statistics are indexed by the chunk, not by the program.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
-        self.score(p, layer, n, first, nch, 0)?;
+        self.score(p, layer, a.gqb, n, first, nch, 0)?;
         self.weigh(p, b, a, n, first, nch, 0)?;
         self.gather(p, layer, n, first, nch, 0)
     }
@@ -327,11 +362,11 @@ impl Emit<'_> {
         let slot = |c: u32| ((c - first) % 2) as usize;
         for c in first..first + count {
             if c == first {
-                self.score(p, layer, n, c, 1, slot(c))?;
+                self.score(p, layer, a.gqb, n, c, 1, slot(c))?;
             }
             self.weigh(p, b, a, n, c, 1, slot(c))?;
             if c + 1 < first + count {
-                self.score(p, layer, n, c + 1, 1, slot(c + 1))?;
+                self.score(p, layer, a.gqb, n, c + 1, 1, slot(c + 1))?;
             }
             self.gather(p, layer, n, c, 1, slot(c))?;
         }
@@ -341,7 +376,7 @@ impl Emit<'_> {
     /// Bytes of one kv head's query rows (bf16), chunk keys (bf16) and scores (elements), the kv
     /// heads and the query rows per head of an `n`-row pass over a global layer.
     fn chunk_shape(&self, n: u32) -> ([u64; 3], [u32; 3]) {
-        let d = &self.l.d;
+        let d = &self.m.d;
         let (nkv, dh) = d.heads(true);
         let (nkv, dh) = (nkv as u32, dh as u32);
         let r = d.nh as u32 / nkv * n;
@@ -349,15 +384,16 @@ impl Emit<'_> {
         ([r64 * dh64 * 2, c * dh64 * 2, r64 * c], [nkv, dh, r])
     }
 
-    fn score(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn score(&self, p: &mut Prog, layer: usize, qb: Span, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
         p.mark(format!("layer {layer} chunks {first}..{} scores", first + nch));
-        let kv = self.l.kv[layer].ok_or("a global layer without a cache")?;
+        let kv = self.m.seen[layer];
         let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
-        let gl = self.l.glob;
+        let gl = self.m.glob;
         let at = u64::from(first * nkv);
         for i in 0..u64::from(nkv * nch) {
             let g = i % u64::from(nkv);
-            let (q, k, s) = (part(gl.qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
+            let (q, k, s) = (part(qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
             p.extend(f32_rows(r, dh, CHUNK, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
         }
         Ok(())
@@ -367,21 +403,21 @@ impl Emit<'_> {
     fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
         p.mark(format!("chunks {first}..{} weights", first + nch));
         let ([_, _, rs], [nkv, _, r]) = self.chunk_shape(n);
-        let gl = self.l.glob;
+        let gl = self.m.glob;
         let batches = u64::from(nkv * nch);
         let (sc, pr) = (lead(gl.scores[slot], rs * batches * 4)?, lead(gl.probs[slot], rs * batches * 2)?);
         let st = part(gl.stats, u64::from(first * nkv) * u64::from(r) * 512, batches * u64::from(r) * 512)?;
         let cur = lead(a.flow.cursor, 4)?;
-        let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, nkv, n, first * CHUNK, nch)?;
+        let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, nkv, n, first * CHUNK, nch, self.sight)?;
         p.push(op, &[sc, cur], &[pr, st]);
         Ok(())
     }
 
     fn gather(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
         p.mark(format!("layer {layer} chunks {first}..{} values", first + nch));
-        let kv = self.l.kv[layer].ok_or("a global layer without a cache")?;
+        let kv = self.m.seen[layer];
         let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
-        let gl = self.l.glob;
+        let gl = self.m.glob;
         let at = u64::from(first * nkv);
         for i in 0..u64::from(nkv * nch) {
             let (pg, v, o) = (part(gl.probs[slot], i * rs * 2, rs * 2)?, part(kv.v, (at + i) * rk, rk)?, part(gl.part, (at + i) * rq * 2, rq * 2)?);
@@ -393,12 +429,12 @@ impl Emit<'_> {
     /// The merge of the first `nch` chunks of a global layer's attention into `a.core`.
     pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, nch: u32) -> Result<()> {
         p.mark(format!("merge {nch}"));
-        let d = &self.l.d;
+        let d = &self.m.d;
         let (nkv, dh) = d.heads(true);
         let (nkv, dh) = (nkv as u32, dh as u32);
         let gq = d.nh as u32 / nkv;
         let rows = u64::from(gq * n) * u64::from(nkv);
-        let gl = self.l.glob;
+        let gl = self.m.glob;
         let pt = lead(gl.part, rows * u64::from(dh) * u64::from(nch) * 4)?;
         let st = lead(gl.stats, rows * u64::from(nch) * 512)?;
         let core = lead(a.core, rows * u64::from(dh) * 2)?;
@@ -407,11 +443,16 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// One unit of a prompt tile on the buffers `a`.
-    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts) -> Result<()> {
+    /// One unit of a prompt tile on the buffers `a`. The first unit embeds the tile's ids, unless
+    /// `placed`: then the pass input is in `a.x[0]`, image rows among it.
+    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts, placed: bool) -> Result<()> {
         let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
         if layer == 0 && !matches!(u, Unit::Tail { .. }) {
-            self.embed(p, b, 0, a, TILE)?;
+            if placed {
+                self.first_norm(p, b, 0, a, TILE)?;
+            } else {
+                self.embed(p, b, 0, a, TILE)?;
+            }
         }
         match u {
             Unit::Sliding { .. } => {
@@ -428,11 +469,11 @@ impl Emit<'_> {
     }
 
     /// The rest of `layer` after its attention core (`a.core`): output projection and its
-    /// residual, the MLP, its residual and the layer scalar into `x[0]`, and the next layer's
+    /// residual, the MLP, its residual and the layer scalar into `a.x[1]`, and the next layer's
     /// input norm into `next` (after the last layer the final norm).
     pub(crate) fn post(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, next: Span, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} post"));
-        let (l, d) = (self.l, &self.l.d);
+        let (l, d) = (self.m, &self.m.d);
         let w = &l.layers[layer];
         let (nkv, dh) = d.heads(d.is_global(layer));
         let gq = d.nh / nkv;
@@ -441,7 +482,7 @@ impl Emit<'_> {
         }
         let shape = [self.hid(), n, self.hp()];
         self.project(p, b, a.core, w.o, a.o, n)?;
-        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.flow.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
+        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
         let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape)?;
         p.push(op, &[o, w.w_pa, x0, w.w_post], &[x1, h2]);
         self.project(p, b, a.h2, w.gate, a.gate, n)?;
@@ -453,10 +494,23 @@ impl Emit<'_> {
         p.push(op, &[g, u], &[m]);
         self.project(p, b, a.m, w.down, a.mo, n)?;
         let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
-        let (mo, y) = (self.hidden(a.mo, n)?, self.hidden(next, n)?);
-        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [x0, y], shape)?;
-        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[x0, y]);
+        let (mo, y, out) = (self.hidden(a.mo, n)?, self.hidden(next, n)?, self.hidden(a.x[1], n)?);
+        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape)?;
+        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[out, y]);
         Ok(())
+    }
+
+    /// The dense product of the image embedder, `sum = x dense^T` in f32.
+    pub(crate) fn soft_dense(&self, p: &mut Prog, e: &Embedder) -> Result<()> {
+        p.mark("image dense");
+        p.extend(f32_rows(e.size.rows(), e.dense.k, e.dense.n, BLayout::Nk, [e.x, e.dense.span, e.sum])?, &[e.x, e.dense.span], &[e.sum]);
+        Ok(())
+    }
+
+    /// The projection of the image embedder's normed rows to the decoder's width.
+    pub(crate) fn soft_project(&self, p: &mut Prog, b: Bind<'_, '_>, e: &Embedder) -> Result<()> {
+        p.mark("image projection");
+        self.project(p, b, e.n, e.proj, e.out, e.size.rows())
     }
 
     /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's
@@ -470,19 +524,96 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// The readout of the normed row `fin`: tied projection, soft cap, and the greedy token into
-    /// `ids[0]`.
-    pub(crate) fn readout(&self, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
+    /// The readout of the first `n` normed rows of `fin`: tied projection, soft cap, the mask of
+    /// the tokens the model must not emit, and each row's greedy token into `ids`.
+    pub(crate) fn readout(&self, p: &mut Prog, b: Bind<'_, '_>, n: u32, ids: Span) -> Result<()> {
         p.mark("readout");
         let l = self.l;
         let vocab = l.embed.n;
-        self.project(p, b, l.fin, l.embed, l.logits, 1)?;
-        let (lg, cp) = (lead(l.logits, u64::from(vocab) * 2)?, lead(l.capped, u64::from(vocab) * 2)?);
-        let op = self.k.softcap(b, lg, cp, vocab, 1, self.cap)?;
+        self.project(p, b, l.fin, l.embed, l.logits, n)?;
+        let bytes = u64::from(n) * u64::from(vocab) * 2;
+        let (lg, cp) = (lead(l.logits, bytes)?, lead(l.capped, bytes)?);
+        // the mask comes before the pick: the card's choice and every row the host reads agree
+        let op = self.k.softcap(b, lg, cp, vocab, n, l.d.softcap, &l.suppress)?;
         p.push(op, &[lg], &[cp]);
-        let id = lead(l.tile[0].flow.ids, 4)?;
-        let op = self.k.argmax(b, cp, id, vocab, 1)?;
-        p.push(op, &[cp], &[id]);
+        let ids = lead(ids, u64::from(n) * 4)?;
+        let op = self.k.argmax(b, cp, ids, vocab, n)?;
+        p.push(op, &[cp], &[ids]);
+        Ok(())
+    }
+
+    /// The pass input of a step that verifies the drafts: the scaled embeddings of the `n` tokens
+    /// in the drafter's token lines, and the first layer's norm of them.
+    pub(crate) fn embed_drafted(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, n: u32) -> Result<()> {
+        p.mark("embed drafts");
+        let l = self.l;
+        let a = &l.step[0];
+        let row = u64::from(self.hp()) * 2;
+        for i in 0..n {
+            let (id, out) = (lead(dr.token(i)?, 4)?, part(a.flow.emb, u64::from(i) * row, row)?);
+            let op = self.k.embed(b, l.embed.span, id, out, self.hp(), l.embed.n, 1)?;
+            p.push(op, &[l.embed.span, id], &[out]);
+        }
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
+        let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
+        p.push(op, &[emb, l.embed_scale], &[x0]);
+        self.first_norm(p, b, 0, a, n)
+    }
+
+    /// The token half of a drafter pass's input: the scaled embedding of token line `i`.
+    fn draft_token(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32) -> Result<()> {
+        let (l, hp) = (self.l, self.hp());
+        let (id, out) = (lead(dr.token(i)?, 4)?, dr.input(i)?[0]);
+        // Pass 0 makes two inputs: each token has its own row of the gathered embeddings.
+        let emb = part(dr.acts[0].flow.emb, u64::from(i) * out.bytes(), out.bytes())?;
+        let op = self.k.embed(b, l.embed.span, id, emb, hp, l.embed.n, 1)?;
+        p.push(op, &[l.embed.span, id], &[emb]);
+        let op = self.k.chscale(b, emb, l.embed_scale, out, hp, 1)?;
+        p.push(op, &[emb, l.embed_scale], &[out]);
+        Ok(())
+    }
+
+    /// Pass `i` of the drafter over the first `nch` chunks of the target's cache: from input row
+    /// `i` to the draft in token line `i + 1` and input row `i + 1`. Pass 0 makes its own input,
+    /// from token line 0 and the verified row the host selects.
+    // TODO(rusty-bends-overhaul): pass i reads input row i, which one program wrote whole, and
+    // writes token line i + 1 and input row i + 1; it writes no byte of the target's caches.
+    pub(crate) fn draft(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, nch: u32) -> Result<()> {
+        p.mark(format!("draft {i} input"));
+        let (l, n) = (self.l, STEP_ROWS);
+        let first = &dr.acts[0];
+        let [tok, state] = dr.input(i)?;
+        if i == 0 {
+            let (rows, sel) = (self.hidden(l.fin, l.rows)?, lead(dr.sel, 4)?);
+            let op = self.k.embed(b, rows, sel, state, self.hp(), l.rows, 1)?;
+            p.push(op, &[rows, sel], &[state]);
+            self.draft_token(p, b, dr, 0)?;
+        }
+        let both = part(dr.cat, u64::from(i) * 2 * tok.bytes(), 2 * tok.bytes())?;
+        self.project(p, b, both, dr.pre, first.x[0], n)?;
+        let e = self.drafter(dr);
+        let d = &e.m.d;
+        e.first_norm(p, b, 0, first, n)?;
+        for (layer, a) in dr.acts.iter().enumerate() {
+            e.pre(p, b, layer, a, n)?;
+            if d.is_global(layer) {
+                e.chunks(p, b, layer, a, n, 0, nch)?;
+                e.merge(p, b, a, n, nch)?;
+            } else {
+                e.ring(p, b, layer, a, n)?;
+            }
+            e.post(p, b, layer, a, dr.acts.get(layer + 1).map_or(dr.y, |x| x.h), n)?;
+        }
+        p.mark(format!("draft {i} readout"));
+        let vocab = dr.table.n;
+        self.project(p, b, dr.y, dr.table, l.logits, n)?;
+        let (lg, id) = (lead(l.logits, u64::from(vocab) * 2)?, lead(dr.token(i + 1)?, 4)?);
+        let op = self.k.argmax(b, lg, id, vocab, n)?;
+        p.push(op, &[lg], &[id]);
+        if i + 1 < dr.k {
+            self.draft_token(p, b, dr, i + 1)?;
+            self.project(p, b, dr.y, dr.post, dr.input(i + 1)?[1], n)?;
+        }
         Ok(())
     }
 }
