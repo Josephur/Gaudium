@@ -3,8 +3,8 @@
 //!
 //! - **Rows in place.** The attention caches and the indexer's key rows and block entries are
 //!   append-only: they stay where the prompt pass wrote them, and a later request that starts
-//!   like the held prompt reads them there. A kept position is the end of a full prompt block,
-//!   a multiple of the widest prompt width the load has (256, 128, 64, 32 or 8 rows), so every indexer
+//!   like the held prompt reads them there. A kept position is the end of a full prompt block on
+//!   the load's grid ([`grid`]: 64 rows, or its widest prompt width below that), so every indexer
 //!   block entry below it is complete and was written by the prompt pass. Rows past it hold
 //!   what an earlier request wrote there instead of zeros; the readers mask them as they mask
 //!   the rows a rejected draft leaves behind the cursor (causal attention, and the indexer's
@@ -14,10 +14,13 @@
 //!   drafter's context rings, block state, activations and residual taps. A resume restores
 //!   all of it and clears nothing; on the host the cursor, the state copy in use, the replay
 //!   start and the PLE context come back with it.
-//! - **Only where a cold read gets there.** A position is kept behind a full text block that is
-//!   not the prompt's last: every block before it is then the one a cold read of any longer
-//!   prompt that starts the same way runs, and the drafter has read it as context. A position
-//!   the plan keeps that a block goes past (an image block, a narrower block) is dropped.
+//! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-
+//!   and 256-row blocks leave the same bits in the state and give the same logits (measured on
+//!   the card). So a request may go on from a position that its cold read would cross inside a
+//!   wide block, and the prompt pass picks its blocks to end on the positions the plan keeps:
+//!   behind an image, where the cursor is only 8-aligned, it goes back to the grid first
+//!   (`request::prompt_block`). A position is kept behind any full block, text or image, that is
+//!   not the prompt's last and that the drafter has read as context.
 //!
 //! Every copy is an eDMA program prepared at load; nothing is allocated per request.
 //!
@@ -61,6 +64,12 @@ pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span]) -> R
     let mut spans = vec![model.subspan(offset, bytes)?, ids];
     spans.extend_from_slice(draft);
     Ok(spans)
+}
+
+/// The nearer one of the next position to keep (`kept`) and the row the prompt is saved to disk at
+/// (`due`), which need not be a kept one, behind row `pos`.
+pub(super) fn next_stop(kept: Option<u64>, due: Option<u64>, pos: u64) -> Option<u64> {
+    kept.into_iter().chain(due).filter(|&row| row > pos).min()
 }
 
 /// Bytes of a lane in a file.
@@ -110,6 +119,13 @@ pub(super) fn rows(model: Span, layout: &Layout, max_ctx: u64) -> Result<Rows> {
     Ok(Rows { caches, chunks: max_ctx / KV_CHUNK, chunk_rows: KV_CHUNK, compact: None })
 }
 
+/// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
+/// no more than 64 rows. A wider tile covers several of them.
+// TODO(rusty-bends-overhaul): every loaded prompt width divides the grid or is a multiple of it.
+pub(super) fn grid(widths: impl Iterator<Item = u64>) -> u64 {
+    widths.max().unwrap_or(8).min(RING)
+}
+
 /// The kept positions of a block verifier, and the host side of each: its lane.
 pub(super) struct Kept {
     snaps: Snapshots,
@@ -126,15 +142,13 @@ impl Kept {
     }
 
     /// `slots` positions, each a copy of `live`, or as many as the command space has room for.
-    /// They fall on multiples of `tile` rows, the widest prompt block the load runs.
-    // TODO(rusty-bends-overhaul): the table's tile is the widest loaded prompt block, the only
-    // block behind which a position is kept.
+    /// They fall on multiples of `tile` rows, the load's [`grid`].
     pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], tile: u64) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = PrefixCache::new(tile, slots, bytes, true, 0);
+        let table = PrefixCache::new(tile, slots, bytes, true, 0).keep_behind_images();
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;
@@ -157,6 +171,19 @@ impl Kept {
 
     pub(super) fn enabled(&mut self) -> bool {
         self.snaps.table_mut().enabled()
+    }
+
+    /// Rows between the positions this load keeps.
+    pub(super) fn tile(&self) -> usize {
+        self.snaps.table_ref().tile().max(1) as usize
+    }
+
+    /// The next row behind `pos` whose state the plan keeps or the disk is to take: a prompt block
+    /// must not end past it.
+    // TODO(rusty-bends-overhaul): no row to keep or to save lies strictly between `pos` and it.
+    pub(super) fn next(&self, plan: &Plan, pos: usize) -> Option<usize> {
+        let kept = direct_prefix::next_capture(plan, self.tile() as u64, pos as u64);
+        next_stop(kept, self.disk.as_ref().and_then(Disk::due), pos as u64).map(|at| at as usize)
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
@@ -204,7 +231,7 @@ impl Kept {
     }
 
     /// A prompt block drained the rows from `from` to the lane's cursor: keep the state there if
-    /// the plan asks for it and the block is `eligible` (a full text block, not the last).
+    /// the plan asks for it and the block is `eligible` (`request::keeps_position`).
     pub(super) fn drained(&mut self, s: &mut Session<'_, '_>, plan: &Plan, from: usize, lane: &Lane, eligible: bool) -> Result<()> {
         let lease = s.lease;
         if let Some(i) = self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify())? {
@@ -260,12 +287,25 @@ mod tests {
     use g2cf_exec::arena::Arena;
 
     #[test]
-    fn positions_fall_on_multiples_of_the_widest_loaded_block() {
-        for tile in [8, 32, 64] {
+    fn the_table_keeps_its_slots_on_a_grid_of_64_rows_at_most() {
+        for (widths, tile) in [(&[][..], 8), (&[32], 32), (&[64], 64), (&[64, 32], 64), (&[64, 256, 32], 64), (&[64, 128], 64)] {
+            assert_eq!(grid(widths.iter().copied()), tile);
+            assert!(widths.iter().all(|&w: &u64| tile.is_multiple_of(w) || w.is_multiple_of(tile)));
             let mut t = PrefixCache::new(tile, 3, 77, true, 0);
+            let s = t.stats();
+            assert_eq!((t.tile(), s.slots, s.slot_bytes, t.enabled()), (tile, 3, 77, true));
             let plan = t.plan(&vec![1; 1000], &[], true, false);
             assert!(!plan.captures.is_empty() && plan.captures.iter().all(|&(k, _)| k * tile < 1000), "{tile}");
         }
+    }
+
+    #[test]
+    fn a_prompt_pass_stops_at_the_row_to_save_as_at_a_position_to_keep() {
+        assert_eq!(next_stop(None, None, 0), None);
+        assert_eq!(next_stop(Some(640), Some(64), 0), Some(64));
+        assert_eq!(next_stop(Some(640), Some(64), 64), Some(640));
+        assert_eq!(next_stop(None, Some(704), 640), Some(704));
+        assert_eq!(next_stop(None, Some(704), 704), None);
     }
 
     #[test]
@@ -301,6 +341,58 @@ mod tests {
             let mut bad = good.clone();
             bad[8 * word..][..8].copy_from_slice(&value.to_le_bytes());
             assert!(recorded(&bad, read, fresh()).is_err(), "{word} {value}");
+        }
+    }
+
+    // A position on the grid may end an 8-row block, which commits no state: the lane then has rows
+    // to replay. On a grid of 64 rows it is on side 0 of the state pairs all the same (a tile that
+    // commits ends on a multiple of 32, an even number of blocks before); on a load with 8-row
+    // blocks alone it is on either side. The record brings all of it back, so the next step reads
+    // the same side, slot and replay start as without the detour, and the file holds both sides and
+    // the replay checkpoints.
+    #[test]
+    fn a_lane_behind_an_uncommitted_block_goes_through_its_record_whole() {
+        let json = crate::json::parse_json(r#"{"ple_layer_ids":[1],"vocab_size":1000,"eos_token_id":7}"#).unwrap();
+        let cfg = crate::engine::qwen4_ple::PleConfig::from_text_config(&json).unwrap().unwrap();
+        let prompt: Vec<i32> = (100..900).collect();
+        let fresh = || Lane::with_limit(&cfg, 4096);
+        let mut sides = [0; 2];
+        // committed tiles that settled, then blocks that did not commit up to the grid
+        for (committed, narrow) in [(0, 8), (0, 16), (1, 8), (2, 24), (0, 40), (0, 1), (0, 3), (0, 12)] {
+            for first in [0, 1] {
+                if first == 1 && narrow < 5 {
+                    continue;
+                }
+                let mut lane = fresh();
+                for b in prompt.chunks_exact(64).take(committed) {
+                    lane.advance(b, 64, true).unwrap();
+                    (lane.odd, lane.slot) = (false, 0);
+                }
+                let mut rest = &prompt[64 * committed..64 * committed + 8 * narrow];
+                if first == 1 {
+                    lane.advance(&rest[..32], 32, true).unwrap();
+                    (lane.odd, lane.slot) = (false, 0);
+                    rest = &rest[32..];
+                }
+                for b in rest.chunks_exact(8) {
+                    lane.advance(b, 8, false).unwrap();
+                }
+                assert!(!lane.settled() && lane.rp_first < lane.pos);
+                assert!(!lane.odd || !lane.pos.is_multiple_of(64));
+                sides[usize::from(lane.odd)] += 1;
+                let back = recorded(&record(&lane), &prompt[..lane.pos], fresh()).unwrap();
+                assert_eq!((back.pos, back.odd, back.prev, back.slot, back.rp_first), (lane.pos, lane.odd, 8, 7, lane.rp_first));
+                assert_eq!(back.ctx.tokens(), lane.ctx.tokens());
+                assert!(!back.settled(), "no wide tile starts from it");
+                let word = |l: &Lane| super::super::super::replay::encode_rp_control(l.rp_first, 0, 8, false).unwrap();
+                assert_eq!((word(&back), back.device_rp_first), (word(&lane), None), "the replay start is sent again");
+            }
+        }
+        assert!(sides[0] > 0 && sides[1] > 0, "{sides:?}");
+        let l = RowsPlan::build_replay_ctx(&spec_35b(), 64, 8192).unwrap().layout;
+        let (at, bytes) = target_state(&l).unwrap();
+        for (side, n) in l.sides().unwrap() {
+            assert!(n > 0 && side >= at && side + n <= at + bytes);
         }
     }
 
