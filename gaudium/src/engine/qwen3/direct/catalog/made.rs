@@ -9,12 +9,12 @@ use g2cf_exec::{
 use crate::engine::{direct_abi::Sig, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
 
-const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
-const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
+pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
+pub(in super::super) const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
 // the same fold two rows at a time (-DROW_PAIR)
 const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
-const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
-const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
+pub(in super::super) const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
+pub(in super::super) const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
 // the taps kernel built for residual streams of 4,096 channels
 const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
 // two K/V heads of 256 channels with eight of queries each

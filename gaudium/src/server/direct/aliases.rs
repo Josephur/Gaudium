@@ -624,8 +624,8 @@ fn routes_of(
                 if model.fp8_quantized {
                     return Err(format!("Direct alias {id} batch needs a BF16 checkpoint"));
                 }
-                crate::engine::qwen3::direct::qualify_target(model, &plan, "batch")?;
-                let bytes = crate::engine::qwen3::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
+                let model = crate::engine::qwen3::direct::qualify_target(model, &plan, "batch")?;
+                let bytes = crate::engine::qwen3::direct::batch::serving_bytes_batch(&model, par as u32, ctx as u32)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 routes.insert(id.clone(), Route::Q3Batch { h6: h6.clone(), bytes });
                 continue;

@@ -1375,13 +1375,16 @@ fn print_usage() {
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
-         \x20                       Qwen3-8B so far runs on one lane, in BF16 or, with\n\
+         \x20                       Qwen3-8B runs in BF16 or, on one lane, with\n\
          \x20                       --precision fp8 and a table from --fp8-calibrate, with\n\
-         \x20                       FP8 weights over BF16 KV. With --serve or --embed it also\n\
-         \x20                       embeds texts, on one lane in BF16: an embedding checkpoint\n\
-         \x20                       of this size, or --embeddings. Texts are packed into tiles\n\
-         \x20                       of up to 512 tokens and a longer text is read alone, at\n\
-         \x20                       every --embed-batch; NIC taps do not apply.\n\
+         \x20                       FP8 weights over BF16 KV. Its --parallel lanes (BF16, K=0)\n\
+         \x20                       take up to 40960 positions each, the length its rotary table\n\
+         \x20                       states. With lanes, either model reads a prompt one token per\n\
+         \x20                       step, so long prompts are slow. With --serve or --embed it\n\
+         \x20                       also embeds texts, on one lane in BF16: an embedding\n\
+         \x20                       checkpoint of this size, or --embeddings. Texts are packed\n\
+         \x20                       into tiles of up to 512 tokens and a longer text is read\n\
+         \x20                       alone, at every --embed-batch; NIC taps do not apply.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
@@ -1528,7 +1531,7 @@ fn print_usage() {
          \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
          \x20                       kernels, layers and full-model logits against CPU references\n\
          \x20                       (opens the leased card; no server).\n\
-         \x20 --q3-direct-batch     Run standalone Qwen3.8 Direct-SCAL batched generation.\n\
+         \x20 --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.\n\
          \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
          \x20                       Both require --model <dir>, --kernels <dir> and --h6 <file>.\n\
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\

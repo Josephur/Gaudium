@@ -1,11 +1,14 @@
-//! Generalized continuous-batching Direct-SCAL engine for Qwen 3.8 27B (BF16).
-//! Supports any `lanes in 1..=64` (subject to 96 GiB HBM fit) and `max_ctx in {4096, 8192}`,
+//! Generalized continuous-batching Direct-SCAL engine for the dense Qwen3 models (BF16), whose
+//! sizes come from the checkpoint ([`Dims`]).
+//! Supports any `lanes in 1..=64` (subject to 96 GiB HBM fit) at 4,096 positions and up,
 //! greedy + parallel host temperature/top-k/top-p sampling, standalone JSONL CLI
 //! (`--q3-direct-batch`), and `--serve --parallel N` HTTP multi-lane serving.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::abi::{space, Program, Sig, Texts};
+use super::product::keeps_rows;
 use super::catalog::{
+    made::{ADD_NORMP_PIN, ATTN128_COMBINEX_PIN, ATTN128_POST_PIN, ATTN128_PREP_PIN},
     ADD_NORM_PIN, ATTN_COMBINEX_PIN, ATTN_POST_F32_PIN, ATTN_PREP_PIN, ATTN_SOFTMAX_CHUNKX_PIN,
     DIRECT_DF_EMBED_PIN, DIRECT_DF_MUL_PIN, DIRECT_SILU_PIN, GA_ARGMAX_PIN, GA_RMSNORM_PIN,
     GDN_F32S_PIN, GDN_GATE_PIN, GDN_POSTD_PIN, GDN_PREPSD_PIN,
@@ -13,6 +16,7 @@ use super::catalog::{
 use crate::engine::direct_load;
 use crate::engine::packer::WeightPacker;
 use crate::engine::{EngineConfig, GenParams};
+use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -30,10 +34,7 @@ use std::time::Instant;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 
-const HIDDEN: u32 = 5120;
-const INTER: u32 = 17408;
-const VOCAB: u32 = 248_320;
-const N_LAYERS: usize = 64;
+// The recurrence of the 27B, the only one of the family whose kernels are built.
 const QKVZ_DIM: u32 = 16384;
 const QKV_DIM: u32 = 10240;
 const BA_DIM: u32 = 128;
@@ -41,16 +42,82 @@ const GDN_OUT: u32 = 6144;
 const GDN_HV: u32 = 48;
 const GDN_HVP: u32 = 64;
 const GDN_DL: u32 = 128;
-const QG_DIM: u32 = 12288;
-const KV_DIM: u32 = 1024;
-const N_KV_HEADS: u32 = 4;
-const HEAD_DIM: u32 = 256;
-const GQ: u32 = 6;
 const KV_CHUNK: u32 = 4096;
-const RMS_EPS_BITS: u32 = 897_988_541; // 1e-6f32.to_bits()
+/// The most calls of one program.
+const CALLS: usize = 96;
+/// The most others one call can wait for.
+const WAITS: usize = 64;
+/// The slots of the kernels whose sizes follow the pages in view.
+const ATTENTION: std::ops::Range<usize> = 10..13;
 
-const fn is_full_layer(l: usize) -> bool {
-    (l + 1) % 4 == 0
+/// The sizes of the model the lanes run, from its checkpoint.
+#[derive(Clone, Debug, PartialEq)]
+struct Dims {
+    hidden: u32,
+    inter: u32,
+    vocab: u32,
+    /// Whether each layer has attention (the others are recurrences).
+    full: Vec<bool>,
+    kv_heads: u32,
+    /// Query heads of each K/V head.
+    queries: u32,
+    /// Channels of one head.
+    head: u32,
+    /// The query projection has a gate of the same width beside it.
+    gated: bool,
+    /// The kernels of the norms take the weight less one.
+    plus1: bool,
+    eps: u32,
+    /// The longest context of a lane: the positions the checkpoint states, whose rotary table every
+    /// lane shares.
+    reach: u32,
+}
+
+impl Dims {
+    // TODO(rusty-bends-overhaul): a model that passes has a kernel for every launch below: its
+    // heads, gate and recurrence are those the kernels were built for.
+    fn of(m: &ModelSpec) -> std::result::Result<Self, String> {
+        let full: Vec<bool> = (0..m.n_layers).map(|l| m.is_full_attention_layer(l as usize)).collect();
+        if m.is_embedding {
+            return Err("an embedding model generates nothing, so it has no lanes".into());
+        }
+        let measured = super::commands::measured(m);
+        if !(measured || super::catalog::made::built(m)) || m.attn_gate != measured || m.norm_plus1 != measured || (!measured && full.contains(&false)) {
+            return Err(format!(
+                "the Direct batch engine has no kernels for a model of {} channels with {} query and {} key heads of {}",
+                m.hidden, m.n_heads, m.n_kv_heads, m.head_dim
+            ));
+        }
+        let n = |v: u64| u32::try_from(v).map_err(|_| format!("a model size of {v}"));
+        Ok(Self {
+            hidden: n(m.hidden)?,
+            inter: n(m.intermediate)?,
+            vocab: n(m.vocab)?,
+            full,
+            kv_heads: n(m.n_kv_heads)?,
+            queries: n(m.n_heads / m.n_kv_heads)?,
+            head: n(m.head_dim)?,
+            gated: m.attn_gate,
+            plus1: m.norm_plus1,
+            eps: (m.rms_eps as f32).to_bits(),
+            reach: n(m.stated_ctx.unwrap_or(262_144).min(262_144))? / KV_CHUNK * KV_CHUNK,
+        })
+    }
+    fn layers(&self) -> usize {
+        self.full.len()
+    }
+    /// Channels of a row of a K or V cache.
+    fn kv(&self) -> u32 {
+        self.kv_heads * self.head
+    }
+    /// Channels of a row of every query head.
+    fn core(&self) -> u32 {
+        self.kv() * self.queries
+    }
+    /// Channels of the query projection.
+    fn qg(&self) -> u32 {
+        self.core() * if self.gated { 2 } else { 1 }
+    }
 }
 
 fn bf(s: Span, pitch: u32) -> Bf16Matrix {
@@ -58,7 +125,7 @@ fn bf(s: Span, pitch: u32) -> Bf16Matrix {
 }
 
 fn bf16_gemm(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operation> {
-    if k >= 4096 && n.is_multiple_of(512) {
+    if keeps_rows(k, n) {
         let g = Gemm::bf16_long_nk(m, k, n, bf(a, k), bf(b, k), bf(c, n))?;
         let g = if m <= 16 { g.with_repeated_nk(32768).unwrap_or(g) } else { g };
         Ok(Operation::Gemm(g))
@@ -99,15 +166,235 @@ fn add_one_bf16(src: &[u8]) -> Vec<u8> {
     dst
 }
 
+/// How the lanes read prompts, for the load log.
+fn prompt_note(lanes: u32) -> String {
+    format!(
+        "[q3-batch] prompts are read one token per step with {lanes} lanes, no faster than a reply is written: \
+         10,000 prompt tokens take as long as 10,000 reply tokens. One lane (--parallel 1) reads them in tiles of up to 512"
+    )
+}
+
+/// The page counts the attention is built for: 1, 2, 4 and so on, and the whole context of a lane.
+fn page_counts(all: u32) -> Vec<u32> {
+    std::iter::successors(Some(1), |n| Some(n * 2)).take_while(|n| *n < all).chain([all]).collect()
+}
+
+/// The first of the built page counts (ascending) that holds the position of every lane.
+// TODO(rusty-bends-overhaul): no lane's position lies past the pages its step attends to.
+fn view_of(built: impl IntoIterator<Item = u32>, cursors: &[i32]) -> Option<usize> {
+    let last = u32::try_from(cursors.iter().copied().max()?.max(0)).ok()?;
+    built.into_iter().position(|pages| last / KV_CHUNK < pages)
+}
+
+/// One call of a layer: a product with its three matrices, or a kernel with its tensors.
+enum Work {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Product(Operation, [Span; 3]),
+    Kernel(usize, Vec<g2cf_exec::tpc::Tensor>),
+}
+
+/// The calls of a layer in order, in groups of products and the kernels that read them. The last
+/// group reads the results of all the others.
+type Groups = Vec<Vec<Work>>;
+
+/// The calls of each program of a layer, from the products and the kernels of its groups. A
+/// program that writes a part of what one of its calls reads has to write all of it.
+// TODO(rusty-bends-overhaul): the programs hold every call once and in order; no call waits for
+// more than `WAITS` others, and none reads a buffer its own program writes in part.
+fn lengths(groups: &[(usize, usize)]) -> Vec<usize> {
+    let all: usize = groups.iter().map(|(p, k)| p + k).sum();
+    if all <= CALLS && groups.iter().all(|(p, _)| *p <= WAITS) {
+        return vec![all];
+    }
+    let (last, lanes) = groups.split_last().expect("a layer has calls");
+    let (mut out, mut calls) = (vec![], 0);
+    for &(products, kernels) in lanes {
+        if products > WAITS {
+            // the kernels read the products of the programs before theirs
+            let mut left = products;
+            while left > 0 {
+                let n = left.min(CALLS - calls);
+                left -= n;
+                out.push(calls + n);
+                calls = 0;
+            }
+            calls = kernels;
+        } else {
+            if calls + products + kernels > CALLS {
+                out.push(calls);
+                calls = 0;
+            }
+            calls += products + kernels;
+        }
+    }
+    out.extend([calls, last.0 + last.1]);
+    out.retain(|n| *n > 0);
+    out
+}
+
+/// The calls of each program of a layer.
+fn split(groups: &Groups) -> Vec<Vec<&Work>> {
+    let sizes: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            let products = g.iter().filter(|w| matches!(w, Work::Product(..))).count();
+            (products, g.len() - products)
+        })
+        .collect();
+    let mut calls = groups.iter().flatten();
+    lengths(&sizes).into_iter().map(|n| calls.by_ref().take(n).collect()).collect()
+}
+
+/// The programs of a layer, in order. Within a program every call waits only for those
+/// whose results it reads, so independent products and kernels overlap.
+fn programs(session: &mut DagSession, bound: &super::abi::Bound<'_>, groups: &Groups) -> Result<Vec<PreparedDag>> {
+    split(groups)
+        .into_iter()
+        .map(|part| {
+            let program = session.prepare_tiled_windows(|b| {
+                let nodes = part
+                    .iter()
+                    .map(|w| {
+                        let op = match w {
+                            Work::Product(op, _) => op.clone(),
+                            Work::Kernel(slot, args) => Operation::Tpc(bound.launch(b, *slot, args)?),
+                        };
+                        Ok(Node { op, after: vec![] })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                b.with_tiled_dependencies(nodes)
+            })?;
+            session.verify_program(&program)?;
+            Ok(program)
+        })
+        .collect()
+}
+
+/// The calls of layer `l`: `parity` picks the banks of a recurrence, `slots` and `pages` the pages
+/// in view.
+fn layer_calls(layout: &Q3BatchLayout, kernels: &[Program], l: usize, parity: usize, slots: &[usize; 14], pages: u32) -> Result<Groups> {
+    let d = &layout.dims;
+    let ly = &layout.layers[l];
+    let b_u = layout.lanes;
+    let (x_in, x_mid, x_out) = (layout.x_buf[l & 1], layout.x_buf[2], layout.x_buf[(l + 1) & 1]);
+    let (h_in, h_mid, h_out) = (layout.h_buf[l & 1], layout.h_buf[2], layout.h_buf[(l + 1) & 1]);
+    let mut groups = Groups::new();
+    let mut work = Vec::new();
+    let kernel = |at: usize, spans: &[Span]| -> Result<Work> { Ok(Work::Kernel(slots[at], kernels[slots[at]].args(spans)?)) };
+    let product = |k: u32, n: u32, a: Span, b: Span, c: Span| -> Result<Work> { Ok(Work::Product(bf16_gemm(b_u, k, n, a, b, c)?, [a, b, c])) };
+    // The row of a lane in a buffer of one row of `width` BF16 values per lane.
+    let row = |s: Span, lane: usize, width: u32| s.subspan(lane as u64 * u64::from(width) * 2, u64::from(width) * 2);
+
+    if ly.is_full {
+        work.push(product(d.hidden, d.qg(), h_in, ly.w_qg, layout.qg_buf)?);
+        work.push(product(d.hidden, d.kv(), h_in, ly.w_k, layout.k_proj_buf)?);
+        work.push(product(d.hidden, d.kv(), h_in, ly.w_v, layout.v_proj_buf)?);
+        let heads = u64::from(d.kv_heads * pages);
+        let (head, queries, keys) = (u64::from(d.head), u64::from(d.queries), u64::from(KV_CHUNK));
+        let (q_step, kv_step) = (head * queries * 2, head * keys * 2);
+        let (s_step, p_step, pv_step) = (keys * queries * 4, keys * queries * 2, head * queries * 4);
+        let stat_step = 64 * 2 * queries * 4;
+        // The pages in view, the first of every buffer of a lane.
+        let view = |s: Span, step: u64| s.subspan(0, heads * step);
+        for lane in 0..b_u as usize {
+            work.push(kernel(10, &[
+                row(layout.qg_buf, lane, d.qg())?, row(layout.k_proj_buf, lane, d.kv())?, row(layout.v_proj_buf, lane, d.kv())?,
+                ly.qn_w, ly.kn_w, layout.rope_c, layout.rope_s, layout.cursors[lane],
+                view(layout.attn_qb[lane], q_step)?, view(ly.k_cache[lane], kv_step)?, view(ly.v_cache[lane], kv_step)?,
+            ])?);
+        }
+        groups.push(std::mem::take(&mut work));
+        for lane in 0..b_u as usize {
+            for h in 0..heads {
+                let (q, k) = (layout.attn_qb[lane].subspan(h * q_step, q_step)?, ly.k_cache[lane].subspan(h * kv_step, kv_step)?);
+                let c = layout.attn_scores[lane].subspan(h * s_step, s_step)?;
+                work.push(Work::Product(Operation::Fp32(Fp32Gemm::new(
+                    d.queries, d.head, KV_CHUNK, BLayout::Nk, bf(q, d.head), bf(k, d.head),
+                    Fp32Matrix::new(c.address(), c.bytes(), KV_CHUNK),
+                )?), [q, k, c]));
+            }
+            work.push(kernel(11, &[
+                view(layout.attn_scores[lane], s_step)?, layout.cursors[lane],
+                view(layout.attn_probs[lane], p_step)?, view(layout.attn_stats[lane], stat_step)?,
+            ])?);
+            groups.push(std::mem::take(&mut work));
+        }
+        for lane in 0..b_u as usize {
+            for h in 0..heads {
+                let (p, v) = (layout.attn_probs[lane].subspan(h * p_step, p_step)?, ly.v_cache[lane].subspan(h * kv_step, kv_step)?);
+                let c = layout.attn_pv[lane].subspan(h * pv_step, pv_step)?;
+                work.push(Work::Product(Operation::Fp32(Fp32Gemm::new(
+                    d.queries, KV_CHUNK, d.head, BLayout::Kn, bf(p, KV_CHUNK), bf(v, d.head),
+                    Fp32Matrix::new(c.address(), c.bytes(), d.head),
+                )?), [p, v, c]));
+            }
+            work.push(kernel(12, &[view(layout.attn_pv[lane], pv_step)?, view(layout.attn_stats[lane], stat_step)?, layout.attn_out[lane]])?);
+            work.push(kernel(13, &[layout.attn_out[lane], row(layout.qg_buf, lane, d.qg())?, row(layout.o_in_buf, lane, d.core())?])?);
+            groups.push(std::mem::take(&mut work));
+        }
+    } else {
+        let (from, to) = (parity & 1, (parity & 1) ^ 1);
+        work.push(product(d.hidden, QKVZ_DIM, h_in, ly.w_qkvz, layout.qkvz_buf)?);
+        work.push(product(d.hidden, BA_DIM, h_in, ly.w_ba, layout.ba_buf)?);
+        groups.push(std::mem::take(&mut work));
+        for lane in 0..b_u as usize {
+            let qkvz = row(layout.qkvz_buf, lane, QKVZ_DIM)?;
+            work.push(kernel(6, &[
+                qkvz.subspan(0, u64::from(QKV_DIM) * 2)?, ly.conv_w, ly.cs_bank[from][lane], ly.conv_b, layout.zero_slot,
+                layout.gdn_q[lane], layout.gdn_k[lane], layout.gdn_v[lane], ly.cs_bank[to][lane], layout.gdn_cs_ckpt[lane],
+            ])?);
+            work.push(kernel(7, &[row(layout.ba_buf, lane, BA_DIM)?, ly.a_log, ly.dt_bias, layout.gdn_eg[lane], layout.gdn_beta[lane]])?);
+            work.push(kernel(8, &[
+                ly.s_bank[from][lane], layout.gdn_q[lane], layout.gdn_k[lane], layout.gdn_v[lane],
+                layout.gdn_eg[lane], layout.gdn_beta[lane], layout.zero_slot,
+                layout.gdn_y[lane], ly.s_bank[to][lane], layout.gdn_s_ckpt[lane],
+            ])?);
+            work.push(kernel(9, &[layout.gdn_y[lane], qkvz, ly.norm_w, row(layout.o_in_buf, lane, d.core())?])?);
+            groups.push(std::mem::take(&mut work));
+        }
+    }
+
+    // Output projection, norm, feed-forward block, norm.
+    let next = layout.layers.get(l + 1).map_or(layout.w_final, |n| n.w_in);
+    work.push(product(d.core(), d.hidden, layout.o_in_buf, ly.w_o, layout.delta_buf[0])?);
+    work.push(kernel(2, &[x_in, layout.delta_buf[0], ly.w_post, x_mid, h_mid])?);
+    work.push(product(d.hidden, d.inter, h_mid, ly.w_gate, layout.gate_buf)?);
+    work.push(product(d.hidden, d.inter, h_mid, ly.w_up, layout.up_buf)?);
+    work.push(kernel(3, &[layout.gate_buf, layout.silu_buf])?);
+    work.push(kernel(4, &[layout.silu_buf, layout.up_buf, layout.mlp_mid_buf])?);
+    work.push(product(d.inter, d.hidden, layout.mlp_mid_buf, ly.w_down, layout.delta_buf[1])?);
+    work.push(kernel(2, &[x_mid, layout.delta_buf[1], next, x_out, h_out])?);
+    groups.push(work);
+    Ok(groups)
+}
+
+/// Load the kernels of a step: their slots for each of the page counts.
+fn load_kernels(texts: &mut Texts, d: &Dims, lanes: u32, max_ctx: u32, counts: &[u32], dir: &Path) -> Result<Vec<[usize; 14]>> {
+    // (no launch names the slot of a kernel the model has none of)
+    let mut slots = [usize::MAX; 14];
+    let mut paged = Vec::with_capacity(counts.len());
+    for &pages in counts {
+        for (i, p) in q3_batch_programs(d, lanes, max_ctx, pages).into_iter().enumerate() {
+            if let Some(p) = p.filter(|_| slots[i] == usize::MAX || ATTENTION.contains(&i)) {
+                slots[i] = texts.load(p, dir)?;
+            }
+        }
+        paged.push(slots);
+    }
+    Ok(paged)
+}
+
 fn leak_slice<T>(v: Vec<T>) -> &'static [T] {
     Box::leak(v.into_boxed_slice())
 }
 
-fn q3_batch_programs(lanes: u32, max_ctx: u32) -> Vec<Program> {
-    let nch = max_ctx / KV_CHUNK;
-    let nkv_ch = N_KV_HEADS * nch;
-    let flat_inter = INTER * lanes;
-    let tiles_inter = 136 * lanes;
+/// The kernels of a step in `slots` order, each at the sizes of one step. The recurrence has none
+/// in a model of attention alone.
+/// The attention kernels take the first `nch` pages of a lane's cache.
+fn q3_batch_programs(d: &Dims, lanes: u32, max_ctx: u32, nch: u32) -> Vec<Option<Program>> {
+    let nkv_ch = d.kv_heads * nch;
+    let flat_inter = d.inter * lanes;
+    let tiles_inter = flat_inter / 128;
     let b_tile = lanes.div_ceil(24);
     let inter_tile = tiles_inter.div_ceil(24);
 
@@ -146,63 +433,71 @@ fn q3_batch_programs(lanes: u32, max_ctx: u32) -> Vec<Program> {
         }
     };
 
+    // The attention kernels of the two widths of heads, and their steps over the TPCs.
+    let wide = d.head == 256;
+    let (prep, prep_pin, prep_steps) = if wide { ("attn_prep_gaudi2.o", ATTN_PREP_PIN, 28) } else { ("attn128_prep_g8q4_gaudi2.o", ATTN128_PREP_PIN, 40) };
+    let (fold, fold_pin, fold_box) = if wide { ("attn_combinex_gaudi2.o", ATTN_COMBINEX_PIN, 1) } else { ("attn128_combinex_gaudi2.o", ATTN128_COMBINEX_PIN, 2) };
+    let (post, post_pin, post_steps) = if wide { ("attn_post_f32_gaudi2.o", ATTN_POST_F32_PIN, 24) } else { ("attn128_post_g8q4_gaudi2.o", ATTN128_POST_PIN, 32) };
+    let (add_norm, add_norm_pin) = if d.plus1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
+    let recurrent = d.full.contains(&false);
+
     vec![
         // 0: embed
-        mk("direct_df_embed_gaudi2.o", DIRECT_DF_EMBED_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![],
+        Some(mk("direct_df_embed_gaudi2.o", DIRECT_DF_EMBED_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![],
            vec![Input(Bf16), Input(I32), Output(Bf16)],
-           vec![leak_slice(vec![HIDDEN, VOCAB]), leak_slice(vec![lanes]), leak_slice(vec![HIDDEN, lanes])]),
+           vec![leak_slice(vec![d.hidden, d.vocab]), leak_slice(vec![lanes]), leak_slice(vec![d.hidden, lanes])])),
         // 1: rmsnorm
-        mk("ga_rmsnorm_gaudi2.o", GA_RMSNORM_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![RMS_EPS_BITS],
+        Some(mk("ga_rmsnorm_gaudi2.o", GA_RMSNORM_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![d.eps],
            vec![Input(Bf16), Input(Bf16), Output(Bf16)],
-           vec![leak_slice(vec![HIDDEN, lanes]), leak_slice(vec![HIDDEN]), leak_slice(vec![HIDDEN, lanes])]),
+           vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes])])),
         // 2: add_norm
-        mk("add_norm_gaudi2.o", ADD_NORM_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
+        Some(mk(add_norm, add_norm_pin, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
            vec![Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
-           vec![leak_slice(vec![HIDDEN, lanes]), leak_slice(vec![HIDDEN, lanes]), leak_slice(vec![HIDDEN]), leak_slice(vec![HIDDEN, lanes]), leak_slice(vec![HIDDEN, lanes])]),
+           vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes])])),
         // 3: silu
-        mk("direct_silu_gaudi2.o", DIRECT_SILU_PIN, space([tiles_inter,1,1,1,1], [inter_tile,1,1,1,1]), vec![],
+        Some(mk("direct_silu_gaudi2.o", DIRECT_SILU_PIN, space([tiles_inter,1,1,1,1], [inter_tile,1,1,1,1]), vec![],
            vec![Input(Bf16), Output(Bf16)],
-           vec![leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter])]),
+           vec![leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter])])),
         // 4: mul
-        mk("direct_df_mul_gaudi2.o", DIRECT_DF_MUL_PIN, space([tiles_inter,1,1,1,1], [inter_tile,1,1,1,1]), vec![],
+        Some(mk("direct_df_mul_gaudi2.o", DIRECT_DF_MUL_PIN, space([tiles_inter,1,1,1,1], [inter_tile,1,1,1,1]), vec![],
            vec![Input(Bf16), Input(Bf16), Output(Bf16)],
-           vec![leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter])]),
+           vec![leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter]), leak_slice(vec![flat_inter])])),
         // 5: argmax
-        mk("ga_argmax_gaudi2.o", GA_ARGMAX_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![],
+        Some(mk("ga_argmax_gaudi2.o", GA_ARGMAX_PIN, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![],
            vec![Input(Bf16), Output(I32)],
-           vec![leak_slice(vec![VOCAB, lanes]), leak_slice(vec![1, lanes])]),
+           vec![leak_slice(vec![d.vocab, lanes]), leak_slice(vec![1, lanes])])),
         // 6: gdn_prep
-        mk("gdn_prepsd_gaudi2.o", GDN_PREPSD_PIN, space([80,1,1,1,1], [4,1,1,1,1]), vec![1, 0],
+        recurrent.then(|| mk("gdn_prepsd_gaudi2.o", GDN_PREPSD_PIN, space([80,1,1,1,1], [4,1,1,1,1]), vec![1, 0],
            vec![Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Output(F32), Output(F32), Output(F32), Output(F32), Output(F32)],
-           vec![&[QKV_DIM,1], &[QKV_DIM,4], &[QKV_DIM,3,1], &[QKV_DIM], &[1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[QKV_DIM,3], &[QKV_DIM,3,1]]),
+           vec![&[QKV_DIM,1], &[QKV_DIM,4], &[QKV_DIM,3,1], &[QKV_DIM], &[1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[QKV_DIM,3], &[QKV_DIM,3,1]])),
         // 7: gdn_gate
-        mk("gdn_gate_gaudi2.o", GDN_GATE_PIN, space([1,1,1,1,1], [1,1,1,1,1]), vec![1],
+        recurrent.then(|| mk("gdn_gate_gaudi2.o", GDN_GATE_PIN, space([1,1,1,1,1], [1,1,1,1,1]), vec![1],
            vec![Input(Bf16), Input(F32), Input(F32), Output(F32), Output(F32)],
-           vec![&[BA_DIM,1], &[GDN_HVP], &[GDN_HVP], &[GDN_HVP,1], &[GDN_HVP,1]]),
+           vec![&[BA_DIM,1], &[GDN_HVP], &[GDN_HVP], &[GDN_HVP,1], &[GDN_HVP,1]])),
         // 8: gdn_f32s
-        mk("gdn_f32s_gaudi2.o", GDN_F32S_PIN, space([48,1,1,1,1], [2,1,1,1,1]), vec![1, 0],
+        recurrent.then(|| mk("gdn_f32s_gaudi2.o", GDN_F32S_PIN, space([48,1,1,1,1], [2,1,1,1,1]), vec![1, 0],
            vec![Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(F32), Output(F32), Output(F32)],
-           vec![&[64,256,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_HVP,1], &[GDN_HVP,1], &[1], &[GDN_DL,GDN_HV,1], &[64,256,GDN_HV], &[64,256,GDN_HV,1]]),
+           vec![&[64,256,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_DL,GDN_HV,1], &[GDN_HVP,1], &[GDN_HVP,1], &[1], &[GDN_DL,GDN_HV,1], &[64,256,GDN_HV], &[64,256,GDN_HV,1]])),
         // 9: gdn_post
-        mk("gdn_postd_gaudi2.o", GDN_POSTD_PIN, space([48,1,1,1,1], [2,1,1,1,1]), vec![1, 0],
+        recurrent.then(|| mk("gdn_postd_gaudi2.o", GDN_POSTD_PIN, space([48,1,1,1,1], [2,1,1,1,1]), vec![1, 0],
            vec![Input(F32), Input(Bf16), Input(F32), Output(Bf16)],
-           vec![&[GDN_DL,GDN_HV,1], &[QKVZ_DIM,1], &[GDN_DL], &[GDN_OUT,1]]),
+           vec![&[GDN_DL,GDN_HV,1], &[QKVZ_DIM,1], &[GDN_DL], &[GDN_OUT,1]])),
         // 10: attn_prep
-        mk("attn_prep_gaudi2.o", ATTN_PREP_PIN, space([28,1,1,1,1], [2,1,1,1,1]), vec![1, 0, nch, KV_CHUNK],
+        Some(mk(prep, prep_pin, space([prep_steps,1,1,1,1], [2,1,1,1,1]), vec![1, 0, nch, KV_CHUNK],
            vec![Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16)],
-           vec![&[QG_DIM,1], &[KV_DIM,1], &[KV_DIM,1], &[HEAD_DIM], &[HEAD_DIM], leak_slice(vec![128, max_ctx]), leak_slice(vec![128, max_ctx]), &[1], leak_slice(vec![HEAD_DIM, GQ, nkv_ch]), leak_slice(vec![HEAD_DIM, KV_CHUNK, nkv_ch]), leak_slice(vec![HEAD_DIM, KV_CHUNK, nkv_ch])]),
+           vec![leak_slice(vec![d.qg(),1]), leak_slice(vec![d.kv(),1]), leak_slice(vec![d.kv(),1]), leak_slice(vec![d.head]), leak_slice(vec![d.head]), leak_slice(vec![128, max_ctx]), leak_slice(vec![128, max_ctx]), &[1], leak_slice(vec![d.head, d.queries, nkv_ch]), leak_slice(vec![d.head, KV_CHUNK, nkv_ch]), leak_slice(vec![d.head, KV_CHUNK, nkv_ch])])),
         // 11: attn_softmax
-        mk("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, space([GQ, nkv_ch, 1, 1, 1], [1, nkv_ch, 1, 1, 1]), vec![1, nch, KV_CHUNK, 0, 0, 0],
+        Some(mk("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, space([d.queries, nkv_ch, 1, 1, 1], [1, nkv_ch, 1, 1, 1]), vec![1, nch, KV_CHUNK, 0, 0, 0],
            vec![Input(F32), Input(I32), Output(Bf16), Output(F32)],
-           vec![leak_slice(vec![KV_CHUNK, GQ, nkv_ch]), &[1], leak_slice(vec![KV_CHUNK, GQ, nkv_ch]), leak_slice(vec![64, 2, GQ, nkv_ch])]),
+           vec![leak_slice(vec![KV_CHUNK, d.queries, nkv_ch]), &[1], leak_slice(vec![KV_CHUNK, d.queries, nkv_ch]), leak_slice(vec![64, 2, d.queries, nkv_ch])])),
         // 12: attn_combine
-        mk("attn_combinex_gaudi2.o", ATTN_COMBINEX_PIN, space([GQ, N_KV_HEADS, 1, 1, 1], [1, 1, 1, 1, 1]), vec![nch],
+        Some(mk(fold, fold_pin, space([d.queries, d.kv_heads, 1, 1, 1], [1, fold_box, 1, 1, 1]), vec![nch],
            vec![Input(F32), Input(F32), Output(F32)],
-           vec![leak_slice(vec![HEAD_DIM, GQ, nkv_ch]), leak_slice(vec![64, 2, GQ, nkv_ch]), &[HEAD_DIM, GQ, N_KV_HEADS]]),
+           vec![leak_slice(vec![d.head, d.queries, nkv_ch]), leak_slice(vec![64, 2, d.queries, nkv_ch]), leak_slice(vec![d.head, d.queries, d.kv_heads])])),
         // 13: attn_post
-        mk("attn_post_f32_gaudi2.o", ATTN_POST_F32_PIN, space([24,1,1,1,1], [1,1,1,1,1]), vec![1],
+        Some(mk(post, post_pin, space([post_steps,1,1,1,1], [post_steps.div_ceil(24),1,1,1,1]), vec![1],
            vec![Input(F32), Input(Bf16), Output(Bf16)],
-           vec![&[HEAD_DIM, GQ, N_KV_HEADS], &[QG_DIM, 1], &[GDN_OUT, 1]]),
+           vec![leak_slice(vec![d.head, d.queries, d.kv_heads]), leak_slice(vec![d.qg(), 1]), leak_slice(vec![d.core(), 1])])),
     ]
 }
 
@@ -233,10 +528,10 @@ struct Q3LayerSpans {
 }
 
 struct Q3BatchLayout {
+    dims: Dims,
     base: u64,
     lanes: u32,
     max_ctx: u32,
-    nch: u32,
     weight_bytes: u64,
     kv_bytes: u64,
     scratch_bytes: u64,
@@ -286,24 +581,26 @@ impl Q3BatchLayout {
         s.address() - self.base
     }
 
-    fn required_hbm_bytes(lanes: u32, max_ctx: u32) -> Result<u64> {
-        let dummy = Self::build(0x1001_6000_8000_0000, 256 << 30, lanes, max_ctx)?;
+    fn required_hbm_bytes(d: &Dims, lanes: u32, max_ctx: u32) -> Result<u64> {
+        let dummy = Self::build(d, 0x1001_6000_8000_0000, 256 << 30, lanes, max_ctx)?;
         Ok(dummy.total_bytes.next_multiple_of(4096))
     }
 
-    fn build(base: u64, capacity: u64, lanes: u32, max_ctx: u32) -> Result<Self> {
+    fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32) -> Result<Self> {
         if !(1..=64).contains(&lanes) {
             return Err(format!("q3 batch lanes must be 1..=64, got {lanes}").into());
         }
-        if !(KV_CHUNK..=262_144).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
-            return Err(format!("q3 batch max_ctx must be 4096..=262144 (mult 4096), got {max_ctx}").into());
+        // TODO(rusty-bends-overhaul): no lane has a position past those the model's own rotary
+        // table states.
+        if !(KV_CHUNK..=d.reach).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("several lanes of this model take a context of 4096..={} each (a multiple of 4096), got {max_ctx}", d.reach).into());
         }
         let nch = max_ctx / KV_CHUNK;
         let b = u64::from(lanes);
-        let h = u64::from(HIDDEN);
-        let inter = u64::from(INTER);
-        let v = u64::from(VOCAB);
-        let nkv_ch = u64::from(N_KV_HEADS * nch);
+        let h = u64::from(d.hidden);
+        let inter = u64::from(d.inter);
+        let v = u64::from(d.vocab);
+        let nkv_ch = u64::from(d.kv_heads * nch);
 
         struct Alloc {
             ar: Arena,
@@ -332,9 +629,9 @@ impl Q3BatchLayout {
         let zero_slot = al.take(4)?;
         let empty = zero_slot;
 
-        let mut layers = Vec::with_capacity(N_LAYERS);
-        for l in 0..N_LAYERS {
-            let full = is_full_layer(l);
+        let mut layers = Vec::with_capacity(d.layers());
+        for l in 0..d.layers() {
+            let full = d.full[l];
             let w_in = al.take(h * 2)?;
             let w_post = al.take(h * 2)?;
             let (w_qkvz, w_ba, conv_w, conv_b, a_log, dt_bias, norm_w, w_qg, w_k, w_v, qn_w, kn_w) =
@@ -347,11 +644,11 @@ impl Q3BatchLayout {
                         empty,
                         empty,
                         empty,
-                        al.take(u64::from(QG_DIM) * h * 2)?,
-                        al.take(u64::from(KV_DIM) * h * 2)?,
-                        al.take(u64::from(KV_DIM) * h * 2)?,
-                        al.take(u64::from(HEAD_DIM) * 4)?,
-                        al.take(u64::from(HEAD_DIM) * 4)?,
+                        al.take(u64::from(d.qg()) * h * 2)?,
+                        al.take(u64::from(d.kv()) * h * 2)?,
+                        al.take(u64::from(d.kv()) * h * 2)?,
+                        al.take(u64::from(d.head) * 4)?,
+                        al.take(u64::from(d.head) * 4)?,
                     )
                 } else {
                     (
@@ -369,7 +666,7 @@ impl Q3BatchLayout {
                         empty,
                     )
                 };
-            let w_o = al.take(h * u64::from(GDN_OUT) * 2)?;
+            let w_o = al.take(h * u64::from(d.core()) * 2)?;
             let w_gate = al.take(inter * h * 2)?;
             let w_up = al.take(inter * h * 2)?;
             let w_down = al.take(h * inter * 2)?;
@@ -404,7 +701,7 @@ impl Q3BatchLayout {
         let kv0 = al.used;
         let s_bytes = 64u64 * 256 * u64::from(GDN_HV) * 4;
         let cs_bytes = u64::from(QKV_DIM) * 3 * 4;
-        let kv_lane_bytes = u64::from(HEAD_DIM) * u64::from(KV_CHUNK) * nkv_ch * 2;
+        let kv_lane_bytes = u64::from(d.head) * u64::from(KV_CHUNK) * nkv_ch * 2;
         for ly in &mut layers {
             if ly.is_full {
                 for _ in 0..lanes {
@@ -433,10 +730,10 @@ impl Q3BatchLayout {
         let delta_buf = [al.take(b * h * 2)?, al.take(b * h * 2)?];
         let qkvz_buf = al.take(b * u64::from(QKVZ_DIM) * 2)?;
         let ba_buf = al.take(b * u64::from(BA_DIM) * 2)?;
-        let qg_buf = al.take(b * u64::from(QG_DIM) * 2)?;
-        let k_proj_buf = al.take(b * u64::from(KV_DIM) * 2)?;
-        let v_proj_buf = al.take(b * u64::from(KV_DIM) * 2)?;
-        let o_in_buf = al.take(b * u64::from(GDN_OUT) * 2)?;
+        let qg_buf = al.take(b * u64::from(d.qg()) * 2)?;
+        let k_proj_buf = al.take(b * u64::from(d.kv()) * 2)?;
+        let v_proj_buf = al.take(b * u64::from(d.kv()) * 2)?;
+        let o_in_buf = al.take(b * u64::from(d.core()) * 2)?;
         let gate_buf = al.take(b * inter * 2)?;
         let up_buf = al.take(b * inter * 2)?;
         let silu_buf = al.take(b * inter * 2)?;
@@ -459,19 +756,19 @@ impl Q3BatchLayout {
         let gdn_y = take_vec(u64::from(GDN_DL * GDN_HV) * 4)?;
         let gdn_s_ckpt = take_vec(s_bytes)?;
         let gdn_cs_ckpt = take_vec(cs_bytes)?;
-        let attn_qb = take_vec(u64::from(HEAD_DIM * GQ) * nkv_ch * 2)?;
-        let attn_scores = take_vec(u64::from(KV_CHUNK * GQ) * nkv_ch * 4)?;
-        let attn_probs = take_vec(u64::from(KV_CHUNK * GQ) * nkv_ch * 2)?;
-        let attn_stats = take_vec(64 * 2 * u64::from(GQ) * nkv_ch * 4)?;
-        let attn_pv = take_vec(u64::from(HEAD_DIM * GQ) * nkv_ch * 4)?;
-        let attn_out = take_vec(u64::from(HEAD_DIM * GQ * N_KV_HEADS) * 4)?;
+        let attn_qb = take_vec(u64::from(d.head * d.queries) * nkv_ch * 2)?;
+        let attn_scores = take_vec(u64::from(KV_CHUNK * d.queries) * nkv_ch * 4)?;
+        let attn_probs = take_vec(u64::from(KV_CHUNK * d.queries) * nkv_ch * 2)?;
+        let attn_stats = take_vec(64 * 2 * u64::from(d.queries) * nkv_ch * 4)?;
+        let attn_pv = take_vec(u64::from(d.head * d.queries) * nkv_ch * 4)?;
+        let attn_out = take_vec(u64::from(d.head * d.queries * d.kv_heads) * 4)?;
         let scratch_bytes = al.used - sc0;
 
         Ok(Self {
+            dims: d.clone(),
             base,
             lanes,
             max_ctx,
-            nch,
             weight_bytes,
             kv_bytes,
             scratch_bytes,
@@ -518,23 +815,25 @@ impl Q3BatchLayout {
     }
 }
 
-pub fn serving_bytes_batch(lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
-    let req = Q3BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
+pub fn serving_bytes_batch(spec: &ModelSpec, lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
+    let req = Q3BatchLayout::required_hbm_bytes(&Dims::of(spec)?, lanes, max_ctx).map_err(|e| e.to_string())?;
     crate::engine::direct_owner::stock_total(req)
 }
 
 pub(crate) fn plan_report_batch(
+    spec: &ModelSpec,
     lanes: u32,
     max_ctx: u32,
 ) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
-    let req = Q3BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
-    let layout = Q3BatchLayout::build(0x1001_6000_8000_0000, req, lanes, max_ctx)
+    let d = Dims::of(spec)?;
+    let req = Q3BatchLayout::required_hbm_bytes(&d, lanes, max_ctx).map_err(|e| e.to_string())?;
+    let layout = Q3BatchLayout::build(&d, 0x1001_6000_8000_0000, req, lanes, max_ctx)
         .map_err(|e| e.to_string())?;
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
         "target-weights",
-        "qwen3.8 bf16 weights",
+        "qwen3 bf16 weights",
         layout.weight_bytes,
     );
     mem_report.add(
@@ -567,7 +866,11 @@ pub struct Q3BatchEngine {
     hbm: ResidentBuffer,
     layout: Q3BatchLayout,
     embed_dag: PreparedDag,
+    /// The programs of the recurrent layers, of either parity (none of a layer with attention).
     layer_dags: Vec<[Vec<PreparedDag>; 2]>,
+    /// The programs of the layers with attention over the first pages of every lane, with the
+    /// number of pages, ascending.
+    views: Vec<(u32, Vec<Vec<PreparedDag>>)>,
     readout_dag: PreparedDag,
     parity: usize,
     pub eos_ids: Vec<u32>,
@@ -595,6 +898,7 @@ impl Q3BatchEngine {
         parent: Option<u32>,
     ) -> Result<Self> {
         let spec = crate::engine::model_spec(model_dir)?;
+        let d = &Dims::of(&spec)?;
         let eos_ids: Vec<u32> = spec.eos_token_ids.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
 
         let mut h6_bytes = Vec::new();
@@ -605,14 +909,12 @@ impl Q3BatchEngine {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
         let mut texts = Texts::new();
-        let progs = q3_batch_programs(lanes, max_ctx);
-        let mut slots = [0usize; 14];
-        for (i, p) in progs.into_iter().enumerate() {
-            slots[i] = texts.load(p, kernels_dir)?;
-        }
+        let counts = page_counts(max_ctx / KV_CHUNK);
+        let paged = load_kernels(&mut texts, d, lanes, max_ctx, &counts, kernels_dir)?;
+        let slots = paged[0];
 
-        let req_bytes = Q3BatchLayout::required_hbm_bytes(lanes, max_ctx)?;
-        let (report, _) = plan_report_batch(lanes, max_ctx)?;
+        let req_bytes = Q3BatchLayout::required_hbm_bytes(d, lanes, max_ctx)?;
+        let (report, _) = plan_report_batch(&spec, lanes, max_ctx)?;
         let owner = crate::engine::direct_owner::Owner::open(model_dir, lanes, &report, parent)?;
         let cfg = crate::engine::direct_owner::stock_config(req_bytes)?;
         let mut session = DagSession::open_stock_sram(cfg)?;
@@ -621,7 +923,7 @@ impl Q3BatchEngine {
         }
         session.install_h6(&coeffs)?;
         let hbm = session.alloc_hbm_aligned(req_bytes, 4096)?;
-        let layout = Q3BatchLayout::build(hbm.address(), hbm.bytes(), lanes, max_ctx)?;
+        let layout = Q3BatchLayout::build(d, hbm.address(), hbm.bytes(), lanes, max_ctx)?;
         eprintln!(
             "[q3-batch] layout ready: lanes={lanes} max_ctx={max_ctx} HBM={:.2} GiB (weights={:.2} GiB, kv+gdn={:.2} GiB, scratch={:.1} MiB)",
             layout.total_bytes as f64 / (1u64 << 30) as f64,
@@ -630,10 +932,7 @@ impl Q3BatchEngine {
             layout.scratch_bytes as f64 / (1u64 << 20) as f64,
         );
 
-        let bound = texts.stage(|_, k| {
-            let h = session.stage_kernel(&k)?;
-            Ok((h, k))
-        })?;
+        let bound = texts.stage_packed(&mut session)?;
 
         let embed_dag = (|| -> Result<PreparedDag> { session.prepare(|b| {
             let a0 = texts.programs[slots[0]].args(&[layout.embed_table, layout.tok_ids, layout.x_buf[0]])?;
@@ -644,278 +943,42 @@ impl Q3BatchEngine {
             ])
         }).map_err(|e| format!("embed_dag: {e}").into()) })()?;
 
-        let mut layer_dags: Vec<[Vec<PreparedDag>; 2]> = Vec::with_capacity(N_LAYERS);
-        for l in 0..N_LAYERS {
-            let build_one = |session: &mut DagSession, parity: usize| -> Result<Vec<PreparedDag>> {
-                direct_load::check_stop()?;
-                let ly = &layout.layers[l];
-                let b_u = layout.lanes;
-                let b_us = b_u as usize;
-                let nkv_ch = N_KV_HEADS * layout.nch;
-                let x_in = layout.x_buf[l & 1];
-                let x_mid = layout.x_buf[2];
-                let x_out = layout.x_buf[(l + 1) & 1];
-                let h_in = layout.h_buf[l & 1];
-                let h_mid = layout.h_buf[2];
-                let h_out = layout.h_buf[(l + 1) & 1];
-                let mut dags: Vec<PreparedDag> = Vec::new();
-
-                if ly.is_full {
-                    // 1. Shared QG, K, V projections
-                    dags.push(session.prepare(|_| {
-                        Ok(vec![
-                            Node { op: bf16_gemm(b_u, HIDDEN, QG_DIM, h_in, ly.w_qg, layout.qg_buf)?, after: vec![] },
-                            Node { op: bf16_gemm(b_u, HIDDEN, KV_DIM, h_in, ly.w_k, layout.k_proj_buf)?, after: vec![] },
-                            Node { op: bf16_gemm(b_u, HIDDEN, KV_DIM, h_in, ly.w_v, layout.v_proj_buf)?, after: vec![] },
-                        ])
-                    })?);
-
-                    // 2. Per-lane attention cores:
-                    //    - nch <= 2 (4K/8K): pack 2 lanes per DAG (<= 40 nodes/DAG)
-                    //    - nch > 2 (12K..256K): split QK and PV into <= 16-GEMM DAGs per lane
-                    //      so we never exceed the completion-group SOB window.
-                    if layout.nch > 2 {
-                        let q_step = u64::from(HEAD_DIM * GQ) * 2;
-                        let k_step = u64::from(HEAD_DIM * KV_CHUNK) * 2;
-                        let s_step = u64::from(KV_CHUNK * GQ) * 4;
-                        let p_step = u64::from(KV_CHUNK * GQ) * 2;
-                        let v_step = u64::from(HEAD_DIM * KV_CHUNK) * 2;
-                        let pv_step = u64::from(HEAD_DIM * GQ) * 4;
-                        for lane in 0..b_us {
-                            let qg_col = layout.qg_buf.subspan(lane as u64 * u64::from(QG_DIM) * 2, u64::from(QG_DIM) * 2)?;
-                            let k_col = layout.k_proj_buf.subspan(lane as u64 * u64::from(KV_DIM) * 2, u64::from(KV_DIM) * 2)?;
-                            let v_col = layout.v_proj_buf.subspan(lane as u64 * u64::from(KV_DIM) * 2, u64::from(KV_DIM) * 2)?;
-                            let o_col = layout.o_in_buf.subspan(lane as u64 * u64::from(GDN_OUT) * 2, u64::from(GDN_OUT) * 2)?;
-                            dags.push(session.prepare(|binder| {
-                                let a_prep = texts.programs[slots[10]].args(&[
-                                    qg_col, k_col, v_col, ly.qn_w, ly.kn_w, layout.rope_c, layout.rope_s,
-                                    layout.cursors[lane], layout.attn_qb[lane], ly.k_cache[lane], ly.v_cache[lane],
-                                ])?;
-                                Ok(vec![Node { op: Operation::Tpc(bound.launch(binder, slots[10], &a_prep)?), after: vec![] }])
-                            })?);
-                            for h0 in (0..nkv_ch as u64).step_by(16) {
-                                let h1 = (h0 + 16).min(nkv_ch as u64);
-                                dags.push(session.prepare(|_| {
-                                    let mut nodes = Vec::with_capacity((h1 - h0) as usize);
-                                    for h_idx in h0..h1 {
-                                        let q_s = layout.attn_qb[lane].subspan(h_idx * q_step, q_step)?;
-                                        let k_s = ly.k_cache[lane].subspan(h_idx * k_step, k_step)?;
-                                        let sc_s = layout.attn_scores[lane].subspan(h_idx * s_step, s_step)?;
-                                        let g = Fp32Gemm::new(
-                                            GQ, HEAD_DIM, KV_CHUNK, BLayout::Nk,
-                                            bf(q_s, HEAD_DIM), bf(k_s, HEAD_DIM),
-                                            Fp32Matrix::new(sc_s.address(), sc_s.bytes(), KV_CHUNK),
-                                        )?;
-                                        let after = if nodes.is_empty() { vec![] } else { vec![nodes.len() - 1] };
-                                        nodes.push(Node { op: Operation::Fp32(g), after });
-                                    }
-                                    Ok(nodes)
-                                })?);
-                            }
-                            dags.push(session.prepare(|binder| {
-                                let a_sm = texts.programs[slots[11]].args(&[
-                                    layout.attn_scores[lane], layout.cursors[lane], layout.attn_probs[lane], layout.attn_stats[lane],
-                                ])?;
-                                Ok(vec![Node { op: Operation::Tpc(bound.launch(binder, slots[11], &a_sm)?), after: vec![] }])
-                            })?);
-                            for h0 in (0..nkv_ch as u64).step_by(16) {
-                                let h1 = (h0 + 16).min(nkv_ch as u64);
-                                dags.push(session.prepare(|_| {
-                                    let mut nodes = Vec::with_capacity((h1 - h0) as usize);
-                                    for h_idx in h0..h1 {
-                                        let pr_s = layout.attn_probs[lane].subspan(h_idx * p_step, p_step)?;
-                                        let v_s = ly.v_cache[lane].subspan(h_idx * v_step, v_step)?;
-                                        let pv_s = layout.attn_pv[lane].subspan(h_idx * pv_step, pv_step)?;
-                                        let g = Fp32Gemm::new(
-                                            GQ, KV_CHUNK, HEAD_DIM, BLayout::Kn,
-                                            bf(pr_s, KV_CHUNK), bf(v_s, HEAD_DIM),
-                                            Fp32Matrix::new(pv_s.address(), pv_s.bytes(), HEAD_DIM),
-                                        )?;
-                                        let after = if nodes.is_empty() { vec![] } else { vec![nodes.len() - 1] };
-                                        nodes.push(Node { op: Operation::Fp32(g), after });
-                                    }
-                                    Ok(nodes)
-                                })?);
-                            }
-                            dags.push(session.prepare(|binder| {
-                                let a_comb = texts.programs[slots[12]].args(&[
-                                    layout.attn_pv[lane], layout.attn_stats[lane], layout.attn_out[lane],
-                                ])?;
-                                let a_post = texts.programs[slots[13]].args(&[
-                                    layout.attn_out[lane], qg_col, o_col,
-                                ])?;
-                                Ok(vec![
-                                    Node { op: Operation::Tpc(bound.launch(binder, slots[12], &a_comb)?), after: vec![] },
-                                    Node { op: Operation::Tpc(bound.launch(binder, slots[13], &a_post)?), after: vec![0] },
-                                ])
-                            })?);
-                        }
-                    } else {
-                    for base_lane in (0..b_us).step_by(2) {
-                        let end_lane = (base_lane + 2).min(b_us);
-                        dags.push(session.prepare(|binder| {
-                            let mut nodes: Vec<Node> = Vec::new();
-                            let mut push = |op: Operation, after: Vec<usize>| -> usize {
-                                let id = nodes.len();
-                                nodes.push(Node { op, after });
-                                id
-                            };
-                            for lane in base_lane..end_lane {
-                                let qg_col = layout.qg_buf.subspan(lane as u64 * u64::from(QG_DIM) * 2, u64::from(QG_DIM) * 2)?;
-                                let k_col = layout.k_proj_buf.subspan(lane as u64 * u64::from(KV_DIM) * 2, u64::from(KV_DIM) * 2)?;
-                                let v_col = layout.v_proj_buf.subspan(lane as u64 * u64::from(KV_DIM) * 2, u64::from(KV_DIM) * 2)?;
-                                let o_col = layout.o_in_buf.subspan(lane as u64 * u64::from(GDN_OUT) * 2, u64::from(GDN_OUT) * 2)?;
-
-                                let a_prep = texts.programs[slots[10]].args(&[
-                                    qg_col, k_col, v_col, ly.qn_w, ly.kn_w, layout.rope_c, layout.rope_s,
-                                    layout.cursors[lane], layout.attn_qb[lane], ly.k_cache[lane], ly.v_cache[lane],
-                                ])?;
-                                let n_prep = push(Operation::Tpc(bound.launch(binder, slots[10], &a_prep)?), vec![]);
-
-                                let q_step = u64::from(HEAD_DIM * GQ) * 2;
-                                let k_step = u64::from(HEAD_DIM * KV_CHUNK) * 2;
-                                let s_step = u64::from(KV_CHUNK * GQ) * 4;
-                                let mut qk_prev = n_prep;
-                                for h_idx in 0..nkv_ch as u64 {
-                                    let q_s = layout.attn_qb[lane].subspan(h_idx * q_step, q_step)?;
-                                    let k_s = ly.k_cache[lane].subspan(h_idx * k_step, k_step)?;
-                                    let sc_s = layout.attn_scores[lane].subspan(h_idx * s_step, s_step)?;
-                                    let g = Fp32Gemm::new(
-                                        GQ, HEAD_DIM, KV_CHUNK, BLayout::Nk,
-                                        bf(q_s, HEAD_DIM), bf(k_s, HEAD_DIM),
-                                        Fp32Matrix::new(sc_s.address(), sc_s.bytes(), KV_CHUNK),
-                                    )?;
-                                    qk_prev = push(Operation::Fp32(g), vec![qk_prev]);
-                                }
-
-                                let a_sm = texts.programs[slots[11]].args(&[
-                                    layout.attn_scores[lane], layout.cursors[lane], layout.attn_probs[lane], layout.attn_stats[lane],
-                                ])?;
-                                let n_sm = push(Operation::Tpc(bound.launch(binder, slots[11], &a_sm)?), vec![qk_prev]);
-
-                                let p_step = u64::from(KV_CHUNK * GQ) * 2;
-                                let v_step = u64::from(HEAD_DIM * KV_CHUNK) * 2;
-                                let pv_step = u64::from(HEAD_DIM * GQ) * 4;
-                                let mut pv_prev = n_sm;
-                                for h_idx in 0..nkv_ch as u64 {
-                                    let pr_s = layout.attn_probs[lane].subspan(h_idx * p_step, p_step)?;
-                                    let v_s = ly.v_cache[lane].subspan(h_idx * v_step, v_step)?;
-                                    let pv_s = layout.attn_pv[lane].subspan(h_idx * pv_step, pv_step)?;
-                                    let g = Fp32Gemm::new(
-                                        GQ, KV_CHUNK, HEAD_DIM, BLayout::Kn,
-                                        bf(pr_s, KV_CHUNK), bf(v_s, HEAD_DIM),
-                                        Fp32Matrix::new(pv_s.address(), pv_s.bytes(), HEAD_DIM),
-                                    )?;
-                                    pv_prev = push(Operation::Fp32(g), vec![pv_prev]);
-                                }
-
-                                let a_comb = texts.programs[slots[12]].args(&[
-                                    layout.attn_pv[lane], layout.attn_stats[lane], layout.attn_out[lane],
-                                ])?;
-                                let n_comb = push(Operation::Tpc(bound.launch(binder, slots[12], &a_comb)?), vec![pv_prev]);
-
-                                let a_post = texts.programs[slots[13]].args(&[
-                                    layout.attn_out[lane], qg_col, o_col,
-                                ])?;
-                                push(Operation::Tpc(bound.launch(binder, slots[13], &a_post)?), vec![n_comb]);
-                            }
-                            Ok(nodes)
-                        })?);
-                    }
-                    }
-                } else {
-                    let in_b = parity & 1;
-                    let out_b = in_b ^ 1;
-                    // 1. Shared QKVZ + BA projections
-                    dags.push(session.prepare(|_| {
-                        Ok(vec![
-                            Node { op: bf16_gemm(b_u, HIDDEN, QKVZ_DIM, h_in, ly.w_qkvz, layout.qkvz_buf)?, after: vec![] },
-                            Node { op: bf16_gemm(b_u, HIDDEN, BA_DIM, h_in, ly.w_ba, layout.ba_buf)?, after: vec![] },
-                        ])
-                    })?);
-
-                    // 2. Per-lane GDN recurrence in chunks of 4 lanes (16 nodes/DAG)
-                    for base_lane in (0..b_us).step_by(4) {
-                        let end_lane = (base_lane + 4).min(b_us);
-                        dags.push(session.prepare(|binder| {
-                            let mut nodes: Vec<Node> = Vec::new();
-                            let mut push = |op: Operation, after: Vec<usize>| -> usize {
-                                let id = nodes.len();
-                                nodes.push(Node { op, after });
-                                id
-                            };
-                            for lane in base_lane..end_lane {
-                                let qkvz_col = layout.qkvz_buf.subspan(lane as u64 * u64::from(QKVZ_DIM) * 2, u64::from(QKVZ_DIM) * 2)?;
-                                let qkv_col = layout.qkvz_buf.subspan(lane as u64 * u64::from(QKVZ_DIM) * 2, u64::from(QKV_DIM) * 2)?;
-                                let ba_col = layout.ba_buf.subspan(lane as u64 * u64::from(BA_DIM) * 2, u64::from(BA_DIM) * 2)?;
-                                let o_col = layout.o_in_buf.subspan(lane as u64 * u64::from(GDN_OUT) * 2, u64::from(GDN_OUT) * 2)?;
-
-                                let a_prep = texts.programs[slots[6]].args(&[
-                                    qkv_col, ly.conv_w, ly.cs_bank[in_b][lane], ly.conv_b, layout.zero_slot,
-                                    layout.gdn_q[lane], layout.gdn_k[lane], layout.gdn_v[lane],
-                                    ly.cs_bank[out_b][lane], layout.gdn_cs_ckpt[lane],
-                                ])?;
-                                let n_prep = push(Operation::Tpc(bound.launch(binder, slots[6], &a_prep)?), vec![]);
-
-                                let a_gate = texts.programs[slots[7]].args(&[
-                                    ba_col, ly.a_log, ly.dt_bias, layout.gdn_eg[lane], layout.gdn_beta[lane],
-                                ])?;
-                                let n_gate = push(Operation::Tpc(bound.launch(binder, slots[7], &a_gate)?), vec![]);
-
-                                let a_rec = texts.programs[slots[8]].args(&[
-                                    ly.s_bank[in_b][lane], layout.gdn_q[lane], layout.gdn_k[lane], layout.gdn_v[lane],
-                                    layout.gdn_eg[lane], layout.gdn_beta[lane], layout.zero_slot,
-                                    layout.gdn_y[lane], ly.s_bank[out_b][lane], layout.gdn_s_ckpt[lane],
-                                ])?;
-                                let n_rec = push(Operation::Tpc(bound.launch(binder, slots[8], &a_rec)?), vec![n_prep, n_gate]);
-
-                                let a_post = texts.programs[slots[9]].args(&[
-                                    layout.gdn_y[lane], qkvz_col, ly.norm_w, o_col,
-                                ])?;
-                                push(Operation::Tpc(bound.launch(binder, slots[9], &a_post)?), vec![n_rec]);
-                            }
-                            Ok(nodes)
-                        })?);
-                    }
+        let mut layer_dags = Vec::with_capacity(d.layers());
+        for l in 0..d.layers() {
+            direct_load::check_stop()?;
+            let mut build = |parity: usize| -> Result<Vec<PreparedDag>> {
+                if d.full[l] {
+                    return Ok(vec![]);
                 }
-
-                // 3. Shared O_proj -> add_norm -> MLP -> add_norm (8 nodes)
-                dags.push(session.prepare(|binder| {
-                    let mut nodes: Vec<Node> = Vec::new();
-                    let mut push = |op: Operation, after: Vec<usize>| -> usize {
-                        let id = nodes.len();
-                        nodes.push(Node { op, after });
-                        id
-                    };
-                    let n_o = push(bf16_gemm(b_u, GDN_OUT, HIDDEN, layout.o_in_buf, ly.w_o, layout.delta_buf[0])?, vec![]);
-                    let a_an1 = texts.programs[slots[2]].args(&[x_in, layout.delta_buf[0], ly.w_post, x_mid, h_mid])?;
-                    let n_an1 = push(Operation::Tpc(bound.launch(binder, slots[2], &a_an1)?), vec![n_o]);
-                    let n_gate = push(bf16_gemm(b_u, HIDDEN, INTER, h_mid, ly.w_gate, layout.gate_buf)?, vec![n_an1]);
-                    let n_up = push(bf16_gemm(b_u, HIDDEN, INTER, h_mid, ly.w_up, layout.up_buf)?, vec![n_an1]);
-                    let a_silu = texts.programs[slots[3]].args(&[layout.gate_buf, layout.silu_buf])?;
-                    let n_silu = push(Operation::Tpc(bound.launch(binder, slots[3], &a_silu)?), vec![n_gate]);
-                    let a_mul = texts.programs[slots[4]].args(&[layout.silu_buf, layout.up_buf, layout.mlp_mid_buf])?;
-                    let n_mul = push(Operation::Tpc(bound.launch(binder, slots[4], &a_mul)?), vec![n_silu, n_up]);
-                    let n_down = push(bf16_gemm(b_u, INTER, HIDDEN, layout.mlp_mid_buf, ly.w_down, layout.delta_buf[1])?, vec![n_mul]);
-                    let next_w = if l + 1 < N_LAYERS { layout.layers[l + 1].w_in } else { layout.w_final };
-                    let a_an2 = texts.programs[slots[2]].args(&[x_mid, layout.delta_buf[1], next_w, x_out, h_out])?;
-                    push(Operation::Tpc(bound.launch(binder, slots[2], &a_an2)?), vec![n_down]);
-                    Ok(nodes)
-                })?);
-
-                Ok(dags)
+                programs(&mut session, &bound, &layer_calls(&layout, &texts.programs, l, parity, &slots, 0)?).map_err(|e| format!("layer {l} p{parity}: {e}").into())
             };
-            let d0 = build_one(&mut session, 0).map_err(|e| format!("layer {l} p0: {e}"))?;
-            let d1 = if is_full_layer(l) {
-                Vec::new()
-            } else {
-                build_one(&mut session, 1).map_err(|e| format!("layer {l} p1: {e}"))?
-            };
-            layer_dags.push([d0, d1]);
+            layer_dags.push([build(0)?, build(1)?]);
         }
+        // The whole context first: a load needs it. The shorter views are for speed, so one is left
+        // out where the command pages would run short.
+        let mut views: Vec<(u32, Vec<Vec<PreparedDag>>)> = Vec::new();
+        let mut whole = 0;
+        for (&pages, slots) in counts.iter().zip(&paged).rev().take(1).chain(counts.iter().zip(&paged).take(counts.len() - 1)) {
+            let free = session.free_command_pages();
+            if whole > 0 && free < whole + d.layers() {
+                break;
+            }
+            let layers = (0..d.layers())
+                .map(|l| {
+                    direct_load::check_stop()?;
+                    if !d.full[l] {
+                        return Ok(vec![]);
+                    }
+                    programs(&mut session, &bound, &layer_calls(&layout, &texts.programs, l, 0, slots, pages)?).map_err(|e| format!("layer {l} over {pages} pages: {e}").into())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            whole = whole.max(free - session.free_command_pages());
+            views.push((pages, layers));
+        }
+        views.rotate_left(1);
 
         let readout_dag = session.prepare(|b| {
-            let n_lm = bf16_gemm(layout.lanes, HIDDEN, VOCAB, layout.h_buf[N_LAYERS & 1], layout.w_lm, layout.logits_out)?;
+            let n_lm = bf16_gemm(layout.lanes, d.hidden, d.vocab, layout.h_buf[d.layers() & 1], layout.w_lm, layout.logits_out)?;
             let a_am = texts.programs[slots[5]].args(&[layout.logits_out, layout.argmax_out])?;
             Ok(vec![
                 Node { op: n_lm, after: vec![] },
@@ -924,7 +987,9 @@ impl Q3BatchEngine {
         }).map_err(|e| format!("readout_dag: {e}"))?;
 
         eprintln!(
-            "[q3-batch] 64-layer DAGs ready (free_pages={})",
+            "[q3-batch] {}-layer DAGs ready, attention over {:?} pages (free_pages={})",
+            d.layers(),
+            views.iter().map(|v| v.0).collect::<Vec<_>>(),
             session.free_command_pages()
         );
 
@@ -942,10 +1007,10 @@ impl Q3BatchEngine {
             if data.len() as u64 != sp.bytes() {
                 return Err(format!("weight {name} size mismatch: packed {} vs span {}", data.len(), sp.bytes()).into());
             }
-            let sent = if name == "L0_w_in" {
+            let sent = if name == "L0_w_in" && d.plus1 {
                 add_one_bf16(&data).into()
             } else if name.ends_with("_W_ba") {
-                transpose_bf16(&data, BA_DIM as usize, HIDDEN as usize).into()
+                transpose_bf16(&data, BA_DIM as usize, d.hidden as usize).into()
             } else {
                 data
             };
@@ -982,6 +1047,7 @@ impl Q3BatchEngine {
             upload(&format!("{pfx}W_down"), ly.w_down)?;
         }
         eprintln!("[q3-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
+        eprintln!("{}", prompt_note(lanes));
 
         let zero_s = vec![0u8; (64u64 * 256 * u64::from(GDN_HV) * 4) as usize];
         let zero_cs = vec![0u8; (u64::from(QKV_DIM) * 3 * 4) as usize];
@@ -994,6 +1060,7 @@ impl Q3BatchEngine {
             layout,
             embed_dag,
             layer_dags,
+            views,
             readout_dag,
             parity: 0,
             eos_ids,
@@ -1038,9 +1105,10 @@ impl Q3BatchEngine {
         }
         self.session.run_streamed(&self.embed_dag)?;
         let p = self.parity & 1;
-        for l in 0..N_LAYERS {
-            let bank = if is_full_layer(l) { 0 } else { p };
-            for dag in &self.layer_dags[l][bank] {
+        let view = view_of(self.views.iter().map(|v| v.0), cursors).ok_or("a lane past its context")?;
+        for (l, full) in self.layout.dims.full.iter().enumerate() {
+            let programs = if *full { &self.views[view].1[l] } else { &self.layer_dags[l][p] };
+            for dag in programs {
                 self.session.run_streamed(dag)?;
             }
         }
@@ -1072,12 +1140,12 @@ impl Q3BatchEngine {
         Ok(self.session.download_range(
             self.hbm,
             self.layout.offset(self.layout.logits_out),
-            u64::from(self.layout.lanes) * u64::from(VOCAB) * 2,
+            u64::from(self.layout.lanes) * u64::from(self.layout.dims.vocab) * 2,
         )?)
     }
 
     fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
-        let v = VOCAB as usize;
+        let v = self.layout.dims.vocab as usize;
         let raw = self.batch_logits()?;
         Ok(crate::engine::direct_sampling::sample(&raw, v, v, specs)?)
     }
@@ -1220,7 +1288,7 @@ impl Q3BatchLaneServer {
         }
         if picks.needs_rows() {
             let raw = self.engine.batch_logits()?;
-            let vocab = VOCAB as usize;
+            let vocab = self.engine.layout.dims.vocab as usize;
             for lane in picks.resolve(&raw, vocab, vocab, &mut host, &mut picked)? {
                 let st = self.slots[lane].take().ok_or("inactive host lane")?;
                 self.engine.owner.retire(lane);
@@ -1325,6 +1393,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let kernels_dir = kernels_dir.ok_or("--q3-direct-batch requires --kernels <dir>")?;
     let h6_path = h6_path.ok_or("--q3-direct-batch requires --h6 <path>")?;
 
+    let d = Dims::of(&crate::engine::model_spec(&model_dir)?)?;
     let mut reqs: Vec<(String, Vec<i32>, u64)> = Vec::new();
     if let Some(ref p) = prompts_path {
         let f = File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
@@ -1334,7 +1403,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 continue;
             }
             reqs.push(crate::engine::direct_owner::command::prompt(
-                &line, idx, max_new, VOCAB as u64, u64::from(max_ctx), None,
+                &line, idx, max_new, d.vocab as u64, u64::from(max_ctx), None,
             )?);
         }
     } else {
@@ -1415,32 +1484,139 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::qwen3::direct::tests::{model, model_8b};
 
     #[test]
     fn q3_batch_gemm_shapes_build_cleanly() {
-        let lay = Q3BatchLayout::build(0x1001_6000_8000_0000, 128 << 30, 16, 4096).unwrap();
-        let ly0 = &lay.layers[0];
-        let ly3 = &lay.layers[3];
-        for b in [1u32, 8, 16, 32, 64] {
-            let lay_b = Q3BatchLayout::build(0x1001_6000_8000_0000, 128 << 30, b, 4096).unwrap();
-            bf16_gemm(b, HIDDEN, QKVZ_DIM, lay_b.h_buf[0], lay_b.layers[0].w_qkvz, lay_b.qkvz_buf).unwrap();
-            bf16_gemm(b, HIDDEN, BA_DIM, lay_b.h_buf[0], lay_b.layers[0].w_ba, lay_b.ba_buf).unwrap();
-            bf16_gemm(b, HIDDEN, QG_DIM, lay_b.h_buf[0], lay_b.layers[3].w_qg, lay_b.qg_buf).unwrap();
-            bf16_gemm(b, HIDDEN, KV_DIM, lay_b.h_buf[0], lay_b.layers[3].w_k, lay_b.k_proj_buf).unwrap();
-            bf16_gemm(b, GDN_OUT, HIDDEN, lay_b.o_in_buf, lay_b.layers[0].w_o, lay_b.delta_buf[0]).unwrap();
-            bf16_gemm(b, HIDDEN, INTER, lay_b.h_buf[0], lay_b.layers[0].w_gate, lay_b.gate_buf).unwrap();
-            bf16_gemm(b, INTER, HIDDEN, lay_b.mlp_mid_buf, lay_b.layers[0].w_down, lay_b.delta_buf[0]).unwrap();
-            bf16_gemm(b, HIDDEN, VOCAB, lay_b.h_buf[0], lay_b.w_lm, lay_b.logits_out).unwrap();
+        for spec in [model(false).0, model_8b().0] {
+            let d = &Dims::of(&spec).unwrap();
+            for b in [1u32, 8, 16, 32, 64] {
+                let l = Q3BatchLayout::build(d, 0x1001_6000_8000_0000, 128 << 30, b, 4096).unwrap();
+                let (first, attn) = (&l.layers[0], &l.layers[3]);
+                if d.full.contains(&false) {
+                    bf16_gemm(b, d.hidden, QKVZ_DIM, l.h_buf[0], first.w_qkvz, l.qkvz_buf).unwrap();
+                    bf16_gemm(b, d.hidden, BA_DIM, l.h_buf[0], first.w_ba, l.ba_buf).unwrap();
+                }
+                bf16_gemm(b, d.hidden, d.qg(), l.h_buf[0], attn.w_qg, l.qg_buf).unwrap();
+                bf16_gemm(b, d.hidden, d.kv(), l.h_buf[0], attn.w_k, l.k_proj_buf).unwrap();
+                bf16_gemm(b, d.core(), d.hidden, l.o_in_buf, first.w_o, l.delta_buf[0]).unwrap();
+                bf16_gemm(b, d.hidden, d.inter, l.h_buf[0], first.w_gate, l.gate_buf).unwrap();
+                bf16_gemm(b, d.inter, d.hidden, l.mlp_mid_buf, first.w_down, l.delta_buf[0]).unwrap();
+                bf16_gemm(b, d.hidden, d.vocab, l.h_buf[0], l.w_lm, l.logits_out).unwrap();
+            }
         }
-        let _ = (ly0, ly3);
+    }
+
+    /// The sizes the 27B's lanes were written with, and the kernels of both models: those of the
+    /// 8B carry the contracts its one-lane programs launch.
+    #[test]
+    fn the_lanes_take_their_sizes_from_the_checkpoint() {
+        let d = Dims::of(&model(false).0).unwrap();
+        assert_eq!((d.hidden, d.inter, d.vocab, d.layers()), (5120, 17_408, 248_320, 64));
+        assert_eq!((d.kv(), d.core(), d.qg(), d.head, d.queries), (1024, GDN_OUT, 12_288, 256, 6));
+        assert!(d.plus1 && d.gated && d.eps == 1e-6f32.to_bits() && d.reach == 262_144);
+        assert!((0..64).all(|l| d.full[l] == ((l + 1) % 4 == 0)));
+        assert!(q3_batch_programs(&d, 16, 8192, 2).iter().all(Option::is_some));
+        let embeds = ModelSpec { is_embedding: true, ..model_8b().0 };
+        assert!(Dims::of(&embeds).unwrap_err().contains("no lanes"));
+        let d = Dims::of(&model_8b().0).unwrap();
+        assert_eq!((d.hidden, d.inter, d.vocab, d.layers()), (4096, 12_288, 151_936, 36));
+        assert_eq!((d.kv(), d.core(), d.qg(), d.head, d.queries), (1024, 4096, 4096, 128, 4));
+        assert!(!d.plus1 && !d.gated && d.reach == 40_960 && d.full.iter().all(|f| *f));
+        for (lanes, ctx, nch) in [(1, 4096, 1), (16, 8192, 2), (64, 40_960, 10), (64, 40_960, 4)] {
+            let programs = q3_batch_programs(&d, lanes, ctx, nch);
+            assert!(programs[6..10].iter().all(Option::is_none) && programs.iter().flatten().count() == 10);
+            for p in programs.iter().flatten() {
+                let s = &p.sig.space;
+                let boxes: u32 = (0..5).map(|i| s.grid[i].div_ceil(s.box_size[i])).product();
+                assert!((1..=24).contains(&boxes), "{} at {lanes} lanes: {boxes} boxes", p.file);
+            }
+            // TODO(rusty-bends-overhaul): a launch of the lane engine is one the catalog allows.
+            let mut guids = vec![
+                (0, "gather_fwd_bf16", vec![1]),
+                (2, "gaudium_fused_add_norm", vec![lanes, 1]),
+                (12, "gaudium_attn128_combine", vec![nch, 1]),
+                (13, "gaudium_attn128_post", vec![]),
+            ];
+            // (a long prompt's rows go to their page in a program of their own on one lane)
+            if ctx == KV_CHUNK {
+                guids.push((10, "gaudium_attn128_prep", vec![0]));
+            }
+            for (at, guid, params) in guids {
+                let p = programs[at].as_ref().unwrap();
+                let args: Vec<_> = p.sig.ops.iter().copied().zip(p.sig.dims.iter().copied()).collect();
+                let made = crate::engine::qwen3::direct::catalog::made::made(guid, &params, &args).unwrap().unwrap_or_else(|| panic!("{guid} at {lanes} lanes"));
+                assert_eq!((made.file, made.spec.text_sha384, made.sig.scalars), (p.file, p.spec.text_sha384, p.sig.scalars), "{guid}");
+            }
+        }
+    }
+
+    /// What the program builder refuses: a call that waits for more than 64 others, and one that
+    /// reads a buffer its own program writes in part.
+    #[test]
+    fn every_program_writes_what_its_calls_read_together() {
+        let both = [model(false).0, model_8b().0];
+        for (spec, lanes, ctx) in [(0, 4, 4096), (0, 4, 16_384), (0, 64, 4096), (0, 2, 262_144), (1, 4, 4096), (1, 2, 40_960), (1, 64, 8192)].map(|(m, l, c)| (&both[m], l, c)) {
+            let d = &Dims::of(spec).unwrap();
+            let layout = Q3BatchLayout::build(d, 0x1001_6000_8000_0000, 128 << 30, lanes, ctx).unwrap();
+            let mut texts = Texts::new();
+            texts.unread = true;
+            let counts = page_counts(ctx / KV_CHUNK);
+            let paged = load_kernels(&mut texts, d, lanes, ctx, &counts, Path::new("")).unwrap();
+            for (l, (&pages, slots)) in [0, 3].iter().flat_map(|l| counts.iter().zip(&paged).map(move |c| (*l, c))) {
+                let groups = layer_calls(&layout, &texts.programs, l, 0, slots, pages).unwrap();
+                let programs = split(&groups);
+                assert_eq!(programs.iter().map(Vec::len).sum::<usize>(), groups.iter().map(Vec::len).sum::<usize>());
+                for calls in programs {
+                    assert!(calls.len() <= CALLS, "{lanes} lanes of {ctx}: {}", calls.len());
+                    let mut written: Vec<Span> = Vec::new();
+                    for call in calls {
+                        let (reads, writes): (Vec<Span>, Vec<Span>) = match call {
+                            Work::Product(_, [a, b, c]) => (vec![*a, *b], vec![*c]),
+                            Work::Kernel(slot, args) => {
+                                let views = texts.programs[*slot].sig.ops.iter().zip(args);
+                                let (w, r): (Vec<_>, Vec<_>) = views.partition(|(op, _)| matches!(op, Output(_)));
+                                (r.iter().map(|x| x.1.buffer).collect(), w.iter().map(|x| x.1.buffer).collect())
+                            }
+                        };
+                        let mut waits = 0;
+                        for r in reads {
+                            let from: Vec<_> = written.iter().filter(|w| w.overlaps(r)).collect();
+                            waits += from.len();
+                            let bytes: u64 = from.iter().map(|w| (w.address() + w.bytes()).min(r.address() + r.bytes()) - w.address().max(r.address())).sum();
+                            assert!(from.is_empty() || bytes == r.bytes(), "{lanes} lanes of {ctx}, layer {l} over {pages} pages: a read of {} bytes finds {bytes}", r.bytes());
+                        }
+                        assert!(waits <= WAITS, "{lanes} lanes of {ctx}, layer {l} over {pages} pages: {waits} waits");
+                        assert!(writes.iter().all(|w| written.iter().all(|x| !x.overlaps(*w))), "a second write");
+                        written.extend(writes);
+                    }
+                }
+            }
+        }
+        assert_eq!(lengths(&[(3, 4), (8, 1), (8, 1), (4, 4)]), [33]);
+        assert_eq!(lengths(&[(3, 2), (80, 1), (80, 1), (80, 2), (80, 2), (4, 4)]), [85, 81, 81, 82, 2, 8]);
+        assert_eq!(lengths(&[(3, 1), (256, 1), (256, 2), (4, 4)]), [96, 96, 68, 96, 96, 65, 2, 8]);
+    }
+
+    #[test]
+    fn a_step_sees_the_pages_of_its_longest_lane() {
+        assert_eq!((page_counts(1), page_counts(4), page_counts(10)), (vec![1], vec![1, 2, 4], vec![1, 2, 4, 8, 10]));
+        let at = |cursors: &[i32]| view_of(page_counts(10), cursors);
+        assert_eq!((at(&[-1, 0]), at(&[4095, -1]), at(&[4096, 7]), at(&[7, 8192])), (Some(0), Some(0), Some(1), Some(2)));
+        assert_eq!((at(&[32_767]), at(&[32_768, 0]), at(&[40_959]), at(&[40_960])), (Some(3), Some(4), Some(4), None));
+        // a view left out for want of command pages: the next longer one serves
+        assert_eq!(view_of([1, 10], &[5000]), Some(1));
+        assert_eq!(view_of([1], &[]), None);
     }
 
     #[test]
     fn q3_batch_layouts_fit_in_96gb_hbm() {
-        for (lanes, ctx) in [(8, 4096), (16, 4096), (32, 4096), (64, 4096), (16, 8192), (32, 8192)] {
-            let req = Q3BatchLayout::required_hbm_bytes(lanes, ctx).unwrap();
-            let (report, total) = plan_report_batch(lanes, ctx).unwrap();
-            assert_eq!(total, serving_bytes_batch(lanes, ctx).unwrap());
+        let (wide, narrow) = (model(false).0, model_8b().0);
+        let sizes = [(8, 4096), (16, 4096), (32, 4096), (64, 4096), (16, 8192), (32, 8192)];
+        for (spec, (lanes, ctx)) in sizes.iter().map(|s| (&wide, *s)).chain(sizes.iter().map(|s| (&narrow, *s))).chain([(&narrow, (8, 40_960))]) {
+            let req = Q3BatchLayout::required_hbm_bytes(&Dims::of(spec).unwrap(), lanes, ctx).unwrap();
+            let (report, total) = plan_report_batch(spec, lanes, ctx).unwrap();
+            assert_eq!(total, serving_bytes_batch(spec, lanes, ctx).unwrap());
             assert!(report.matches_plan(total));
             assert_eq!(total, req + crate::engine::direct_owner::STOCK_RESERVE);
             assert!(report.totals()[3] > 0);
@@ -1450,5 +1626,7 @@ mod tests {
                 req as f64 / (1u64 << 30) as f64
             );
         }
+        let e = serving_bytes_batch(&narrow, 2, 45_056).unwrap_err();
+        assert!(e.contains("40960") && e.contains("45056"), "{e}");
     }
 }
