@@ -293,7 +293,7 @@ impl Runner<'_> {
         images: Option<Images>,
         need: u64,
     ) -> Result<u64> {
-        let limit = self.layout.context();
+        let limit = self.layout.program();
         let field = |name: &str| -> Result<u64> {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
             if f.bytes != limit * ROPE_ROW || f.offset + f.bytes > self.layout.weight_bytes {
@@ -1057,6 +1057,15 @@ pub(super) fn run(
     if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
+    if layout.context() < layout.program() {
+        eprintln!(
+            "[gaudium] Direct {source}: a context of {} positions runs the {}-position programs; its K/V caches and paged attention cover {} rows, its RoPE tables {}",
+            layout.context(),
+            layout.program(),
+            layout.kv_rows(),
+            layout.program(),
+        );
+    }
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
@@ -1548,7 +1557,7 @@ pub(super) fn run(
             clear,
             cache,
             images: None,
-            rope_rows: crate::engine::rope::RopeRows::loaded(layout.context()),
+            rope_rows: crate::engine::rope::RopeRows::loaded(layout.program()),
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
@@ -1826,7 +1835,7 @@ impl Runner<'_> {
                     patches,
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    rope_rows: self.layout.context(),
+                    rope_rows: self.layout.program(),
                     rope_delta: im.layout.delta,
                     ..Default::default()
                 });
@@ -2492,7 +2501,7 @@ pub(super) fn plans(
                 continue;
             }
             let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
-            choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
+            choices.extend(p.for_context(layout.long())?.into_iter().map(|c| (visual, c)));
         }
         choices
             .into_iter()

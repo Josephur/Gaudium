@@ -1322,7 +1322,10 @@ fn print_usage() {
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
-         \x20                       supports context 4096 or 262144. Images are encoded on\n\
+         \x20                       supports any context that is a multiple of 4096 up to\n\
+         \x20                       262144; above 4096 it runs the 262144-position programs,\n\
+         \x20                       with K/V caches sized to the context in 16384-row groups.\n\
+         \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
          \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
@@ -1461,7 +1464,20 @@ fn print_usage() {
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
-         \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
+         \x20 --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,\n\
+         \x20                       greedy, with --model <dir>, --kernels <dir>, --h6 <file> and\n\
+         \x20                       --prompts <file> (JSONL, prompt_ids or prompt). --out <file>\n\
+         \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
+         \x20                       a multiple of 4096) and --hbm-gib <n> (93: the HBM the load\n\
+         \x20                       may reserve; a context that does not fit is refused with its\n\
+         \x20                       bytes). The prompt is read in prompt tiles; --step-prompt\n\
+         \x20                       runs it through the decode step one token at a time\n\
+         \x20                       instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
+         \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
+         \x20                       --plan-only prints the memory plan and packs every weight\n\
+         \x20                       against it without opening the card.\n\
+         \x20 --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are\n\
+         \x20                       internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
@@ -6302,13 +6318,14 @@ fn main() {
 
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--g4-direct-worker") {
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--g4-direct-worker"|"--ik2-direct-worker") {
         gaudium::signals::install();
         let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
             else if args[1]=="--q3-direct-batch-worker"{gaudium::engine::qwen3::direct::batch_worker::serve_worker}
             else if args[1]=="--q4-direct-batch-worker"{gaudium::engine::qwen4::direct::batch_worker::serve_worker}
             else if args[1]=="--mg-direct-worker"{gaudium::engine::muse_glimmer::direct::worker::serve_worker}
             else if args[1]=="--g4-direct-worker"{gaudium::engine::gemma4::direct::serve_worker}
+            else if args[1]=="--ik2-direct-worker"{gaudium::engine::inkling2::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
             eprintln!("Direct worker: {e}");
@@ -6378,6 +6395,17 @@ fn main() {
         if let Err(e) = result {
             eprintln!("Q4 DIRECT BATCH FAIL: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--ik2-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::inkling2::direct::cli::run_cli(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--ik2-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("IK2 DIRECT BATCH FAIL: {e}");
+            process::exit(1);
         }
         return;
     }

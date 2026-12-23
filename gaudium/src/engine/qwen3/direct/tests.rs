@@ -594,6 +594,56 @@ fn only_overlapping_full_width_text_prompts_pair() {
     assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
 }
 
+// Every multiple of 4,096 positions up to 262,144 is served: above one page on the long programs,
+// with K/V caches, workspace and FP8 values of the whole 16,384-row groups that cover the context,
+// and no position at or past the context asked.
+#[test]
+fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
+    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + KV_CHUNK, 12_288 + 512, 0] {
+        assert!(!supported_context(n), "{n}");
+    }
+    let (s, mut long) = model(false);
+    plan_context(&mut long, LONG)?;
+    let whole = layout::Layout::plan(&graphs(&s, &long), true)?;
+    let mut p = GenParams::default();
+    p.max_new = 1;
+    for ctx in [KV_CHUNK, 8_192, 12_288, 32_768, 131_072, LONG - KV_CHUNK, LONG] {
+        assert!(supported_context(ctx), "{ctx}");
+        assert_eq!(program_context(ctx), if ctx == KV_CHUNK { KV_CHUNK } else { LONG });
+        let (_, mut d) = model(false);
+        plan_context(&mut d, ctx)?;
+        // the drafter, the programs and their layout are those of the program context
+        assert_eq!(d.ring, if ctx == KV_CHUNK { 0 } else { RING }, "{ctx}");
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
+        assert_eq!((l.context(), l.program(), l.long()), (ctx, program_context(ctx), ctx > KV_CHUNK));
+        if ctx > KV_CHUNK {
+            let rows = ctx.next_multiple_of(4 * KV_CHUNK);
+            assert_eq!(l.kv_rows(), rows);
+            // 16 attention layers, a key and a value cache each
+            assert_eq!(l.pinned_kv, 32 * rows * 2048, "{ctx}");
+            assert_eq!(l.fields["L63_kcache"].bytes, rows * 2048);
+            // the layout shrinks by the K/V and workspace of the groups it leaves out, no more
+            let saved = (whole.pinned_kv - l.pinned_kv) + (whole.fields["#attention"].bytes - l.fields["#attention"].bytes);
+            assert!((whole.bytes - l.bytes).abs_diff(saved) < 4096, "{ctx}");
+        }
+        if ctx == LONG {
+            let fields = |l: &layout::Layout| l.fields.iter().map(|(k, f)| (k.clone(), f.offset, f.bytes)).collect::<Vec<_>>();
+            assert_eq!((l.bytes, l.pinned_kv, fields(&l)), (whole.bytes, whole.pinned_kv, fields(&whole)));
+        }
+        // admission stops at the context asked, with the same reply room as at 262,144
+        let edge = crate::core::budget::advertised_served_ctx(ctx) as usize;
+        assert!(request_widths(ctx, &[15, 7], edge - 1, &p).is_ok(), "{ctx}");
+        assert!(request_widths(ctx, &[15, 7], edge, &p).is_err(), "{ctx}");
+        // a layout serves no context it was not built for
+        let other = if ctx == KV_CHUNK { 8_192 } else { KV_CHUNK };
+        assert!(layout::Layout::plan_ctx(&gs, true, other).is_err(), "{ctx}");
+        assert!(layout::Layout::plan_ctx(&gs, true, ctx + 1).is_err(), "{ctx}");
+    }
+    assert!(layout::Layout::plan_ctx(&graphs(&s, &long), true, LONG + KV_CHUNK).is_err());
+    Ok(())
+}
+
 #[test]
 fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
     assert!(!supported_context(LONG + 1));
@@ -738,6 +788,40 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));
+    Ok(())
+}
+
+// A context of fewer groups than 262,144 positions lowers its paged attention, and the fold of
+// each paired 512-row tile, for its own groups: each program meets an authenticated contract.
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn paged_attention_of_a_shorter_context_lowers() -> Result<()> {
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    let dir: &std::path::Path = dir.as_ref();
+    for ctx in [36_864, 131_072, LONG] {
+        for fp8 in [true, false] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            let l = layout::Layout::plan_ctx(&graphs(&s, &d), true, ctx)?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let mut lib = step::Library::new();
+            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
+            let n = step::pages::values8_bytes(&l);
+            let values8 = (n > 0 && fp8)
+                .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
+                .transpose()?
+                .map(|a| a.backing());
+            let (prob, values8) = if fp8 { (Some(sram), values8) } else { (None, None) };
+            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            if fp8 && l.prompt_rows == 512 {
+                let mut a = l.bind(slab, 512, false)?;
+                a.pair = true;
+                for v in [a, layout::Views { odd: true, local: None, ..a }] {
+                    step::pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -923,7 +1007,10 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     let mut cfg = seed_config(KV_CHUNK, &[7]);
     cfg.step.draft_fp8 = Some(true);
     assert!(engine::seed_shape(&cfg).is_err());
-    assert!(engine::seed_shape(&seed_config(8192, &[7])).is_err());
+    // (a context that is no whole number of pages, or past the long programs)
+    assert!(engine::seed_shape(&seed_config(8192 + 512, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(8192, &[7])).is_ok());
     cfg = seed_config(KV_CHUNK, &[7]);
     cfg.lanes = 2;
     assert!(engine::seed_shape(&cfg).is_err());

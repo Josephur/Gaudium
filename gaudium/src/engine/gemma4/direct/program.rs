@@ -14,13 +14,14 @@
 //! The end of a sublayer (its norm and the residual) and the norm of the next one's input are one
 //! kernel, so a layer finds its normed input in `Acts::h` and leaves the next layer's there.
 //!
-//! [`Prog`] records what each operation reads and writes and gives every operation an edge
-//! from each earlier one it must follow: the producer it reads, and the readers and writer of
-//! bytes it overwrites (the matrix engine's dependency inference adds no edges for a rewrite).
+//! [`Prog`] records what each operation reads and writes; the shared [`predecessors`] orders it
+//! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
+//! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Front, Kernels};
 use super::plan::{Acts, Layout, CHUNK, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
 use crate::engine::direct_list::merge_pair_by;
+use crate::engine::direct_order::{predecessors, Access};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Dag, Node, Operation},
@@ -43,9 +44,9 @@ fn part(s: Span, at: u64, bytes: u64) -> Result<Span> {
 /// The operations of one program in issue order, with the edges each needs.
 #[derive(Default)]
 pub(crate) struct Prog {
-    nodes: Vec<Node>,
-    /// Earlier accesses not yet covered by a later write: (bytes, operation, written).
-    seen: Vec<(Span, usize, bool)>,
+    ops: Vec<Operation>,
+    /// The bytes each operation reads and writes.
+    bytes: Vec<Access>,
     marks: Vec<(usize, String)>,
     /// Estimated duration of each operation in tenths of a microsecond.
     time: Vec<u32>,
@@ -76,32 +77,19 @@ const MME_PRODUCTS: f64 = 1.8e7;
 impl Prog {
     /// Names the operations from here on in a refused program's error.
     pub(crate) fn mark(&mut self, what: impl Into<String>) {
-        self.marks.push((self.nodes.len(), what.into()));
+        self.marks.push((self.ops.len(), what.into()));
     }
 
-    // TODO(rusty-bends-overhaul): every operation follows each earlier one that wrote bytes it
-    // reads or touched bytes it writes; an access dropped from `seen` lies inside a later write
-    // that follows it.
     pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
-        let at = self.nodes.len();
-        let mut after: Vec<usize> = self
-            .seen
-            .iter()
-            .filter(|(s, _, w)| writes.iter().any(|x| x.overlaps(*s)) || (*w && reads.iter().any(|r| r.overlaps(*s))))
-            .map(|&(_, i, _)| i)
-            .collect();
-        after.sort_unstable();
-        after.dedup();
-        self.seen.retain(|(s, _, _)| !writes.iter().any(|x| x.contains(*s)));
-        self.seen.extend(reads.iter().map(|&s| (s, at, false)));
-        self.seen.extend(writes.iter().map(|&s| (s, at, true)));
+        let ranges = |v: &[Span]| v.iter().map(|s| s.address()..s.address() + s.bytes()).collect();
         self.time.push(estimate(&op, reads, writes));
-        self.nodes.push(Node { op, after });
+        self.bytes.push(Access { reads: ranges(reads), writes: ranges(writes) });
+        self.ops.push(op);
     }
 
     /// One matrix product that takes several operations.
     fn extend(&mut self, ops: Vec<Operation>, reads: &[Span], writes: &[Span]) {
-        let (at, parts) = (self.nodes.len(), ops.len().max(1) as u32);
+        let (at, parts) = (self.ops.len(), ops.len().max(1) as u32);
         for op in ops {
             self.push(op, reads, writes);
         }
@@ -113,17 +101,17 @@ impl Prog {
     /// The operations from here on belong to a second tile: it shares no byte that either writes
     /// with the first, and the two are interleaved to keep both engines busy.
     pub(crate) fn beside(&mut self) {
-        self.second = Some(self.nodes.len());
+        self.second = Some(self.ops.len());
     }
 
     /// Each operation's name for a timing report: the mark it falls under and its kind.
     pub(crate) fn labels(&self) -> Vec<String> {
-        self.nodes
+        self.ops
             .iter()
             .enumerate()
-            .map(|(i, n)| {
+            .map(|(i, op)| {
                 let mark = self.marks.iter().rev().find(|(at, _)| *at <= i).map_or("", |(_, m)| m.as_str());
-                let kind = match n.op {
+                let kind = match op {
                     Operation::Gemm(_) => "gemm",
                     Operation::Fp32(_) => "fp32 gemm",
                     Operation::DenseF32(_) => "dense f32",
@@ -145,7 +133,9 @@ impl Prog {
             Bind::Card(b) => b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()),
             Bind::Host(data) => Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()),
         };
-        let Self { mut nodes, marks, mut time, second, .. } = self;
+        let Self { ops, bytes, marks, mut time, second } = self;
+        let after = predecessors(&bytes, &[]).map_err(|e| format!("{what}: {e}"))?;
+        let mut nodes: Vec<Node> = ops.into_iter().zip(after).map(|(op, after)| Node { op, after }).collect();
         let Some(at) = second else {
             return Ok(thin(edges_by(infer, nodes, &marks, what)?, skip()?));
         };
@@ -628,31 +618,5 @@ mod tests {
             }
             assert_eq!(width_for(&w, chunks * CHUNK), None);
         }
-    }
-
-    #[test]
-    fn edges_follow_producers_and_rewrites() {
-        use g2cf_exec::arena::Arena;
-        let s = Arena::hbm(0x1001_6000_8000_0000, 1 << 20).unwrap().backing();
-        let (a, b, c) = (s.subspan(0, 4096).unwrap(), s.subspan(4096, 4096).unwrap(), s.subspan(8192, 4096).unwrap());
-        let mut p = Prog::default();
-        let op = || {
-            let g = g2cf_mme_desc::Gemm::bf16_long_nk(
-                1,
-                4096,
-                512,
-                g2cf_mme_desc::Bf16Matrix::new(0x1001_6000_8000_0000, 8192, 4096),
-                g2cf_mme_desc::Bf16Matrix::new(0x1001_6000_8001_0000, 1 << 22, 4096),
-                g2cf_mme_desc::Bf16Matrix::new(0x1001_6000_8080_0000, 1024, 512),
-            )
-            .unwrap();
-            Operation::Gemm(g)
-        };
-        p.push(op(), &[a], &[b]); // 0: a -> b
-        p.push(op(), &[b], &[c]); // 1: b -> c (reads 0)
-        p.push(op(), &[c], &[a]); // 2: c -> a (reads 1; rewrites a, read by 0)
-        p.push(op(), &[a], &[b]); // 3: a -> b (reads 2; rewrites b, written by 0 and read by 1)
-        let after: Vec<Vec<usize>> = p.nodes.iter().map(|n| n.after.clone()).collect();
-        assert_eq!(after, vec![vec![], vec![0], vec![0, 1], vec![0, 1, 2]]);
     }
 }
