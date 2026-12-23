@@ -1380,7 +1380,8 @@ fn print_usage() {
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
-         \x20 --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.\n\
+         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
+         \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\

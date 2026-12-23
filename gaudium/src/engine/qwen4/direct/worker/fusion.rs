@@ -2,13 +2,14 @@
 //! owns the checkpoint and any training samples. Only token IDs cross here.
 use super::*;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::engine::{direct_owner, fp8_graph::WeightPrecision};
 use crate::verified::VisDevice;
 
 pub(super) const REFINE: u8 = 31;
 
 // TODO(rusty-bends-overhaul): both endpoints agree on one target context,
-// one count of kept prompt positions (the parent's memory plan), one seed
-// width or an external model, and the same optional host tower.
+// one count of kept prompt positions (the parent's memory plan), one weight
+// format with its table and code cache, one seed width or an external model, and the same optional host tower.
 pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     let spec = cfg
         .spec
@@ -17,6 +18,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(cfg.max_ctx)?;
     w.send(decode::prefix_slots(cfg))?;
     send_vision(w, cfg)?;
+    direct_owner::send_weight_files(w, cfg, cfg.precision)?;
     match &spec.method {
         SpecMethod::DFlash2 { draft_model } => {
             w.send(0)?;
@@ -55,6 +57,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
         return Err(bad("invalid Direct prefix positions"));
     }
     recv_vision(w, cfg)?;
+    direct_owner::recv_weight_files(w, cfg)?;
     cfg.spec = Some(match w.recv()? {
         0 => SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -166,11 +169,20 @@ mod tests {
                     draft_k: vec![k],
                 }
             });
+            // the format the parent planned, with the files its load reads
+            cfg.precision = [WeightPrecision::Auto, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Bf16][k as usize % 4];
+            if k % 4 != 3 && k != 0 {
+                cfg.fp8_act = Some("scales".into());
+                cfg.fp8_cache = Some("codes".into());
+            }
             open(&mut parent, &cfg)?;
             parent.flush()?;
             let mut worker = EngineConfig::new("model".into(), "kernels".into());
             configure(&mut child, &mut worker)?;
             assert_eq!(worker.max_ctx, cfg.max_ctx);
+            let format = if k == 0 { WeightPrecision::Bf16 } else { cfg.precision };
+            assert!(worker.precision == format);
+            assert_eq!((&worker.fp8_act, &worker.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
             assert_eq!(worker.prefix_slots, decode::prefix_slots(&cfg));
             assert_eq!(decode::prefix_slots(&worker), decode::prefix_slots(&cfg));
             assert_eq!(worker.vision_max_patches, 8192);

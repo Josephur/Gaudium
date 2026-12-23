@@ -29,10 +29,18 @@ pub(super) trait OwnerLink {
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
     cfg: &EngineConfig,
-    fp8: bool,
+    format: WeightPrecision,
 ) -> io::Result<()> {
+    let (fp8, experts) = (format == WeightPrecision::Fp8, format == WeightPrecision::HybridMoeFp8);
     w.put_flag(fp8)?;
-    for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
+    w.put_flag(experts)?;
+    // The worker starts with a cleared environment, so files named there cross as settings.
+    let (act, cache) = if fp8 || experts {
+        (super::fp8_pack::configured_act(cfg), super::fp8_pack::cache_dir_of(cfg))
+    } else {
+        (cfg.fp8_act.clone(), cfg.fp8_cache.clone())
+    };
+    for path in [&act, &cache, &cfg.cache_dir] {
         w.put_flag(path.is_some())?;
         if let Some(p) = path {
             w.put_path(p)?
@@ -42,10 +50,11 @@ pub(super) fn send_weight_files(
 }
 
 pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) -> io::Result<()> {
-    cfg.precision = if w.get_flag()? {
-        WeightPrecision::Fp8
-    } else {
-        WeightPrecision::Bf16
+    cfg.precision = match (w.get_flag()?, w.get_flag()?) {
+        (false, false) => WeightPrecision::Bf16,
+        (true, false) => WeightPrecision::Fp8,
+        (false, true) => WeightPrecision::HybridMoeFp8,
+        (true, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker weight format")),
     };
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };

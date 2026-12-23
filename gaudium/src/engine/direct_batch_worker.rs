@@ -206,7 +206,7 @@ where
         proxy.link.send_u64(cfg.max_ctx)?;
         proxy.link.send_u64(lanes)?;
         if profile.dense_conversion {
-            direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
+            direct_owner::send_weight_files(&mut proxy.link, cfg, super::fp8_graph::WeightPrecision::resolved(&proxy.spec))?;
         }
         proxy.link.flush()?;
         match proxy.link.code()? {

@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERF");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERG");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -182,6 +182,7 @@ pub(crate) fn start(
         return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
     }
     spec.moe_routed = true;
+    decode::resolve_formats(cfg, &mut spec)?;
     // Decide in the parent so per-alias declines appear in /props. Only
     // the features selected for this model may be configured in the child.
     let plan = DirectPlan::new(

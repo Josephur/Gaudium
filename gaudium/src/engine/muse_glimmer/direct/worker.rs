@@ -521,7 +521,7 @@ pub(crate) fn start_with_grant(
             None => proxy.link.send_text("")?,
         }
         ask.write(&mut proxy.link.write)?;
-        direct_owner::send_weight_files(&mut proxy.link, cfg, spec.fp8_weights)?;
+        direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec))?;
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -1389,9 +1389,9 @@ mod tests {
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
         cfg.fp8_cache = Some(PathBuf::from("codes"));
         cfg.no_cache = true;
-        direct_owner::send_weight_files(&mut w, &cfg, true).unwrap();
+        direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::Fp8).unwrap();
         let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
-        direct_owner::send_weight_files(&mut w, &plain, false).unwrap();
+        direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Bf16).unwrap();
         w.flush().unwrap();
         let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         let mut got = child();

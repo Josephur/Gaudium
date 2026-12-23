@@ -260,8 +260,14 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
 
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::verified::IkMoeForm;
-    crate::engine::fp8_graph::require_bf16(cfg, "Direct Qwen4")?;
     use crate::engine::qwen3::spec::SpecMethod;
+    // Converted FP8 weights run on the block verifier only.
+    let formats = if cfg.spec.is_some() {
+        crate::engine::fp8_graph::require_bf16_or_converted
+    } else {
+        crate::engine::fp8_graph::require_bf16
+    };
+    formats(cfg, "Direct Qwen4")?;
     if !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || cfg.lanes != 1
@@ -283,7 +289,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct Qwen4 needs one BF16 lane, no patches, steering or expert cache. Images and contexts beyond 4096 require DFlash2 or a DFusion seed".into());
+        return Err("Direct Qwen4 needs one lane, no patches, steering or expert cache. Images and contexts beyond 4096 require DFlash2 or a DFusion seed".into());
     }
     Ok(())
 }
@@ -662,6 +668,7 @@ fn routes_of(
             }
             let (bytes, kept) = if requested {
                 configure_dflash(&mut qcfg);
+                direct::resolve_formats(&qcfg, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
                 options.dflash_bytes(&spec, &qcfg, profile.is_some())?
             } else {
                 let park = options.park_plan(&spec, &qcfg, profile.is_some())?;
@@ -928,6 +935,21 @@ mod tests {
             draft_k: vec![],
         });
         validate_options(&c).unwrap();
+        for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+            let mut fp8 = c.clone();
+            fp8.precision = precision;
+            fp8.fp8_act = Some("scales".into());
+            validate_options(&fp8).unwrap();
+            // converted weights run on the block verifier, one lane, with a BF16 KV
+            fp8.lanes = 2;
+            assert!(validate_options(&fp8).is_err());
+            fp8.lanes = 1;
+            fp8.kv_dtype = crate::verified::KvDtype::KvFp8;
+            assert!(validate_options(&fp8).is_err());
+            fp8.kv_dtype = c.kv_dtype;
+            fp8.spec = None;
+            assert!(validate_options(&fp8).unwrap_err().contains("--precision"));
+        }
         q4.configure(&mut c);
         assert_eq!(c.prefix_slots, 3, "a block verifier keeps --prefix-cache positions on the card");
         assert_eq!(c.prefix_ram_reservation, Some(0));
