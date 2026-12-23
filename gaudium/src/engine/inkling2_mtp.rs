@@ -1987,7 +1987,7 @@ impl Inkling2Engine {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(parent);
         }
-        crate::fp8::store_act_scales(path, &cal.table())
+        crate::fp8::store_act_scales(path, &cal.table(), crate::fp8::LIVE_REQUESTS)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         if self.verbose {
             eprintln!(
