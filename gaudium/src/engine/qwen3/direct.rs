@@ -117,9 +117,10 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, Gr
 }
 
 /// The model as its graphs are emitted and its weights are packed: with BF16 K/V, whatever the
-/// load keeps (`Layout::kv8`).
+/// load keeps (`Layout::kv8`), and with routed experts as one node.
 fn emitted(s: &ModelSpec) -> ModelSpec {
-    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, ..s.clone() }
+    let moe = s.is_moe();
+    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, ..s.clone() }
 }
 
 fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> GraphBuilder {

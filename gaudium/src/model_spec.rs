@@ -308,6 +308,9 @@ pub struct ModelSpec {
     /// [moe] Run form chosen at load: the routed experts run through the vendor expert-select
     /// node on stacked BF16 expert tensors instead of the dense-masked wide MLP (`engine/moe.rs`).
     pub moe_routed: bool,
+    /// [moe] The graph is one a Direct engine lowers: its routed experts are one node of
+    /// `engine/direct_experts.rs`, not the vendor's.
+    pub direct_experts: bool,
     /// [moe] Routed-expert slot cache chosen at load (`--moe-cache-mb`, `engine/moe_slots.rs`):
     /// the default (`MoeSlots::default()`) keeps every expert on the card.
     pub moe_slots: MoeSlots,
@@ -1026,6 +1029,7 @@ impl ModelSpec {
             fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
+            direct_experts: false,
             moe_slots: MoeSlots::default(),
             autoround,
             autoround_plan: None,

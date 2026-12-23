@@ -15,15 +15,18 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
+    /// The split of the projections of these sizes, or none for a model of other sizes.
     // TODO(rusty-bends-overhaul): only the two named consumers may read a split projection.
     pub(super) fn checked(
         nodes: &[NodeIoView<'_>],
         t: u32,
         uses: &BTreeMap<usize, usize>,
-        recurrent: usize,
+        geom: &Geometry,
     ) -> Result<Self> {
         let mut plan = Self::default();
-        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256) {
+        let recurrent = geom.recurrent().count();
+        let sizes = (geom.hidden, geom.recurrent_widths()) == (HIDDEN.into(), [QKV.into(), Z.into()]);
+        if !sizes || !matches!(t, 1 | 8 | 16 | 64 | 128 | 256) {
             return Ok(plan);
         }
         let mut seen = BTreeSet::new();
@@ -214,8 +217,9 @@ pub(super) fn audit(
     use Operand::{Input, Output};
     let order = section.order.inverse(section.len())?;
     let mut count = 0;
-    for &(start, pat) in &section.order.runs {
-        if ![order::SIDE_Z, order::SIDE_Z2, order::SIDE_Z4].contains(&pat) {
+    for (start, pat) in &section.order.runs {
+        let start = *start;
+        if !section.order.split {
             continue;
         }
         let base = start + pat.len() - 5;

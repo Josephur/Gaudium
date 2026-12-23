@@ -17,6 +17,21 @@ const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd1
 const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
 // the taps kernel built for residual streams of 4,096 channels
 const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
+// two K/V heads of 256 channels with eight of queries each
+const ATTN_PREP_G2Q8_PIN: [u8; 48] = pin("b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee");
+const ATTN_POST_G2Q8_PIN: [u8; 48] = pin("cbcf6544252939a7aea78611f32393bce553ade229470fe43cd5d2fe8684c20b1c545def48342c0c05b5b3c8bc9271a1");
+const ATTN_POST_FP8_G2Q8_PIN: [u8; 48] = pin("7c22b739c0d5bbe52d206467f2f8931bd85ccc4834862a6b083433cbe1c2ceb6a0486f0c1cf1b093d1cf1bdcc3829dbd");
+// a recurrence of 16 key and 32 value heads
+const GDN_PREP_K16R2_PIN: [u8; 48] = pin("07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4");
+const GDN_F32B_PIN: [u8; 48] = pin("765f2a44d9baedf2d1911f8e94b3a884dab3d837fee3685d46e03d7571da5c0f4bbdcedc279aa649473638fd6d29d601");
+const GDN_POST_K16R2_PIN: [u8; 48] = pin("26b0264a886cc120ed191ba71e32cbc3b151791612c4e47081d2bf4f8a8b04fb4b5387f1a3dac4b7ca9951acfbc45d4f");
+// the same for prompts, 32 rows at a time
+const GDN_POST_PROMPT_K16R2_PIN: [u8; 48] = pin("8e38654172e869f1f639f4f4de9d4de33609f0f29eb4afd8b47df99dde15b43d3a65543c5170ff5f2d392d526c622b27");
+const GDN_POST_FP8_K16R2_PIN: [u8; 48] = pin("6d0c25a68f5ada955c3d1ff055a5789f73d0b7498c123dc6ac2f18c8d8408753d91929689fd908f5a32965f340d8d9d2");
+// the router of eight experts of 256 with a shared one behind a gate, and the shared expert's
+// activation
+const MOE_ROUTE_PIN: [u8; 48] = pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38");
+const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f");
 
 /// Whether the kernels that fix a size at their build (attention heads of 128 channels, eight of
 /// keys and values with four of queries each, and the drafter's taps) are built for `m`.
@@ -152,6 +167,65 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         ("gaudium_attn128_post", [], [&[128, rows, 8], &[4096, t], &[4096, a]]) if a == t && rows == 4 * t => {
             shape("attn128_post_g8q4_gaudi2.o", ATTN128_POST_PIN, ops![F, B, OB], &[t], line(32))
         }
+        // two K/V heads of 256 channels with eight of queries each (the build)
+        ("gaudium_attn_prep", [0], [&[8192, t], &[512, k], &[512, v], &[256], &[256], &[128, c], &[128, s], &[1], &[256, rows, 2], &[256, 4096, slots], &[256, 4096, n]])
+            if [k, v] == [t; 2] && c == s && c >= 4096 && rows == 8 * t && n == slots && slots > 0 && slots.is_multiple_of(2) =>
+        {
+            shape("attn_prep_g2q8_gaudi2.o", ATTN_PREP_G2Q8_PIN, ops![B, B, B, F, F, F, F, I, OB, OB, OB], &[t, 0, 1, 4096], line(18))
+        }
+        ("gaudium_attn_post_f32", [], [&[256, rows, 2], &[8192, t], &[4096, a]]) if a == t && rows == 8 * t => {
+            shape("attn_post_f32_g2q8_gaudi2.o", ATTN_POST_G2Q8_PIN, ops![F, B, OB], &[t], line(16))
+        }
+        ("gaudium_attn_post_f32_fp8", [], [&[256, rows, 2], &[8192, t], &[1], &[4096, a]]) if a == t && rows == 8 * t => {
+            shape("attn_post_f32_fp8_g2q8_gaudi2.o", ATTN_POST_FP8_G2Q8_PIN, ops![F, B, F, O8], &[t], line(16))
+        }
+        ("gaudium_attn_combine", [n, build @ (1 | 2)], [&[256, rows, slots], stats, &[256, r, 2]])
+            if r == rows && n.checked_mul(2) == Some(slots) && **stats == [64, 2, rows, slots] =>
+        {
+            let (file, text) = if *build == 1 { ("attn_combinex_gaudi2.o", ATTN_COMBINEX_PIN) } else { ("attn_combine_pair_gaudi2.o", ATTN_COMBINE_PAIR_PIN) };
+            shape(file, text, ops![F, F, OF], &[*n], grid(rows, 2))
+        }
+        // the convolution of a recurrence of 16 key and 32 value heads: the last rows only (0), or
+        // those after every row for a step that may be cut short (18)
+        ("gaudium_gdn_prep", [flags @ (0 | 18)], [&[12288, t], &[8192, 4], &[8192, 3, ring], &[8192], &[slot], q, k, v, &[8192, 3], &[8192, 3, kept]])
+            if t > 0 && matches!(slot, 1 | 2) && [q, k, v].iter().all(|d| **d == [128, 32, t])
+                && (if *flags == 0 { [ring, kept] == [1; 2] } else { ring >= t && kept == t }) =>
+        {
+            // (a box is four neighbouring blocks of 128 channels: they share the loads of a head)
+            shape("gdn_prepsd_k16r2_gaudi2.o", GDN_PREP_K16R2_PIN, ops![B, F, F, F, I, OF, OF, OF, OF, OF], &[t, *flags], Some(space([64, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
+        }
+        // the recurrence itself: prompts take four rows at a pass over the state (a step is half a
+        // head), single tokens one (a step is a head)
+        ("gaudium_gdn_f32", [0], [&[64, 256, 32, 1], q, k, v, &[64, a], &[64, b], &[slot], o, &[64, 256, 32], &[64, 256, 32, 1]])
+            if a > 0 && b == a && matches!(slot, 1 | 2) && [q, k, v, o].iter().all(|d| **d == [128, 32, a]) =>
+        {
+            const OPS: &[Operand] = &[F, F, F, F, F, F, I, OF, OF, OF];
+            if a >= 32 && a.is_multiple_of(4) {
+                shape("gdn_f32b_gaudi2.o", GDN_F32B_PIN, OPS, &[a, 0], line(64))
+            } else {
+                shape("gdn_f32v_gaudi2.o", GDN_F32V_PIN, OPS, &[a, 0], line(32))
+            }
+        }
+        // the recurrence of a step that may be cut short, after the kept rows of the last one
+        ("gaudium_gdn_f32r", [0], [&[64, 256, 32], q, k, v, &[64, a], &[64, b], &[128, 32, 16], &[64, 8, 32, 16], &[64, 16], &[1], &[1], &[1], o, &[64, 256, 32], &[64, 8, 32, kept]])
+            if matches!(a, 8 | 16) && [b, kept] == [a; 2] && [q, k, v, o].iter().all(|d| **d == [128, 32, a]) =>
+        {
+            shape("gdn_f32r_gaudi2.o", GDN_F32R_PIN, ops![F, F, F, F, F, F, F, F, F, I, I, I, OF, OF, OF], &[a, 0], line(32))
+        }
+        ("gaudium_gdn_post", [0], [&[128, 32, t], &[12288, a], &[128], &[4096, b]]) if [a, b] == [t; 2] && t > 0 && (t <= 32 || t.is_multiple_of(32)) => {
+            let (file, text) = if t <= 32 { ("gdn_postd_k16r2_gaudi2.o", GDN_POST_K16R2_PIN) } else { ("gdn_postdp_k16r2_gaudi2.o", GDN_POST_PROMPT_K16R2_PIN) };
+            shape(file, text, ops![F, B, F, OB], &[t, 0], line(32))
+        }
+        ("gaudium_gdn_post_fp8", [0], [&[128, 32, t], &[12288, a], &[128], &[1], &[4096, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {
+            shape("gdn_postd_fp8_k16r2_gaudi2.o", GDN_POST_FP8_K16R2_PIN, ops![F, B, F, F, O8], &[t, 0], line(16))
+        }
+        // the eight best of 256 experts of every row with their weights, and the shared expert's
+        ("gaudium_moe_route", [1], [&[256, t], &[1, a], &[8, b], &[8, c], &[256, d], &[192, 2, e], &[8, f]]) if [a, b, c, d, e, f] == [t; 6] => {
+            shape("moe_routesg_gaudi2.o", MOE_ROUTE_PIN, ops![B, B, OI, OF, OB, OF, OB], &[8, 1], line(t))
+        }
+        ("gaudium_moe_act", [512, 256], [&[512, t], &[512, a], &[192, 2, b], &[512, c]]) if t > 0 && [a, b, c] == [t; 3] => {
+            shape("moe_act_gaudi2.o", MOE_ACT_PIN, ops![B, B, F, OB], &[512, 256], Some(space([1, t, 1, 1, 1], [1, t.div_ceil(24), 1, 1, 1])))
+        }
         ("gaudium_df_ids", [mask], [&[1, t], &[1], &[16]]) if t > 0 => {
             shape("df_ids_gaudi2.o", DF_IDS_PIN, ops![I, I, OI], &[*mask], line(1))
         }
@@ -264,6 +338,40 @@ mod tests {
             gaudium_fused_add_norm_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
+    }
+
+    /// The kernels of the 35B's own sizes run at every width of a step, each over its whole
+    /// operand in at most 24 boxes, by the build that is written for the width.
+    #[test]
+    fn a_mixture_has_its_own_contracts_at_every_width() {
+        for t in [1, 8, 16, 64, 128, 256, 512] {
+            let (qkv, state, rows) = ([128, 32, t], [64, 256, 32, 1], 8 * t);
+            let ring = [8192, 3, if matches!(t, 8 | 16) { 16 } else { 1 }];
+            let (flags, kept) = if matches!(t, 8 | 16) { (18, t) } else { (0, 1) };
+            let mut runs = vec![
+                ("gaudium_attn_prep", vec![0], vec![vec![8192, t], vec![512, t], vec![512, t], vec![256], vec![256], vec![128, 262_144], vec![128, 262_144], vec![1], vec![256, rows, 2], vec![256, 4096, 128], vec![256, 4096, 128]], "attn_prep_g2q8_gaudi2.o", 18),
+                ("gaudium_attn_combine", vec![4, 1], vec![vec![256, rows, 8], vec![64, 2, rows, 8], vec![256, rows, 2]], "attn_combinex_gaudi2.o", rows * 2),
+                ("gaudium_attn_post_f32", vec![], vec![vec![256, rows, 2], vec![8192, t], vec![4096, t]], "attn_post_f32_g2q8_gaudi2.o", 16),
+                ("gaudium_gdn_prep", vec![flags], vec![vec![12288, t], vec![8192, 4], ring.to_vec(), vec![8192], vec![1], qkv.to_vec(), qkv.to_vec(), qkv.to_vec(), vec![8192, 3], vec![8192, 3, kept]], "gdn_prepsd_k16r2_gaudi2.o", 64),
+                ("gaudium_gdn_post", vec![0], vec![qkv.to_vec(), vec![12288, t], vec![128], vec![4096, t]], if t <= 16 { "gdn_postd_k16r2_gaudi2.o" } else { "gdn_postdp_k16r2_gaudi2.o" }, 32),
+                ("gaudium_moe_route", vec![1], vec![vec![256, t], vec![1, t], vec![8, t], vec![8, t], vec![256, t], vec![192, 2, t], vec![8, t]], "moe_routesg_gaudi2.o", t),
+                ("gaudium_moe_act", vec![512, 256], vec![vec![512, t], vec![512, t], vec![192, 2, t], vec![512, t]], "moe_act_gaudi2.o", t),
+            ];
+            if !matches!(t, 8 | 16) {
+                let (file, steps) = if t == 1 { ("gdn_f32v_gaudi2.o", 32) } else { ("gdn_f32b_gaudi2.o", 64) };
+                runs.push(("gaudium_gdn_f32", vec![0], vec![state.to_vec(), qkv.to_vec(), qkv.to_vec(), qkv.to_vec(), vec![64, t], vec![64, t], vec![if t == 1 { 1 } else { 2 }], qkv.to_vec(), vec![64, 256, 32], state.to_vec()], file, steps));
+            }
+            for (guid, params, mut dims, file, steps) in runs {
+                let views = |d: &[Vec<u32>]| rule(guid, &params, &d.iter().map(|d| &d[..]).collect::<Vec<_>>());
+                let made = views(&dims).unwrap_or_else(|| panic!("no contract of {guid} at {t}"));
+                assert_eq!((made.file, made.space.grid.iter().product::<u32>()), (file, steps), "{guid} at {t}");
+                let boxes: u32 = (0..5).map(|i| made.space.grid[i].div_ceil(made.space.box_size[i])).product();
+                assert!((1..=24).contains(&boxes) && made.ops.len() == dims.len(), "{guid} at {t}: {boxes} boxes");
+                // a result of another width is another node
+                *dims.last_mut().unwrap().last_mut().unwrap() += 1;
+                assert!(views(&dims).is_none(), "{guid} at {t}");
+            }
+        }
     }
 
     /// A contract is made once, holds for its own launch only, and never for shapes that disagree.

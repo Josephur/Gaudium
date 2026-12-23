@@ -167,12 +167,12 @@ impl Pair {
         }
     }
 
-    /// The kinds a load of `l` prepares. They differ in how the recurrence runs only.
+    /// The kinds a load of `l` prepares. They differ in how the native recurrence runs only.
     fn kinds(l: &Layout) -> &'static [Self] {
-        match (l.geom.recurrent().next(), l.fp8) {
-            (None, _) => &[Self::Both],
-            (_, true) => &[Self::First, Self::Both],
-            (_, false) => &[Self::Serial, Self::Both],
+        match (l.geom.chunked_recurrence(), l.fp8) {
+            (false, _) => &[Self::Both],
+            (true, true) => &[Self::First, Self::Both],
+            (true, false) => &[Self::Serial, Self::Both],
         }
     }
 

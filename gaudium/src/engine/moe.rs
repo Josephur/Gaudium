@@ -1545,6 +1545,9 @@ fn append_moe_sublayer_inner(
             return sr;
         }
         let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
+        if spec.direct_experts {
+            return crate::engine::direct_experts::append(gb, spec, h2, rid, rw, mo, wpfx, lpfx, t);
+        }
         if let Some(grouped) = direct_grouped.filter(|_| !fp8_routed) {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;

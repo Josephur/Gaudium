@@ -18,7 +18,7 @@ use super::{
     product::{Dense, Format, Input},
     Result,
 };
-use super::{CastShape, DRAFT_PREFIX};
+use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
 use crate::engine::direct_fp8;
 use crate::synapse::{
     ffi::SynDataType as Ty,
@@ -905,6 +905,7 @@ impl Section {
         self.name == other.name
             && self.list == other.list
             && self.order.runs == other.order.runs
+            && self.order.split == other.order.split
             && self.edges == other.edges
             && self.reuse == other.reuse
             && self.cost == other.cost
@@ -1094,10 +1095,9 @@ pub(super) fn lower(
         *counts.entry(x.id).or_insert(0usize) += 1;
     }
 
-    let recurrent = v.layout.geom.recurrent().count();
     let target = nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
     if target {
-        l.split = z_split::Bindings::checked(&nodes, v.t, &counts, recurrent)?;
+        l.split = z_split::Bindings::checked(&nodes, v.t, &counts, &v.layout.geom)?;
     }
     if v.shortlist {
         let mut writers = nodes
@@ -1262,7 +1262,9 @@ pub(super) fn lower(
             bounds.extend((0..3).map(|_| (parts.len(), start..l.calls.len())));
             continue;
         }
-        if n.guid == "fp8_gemm_bf16" && n.name.starts_with('L') && n.name.ends_with("_gate_gemm") {
+        // (the gate and up products of a shared expert meet in the router's own activation)
+        let dense = v.layout.geom.experts == 0;
+        if dense && n.guid == "fp8_gemm_bf16" && n.name.starts_with('L') && n.name.ends_with("_gate_gemm") {
             let prefix = n.name.strip_suffix("gate_gemm").unwrap();
             let group = nodes.get(j..j + 5).ok_or("short activation section")?;
             for (i, (end, id)) in [
@@ -1337,6 +1339,10 @@ pub(super) fn lower(
         let r = match n.guid {
             "gemm" | "batch_gemm" | "fp8_gemm_bf16" => l.matrix(n, &params),
             "convert_to_fp8_bf16" => l.convert(n, &params),
+            // TODO(rusty-bends-overhaul): no program set without its experts reaches the card: they
+            // are left out only where no kernel is read.
+            crate::engine::direct_experts::NODE if l.lib.texts.unread => Ok(()),
+            crate::engine::direct_experts::NODE => Err("no programs for routed experts yet".into()),
             _ => l.ordinary(n, &params),
         };
         r.map_err(|e| format!("step {} node {j} {}: {e}", v.t, n.name))?;
@@ -1410,7 +1416,7 @@ pub(super) fn lower(
             !l.split.ids.is_empty(),
             v.native.is_some(),
             halves(&v),
-            recurrent,
+            &v.layout.geom,
         )?;
         // A 512-row DeltaNet layer is one section of about a hundred
         // calls, and an attention layer's output projection and MLP
@@ -1511,7 +1517,7 @@ mod command_identity {
         changed.edges.clear();
         assert!(!a.identical(&changed));
         changed = section(1, tensor);
-        changed.order.runs.push((0, &[1, 0]));
+        changed.order.runs.push((0, vec![1, 0].into()));
         assert!(!a.identical(&changed));
         changed = section(1, tensor);
         changed.cost[1] += 1;
