@@ -28,6 +28,9 @@ the model's own limit) with a labelled passkey at each of --depths, all asked fo
 reasoning before it are scored apart, label by label. Each length is an engine process of its own; <out>/long-needles.json
 collects them over several calls.
 
+--long-score <lengths> scores the variants after long prompts: the first tokens of --long-text are the prompt, and what is
+scored is the text after them and then an exact quote from the middle of the prompt. The bars hold for each length by itself.
+
 This opens the card: run it under the card lock of your site, with nothing else holding the device, by hand.
 """
 
@@ -62,6 +65,8 @@ GEN_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms \(([\d.]+) t
 HBM_RE = re.compile(r"HBM plan by part: ([\d.]+) GiB")
 
 PREFIX_TOKENS = 16
+QUOTE_LEAD = "\n\nThe passage quoted above reads, word for word:\n\n"
+QUOTE_DEPTH = 0.4       # where the quote of a long score starts, as a share of the prompt
 CTX_RESERVE = 128       # positions the engine keeps free after the reply (core/budget.rs)
 FRAME_TOKENS = 256      # room for the chat template and the tokenizer's joins between separately counted pieces
 LABELS = "ALPHA BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL INDIA JULIET KILO LIMA".split()
@@ -176,6 +181,19 @@ def counted_haystack(count, n_tokens, seed):
                 out += p
                 total += n
     return out, total
+
+
+def long_score_ids(ids, lead, prompt, positions):
+    """(prompt, scored tokens, first quoted position): the text after the prompt, then a third of the positions quoted from
+    QUOTE_DEPTH of it. A model that lost the far part of the prompt cannot quote it, but may still continue the text."""
+    quote = positions // 3
+    own = positions - quote - len(lead)
+    if own <= 0 or int(prompt * QUOTE_DEPTH) + quote > prompt:
+        raise SystemExit(f"quality: {positions} positions after {prompt} prompt tokens leave no room for text and quote")
+    if len(ids) < prompt + own:
+        raise SystemExit(f"quality: --long-text has {len(ids)} tokens, {prompt + own} are needed")
+    at = int(prompt * QUOTE_DEPTH)
+    return ids[:prompt], ids[prompt:prompt + own] + lead + ids[at:at + quote], own + len(lead)
 
 
 def needle_sentence(label, key):
@@ -413,6 +431,39 @@ class Suite:
                          for t, n, f in zip(prep["framed"], nll[first:], forks[first:])]
         return res
 
+    def long_text(self, need):
+        """The first `need` tokens of --long-text or a few more, counted in pieces a command line can hold."""
+        with open(self.a.long_text, encoding="utf-8") as f:
+            text = f.read()
+        ids, at = [], 0
+        while at < len(text) and len(ids) < need:
+            end = text.rfind("\n", at, at + 30000) + 1 or at + 30000
+            ids += tokenize(self.a.gaudium, self.model_dir, text[at:end])
+            at = end
+        return ids
+
+    def long_score(self, v, inputs):
+        """`v` after each long prompt of `inputs`: one read of the prompt gives the NLL and every greedy choice."""
+        res = {"variant": v["name"], "failures": [], "ppl": []}
+        for x in inputs:
+            name = f"{x['prompt']} tokens"
+            rc, log = self.run(self.engine(v, ["--prompt-ids-file", x["prefix"], "--force-tokens-file", x["rest"], "--max-new",
+                                               str(len(x["forced"])), "--no-eos", "--max-ctx", str(x["max_ctx"])]),
+                               f"{v['name']}-long-score-{x['prompt']}")
+            m, f = NLL_RE.search(log), FORCED_RE.search(log)
+            forks = {int(at): int(tok) for at, tok in FORK_RE.findall(log)}
+            want = len(x["forced"])
+            if self.a.dry_run or (self.a.build_cache and rc == 0):
+                continue
+            if not (m and f and rc == 0 and int(m.group(3)) == int(f.group(1)) == want and len(forks) == int(f.group(2))):
+                res["failures"].append(f"long score {name}: exit {rc}, no complete score of {want} positions")
+                continue
+            quoted = want - x["quote_at"]
+            res["ppl"].append({"text": name, "nll": float(m.group(1)), "ppl": float(m.group(2)), "tokens": want,
+                               "top1": float(m.group(4)) / 100, "quote": sum(at not in forks for at in range(x["quote_at"], want)) / quoted,
+                               "choices": [forks.get(at, tok) for at, tok in enumerate(x["forced"])]})
+        return res
+
     def variant(self, v, prep, ref_stream):
         if self.cfg.get("one_load") and not self.a.build_cache:
             return self.one_load(v, prep, ref_stream)
@@ -505,6 +556,15 @@ def score(results, bars, framed_bars=None):
             base = ref_ppl.get(p["text"])
             row[f"ppl {p['text']}"] = p["ppl"]
             row[f"top1 {p['text']}"] = p["top1"]
+            if "quote" in p:
+                row[f"quote {p['text']}"] = p["quote"]
+            if "choices" in p and base and r is not ref:
+                same = sum(x == y for x, y in zip(p["choices"], base["choices"])) / len(base["choices"])
+                row[f"agreement {p['text']}"] = same
+                if same < bars["agreement_min"]:
+                    row["failures"].append(f"top-1 agreement after {p['text']} is {same:.3f} < {bars['agreement_min']}")
+            elif "choices" in p and r is not ref:
+                row["failures"].append(f"no reference to compare {p['text']} with")
             if base and r is not ref:
                 ratio = p["ppl"] / base["ppl"]
                 row[f"ppl ratio {p['text']}"] = ratio
@@ -599,6 +659,35 @@ def run_long(a, cfg, variants):
     return 0 if ok else 1
 
 
+def run_long_score(a, cfg, variants):
+    suite = Suite(a, cfg)
+    lengths = sorted(int(x) for x in a.long_score.split(","))
+    lead = tokenize(a.gaudium, suite.model_dir, QUOTE_LEAD)
+    ids = suite.long_text(lengths[-1] + a.long_positions)
+    inputs = []
+    for n in lengths:
+        prefix, forced, quote_at = long_score_ids(ids, lead, n, a.long_positions)
+        paths = [os.path.join(suite.inp, f"long-score-{n}.{part}.ids") for part in ("prefix", "rest")]
+        for path, part in zip(paths, (prefix, forced)):
+            write_ids(path, part)
+        inputs.append({"prompt": n, "prefix": paths[0], "rest": paths[1], "forced": forced, "quote_at": quote_at,
+                       "max_ctx": math.ceil((n + len(forced) + CTX_RESERVE) / 4096) * 4096})
+    results = []
+    for v in variants:
+        print(f"\n== {v['name']}", flush=True)
+        results.append(suite.long_score(v, inputs))
+    if a.dry_run or a.build_cache:
+        return 1 if any(r["failures"] for r in results) else 0
+    rows, bad = score(results, cfg["bars"])
+    with open(os.path.join(a.out, "long-score.json"), "w") as f:
+        json.dump({"results": results, "rows": rows}, f, indent=1)
+    print("\n" + table(rows))
+    for row in rows:
+        for why in row["failures"]:
+            print(f"FAIL {row['variant']}: {why}")
+    return 1 if bad else 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     extra = []
@@ -623,6 +712,9 @@ def main(argv=None):
     ap.add_argument("--depths", default="1,10,25,50,75,90,99", help="needle depths in percent (default 1,10,25,50,75,90,99)")
     ap.add_argument("--reply-tokens", type=int, default=8192, help="reply reserve of a long-needle prompt (default 8192)")
     ap.add_argument("--max-context", type=int, help="the engine's context limit when it is below the model's")
+    ap.add_argument("--long-score", metavar="TOKENS", help="prompt lengths in tokens to score the variants after, e.g. 30000,128000")
+    ap.add_argument("--long-text", metavar="FILE", help="text file the prompts of --long-score are taken from")
+    ap.add_argument("--long-positions", type=int, default=1200, help="tokens scored after each prompt of --long-score (default 1200)")
     a = ap.parse_args(argv)
     a.extra = extra
     if not a.kernels:
@@ -641,6 +733,10 @@ def main(argv=None):
         variants = [by[w] for w in want]
     if a.long_needles:
         return run_long(a, cfg, variants)
+    if a.long_score:
+        if not a.long_text:
+            ap.error("--long-score needs --long-text")
+        return run_long_score(a, cfg, variants)
     suite = Suite(a, cfg)
     prep = suite.prepare()
     print(f"quality: {len(variants)} variant(s) of {cfg['model']}, reference {variants[0]['name']}; "

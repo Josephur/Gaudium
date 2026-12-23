@@ -20,8 +20,9 @@ pub(in super::super) struct Bill {
     /// At most a window for each kernel text.
     pub windows: usize,
     /// Paged attention of a long context: what every load prepares of it, and what its one-row,
-    /// its eight-row and its short prompt programs add, each beside those before it.
-    pub paged: [usize; 4],
+    /// its eight-row, its short prompt programs and the shorter programs of one group add, each
+    /// beside those before it.
+    pub paged: [usize; 5],
 }
 
 impl Section {
@@ -48,15 +49,15 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
 }
 
 fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool, lib: &mut Library, dir: &Path) -> Result<Bill> {
-    if l.kv8() || l.long() && l.half_attention() {
-        return Err("only paged attention of BF16 K/V and FP32 scores is counted".into());
+    if l.kv8() || l.long() && l.paired() {
+        return Err("only attention of BF16 K/V and unpaired tiles is counted".into());
     }
     let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
     let native = match l.recurrence_bytes() {
         0 => None,
         n => Some(Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n)?.backing()),
     };
-    let mut out = Bill { required: 0, groups: [0; 8], windows: 0, paged: [0; 4] };
+    let mut out = Bill { required: 0, groups: [0; 8], windows: 0, paged: [0; 5] };
     // a load prepares equal sections once
     let mut bank: BTreeMap<String, Vec<Section>> = BTreeMap::new();
     let mut fresh = |parts: Vec<Section>| -> usize {
@@ -127,10 +128,16 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
     if l.long() {
         let mut forms = Forms::NONE;
         let mut before = 0;
-        let sets: [fn(&mut Forms); 4] = [|_| (), |f| f.one = true, |f| f.eight = true, |f| f.short = true];
+        let sets: [fn(&mut Forms); 5] = [|_| (), |f| f.one = true, |f| f.eight = true, |f| f.short = true, |f| f.tails = 1];
+        // The slots and retained values a load gives the halved pipeline.
+        let slots = Some(Arena::sram(48 << 20)?.backing().subspan(14 << 20, pages::prob_sram(l.geom.heads()))?).filter(|_| l.half_attention() && l.tall() && pages::sram_prob());
+        let values8 = match pages::values8_bytes(l) {
+            0 => None,
+            n => Some(Arena::hbm(slab.address() + (l.bytes + l.recurrence_bytes()).next_multiple_of(1 << 30), n)?.backing()),
+        };
         for (n, set) in out.paged.iter_mut().zip(sets) {
             set(&mut forms);
-            let all = pages::Plan::new(l, slab, lib, dir, false, None, None, forms)?.pages();
+            let all = pages::Plan::new(l, slab, lib, dir, slots, values8, forms)?.pages();
             *n = all.checked_sub(before).ok_or("a form takes programs away")?;
             before = all;
         }
@@ -178,8 +185,28 @@ mod tests {
             let l = Layout::plan_seed_ctx(&gs, false, ctx, false)?;
             assert_eq!(l.paged_groups(), groups);
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
-            let n = pages::Plan::new(&l, slab, &mut Library::unread(), "".as_ref(), false, None, None, Forms::all(groups))?.pages();
+            let n = pages::Plan::new(&l, slab, &mut Library::unread(), "".as_ref(), None, None, Forms::all(groups))?.pages();
             eprintln!("{groups} groups: {n} counted, {measured} measured");
+            assert!(n >= measured && n <= measured + measured / 2, "{n} for {measured}");
+        }
+        Ok(())
+    }
+
+    /// The same of FP8 weights: the split programs of the 512-row tile, whose products wait for the
+    /// last reader of their slot, with every shorter one.
+    #[test]
+    fn the_paged_count_covers_the_measured_pages_of_the_fp8_27b() -> Result<()> {
+        let (s, _) = tests::model(true);
+        for (groups, measured) in [(3, 2243), (8, 5593), (16, 10_953)] {
+            let ctx = groups * pages::GROUP_ROWS;
+            let gs = seed_graphs(&s, program_context(ctx));
+            let l = Layout::plan_seed_ctx(&gs, false, ctx, false)?;
+            assert_eq!((l.paged_groups(), l.half_attention()), (groups, true));
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, pages::prob_sram(l.geom.heads()))?;
+            let values8 = Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), pages::values8_bytes(&l))?.backing();
+            let n = pages::Plan::new(&l, slab, &mut Library::unread(), "".as_ref(), Some(sram), Some(values8), Forms::all(groups))?.pages();
+            eprintln!("FP8, {groups} groups: {n} counted, {measured} measured");
             assert!(n >= measured && n <= measured + measured / 2, "{n} for {measured}");
         }
         Ok(())
@@ -187,7 +214,7 @@ mod tests {
 
     /// The 8B's programs at 40,960 positions (part of a group of pages) and at its most, in BF16 and
     /// FP8, with and without its drafter and 512-row tiles, fit the command arena with every
-    /// optional set.
+    /// optional set, or in FP8 with 512-row tiles with the first of them.
     #[test]
     fn the_long_programs_of_the_8b_fit() -> Result<()> {
         let forms = tests::forms_8b();
@@ -207,8 +234,15 @@ mod tests {
                 let sets = p.for_context(l.paged_groups())?;
                 let last = sets.last().ok_or("no set")?;
                 eprintln!("8B {ctx} {form} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
-                assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
                 assert!(last.forms.one && last.forms.eight && last.forms.short);
+                let all = 0xff & !(1 << Group::Tail2K as u16);
+                if fp8 && tall {
+                    // the halved attention of eight heads takes the room of the last sets
+                    let first = 1 << Group::Prompt as u16 | 1 << Group::Decode as u16 | 1 << Group::Decode1K as u16;
+                    assert_eq!((last.coverage.mask() & first, last.forms.tails.min(4)), (first, 4));
+                } else {
+                    assert_eq!((last.coverage.mask(), last.forms.tails), (all, 0));
+                }
             }
         }
         Ok(())

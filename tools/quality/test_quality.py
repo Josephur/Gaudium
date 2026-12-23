@@ -48,12 +48,16 @@ if os.environ.get("FAKE_HANG"):
 fp8 = "fp8" in a
 def val(f):
     return a[a.index(f) + 1] if f in a else None
-def forced(n):
+def forced(n, alone=False):
     nll = 1.20 if not fp8 else 1.21
     dis = 0 if not fp8 else max(1, n // 20)
+    if fp8 and os.environ.get("FAKE_LOSES") == val("--max-ctx"):
+        dis = n // 5   # wrong after a prompt of this context only
     print("[gaudium] teacher-forced %d positions: %d disagree with greedy K=0" % (n, dis), file=sys.stderr)
     print("[gaudium] teacher-forced NLL: %.6f | PPL: %.6f (%d tokens, top-1 agree: %.2f%%)" % (nll, 2.718281828 ** nll, n, 60.0), file=sys.stderr)
-    for i in range(dis if fp8 else 2):
+    for i in range(dis) if alone else ():
+        print("FORK @%d: engine 999 (logit 2.0) vs forced 1 (logit 1.0) gap 1.0" % (n - 1 - i), file=sys.stderr)
+    for i in () if alone else range(dis if fp8 else 2):
         print("FORK @%d: engine %d (logit 2.0) vs forced 5 (logit 1.0) gap 1.0" % (i, 7 + (fp8 and i == 1)), file=sys.stderr)
 def ids_in(f):
     return len([x for x in open(f).read().replace(",", " ").split() if x])
@@ -64,7 +68,7 @@ if len(several) == 1:
     n = ids_in(several[0])
     if os.environ.get("FAKE_SHORT"):
         n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
-    forced(n)
+    forced(n, alone=True)
     sys.exit(0)
 files = [val("--prompt-file")] + [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-file"]
 if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
@@ -117,7 +121,7 @@ class QualityTests(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL"):
+        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL", "FAKE_LOSES"):
             os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
@@ -276,6 +280,38 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(all(n["reasoning"] for n in res[0]["needles"]))
         with self.assertRaises(SystemExit):
             self.run_long("--long-needles", "400001")
+
+    def test_a_long_score_holds_the_bars_at_each_length(self):
+        text = os.path.join(self.tmp, "text.txt")
+        with open(text, "w") as f:
+            f.write("".join(f"Line {i} of a long text about nothing in particular.\n" for i in range(3000)))
+        ask = ("--long-score", "20000,60000", "--long-text", text, "--long-positions", "600")
+        rc, out = self.run_suite(*ask)
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(self.tmp, "out", "long-score.json")) as f:
+            ref, fp8 = json.load(f)["rows"]
+        self.assertEqual((ref["quote 20000 tokens"], fp8["agreement 20000 tokens"], fp8["agreement 60000 tokens"]), (1.0, 0.95, 0.95))
+        self.assertEqual(fp8["quote 60000 tokens"], 0.85)
+        # the scored tokens: the text after the prompt, then a passage of the prompt itself
+        def ids(part):
+            with open(os.path.join(self.tmp, "out", "inputs", f"long-score-20000.{part}.ids")) as f:
+                return [int(x) for x in f.read().split(",")]
+        prefix, rest = ids("prefix"), ids("rest")
+        self.assertEqual((len(prefix), len(rest)), (20000, 600))
+        self.assertEqual(rest[-200:], prefix[8000:8200])
+        self.assertNotEqual(rest[:50], prefix[8000:8050])
+        # a variant that is wrong after the longer prompt only fails there
+        os.environ["FAKE_LOSES"] = "61440"
+        rc, out = self.run_suite(*ask)
+        self.assertEqual(rc, 1)
+        self.assertIn("agreement after 60000 tokens is 0.800", out)
+        self.assertNotIn("agreement after 20000", out)
+        os.environ["FAKE_SHORT"] = "1"
+        rc, out = self.run_suite(*ask)
+        self.assertEqual(rc, 1)
+        self.assertIn("long score 20000 tokens: exit 0, no complete score of 600 positions", out)
+        with self.assertRaises(SystemExit):
+            self.run_suite("--long-score", "200000", "--long-text", text)
 
     def test_a_timeout_stops_the_engine_with_sigterm_never_sigkill(self):
         os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")

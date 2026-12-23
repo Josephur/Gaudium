@@ -1267,7 +1267,7 @@ Qwen prefill environment variables:
   GAUDIUM_DIRECT_SRAM_SCORES  0 = keep the BF16 attention scores of 512-row prompt
                         tiles in HBM. Default on (with SRAM_PROB and FP8_VALUES): the
                         two SRAM slots hold the scores instead, each head's attention
-                        runs as two halves of three query heads, and the probabilities
+                        runs as two halves of its query heads, and the probabilities
                         go to HBM; 512 more command pages (token-identical).
   GAUDIUM_DIRECT_DRAFT_SKIP  0 = compute the drafter context of every paired
                         512-row prompt tile. Default on: a tile whose drafter ring rows
@@ -1281,9 +1281,10 @@ Qwen prefill environment variables:
                         in Direct speculative decoding. Default 5 (minimum suffix
                         match length; 4..=32 = custom minimum; token-identical).
   GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention
-                        program of a 512-row prompt tile to FP8 again. Default on: a
-                        4 GiB FP8 copy of the attention V caches is kept, and each tile
-                        converts only the pages it changed (token-identical).
+                        program of a 512-row prompt tile to FP8 again. Default on:
+                        an FP8 copy of the attention V caches is kept, half their size
+                        in HBM, and each tile converts only the pages it changed
+                        (token-identical).
   GAUDIUM_DIRECT_VALUE_ROWS  0 = convert the whole page of each 512-row prompt tile
                         in the FP8 copy of the attention V caches. Default on (with
                         FP8_VALUES): each tile converts only its own rows, and a page's
