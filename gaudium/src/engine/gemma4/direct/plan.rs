@@ -91,9 +91,6 @@ pub(crate) struct Extra {
     pub(crate) suppress: Vec<[u32; 2]>,
 }
 
-/// The most runs of suppressed ids a readout masks, one operation each.
-const MAX_RUNS: usize = 16;
-
 /// Sorted token ids as runs of neighbours `[first, count]`; ids past the vocabulary have no logit.
 // TODO(rusty-bends-overhaul): the runs hold each id below `vocab` once and nothing else.
 pub(crate) fn runs(ids: &[u32], vocab: u64) -> Result<Vec<[u32; 2]>, String> {
@@ -105,8 +102,8 @@ pub(crate) fn runs(ids: &[u32], vocab: u64) -> Result<Vec<[u32; 2]>, String> {
             _ => out.push([id, 1]),
         }
     }
-    if out.len() > MAX_RUNS {
-        return Err(format!("Gemma 4 Direct masks up to {MAX_RUNS} runs of suppressed tokens, not {}", out.len()));
+    if out.len() > super::kernels::BAN_RUNS {
+        return Err(format!("Gemma 4 Direct masks up to {} runs of suppressed tokens, not {}", super::kernels::BAN_RUNS, out.len()));
     }
     Ok(out)
 }

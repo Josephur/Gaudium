@@ -533,13 +533,9 @@ impl<'a> Emit<'a> {
         self.project(p, b, l.fin, l.embed, l.logits, n)?;
         let bytes = u64::from(n) * u64::from(vocab) * 2;
         let (lg, cp) = (lead(l.logits, bytes)?, lead(l.capped, bytes)?);
-        let op = self.k.softcap(b, lg, cp, vocab, n, l.d.softcap)?;
+        // the mask comes before the pick: the card's choice and every row the host reads agree
+        let op = self.k.softcap(b, lg, cp, vocab, n, l.d.softcap, &l.suppress)?;
         p.push(op, &[lg], &[cp]);
-        // before the pick, so the card's choice and every row the host reads agree
-        for &run in &l.suppress {
-            let op = self.k.ban(b, cp, vocab, n, run)?;
-            p.push(op, &[cp], &[cp]);
-        }
         let ids = lead(ids, u64::from(n) * 4)?;
         let op = self.k.argmax(b, cp, ids, vocab, n)?;
         p.push(op, &[cp], &[ids]);

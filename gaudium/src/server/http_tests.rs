@@ -222,6 +222,7 @@ impl GenEngine for ScriptedEngine {
         let reply = reply
             .replace("{seed}", &params.seed.to_string())
             .replace("{presence}", &params.penalties.presence.to_string())
+            .replace("{banned}", &params.penalties.bias.banned().to_string())
             .replace("{carried}", &format!("{:?}", params.pen_carried))
             .replace("{plain}", &params.non_speculative.to_string());
         let ids = self.tok.encode(&reply, true);
@@ -3076,6 +3077,31 @@ fn chat_image_reaches_the_engine_with_its_pad_run() {
     let (status, _) = h.chat("");
     assert_eq!(status, 200);
     assert!(h.images.lock().unwrap().last().unwrap().is_empty());
+}
+
+#[test]
+fn a_direct_request_bans_the_tokens_its_model_suppresses() {
+    let mut h = harness();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    state.models[0].suppressed = vec![7, 9];
+    let id = state.models[0].id.clone();
+    let banned = |h: &mut Harness, extra: &str| {
+        h.script("</think>\n\n{banned}.");
+        let (status, r) = h.chat(extra);
+        assert_eq!(status, 200, "{}", r.dump());
+        s(&r, &["choices", "0", "message", "content"]).to_string()
+    };
+    assert_eq!(banned(&mut h, ""), "0.", "the graph engines do not suppress tokens");
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1 };
+    state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
+    assert_eq!(banned(&mut h, ""), "2.");
+    // a request's own bias cannot bring one back, and keeps its other entries
+    assert_eq!(banned(&mut h, r#","logit_bias":{"7":50,"8":-100}"#), "3.");
+    // Gemma 4 masks them in the logits on the card
+    Arc::get_mut(&mut h.state).unwrap().models[0].spec.family = ModelFamily::Gemma4;
+    let state = &h.state;
+    assert!(state.host_bans(0).is_empty());
 }
 
 #[test]

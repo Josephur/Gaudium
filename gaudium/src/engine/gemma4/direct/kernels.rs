@@ -51,10 +51,12 @@ pub(crate) enum K {
     ResNormS,
     /// [`K::SoftRing`] with the rest of a row's image in its window.
     SoftRingX,
-    Ban,
+    /// [`K::SoftCap`] that also masks up to [`BAN_RUNS`] runs of token ids.
+    SoftCapBan,
 }
 
-/// The most neighbouring ids one [`K::Ban`] masks.
+/// The runs of neighbouring ids a [`K::SoftCapBan`] masks, and the most ids of one.
+pub(crate) const BAN_RUNS: usize = 4;
 pub(crate) const BAN_MAX: u32 = 1 << 15;
 
 pub(crate) static KERNELS: [TableKernel; 17] = [
@@ -194,11 +196,11 @@ pub(crate) static KERNELS: [TableKernel; 17] = [
         validate: soft_ringx,
     },
     TableKernel {
-        file: "direct_ban_gaudi2.o",
-        pin: pin("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"),
-        operands: &[Output(Bf16)],
-        scalars: 2,
-        validate: ban,
+        file: "ga_softcap_ban_gaudi2.o",
+        pin: pin("1a63081df5744704e5124e6bc61c0ac2af44d4c3c21b3404d720f0f840fe9a3995bfc00369d9853b4c8980c0d288f8a7"),
+        operands: &[Input(Bf16), Output(Bf16)],
+        scalars: 1 + 2 * BAN_RUNS,
+        validate: softcap_ban,
     },
 ];
 
@@ -536,21 +538,13 @@ fn softcap(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), 
         && grid(sp, [v / 256, n]))
 }
 
-/// The 128-id vectors that hold the ids `first..first + count`.
-fn ban_blocks(first: u32, count: u32) -> u32 {
-    (first + count - 1) / 128 - first / 128 + 1
-}
-
-// TODO(rusty-bends-overhaul): direct_ban loads and stores the whole vectors of rows t < T of
-// y {V, T} that hold an id of first..first + count <= V, in place.
-fn ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let ([y], &[first, count]) = (t, s) else { return Err(PacketError::Job) };
-    let [v, n, ..] = y.size;
-    ok(v.is_multiple_of(128)
-        && shaped(y, &[v, n], false)
-        && (1..=BAN_MAX).contains(&count)
-        && first.checked_add(count).is_some_and(|end| end <= v)
-        && grid(sp, [ban_blocks(first, count), n]))
+// TODO(rusty-bends-overhaul): ga_softcap_ban writes what ga_softcap writes, and masks only ids of
+// its runs, each at most BAN_MAX ids inside the row.
+fn softcap_ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let (Some((cap, runs)), Some(x)) = (s.split_first(), t.first()) else { return Err(PacketError::Job) };
+    softcap(t, &[*cap], sp)?;
+    let (runs, rest) = runs.as_chunks::<2>();
+    ok(runs.len() == BAN_RUNS && rest.is_empty() && runs.iter().all(|&[first, n]| n <= BAN_MAX && first.checked_add(n).is_some_and(|end| end <= x.size[0])))
 }
 
 // TODO(rusty-bends-overhaul): ga_argmax scans column t < T of x {V, T}, V < 2^24, and writes
@@ -807,18 +801,21 @@ impl<'k> Kernels<'k> {
         self.go(b, K::Gelu, &t, &[], [f / 256, n])
     }
 
-    pub(crate) fn softcap(&self, b: Bind<'_, '_>, x: Span, y: Span, v: u32, n: u32, cap: f32) -> Result<Operation> {
+    /// The soft cap of `n` rows of logits. The ids of `bans` (first id and count of each run) get
+    /// the lowest finite value.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn softcap(&self, b: Bind<'_, '_>, x: Span, y: Span, v: u32, n: u32, cap: f32, bans: &[[u32; 2]]) -> Result<Operation> {
         let t = [dense(x, Bf16, &[v, n])?, dense(y, Bf16, &[v, n])?];
-        self.go(b, K::SoftCap, &t, &[cap.to_bits()], [v / 256, n])
-    }
-
-    /// The logits of ids `first..first + count` of `n` rows become the lowest finite value.
-    pub(crate) fn ban(&self, b: Bind<'_, '_>, x: Span, v: u32, n: u32, [first, count]: [u32; 2]) -> Result<Operation> {
-        if count == 0 || first.checked_add(count).is_none_or(|end| end > v) {
-            return Err("suppressed tokens outside the vocabulary".into());
+        if bans.is_empty() {
+            return self.go(b, K::SoftCap, &t, &[cap.to_bits()], [v / 256, n]);
         }
-        let t = dense(x, Bf16, &[v, n])?;
-        self.go(b, K::Ban, &[t], &[first, count], [ban_blocks(first, count), n])
+        if bans.len() > BAN_RUNS {
+            return Err(format!("{} runs of suppressed tokens", bans.len()).into());
+        }
+        let mut s = [0; 1 + 2 * BAN_RUNS];
+        s[0] = cap.to_bits();
+        s[1..].as_chunks_mut::<2>().0[..bans.len()].copy_from_slice(bans);
+        self.go(b, K::SoftCapBan, &t, &s, [v / 256, n])
     }
 
     pub(crate) fn argmax(&self, b: Bind<'_, '_>, x: Span, idx: Span, v: u32, n: u32) -> Result<Operation> {
@@ -877,21 +874,28 @@ mod tests {
         assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_pad_gaudi2.o");
         assert_eq!(KERNELS[K::Core8 as usize].file, "ga_core8_gaudi2.o");
         assert_eq!(KERNELS[K::ResNormS as usize].file, "ga_resnorms_gaudi2.o");
-        assert_eq!(KERNELS[K::Ban as usize].file, "direct_ban_gaudi2.o");
+        assert_eq!(KERNELS[K::SoftCapBan as usize].file, "ga_softcap_ban_gaudi2.o");
     }
 
     #[test]
-    fn a_ban_covers_the_vectors_of_its_ids_in_place_and_stays_inside_the_vocabulary() {
+    fn a_soft_cap_masks_ids_inside_its_row_only() {
         let mut m = Slab::new();
         let v = 262_144;
-        let x = dense(m.take(2 * u64::from(v) * 2), Bf16, &[v, 2]).unwrap();
+        let bytes = 2 * u64::from(v) * 2;
+        let t = [dense(m.take(bytes), Bf16, &[v, 2]).unwrap(), dense(m.take(bytes), Bf16, &[v, 2]).unwrap()];
+        let run = |runs: [u32; 8]| {
+            let mut s = [30f32.to_bits(); 9];
+            s[1..].copy_from_slice(&runs);
+            check(K::SoftCapBan, &t, &s, [v / 256, 2])
+        };
         // 12B: the ends of an image and of an audio clip
-        assert_eq!(check(K::Ban, &[x], &[258_882, 2], [1, 2]), Ok(()));
-        assert_eq!(check(K::Ban, &[x], &[127, 2], [2, 2]), Ok(()), "two vectors");
-        assert_eq!(check(K::Ban, &[x], &[v - 1, 1], [1, 2]), Ok(()));
-        for (s, g) in [([127, 2], [1, 2]), ([v - 1, 2], [2, 2]), ([5, 0], [1, 2]), ([u32::MAX, 2], [1, 2]), ([0, BAN_MAX + 1], [257, 2])] {
-            assert!(check(K::Ban, &[x], &s, g).is_err(), "{s:?}");
+        assert_eq!(run([258_882, 2, 0, 0, 0, 0, 0, 0]), Ok(()));
+        assert_eq!(run([v - 1, 1, 0, BAN_MAX, 5, 1, 9, 9]), Ok(()));
+        for bad in [[v - 1, 2, 0, 0, 0, 0, 0, 0], [0, 0, 0, BAN_MAX + 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, u32::MAX, 2]] {
+            assert!(run(bad).is_err(), "{bad:?}");
         }
+        assert!(check(K::SoftCapBan, &t, &[30f32.to_bits()], [v / 256, 2]).is_err(), "runs left out");
+        assert!(check(K::SoftCapBan, &[t[0], t[0]], &[0; 9], [v / 256, 2]).is_err(), "in place");
     }
 
     #[test]

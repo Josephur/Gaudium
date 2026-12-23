@@ -601,6 +601,23 @@ mod tests {
     }
 
     #[test]
+    fn generation_defaults_name_the_suppressed_tokens() {
+        let d = scratch("gen-suppress");
+        let of = |text: &str| {
+            std::fs::write(d.join("generation_config.json"), text).unwrap();
+            ModelText::synthetic(d.clone()).suppressed_ids()
+        };
+        assert_eq!(of(r#"{"suppress_tokens":[258883,258882,258883]}"#), Ok(vec![258_882, 258_883]));
+        for none in ["{}", r#"{"suppress_tokens":null}"#, r#"{"suppress_tokens":[]}"#] {
+            assert_eq!(of(none), Ok(vec![]), "{none}");
+        }
+        for bad in [r#"{"suppress_tokens":7}"#, r#"{"suppress_tokens":[-1]}"#, r#"{"suppress_tokens":["a"]}"#] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn generation_defaults_name_the_end_tokens() {
         let d = scratch("gen-eos");
         let f = d.join("m.gguf");
