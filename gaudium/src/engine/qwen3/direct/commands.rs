@@ -306,7 +306,7 @@ impl Profile {
             (true, false) => (15246, 34, [1426, 3970, 2480, 1548, 1444, 1452, 1452, 1299]),
             (true, true) => (15250, 34, [1412, 3968, 2480, 1548, 1430, 1440, 1440, 1299]),
             // BF16 windows include the row-parallel prompt prep and the
-            // paired page fold, which FP8 counts in its 9 below.
+            // paired page fold, which FP8 counts in its 10 below.
             (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
             (false, true) => (16415, 33, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
         };
@@ -367,7 +367,7 @@ impl Profile {
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
                 + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra + self.encoder_pages().kernel_windows,
+            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
         // In the order they are worth their pages. A short tail saves most of the attention of a
         // tile in the first groups, and a page or two in a hundred past them. The views of a tile
