@@ -48,19 +48,11 @@ pub(super) const fn route_bytes(t: u64) -> u64 {
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
 pub(super) const fn route_batches(t: u64) -> u64 {
     // TODO(rusty-bends-overhaul): 8*T assignments across D <= 256 experts
-    // need at most D + floor((8*T - D) / 8) slots:
-    //   T = 64  -> peak 288 slots -> 5 lists of 64 (S = 320);
-    //   T = 128 -> peak 352 slots -> 6 lists of 64 (S = 384);
-    //   T = 256 -> peak 480 slots -> 8 lists of 64 (S = 512).
-    if t == 256 {
-        8
-    } else if t == 128 {
-        6
-    } else if t == 64 {
-        5
-    } else {
-        t.div_ceil(8)
-    }
+    // need at most D + floor((8*T - D) / C) slots:
+    //   T = 64,  C = 8  -> peak 288 slots -> 5 lists of 64 (S = 320);
+    //   T = 128, C = 32 -> peak 280 slots -> 5 lists of 64 (S = 320);
+    //   T = 256, C = 32 -> peak 312 slots -> 5 lists of 64 (S = 320).
+    crate::engine::mme_moe::grouped_lists(t)
 }
 
 /// HBM a single-card Direct load may plan, SDK reservations included: the card's own HBM less
@@ -1776,7 +1768,7 @@ mod tests {
                     _ => None,
                 })
                 .sum();
-            assert_eq!(routed_wds, 40 * 6 * 2 * 64);
+            assert_eq!(routed_wds, 40 * 5 * 2 * 64);
             assert!(
                 u64::from(total_wds) * 4 <= route_bytes(128),
                 "ctx={ctx}: total_wds={total_wds} exceeds route_bytes(128)"
@@ -1811,7 +1803,7 @@ mod tests {
                         assert_eq!(r.dimensions(), [16, 4096, 2048]);
                     }
                     Work::Routed(t, n) => {
-                        assert_eq!((*n, t.rows(), t.slots()), (64, 8, 64));
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 32, 64));
                     }
                     Work::Kernel(k, args, scalars) => {
                         // Every kernel launch grid fits <= 24 TPC boxes.
@@ -2037,7 +2029,7 @@ mod tests {
                     _ => None,
                 })
                 .sum();
-            assert_eq!(routed_wds, 40 * 8 * 2 * 64);
+            assert_eq!(routed_wds, 40 * 5 * 2 * 64);
             assert!(u64::from(total_wds) * 4 <= route_bytes(256));
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
@@ -2067,7 +2059,7 @@ mod tests {
                         assert_eq!(r.dimensions(), [16, 4096, 2048]);
                     }
                     Work::Routed(t, n) => {
-                        assert_eq!((*n, t.rows(), t.slots()), (64, 8, 64));
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 32, 64));
                     }
                     Work::Kernel(k, args, scalars) => {
                         let boxes: u32 = k
@@ -2182,7 +2174,7 @@ mod tests {
                 max_sec_wds = max_sec_wds.max(sec_wds);
                 total_table_pages += runs.div_ceil(64);
             }
-            assert_eq!(total_table_pages, 20);
+            assert_eq!(total_table_pages, 10);
             eprintln!(
                 "Q4WIDE256 ctx={ctx} model={} scratch={} gathers={} total_hbm={} ops={} max_sec_nodes={} stock_wds={} routed_wds={} total_wds={} route_bytes={} max_sec_wds={} max_sec_runs={} table_pages={}",
                 p.layout.bytes(),
@@ -2451,7 +2443,7 @@ mod tests {
             assert_eq!(ready[18].after, vec![17]); // qsa_gather depends on qsa_select
         }
 
-        // 4. Real authenticated L0 grouped MoE (`direct_rows_group256` -> `gather`, 16 `copy`, 8 `W12`, 8 `W3` -> `combine`).
+        // 4. Real authenticated L0 grouped MoE (`direct_rows_group256` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
         {
             let mut nodes = Vec::new();
             for (work, label) in section.ops.iter().zip(section.labels) {
@@ -2469,12 +2461,12 @@ mod tests {
                 };
                 nodes.push(Node { op, after: vec![] });
             }
-            // group256(1) + gather(1) + 8 * (pa + pb + W12 + W3) + combine(1) = 35 ops.
-            assert_eq!(nodes.len(), 35);
+            // group256(1) + gather(1) + 5 * (pa + pb + W12 + W3) + combine(1) = 23 ops.
+            assert_eq!(nodes.len(), 23);
             let ready = Dag::with_tiled_dependencies(nodes, &buffers)
                 .map_err(|e| format!("moe dag: {e}"))?;
-            // combine waits on all 8 W3 trains (group256 -> pb -> W3 transitively covers pos).
-            assert_eq!(ready.last().unwrap().after.len(), 8);
+            // combine waits on all 5 W3 trains (group256 -> pb -> W3 transitively covers pos).
+            assert_eq!(ready.last().unwrap().after.len(), 5);
         }
 
         Ok(())

@@ -1,6 +1,7 @@
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
 use super::*;
+use crate::engine::mme_moe::grouped_slot_rows;
 use g2cf_exec::{
     packets::PacketError,
     tpc::{
@@ -17,8 +18,8 @@ pub(super) const GROUP256: &str = "direct_rows_group256_gaudi2.o";
 pub(super) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
 pub(super) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
 pub(super) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP128_TEXT_SHA384: [u8; 48] = abi::pin("a684bab1f312144a8c9fa582c94d3eff6e366ef100f1c34cd105f8b0c4116e6d8d8790528762071af3c6d3a76b71046d");
-const GROUP256_TEXT_SHA384: [u8; 48] = abi::pin("9fec78a23459ca22d0b01c14581bc021e78f5050b19c9669f48cb64db23f242c207a1ed3f87734a0926bc56dfcc27623");
+const GROUP128_TEXT_SHA384: [u8; 48] = abi::pin("e4ca67907e8335c56b2aed83fbee9c95557283c8736761892e7514397c3cab18e2e845bb13f663094bb0033e136d5e31");
+const GROUP256_TEXT_SHA384: [u8; 48] = abi::pin("f6abf1e824d780c7942e91f4b0774135ebdb8b1cf3e66989fd6f164b4b612fa05f04a4042d87296429b8eef9f8d7ebe6");
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = abi::pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = abi::pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
@@ -104,6 +105,19 @@ fn validate_copy(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result
     rows::dense(words, &[64], 4)?;
     rows::dense(dst, &[64 + offset], 4)
 }
+// TODO(rusty-bends-overhaul): complete gate, up and activation planes of one 64-slot list, and
+// one bounded count per slot. The kernel reads the slot height from its tensors.
+fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([gu, count, act], []) = (a, s) else {
+        return Err(PacketError::Job);
+    };
+    if !matches!(gu.size[1], 8 | 32) || *g != abi::grid([64, 1], 4) {
+        return Err(PacketError::Job);
+    }
+    rows::dense(gu, &[1024, gu.size[1], 64], 2)?;
+    rows::dense(count, &[64], 4)?;
+    rows::dense(act, &[512, gu.size[1], 64], 2)
+}
 fn row_grid(t: u32) -> IndexSpace {
     abi::grid([t, 1], t.div_ceil(16))
 }
@@ -119,7 +133,7 @@ fn check(
         return Err(PacketError::Job);
     }
     let row = |v: &Tensor| rows::dense(v, &[2048, t], 2);
-    let pooled = route_batches(u64::from(t)) as u32 * 64 * 8;
+    let pooled = (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32;
     let pool = |v: &Tensor| rows::dense(v, &[2048, pooled], 2);
     let positions = |v: &Tensor| rows::dense(v, &[8, t], 4);
     match (a, combine) {
@@ -149,10 +163,11 @@ fn programs_with_mode(t: u32, trim: bool) -> Result<[Program; 5]> {
         return Err(format!("T64 route trim requested for T={t}").into());
     }
     let w = rows::Rows::new(8)?;
-    let [mut gather, swiglu, mut reduce] = rows::programs(w)?;
+    let [mut gather, mut swiglu, mut reduce] = rows::programs(w)?;
     gather.space = row_grid(t);
     reduce.space = gather.space;
     gather.spec.validate = |a, s, g| check(a, s, g, false);
+    swiglu.spec.validate = validate_swiglu;
     if trim {
         reduce.file = COMB_PAD;
         reduce.spec.text_sha384 = COMB_PAD_TEXT_SHA384;
@@ -218,16 +233,19 @@ impl Bound<'_> {
         );
         let [plan, copy, gather, swiglu, combine] = programs_with_mode(t, trim)?;
         let batches = route_batches(self.p.rows);
+        // Rows of one slot, and of one list of 64 slots.
+        let height = grouped_slot_rows(self.p.rows);
+        let list = 64 * height;
         let dim = [2048, t];
         let ids = [8, t];
         let slots = [64 * batches as u32];
-        let all = [2048, 8 * slots[0]];
+        let all = [2048, height as u32 * slots[0]];
         let name = |s: &str| format!("L{l}_{s}");
         let tensor = |s: &str| self.t(&name(s));
         let bank = |s: &str| self.b.bank(&name(s));
         let pos = tensor("mw_pos")?;
         let cnt = tensor("mw_scnt")?.subspan(0, 256 * batches)?;
-        let xg = tensor("mw_xg2")?.subspan(0, 4096 * 512 * batches)?;
+        let xg = tensor("mw_xg2")?.subspan(0, 4096 * list * batches)?;
         let yb = tensor("mw_yb2")?.subspan(0, xg.bytes())?;
         let ids_bytes = 256 * batches;
         let words = self.id_lines.subspan(
@@ -271,13 +289,13 @@ impl Bound<'_> {
                 let (out, off) = SLICE.descriptor(storage, at(i)?)?;
                 ops.push(Work::kernel(copy, vec![v(w, &[64])?, out], Some(off))?);
             }
-            let slice = |s: Span| s.subspan(batch * 512 * 4096, 512 * 4096);
+            let slice = |s: Span| s.subspan(batch * list * 4096, list * 4096);
             let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
                 Ok(Work::Routed(
                     CompactTrain::new(
                         k,
                         n,
-                        8,
+                        height as u32,
                         64,
                         &[(64, g2cf_mme_desc::Input::Bf16)],
                         a,
@@ -293,15 +311,15 @@ impl Bound<'_> {
             let sub = |s: &str, n: u64| -> Result<Span> {
                 Ok(tensor(&format!("mw_w{batch}_{s}"))?.subspan(0, n)?)
             };
-            let gu = sub("GU", 512 * 2048)?;
-            let act = sub("ACT", 512 * 1024)?;
+            let gu = sub("GU", list * 2048)?;
+            let act = sub("ACT", list * 1024)?;
             ops.push(train(2048, 1024, slice(xg)?, bank("EW12")?, gu, 0)?);
             ops.push(Work::kernel(
                 swiglu,
                 vec![
-                    v(gu, &[1024, 8, 64])?,
+                    v(gu, &[1024, height as u32, 64])?,
                     v(cnt.subspan(batch * 256, 256)?, &[64])?,
-                    v(act, &[512, 8, 64])?,
+                    v(act, &[512, height as u32, 64])?,
                 ],
                 None,
             )?);
@@ -355,40 +373,79 @@ mod tests {
     }
 
     #[test]
-    fn six_lists_cover_t128_worst_case_and_reject_wrong_word_counts() {
-        let most = (1u64..=256).map(|d| d + (1024 - d) / 8).max().unwrap();
-        assert_eq!(most, 352);
-        assert_eq!(route_batches(128), most.div_ceil(64));
-        assert_eq!(route_batches(128), 6);
-        assert_eq!(route_batches(128) * 64, 384);
-        let p = programs(128).unwrap();
-        assert_eq!(p[0].file, GROUP128);
-        assert_eq!(p[2].space, row_grid(128));
-        assert_eq!(p[4].space, row_grid(128));
-        assert_eq!(p[2].space.grid, [128, 1, 1, 1, 1]);
-        assert_eq!(p[2].space.box_size, [8, 1, 1, 1, 1]);
+    fn five_lists_cover_both_wide_prompts_and_reject_wrong_word_counts() {
+        for (t, file, peak, points) in [(128u32, GROUP128, 280, 8), (256, GROUP256, 312, 16)] {
+            let rows = u64::from(t);
+            assert_eq!(grouped_slot_rows(rows), 32);
+            let most = (1u64..=256).map(|d| d + (8 * rows - d) / 32).max().unwrap();
+            assert_eq!(most, peak);
+            assert_eq!((route_batches(rows), most.div_ceil(64)), (5, 5));
+            let p = programs(t).unwrap();
+            assert_eq!(p[0].file, file);
+            for i in [2, 4] {
+                assert_eq!(p[i].space, row_grid(t));
+                assert_eq!(p[i].space.grid, [t, 1, 1, 1, 1]);
+                assert_eq!(p[i].space.box_size, [points, 1, 1, 1, 1]);
+            }
 
-        let a = Arena::hbm(0x1001_6000_0000_0000, 16384).unwrap().backing();
-        let view =
-            |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
-        let mut args = [
-            view(0, 4096, &[8, 128]),
-            view(4096, 4096, &[8, 128]),
-            view(8192, 1536, &[384]),
-            view(12288, 1536, &[384]),
-        ];
-        validate_group(&args, &[], &experts::ONE).unwrap();
-        for slots in [256u32, 320, 352, 383, 385, 512] {
-            args[2] = view(8192, 4 * u64::from(slots), &[slots]);
-            assert!(validate_group(&args, &[], &experts::ONE).is_err(), "{slots}");
+            let a = Arena::hbm(0x1001_6000_0000_0000, 32768).unwrap().backing();
+            let view =
+                |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
+            let mut args = [
+                view(0, 32 * rows, &[8, t]),
+                view(8192, 32 * rows, &[8, t]),
+                view(16384, 1280, &[320]),
+                view(20480, 1280, &[320]),
+            ];
+            validate_group(&args, &[], &experts::ONE).unwrap();
+            for slots in [256u32, 280, 312, 319, 321, 384, 512] {
+                args[2] = view(16384, 4 * u64::from(slots), &[slots]);
+                assert!(validate_group(&args, &[], &experts::ONE).is_err(), "{slots}");
+            }
+            args[2] = view(16384, 1280, &[320]);
+            assert!(validate_group(&args, &[0], &experts::ONE).is_err());
+            assert!(validate_group(&args, &[], &row_grid(t)).is_err());
         }
-        args[2] = view(8192, 1536, &[384]);
-        assert!(validate_group(&args, &[0], &experts::ONE).is_err());
-        assert!(validate_group(&args, &[], &row_grid(128)).is_err());
     }
 
+    #[test]
+    fn slot_planes_and_pools_have_the_height_of_their_pass() {
+        let a = Arena::hbm(0x1001_6000_0000_0000, 512 << 20).unwrap().backing();
+        let view =
+            |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
+        for (t, height) in [(64u32, 8u32), (128, 32), (256, 32)] {
+            let [_, _, gather, swiglu, combine] = programs(t).unwrap();
+            let lists = |h: u32| {
+                let bytes = |w: u64| 2 * w * u64::from(h) * 64;
+                [
+                    view(0, bytes(1024), &[1024, h, 64]),
+                    view(8 << 20, 256, &[64]),
+                    view(16 << 20, bytes(512), &[512, h, 64]),
+                ]
+            };
+            assert_eq!((swiglu.space.grid[0], swiglu.space.box_size[0]), (64, 4));
+            (swiglu.spec.validate)(&lists(height), &[], &swiglu.space).unwrap();
+            for wrong in [1, 7, 16, 33, 64] {
+                assert!((swiglu.spec.validate)(&lists(wrong), &[], &swiglu.space).is_err(), "{wrong}");
+            }
+            assert!((swiglu.spec.validate)(&lists(height), &[], &experts::ONE).is_err());
+
+            let rows = u64::from(t);
+            let line = |at| view(at, 4096 * rows, &[2048, t]);
+            let (pos, rw) = (view(4 << 20, 32 * rows, &[8, t]), view(5 << 20, 32 * rows, &[8, t]));
+            for (h, fits) in [(height, true), (40 - height, false)] {
+                let pool = view(32 << 20, 4096 * 320 * u64::from(h), &[2048, 320 * h]);
+                let g = (gather.spec.validate)(&[line(0), pos, pool], gather.scalars, &gather.space);
+                let args = [pool, pos, rw, line(0), line(2 << 20)];
+                let c = (combine.spec.validate)(&args, combine.scalars, &combine.space);
+                assert_eq!((g.is_ok(), c.is_ok()), (fits, fits), "T{t} height {h}");
+            }
+        }
+    }
+
+
     /// Reference host model matching `kernels/tpc/direct_rows_group_gaudi2.c`
-    /// (`-DDIRECT_GROUP128` and `-DDIRECT_GROUP256`) line-for-line for adversarial
+    /// (`-DDIRECT_GROUP128` and `-DDIRECT_GROUP256`) output for output, for adversarial
     /// skew, boundary, and fail-closed testing.
     struct GroupSim {
         pos: Vec<i32>,
@@ -396,7 +453,8 @@ mod tests {
         scnt: Vec<i32>,
     }
 
-    fn simulate_group<const T: usize, const S: usize>(ids: &[i32]) -> GroupSim {
+    fn simulate_group<const T: usize, const C: usize>(ids: &[i32]) -> GroupSim {
+        const S: usize = 320;
         assert_eq!(ids.len(), 8 * T);
         let bad = ids.iter().any(|&id| !(0..256).contains(&id));
         let mut open = [-1i32; 256];
@@ -409,7 +467,7 @@ mod tests {
                 if !bad {
                     let id = ids[idx] as usize;
                     let mut s = open[id];
-                    if s < 0 || (word[s as usize] >> 16) == 8 {
+                    if s < 0 || (word[s as usize] >> 16) as usize == C {
                         assert!(used < S, "slot overflow at used={used}");
                         s = used as i32;
                         used += 1;
@@ -417,7 +475,7 @@ mod tests {
                         word[s as usize] = id as u32;
                     }
                     let su = s as usize;
-                    pos[idx] = s * 8 + (word[su] >> 16) as i32;
+                    pos[idx] = s * C as i32 + (word[su] >> 16) as i32;
                     word[su] += 1 << 16;
                 }
             }
@@ -435,29 +493,17 @@ mod tests {
         GroupSim { pos, words, scnt }
     }
 
-    fn verify_valid_group<const T: usize, const S: usize, const PEAK: usize>(
-        ids: &[i32],
-        sim: &GroupSim,
-    ) -> usize {
-        use g2cf_proto::mme_indirect::G2cfMmeCompactRun;
-        let run = G2cfMmeCompactRun {
-            b: [0x1001_6000_0000_0000; 2],
-            end: 64,
-            count: 256,
-            stride_bytes: 2 * 2048 * 1024,
-            k: 2048,
-            n: 1024,
-            max_rows: 8,
-            flags: 0,
-            fp8_bias: 0,
-            reserved: [0; 4],
-        };
-        let mut owned = vec![false; S * 8];
+    fn verify_valid_group<const T: usize>(ids: &[i32], sim: &GroupSim) -> usize {
+        const S: usize = 320;
+        const C: usize = 32;
+        let peak = crate::engine::mme_moe::grouped_slots(T as u64) as usize;
+        let run = wide_run();
+        let mut owned = vec![false; S * C];
         let mut filled = vec![0i32; S];
         for (i, (&id, &p)) in ids.iter().zip(&sim.pos).enumerate() {
             let pu = usize::try_from(p).expect("valid position");
             assert!(pu < owned.len());
-            let (slot, row) = (pu / 8, (pu % 8) as i32);
+            let (slot, row) = (pu / C, (pu % C) as i32);
             assert!(!owned[pu], "duplicate position {pu} at assignment {i}");
             assert_eq!(row, filled[slot], "non-sequential fill in slot {slot}");
             assert_eq!(
@@ -470,7 +516,7 @@ mod tests {
         }
         assert_eq!(filled, sim.scnt);
         let used = filled.iter().take_while(|&&c| c > 0).count();
-        assert!(used <= PEAK, "exceeded mathematical {PEAK}-slot peak: {used}");
+        assert!(used <= peak, "exceeded mathematical {peak}-slot peak: {used}");
         assert!(filled[used..].iter().all(|&c| c == 0));
         assert!(sim.words[used..].iter().all(|&w| w == 0));
         assert_eq!(filled.iter().sum::<i32>(), (8 * T) as i32);
@@ -480,7 +526,7 @@ mod tests {
             match rows::dispatch(&run, w) {
                 rows::Dispatch::Patch { expert, rows } => {
                     assert!((0..256).contains(&expert));
-                    assert!((1..=8).contains(&rows));
+                    assert!((1..=32).contains(&rows));
                     patched += 1;
                 }
                 rows::Dispatch::Null => nulled += 1,
@@ -492,270 +538,78 @@ mod tests {
         used
     }
 
-    fn simulate_group128(ids: &[i32]) -> GroupSim {
-        simulate_group::<128, 384>(ids)
-    }
-
-    fn verify_valid_group128(ids: &[i32], sim: &GroupSim) -> usize {
-        verify_valid_group::<128, 384, 352>(ids, sim)
-    }
-
-    fn simulate_group256(ids: &[i32]) -> GroupSim {
-        simulate_group::<256, 512>(ids)
-    }
-
-    fn verify_valid_group256(ids: &[i32], sim: &GroupSim) -> usize {
-        verify_valid_group::<256, 512, 480>(ids, sim)
-    }
-
-    #[test]
-    fn eight_lists_cover_t256_worst_case_and_reject_wrong_word_counts() {
-        let most = (1u64..=256).map(|d| d + (2048 - d) / 8).max().unwrap();
-        assert_eq!(most, 480);
-        assert_eq!(route_batches(256), most.div_ceil(64));
-        assert_eq!(route_batches(256), 8);
-        assert_eq!(route_batches(256) * 64, 512);
-        let p = programs(256).unwrap();
-        assert_eq!(p[0].file, GROUP256);
-        assert_eq!(p[2].space, row_grid(256));
-        assert_eq!(p[4].space, row_grid(256));
-        assert_eq!(p[2].space.grid, [256, 1, 1, 1, 1]);
-        assert_eq!(p[2].space.box_size, [16, 1, 1, 1, 1]);
-
-        let a = Arena::hbm(0x1001_6000_0000_0000, 32768).unwrap().backing();
-        let view =
-            |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
-        let mut args = [
-            view(0, 8192, &[8, 256]),
-            view(8192, 8192, &[8, 256]),
-            view(16384, 2048, &[512]),
-            view(20480, 2048, &[512]),
-        ];
-        validate_group(&args, &[], &experts::ONE).unwrap();
-        for slots in [256u32, 320, 384, 480, 511, 513, 576] {
-            args[2] = view(16384, 4 * u64::from(slots), &[slots]);
-            assert!(validate_group(&args, &[], &experts::ONE).is_err(), "{slots}");
-        }
-        args[2] = view(16384, 2048, &[512]);
-        assert!(validate_group(&args, &[0], &experts::ONE).is_err());
-        assert!(validate_group(&args, &[], &row_grid(256)).is_err());
-    }
-
-    #[test]
-    fn t256_group_handles_adversarial_skew_exact_480_peak_and_boundaries() {
-        // 1. Constructive worst-case peak: 240 experts x 1 + 16 experts x 113 = 2048
-        //    -> 240 + 16 * ceil(113/8) = 240 + 16 * 15 = 480 slots (list 7 slots 448..480 active).
-        let mut peak = Vec::with_capacity(2048);
-        for e in 16..256 {
-            peak.push(e);
-        }
-        for e in 0..16 {
-            for _ in 0..113 {
-                peak.push(e);
-            }
-        }
-        assert_eq!(peak.len(), 2048);
-        let sim = simulate_group256(&peak);
-        assert_eq!(verify_valid_group256(&peak, &sim), 480);
-        assert!(sim.words[448..480].iter().all(|&w| w != 0));
-        assert!(sim.words[480..512].iter().all(|&w| w == 0));
-
-        // 2. Extreme single-expert hot-spot skew (all 2048 assignments to expert 0, then 255).
-        for hot in [0i32, 255] {
-            let ids = vec![hot; 2048];
-            let sim = simulate_group256(&ids);
-            assert_eq!(verify_valid_group256(&ids, &sim), 256);
-            assert!(sim.scnt[..256].iter().all(|&c| c == 8));
-            assert!(sim.scnt[256..].iter().all(|&c| c == 0));
-        }
-
-        // 3. Exact 4-list boundary (256 slots: 256 experts x 8 = 2048).
-        let four_lists: Vec<i32> = (0..2048).map(|i| (i % 256) as i32).collect();
-        assert_eq!(
-            verify_valid_group256(&four_lists, &simulate_group256(&four_lists)),
-            256
-        );
-
-        // 4. Exact 7-list boundary (448 slots, list 7 empty):
-        //    192 experts x 1 (192 slots) + 64 experts x 29 (64 * 4 = 256 slots) = 2048, 448 slots.
-        let mut exact_448 = Vec::with_capacity(2048);
-        for e in 0..192 {
-            exact_448.push(e);
-        }
-        for e in 192..256 {
-            for _ in 0..29 {
-                exact_448.push(e);
-            }
-        }
-        assert_eq!(exact_448.len(), 2048);
-        let sim448 = simulate_group256(&exact_448);
-        assert_eq!(verify_valid_group256(&exact_448, &sim448), 448);
-        assert!(sim448.words[447] != 0 && sim448.words[448..512].iter().all(|&w| w == 0));
-
-        // 5. Exact 449-slot boundary (list 7 slot 0 opens on first overflow past 448):
-        //    Move 4 assignments from expert 192 (29 -> 25, still 4 slots) to expert 193 (29 -> 33, 5 slots).
-        let mut exact_449 = exact_448.clone();
-        let mut moved = 0;
-        for id in &mut exact_449 {
-            if *id == 192 && moved < 4 {
-                *id = 193;
-                moved += 1;
-            }
-        }
-        let sim449 = simulate_group256(&exact_449);
-        assert_eq!(verify_valid_group256(&exact_449, &sim449), 449);
-        assert!(sim449.words[448] != 0 && sim449.words[449..512].iter().all(|&w| w == 0));
-
-        // 6. Adversarial strided/prime ordering across all 256 experts.
-        let strided: Vec<i32> = (0..2048).map(|i| ((i * 73 + 19) % 256) as i32).collect();
-        let sim_s = simulate_group256(&strided);
-        assert_eq!(verify_valid_group256(&strided, &sim_s), 256);
-    }
-
-    #[test]
-    fn t256_group_fails_closed_on_out_of_range_expert_ids() {
-        use g2cf_proto::mme_indirect::G2cfMmeCompactRun;
-        let run = G2cfMmeCompactRun {
+    fn wide_run() -> g2cf_proto::mme_indirect::G2cfMmeCompactRun {
+        g2cf_proto::mme_indirect::G2cfMmeCompactRun {
             b: [0x1001_6000_0000_0000; 2],
             end: 64,
             count: 256,
             stride_bytes: 2 * 2048 * 1024,
             k: 2048,
             n: 1024,
-            max_rows: 8,
+            max_rows: 32,
             flags: 0,
             fp8_bias: 0,
             reserved: [0; 4],
+        }
+    }
+
+    fn wide_group_handles_skew_peaks_and_boundaries<const T: usize>() {
+        let n = 8 * T;
+        let used = |ids: &[i32]| {
+            assert_eq!(ids.len(), n);
+            let sim = simulate_group::<T, 32>(ids);
+            (verify_valid_group::<T>(ids, &sim), sim)
         };
-        for bad_id in [-1i32, 256, i32::MIN, i32::MAX] {
-            for pos_idx in [0usize, 1023, 2047] {
-                let mut ids = vec![7i32; 2048];
-                ids[pos_idx] = bad_id;
-                let sim = simulate_group256(&ids);
+        // Worst case: 255 experts once, the last expert takes every other assignment.
+        let mut ids: Vec<i32> = (0..255).collect();
+        ids.resize(n, 255);
+        let peak = 255 + (n - 255).div_ceil(32);
+        assert_eq!(peak as u64, crate::engine::mme_moe::grouped_slots(T as u64));
+        let (slots, sim) = used(&ids);
+        assert_eq!(slots, peak);
+        assert!(sim.words[256..peak].iter().all(|&w| w != 0));
+        // One expert takes everything.
+        for hot in [0, 255] {
+            let (slots, sim) = used(&vec![hot; n]);
+            assert_eq!(slots, n / 32);
+            assert!(sim.scnt[..slots].iter().all(|&c| c == 32));
+        }
+        // Exactly four full lists, then the first slot of the fifth when one expert gets a 33rd row.
+        let mut ids: Vec<i32> = (0..n).map(|i| ((i * 73 + 19) % 256) as i32).collect();
+        assert_eq!(used(&ids).0, 256);
+        let mut spare = 33 - ids.iter().filter(|&&e| e == 0).count();
+        let mut kept = [false; 256];
+        for e in &mut ids {
+            let first = !std::mem::replace(&mut kept[*e as usize], true);
+            if *e != 0 && !first && spare > 0 {
+                *e = 0;
+                spare -= 1;
+            }
+        }
+        let (slots, sim) = used(&ids);
+        assert_eq!((slots, spare), (257, 0));
+        assert!(sim.words[256] != 0 && sim.scnt.contains(&32));
+        // Any ID outside the bank publishes nothing but one refused word.
+        for bad in [-1i32, 256, i32::MIN, i32::MAX] {
+            for at in [0, n / 2 - 1, n - 1] {
+                let mut ids = vec![7i32; n];
+                ids[at] = bad;
+                let sim = simulate_group::<T, 32>(&ids);
                 assert!(sim.pos.iter().all(|&p| p == -1));
                 assert!(sim.scnt.iter().all(|&c| c == 0));
                 assert_eq!(sim.words[0], rows::REFUSED);
-                assert!(sim.words[1..].iter().all(|&w| w == 0));
-                assert!(matches!(
-                    rows::dispatch(&run, sim.words[0]),
-                    rows::Dispatch::Fault(_)
-                ));
-                assert!(sim.words[1..]
-                    .iter()
-                    .all(|&w| matches!(rows::dispatch(&run, w), rows::Dispatch::Null)));
+                let run = wide_run();
+                assert!(matches!(rows::dispatch(&run, sim.words[0]), rows::Dispatch::Fault(_)));
+                assert!(sim.words[1..].iter().all(|&w| w == 0
+                    && matches!(rows::dispatch(&run, w), rows::Dispatch::Null)));
             }
         }
     }
 
     #[test]
-    fn t128_group_handles_adversarial_skew_exact_352_peak_and_boundaries() {
-        // 1. Constructive worst-case peak: 244 experts x 1 + 12 experts x 65 = 1024 -> 244 + 108 = 352 slots.
-        let mut peak = Vec::with_capacity(1024);
-        for e in 12..256 {
-            peak.push(e);
-        }
-        for e in 0..12 {
-            for _ in 0..65 {
-                peak.push(e);
-            }
-        }
-        assert_eq!(peak.len(), 1024);
-        let sim = simulate_group128(&peak);
-        assert_eq!(verify_valid_group128(&peak, &sim), 352);
-        // Spills into list 5 (slots 320..352 active, 352..384 null).
-        assert!(sim.words[320..352].iter().all(|&w| w != 0));
-        assert!(sim.words[352..384].iter().all(|&w| w == 0));
-
-        // 2. Extreme single-expert hot-spot skew (all 1024 assignments to expert 0, then expert 255).
-        for hot in [0i32, 255] {
-            let ids = vec![hot; 1024];
-            let sim = simulate_group128(&ids);
-            assert_eq!(verify_valid_group128(&ids, &sim), 128);
-            assert!(sim.scnt[..128].iter().all(|&c| c == 8));
-            assert!(sim.scnt[128..].iter().all(|&c| c == 0));
-        }
-
-        // 3. Exact 8-row overflow boundary (8 -> 9) and 64-slot / 320-slot / 321-slot list boundaries.
-        // 320 slots exactly: 218 experts x 1 + 22 experts x 9 + 76 experts x 8 -> check:
-        // Easier: D=256 with 256 experts x 1 (256 slots) + 64 full extra slots of 8 (512) + 256 in existing slots.
-        // Specifically: 256 experts x 4 = 1024 -> 256 slots (exact 4 lists full!).
-        let four_lists: Vec<i32> = (0..1024).map(|i| (i % 256) as i32).collect();
-        assert_eq!(
-            verify_valid_group128(&four_lists, &simulate_group128(&four_lists)),
-            256
-        );
-        // Exact 320 slots (5 lists full, list 5 empty): 216 x 1 + 40 x 8? No: 216 + 40 = 256 experts:
-        // Need sum(ceil(n_e/8)) = 320 and sum(n_e) = 1024.
-        // Take 180 experts x 1 (180 slots, 180 asgn) + 20 experts x 9 (40 slots, 180 asgn) +
-        // 56 experts -> wait: 1024 - 360 = 664 remaining across 56 experts -> 56*8=448 (56 slots) + ...
-        // Simplest exact 320: 192 experts x 1 (192 slots) + 64 experts x 13 (128 slots, 64*13=832, 192+832=1024!).
-        let mut exact_320 = Vec::with_capacity(1024);
-        for e in 0..192 {
-            exact_320.push(e);
-        }
-        for e in 192..256 {
-            for _ in 0..13 {
-                exact_320.push(e);
-            }
-        }
-        assert_eq!(exact_320.len(), 1024);
-        let sim320 = simulate_group128(&exact_320);
-        assert_eq!(verify_valid_group128(&exact_320, &sim320), 320);
-        assert!(sim320.words[319] != 0 && sim320.words[320..384].iter().all(|&w| w == 0));
-
-        // Exact 321 slots (list 5 slot 0 opens on the 1st overflow beyond 320):
-        // Move 4 assignments from expert 192 (13 -> 9, still 2 slots!) to expert 193 (13 -> 17, 2 -> 3 slots!).
-        let mut exact_321 = exact_320.clone();
-        let mut moved = 0;
-        for id in &mut exact_321 {
-            if *id == 192 && moved < 4 {
-                *id = 193;
-                moved += 1;
-            }
-        }
-        let sim321 = simulate_group128(&exact_321);
-        assert_eq!(verify_valid_group128(&exact_321, &sim321), 321);
-        assert!(sim321.words[320] != 0 && sim321.words[321..384].iter().all(|&w| w == 0));
-
-        // 4. Adversarial strided/prime ordering across all 256 experts.
-        let strided: Vec<i32> = (0..1024).map(|i| ((i * 73 + 19) % 256) as i32).collect();
-        let sim_s = simulate_group128(&strided);
-        assert_eq!(verify_valid_group128(&strided, &sim_s), 256);
-    }
-
-    #[test]
-    fn t128_group_fails_closed_on_out_of_range_expert_ids() {
-        use g2cf_proto::mme_indirect::G2cfMmeCompactRun;
-        let run = G2cfMmeCompactRun {
-            b: [0x1001_6000_0000_0000; 2],
-            end: 64,
-            count: 256,
-            stride_bytes: 2 * 2048 * 1024,
-            k: 2048,
-            n: 1024,
-            max_rows: 8,
-            flags: 0,
-            fp8_bias: 0,
-            reserved: [0; 4],
-        };
-        for bad_id in [-1i32, 256, i32::MIN, i32::MAX] {
-            for pos_idx in [0usize, 511, 1023] {
-                let mut ids = vec![7i32; 1024];
-                ids[pos_idx] = bad_id;
-                let sim = simulate_group128(&ids);
-                assert!(sim.pos.iter().all(|&p| p == -1));
-                assert!(sim.scnt.iter().all(|&c| c == 0));
-                assert_eq!(sim.words[0], rows::REFUSED);
-                assert!(sim.words[1..].iter().all(|&w| w == 0));
-                assert!(matches!(
-                    rows::dispatch(&run, sim.words[0]),
-                    rows::Dispatch::Fault(_)
-                ));
-                assert!(sim.words[1..]
-                    .iter()
-                    .all(|&w| matches!(rows::dispatch(&run, w), rows::Dispatch::Null)));
-            }
-        }
+    fn wide_groups_handle_adversarial_skew_peaks_boundaries_and_bad_ids() {
+        wide_group_handles_skew_peaks_and_boundaries::<128>();
+        wide_group_handles_skew_peaks_and_boundaries::<256>();
     }
 
     #[test]
@@ -1010,7 +864,7 @@ mod tests {
             row.sort_unstable();
             ids[8 * t..8 * t + 8].copy_from_slice(&row);
         }
-        let full = simulate_group::<64, 320>(&ids);
+        let full = simulate_group::<64, 8>(&ids);
         let full_used = full.scnt.iter().filter(|&&c| c > 0).count();
 
         // Synthetic per-row finite activations, router weights, shared expert add, and per-expert multiplier.

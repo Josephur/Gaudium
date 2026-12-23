@@ -1,16 +1,15 @@
-// One point groups 16, 32, 64, 128 or 256 query rows by expert, keeping up to eight rows
-// per output slot. A second program publishes one 64-word projection at
+// One point groups 16, 32, 64, 128 or 256 query rows by expert, keeping up to SLOT_ROWS rows
+// per output slot: 32 for the two prompt widths, eight for the others. A second program publishes one 64-word projection at
 // a time so the two projections can use the same grouping and counts.
 // -DDIRECT_GROUP_TRIM builds a T=64-only variant that reads packed `sp_rp_first`
 // (`cur0`) to skip routing padded tail rows [active_T..64) (writing pos = -1).
-__local__ int OPEN[256];
-#if defined(DIRECT_GROUP256)
-__local__ int WORD[512];
-#elif defined(DIRECT_GROUP128)
-__local__ int WORD[384];
+#if defined(DIRECT_GROUP256) || defined(DIRECT_GROUP128)
+#define SLOT_ROWS 32
 #else
-__local__ int WORD[320];
+#define SLOT_ROWS 8
 #endif
+__local__ int OPEN[256];
+__local__ int WORD[320];
 
 #if defined(DIRECT_GROUP_TRIM)
 void main(tensor rid, tensor cur0, tensor pos, tensor compact_words, tensor scnt)
@@ -21,14 +20,14 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     const int T = get_dim_size(rid, 1);
 #if defined(DIRECT_GROUP256)
     if (T != 256) return;
-    // TODO(rusty-bends-overhaul): D + floor((2048-D)/8) <= 480 slots
-    // for D <= 256. Round up to eight complete 64-slot lists.
-    const int S = 512;
+    // TODO(rusty-bends-overhaul): D + floor((2048-D)/32) <= 312 slots
+    // for D <= 256. Round up to five complete 64-slot lists.
+    const int S = 320;
 #elif defined(DIRECT_GROUP128)
     if (T != 128) return;
-    // TODO(rusty-bends-overhaul): with D <= 256 experts, D + floor((1024-D)/8)
-    // <= 352 slots. Round up to six complete 64-slot lists.
-    const int S = 384;
+    // TODO(rusty-bends-overhaul): with D <= 256 experts, D + floor((1024-D)/32)
+    // <= 280 slots. Round up to five complete 64-slot lists.
+    const int S = 320;
 #elif defined(DIRECT_GROUP_TRIM)
     if (T != 64) return;
     // TODO(rusty-bends-overhaul): fail-safe decode of packed sp_rp_first (`cur0`),
@@ -46,6 +45,52 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     const int S = T == 64 ? 320 : 8 * T;
 #endif
 
+#if SLOT_ROWS == 32
+    // One core groups all 8 T assignments before any expert product can start, so the loop is short:
+    // OPEN[e] is the position after the expert's last row. A multiple of SLOT_ROWS means that it has no
+    // slot yet or a full one, and the row opens the next. Loads and stores run eight at a time.
+    // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
+    // ID publishes no position, no count and one refused word in the first list.
+    for (int e = 0; e < 256; ++e) OPEN[e] = 0;
+    unsigned any = 0;
+    int next = 0;   // SLOT_ROWS * slots in use
+    int slot = (unsigned)&WORD[0];
+    for (int t = 0; t < T; ++t) {
+        __global__ int* in = (__global__ int*)gen_addr(((int5){0, t, 0, 0, 0}), rid);
+        __global__ int* out = (__global__ int*)gen_addr(((int5){0, t, 0, 0, 0}), pos);
+        int id[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) id[k] = s_i32_ld_g_inc(&in, 0, 0, 1, 0);
+        unsigned at[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { any |= (unsigned)id[k]; id[k] &= 255; at[k] = (unsigned)&OPEN[0] + 4 * id[k]; }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int p = s_i32_ld_l(at[k]);
+            const _Bool open = (p & (SLOT_ROWS - 1)) != 0;
+            p = s_i32_mov(next, 0, p, open, 1);
+            s_i32_st_l(slot, id[k] | SLOT_ROWS << 16, 0, open, 1);   // full, until the loop below corrects the open slots
+            slot = s_i32_add(slot, 4, 0, slot, open, 1);
+            next = s_i32_add(next, SLOT_ROWS, 0, next, open, 1);
+            s_i32_st_l(at[k], p + 1);
+            s_i32_st_g_inc(&out, p);
+        }
+    }
+    const int bad = any > 255;   // the union of IDs 0..255 is at most 255, and any other ID has a higher bit
+    for (int s = bad ? 0 : next >> 5; s < S; ++s) WORD[s] = 0;
+    if (!bad) {
+        for (int e = 0; e < 256; ++e) {
+            const int last = OPEN[e] - 1;
+            if (last >= 0) WORD[last >> 5] = e | ((last & (SLOT_ROWS - 1)) + 1) << 16;
+        }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            __global__ int* out = (__global__ int*)gen_addr(((int5){0, t, 0, 0, 0}), pos);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) s_i32_st_g_inc(&out, -1);
+        }
+    }
+#else
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
     // ID publishes no position, no count and one refused word in the first list.
     int bad = 0;
@@ -63,7 +108,7 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     for (int s = 0; s < S; ++s) WORD[s] = 0;
 
     // Row by row, route by route. Join the open slot of the expert, or
-    // open the next slot when it has none or its slot holds eight rows.
+    // open the next slot when it has none or its slot holds SLOT_ROWS rows.
     int used = 0;
     for (int t = 0; t < T; ++t) {
         for (int k = 0; k < 8; ++k) {
@@ -76,17 +121,34 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #endif
                 const int id = s_i32_ld_g(gen_addr(at, rid));
                 int s = OPEN[id];
-                if (s < 0 || (WORD[s] >> 16) == 8) {
+                if (s < 0 || (WORD[s] >> 16) == SLOT_ROWS) {
                     s = used++;
                     OPEN[id] = s;
                     WORD[s] = id;
                 }
-                p = s * 8 + (WORD[s] >> 16);
+                p = s * SLOT_ROWS + (WORD[s] >> 16);
                 WORD[s] += 1 << 16;
             }
             s_i32_st_g(gen_addr(at, pos), p);
         }
     }
+#endif
+#if SLOT_ROWS == 32
+    __global__ int* cnt = (__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), scnt);
+    __global__ int* word = (__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), compact_words);
+    for (int s = 0; s < S; s += 8) {
+        int w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = WORD[s + j];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s_i32_st_g_inc(&cnt, w[j] >> 16);
+        // One row of expert 0xffff: the firmware latches its table fault
+        // and completes the slot as a null descriptor.
+        if (bad && s == 0) w[0] = 0x0001ffff;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s_i32_st_g_inc(&word, w[j]);
+    }
+#else
     for (int s = 0; s < S; ++s) {
         unsigned word = (unsigned)WORD[s];
         // One row of expert 0xffff: the firmware latches its table fault
@@ -95,4 +157,5 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
         s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), scnt), WORD[s] >> 16);
         s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), compact_words), (int)word);
     }
+#endif
 }

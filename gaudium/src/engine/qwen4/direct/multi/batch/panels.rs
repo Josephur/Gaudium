@@ -603,7 +603,7 @@ mod tests {
                 .iter()
                 .map(|s| compact_table_pages_per_parity(s.rows, s.prompt_only))
                 .sum();
-            assert_eq!(pages_per_parity, 24);
+            assert_eq!(pages_per_parity, 14);
             assert!(pages_per_parity * 2 <= COMPACT_TABLE_PAGE_LIMIT);
             let (report, total) = ledger(&plans);
             assert!(report.matches_plan(total));
@@ -738,7 +738,7 @@ mod tests {
                 .iter()
                 .map(|s| compact_table_pages_per_parity(s.rows, s.prompt_only))
                 .sum();
-            assert_eq!(pages_per_parity, 16);
+            assert_eq!(pages_per_parity, 12);
             assert!(pages_per_parity * 2 <= COMPACT_TABLE_PAGE_LIMIT);
             let (report, total) = ledger(&plans);
             assert!(report.matches_plan(total));

@@ -3141,8 +3141,7 @@ fn append_q4_decoder_trunk_slots_mode(
 /// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
-/// exact gathered Top-512 QSA, and grouped routed MoE (`C = 8`: `6` lists / `S = 384`
-/// for `T = 128`, `8` lists / `S = 512` for `T = 256`).
+/// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
 /// Never alters replay/decode/speculative/Synapse graphs. Any other width, precision or
 /// expert layout is an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(

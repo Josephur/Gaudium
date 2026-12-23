@@ -288,13 +288,14 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
-// A grouped Direct pass publishes 64 slots of eight rows per list,
+// A grouped Direct pass publishes 64 slots of `grouped_slot_rows` rows per list,
 // independently of the (larger) graph's per-expert capacity. Only the
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
 fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
+    let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
     let mut reduced = Vec::new();
     let mut active = 0;
     for mut b in blocks.drain(..) {
@@ -308,7 +309,7 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             let want = match field {
                 "mw_pos" => 32 * rows,
                 "mw_scnt" => 256 * lists,
-                "mw_xg2" | "mw_yb2" => 4096 * 512 * lists,
+                "mw_xg2" | "mw_yb2" => 4096 * list * lists,
                 _ => {
                     let Some((n, field)) =
                         field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
@@ -319,8 +320,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
                         continue;
                     }
                     match field {
-                        "GU" => 512 * 2048,
-                        "ACT" => 512 * 1024,
+                        "GU" => list * 2048,
+                        "ACT" => list * 1024,
                         _ => continue,
                     }
                 }
