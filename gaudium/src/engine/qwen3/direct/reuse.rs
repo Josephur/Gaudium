@@ -623,10 +623,15 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
             return Ok(None);
         }
     };
-    let weights = Disk::weights(&load.cfg, load.model.fp8_weights);
+    let mut weights = Disk::weights(&load.cfg, load.model.fp8_weights);
     let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let draft = match &load.proposals {
-        super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
+        super::engine::Proposals::DSpine { draft, dc } => {
+            if dc.fp8 != load.model.fp8_weights {
+                weights += ", BF16 drafter";
+            }
+            Some(draft.as_path())
+        }
         _ => None,
     };
     let tiles = match (l.tall(), super::runtime::early_tiles()) {

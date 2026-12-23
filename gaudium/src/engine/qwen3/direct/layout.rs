@@ -377,7 +377,7 @@ impl Layout {
     /// the products of both tiles would wait for the same HBM (36,448 prompt tokens read at
     /// 3,419 tok/s in pairs and 3,654 one by one).
     pub(super) fn paired(&self) -> bool {
-        self.tall() && self.fp8 && pair512()
+        self.tall() && self.half_attention() && self.fp8 && pair512()
     }
     /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
     pub(super) fn paged_groups(&self) -> u64 {
@@ -441,14 +441,15 @@ impl Layout {
 
     /// Whether the long attention of a prompt tile takes its keys, scores and probabilities in 16
     /// bits and its values in FP8 (`step::pages`' halved pipeline): with FP8 weights or FP8 K/V.
-    /// BF16 weights over BF16 K/V keep BF16 values and FP32 scores at every width.
+    /// BF16 weights over BF16 K/V keep BF16 values and FP32 scores at every width, and so do heads
+    /// of sizes that pipeline has no kernels for.
     pub(super) fn half_attention(&self) -> bool {
-        self.fp8 || self.kv8
+        (self.fp8 || self.kv8) && super::step::pages::halved(self.geom.heads())
     }
 
     /// Whether the load keeps an FP8 copy of BF16 values for that pipeline.
     pub(super) fn copies_values(&self) -> bool {
-        self.fp8 && !self.kv8
+        self.half_attention() && !self.kv8
     }
 
     /// Bytes of one row (every head's channels) of a target K or V cache.
@@ -516,7 +517,7 @@ impl Layout {
         // own cross-layer activations and the scratch of attention layers,
         // where both tiles meet in one program. Other layer pools differ.
         let fp8 = d.sizes.keys().any(|name| name.starts_with("#raw."));
-        if pair512() && fp8 {
+        if pair512() && fp8 && super::step::pages::halved(geom.heads()) {
             if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 512) {
                 let mut extra = Declare::default();
                 extra.inspect(512, g)?;
@@ -756,6 +757,9 @@ impl Local {
         }
         self.rows = t.into();
         Ok(self)
+    }
+    pub(super) fn fp8(self) -> bool {
+        self.fp8
     }
     pub(super) fn sites(self) -> usize {
         if self.fp8 || !self.all {
