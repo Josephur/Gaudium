@@ -116,25 +116,36 @@ pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, Stri
     Ok(out)
 }
 
-/// Nodes of one program of [`plain`].
-const PLAIN_NODES: usize = 256;
+/// Completions of one program of [`plain`]: a plain program is one completion window, whose group
+/// is 128 deep; every kernel launch and every matrix tile of it counts. An operation that alone
+/// has more is a program of its own.
+const PLAIN_COMPLETIONS: u32 = 96;
 
 /// The programs of `l` for a queue trace, which takes neither the windowed schedule nor its
-/// rewrites: at most [`PLAIN_NODES`] nodes each, cut before an operation that rewrites a buffer.
+/// rewrites: at most [`PLAIN_COMPLETIONS`] completions each, cut before an operation that rewrites a buffer.
 // TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order and no program has a
 // reuse list.
 pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
     let mut out: Vec<Program> = Vec::new();
+    let mut done = 0;
     for (i, op) in l.ops.iter().enumerate() {
-        let n = node_count(op, spans)?;
+        let (n, c) = match &op.work {
+            Work::Tpc(_) => (1, 1),
+            Work::Matrix(_) => {
+                let ops = operations(op, spans, &mut |_, _, _| unreachable!())?;
+                (ops.len(), ops.iter().map(lower::tiles).sum::<u32>())
+            }
+        };
         if let Some(p) = out.last_mut() {
             // A rewrite the ordered form refuses is a cut here, like one it admits.
             let fresh = reuse(l, spans, p.ops.start..i + 1).is_ok_and(|r| r.is_empty());
-            if p.nodes + n <= PLAIN_NODES && fresh {
+            if done + c <= PLAIN_COMPLETIONS && fresh {
+                done += c;
                 *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + n, reuse: Vec::new() };
                 continue;
             }
         }
+        done = c;
         out.push(Program { ops: i..i + 1, nodes: n, reuse: Vec::new() });
     }
     Ok(out)

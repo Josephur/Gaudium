@@ -550,12 +550,39 @@ impl Engine {
             for (i, p) in program::plain(&l, &spans)?.iter().enumerate() {
                 let labels = program::labels(&l, &spans, p)?;
                 let session = self.session.as_mut().expect("an open engine has a session");
-                let built = session.prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?));
-                let prog = built.map_err(|e| format!("profile {what} program {i}: {e}"))?;
-                let shot = direct_trace::capture(session, &prog).map_err(|e| format!("profile {what} program {i}: {e}"));
-                session.release(prog).map_err(s)?;
-                let (split, steps) = shot?;
+                let traced = session
+                    .prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?))
+                    .map_err(s)
+                    .and_then(|prog| {
+                        let shot = direct_trace::capture(session, &prog).map_err(s);
+                        session.release(prog).map_err(s)?;
+                        shot
+                    });
                 let text = out.entry(file).or_default();
+                let (split, steps) = match traced {
+                    Ok(v) => v,
+                    Err(why) => {
+                        // Too many dispatches for a trace: the program's own time, launch and
+                        // drain included.
+                        let prog = session
+                            .prepare_tiled_windows_reusing(&[], |b| {
+                                Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?)
+                            })
+                            .map_err(|e| format!("profile {what} program {i}: {why}; {e}"))?;
+                        let mut us = Vec::new();
+                        for _ in 0..5 {
+                            let t = Instant::now();
+                            direct_trace::run_marked(session, &[&prog], false, "ik2 profile").map_err(s)?;
+                            us.push(t.elapsed().as_secs_f64() * 1e6);
+                        }
+                        session.release(prog).map_err(s)?;
+                        us.sort_by(f64::total_cmp);
+                        let mut names = labels;
+                        names.dedup();
+                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], p.nodes, names.join(","));
+                        continue;
+                    }
+                };
                 *text += &format!("# {what} program {i}: {split}\n");
                 for d in steps {
                     let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
