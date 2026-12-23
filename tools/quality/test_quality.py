@@ -124,6 +124,24 @@ class QualityTests(unittest.TestCase):
         self.assertGreater(fp8["agreement"], 0.9)
         self.assertIn("| bf16 |", out)
 
+    def test_a_variant_can_run_its_own_build(self):
+        other = os.path.join(self.tmp, "gaudium-branch")
+        marker = os.path.join(self.tmp, "branch-ran")
+        with open(other, "w") as f:
+            f.write(FAKE.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nopen(%r, 'a').write('x')" % marker, 1))
+        os.chmod(other, os.stat(other).st_mode | stat.S_IEXEC)
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["variants"] = [{"name": "main", "args": []}, {"name": "branch", "args": [], "gaudium": other}]
+        path = os.path.join(self.tmp, "v.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_suite("--config", path)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(os.path.exists(marker))
+        rows = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
+        self.assertEqual([r["variant"] for r in rows], ["main", "branch"])
+        self.assertEqual(rows[1]["agreement"], 1.0)
+
     def test_bars_fail_a_variant(self):
         os.environ["FAKE_MISS"] = "1"
         rc, out = self.run_suite()

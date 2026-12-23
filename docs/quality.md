@@ -10,7 +10,9 @@ run, and this suite checks how far a precision's K=0 run moves from the BF16 one
 Every variant of `tools/quality/variants.json` (Qwen3.8-27B: `bf16`, the reference, and `fp8`;
 `--full` adds `bf16-kv8`, `bf16-kv8-auto`, `fp8-kv8`, `fp8-kv8-auto`, `bf16-k8v4`, `fp8-k8v4`, and
 the opt-in FP8 readout matrix on FP8 weights under both row-scale rules, `fp8-lm8` (`--lm-head fp8`)
-and `fp8-lm8-amax` (`--lm-head fp8-amax`)) runs the same inputs at K = 0, greedy, in three engine processes:
+and `fp8-lm8-amax` (`--lm-head fp8-amax`)) runs the same inputs at K = 0, greedy, in three engine processes.
+A variant's optional `"gaudium"` key names the binary it runs instead of `--gaudium`, so a config of its own
+(`--config`) can score two builds of the engine against each other with the same arguments:
 
 | Process | Input | Scores |
 |---|---|---|

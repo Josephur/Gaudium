@@ -77,7 +77,7 @@ pub(super) struct Client {
     pub(super) max_patches: u64,
     pending: Vec<PreparedImage>,
     pub(super) last: Option<VisionReport>,
-    /// The worker's prefix cache counters after its last request (`None`: it keeps nothing).
+    /// Prompt reuse counters after the last request.
     pub(super) prefix: Option<PrefixStats>,
     /// The prefix parking the parent planned and admitted: `(slots, rows per slot)`.
     park: (u64, u64),
@@ -323,13 +323,7 @@ fn recv_images(
     Ok(out)
 }
 
-#[cfg(test)]
-fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io::Result<()> {
-    send_report_with(w, r, vision, None)
-}
-
-/// A finished request's report, with the worker's prefix cache counters.
-fn send_report_with(w: &mut Link, r: &GenReport, vision: Option<VisionReport>, prefix: Option<PrefixStats>) -> io::Result<()> {
+fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>, prefix: Option<PrefixStats>) -> io::Result<()> {
     w.tag(DONE)?;
     w.ids(&r.generated_tokens)?;
     w.text(r.method.as_bytes())?;
@@ -630,7 +624,7 @@ impl Remote {
             w = self.link()?;
             w.observations()?;
             match result {
-                Ok(r) => send_report_with(&mut w, &r, engine.last_vision_report(), engine.prefix_stats())?,
+                Ok(r) => send_report(&mut w, &r, engine.last_vision_report(), engine.prefix_stats())?,
                 Err(reason) if engine.is_poisoned() => {
                     w.error(ERROR, &reason)?;
                     return Ok(());
@@ -1406,7 +1400,7 @@ mod tests {
             r.drafted = 22;
             r.launches = 2;
             r.draft_accepted = 3;
-            send_report(&mut w, &r, None).unwrap();
+            send_report(&mut w, &r, None, None).unwrap();
             assert_eq!(
                 &*events.lock().unwrap(),
                 &[(0, 0, 0), (1, 0, 0), (4, 7, 2), (6, 15, 1)]
@@ -1499,7 +1493,7 @@ mod tests {
                     launches: 1,
                     ..Default::default()
                 };
-                send_report(&mut w, &r, None)
+                send_report(&mut w, &r, None, None)
             });
             let mut client = seed_client();
             (client.kind, client.seed, client.widths) = (Kind::DFlash2, false, vec![1, 3, 7]);
@@ -1547,14 +1541,12 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let (mut w, mut r) = (Link::new(a).unwrap(), Link::new(b).unwrap());
             let sent = GenReport { generated_tokens: vec![5], prompt_tokens: 9, park, ..GenReport::default() };
-            // and the worker's prefix cache counters
-            let stats = park.map(|_| PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 3)));
-            send_report_with(&mut w, &sent, None, stats).unwrap();
+            let stats = park.map(|_| PrefixStats { slots: 2, requests: 3, hits: 1, reused_rows: 99_840, ..Default::default() });
+            send_report(&mut w, &sent, None, stats).unwrap();
             assert_eq!(r.code().unwrap(), DONE);
             let mut got = GenReport { generated_tokens: vec![5], prompt_tokens: 9, ..GenReport::default() };
             let (_, prefix) = recv_report(&mut r, &mut got, 0).unwrap();
-            assert_eq!(got.park, park);
-            assert_eq!(prefix, stats);
+            assert_eq!((got.park, prefix), (park, stats));
         }
     }
 
@@ -1726,6 +1718,7 @@ mod tests {
                             ..Default::default()
                         },
                         None,
+                        None,
                     );
                 }
             }
@@ -1738,7 +1731,7 @@ mod tests {
             };
             if sampled {
                 r.stopped_by_cancel = true;
-                return send_report(&mut w, &r, None);
+                return send_report(&mut w, &r, None, None);
             }
             if !hot {
                 if fault == Fault::Unsolicited {
@@ -1753,7 +1746,7 @@ mod tests {
                     r.generated_tokens.push(id);
                     r.launches += 1;
                 }
-                return send_report(&mut w, &r, None);
+                return send_report(&mut w, &r, None, None);
             }
             if fault == Fault::Refused {
                 // A parent without a usable head refuses at the drained
@@ -1790,7 +1783,7 @@ mod tests {
                 r.launches = 3;
                 r.drafted = 7 + k;
                 r.draft_accepted = 1;
-                return send_report(&mut w, &r, None);
+                return send_report(&mut w, &r, None, None);
             }
             // Two accepted proposals and a correction, then a full miss.
             for (step, ids) in [&[1, 1, 9][..], &[4][..]].into_iter().enumerate() {
@@ -1820,7 +1813,7 @@ mod tests {
                 r.drafted += 7;
                 r.draft_accepted += ids.len() as u64 - 1;
             }
-            send_report(&mut w, &r, None)
+            send_report(&mut w, &r, None, None)
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let ghost = crate::ghost::GhostTap::new(move |d| tx.send(d.width).unwrap());
@@ -2053,7 +2046,7 @@ mod tests {
                 draft_accepted: 2,
                 ..Default::default()
             };
-            send_report(&mut w, &report, None).unwrap();
+            send_report(&mut w, &report, None, None).unwrap();
         });
 
         let live = LiveReporter::in_memory("test", "0", "df");
@@ -2238,7 +2231,7 @@ mod tests {
             stopped_by_eos: done.last() == Some(&TOY_END),
             ..Default::default()
         };
-        send_report(&mut w, &report, None).unwrap();
+        send_report(&mut w, &report, None, None).unwrap();
     }
 
     /// [host picks] A DFlash2 request with a grammar and penalties keeps the drafter: the

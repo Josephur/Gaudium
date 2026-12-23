@@ -90,7 +90,10 @@ pub(super) fn begin_request_on(eng: &mut Qwen3Engine, lane: usize, prompt_ids: &
         return Ok(());
     }
     let fi = tapl::first_image(eng.vision.as_ref(), prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, ask, breaker)
+    let form = eng.rope.form;
+    let t = eng.insight.as_mut().expect("taps");
+    t.positions(lane, form);
+    t.begin_request(lane, prompt_ids, fi, tap, ask, breaker)
 }
 
 /// The single stream's request begins.

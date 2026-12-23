@@ -123,7 +123,7 @@ impl LaunchModel for SpecStepModel {
         if t > SPEC_MAX_ROWS {
             return None;
         }
-        let nch = (pos + t).div_ceil(KV_CHUNK).clamp(1, self.max_chunks);
+        let nch = chunks_for(pos + t, self.max_chunks);
         Some((u64::from(self.sampled) << 40) | (t << 16) | nch)
     }
 

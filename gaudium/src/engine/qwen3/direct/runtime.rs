@@ -190,6 +190,8 @@ pub(super) struct Runner<'a> {
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
+    /// What the rows of the rotary tables hold (the load writes every slot's own position).
+    rope_rows: crate::engine::rope::RopeRows,
     observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
     // The conversions of the retained FP8 values in this request.
@@ -252,6 +254,20 @@ fn draft_skip() -> bool {
     std::env::var("GAUDIUM_DIRECT_DRAFT_SKIP").map_or(true, |v| v.trim() != "0")
 }
 
+/// Bytes of one row of a rotary table (128 F32 lanes).
+const ROPE_ROW: u64 = 128 * 4;
+
+/// The rotary table rows a request's launches can read: its prompt (in whole 512-row tiles, as
+/// the padded last tile runs), its reply, the widest verify window past the last accepted row,
+/// and the drafts' lookahead (`rope::ROW_MARGIN`).
+// TODO(rusty-bends-overhaul): every row a launch of the request reads (prompt tiles, decode,
+// verify windows and lookahead) is below rope_need(prompt, max_new, widths).
+pub(super) fn rope_need(prompt: u64, max_new: u64, widths: &[u64]) -> u64 {
+    let wide = widths.iter().copied().max().unwrap_or(0) + 1;
+    let reply = prompt.saturating_add(max_new).saturating_add(wide).saturating_add(crate::engine::rope::ROW_MARGIN as u64);
+    reply.max(prompt.next_multiple_of(512))
+}
+
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -260,26 +276,47 @@ impl Runner<'_> {
         self.reports.as_ref().map(|_| Instant::now())
     }
 
-    fn install_images(
+    /// Makes rows `[0, need)` of the rotary tables hold this request's positions: its form
+    /// (`positions`) and its images' M-RoPE rows. Only the 4,096-row blocks that hold something
+    /// else are written (`rope::RopeRows`): a text request of the form the tables hold costs
+    /// nothing, leaving an image request restores the blocks from its first image up to the
+    /// rows the next request reads, and a change of form writes only the request's own rows.
+    /// Returns the rows written.
+    // TODO(rusty-bends-overhaul): no launch of a request reads a table row of another form or
+    // of another request's images: every row it reads is below `need`.
+    fn install_positions(
         &mut self,
         model: &super::ModelSpec,
-        vs: &crate::vision::VisionSpec,
+        rope: &crate::engine::rope::RopePlan,
+        positions: crate::engine::rope::Positions,
+        sections: Option<[u64; 3]>,
         images: Option<Images>,
-    ) -> Result<()> {
-        if self.images.is_none() && images.is_none() {
-            return Ok(());
-        }
-        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.context())?;
-        for (name, data) in [("rope_c", cos), ("rope_s", sin)] {
+        need: u64,
+    ) -> Result<u64> {
+        let limit = self.layout.context();
+        let field = |name: &str| -> Result<u64> {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
-            if f.bytes != data.len() as u64 || f.offset + f.bytes > self.layout.weight_bytes {
+            if f.bytes != limit * ROPE_ROW || f.offset + f.bytes > self.layout.weight_bytes {
                 return Err("invalid rotary table".into());
             }
-            self.lease.before_program()?;
-            self.s.upload_range(self.slab, f.offset, &data)?;
-        }
+            Ok(f.offset)
+        };
+        let (cos_at, sin_at) = (field("rope_c")?, field("rope_s")?);
+        let first = images.as_ref().and_then(|v| v.layout.first_image_slot());
+        let (s, slab, lease) = (&mut *self.s, self.slab, self.lease);
+        let rows = self.rope_rows.update(positions, first, need.min(limit) as usize, |r| {
+            let at = r.start as u64 * ROPE_ROW;
+            let (cos, sin) = image::positions(model, rope.rope(positions), sections, images.as_ref(), r, limit)
+                .map_err(|e| e.to_string())?;
+            for (table, data) in [(cos_at, cos), (sin_at, sin)] {
+                lease.before_program().map_err(|e| e.to_string())?;
+                let data = crate::engine::rope::row_bytes(&data);
+                s.upload_range(slab, table + at, &data).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })?;
         self.images = images;
-        Ok(())
+        Ok(rows)
     }
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
@@ -1511,6 +1548,7 @@ pub(super) fn run(
             clear,
             cache,
             images: None,
+            rope_rows: crate::engine::rope::RopeRows::loaded(layout.context()),
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
@@ -1561,17 +1599,20 @@ pub(super) fn run(
                     source
                 },
             );
-            let result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
             if let Some(cache) = runner.cache.as_mut() {
                 // a cancelled pass keeps its drained rows; any other end keeps nothing
                 cache.close(matches!(result, Ok(Event::Done(..))));
+                if let Ok(Event::Done(_, _, prefix)) = &mut result {
+                    *prefix = cache.stats();
+                }
             }
             if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
             live.end_request_with(match &result {
-                Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(_, _)) => "done",
+                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
+                Ok(Event::Done(..)) => "done",
                 _ => "error",
             });
             match result {
@@ -1671,7 +1712,7 @@ fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
     signals::term_requested() || flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
-    Event::Done(Box::new(report), vision)
+    Event::Done(Box::new(report), vision, None)
 }
 
 // TODO(rusty-bends-overhaul): only overlap a drained prefix with a
@@ -1760,6 +1801,7 @@ impl Runner<'_> {
             observer.begin(prompt);
             self.reports = Some(Default::default());
         }
+        let need = rope_need(prompt as u64, r.max_new as u64, &r.widths);
         if let Some(vs) = &load.vision {
             let images = if r.images.is_empty() {
                 None
@@ -1791,15 +1833,18 @@ impl Runner<'_> {
                 Some(im)
             };
             let before = Instant::now();
-            self.install_images(&load.model, vs, images)?;
+            let written = self.install_positions(&load.model, &load.rope, r.positions, Some(vs.mrope_section), images, need)?;
             if let Some(v) = vision.as_mut() {
-                v.rope_ms = before.elapsed().as_secs_f64() * 1000.0
+                v.rope_ms = before.elapsed().as_secs_f64() * 1000.0;
+                v.rope_rows = written;
             }
+        } else {
+            self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
         }
         let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
-            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed)?;
+            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed, r.positions)?;
             report.park = cache.park_last();
         }
         self.reset()?;
@@ -1818,7 +1863,7 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed, r.positions)?;
             report.prefix_common = found.common as u64;
             report.reused_tokens = found.rows as u64;
             if found.rows > 0 {
@@ -2597,5 +2642,24 @@ mod prompt_tests {
                 if n < 480 { Pair::Serial } else { Pair::Both }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rope_need_tests {
+    use super::rope_need;
+    use crate::engine::rope::ROW_MARGIN;
+
+    #[test]
+    fn a_request_needs_its_prompt_tiles_its_reply_and_its_widest_verify_window() {
+        let m = ROW_MARGIN as u64;
+        // a short prompt still runs a whole 512-row tile
+        assert_eq!(rope_need(10, 0, &[]), 512);
+        assert_eq!(rope_need(10, 100, &[8, 16]), 512.max(10 + 100 + 17 + m));
+        // past the tile, the reply, the widest window past its last row and the lookahead
+        assert_eq!(rope_need(1000, 4000, &[8, 16]), 1000 + 4000 + 17 + m);
+        assert_eq!(rope_need(1000, 4000, &[]), 1000 + 4000 + 1 + m);
+        // no reply limit wraps around
+        assert_eq!(rope_need(1000, u64::MAX, &[16]), u64::MAX);
     }
 }

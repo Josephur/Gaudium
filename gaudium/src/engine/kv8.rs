@@ -311,21 +311,23 @@ fn max_abs_f32_bytes(b: &[u8]) -> f32 {
 }
 
 /// The device bytes of layer `l`'s scale table (`L<l>_kv8`), from the layer's norm weights
-/// (`qn_w` / `kn_w`, as packed for the kernels) and its calibrated V maxima.
+/// (`qn_w` / `kn_w`, as packed for the kernels) and its calibrated V maxima. `gain`: what the
+/// positions multiply a rotated pair of q and k by (a plain rotation keeps its length: 1).
 pub fn table_bytes(
     spec: &ModelSpec,
     cal: &KvCalibration,
     l: usize,
     qn_w: &[u8],
     kn_w: &[u8],
+    gain: f32,
 ) -> Result<Vec<u8>, String> {
     let a = cal
         .layers
         .get(&l)
         .ok_or_else(|| format!("K/V scale table: no layer {l}"))?;
     let layer = Kv8Layer::new(
-        max_abs_f32_bytes(qn_w),
-        max_abs_f32_bytes(kn_w),
+        max_abs_f32_bytes(qn_w) * gain,
+        max_abs_f32_bytes(kn_w) * gain,
         &a.v,
         spec.head_dim,
     )
@@ -339,11 +341,12 @@ pub fn table_bytes_from_bounds(
     l: usize,
     qn_w: &[u8],
     kn_w: &[u8],
+    gain: f32,
     v_bounds: &[f32],
 ) -> Result<Vec<u8>, String> {
     let layer = Kv8Layer::new(
-        max_abs_f32_bytes(qn_w),
-        max_abs_f32_bytes(kn_w),
+        max_abs_f32_bytes(qn_w) * gain,
+        max_abs_f32_bytes(kn_w) * gain,
         v_bounds,
         spec.head_dim,
     )
@@ -357,10 +360,11 @@ pub fn table_bytes_qk_only(
     l: usize,
     qn_w: &[u8],
     kn_w: &[u8],
+    gain: f32,
 ) -> Result<Vec<u8>, String> {
     let layer = Kv8Layer::new_qk_only(
-        max_abs_f32_bytes(qn_w),
-        max_abs_f32_bytes(kn_w),
+        max_abs_f32_bytes(qn_w) * gain,
+        max_abs_f32_bytes(kn_w) * gain,
         spec.n_kv_heads,
         spec.head_dim,
     )
@@ -642,11 +646,11 @@ mod tests {
         let b = spec_27b(KvDtype::KvBf16);
         let form = TileForm::resolve(&PrefillOpts::default(), &f);
         assert_eq!(form.s16, 0);
-        // 256-row tiles only (the 512-row FP8 tile is wrong past one chunk on the card): today's
-        // measured width, pinned here (the law only bounds an FP8 tile by it)
-        assert_eq!(form.tile_candidates(&f), &[256]);
-        assert_eq!(KV8_TILE_MAX, 256);
-        for (asked, fp8, bf16) in [(512, 256, 512), (256, 256, 256), (128, 128, 128)] {
+        // the widths of a BF16 cache, widest first (512 rows measured on the card, issue #63),
+        // pinned here (the law only bounds an FP8 tile by it)
+        assert_eq!(form.tile_candidates(&f), &[512, 256]);
+        assert_eq!(KV8_TILE_MAX, 512);
+        for (asked, fp8, bf16) in [(512, 512, 512), (256, 256, 256), (128, 128, 128)] {
             assert_eq!(kv_tile_rows(asked, KvDtype::KvFp8, KV8_TILE_MAX), fp8);
             assert_eq!(kv_tile_rows(asked, KvDtype::KvBf16, KV8_TILE_MAX), bf16);
         }
@@ -821,7 +825,7 @@ mod tests {
         // Prefill tiles (plain and chunk-grouped fast-exp)
         let form = TileForm::resolve(&PrefillOpts::default(), &k4);
         assert_eq!(form.s16, 0);
-        assert_eq!(form.tile_candidates(&k4), &[256]);
+        assert_eq!(form.tile_candidates(&k4), &[512, 256]);
         assert!(form.extra_elfs(&k4).contains(&"GAUDIUM_ACOMB_PAIR_K8V4_ELF"));
         for tf in [TileForm::PLAIN, form] {
             let att = build_attn_tile_graph(&k4, 256, 262144, 64, &tf, &[], &[]);
@@ -874,7 +878,18 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        let tb = table_bytes_qk_only(&s, 3, &ones, &ones).unwrap();
+        let tb = table_bytes_qk_only(&s, 3, &ones, &ones, 1.0).unwrap();
+        // positions that lengthen q and k take room from the scales: the bound stays below the
+        // format's largest value (here the step to the next power of two)
+        let wide = table_bytes_qk_only(&s, 3, &ones, &ones, 1.1386).unwrap();
+        let first = |b: &[u8]| f32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+        let near: Vec<u8> = 1.9f32.to_le_bytes().repeat(ones.len() / 4);
+        let (a, b) = (
+            table_bytes_qk_only(&s, 3, &near, &near, 1.0).unwrap(),
+            table_bytes_qk_only(&s, 3, &near, &near, 1.1386).unwrap(),
+        );
+        assert_eq!(first(&wide), first(&tb));
+        assert_eq!(first(&b), first(&a) / 2.0);
         assert_eq!(tb.len(), (KV8_TABLE_LEN * 4) as usize);
         let vals: Vec<f32> = tb
             .chunks_exact(4)

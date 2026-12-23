@@ -432,7 +432,7 @@ pub(crate) fn start_with_grant(
 ) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
-        return direct_batch_worker::start_with_grant(BATCH, cfg, h6, grant, |cfg, lanes| {
+        return direct_batch_worker::start_with_grant(BATCH, cfg, h6, None, grant, |cfg, lanes| {
             let (report, total) = super::batch::plan_report_batch_mode(
                 lanes as u32, cfg.max_ctx as u32, spec.fp8_weights,
             )?;

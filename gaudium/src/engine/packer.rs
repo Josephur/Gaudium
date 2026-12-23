@@ -24,6 +24,9 @@ pub struct WeightPacker<'a> {
     /// [kv8] The K/V scale-table source of a compressed K/V load (`fp8` or `k8v4`): the layers'
     /// scale tables (`L<l>_kv8`) are built from it.
     pub kv8: Option<&'a crate::engine::qwen3::kv8::Kv8Tables>,
+    /// What the load's positions multiply the rotated channels of q and k by
+    /// (`rope::RopePlan::gain`): the scale tables leave that much more room.
+    pub rope_gain: f32,
 }
 
 impl<'a> WeightPacker<'a> {
@@ -34,6 +37,7 @@ impl<'a> WeightPacker<'a> {
             chunked_attn: true,
             ext: None,
             kv8: None,
+            rope_gain: 1.0,
         }
     }
 
@@ -281,7 +285,7 @@ impl<'a> WeightPacker<'a> {
                     match src {
                         crate::engine::qwen3::kv8::Kv8Tables::Calibrated { cal, .. } => {
                             return crate::engine::qwen3::kv8::table_bytes(
-                                m, cal, layer_idx, &qn, &kn,
+                                m, cal, layer_idx, &qn, &kn, self.rope_gain,
                             )
                             .map(Cow::Owned);
                         }
@@ -353,13 +357,13 @@ impl<'a> WeightPacker<'a> {
                                 ));
                             };
                             return crate::engine::qwen3::kv8::table_bytes_from_bounds(
-                                m, layer_idx, &qn, &kn, &v_bounds,
+                                m, layer_idx, &qn, &kn, self.rope_gain, &v_bounds,
                             )
                             .map(Cow::Owned);
                         }
                         crate::engine::qwen3::kv8::Kv8Tables::QkOnly => {
                             return crate::engine::qwen3::kv8::table_bytes_qk_only(
-                                m, layer_idx, &qn, &kn,
+                                m, layer_idx, &qn, &kn, self.rope_gain,
                             )
                             .map(Cow::Owned);
                         }
@@ -545,68 +549,17 @@ impl<'a> WeightPacker<'a> {
         }
     }
 
-    /// Builds `{128, lmax}` F32 `rope_c` and `rope_s` tables matching `attn_prep_gaudi2.c`.
+    /// Builds `{128, lmax}` F32 `rope_c` and `rope_s` tables matching `attn_prep_gaudi2.c`, with
+    /// the checkpoint's own positions (`engine/rope.rs`).
     pub fn build_rope_tables(&self, lmax: usize) -> (Vec<u8>, Vec<u8>) {
-        let theta = self.spec.rope_theta;
-        let rot = self.spec.rotary_dim as usize;
-        let np = rot / 4;
-
-        let mut c = vec![1.0f32; 128 * lmax];
-        let mut s = vec![0.0f32; 128 * lmax];
-
-        // The frequencies depend on the lane only: computed once, not per position.
-        let freq: Vec<(f64, f64)> = (0..np)
-            .map(|j| {
-                (
-                    theta.powf(-2.0 * (2 * j) as f64 / rot as f64),
-                    theta.powf(-2.0 * (2 * j + 1) as f64 / rot as f64),
-                )
-            })
-            .collect();
-        // Rows are independent: a long context's table is filled by several threads.
-        let fill = |pos0: usize, c: &mut [f32], s: &mut [f32]| {
-            for (k, (c, s)) in c.chunks_mut(128).zip(s.chunks_mut(128)).enumerate() {
-                let p = (pos0 + k) as f64;
-                for (j, &(fe, fo)) in freq.iter().enumerate() {
-                    let ce = (p * fe).cos() as f32;
-                    let se = (p * fe).sin() as f32;
-                    let co = (p * fo).cos() as f32;
-                    let so = (p * fo).sin() as f32;
-
-                    c[j] = ce;
-                    c[np + j] = ce;
-                    s[j] = -se;
-                    s[np + j] = se;
-
-                    c[64 + j] = co;
-                    c[64 + np + j] = co;
-                    s[64 + j] = -so;
-                    s[64 + np + j] = so;
-                }
-            }
-        };
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16);
-        let rows_per = lmax.div_ceil(threads).max(1024);
-        if lmax <= rows_per {
-            fill(0, &mut c, &mut s);
-        } else {
-            std::thread::scope(|scope| {
-                for (i, (c, s)) in c
-                    .chunks_mut(rows_per * 128)
-                    .zip(s.chunks_mut(rows_per * 128))
-                    .enumerate()
-                {
-                    let fill = &fill;
-                    scope.spawn(move || fill(i * rows_per, c, s));
-                }
-            });
-        }
-
-        (f32_slice_to_bytes(&c), f32_slice_to_bytes(&s))
+        rope_tables(&self.spec.own_rope(), lmax)
     }
+}
+
+/// The `{128, lmax}` F32 cos and sin tables of every slot at its own number.
+pub fn rope_tables(rope: &crate::engine::rope::Rope, lmax: usize) -> (Vec<u8>, Vec<u8>) {
+    let (c, s) = rope.rows(0, lmax, |_| 0, |slot, _| slot as i64);
+    (f32_slice_to_bytes(&c), f32_slice_to_bytes(&s))
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
