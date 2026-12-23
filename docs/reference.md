@@ -2020,6 +2020,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_VIT_MODEL` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | A checkpoint directory with a Qwen-VL vision tower: the encoder on the card must match the one on the host. Needs the card, the kernels directory and `GAUDIUM_H6`. |
 | `GAUDIUM_VIT_IMAGE` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | The PPM image that check encodes. |
 | `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->
