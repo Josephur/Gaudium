@@ -210,8 +210,39 @@ impl ActScale {
     }
 }
 
+/// The line of a calibration table that says how its texts were framed. Readers that do not know
+/// it skip it.
+const TEXTS: &str = "# texts: ";
+
+/// The mark of a table measured on requests a server took.
+pub const LIVE_REQUESTS: &str = "live requests";
+
+/// What the table says about its texts.
+pub fn texts_of(table: &str) -> Option<&str> {
+    table.lines().find_map(|l| l.strip_prefix(TEXTS)).map(str::trim)
+}
+
+/// The line that says how a table's texts were framed, without its line end.
+pub fn texts_line(framing: &str) -> String {
+    format!("{TEXTS}{framing}")
+}
+
+/// Says once per table that it does not state how its texts were framed. Such a table may come
+/// from texts without the begin token and the turn markers, which carry a model's largest
+/// activations, so its scales can clip on them. It is used all the same.
+pub fn note_unmarked_table(path: &Path, table: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if texts_of(table).is_none() && SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned()) {
+        eprintln!(
+            "[calibration] {}: the table does not say how its texts were framed; if they had no begin token or turn markers, its scales can clip on them (calibrate again to be sure)",
+            path.display()
+        );
+    }
+}
+
 pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
     let text = fs::read_to_string(path)?;
+    note_unmarked_table(path, &text);
     let mut map = BTreeMap::new();
     for line in text.lines() {
         let mut it = line.split_whitespace();
@@ -229,8 +260,9 @@ pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
     Ok(map)
 }
 
-pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>) -> io::Result<()> {
-    let mut out = String::new();
+/// Writes a table; `framing` says how the texts it was measured on were framed.
+pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>, framing: &str) -> io::Result<()> {
+    let mut out = texts_line(framing) + "\n";
     for (site, a) in scales {
         out.push_str(&format!("{site} {} {} {}\n", a.k, a.amax, a.rms));
     }
@@ -308,6 +340,28 @@ pub fn cache_map_fp8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_says_how_its_texts_were_framed() {
+        let path = std::env::temp_dir().join(format!("gaudium-act-framing-{}.txt", std::process::id()));
+        let table = BTreeMap::from([("L0_h".to_string(), ActScale { k: -4, amax: 1312.0, rms: 19.5 })]);
+        store_act_scales(&path, &table, "chat template + token ids").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(texts_of(&text), Some("chat template + token ids"));
+        assert_eq!(load_act_scales(&path).unwrap(), table);
+        // a table from before the mark loads the same
+        fs::write(&path, text.lines().skip(1).collect::<Vec<_>>().join("\n")).unwrap();
+        assert_eq!(texts_of(&fs::read_to_string(&path).unwrap()), None);
+        assert_eq!(load_act_scales(&path).unwrap(), table);
+        // the K/V table carries the same line among its notes
+        let mut kv = crate::core::kv_cache::KvCalibration::default();
+        kv.observe(0, &[1.0], &[2.0]);
+        kv.note_texts("begin token");
+        let text = kv.to_text();
+        assert_eq!(texts_of(&text), Some("begin token"));
+        assert_eq!(crate::core::kv_cache::KvCalibration::parse(&text).unwrap().layers, kv.layers);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn gaudi2_e4m3_encoding_and_decoding_matches_hardware_spec() {

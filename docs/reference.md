@@ -1961,11 +1961,13 @@ Generate options:
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax)
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
-FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):
+FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
+and a `# texts:` line that says how the prompts were framed):
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
@@ -1979,7 +1981,8 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
