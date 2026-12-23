@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_image::{image_ids, image_runs, ImageLimits},
         direct_prefix::Snapshots,
         direct_vit::{DirectVit, Tower},
         fp8_graph::{ActCalibrator, WeightPrecision},
@@ -28,7 +29,7 @@ use crate::{
         lm_head::LmHeadPrecision,
         qwen3::{
             park_tier::ParkPlan,
-            prefix_cache::{pixel_digest, ImageId, PrefixStats},
+            prefix_cache::PrefixStats,
             samp_rt::dev_params, spec::SpecMethod, ForkRecord,
         },
         qwen4::direct::device::Lease,
@@ -199,12 +200,35 @@ pub(crate) fn plan_report_for(
     Ok((report, req + prefix + parked + tap_bytes + vit_bytes + SESSION_BYTES))
 }
 
+/// `cfg` with the prompt positions a one-lane load of it keeps (`direct_prefix::fit_kept`): they
+/// give way to the context. The process that admits the load decides it once; the worker is told
+/// the count and keeps it.
+pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
+    kept_beside(cfg, profile, || crate::engine::direct_hbm::limit().ok())
+}
+
+/// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
+fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Option<u64>) -> Reply<EngineConfig> {
+    if cfg.park_told.is_some() || prompt::slots(cfg) == 0 {
+        return Ok(cfg.clone());
+    }
+    let (mode, _) = mode_of(cfg)?;
+    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    let drafter = drafter_of(cfg, mode, fp8);
+    let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
+    let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
+    let prefix_slots = crate::engine::direct_prefix::fit_kept("Muse Glimmer Direct", prompt::slots(cfg), usable, |n| {
+        Ok(plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx)?.1)
+    })?;
+    Ok(EngineConfig { prefix_slots, ..cfg.clone() })
+}
+
 /// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
 /// worker plans what its parent told it (`cfg.park_told`). The process that plans the HBM
 /// decides: as many slots as the size asked holds and as fit beside the rest of the plan in the
 /// card's HBM (the figure the start checks the plan against; what is asked when no card is
-/// visible). It refuses the load, with the numbers, when not even one slot fits, and parks nothing,
-/// with a log line, when the load keeps no position to park.
+/// visible). It parks nothing, with a log line, when not even one slot fits or the load keeps no
+/// position to park.
 pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
     let ask = cfg.park;
     let slots = prompt::slots(cfg);
@@ -228,12 +252,8 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => crate::media::probe::probe_hw_media()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&b| b > 0),
+        None => crate::engine::direct_hbm::limit().ok(),
     };
-    // asked and not even one slot fits: the load is refused with the numbers, not served
-    // without the parking it was asked for
     prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable)
         .map_err(|e| format!("Muse Glimmer prefix park: {e}"))
 }
@@ -384,58 +404,6 @@ pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionS
         super::super::vision::vision_spec(spec)
     } else {
         None
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ImageLimits {
-    patches: u64,
-    pub tokens: usize,
-}
-
-impl ImageLimits {
-    pub fn new(cfg: &EngineConfig, vision: Option<&VisionSpec>) -> Self {
-        let patches = cfg.vision_max_patches;
-        let merge = vision.map_or(1, |v| v.merge.max(1));
-        let tokens = match cfg.vision_max_tokens {
-            0 => patches / merge / merge,
-            n => n,
-        };
-        Self {
-            patches,
-            tokens: tokens.min(cfg.max_ctx).min(u64::from(MAX_CTX)) as usize,
-        }
-    }
-
-    // TODO(rusty-bends-overhaul): bound each patch grid and the sum of all
-    // merged rows before reading the corresponding pixel payload.
-    pub fn size(
-        &self,
-        vs: Option<&VisionSpec>,
-        image: &PreparedImage,
-        left: &mut usize,
-    ) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind::InvalidData};
-        let vs =
-            vs.ok_or_else(|| Error::new(InvalidData, "Muse Glimmer Direct vision disabled"))?;
-        let count = crate::vision::preprocess::checked_direct_image(vs, image, left)?;
-        if image.n_patches() as u64 > self.patches || count > (1 << 28) {
-            return Err(Error::new(
-                InvalidData,
-                "Muse Glimmer image exceeds patch budget",
-            ));
-        }
-        Ok(count)
-    }
-
-    pub fn validate(&self, vs: Option<&VisionSpec>, images: &[PreparedImage]) -> Reply<()> {
-        let mut left = self.tokens;
-        for img in images {
-            if self.size(vs, img, &mut left).map_err(|e| e.to_string())? != img.pixels.len() {
-                return Err("incomplete Muse Glimmer image".into());
-            }
-        }
-        Ok(())
     }
 }
 
@@ -615,46 +583,9 @@ fn encode_request_images(
         .muse_glimmer
         .as_ref()
         .ok_or_else(|| Fail::Host("Muse Glimmer spec missing".into()))?;
-    let pads = [mg.image_token_id as u32, mg.video_token_id as u32];
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < prompt.len() {
-        if pads.contains(&prompt[i]) {
-            let start = i;
-            while i < prompt.len() && pads.contains(&prompt[i]) {
-                i += 1;
-            }
-            runs.push((start, i - start));
-        } else {
-            i += 1;
-        }
-    }
-    if runs.len() != images.len() {
-        return Err(Fail::Host(format!(
-            "prompt holds {} image/video placeholder runs for {} tower inputs",
-            runs.len(),
-            images.len()
-        )));
-    }
-    for (img, &(_, len)) in images.iter().zip(&runs) {
-        if img.n_tokens() != len {
-            return Err(Fail::Host(format!(
-                "image placeholder run of {len} tokens does not match its {} encoded tokens",
-                img.n_tokens()
-            )));
-        }
-    }
-    out.images = images
-        .iter()
-        .zip(&runs)
-        .map(|(img, &(start, len))| ImageId {
-            start: start as u64,
-            len: len as u64,
-            rows: img.grid_h as u64,
-            cols: img.grid_w as u64,
-            pixels: pixel_digest(&img.pixels, (img.grid_h, img.grid_w)),
-        })
-        .collect();
+    let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+    let runs = image_runs(&ids, |t| t == mg.image_token_id || t == mg.video_token_id, &images).map_err(Fail::Host)?;
+    out.images = image_ids(&images, &runs);
     let t0 = Instant::now();
     let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
     eprintln!(
@@ -1279,6 +1210,7 @@ pub fn serving_bytes() -> u64 {
 /// taps add their kept planes and the readers' workspace. `profile`:
 /// whether the owner is given a staged NIC profile.
 pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    let cfg = &kept_config(cfg, profile)?;
     let (mode, _) = mode_of(cfg)?;
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     if cfg.lanes > 1 {
@@ -1356,6 +1288,7 @@ pub(super) fn load_owner(
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
     }
+    let cfg = &kept_config(cfg, nic.is_some())?;
     // Refuse a tap this load cannot run before a thread or the card is taken.
     tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
@@ -1413,7 +1346,7 @@ pub(super) fn load_owner(
         model: spec,
         mode,
         drafter,
-        limits: ImageLimits::new(cfg, vision_spec.as_ref()),
+        limits: ImageLimits::new("Muse Glimmer", cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         ledger,
@@ -1760,12 +1693,11 @@ mod tests {
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
         let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
         assert_eq!(fewer.unwrap().map(|p| p.slots), Some(1));
-        // Not even one slot: refused with the numbers, not rounded to nothing.
+        // Not even one slot, in the size asked or beside the rest of the plan: the load goes on
+        // without parking.
         let small = crate::prefix_park::Config { bytes: slot / 2, ..ask };
-        let e = prompt::park(&l, 4, None, Some(&small), 0, None).unwrap_err().to_string();
-        assert!(e.contains("--prefix-park-gb") && e.contains("100000") && e.contains("114688"), "{e}");
-        let e = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot / 2)).unwrap_err().to_string();
-        assert!(e.contains("fits beside the rest of the plan"), "{e}");
+        assert!(prompt::park(&l, 4, None, Some(&small), 0, None).unwrap().is_none());
+        assert!(prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot / 2)).unwrap().is_none());
         // The HBM plan names the arena and counts it in the total.
         let (off, total_off) = plan_report_for(Drafter::Absent, false, None, None, 4, None, ctx).unwrap();
         let (on, total_on) = plan_report_for(Drafter::Absent, false, None, None, 4, Some(&plan), ctx).unwrap();
@@ -1807,7 +1739,7 @@ mod tests {
         let mut c = cfg(1, None);
         c.max_ctx = 10;
         c.vision_max_patches = vs.merge * vs.merge;
-        let one = ImageLimits::new(&c, Some(&vs));
+        let one = ImageLimits::new("Muse Glimmer", &c, Some(&vs));
         assert_eq!(one.tokens, 1);
         assert!(one.validate(Some(&vs), &[image.clone()]).is_err());
         image.pixels.resize(image.n_patches() * image.row_len, 0);
@@ -1817,7 +1749,7 @@ mod tests {
             .validate(Some(&vs), &[image.clone(), image.clone()])
             .is_err());
         c.vision_max_tokens = 2;
-        let two = ImageLimits::new(&c, Some(&vs));
+        let two = ImageLimits::new("Muse Glimmer", &c, Some(&vs));
         assert!(two
             .validate(Some(&vs), &[image.clone(), image.clone()])
             .is_ok());
@@ -1941,6 +1873,33 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
+    }
+
+    // A context the card can hold loads whatever prompt reuse was asked for beside it.
+    #[test]
+    fn kept_positions_and_parking_give_way_to_the_context() {
+        let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
+        c.max_ctx = u64::from(MAX_CTX);
+        c.prefix_slots = 8;
+        let plan = |n| plan_report_for(Drafter::Bf16, false, None, None, n, None, MAX_CTX).unwrap().1;
+        let kept = |c: &EngineConfig, card| kept_beside(c, false, || card).unwrap().prefix_slots;
+        for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(3), 3), (plan(1) - 1, 0), (plan(0), 0)] {
+            assert_eq!(kept(&c, Some(card)), n, "{card}");
+        }
+        assert_eq!(kept(&c, None), 8, "an unknown card");
+        // the full context leaves the measured card room for every position a table can hold, and
+        // parking takes no more than what is left
+        c.prefix_slots = crate::engine::direct_prefix::MAX_SLOTS;
+        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384, copy: Default::default() });
+        assert_eq!(kept_config(&c, false).unwrap().prefix_slots, c.prefix_slots);
+        let card = crate::engine::direct_hbm::limit().unwrap();
+        let parked = park_for(&c, false).unwrap().unwrap().bytes();
+        let all = serving_bytes_for(&c, false).unwrap();
+        assert_eq!(all, plan(c.prefix_slots) + parked);
+        assert!(all <= card && parked < 64 << 30, "{all} of {card}");
+        // a worker keeps what it was told
+        c.park_told = Some((0, 0));
+        assert_eq!(kept(&c, Some(0)), c.prefix_slots);
     }
 
     // The drafter follows the target's format unless one was asked for, and

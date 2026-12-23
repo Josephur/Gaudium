@@ -123,7 +123,7 @@ Physical engine utilization and HBM transaction counters were unavailable.
 ## Optional 128-row prompt steps
 
 Use `--q4-direct-batch --lanes 1 --q4-prompt-128` and the matching
-`direct_rows_group128_gaudi2.o` object. This is a greedy BF16 target
+`direct_rows_group_wide_gaudi2.o` object. This is a greedy BF16 target
 path for Qwen4-35B-A3B. It runs 128 consecutive real positions, commits
 the FP32 GDN and convolution state at the exact final position, then
 uses eight-row and single-row replay steps for the tail. It never adds
@@ -305,9 +305,9 @@ were zero. The check uses a short input in a larger allocation.
 ### Block recurrence
 
 The 128-row and 256-row numbers above were taken with the row form of the
-DeltaNet recurrence, which is still the default.
-`GAUDIUM_Q4_DIRECT_BLOCK_GDN=1` selects `gdn_f32b_gaudi2.o` for a load. It
-reads and writes the state once per four rows and spreads the 32 heads over
+DeltaNet recurrence. The default is now the block form, `gdn_f32b_gaudi2.o`,
+and `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` goes back to the row form for a load. The
+block form reads and writes the state once per four rows and spreads the 32 heads over
 64 half-head points. On the TPC simulator the busiest core needs 435,000
 cycles for 256 rows instead of 878,000, about 0.24 ms instead of 0.49 ms
 per layer at 1.8 GHz. `sim_check direct_gdn_block` compares the two forms,

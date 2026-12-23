@@ -85,6 +85,24 @@ pub(super) struct Carve {
 fn tap_bytes(t: u64) -> u64 {
     2048 * t * 2
 }
+/// The rows from `row` on of a wider prompt step's residual taps, read by the drafter of a
+/// narrower width (everything else it reads is the narrower width's own).
+#[derive(Clone, Copy)]
+pub(super) struct Slice<'a> {
+    pub bindings: &'a RowsBindings<'a>,
+    pub row: u64,
+}
+impl Slice<'_> {
+    // TODO(rusty-bends-overhaul): the slice is `t` whole rows inside the wide step's tap.
+    fn rows(self, name: &str, t: u64) -> Result<Span> {
+        let tap = self.bindings.tensor(name, false)?;
+        if tap != self.bindings.tensor(name, true)? {
+            return Err(format!("unexpected parity {name}").into());
+        }
+        let row = 4 * tap_bytes(1);
+        Ok(tap.subspan(self.row * row, t * row)?)
+    }
+}
 struct Connected<'a> {
     b: draft::Bindings<'a>,
     taps: Work,
@@ -100,6 +118,7 @@ fn exact(s: Span, n: u64) -> Result<Span> {
 fn connect<'a>(
     plan: &'a DraftPlan,
     verify: &RowsBindings<'_>,
+    wide: Option<Slice<'_>>,
     mem: Carve,
 ) -> Result<Connected<'a>> {
     let t = plan.geometry.rows;
@@ -113,7 +132,12 @@ fn connect<'a>(
     };
     let mut args = vec![];
     for l in LAYERS_OF_INTEREST {
-        let src = exact(get(&format!("L{l}_R_out"))?, 4 * tap_bytes(t))?;
+        let name = format!("L{l}_R_out");
+        let src = match wide {
+            None => get(&name)?,
+            Some(w) => w.rows(&name, t)?,
+        };
+        let src = exact(src, 4 * tap_bytes(t))?;
         if [mem.slab, mem.whole, mem.taps]
             .iter()
             .any(|m| m.overlaps(src))
@@ -288,6 +312,7 @@ impl Images {
         &mut self,
         p: &DraftPlan,
         v: &RowsPlan,
+        wide: Option<(&RowsPlan, u64)>,
         mode: Mode,
         pins: &Path,
     ) -> Result<()> {
@@ -298,16 +323,17 @@ impl Images {
             return Err("DFlash2 and target have different row or context geometry".into());
         }
         let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
-        let target = v.bind(
-            a.persistent(v.layout.bytes(), CACHE_LINE)?,
-            a.persistent(v.scratch_bytes, CACHE_LINE)?,
-        )?;
+        let model = a.persistent(v.layout.bytes(), CACHE_LINE)?;
+        let scratch = a.persistent(v.scratch_bytes.max(wide.map_or(0, |(w, _)| w.scratch_bytes)), CACHE_LINE)?;
+        let target = v.bind(model, scratch)?;
+        let wide = wide.map(|(w, row)| w.bind(model, scratch).map(|b| (b, row))).transpose()?;
+        let slice = wide.as_ref().map(|(bindings, row)| Slice { bindings, row: *row });
         let mem = Carve {
             slab: a.persistent(p.storage.bytes(), CACHE_LINE)?,
             whole: a.persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)?,
             taps: a.persistent(5 * tap_bytes(v.rows), CACHE_LINE)?,
         };
-        let step = Step::lower(p, connect(p, &target, mem)?, mode)?;
+        let step = Step::lower(p, connect(p, &target, slice, mem)?, mode)?;
         step.prove(self, pins)?;
         Ok(())
     }
@@ -323,10 +349,11 @@ pub(super) fn prepare(
     handles: &mut Handles,
     p: &DraftPlan,
     verify: &RowsBindings<'_>,
+    wide: Option<Slice<'_>>,
     mem: Carve,
     mode: Mode,
 ) -> Result<ProgramSet> {
-    let step = Step::lower(p, connect(p, verify, mem)?, mode)?;
+    let step = Step::lower(p, connect(p, verify, wide, mem)?, mode)?;
     let stock = step.stock;
     for (op, _) in &step.ops {
         if let Work::Kernel(p, _, _) = op {
@@ -373,7 +400,7 @@ pub(super) fn buffers(
     v: &RowsBindings<'_>,
     mem: Carve,
 ) -> Result<BTreeMap<String, Span>> {
-    let b = connect(p, v, mem)?.b;
+    let b = connect(p, v, None, mem)?.b;
     let mut out = BTreeMap::new();
     for n in p
         .inputs
@@ -406,8 +433,8 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
         cfg.plan_context(lmax, 64, true);
         let target = RowsPlan::build_ctx_capped(&spec, rows, lmax, widest)?;
         let plan = DraftPlan::build(&spec, &cfg, Geometry { rows, lmax })?;
-        images.audit(&plan, &target, Mode::Context, &dir)?;
-        images.audit(&plan, &target, Mode::Full, &dir)?;
+        images.audit(&plan, &target, None, Mode::Context, &dir)?;
+        images.audit(&plan, &target, None, Mode::Full, &dir)?;
     }
     Ok(())
 }

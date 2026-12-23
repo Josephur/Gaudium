@@ -1,0 +1,753 @@
+//! The operations of Gemma 4 passes, as Direct programs.
+//!
+//! A decode step runs a group of whole layers per program: the sliding layers up to a global
+//! layer, and that layer. Each layer of a step has buffers of its own, so a step program writes
+//! no byte twice, and the step taps find every layer's rows after it. A step's programs exist once per width of a
+//! ladder of chunk counts ([`widths`]): the pass runs those of the narrowest width that holds its
+//! positions, and the softmax masks the keys past them. A prompt tile runs one program per unit
+//! ([`Unit`]: a sliding layer, or a global layer's front or tail) over buffers its layers share;
+//! programs of a few chunks each and one merge per chunk count run between a global layer's two
+//! units. Two tiles run as pairs: one program holds a unit of the first tile and the unit before
+//! it of the second, interleaved so that the kernels of one run beside the matrix work of the
+//! other ([`Prog::beside`]).
+//!
+//! The end of a sublayer (its norm and the residual) and the norm of the next one's input are one
+//! kernel, so a layer finds its normed input in `Acts::h` and leaves the next layer's there.
+//!
+//! [`Prog`] records what each operation reads and writes; the shared [`predecessors`] orders it
+//! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
+//! engine's dependency inference adds no edges for a rewrite).
+use super::kernels::{rows, Bind, Front, Kernels, Query, Sight};
+use super::plan::{Acts, Decoder, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
+use crate::engine::direct_dense::{bf16_nk, f32_rows};
+use crate::engine::direct_list::merge_pair_by;
+use crate::engine::direct_order::{predecessors, Access};
+use g2cf_exec::{
+    arena::Span,
+    packets::dag::{Dag, Node, Operation},
+    tpc::Element::Bf16,
+};
+use g2cf_mme_desc::BLayout;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// The leading `bytes` of `s`.
+fn lead(s: Span, bytes: u64) -> Result<Span> {
+    Ok(s.subspan(0, bytes)?)
+}
+
+/// Bytes `[at, at + bytes)` of `s`.
+fn part(s: Span, at: u64, bytes: u64) -> Result<Span> {
+    Ok(s.subspan(at, bytes)?)
+}
+
+/// The operations of one program in issue order, with the edges each needs.
+#[derive(Default)]
+pub(crate) struct Prog {
+    ops: Vec<Operation>,
+    /// The bytes each operation reads and writes.
+    bytes: Vec<Access>,
+    marks: Vec<(usize, String)>,
+    /// Estimated duration of each operation in tenths of a microsecond.
+    time: Vec<u32>,
+    /// The first operation of the second of two tiles that share the program.
+    second: Option<usize>,
+}
+
+/// Estimated duration of an operation, in tenths of a microsecond, from the bytes it touches. The
+/// estimates only rank the ways to interleave two tiles; every order computes the same.
+fn estimate(op: &Operation, reads: &[Span], writes: &[Span]) -> u32 {
+    let bytes = |v: &[Span]| v.iter().map(|s| s.bytes() as f64).sum::<f64>();
+    let t = match op {
+        Operation::Tpc(_) => (bytes(reads) + bytes(writes)) / TPC_BYTES,
+        // C[n][m] = A[n][k] B[k][m] takes n k m products, the root of the three element counts'
+        // product. An f32 result has half the elements per byte.
+        _ => {
+            let wide = if matches!(op, Operation::Gemm(_)) { 8.0 } else { 16.0 };
+            (reads.iter().chain(writes).map(|s| s.bytes() as f64).product::<f64>() / wide).sqrt() / MME_PRODUCTS
+        }
+    };
+    (t as u32).max(1)
+}
+
+/// What the kernels and the matrix engines get through in a tenth of a microsecond.
+const TPC_BYTES: f64 = 1.0e5;
+const MME_PRODUCTS: f64 = 1.8e7;
+
+impl Prog {
+    /// Names the operations from here on in a refused program's error.
+    pub(crate) fn mark(&mut self, what: impl Into<String>) {
+        self.marks.push((self.ops.len(), what.into()));
+    }
+
+    pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
+        let ranges = |v: &[Span]| v.iter().map(|s| s.address()..s.address() + s.bytes()).collect();
+        self.time.push(estimate(&op, reads, writes));
+        self.bytes.push(Access { reads: ranges(reads), writes: ranges(writes) });
+        self.ops.push(op);
+    }
+
+    /// One matrix product that takes several operations.
+    fn extend(&mut self, ops: Vec<Operation>, reads: &[Span], writes: &[Span]) {
+        let (at, parts) = (self.ops.len(), ops.len().max(1) as u32);
+        for op in ops {
+            self.push(op, reads, writes);
+        }
+        for t in &mut self.time[at..] {
+            *t = (*t / parts).max(1);
+        }
+    }
+
+    /// The operations from here on belong to a second tile: it shares no byte that either writes
+    /// with the first, and the two are interleaved to keep both engines busy.
+    pub(crate) fn beside(&mut self) {
+        self.second = Some(self.ops.len());
+    }
+
+    /// Each operation's name for a timing report: the mark it falls under and its kind.
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let mark = self.marks.iter().rev().find(|(at, _)| *at <= i).map_or("", |(_, m)| m.as_str());
+                let kind = match op {
+                    Operation::Gemm(_) => "gemm",
+                    Operation::Fp32(_) => "fp32 gemm",
+                    Operation::DenseF32(_) => "dense f32",
+                    Operation::Reduction(_) => "reduction",
+                    Operation::Tpc(_) => "kernel",
+                    Operation::Edma(_) => "edma",
+                    Operation::CompactMme(_) => "compact mme",
+                };
+                format!("{mark}: {kind}")
+            })
+            .collect()
+    }
+
+    /// The program's nodes with the matrix engine's inferred edges added. `reuse` lists every
+    /// span the program writes more than once.
+    pub(crate) fn finish(self, b: Bind<'_, '_>, reuse: &[Span], what: &str) -> Result<Vec<Node>> {
+        use crate::engine::direct_trace::{edges_by, skip, thin};
+        let infer = |n: Vec<Node>| match b {
+            Bind::Card(b) => b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()),
+            Bind::Host(data) => Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()),
+        };
+        let Self { ops, bytes, marks, mut time, second } = self;
+        let after = predecessors(&bytes, &[]).map_err(|e| format!("{what}: {e}"))?;
+        let mut nodes: Vec<Node> = ops.into_iter().zip(after).map(|(op, after)| Node { op, after }).collect();
+        let Some(at) = second else {
+            return Ok(thin(edges_by(infer, nodes, &marks, what)?, skip()?));
+        };
+        let mut later = nodes.split_off(at);
+        for n in &mut later {
+            for a in &mut n.after {
+                *a = a.checked_sub(at).ok_or_else(|| format!("{what}: the second tile waits for the first"))?;
+            }
+        }
+        let late = time.split_off(at);
+        let (early_marks, late_marks): (Vec<_>, Vec<_>) = marks.into_iter().partition(|m| m.0 < at);
+        let late_marks: Vec<_> = late_marks.into_iter().map(|(i, m)| (i - at, m)).collect();
+        let streams = [(edges_by(infer, nodes, &early_marks, what)?, time), (edges_by(infer, later, &late_marks, what)?, late)];
+        let score = |_: &Operation, t: u32| t;
+        let nodes = merge_pair_by(infer, streams, Some(&score)).map_err(|e| format!("{what}: {e}"))?;
+        Ok(thin(nodes, skip()?))
+    }
+}
+
+/// Where a pass's operations read and write.
+pub(crate) struct Emit<'a> {
+    pub(crate) k: &'a Kernels<'a>,
+    pub(crate) l: &'a Layout,
+    /// The decoder whose layers the pass runs: the target's or the drafter's.
+    pub(crate) m: &'a Decoder,
+    pub(crate) sight: Sight,
+}
+
+impl<'a> Emit<'a> {
+    /// The target's passes.
+    pub(crate) fn new(k: &'a Kernels<'a>, l: &'a Layout) -> Self {
+        Self { k, l, m: &l.dec, sight: Sight::Causal }
+    }
+
+    /// The drafter's passes.
+    fn drafter(&self, dr: &'a Drafter) -> Self {
+        Self { k: self.k, l: self.l, m: &dr.dec, sight: Sight::Below }
+    }
+
+    fn hp(&self) -> u32 {
+        self.m.hp
+    }
+
+    fn hid(&self) -> u32 {
+        self.m.d.hid as u32
+    }
+
+    /// `n` rows of a hidden-width buffer.
+    fn hidden(&self, s: Span, n: u32) -> Result<Span> {
+        lead(s, u64::from(n) * u64::from(self.hp()) * 2)
+    }
+
+    /// The spans a program may write more than once: the residual stream, a tile's normed layer
+    /// input (the first layer's program writes its own and the next one's), the token ids, and the
+    /// score and weight buffers that consecutive chunks take in turn.
+    pub(crate) fn reuse(&self) -> Vec<Span> {
+        let mut v = Vec::new();
+        for a in &self.l.tile {
+            v.extend(a.flow.x);
+            v.extend([a.h, a.flow.ids]);
+        }
+        v.extend(self.l.glob.scores);
+        v.extend(self.l.glob.probs);
+        v
+    }
+
+    /// `c = a W^T` over `n` rows: `a [n][w.k]`, `c [n][w.n]`.
+    fn project(&self, p: &mut Prog, _b: Bind<'_, '_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
+        let a = lead(a, u64::from(n) * u64::from(w.k) * 2)?;
+        let c = lead(c, u64::from(n) * u64::from(w.n) * 2)?;
+        let g = bf16_nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
+        p.push(Operation::Gemm(g), &[a, w.span], &[c]);
+        Ok(())
+    }
+
+    /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
+    pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        self.gather_rows(p, b, a, n)?;
+        self.first_norm(p, b, layer, a, n)
+    }
+
+    /// `a.x[0] = embed[id] * sqrt(hid)`.
+    pub(crate) fn gather_rows(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
+        p.mark("embed");
+        let l = self.l;
+        let ids = lead(a.flow.ids, u64::from(n) * 4)?;
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
+        let op = self.k.embed(b, l.embed.span, ids, emb, self.hp(), l.embed.n, n)?;
+        p.push(op, &[l.embed.span, ids], &[emb]);
+        let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
+        p.push(op, &[emb, l.embed_scale], &[x0]);
+        Ok(())
+    }
+
+    /// `layer`'s norm of the pass input.
+    fn first_norm(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark("first norm");
+        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.hidden(a.h, n)?);
+        let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp())?;
+        p.push(op, &[x0, w], &[h]);
+        Ok(())
+    }
+
+    /// Projections and the attention front end of `layer` over the `n` normed rows of `a.h`: the
+    /// query block, and the layer's keys and values written into its ring or cache.
+    pub(crate) fn pre(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark(format!("layer {layer} front"));
+        let (l, d) = (self.m, &self.m.d);
+        let w = &l.layers[layer];
+        let glob = d.is_global(layer);
+        let (nkv, dh) = d.heads(glob);
+        let (nkv, dh, nh) = (nkv as u32, dh as u32, d.nh as u32);
+        let gq = nh / nkv;
+        if d.ple > 0 {
+            return Err("Gemma 4 Direct: per-layer inputs come with the E sizes".into());
+        }
+        let qb_bytes = u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * 2;
+        let qb = lead(if glob { a.gqb } else { a.ring.qb }, qb_bytes)?;
+        let qrows = lead(a.q, u64::from(n) * u64::from(w.q.n) * 2)?;
+        let cur = lead(a.flow.cursor, 4)?;
+        let rope = if glob { l.rope_g } else { l.rope_s };
+        let rv = if glob { d.g_pairs } else { d.s_pairs }.div_ceil(128) as u32;
+        let q = rows(qrows, Bf16, nh * dh, n, w.q.n)?;
+        if d.is_shared(layer) {
+            self.project(p, b, a.h, w.q, a.q, n)?;
+            let f = Query { q, qn: w.qn, rope, cursor: a.flow.cursor, qb, dh, nkv, rv, positions: l.ctx };
+            let op = self.k.query(b, &f, n, self.sight)?;
+            p.push(op, &[qrows, w.qn, rope.0, rope.1, cur], &[qb]);
+            return Ok(());
+        }
+        let (Some(wk), Some(kn), Some(kv)) = (w.k, w.kn, l.kv[layer]) else {
+            return Err(format!("layer {layer} has no keys of its own").into());
+        };
+        self.project(p, b, a.h, w.q, a.q, n)?;
+        self.project(p, b, a.h, wk, a.k, n)?;
+        if let Some(wv) = w.v {
+            self.project(p, b, a.h, wv, a.v, n)?;
+        }
+        let krows = lead(a.k, u64::from(n) * u64::from(wk.n) * 2)?;
+        let vrows = w.v.map(|wv| lead(a.v, u64::from(n) * u64::from(wv.n) * 2)).transpose()?;
+        let f = Front {
+            q,
+            k: rows(krows, Bf16, nkv * dh, n, wk.n)?,
+            v: match (w.v, vrows) {
+                (Some(wv), Some(vr)) => Some(rows(vr, Bf16, nkv * dh, n, wv.n)?),
+                _ => None,
+            },
+            qn: w.qn,
+            kn,
+            rope,
+            cursor: a.flow.cursor,
+            qb,
+            kc: kv.k,
+            vc: kv.v,
+            dh,
+            nkv,
+            cap: if glob { CHUNK } else { d.ring as u32 },
+            batches: if glob { nkv * l.chunks() } else { nkv },
+            ring: !glob,
+            rv,
+            positions: l.ctx,
+        };
+        let mut reads = vec![qrows, krows, w.qn, kn, rope.0, rope.1, cur];
+        reads.extend(vrows);
+        let op = self.k.front(b, &f, n, 0)?;
+        p.push(op, &reads, &[qb, kv.k, kv.v]);
+        Ok(())
+    }
+
+    /// The attention core of a sliding layer over its ring, into `a.core`.
+    pub(crate) fn ring(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark(format!("layer {layer} ring"));
+        let d = &self.m.d;
+        let kv = self.m.seen[layer];
+        let (nkv, dh) = d.heads(false);
+        let (nkv, dh) = (nkv as u32, dh as u32);
+        let gq = d.nh as u32 / nkv;
+        let (r, ring) = (gq * n, d.ring as u32);
+        let (rq, rk, rs) = (u64::from(r) * u64::from(dh), u64::from(ring) * u64::from(dh), u64::from(r) * u64::from(ring));
+        let rg = a.ring;
+        for g in 0..u64::from(nkv) {
+            let (q, k, s) = (part(rg.qb, g * rq * 2, rq * 2)?, part(kv.k, g * rk * 2, rk * 2)?, part(rg.scores, g * rs * 4, rs * 4)?);
+            p.extend(f32_rows(r, dh, ring, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
+        }
+        let all = |s: Span, el: u64| lead(s, rs * u64::from(nkv) * el);
+        let (sc, pr) = (all(rg.scores, 4)?, all(rg.probs, 2)?);
+        let st = lead(rg.stats, u64::from(r) * u64::from(nkv) * 512)?;
+        let cur = lead(a.flow.cursor, 4)?;
+        // A step's row is text: only a prompt tile holds image rows.
+        let ext = a.flow.ext.filter(|_| n == TILE).map(|e| lead(e, u64::from(n) * 4)).transpose()?;
+        let op = self.k.soft_ring(b, [sc, cur, pr, st], ext, ring, r, nkv, n, d.window as u32, self.sight)?;
+        let mut reads = vec![sc, cur];
+        reads.extend(ext);
+        p.push(op, &reads, &[pr, st]);
+        for g in 0..u64::from(nkv) {
+            let (pg, v, o) = (part(rg.probs, g * rs * 2, rs * 2)?, part(kv.v, g * rk * 2, rk * 2)?, part(rg.part, g * rq * 4, rq * 4)?);
+            p.extend(f32_rows(r, ring, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
+        }
+        let (pt, core) = (lead(rg.part, rq * u64::from(nkv) * 4)?, lead(a.core, rq * u64::from(nkv) * 2)?);
+        let op = self.k.core(b, pt, st, core, dh, gq, n, nkv, 1)?;
+        p.push(op, &[pt, st], &[core]);
+        Ok(())
+    }
+
+    /// `nch` chunks of a global layer's attention from chunk `first`: scores, weights, and each
+    /// chunk's partial output and statistics. The scores and weights use the leading batches of
+    /// buffer pair `slot`.
+    // TODO(rusty-bends-overhaul): chunk c of the cache meets score, weight, partial and statistics
+    // batches of its own; partials and statistics are indexed by the chunk, not by the program.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
+        self.score(p, layer, a.gqb, n, first, nch, 0)?;
+        self.weigh(p, b, a, n, first, nch, 0)?;
+        self.gather(p, layer, n, first, nch, 0)
+    }
+
+    /// A tile's chunks `first..first + count` of a global layer, one after the other: the matrix
+    /// engine scores a chunk in one buffer pair while the kernels weigh the chunk before it in the
+    /// other.
+    // TODO(rusty-bends-overhaul): chunk i uses pair i % 2, and is scored only after chunk i - 2's
+    // weights are gathered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chunk_run(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, count: u32) -> Result<()> {
+        let slot = |c: u32| ((c - first) % 2) as usize;
+        for c in first..first + count {
+            if c == first {
+                self.score(p, layer, a.gqb, n, c, 1, slot(c))?;
+            }
+            self.weigh(p, b, a, n, c, 1, slot(c))?;
+            if c + 1 < first + count {
+                self.score(p, layer, a.gqb, n, c + 1, 1, slot(c + 1))?;
+            }
+            self.gather(p, layer, n, c, 1, slot(c))?;
+        }
+        Ok(())
+    }
+
+    /// Bytes of one kv head's query rows (bf16), chunk keys (bf16) and scores (elements), the kv
+    /// heads and the query rows per head of an `n`-row pass over a global layer.
+    fn chunk_shape(&self, n: u32) -> ([u64; 3], [u32; 3]) {
+        let d = &self.m.d;
+        let (nkv, dh) = d.heads(true);
+        let (nkv, dh) = (nkv as u32, dh as u32);
+        let r = d.nh as u32 / nkv * n;
+        let (r64, dh64, c) = (u64::from(r), u64::from(dh), u64::from(CHUNK));
+        ([r64 * dh64 * 2, c * dh64 * 2, r64 * c], [nkv, dh, r])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score(&self, p: &mut Prog, layer: usize, qb: Span, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("layer {layer} chunks {first}..{} scores", first + nch));
+        let kv = self.m.seen[layer];
+        let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
+        let gl = self.m.glob;
+        let at = u64::from(first * nkv);
+        for i in 0..u64::from(nkv * nch) {
+            let g = i % u64::from(nkv);
+            let (q, k, s) = (part(qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
+            p.extend(f32_rows(r, dh, CHUNK, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("chunks {first}..{} weights", first + nch));
+        let ([_, _, rs], [nkv, _, r]) = self.chunk_shape(n);
+        let gl = self.m.glob;
+        let batches = u64::from(nkv * nch);
+        let (sc, pr) = (lead(gl.scores[slot], rs * batches * 4)?, lead(gl.probs[slot], rs * batches * 2)?);
+        let st = part(gl.stats, u64::from(first * nkv) * u64::from(r) * 512, batches * u64::from(r) * 512)?;
+        let cur = lead(a.flow.cursor, 4)?;
+        let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, nkv, n, first * CHUNK, nch, self.sight)?;
+        p.push(op, &[sc, cur], &[pr, st]);
+        Ok(())
+    }
+
+    fn gather(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("layer {layer} chunks {first}..{} values", first + nch));
+        let kv = self.m.seen[layer];
+        let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
+        let gl = self.m.glob;
+        let at = u64::from(first * nkv);
+        for i in 0..u64::from(nkv * nch) {
+            let (pg, v, o) = (part(gl.probs[slot], i * rs * 2, rs * 2)?, part(kv.v, (at + i) * rk, rk)?, part(gl.part, (at + i) * rq * 2, rq * 2)?);
+            p.extend(f32_rows(r, CHUNK, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
+        }
+        Ok(())
+    }
+
+    /// The merge of the first `nch` chunks of a global layer's attention into `a.core`.
+    pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, nch: u32) -> Result<()> {
+        p.mark(format!("merge {nch}"));
+        let d = &self.m.d;
+        let (nkv, dh) = d.heads(true);
+        let (nkv, dh) = (nkv as u32, dh as u32);
+        let gq = d.nh as u32 / nkv;
+        let rows = u64::from(gq * n) * u64::from(nkv);
+        let gl = self.m.glob;
+        let pt = lead(gl.part, rows * u64::from(dh) * u64::from(nch) * 4)?;
+        let st = lead(gl.stats, rows * u64::from(nch) * 512)?;
+        let core = lead(a.core, rows * u64::from(dh) * 2)?;
+        let op = self.k.core(b, pt, st, core, dh, gq, n, nkv, nch)?;
+        p.push(op, &[pt, st], &[core]);
+        Ok(())
+    }
+
+    /// One unit of a prompt tile on the buffers `a`. The first unit embeds the tile's ids, unless
+    /// `placed`: then the pass input is in `a.x[0]`, image rows among it.
+    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts, placed: bool) -> Result<()> {
+        let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
+        if layer == 0 && !matches!(u, Unit::Tail { .. }) {
+            if placed {
+                self.first_norm(p, b, 0, a, TILE)?;
+            } else {
+                self.embed(p, b, 0, a, TILE)?;
+            }
+        }
+        match u {
+            Unit::Sliding { .. } => {
+                self.pre(p, b, layer, a, TILE)?;
+                self.ring(p, b, layer, a, TILE)?;
+                self.post(p, b, layer, a, a.h, TILE)
+            }
+            Unit::Front { .. } => {
+                self.pre(p, b, layer, a, TILE)?;
+                self.chunk_run(p, b, layer, a, TILE, 0, 1)
+            }
+            Unit::Tail { .. } => self.post(p, b, layer, a, a.h, TILE),
+        }
+    }
+
+    /// The rest of `layer` after its attention core (`a.core`): output projection and its
+    /// residual, the MLP, its residual and the layer scalar into `a.x[1]`, and the next layer's
+    /// input norm into `next` (after the last layer the final norm).
+    pub(crate) fn post(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, next: Span, n: u32) -> Result<()> {
+        p.mark(format!("layer {layer} post"));
+        let (l, d) = (self.m, &self.m.d);
+        let w = &l.layers[layer];
+        let (nkv, dh) = d.heads(d.is_global(layer));
+        let gq = d.nh / nkv;
+        if u64::from(w.o.k) != gq * nkv * dh || w.down.k != w.gate.n || w.up.n != w.gate.n {
+            return Err(format!("layer {layer}: padded widths do not chain (o {}x{}, gate {}, down {})", w.o.n, w.o.k, w.gate.n, w.down.k).into());
+        }
+        let shape = [self.hid(), n, self.hp()];
+        self.project(p, b, a.core, w.o, a.o, n)?;
+        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
+        let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape)?;
+        p.push(op, &[o, w.w_pa, x0, w.w_post], &[x1, h2]);
+        self.project(p, b, a.h2, w.gate, a.gate, n)?;
+        self.project(p, b, a.h2, w.up, a.up, n)?;
+        let f = w.gate.n;
+        let fb = u64::from(n) * u64::from(f) * 2;
+        let (g, u, m) = (lead(a.gate, fb)?, lead(a.up, fb)?, lead(a.m, fb)?);
+        let op = self.k.gelu(b, g, u, m, f, n)?;
+        p.push(op, &[g, u], &[m]);
+        self.project(p, b, a.m, w.down, a.mo, n)?;
+        let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
+        let (mo, y, out) = (self.hidden(a.mo, n)?, self.hidden(next, n)?, self.hidden(a.x[1], n)?);
+        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape)?;
+        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[out, y]);
+        Ok(())
+    }
+
+    /// The dense product of the image embedder, `sum = x dense^T` in f32.
+    pub(crate) fn soft_dense(&self, p: &mut Prog, e: &Embedder) -> Result<()> {
+        p.mark("image dense");
+        p.extend(f32_rows(e.size.rows(), e.dense.k, e.dense.n, BLayout::Nk, [e.x, e.dense.span, e.sum])?, &[e.x, e.dense.span], &[e.sum]);
+        Ok(())
+    }
+
+    /// The projection of the image embedder's normed rows to the decoder's width.
+    pub(crate) fn soft_project(&self, p: &mut Prog, b: Bind<'_, '_>, e: &Embedder) -> Result<()> {
+        p.mark("image projection");
+        self.project(p, b, e.n, e.proj, e.out, e.size.rows())
+    }
+
+    /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's
+    /// input.
+    pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {
+        p.mark("select");
+        let l = self.l;
+        let (h, sel, fin) = (self.hidden(a.h, TILE)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
+        let op = self.k.embed(b, h, sel, fin, self.hp(), TILE, 1)?;
+        p.push(op, &[h, sel], &[fin]);
+        Ok(())
+    }
+
+    /// The readout of the first `n` normed rows of `fin`: tied projection, soft cap, the mask of
+    /// the tokens the model must not emit, and each row's greedy token into `ids`.
+    pub(crate) fn readout(&self, p: &mut Prog, b: Bind<'_, '_>, n: u32, ids: Span) -> Result<()> {
+        p.mark("readout");
+        let l = self.l;
+        let vocab = l.embed.n;
+        self.project(p, b, l.fin, l.embed, l.logits, n)?;
+        let bytes = u64::from(n) * u64::from(vocab) * 2;
+        let (lg, cp) = (lead(l.logits, bytes)?, lead(l.capped, bytes)?);
+        // the mask comes before the pick: the card's choice and every row the host reads agree
+        let op = self.k.softcap(b, lg, cp, vocab, n, l.d.softcap, &l.suppress)?;
+        p.push(op, &[lg], &[cp]);
+        let ids = lead(ids, u64::from(n) * 4)?;
+        let op = self.k.argmax(b, cp, ids, vocab, n)?;
+        p.push(op, &[cp], &[ids]);
+        Ok(())
+    }
+
+    /// The pass input of a step that verifies the drafts: the scaled embeddings of the `n` tokens
+    /// in the drafter's token lines, and the first layer's norm of them.
+    pub(crate) fn embed_drafted(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, n: u32) -> Result<()> {
+        p.mark("embed drafts");
+        let l = self.l;
+        let a = &l.step[0];
+        let row = u64::from(self.hp()) * 2;
+        for i in 0..n {
+            let (id, out) = (lead(dr.token(i)?, 4)?, part(a.flow.emb, u64::from(i) * row, row)?);
+            let op = self.k.embed(b, l.embed.span, id, out, self.hp(), l.embed.n, 1)?;
+            p.push(op, &[l.embed.span, id], &[out]);
+        }
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
+        let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
+        p.push(op, &[emb, l.embed_scale], &[x0]);
+        self.first_norm(p, b, 0, a, n)
+    }
+
+    /// The token half of a drafter pass's input: the scaled embedding of token line `i`.
+    fn draft_token(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32) -> Result<()> {
+        let (l, hp) = (self.l, self.hp());
+        let (id, out) = (lead(dr.token(i)?, 4)?, dr.input(i)?[0]);
+        // Pass 0 makes two inputs: each token has its own row of the gathered embeddings.
+        let emb = part(dr.acts[0].flow.emb, u64::from(i) * out.bytes(), out.bytes())?;
+        let op = self.k.embed(b, l.embed.span, id, emb, hp, l.embed.n, 1)?;
+        p.push(op, &[l.embed.span, id], &[emb]);
+        let op = self.k.chscale(b, emb, l.embed_scale, out, hp, 1)?;
+        p.push(op, &[emb, l.embed_scale], &[out]);
+        Ok(())
+    }
+
+    /// Pass `i` of the drafter over the first `nch` chunks of the target's cache: from input row
+    /// `i` to the draft in token line `i + 1` and input row `i + 1`. Pass 0 makes its own input,
+    /// from token line 0 and the verified row the host selects.
+    // TODO(rusty-bends-overhaul): pass i reads input row i, which one program wrote whole, and
+    // writes token line i + 1 and input row i + 1; it writes no byte of the target's caches.
+    pub(crate) fn draft(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, nch: u32) -> Result<()> {
+        p.mark(format!("draft {i} input"));
+        let (l, n) = (self.l, STEP_ROWS);
+        let first = &dr.acts[0];
+        let [tok, state] = dr.input(i)?;
+        if i == 0 {
+            let (rows, sel) = (self.hidden(l.fin, l.rows)?, lead(dr.sel, 4)?);
+            let op = self.k.embed(b, rows, sel, state, self.hp(), l.rows, 1)?;
+            p.push(op, &[rows, sel], &[state]);
+            self.draft_token(p, b, dr, 0)?;
+        }
+        let both = part(dr.cat, u64::from(i) * 2 * tok.bytes(), 2 * tok.bytes())?;
+        self.project(p, b, both, dr.pre, first.x[0], n)?;
+        let e = self.drafter(dr);
+        let d = &e.m.d;
+        e.first_norm(p, b, 0, first, n)?;
+        for (layer, a) in dr.acts.iter().enumerate() {
+            e.pre(p, b, layer, a, n)?;
+            if d.is_global(layer) {
+                e.chunks(p, b, layer, a, n, 0, nch)?;
+                e.merge(p, b, a, n, nch)?;
+            } else {
+                e.ring(p, b, layer, a, n)?;
+            }
+            e.post(p, b, layer, a, dr.acts.get(layer + 1).map_or(dr.y, |x| x.h), n)?;
+        }
+        p.mark(format!("draft {i} readout"));
+        let vocab = dr.table.n;
+        self.project(p, b, dr.y, dr.table, l.logits, n)?;
+        let (lg, id) = (lead(l.logits, u64::from(vocab) * 2)?, lead(dr.token(i + 1)?, 4)?);
+        let op = self.k.argmax(b, lg, id, vocab, n)?;
+        p.push(op, &[lg], &[id]);
+        if i + 1 < dr.k {
+            self.draft_token(p, b, dr, i + 1)?;
+            self.project(p, b, dr.y, dr.post, dr.input(i + 1)?[1], n)?;
+        }
+        Ok(())
+    }
+}
+
+/// The layers of each of a step's programs, in order: a run of sliding layers and the global
+/// layer after them. The programs of one step share the global buffers one layer at a time.
+// TODO(rusty-bends-overhaul): the groups cover every layer exactly once, in order, and none holds
+// two global layers.
+pub(crate) fn groups(d: &crate::engine::gemma4::G4Dims) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for l in 0..d.n_layers {
+        if d.is_global(l) || l + 1 == d.n_layers {
+            out.push(start..l + 1);
+            start = l + 1;
+        }
+    }
+    out
+}
+
+/// The chunks one prompt program covers after a global layer's first.
+pub(crate) const RUN: u32 = 4;
+
+/// A prompt tile's programs, in order. Between a global layer's front, which ends with chunk 0 of
+/// its cache, and its tail run the programs of its other chunks and their merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unit {
+    /// A sliding layer.
+    Sliding { layer: usize },
+    /// The `global`-th global layer.
+    Front { layer: usize, global: usize },
+    Tail { layer: usize },
+}
+
+// TODO(rusty-bends-overhaul): with the second tile one unit behind the first, a layer's keys and
+// values of the first tile are written before the second tile's rows read them, and the global
+// buffers are never held by both.
+pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
+    let mut global = 0;
+    let mut out = Vec::new();
+    for layer in 0..d.n_layers {
+        if d.is_global(layer) {
+            out.extend([Unit::Front { layer, global }, Unit::Tail { layer }]);
+            global += 1;
+        } else {
+            out.push(Unit::Sliding { layer });
+        }
+    }
+    out
+}
+
+/// The blocks that cover chunks `1..nch`, in order: each block's index and how many of its chunks.
+// TODO(rusty-bends-overhaul): block i covers chunks 1 + RUN i .. 1 + RUN i + len, and the blocks
+// cover 1..nch once each.
+pub(crate) fn chunk_blocks(nch: u32) -> impl Iterator<Item = (usize, usize)> {
+    (1..nch).step_by(RUN as usize).enumerate().map(move |(i, first)| (i, RUN.min(nch - first) as usize))
+}
+
+/// The chunk counts a step has programs for, ascending to `chunks`: every count up to 8, then
+/// four per doubling, so a pass reads at most a quarter more keys than its chunks hold.
+// TODO(rusty-bends-overhaul): widths(c) ascends strictly from 1 to c.
+pub(crate) fn widths(chunks: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut w = 1;
+    while w < chunks {
+        out.push(w);
+        w += if w < 8 { 1 } else { 1 << (w.ilog2() - 2) };
+    }
+    out.push(chunks);
+    out
+}
+
+/// The narrowest of `widths` that holds position `pos`.
+// TODO(rusty-bends-overhaul): the width at the returned index covers pos + 1 positions.
+pub(crate) fn width_for(widths: &[u32], pos: u32) -> Option<usize> {
+    let need = pos / CHUNK + 1;
+    let i = widths.partition_point(|&w| w < need);
+    (i < widths.len()).then_some(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::gemma4::tests::{b12, b31};
+
+    #[test]
+    fn groups_cover_every_layer_once_in_order_with_one_global_layer_at_most() {
+        for spec in [b12(), b31()] {
+            let d = super::super::plan::dims(&spec).unwrap();
+            let g = groups(&d);
+            assert_eq!(g.iter().cloned().flatten().collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
+            assert!(g.iter().all(|r| r.clone().filter(|&l| d.is_global(l)).count() <= 1));
+        }
+    }
+
+    #[test]
+    fn two_tiles_one_unit_apart_never_share_the_global_buffers_and_read_written_keys() {
+        for spec in [b12(), b31()] {
+            let d = super::super::plan::dims(&spec).unwrap();
+            let u = units(&d);
+            let layer = |u: Unit| match u {
+                Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer } => layer,
+            };
+            assert_eq!(u.iter().filter(|x| !matches!(x, Unit::Tail { .. })).map(|&x| layer(x)).collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
+            for w in u.windows(2) {
+                // The first tile runs w[1] beside the second tile's w[0]: never two fronts, and
+                // the first tile wrote the keys of w[0]'s layer in an earlier program.
+                assert!(!matches!((w[0], w[1]), (Unit::Front { .. }, Unit::Front { .. })));
+                assert!(layer(w[0]) < layer(w[1]) || matches!((w[0], w[1]), (Unit::Front { .. }, Unit::Tail { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_blocks_cover_every_chunk_after_the_first_once() {
+        for nch in 1..=64u32 {
+            let got: Vec<u32> = chunk_blocks(nch).flat_map(|(i, len)| (0..len as u32).map(move |c| 1 + RUN * i as u32 + c)).collect();
+            assert_eq!(got, (1..nch).collect::<Vec<_>>(), "{nch}");
+        }
+    }
+
+    #[test]
+    fn widths_ascend_to_the_load_and_hold_every_position_closely() {
+        for chunks in 1..=64u32 {
+            let w = widths(chunks);
+            assert_eq!((w[0], w.last().copied()), (1, Some(chunks)), "{chunks}");
+            assert!(w.windows(2).all(|x| x[0] < x[1]), "{w:?}");
+            for need in 1..=chunks {
+                for pos in [(need - 1) * CHUNK, need * CHUNK - 1] {
+                    let got = w[width_for(&w, pos).unwrap()];
+                    assert!(got >= need && got * 4 <= need * 5, "{need} chunks run {got} of {w:?}");
+                }
+            }
+            assert_eq!(width_for(&w, chunks * CHUNK), None);
+        }
+    }
+}

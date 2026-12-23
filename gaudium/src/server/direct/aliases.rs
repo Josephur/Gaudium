@@ -49,6 +49,12 @@ pub(in crate::server) enum Route {
         profile: Option<PathBuf>,
         bytes: u64,
     },
+    /// One Gemma 4 lane, with the taps' staged NIC profile.
+    Gemma4 {
+        h6: PathBuf,
+        profile: Option<PathBuf>,
+        bytes: u64,
+    },
 }
 
 impl Route {
@@ -59,7 +65,7 @@ impl Route {
     /// The device memory this owner allocates, refused when the card has less.
     fn fits(&self, id: &str, capacity: Option<u64>) -> Result<u64, String> {
         let bytes = match self {
-            Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } => *bytes,
+            Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } => *bytes,
         };
         if let Some(cap) = capacity.filter(|&n| n < bytes) {
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -110,6 +116,9 @@ impl Route {
     ) -> Result<Box<dyn GenEngine>, String> {
         if self.batch_only() {
             validate_batch(cfg)?;
+        }
+        if !matches!(self, Self::DSpine { .. }) {
+            crate::engine::option_support::check_direct(cfg, "this Direct engine")?;
         }
         match self {
             Self::DSpine {
@@ -199,6 +208,19 @@ impl Route {
                     Err("Direct Muse Glimmer requires Linux x86-64".into())
                 }
             }
+            Self::Gemma4 { h6, profile, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    crate::engine::gemma4::direct::worker::start_with_grant(
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                    )
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    let _ = (h6, profile, grant);
+                    Err("Direct Gemma 4 requires Linux x86-64".into())
+                }
+            }
         }
     }
 }
@@ -207,7 +229,7 @@ impl Route {
 // or a family. A repeated or unknown selector cannot change a Wave owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
-    select_families(models, &[], requested, &[])
+    select_families(models, &[], requested, &[], &[])
 }
 
 fn select_families<'a>(
@@ -215,6 +237,7 @@ fn select_families<'a>(
     q3: &[String],
     q4: &[String],
     mg: &[String],
+    g4: &[String],
 ) -> Result<(), String> {
     let mut available = BTreeSet::new();
     for id in models {
@@ -223,7 +246,7 @@ fn select_families<'a>(
         }
     }
     let mut seen = BTreeSet::new();
-    for (flag, ids) in [("--q3-direct-model", q3), ("--q4-direct-model", q4), ("--mg-direct-model", mg)] {
+    for (flag, ids) in [("--q3-direct-model", q3), ("--q4-direct-model", q4), ("--mg-direct-model", mg), ("--g4-direct-model", g4)] {
         for id in ids {
             if !available.contains(id.as_str()) || !seen.insert(id) {
                 return Err(format!("unknown or repeated {flag} '{id}'"));
@@ -302,6 +325,7 @@ pub fn run_alias_server(
         None,
         Some(DirectAliases { ids, h6, profile }),
         None,
+        None,
         reader,
         schedule,
     )
@@ -359,8 +383,8 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
 /// The Direct options this server started with. A changed context is checked against them the
 /// way a start checks it ([`admit`]).
 struct Selection {
-    /// Qwen3.8, Qwen4 and Muse Glimmer: the aliases, the H6 file and the NIC profile.
-    families: [Option<(Vec<String>, PathBuf, Option<PathBuf>)>; 3],
+    /// Qwen3.8, Qwen4, Muse Glimmer and Gemma 4: the aliases, the H6 file and the NIC profile.
+    families: [Option<(Vec<String>, PathBuf, Option<PathBuf>)>; 4],
     reader: Option<String>,
     schedule: Option<String>,
 }
@@ -379,7 +403,7 @@ pub(in crate::server) fn family_of(id: &str) -> Option<crate::model_spec::ModelF
 // TODO(rusty-bends-overhaul): an admitted context passes the same checks at the next start.
 pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<(), String>> {
     let sel = SELECTION.get()?;
-    let one = [0, 1, 2].map(|f| {
+    let one = [0, 1, 2, 3].map(|f| {
         let (ids, h6, profile) = sel.families[f].as_ref()?;
         let i = ids.iter().position(|own| own == id)?;
         Some(DirectAliases { ids: &ids[i..=i], h6: h6.clone(), profile: profile.clone() })
@@ -394,7 +418,7 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Some((|| {
-        prepare(cfg, [one[0].as_ref(), one[1].as_ref(), one[2].as_ref()])?;
+        prepare(cfg, [one[0].as_ref(), one[1].as_ref(), one[2].as_ref(), one[3].as_ref()])?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
         let routes = routes_of(cfg, one, reader.filter(|_| q4), schedule.filter(|_| q4), false)?;
@@ -402,7 +426,7 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     })())
 }
 
-fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]) -> Result<(), String> {
+fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>; 4]) -> Result<(), String> {
     use crate::model_spec::ModelFamily;
     // Resolve the direct owner before reading the drafter or vision plan.
     // A seed may be the only option supplied for a model.
@@ -410,6 +434,7 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]
         (q3, ModelFamily::Qwen35Dense),
         (q4, ModelFamily::Qwen4Moe),
         (mg, ModelFamily::MuseGlimmer),
+        (g4, ModelFamily::Gemma4),
     ] {
         let Some(aliases) = aliases else { continue };
         if aliases.profile.as_ref().is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
@@ -426,6 +451,13 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]
             let parallel = own.parallel.unwrap_or(cfg.parallel);
             let long_plain = family == ModelFamily::Qwen4Moe && !selected
                 && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
+            // Gemma 4's admission decides lanes, images and the drafter.
+            if family == ModelFamily::Gemma4 {
+                if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
+                    return Err(format!("Direct alias {id} drafts with an -assistant checkpoint alone, and takes no embedding options"));
+                }
+                continue;
+            }
             if parallel > 1 || long_plain {
                 if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some()
                     || own.own_mtp || own.draft_model.is_some() || own.pooling.is_some()
@@ -479,7 +511,7 @@ fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn routes_of(
     cfg: &ServerConfig,
-    [q3, q4, mg]: [Option<DirectAliases<'_>>; 3],
+    [q3, q4, mg, g4]: [Option<DirectAliases<'_>>; 4],
     reader: Option<&str>,
     schedule: Option<&str>,
     preflight: bool,
@@ -733,6 +765,22 @@ fn routes_of(
             crate::engine::insight::direct::stock::preflight(p)?;
         }
     }
+    if let Some(DirectAliases { ids, h6, profile: nic }) = g4 {
+        if !h6.is_file() {
+            return Err("--g4-direct-model needs an H6 file".into());
+        }
+        for id in ids {
+            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+            let ctx = served_max_ctx(cfg, id, &entry.dir);
+            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, nic.is_some())
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes });
+        }
+        if let Some(p) = nic.as_ref().filter(|_| preflight) {
+            crate::engine::insight::direct::stock::preflight(p)?;
+        }
+    }
     Ok(routes)
 }
 
@@ -741,11 +789,12 @@ pub fn run_routed_server(
     q3: Option<DirectAliases<'_>>,
     q4: Option<DirectAliases<'_>>,
     mg: Option<DirectAliases<'_>>,
+    g4: Option<DirectAliases<'_>>,
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
     let _ = SELECTION.set(Selection {
-        families: [&q3, &q4, &mg].map(|a| {
+        families: [&q3, &q4, &mg, &g4].map(|a| {
             a.as_ref().map(|a| (a.ids.to_vec(), a.h6.clone(), a.profile.clone()))
         }),
         reader: reader.map(str::to_string),
@@ -757,8 +806,9 @@ pub fn run_routed_server(
         q3.as_ref().map_or(&[], |a| a.ids),
         q4.as_ref().map_or(&[], |a| a.ids),
         mg.as_ref().map_or(&[], |a| a.ids),
+        g4.as_ref().map_or(&[], |a| a.ids),
     )?;
-    prepare(&mut cfg, [q3.as_ref(), q4.as_ref(), mg.as_ref()])?;
+    prepare(&mut cfg, [q3.as_ref(), q4.as_ref(), mg.as_ref(), g4.as_ref()])?;
     if cfg
         .card_queue
         .as_ref()
@@ -782,13 +832,13 @@ pub fn run_routed_server(
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
-        let _ = (q3, q4, reader, schedule);
+        let _ = (q3, q4, mg, g4, reader, schedule);
         Err("Direct workers require Linux x86-64".into())
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         log_prefill_commit(&cfg, q4.as_ref().map_or(&[], |a| a.ids))?;
-        let routes = routes_of(&cfg, [q3, q4, mg], reader, schedule, true)?;
+        let routes = routes_of(&cfg, [q3, q4, mg, g4], reader, schedule, true)?;
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
     }
 }
@@ -946,11 +996,14 @@ mod tests {
     fn one_worker_family_per_alias() {
         let ids = ["default", "bf", "fp", "q4"];
         let q3 = ["bf".into(), "fp".into()];
-        assert!(select_families(ids.into_iter(), &q3, &["q4".into()], &[]).is_ok());
-        assert!(select_families(ids.into_iter(), &q3, &["bf".into()], &[]).is_err());
-        assert!(select_families(ids.into_iter(), &["bf".into(), "bf".into()], &[], &[]).is_err());
-        assert!(select_families(ids.into_iter(), &["FP".into()], &[], &[]).is_err());
-        assert!(select_families(["bf", "fp"].into_iter(), &q3, &[], &[]).is_ok());
+        assert!(select_families(ids.into_iter(), &q3, &["q4".into()], &[], &[]).is_ok());
+        assert!(select_families(ids.into_iter(), &q3, &["bf".into()], &[], &[]).is_err());
+        assert!(select_families(ids.into_iter(), &["bf".into(), "bf".into()], &[], &[], &[]).is_err());
+        assert!(select_families(ids.into_iter(), &["FP".into()], &[], &[], &[]).is_err());
+        assert!(select_families(["bf", "fp"].into_iter(), &q3, &[], &[], &[]).is_ok());
+        // a Gemma 4 alias is one family's alone too
+        assert!(select_families(ids.into_iter(), &q3, &[], &[], &["q4".into()]).is_ok());
+        assert!(select_families(ids.into_iter(), &q3, &[], &[], &["fp".into()]).is_err());
     }
 
     #[test]

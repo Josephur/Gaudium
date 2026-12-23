@@ -311,6 +311,8 @@ pub struct Qwen3Config {
     /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
     /// park): its own values, else the plain ones (`prefix_park::config_for`).
     pub park: Option<crate::prefix_park::Config>,
+    /// `--prompt-store` / `--prompt-save`: prompts kept on disk (`None`: off).
+    pub prompt_store: Option<crate::prompt_store::Config>,
     /// The host-RAM tier of prefix reuse: the server's store (`cache_ram.rs`). `None`: this
     /// engine keeps nothing in host memory.
     pub host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
@@ -389,6 +391,7 @@ impl Qwen3Config {
             park_told: None,
             direct_tall: None,
             park: crate::prefix_park::config_for(None),
+            prompt_store: crate::prompt_store::config(),
             host_cache: None,
             cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,

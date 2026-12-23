@@ -1,5 +1,5 @@
 //! Committed prompt-only kernel contracts for opt-in wide Direct-SCAL Qwen4
-//! prefill (`T = 128` and `T = 256`).
+//! prefill (the widths of [`WIDE_ROWS`]).
 //!
 //! The shared row contracts pin attention, point and gate programs.
 //! Only the stateful kernels require the committed-state layouts below.
@@ -7,8 +7,8 @@
 //! State updates are committed (`flags = 0`):
 //! - `gaudium_gdn_f32v` runs the FP32 GDN recurrence with zero replay overhead
 //!   and stores final `S_out` directly to the opposite parity. [`BLOCK_GDN_ENV`]
-//!   picks its block form (`gdn_f32b_gaudi2.o`), which reads and writes the
-//!   state once per four rows. Its FP32 roundings differ from the row form's;
+//!   picks between its block form (`gdn_f32b_gaudi2.o`, the default), which reads and
+//!   writes the state once per four rows, and the row form. Their FP32 roundings differ;
 //! - `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`) store
 //!   final `cs_out` / `ps_out` directly to slot 0 of the opposite parity;
 //! - `gaudium_gdn_post` uses the pinned prompt object `gdn_postdp_k16r2s_gaudi2.o`
@@ -31,10 +31,18 @@ use g2cf_exec::{
     },
 };
 
-/// Committed prompt-only widths supported by the opt-in wide Direct-SCAL prefill path.
-// TODO(rusty-bends-overhaul): Only audited committed prompt widths {128, 256} are admitted.
+/// Whether `rows` is a committed prompt-only width: one of [`WIDE_ROWS`].
+// TODO(rusty-bends-overhaul): every geometry of a wide tile (expert slots, lists, scratch, grids)
+// is computed from its rows, and no width outside WIDE_ROWS binds a kernel.
 pub(super) const fn is_wide_rows(rows: u64) -> bool {
-    matches!(rows, 128 | 256)
+    let mut i = 0;
+    while i < WIDE_ROWS.len() {
+        if WIDE_ROWS[i] == rows {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The block recurrence takes four rows a pass over the state, one point per
@@ -48,16 +56,15 @@ const GDN_F32B_SPACE: IndexSpace = IndexSpace {
     ..super::experts::ONE
 };
 
-/// `GAUDIUM_Q4_DIRECT_BLOCK_GDN=1` binds the block form of the recurrence. The row form stays
-/// the default until a card run has qualified the block form.
+/// `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` binds the row form of the recurrence in place of the block form.
 pub(crate) const BLOCK_GDN_ENV: &str = "GAUDIUM_Q4_DIRECT_BLOCK_GDN";
 
 // TODO(rusty-bends-overhaul): one process binds one form of the recurrence in
 // every wide step, and a value other than 0 or 1 stops the load.
 fn parse_block_gdn(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim) {
-        Some("1") => Some(true),
-        None | Some("0") => Some(false),
+        None | Some("1") => Some(true),
+        Some("0") => Some(false),
         Some(_) => None,
     }
 }
@@ -256,23 +263,37 @@ macro_rules! base_contracts {
     };
 }
 
-/// Bind only the committed wide prompt widths (`128` or `256`). Decode and replay widths stay unchanged.
-pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
-    let block = guid != "gaudium_gdn_f32v" || block_gdn()?;
-    contract_as(guid, rows, lmax, block)
+/// Hands the committed prompt-only widths to macro `$go`. This list is the one place that names
+/// them: a new width needs its number here and a plan that asks for it.
+macro_rules! wide_widths {
+    ($go:ident) => {
+        $go!(128, 256, 512);
+    };
 }
+pub(super) use wide_widths;
 
-fn contract_as(guid: &str, rows: u64, lmax: u64, block: bool) -> Option<Program> {
-    match rows {
-        128 if !block => Some(row_recurrence!(128)),
-        256 if !block => Some(row_recurrence!(256)),
-        128 => super::sequence::extend::<128>(guid, lmax, base_contracts!(128)(guid)?),
-        256 => super::sequence::extend::<256>(guid, lmax, base_contracts!(256)(guid)?),
-        _ => None,
-    }
+macro_rules! wide_contracts {
+    ($($rows:literal),+) => {
+        /// The committed prompt-only widths.
+        pub(super) const WIDE_ROWS: &[u64] = &[$($rows),+];
+        /// Bind only the committed wide prompt widths. Decode and replay widths stay unchanged.
+        pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
+            let block = guid != "gaudium_gdn_f32v" || block_gdn()?;
+            contract_as(guid, rows, lmax, block)
+        }
+
+        fn contract_as(guid: &str, rows: u64, lmax: u64, block: bool) -> Option<Program> {
+            match rows {
+                $($rows if !block => Some(row_recurrence!($rows)),)+
+                $($rows => super::sequence::extend::<$rows>(guid, lmax, base_contracts!($rows)(guid)?),)+
+                _ => None,
+            }
+        }
+    };
 }
+wide_widths!(wide_contracts);
 
-/// Launch the pinned one-token embedding kernel once per row across `rows` (`128` or `256`)
+/// Launch the pinned one-token embedding kernel once per row across `rows` (a wide prompt width)
 /// pairwise disjoint cache-line ID slots and residual rows.
 // TODO(rusty-bends-overhaul): Row launches write pairwise disjoint residual rows
 // and read pairwise disjoint token lines.
@@ -298,10 +319,10 @@ mod tests {
 
     #[test]
     fn wide_prompt_contracts_reject_wrong_widths_contexts_and_views() {
-        for bad_rows in [0u64, 1, 2, 4, 8, 32, 64, 127, 129, 255, 257, 512] {
+        for bad_rows in [0u64, 1, 2, 4, 8, 32, 64, 127, 129, 255, 257, 1024] {
             assert!(contract("gaudium_gdn_f32v", bad_rows, 4096).is_none());
         }
-        for rows in [128u64, 256] {
+        for &rows in WIDE_ROWS {
             for bad_ctx in [0u64, 2048, 4097, 257 * 4096] {
                 assert!(contract("gaudium_qsa_score", rows, bad_ctx).is_none());
             }
@@ -412,7 +433,7 @@ mod tests {
     #[test]
     fn the_recurrence_switch_takes_zero_or_one() {
         for (raw, form) in [
-            (None, Some(false)),
+            (None, Some(true)),
             (Some("1"), Some(true)),
             (Some(" 0 "), Some(false)),
             (Some(""), None),
@@ -426,7 +447,7 @@ mod tests {
     fn wide_prompt_embed_enforces_exact_disjoint_rows() {
         let arena = Arena::hbm(HBM, 2 << 30).unwrap().backing();
         let table = arena.subspan(0, 2 * 2048 * 248_320).unwrap();
-        for rows in [128u64, 256] {
+        for &rows in WIDE_ROWS {
             let ids = arena.subspan(1 << 30, rows * CACHE_LINE).unwrap();
             let residual = arena
                 .subspan((1 << 30) + (1 << 20), rows * RESIDUAL_ROW)
@@ -464,6 +485,6 @@ mod tests {
             .subspan((1 << 30) + (1 << 20), 128 * RESIDUAL_ROW)
             .unwrap();
         assert!(embed(64, table, ids128, res128).is_err());
-        assert!(embed(512, table, ids128, res128).is_err());
+        assert!(embed(1024, table, ids128, res128).is_err());
     }
 }

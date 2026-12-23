@@ -61,6 +61,9 @@ pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allo
 
 #[path = "gemma4_spec.rs"]
 pub mod spec;
+// The family on Direct-SCAL: layout, programs and runtime without Synapse graphs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 // Image input: the image path (a tower or the unified embedder), its preprocessing, and the
 // hand-over of the soft tokens to the prefill.
 #[path = "gemma4_vision.rs"]
@@ -2191,8 +2194,23 @@ pub fn hbm_plan_bytes(
     ])
 }
 
+/// The family's temperature draw over a `vocab`-wide row: coupled, with the drafter's truncation,
+/// on every backend so a seeded request draws the same tokens.
+pub(crate) fn draw_params(params: &GenParams, vocab: u64) -> crate::sampler::DevSampleParams {
+    SampleParams {
+        temperature: params.temperature,
+        top_k: params.top_k,
+        top_p: params.top_p,
+        min_p: params.min_p,
+        seed: params.seed,
+        coupled: true,
+        draft_trunc: true,
+    }
+    .to_dev(vocab)
+}
+
 /// Reads `max_position_embeddings` and the generation config's extra end-of-sequence ids.
-fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
+pub(crate) fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
     let mut max_pos = 0u64;
     if let Ok(txt) = std::fs::read_to_string(cfg.model_dir.join("config.json")) {
         if let Ok(root) = parse_json(&txt) {
@@ -3646,23 +3664,9 @@ impl Gemma4Engine {
         self.live.profile_handle()
     }
 
-    /// The speculative runtime this engine was loaded with (`None`: a `K = 0` engine). The
-    /// size's own drafter drafts one token per pass, as an MTP head does (`mtp`); a block
-    /// drafter is reported under the block drafters' name.
+    /// The speculative runtime this engine was loaded with (`None`: a `K = 0` engine).
     pub fn spec_info(&self) -> Option<super::qwen3::spec::readout::SpecInfo> {
-        let cfg = self.specrt.as_ref()?.cfg();
-        let mut draft_k = cfg.ks.clone();
-        draft_k.sort_unstable_by(|a, b| b.cmp(a));
-        Some(super::qwen3::spec::readout::SpecInfo {
-            method: match cfg.drafter {
-                spec::G4Drafter::Assist(_) => "mtp",
-                spec::G4Drafter::DFlash(_) => "dflash2",
-            },
-            draft_k,
-            samples: true,
-            tree: None,
-            drafter_matrix: None,
-        })
+        Some(self.specrt.as_ref()?.cfg().info())
     }
 
     pub(super) fn synapse_device_id(&self) -> u32 {
@@ -4261,16 +4265,7 @@ impl Gemma4Engine {
     }
 
     fn dev_sample_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
-        SampleParams {
-            temperature: params.temperature,
-            top_k: params.top_k,
-            top_p: params.top_p,
-            min_p: params.min_p,
-            seed: params.seed,
-            coupled: true,
-            draft_trunc: true,
-        }
-        .to_dev(self.spec.vocab)
+        draw_params(params, self.spec.vocab)
     }
 
     /// Uploads sampler parameters and the starting sequence index (`prompt_len - 1`) once per
@@ -4962,14 +4957,8 @@ impl Gemma4Engine {
                 },
                 method,
                 accept_per_pos: out.stats.accept_per_pos(),
-                drafted: out.stats.widths.iter().map(|(k, n)| k * n).sum(),
-                draft_accepted: out
-                    .stats
-                    .accept_hist
-                    .iter()
-                    .enumerate()
-                    .map(|(a, n)| a as u64 * n)
-                    .sum(),
+                drafted: out.stats.drafts().0,
+                draft_accepted: out.stats.drafts().1,
                 ..GenReport::default()
             });
         }

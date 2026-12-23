@@ -3,7 +3,10 @@
 use super::Result;
 use crate::{
     model_spec::ModelSpec,
-    engine::direct_vit::qwen_vl::{Encoder, Fault},
+    engine::{
+        direct_vit::qwen_vl::{Encoder, Fault},
+        qwen3::prefix_cache::{image_ids, ImageId},
+    },
     vision::{
         kept::KeptImages,
         mrope::{layout_prompt, mrope_section_of, PromptLayout},
@@ -18,6 +21,8 @@ const ROW: usize = 5120 * 2;
 pub(super) struct Images {
     pub layout: PromptLayout,
     pub content: Vec<u8>,
+    /// The images as the prompt reuse table compares them.
+    pub ids: Vec<ImageId>,
 }
 pub(super) struct Replacement {
     pub offset: u64,
@@ -43,10 +48,12 @@ impl Images {
         if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
             return Err(Fault::Request("incomplete image encoding".into()));
         }
+        let ids = image_ids(&images, &layout);
         let (rows, _) = kept.rows(images, |missing| encoder.encode(session, missing, stopped))?;
         // The spans follow the images in order, so their rows are consecutive.
         let content = rows.iter().flat_map(|(_, rows)| rows.iter()).flat_map(|v| v.to_le_bytes()).collect();
-        Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))
+        let done = Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))?;
+        Ok(Self { ids, ..done })
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images, inside the context of
@@ -85,7 +92,11 @@ impl Images {
         {
             return Err("bad projected image length or nonfinite value".into());
         }
-        Ok(Self { layout, content })
+        Ok(Self { layout, content, ids: Vec::new() })
+    }
+    /// Whether `rows` of the prompt hold a row of an image.
+    pub(super) fn within(&self, rows: Range<usize>) -> bool {
+        self.layout.spans.iter().any(|s| s.start < rows.end && rows.start < s.end())
     }
     // TODO(rusty-bends-overhaul): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
@@ -321,6 +332,9 @@ mod tests {
         b[0] = 0x80;
         b[1] = 0x7f;
         assert!(Images::verified(small(), b).is_err());
+        let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
+        let inside = [(0, 3), (3, 4), (8, 9), (9, 11), (10, 12), (20, 99)].map(|(a, b)| v.within(a..b));
+        assert_eq!(inside, [false, true, true, false, true, false]);
         assert!(Images::verified(small(), vec![0; ROW * 15 - 2]).is_err());
     }
 }

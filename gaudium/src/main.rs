@@ -451,12 +451,13 @@ fn print_usage() {
          \x20                       value is for every model without its own. The value is a\n\
          \x20                       ceiling: parking is planned after the context and everything\n\
          \x20                       else and takes what is left (the start log says how many slots\n\
-         \x20                       a load got); the graph engine parks nothing when nothing is\n\
-         \x20                       left, a Direct engine refuses the load with the numbers when not\n\
-         \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
+         \x20                       a load got). When not even one slot fits, nothing is parked and\n\
+         \x20                       the log says why with the numbers: a context is never refused\n\
+         \x20                       for parking. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
-         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
-         \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
+         \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
+         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -473,8 +474,33 @@ fn print_usage() {
          \x20                       network DMA engines, several times faster; experimental, used\n\
          \x20                       only with --no-comm-layer and after trial copies at load were\n\
          \x20                       read back right, else the load says why and copies by d2d;\n\
-         \x20                       Muse Glimmer Direct always copies by its own eDMA programs;\n\
+         \x20                       the Direct engines always copy by their own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
+         \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
+         \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
+         \x20                       for its user only) copies that part from disk and reads only\n\
+         \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
+         \x20                       and a context above 4,096. A file is taken only by a load of\n\
+         \x20                       the same build of this program, checkpoint, drafter, kernels,\n\
+         \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
+         \x20                       when every checksum holds; otherwise the log says why and the\n\
+         \x20                       prompt is read. A restored prompt skips the code that reads\n\
+         \x20                       prompts: never use one to qualify a change of that code (see\n\
+         \x20                       docs/prompt-store.md)\n\
+         \x20 --prompt-save <last|N>\n\
+         \x20                       Also save prompts there: at the last position before the end\n\
+         \x20                       the engine can resume from, or at the last one up to row N.\n\
+         \x20                       32 KiB a row with FP8 K/V, 64 with BF16. Without room the\n\
+         \x20                       prompt is read and not saved. The files hold the prompt and\n\
+         \x20                       are readable by their user only; needs --prompt-store\n\
+         \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
+         \x20                       make room for a new one. A save also leaves 5 GiB of the disk\n\
+         \x20                       free; needs --prompt-store\n\
+         \x20 --prompt-store-any-build\n\
+         \x20                       Also take files another build of this program wrote, for tests\n\
+         \x20                       of what comes after the prompt (default: they are skipped). A\n\
+         \x20                       fault in how that build read prompts stays in them; needs\n\
+         \x20                       --prompt-store\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -557,11 +583,10 @@ fn print_usage() {
          \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
          \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
          \x20                       recurrent state with its replay copies and the drafter's\n\
-         \x20                       context; the attention rows stay in place). On Qwen4 and\n\
-         \x20                       Qwen3.8 Direct the context comes first: without this flag the\n\
-         \x20                       default count shrinks to what fits beside the context, down\n\
-         \x20                       to 0 (logged); an explicit N that does not fit is refused\n\
-         \x20                       with the numbers and the count that fits\n\
+         \x20                       context; the attention rows stay in place). On Qwen4,\n\
+         \x20                       Qwen3.8 and Muse Glimmer Direct the context comes first: the\n\
+         \x20                       count, given or default, shrinks to what fits beside the\n\
+         \x20                       context, down to 0 (logged with the numbers)\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -781,6 +806,8 @@ fn print_usage() {
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\
+         \x20                       A request turns drafting off for itself with\n\
+         \x20                       \"gaudium_method\":\"0\".\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
          \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\
@@ -1202,7 +1229,7 @@ fn print_usage() {
          \x20                       output norm and gate, SwiGLU and residual norms run as two\n\
          \x20                       256-row halves so TPC and MME work overlap (token-identical).\n\
          \x20 GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8\n\
-         \x20                       prompt as 256-row pairs (256-row tiles with images). Default on:\n\
+         \x20                       prompt as 256-row pairs (256-row tiles where images are). Default:\n\
          \x20                       aligned 512-row tiles from row 0, whose paged attention runs only\n\
          \x20                       the KV pages they reach. Rounding differs between the two, so\n\
          \x20                       long FP8 replies can be worded differently (not token-identical).\n\
@@ -1290,9 +1317,10 @@ fn print_usage() {
          \x20                       steps keep replay. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
-         \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  1 = run the DeltaNet recurrence of 128- and 256-row\n\
-         \x20                       Qwen4 Direct prompt steps four rows at a time, which\n\
-         \x20                       rounds differently. Default 0: one row at a time.\n\
+         \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct\n\
+         \x20                       prompt steps of 128 rows and more one row at a time.\n\
+         \x20                       Default 1: four rows at a time, which is faster and\n\
+         \x20                       rounds differently.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1353,7 +1381,8 @@ fn print_usage() {
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
          \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory on every Direct backend that runs the stock\n\
-         \x20                       compute firmware (--q3-direct, --mg-direct). With no taps,\n\
+         \x20                       compute firmware (--q3-direct, --mg-direct, --g4-direct).\n\
+         \x20                       With no taps,\n\
          \x20                       just verify the profile. Without a profile, use stock NICs.\n\
          \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
          \x20                       carries another MME image.\n\
@@ -1426,6 +1455,31 @@ fn print_usage() {
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
+         \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
+         \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
+         \x20                       greedy or sampled, alone or with the size's own -assistant\n\
+         \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
+         \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
+         \x20                       the model's max_position_embeddings; a context the card does\n\
+         \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
+         \x20                       inputs and shared-key layers, block drafters, drafters with\n\
+         \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
+         \x20                       towers are refused for now; 12B, which has no tower, takes\n\
+         \x20                       images. In --serve, a follow-up turn resumes at the\n\
+         \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
+         \x20                       at most 16, as many as fit behind the context; each holds the\n\
+         \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
+         \x20                       With a staged --direct-nic profile it runs the NIC taps\n\
+         \x20                       (the radar where a global layer has at most 1,024 key\n\
+         \x20                       elements a position: 12B, not 31B).\n\
+         \x20                       Kernels come from --kernels.\n\
+         \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
+         \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
+         \x20                       internal socket entry point.\n\
+         \x20 --g4-direct-check     With --g4-direct: run the first sliding and the first global\n\
+         \x20                       layer on the prompt's embedding (up to 40 rows, then 4 steps)\n\
+         \x20                       against a host reference from the checkpoint, print the\n\
+         \x20                       error of each, then generate --max-new tokens greedily.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
@@ -1447,8 +1501,8 @@ fn print_usage() {
          \x20                       On Qwen4 with --lanes 1, add --q4-prompt-128 to process\n\
          \x20                       128 real prompt rows at a time, or --q4-prompt-256 for\n\
          \x20                       256 real prompt rows at a time (up to 49,152 context).\n\
-         \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
-         \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
+         \x20                       Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a\n\
+         \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
@@ -1916,11 +1970,13 @@ fn print_usage() {
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
-         FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\
+         FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines\n\
+         and a `# texts:` line that says how the prompts were framed):\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable)\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
+         \x20                       message in the model's chat template\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
@@ -1934,7 +1990,8 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable)\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
+         \x20                       message in the model's chat template\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
@@ -2541,6 +2598,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_h6: Option<PathBuf> = None;
     let mut mg_h6: Option<PathBuf> = None;
     let mut mg_dflash2: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
+    let mut g4_check = false;
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
@@ -2639,6 +2698,13 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 }
                 mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
             }
+            "--g4-direct" => {
+                if g4_h6.is_some() {
+                    return Err("duplicate --g4-direct".into());
+                }
+                g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?));
+            }
+            "--g4-direct-check" => g4_check = true,
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -3161,14 +3227,29 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
+    }
+    if g4_check && g4_h6.is_none() {
+        return Err("--g4-direct-check requires --g4-direct".into());
+    }
+    if g4_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--g4-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--g4-direct requires --generate first without global runtime options".into());
+        }
+        if build_cache {
+            return Err("Direct Gemma 4 builds no recipes".into());
+        }
     }
     if mg_h6.is_some() {
         if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
@@ -3231,6 +3312,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         Ok(spec) => text.tokenizer_for(&spec)?,
         Err(_) => text.tokenizer()?,
     });
+    // tokens the checkpoint must never emit, where the Direct engine does not mask them itself
+    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some() || g4_h6.is_some();
+    if let Some(spec) = text.spec().ok().filter(|s| direct_generation && !gaudium::engine::direct_masks_suppressed(s.family)) {
+        let ids = text.suppressed_ids()?;
+        if !ids.is_empty() {
+            params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
+            params.penalties.ban(&ids)?;
+        }
+    }
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
@@ -3743,9 +3833,28 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
+    if mg_h6.is_some() || g4_h6.is_some() || direct_h6.is_some() {
+        gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
+    }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
+    if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if all_prompts.len() != 1 {
+                return Err("--g4-direct-check runs one prompt".into());
+            }
+            return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    }
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = g4_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = mg_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             match mg_dflash2.as_deref() {
@@ -4335,29 +4444,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     };
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
 
-    let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
-    for path in &id_files {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
-        let ids = raw
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                s.trim()
-                    .parse::<i32>()
-                    .map_err(|_| format!("invalid token id '{s}' in {path}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        prompts.push((path.clone(), ids));
-    }
-    if !text_files.is_empty() {
-        let tok = gaudium::model_text::ModelText::open(&model_dir)?.tokenizer()?;
-        for path in &text_files {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
-            prompts.push((path.clone(), tok.encode(&text, true)));
-        }
-    }
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
         return Err("--fp8-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
@@ -4413,7 +4500,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    store_act_scales(&out, &table).map_err(|e| format!("write {}: {e}", out.display()))?;
+    store_act_scales(&out, &table, &framing).map_err(|e| format!("write {}: {e}", out.display()))?;
     if verbose {
         for (site, a) in &table {
             eprintln!("[calibrate] {site} k={} amax={} rms={}", a.k, a.amax, a.rms);
@@ -4492,7 +4579,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
     let out = out.unwrap_or_else(|| gaudium::core::kv_cache::default_table_path(&model_dir));
-    let prompts = calibration_prompts(&model_dir, &id_files, &text_files)?;
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
         return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
@@ -4557,6 +4644,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
         prompts.len(),
         precision
     ));
+    table.note_texts(&framing);
     table.store(&out)?;
     if verbose {
         for (l, a) in &table.layers {
@@ -4573,14 +4661,15 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The prompts of a calibration run: token-id files and text files (encoded with the model's
-/// tokenizer), each with the path it came from.
+/// The prompts of a calibration run: token-id files as they are and text files as requests
+/// (`ModelText::request_ids`), each with the path it came from, and how they were framed.
 fn calibration_prompts(
     model_dir: &Path,
     id_files: &[String],
     text_files: &[String],
-) -> Result<Vec<(String, Vec<i32>)>, String> {
+) -> Result<(Vec<(String, Vec<i32>)>, String), String> {
     let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
+    let mut framing = std::collections::BTreeSet::new();
     for path in id_files {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
@@ -4594,16 +4683,20 @@ fn calibration_prompts(
             })
             .collect::<Result<Vec<_>, _>>()?;
         prompts.push((path.clone(), ids));
+        framing.insert("token ids");
     }
     if !text_files.is_empty() {
-        let tok = gaudium::model_text::ModelText::open(model_dir)?.tokenizer()?;
+        let model = gaudium::model_text::ModelText::open(model_dir)?;
+        let tok = model.tokenizer()?;
         for path in text_files {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
-            prompts.push((path.clone(), tok.encode(&text, true)));
+            let (ids, framed) = model.request_ids(&tok, &text)?;
+            prompts.push((path.clone(), ids));
+            framing.insert(framed);
         }
     }
-    Ok(prompts)
+    Ok((prompts, framing.into_iter().collect::<Vec<_>>().join(" + ")))
 }
 
 /// Host-only FP8 pre-pack: quantises a Gemma 4 or Qwen4-MoE checkpoint's matrices into `--fp8-cache <dir>`.
@@ -4935,9 +5028,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_reader = None;
     let mut direct_plan = None;
     let mut mg_h6: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
     let mut q3_models = Vec::new();
     let mut direct_models = Vec::new();
     let mut mg_models = Vec::new();
+    let mut g4_models = Vec::new();
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
@@ -5095,6 +5190,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 let path = PathBuf::from(next_val(&mut i, flag)?);
                 if path.as_os_str().is_empty() || mg_h6.replace(path).is_some() {
                     return Err("--mg-direct requires one H6 path".into());
+                }
+            }
+            "--g4-direct-model" => g4_models.push(next_val(&mut i, flag)?),
+            "--g4-direct" => {
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || g4_h6.replace(path).is_some() {
+                    return Err("--g4-direct requires one H6 path".into());
                 }
             }
             "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
@@ -6033,11 +6135,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     match (card_telemetry, card_telemetry_device) {
         (Some(v), dev) => gaudium::server::telemetry::configure(
@@ -6063,7 +6166,10 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     if mg_h6.is_some() && mg_models.is_empty() {
         return Err("select the Muse Glimmer alias with --mg-direct-model".into());
     }
-    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() {
+    if g4_h6.is_some() == g4_models.is_empty() && (g4_h6.is_some() || !g4_models.is_empty()) {
+        return Err("Use --g4-direct and --g4-direct-model together for routed service".into());
+    }
+    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() || !g4_models.is_empty() {
         if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
             return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
         }
@@ -6085,6 +6191,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 profile: direct_nic.map(PathBuf::from),
             }),
             mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
+            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: g4_nic }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
@@ -6269,12 +6376,13 @@ fn main() {
 
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--ik2-direct-worker") {
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--g4-direct-worker"|"--ik2-direct-worker") {
         gaudium::signals::install();
         let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
             else if args[1]=="--q3-direct-batch-worker"{gaudium::engine::qwen3::direct::batch_worker::serve_worker}
             else if args[1]=="--q4-direct-batch-worker"{gaudium::engine::qwen4::direct::batch_worker::serve_worker}
             else if args[1]=="--mg-direct-worker"{gaudium::engine::muse_glimmer::direct::worker::serve_worker}
+            else if args[1]=="--g4-direct-worker"{gaudium::engine::gemma4::direct::serve_worker}
             else if args[1]=="--ik2-direct-worker"{gaudium::engine::inkling2::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
@@ -6424,6 +6532,7 @@ fn main() {
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
+    let mut direct_store_args = 0;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -6435,6 +6544,7 @@ fn main() {
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
+    let mut prompts = gaudium::prompt_store::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
@@ -6521,6 +6631,18 @@ fn main() {
             }
         }) {
             Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match prompts.take_one(&mut args) {
+            Ok(true) => {
+                // (a standalone Direct owner takes these too)
+                direct_store_args += before - args.len();
+                continue;
+            }
             Ok(false) => break,
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -6530,12 +6652,12 @@ fn main() {
     }
     // Direct taps use only the independently authenticated deployment.
     // Reject any other front option before staging a Wave image or controls.
-    let direct_front = args.len() + direct_tap_args == original_count;
+    let direct_front = args.len() + direct_tap_args + direct_store_args == original_count;
     let mode = args.get(1).map(String::as_str);
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model"));
+        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model"));
     if !routed && matches!(mode, Some("--serve" | "--generate"))
         && args.windows(2).any(|pair| {
             matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
@@ -6543,7 +6665,7 @@ fn main() {
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps");
+            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps and --prompt-store");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
@@ -6563,6 +6685,13 @@ fn main() {
         process::exit(2);
     }
     let park = match park.finish() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    };
+    let prompts = match prompts.finish() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -6689,6 +6818,9 @@ fn main() {
     }
     if let Some(opts) = park {
         gaudium::prefix_park::configure(opts);
+    }
+    if let Some(cfg) = prompts {
+        gaudium::prompt_store::configure(cfg);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

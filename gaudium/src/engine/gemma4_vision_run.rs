@@ -188,7 +188,7 @@ impl G4vPlan {
 // Weights
 // ============================================================================
 
-fn bf16_of<'a>(
+pub(crate) fn bf16_of<'a>(
     store: &'a SafetensorsStore,
     name: &str,
     count: u64,
@@ -207,7 +207,7 @@ fn bf16_of<'a>(
         .map_err(|e| format!("vision weight {name}: {e}"))
 }
 
-fn bf16_vals(b: &[u8]) -> impl Iterator<Item = u16> + '_ {
+pub(crate) fn bf16_vals(b: &[u8]) -> impl Iterator<Item = u16> + '_ {
     b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
 }
 

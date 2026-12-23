@@ -13,6 +13,14 @@ that committed panel. Smaller panels and speculative decisions keep their
 original replay semantics. The convolution history still uses the true
 previous slot. No BF16 mirror or reassociation is involved.
 
+The commit works the same at every context. One function chooses each kernel
+from the row count, the context and the option, the engine reads from the
+kernels it bound whether a width commits, and a load is refused if a width
+that must commit has no commit kernel. Builds from #548 up to the fix
+of #565 ignored the option above 4,096 positions but skipped the replay
+all the same, so the last wide tile of a prompt was missing from the
+recurrent state. On those builds leave the variable at 0.
+
 With the commit on, a single-stream 64-row prompt panel also skips the MoE
 assignments of its padding rows (the rows after the last real one): its route
 plan uses `direct_rows_group_trim_gaudi2.o`, its combine
@@ -69,6 +77,6 @@ Peak host RSS for the long-prompt runs was 2,327,124 KiB for replay and
 2,331,452 KiB for commit. The warm short-prompt median of the per-request
 mean accepted lengths was 2.923 on both arms. Physical HBM traffic and
 engine-active counters were unavailable for these runs. The change uses
-the existing Reports image and SDK. The measured route supports a
+the existing Reports image and SDK. These measurements ran at a
 4,096-token context. Results for longer standalone batches belong to the
 separate batch engine.
