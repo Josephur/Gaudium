@@ -1221,7 +1221,7 @@ Qwen prefill environment variables:
                         output norm and gate, SwiGLU and residual norms run as two
                         256-row halves so TPC and MME work overlap (token-identical).
   GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8
-                        prompt as 256-row pairs (256-row tiles with images). Default on:
+                        prompt as 256-row pairs (256-row tiles where images are). Default:
                         aligned 512-row tiles from row 0, whose paged attention runs only
                         the KV pages they reach. Rounding differs between the two, so
                         long FP8 replies can be worded differently (not token-identical).

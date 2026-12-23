@@ -1226,7 +1226,7 @@ fn print_usage() {
          \x20                       output norm and gate, SwiGLU and residual norms run as two\n\
          \x20                       256-row halves so TPC and MME work overlap (token-identical).\n\
          \x20 GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8\n\
-         \x20                       prompt as 256-row pairs (256-row tiles with images). Default on:\n\
+         \x20                       prompt as 256-row pairs (256-row tiles where images are). Default:\n\
          \x20                       aligned 512-row tiles from row 0, whose paged attention runs only\n\
          \x20                       the KV pages they reach. Rounding differs between the two, so\n\
          \x20                       long FP8 replies can be worded differently (not token-identical).\n\

@@ -1321,12 +1321,11 @@ fn parking_adds_its_arena_to_the_plan_and_nothing_else() {
     assert!(cache::park(&plan, 2, Some((4, 8192)), None, 0, None).is_err());
     assert_eq!(token.park_with(&spec, 2, None, Some((4, 4096)), false, None, false).unwrap(), Some(park));
     assert_eq!(token.park_with(&spec, 2, None, Some((0, 0)), false, None, false).unwrap(), None);
-    // no slot fits beside the rest of the plan: the load is refused with the numbers
+    // no slot fits beside the rest of the plan, or in the size asked: nothing is parked
     let base = plain.total_bytes();
-    let e = cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap_err().to_string();
-    assert!(e.contains("no slot of 0.21 GiB fits beside the rest of the plan"), "{e}");
+    assert_eq!(cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap(), None);
     let small = crate::prefix_park::Config { bytes: 100 << 20, ..ask };
-    assert!(cache::park(&plan, 2, None, Some(&small), 0, None).is_err());
+    assert_eq!(cache::park(&plan, 2, None, Some(&small), 0, None).unwrap(), None);
     // nothing asked, no kept position, or a block verifier: nothing is parked
     assert_eq!(token.park_with(&spec, 2, None, None, false, None, false).unwrap(), None);
     assert_eq!(token.park_with(&spec, 0, Some(&ask), None, false, None, false).unwrap(), None);

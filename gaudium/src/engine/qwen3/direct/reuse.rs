@@ -33,7 +33,7 @@ use crate::engine::{
     direct_prefix::{self, park_from, Compact, Disk, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
-        prefix_cache::{Plan, PrefixCache, PrefixStats},
+        prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats},
     },
     qwen4::direct::device::Lease,
     rope::{positions_id, Positions},
@@ -285,13 +285,30 @@ pub(super) fn pages(l: &Layout, park: Option<&ParkPlan>) -> Result<[usize; 2]> {
     Ok([kept + end, parked])
 }
 
+/// What the K/V rows of a request hold besides its tokens: the form of its positions, then its
+/// images. Rows below the first difference are shared, on the card and in a parking slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Marks {
+    positions: Positions,
+    ids: Vec<ImageId>,
+}
+
+impl Marks {
+    pub(super) fn new(positions: Positions, images: &[ImageId]) -> Self {
+        Self { positions, ids: positions_id(positions).into_iter().chain(images.iter().copied()).collect() }
+    }
+
+    fn pictures(&self) -> bool {
+        self.ids.iter().any(|i| i.len > 0)
+    }
+}
+
 /// The exact end the last prompt left: its tokens, the bank its last tile wrote, and whether
 /// it ran the drafter's context (`full`: a request that runs it may take this state).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct End {
     ids: Vec<u32>,
-    /// The form of positions its rows were written with: a request of the other form shares none.
-    positions: Positions,
+    marks: Marks,
     odd: bool,
     full: bool,
 }
@@ -326,8 +343,7 @@ struct Run {
     captured: Vec<u64>,
     /// Planned positions the pass went by without keeping them.
     passed: Vec<u64>,
-    /// The form of the request's positions (`rope::positions_id` marks its rows in the table).
-    positions: Positions,
+    marks: Marks,
 }
 
 /// What Qwen3.8 Direct decides about reuse, on the shared table (`PrefixCache`), without the
@@ -382,24 +398,22 @@ impl Book {
     // positions) the same batched prefix; a new tail could change a partial tile's recurrence.
     // TODO(rusty-bends-overhaul): rows written with one form of positions never resume a request
     // of the other.
-    fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool, positions: Positions) -> Option<(usize, usize, bool)> {
+    fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool, marks: &Marks) -> Option<(usize, usize, bool)> {
         let end = self.end.as_ref()?;
-        if end.positions != positions {
-            return Some((0, 0, end.odd));
-        }
         if self.long {
             let (held, images) = table.held();
-            if images != positions_id(positions).as_slice() || held.len() < end.ids.len() || held.iter().zip(&end.ids).any(|(&a, &b)| a as u32 != b) {
+            if image_limit(images, &end.marks.ids) < end.ids.len() as u64 || held.len() < end.ids.len() || held.iter().zip(&end.ids).any(|(&a, &b)| a as u32 != b) {
                 return None;
             }
         }
         let common = end.ids.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let common = common.min(usize::try_from(image_limit(&end.marks.ids, &marks.ids)).unwrap_or(usize::MAX));
         if common == 0 || (need_full && !end.full) || prompt.len() > self.limit() || common != end.ids.len() {
             return Some((0, common, end.odd));
         }
         let compatible = common == prompt.len()
             || (common.is_multiple_of(self.tile) && end.odd)
-            || (!self.long
+            || (!(self.long || end.marks.pictures() || marks.pictures())
                 && super::runtime::batched_prefix(common, self.fp8) == super::runtime::batched_prefix(prompt.len(), self.fp8));
         let mut pos = common;
         while pos < prompt.len() {
@@ -409,7 +423,7 @@ impl Book {
     }
 
     /// Plan a request (after any parking, before its state is restored). `wanted`: it may reuse
-    /// (text only, `cache_prompt`); `spine`: it runs the drafter's context; `seed`: the load
+    /// (`cache_prompt`); `spine`: it runs the drafter's context; `seed`: the load
     /// has no drafter.
     // TODO(rusty-bends-overhaul): a request starts from at most one restored state, at a row
     // before its last; a request that runs the drafter's context starts only from a state that
@@ -421,7 +435,7 @@ impl Book {
         wanted: bool,
         spine: bool,
         seed: bool,
-        positions: Positions,
+        marks: &Marks,
     ) -> Result<Start> {
         self.run = None;
         let restored = self.restored.take();
@@ -434,13 +448,13 @@ impl Book {
             return Ok(Start { rows: 0, odd: false, common: 0, from: From::Cold });
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        let end = self.end_rows(table, prompt, spine, positions);
+        let end = self.end_rows(table, prompt, spine, marks);
         if spine && !self.held_full {
             // kept without the drafter's context: start over, and keep this request's
             table.clear();
             self.held_full = true;
         }
-        let plan = table.plan_from(&ids, positions_id(positions).as_slice(), true, false, restored);
+        let plan = table.plan_from(&ids, &marks.ids, true, false, restored);
         if plan.resume >= ids.len() as u64 || (plan.resume > 0) != plan.resume_slot.is_some() || plan.resume > 0 && plan.resume >= plan.lcp {
             table.clear();
             return Err("invalid Direct prefix match".into());
@@ -466,7 +480,7 @@ impl Book {
         if self.long && self.end.as_ref().is_some_and(|e| start.rows < e.ids.len()) {
             self.end = None;
         }
-        self.run = Some(Run { prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new(), positions });
+        self.run = Some(Run { prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new(), marks: marks.clone() });
         Ok(start)
     }
 
@@ -508,7 +522,7 @@ impl Book {
         if let Some(run) = self.run.as_mut() {
             let k = end as u64 / self.tile as u64;
             run.captured.push(k);
-            table.tiles_done(&run.prompt, positions_id(run.positions).as_slice(), k);
+            table.tiles_done(&run.prompt, &run.marks.ids, k);
         }
     }
 
@@ -520,7 +534,7 @@ impl Book {
     /// The whole prompt ran into bank `odd`, and its end is copied out.
     pub(super) fn end_saved(&mut self, prompt: &[u32], odd: bool) {
         if let Some(run) = &self.run {
-            self.end = Some(End { ids: prompt.to_vec(), positions: run.positions, odd, full: self.held_full });
+            self.end = Some(End { ids: prompt.to_vec(), marks: run.marks.clone(), odd, full: self.held_full });
         }
     }
 
@@ -544,7 +558,7 @@ impl Book {
             return;
         }
         let rows = held_rows(&run, run.rows, self.tile as u64);
-        table.prefill_end(&run.prompt, positions_id(run.positions).as_slice(), rows);
+        table.prefill_end(&run.prompt, &run.marks.ids, rows);
         table.request_end(true, rows);
     }
 
@@ -738,27 +752,27 @@ impl Reuse {
 
     /// Before the request's reset: park the held prompt if this one drops it, and bring back a
     /// parked one it starts like. The live state is scratch here (the reset clears it next).
-    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, positions: Positions) -> Result<()> {
+    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, marks: &Marks) -> Result<()> {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let may_park = self.book.may_park();
-        let images = positions_id(positions);
+        let images = &marks.ids;
         if let Some(disk) = self.disk.as_mut() {
             disk.forget();
         }
-        let restored = self.kept.unpark(s, &ids, images.as_slice(), wanted, may_park, &guard(lease)).and_then(|parked| {
-            let Some(disk) = self.disk.as_ref().filter(|_| wanted) else {
+        let restored = self.kept.unpark(s, &ids, images, wanted, may_park, &guard(lease)).and_then(|parked| {
+            let Some(disk) = self.disk.as_ref().filter(|_| wanted && !marks.pictures()) else {
                 return Ok(parked);
             };
             // what the card can start this prompt from now
             let own = if parked.is_some() {
                 self.kept.table_mut().kept_rows()
             } else if self.book.may_park() {
-                let end = self.book.end_rows(self.kept.table_mut(), prompt, true, positions).map_or(0, |e| e.0 as u64);
-                self.kept.table_mut().peek(&ids, images.as_slice(), true, false).resume.max(end)
+                let end = self.book.end_rows(self.kept.table_mut(), prompt, true, marks).map_or(0, |e| e.0 as u64);
+                self.kept.table_mut().peek(&ids, images, true, false).resume.max(end)
             } else {
                 0
             };
-            let saved = self.kept.restore_saved(s, disk, form(positions), &ids, images.as_slice(), own, &guard(lease))?;
+            let saved = self.kept.restore_saved(s, disk, form(marks.positions), &ids, images, own, &guard(lease))?;
             if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
                 // (the rows below the exact end may be another prompt's now)
                 self.book.end_lost();
@@ -787,9 +801,9 @@ impl Reuse {
         wanted: bool,
         spine: bool,
         seed: bool,
-        positions: Positions,
+        marks: &Marks,
     ) -> Result<Start> {
-        let start = self.book.begin(self.kept.table_mut(), prompt, wanted, spine, seed, positions)?;
+        let start = self.book.begin(self.kept.table_mut(), prompt, wanted, spine, seed, marks)?;
         let copied = match start.from {
             From::Cold => Ok(()),
             From::Slot(i) => self.kept.run(s, i, false, &guard(lease)),
@@ -800,10 +814,10 @@ impl Reuse {
             return Err(e);
         }
         self.counts.add(prompt.len(), &start);
-        if let Some(disk) = self.disk.as_mut().filter(|_| wanted) {
+        if let Some(disk) = self.disk.as_mut().filter(|_| wanted && !marks.pictures()) {
             let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
             let tile = self.kept.table_mut().tile();
-            disk.plan(form(positions), &ids, start.rows as u64, tile, self.book.may_park())?;
+            disk.plan(form(marks.positions), &ids, start.rows as u64, tile, self.book.may_park())?;
             // the state it starts from is the one to save
             let saved = match start.from {
                 From::Slot(_) => disk.save(s, start.rows as u64, &guard(lease)),
@@ -871,27 +885,31 @@ mod tests {
     use super::super::{graphs, plan_context, seed_graphs, tests::model};
     use super::*;
 
+    fn native() -> Marks {
+        Marks::new(Positions::Native, &[])
+    }
+
     #[test]
     fn a_prompt_back_from_the_disk_resumes_at_its_row_with_the_drafters_context() {
         const ROWS: usize = 261_120;
         let prompt: Vec<u32> = (0..262_000).collect();
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         for positions in [Positions::Native, Positions::Long] {
-            let images = positions_id(positions);
+            let marks = Marks::new(positions, &[]);
             let mut book = Book::new(true, true, true);
             let mut table = PrefixCache::new(kept_rows(true) as u64, slots(true), 1, true, 0);
             // the load had read another prompt without the drafter
-            book.begin(&mut table, &[7; 3000], true, false, false, positions).unwrap();
+            book.begin(&mut table, &[7; 3000], true, false, false, &marks).unwrap();
             book.close(&mut table, true);
             assert!(!book.may_park());
             // what `Snapshots::restore_saved` does around its copies
             let tiles = (ROWS / kept_rows(true)) as u64;
-            assert!(table.adopt_restored(&ids[..ROWS], images.as_slice(), tiles, 0).is_some());
+            assert!(table.adopt_restored(&ids[..ROWS], &marks.ids, tiles, 0).is_some());
             table.restore_done(tiles);
             assert_eq!(table.kept_rows(), ROWS as u64);
             book.end_lost();
             book.unparked(Some((ROWS as u64 + 1, ROWS as u64 + 1)));
-            let start = book.begin(&mut table, &prompt, true, true, false, positions).unwrap();
+            let start = book.begin(&mut table, &prompt, true, true, false, &marks).unwrap();
             assert!(matches!(start.from, From::Slot(_)), "{start:?}");
             assert_eq!((start.rows, start.odd, start.common), (ROWS, false, ROWS + 1));
             assert!(book.may_park());
@@ -1085,12 +1103,12 @@ mod tests {
             table.prefill_end(&p, &[], p.len() as u64);
             table.request_end(true, p.len() as u64);
         }
-        b.end = Some(End { ids, positions: Positions::Native, odd, full });
+        b.end = Some(End { ids, marks: native(), odd, full });
         (b, table)
     }
 
     fn rows_of(b: &Book, t: &PrefixCache, prompt: &[u32], spine: bool) -> usize {
-        b.end_rows(t, prompt, spine, Positions::Native).map_or(0, |r| r.0)
+        b.end_rows(t, prompt, spine, &native()).map_or(0, |r| r.0)
     }
 
     #[test]
@@ -1104,7 +1122,7 @@ mod tests {
         assert_eq!(rows_of(&x, &t, &[17; 640], true), 0);
         assert_eq!(rows_of(&x, &t, &[17; 4095], false), 0);
         x.end.as_mut().unwrap().ids[300] = 18;
-        let m = x.end_rows(&t, &[17; 500], false, Positions::Native).unwrap();
+        let m = x.end_rows(&t, &[17; 500], false, &native()).unwrap();
         assert_eq!((m.1, m.0), (300, 0));
     }
 
@@ -1129,7 +1147,7 @@ mod tests {
             let (x, t) = book_with(false, vec![7; length], odd, true);
             for spine in [false, true] {
                 assert_eq!(rows_of(&x, &t, &vec![7; total], spine), want, "extension {length} to {total}");
-                assert_eq!(x.end_rows(&t, &vec![7; total], spine, Positions::Native).unwrap().1, length);
+                assert_eq!(x.end_rows(&t, &vec![7; total], spine, &native()).unwrap().1, length);
                 assert_eq!(rows_of(&x, &t, &vec![7; length], spine), length);
             }
         }
@@ -1420,7 +1438,7 @@ mod tests {
                 }
             }
             self.card.reset();
-            let start = self.book.begin(&mut self.table, &a.prompt, a.wanted, a.spine, false, Positions::Native).unwrap();
+            let start = self.book.begin(&mut self.table, &a.prompt, a.wanted, a.spine, false, &native()).unwrap();
             assert!(start.rows <= n);
             match start.from {
                 From::Cold => assert_eq!(start.rows, 0),
@@ -1688,7 +1706,7 @@ mod tests {
         let mut b = Book::new(true, false, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
         let p: Vec<u32> = (0..20 * tile as u32 + 100).map(|t| t % 900 + 1).collect();
-        b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
+        b.begin(&mut table, &p, true, true, false, &native()).unwrap();
         let mut planned: Vec<u64> = b.run.as_ref().unwrap().plan.captures.iter().map(|&(k, _)| k).collect();
         planned.sort_unstable();
         assert_eq!(planned, [17, 19, 20]);
@@ -1712,7 +1730,7 @@ mod tests {
         // one pair, then parts of two pairs: the last one ends past 20, which alone is dropped
         let mut b = Book::new(true, false, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
-        b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
+        b.begin(&mut table, &p, true, true, false, &native()).unwrap();
         let wide: Vec<usize> = (0..10).map(|k| (2 * k + 1) * tile).chain([p.len()]).collect();
         assert_eq!(pass(&mut b, &mut table, &wide, None), [17, 19]);
         let held: Vec<u64> = table.held_slots().iter().map(|&(t, _)| t).collect();
@@ -1720,7 +1738,7 @@ mod tests {
         // and a request that goes on resumes from the deepest of them
         let mut q = p.clone();
         q.push(7);
-        let start = b.begin(&mut table, &q, true, true, false, Positions::Native).unwrap();
+        let start = b.begin(&mut table, &q, true, true, false, &native()).unwrap();
         assert_eq!((start.rows, start.from), (19 * tile, From::Slot(start_slot(&table, 19))));
     }
 
@@ -1736,7 +1754,7 @@ mod tests {
             let saved_by = |form: Positions| {
                 let mut b = Book::new(long, long, false);
                 let mut table = PrefixCache::new(tile as u64, slots(long), 1, true, 0);
-                b.begin(&mut table, &p, true, true, false, form).unwrap();
+                b.begin(&mut table, &p, true, true, false, &Marks::new(form, &[])).unwrap();
                 let mut to = 0;
                 while to < p.len() {
                     to = (to + tile).min(p.len());
@@ -1751,11 +1769,62 @@ mod tests {
             for (saved, asked) in [(Positions::Native, Positions::Long), (Positions::Long, Positions::Native)] {
                 let at = format!("long {long}, {saved:?} then {asked:?}");
                 let (mut b, mut table) = saved_by(saved);
-                let other = b.begin(&mut table, &p, true, true, false, asked).unwrap();
+                let other = b.begin(&mut table, &p, true, true, false, &Marks::new(asked, &[])).unwrap();
                 assert_eq!((other.rows, other.from), (0, From::Cold), "{at}");
                 // and the same form takes them again
                 let (mut b, mut table) = saved_by(saved);
-                assert_eq!(b.begin(&mut table, &p, true, true, false, saved).unwrap().rows, p.len(), "{at}");
+                assert_eq!(b.begin(&mut table, &p, true, true, false, &Marks::new(saved, &[])).unwrap().rows, p.len(), "{at}");
+            }
+        }
+    }
+
+    // A next turn takes over the rows of a prompt with images up to the first image that differs,
+    // from a kept position and from the exact end; the same words with another image share only
+    // what stands before it, and a text prompt with the same tokens no more than that.
+    #[test]
+    fn a_prompt_with_images_resumes_only_behind_the_same_images() {
+        for long in [false, true] {
+            let tile = kept_rows(long);
+            let n = if long { 4 * tile + 100 } else { 2 * tile + 100 };
+            let p: Vec<u32> = (0..n as u32).map(|t| t % 900 + 1).collect();
+            let q: Vec<u32> = p.iter().copied().chain([7; 40]).collect();
+            let pic = |start: usize, pixels: u64| ImageId { start: start as u64, len: 64, rows: 8, cols: 8, pixels: [pixels, 0] };
+            let form = Positions::Native;
+            // the second image stands behind the first kept position of the ladder
+            let at = n - 100 - tile / 2;
+            let held = Marks::new(form, &[pic(20, 1), pic(at, 2)]);
+            let saved = || {
+                let mut b = Book::new(long, long, false);
+                let mut table = PrefixCache::new(tile as u64, slots(long), 1, true, 0);
+                b.begin(&mut table, &p, true, true, false, &held).unwrap();
+                let mut to = 0;
+                while to < p.len() {
+                    to = (to + tile).min(p.len());
+                    if b.part_done(&mut table, to, to.is_multiple_of(tile), true).is_some() {
+                        b.captured(&mut table, to);
+                    }
+                }
+                b.end_saved(&p, true);
+                b.close(&mut table, true);
+                (b, table)
+            };
+            let rows = |prompt: &[u32], marks: &Marks| {
+                let (mut b, mut table) = saved();
+                b.begin(&mut table, prompt, true, true, false, marks).unwrap().rows
+            };
+            let last = (n - 100) / tile * tile;
+            assert_eq!(rows(&p, &held), n, "long {long}: the same prompt again");
+            assert_eq!(rows(&q, &held), last, "long {long}: a next turn");
+            let more = Marks::new(form, &[pic(20, 1), pic(at, 2), pic(n + 2, 3)]);
+            assert_eq!(rows(&q, &more), last, "long {long}: a next turn with another image");
+            // the second image differs: a position before it, where one is kept
+            let second = Marks::new(form, &[pic(20, 1), pic(at, 9)]);
+            for prompt in [&p, &q] {
+                let got = rows(prompt, &second);
+                assert!(got <= at && (got > 0) == long, "long {long}: {got}");
+            }
+            for other in [Marks::new(form, &[pic(20, 9), pic(at, 2)]), native(), Marks::new(Positions::Long, &[pic(20, 1), pic(at, 2)])] {
+                assert_eq!([rows(&p, &other), rows(&q, &other)], [0, 0], "long {long}: {other:?}");
             }
         }
     }

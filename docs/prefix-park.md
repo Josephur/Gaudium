@@ -235,6 +235,12 @@ A parked conversation is:
   DeltaNet layers in the bank a full pair of tiles wrote, the drafter's rings and its K/V
   blocks (374,472,704 bytes).
 
+Images count as part of the prompt: a next turn takes over the rows up to the first image that
+is not the same picture at the same place, on the card and from a parking slot, and a text
+prompt with the same tokens shares nothing from the first image on. Every request writes the
+position rows it reads, so nothing about an image has to come back with a kept position. The
+text before an image is read by the same tiles as in a prompt without one.
+
 At 262,144 positions the engine keeps three positions of the last prompt (the table's anchor,
 at least 9 rows before the prompt's end, and one and three steps behind it) and its exact end:
 1,428.5 MiB in all. A next turn that rewrites a few rows below the last kept position (a chat
