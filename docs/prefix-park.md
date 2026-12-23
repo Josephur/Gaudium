@@ -1,7 +1,7 @@
 # Prefix parking
 
-`--prefix-park-gb <GiB>` (off by default) lets an engine with one lane keep a few prompts on
-the card after another conversation has taken the lane.
+`--prefix-park-gb <GiB|id=GiB>` (off by default) lets an engine with one lane keep a few
+prompts on the card after another conversation has taken the lane.
 
 ## What it does
 
@@ -29,9 +29,22 @@ All three are given first, before the mode (like `--no-comm-layer`).
 
 | Option | Meaning |
 |---|---|
-| `--prefix-park-gb <GiB>` | Turns parking on. A ceiling for the device memory parking takes. |
-| `--prefix-park-rows <N>` | Rows of a prompt one slot holds (default 4096). |
+| `--prefix-park-gb <GiB\|id=GiB>` | Turns parking on. A ceiling for the device memory parking takes. |
+| `--prefix-park-rows <N\|id=N>` | Rows of a prompt one slot holds (default 4096). |
 | `--prefix-park-copy <d2d\|edma>` | How rows are copied on the card (default `d2d`). |
+
+Both size options take a plain value, for every served model, or `<model id>=<value>` for one
+model (given again for another), as `--model-ctx` and `--parallel` do; a model's own value wins
+over the plain one. One command line can so give the graph engine 2.7 GiB of 2,048-row slots
+and a Direct engine at 262,144 positions slots of 100,000 rows:
+
+```
+gaudium --prefix-park-gb 2.7 --prefix-park-rows 2048 \
+        --prefix-park-gb long=15 --prefix-park-rows long=100000 serve ...
+```
+
+A `--prefix-park-rows` for a model needs a `--prefix-park-gb` that applies to it (its own or the
+plain one).
 
 Parking is planned after the context and everything else in the load's device plan and takes
 what is left, down to nothing: it never costs a token of context. The start log says what a
@@ -127,8 +140,143 @@ restores.
 | Family | Bytes a parked token | Fixed per parked prompt | Parks today |
 |---|---|---|---|
 | Muse Glimmer Direct | 13,312 | rings at the kept position (~150 MB with the drafter) | yes |
-| Qwen4 Direct (4,096 context) | 20,480 | recurrent state (part of a ~219 MiB slot) | no |
-| Qwen3.8 Direct | 65,536 | recurrent state | no |
+| Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
+| Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+
+## Qwen4 Direct
+
+Qwen4's Direct engine parks when it runs one row at a time (no drafter), on the same shared
+code (`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen4/direct/decode/cache.rs`
+describes the family's state. That engine runs 4,096 positions only, and with `--prefix-cache
+1..16` each kept position already copies the whole prompt state: the K/V and indexer rows of the
+one 4,096-row chunk (92.5 MiB) and the recurrent pairs after them (126.2 MiB), 218.7 MiB in
+all. The table still holds one prompt at a time, so without parking a side request (a chat
+client's title request, another conversation) costs the main conversation its whole prompt,
+read again one row at a time.
+
+A parked prompt is the same 218.7 MiB in the parking tier's two parts: the rows, as one cache
+of one 4,096-row chunk (`--prefix-park-rows` is rounded up to it and cannot ask for more), and
+the recurrent pairs as its state. Parking and restoring go through a kept position: a park
+copies the kept position into the live state and then out, and a restore copies the rows and the
+state in and then into a kept position. So the rows a parked prompt holds are the ones its kept
+position held, never rows a later generation wrote over (the kept positions keep copying the
+rows with the state, as before). The next turn resumes one row before the parked prompt's end,
+as it does from the card.
+
+| Asked | Slots |
+|---|---|
+| 0.5 GiB | 2 |
+| 1 GiB | 4 |
+| 0.2 GiB | refused at load: holds no slot of 0.21 GiB |
+
+Each slot adds four eDMA programs prepared at load (rows out and back: three copies of at most
+32 MiB each way; state out and back: one copy each way). This engine has one command set, so
+there is nothing slower to fall back to: if the programs do not fit, the load fails. Without
+`--prefix-park-gb` for the model the memory plan, the programs and the speed are unchanged.
+
+The parent plans the slots and tells the worker their count and rows over the worker protocol;
+the worker reports what parking did with each reply (`gaudium.prefix.park`).
+
+Not parked:
+
+- the block verifiers (DFlash2 or a DFusion seed, also with images; the only Qwen4 Direct path
+  past 4,096 positions). They keep `--prefix-cache` positions on the card (below), but park
+  nothing yet. A load that asks for parking logs `prefix park: off (the block verifiers keep
+  their prompt positions on the card only)`;
+- `--prefix-cache 0`: nothing is kept, so nothing is parked (logged);
+- more than one lane: the Direct engine runs one lane only.
+
+### Prompt reuse on the block verifiers
+
+The block verifiers keep `--prefix-cache` positions (at most 16; 0 turns reuse off) on the same
+shared code, described in `engine/qwen4/direct/multi/live/kept.rs`. A next turn that starts like
+the held prompt resumes at the furthest kept position below its common prefix, restores the
+state there and runs the rest of its prompt; its answer, and the drafts each step accepts, are
+the ones a request with `cache_prompt: false` gets.
+
+- **What a kept position holds:** everything a request reset clears except the rows. That is
+  both copies of the recurrent state, the replay checkpoints and the step inputs, the token
+  lines, and the drafter's context rings, block state, activations and residual taps. The
+  host keeps the cursor, the state copy in use, the replay start and the PLE context with it.
+  At 4,096 positions a position takes 913.4 MiB with DFlash2: 880.5 MiB of target state,
+  32.8 MiB of drafter state and 0.1 MiB of token lines. The default 8 positions take 7.1 GiB.
+  Longer contexts need about the same per position, because the recurrent state does not grow
+  with the context.
+- **Rows in place:** the attention caches and the indexer's key rows and block entries stay
+  where the prompt pass wrote them. A resume reads them there and restores no row. The rows past
+  the resume position hold what an earlier request wrote instead of zeros. The readers mask
+  them, as they mask the rows a rejected draft leaves behind the cursor.
+- **Where a position is kept:** at the end of a full text block that is not the prompt's last
+  (the widest prompt width the load has: 64, 32 or 8 rows). Every block before it is then the one a cold read of
+  any longer prompt runs, every indexer block entry below it is complete, and the drafter has
+  read it as context. A position the plan keeps that a block goes past is dropped, for example
+  after an image that leaves the blocks off those boundaries. A
+  cancelled prompt pass keeps the position it stops at if its last block was such a block. A request at
+  K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
+  drafter does not read its prompt.
+- **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
+  positions`). The context comes first: without `--prefix-cache` the default count shrinks
+  to as many as fit beside the rest of the plan, down to none, and the load logs how many it
+  keeps and why. An explicit `--prefix-cache N` is kept as asked, and an alias it does not
+  fit is refused with the numbers and the count that would fit. Each position adds two eDMA programs, prepared at load; the start log
+  gives their command pages and the pages still free.
+
+## Qwen3.8 Direct
+
+At 262,144 positions Qwen3.8's Direct engine parks on the same shared code as Muse Glimmer
+(`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen3/direct/reuse.rs` only
+describes the family's state. At 4,096 positions it does not park: every request clears all
+K/V there, and the kept positions already copy it all.
+
+A parked conversation is:
+
+- the rows of the 16 attention layers' K and V caches (32 caches of 2,048 bytes a row, 65,536
+  bytes a token), in whole 16,384-row chunks of 32 MiB each;
+- the state at its deepest kept position inside the slot's rows: the recurrent state of the 48 Gated
+  DeltaNet layers in the bank a full pair of tiles wrote, the drafter's rings and its K/V
+  blocks (374,472,704 bytes).
+
+At 262,144 positions the engine keeps three positions of the last prompt (the table's anchor,
+at least 9 rows before the prompt's end, and one and three steps behind it) and its exact end:
+1,428.5 MiB in all. A next turn that rewrites a few rows below the last kept position (a chat
+client's generation tail, stripped thinking) still resumes one or three steps back. A step is
+512 rows, a full pair of 256-row tiles; with FP8 weights, whose prompt parts are two 512-row
+tiles, it is 1,024 rows, so that every kept position is the end of a part. With the drafter's
+8,192-row window a position is kept only where the drafter read every row of its window from
+this prompt. At 4,096 positions it keeps one position and the end (976 MiB).
+
+Parking copies one kept state with a parked prompt: the deepest kept position inside the rows
+the slot holds. A conversation that comes back after a side request resumes from there; one
+whose next turn rewrites rows below that position is read again.
+
+What `--prefix-park-gb` holds beside the live plan (BF16 with the vision tower: 77.2 GiB of
+95.06 GiB usable before this change, 77.76 GiB with three kept positions):
+
+| Asked | Slots |
+|---|---|
+| 15 GiB, 100,000 rows (one long conversation of 100k tokens) | 2 of 114,688 rows, 7.35 GiB each |
+| 40 GiB, 100,000 rows | 2 of 114,688 rows (what fits) |
+| 2.7 GiB, 2,048 rows (the plain value) | 2 of 16,384 rows (prompts up to 16,384 tokens) |
+| 40 GiB, 262,144 rows | 1 of 262,144 rows, 16.35 GiB |
+| 5 GiB, 100,000 rows | refused at load: holds no slot of 7.35 GiB |
+
+`--prefix-park-rows` is rounded up to whole chunks. When parking is asked and not one slot
+fits (in the size asked, or beside the rest of the plan), the load is refused with the numbers,
+for example `no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB
+usable)`. One slot that holds the long conversation is enough for it to survive short side
+requests: a side request parks the long prompt, and when the long one comes back it is restored
+from its slot (a request never evicts the slot it restores from). A second slot keeps a second
+long conversation.
+
+The copies are eDMA programs prepared at load, four commands a chunk each way and six for the
+state. A BF16 load keeps every command set it prepares beside them. An FP8 load with two
+slots of 114,688 rows has fewer pages to spare (75 with text only, 101 with images): it trades
+a short decode command set for them, and the start log says so.
+
+When the engine runs in a worker process, the parent plans the slots and tells the worker
+their count and rows over the worker protocol; a worker that cannot plan the same slots from
+its own layout fails its load. The response reports what parking did under
+`gaudium.prefix.park`, as for the other engines.
 
 ### Evidence
 

@@ -2,6 +2,26 @@
 //! each key and value at its absolute page and row. The draft wraps
 //! independently and retains the checkpoint's sliding window.
 use super::*;
+use crate::engine::direct_abi::Sig;
+use g2cf_exec::{packets::PacketError, tpc::{IndexSpace, Tensor, ValidateArgs}};
+use std::collections::BTreeMap;
+
+/// The pages of the longest context Direct Qwen3.8 addresses (`DIRECT_REACH`).
+const PAGES: u32 = (crate::engine::qwen3::DIRECT_REACH / crate::engine::qwen3::KV_CHUNK) as u32;
+/// The third dimension of a layer's whole K/V cache, pages × 4 heads, follows the served context.
+const KV: u32 = crate::engine::direct_abi::extent(PAGES * 4);
+/// The group cursor lines, one per 16,384-row group of the served context.
+const GROUP_LINES: u32 = crate::engine::direct_abi::extent(PAGES / 4);
+/// The fold slots of a paired tile's workspace, pages × 4 heads of the served context.
+const SLOTS: u32 = KV;
+/// The fold slots a compact-statistics fold reads: no more pages than its VLM weights hold.
+// TODO(rusty-bends-overhaul): a compact fold never reads more pages than DIRECT_COMPACT_PAGES.
+const COMPACT_SLOTS: u32 =
+    crate::engine::direct_abi::extent(crate::engine::qwen3::DIRECT_COMPACT_PAGES as u32 * 4);
+/// The rows of the RoPE tables the long programs are built with: their programs' positions (at
+/// least the native 262,144, and the served context above them), and for the drafter 256 more.
+/// Any count a kernel's 32-bit row index reaches; the layout holds exactly the rows it plans.
+const ROPE: u32 = crate::engine::direct_abi::extent(i32::MAX as u32);
 
 const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
 const DS_CTXR_PIN: [u8; 48] = pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b");
@@ -13,7 +33,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Paired 512-row prompt tiles: the same, with the queries then scaled
@@ -23,7 +43,7 @@ macro_rules! page {
         guid: "gaudium_attn_prepq",
         params: &[0],
         program: signature!("attn_preprq_gaudi2.o",ATTN_PREPRQ_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Prompt tiles: every TPC takes a block of rows of all 28 head points.
@@ -32,7 +52,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
 }
@@ -43,7 +63,7 @@ macro_rules! ring {
         guid: "gaudium_ds_ctxr",
         params: &[],
         program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10496],
-            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
+            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
     }
     };
 }
@@ -141,7 +161,7 @@ macro_rules! vnat8_pages {
             params: &[],
             program: signature!("attn_vnat8p_gaudi2.o",VN8P_PIN,
                 space([256,4,1,1,1],[11,4,1,1,1]),[0x3f800000,4],
-                Input(Bf16)=>[256,4096,256],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,256]),
+                Input(Bf16)=>[256,4096,KV],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,KV]),
         }
     };
 }
@@ -157,7 +177,7 @@ macro_rules! vnat8_rows {
             params: &[$slot],
             program: signature!("attn_vnat8r_gaudi2.o",VN8R_PIN,
                 space([32,4,1,1,1],[3,2,1,1,1]),[0x3f800000,4,$slot],
-                Input(Bf16)=>[256,4096,256],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,256]),
+                Input(Bf16)=>[256,4096,KV],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,KV]),
         }
     };
 }
@@ -171,7 +191,7 @@ macro_rules! cursors {
             params: &[],
             program: signature!("attn_cursors_gaudi2.o",CURSORS_PIN,
                 space([1,1,1,1,1],[1,1,1,1,1]),[16384],
-                Input(I32)=>[1],Output(I32)=>[32,16]),
+                Input(I32)=>[1],Output(I32)=>[32,GROUP_LINES]),
         }
     };
 }
@@ -186,7 +206,7 @@ macro_rules! stage {
             params: &[$limit],
             program: signature!("attn_stage_gaudi2.o",STAGE_PIN,
                 space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
-                Input(I32)=>[1],Input(Bf16)=>[256,4096,256],Input(Fp8_143)=>[256,4096,256],
+                Input(I32)=>[1],Input(Bf16)=>[256,4096,KV],Input(Fp8_143)=>[256,4096,KV],
                 Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
         }
     };
@@ -292,7 +312,7 @@ static ROWS: &[Entry] = &[
         guid: "gaudium_df_attn_prep",
         params: &[],
         program: signature!("df_attn_prep_gaudi2.o",DF_ATTN_PREP_PIN,space([40,1,1,1,1],[2,1,1,1,1]),[16],
-            Input(Bf16)=>[4096,16],Input(Bf16)=>[1024,16],Input(Bf16)=>[1024,16],Input(F32)=>[128],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Output(Bf16)=>[128,64,8],Output(Bf16)=>[128,128,8],Output(Bf16)=>[128,128,8]),
+            Input(Bf16)=>[4096,16],Input(Bf16)=>[1024,16],Input(Bf16)=>[1024,16],Input(F32)=>[128],Input(F32)=>[128],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[128,64,8],Output(Bf16)=>[128,128,8],Output(Bf16)=>[128,128,8]),
     },
     Entry {
         guid: "gaudium_ds_softr",
@@ -488,7 +508,7 @@ static FOLD: &[Entry] = &[
         params: &[512, 12],
         program: signature!("attn_combine_dyn_gaudi2.o",ATTN_COMBINE_DYN_PIN,
             space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
-            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Input(F32)=>[256,3072,SLOTS],Input(F32)=>[64,2,3072,SLOTS],Input(I32)=>[1],
             Output(F32)=>[256,3072,4]),
     },
     // The same fold of compact statistics (-DCSTAT build).
@@ -497,7 +517,7 @@ static FOLD: &[Entry] = &[
         params: &[512, 12],
         program: signature!("attn_combine_dync_gaudi2.o",ATTN_COMBINE_DYNC_PIN,
             space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
-            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Input(F32)=>[256,3072,COMPACT_SLOTS],Input(F32)=>[64,2,3072,COMPACT_SLOTS],Input(I32)=>[1],
             Output(F32)=>[256,3072,4]),
     },
 ];
@@ -512,7 +532,7 @@ macro_rules! fold_tail {
             params: &[512, 12, $limit],
             program: signature!("attn_combine_dynct_gaudi2.o",ATTN_COMBINE_DYNCT_PIN,
                 space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12, $limit],
-                Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+                Input(F32)=>[256,3072,COMPACT_SLOTS],Input(F32)=>[64,2,3072,COMPACT_SLOTS],Input(I32)=>[1],
                 Output(F32)=>[256,3072,4]),
         }
     };
@@ -533,4 +553,60 @@ pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(PAIRS.iter().flat_map(|g| g.iter()))
         .chain(FOLD)
         .chain(TAILS)
+}
+
+/// The pages the listed folds take (`combine!`, `partial_folds!`, `row_pairs!`); a layout of
+/// more pages folds with [`fold`].
+pub(in super::super) const LISTED_FOLD: u64 = 64;
+
+/// The plain fold of `n` pages for a tile of `t` rows, build 1 (`combine!`) or 2 (`row_pairs!`),
+/// for a page count past the listed ones: the same text, grid and operands, with the inputs of `n`
+/// pages and `n` as its scalar. Each one is made once and kept.
+// TODO(rusty-bends-overhaul): a made fold has exactly the contract of the listed fold of its
+// width and build at `n` pages; the plain fold keeps no per-page state, so any `n` is in bounds.
+pub(in super::super) fn fold(t: u32, n: u32, build: u32) -> crate::engine::qwen3::direct::Result<&'static Entry> {
+    use std::sync::{Mutex, OnceLock};
+    static MADE: OnceLock<Mutex<BTreeMap<(u32, u32, u32), &'static Entry>>> = OnceLock::new();
+    let (file, pin, validate): (_, _, ValidateArgs) = match build {
+        1 if [1, 8, 16, 64, 128, 256, 512].contains(&t) => ("attn_combinex_gaudi2.o", ATTN_COMBINEX_PIN, made::<1>),
+        2 if matches!(t, 256 | 512) => ("attn_combine_pair_gaudi2.o", ATTN_COMBINE_PAIR_PIN, made::<2>),
+        _ => return Err(format!("no fold of build {build} for {t} rows").into()),
+    };
+    let slots = n.checked_mul(4).filter(|_| u64::from(n) > LISTED_FOLD && n <= PAGES);
+    let slots = slots.ok_or_else(|| format!("no made fold of {n} pages"))?;
+    let mut made = MADE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&e) = made.get(&(t, n, build)) {
+        return Ok(e);
+    }
+    let rows = 6 * t;
+    let dims: &'static [&'static [u32]] = Box::leak(Box::new([
+        &*Box::leak(Box::new([256, rows, slots])) as &[u32],
+        &*Box::leak(Box::new([64, 2, rows, slots])),
+        &*Box::leak(Box::new([256, rows, 4])),
+    ]));
+    let sig: &'static Sig = Box::leak(Box::new(Sig {
+        ops: &[Input(F32), Input(F32), Output(F32)],
+        dims,
+        space: space([rows, 4, 1, 1, 1], [(t / 4).max(1), 4, 1, 1, 1]),
+        scalars: Box::leak(Box::new([n])),
+    }));
+    let entry: &'static Entry = Box::leak(Box::new(Entry {
+        guid: "gaudium_attn_combine",
+        params: Box::leak(Box::new([n, build])),
+        program: Program {
+            file,
+            spec: g2cf_exec::tpc::KernelSpec { text_sha384: pin, operands: sig.ops, scalar_words: 1, validate },
+            sig,
+        },
+    }));
+    made.insert((t, n, build), entry);
+    Ok(entry)
+}
+
+/// The contract of a made fold of build `B`: that of the fold made for its rows and pages.
+fn made<const B: u32>(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let (&[n], Some(t)) = (p, g.grid[0].checked_div(6)) else {
+        return Err(PacketError::Job);
+    };
+    fold(t, n, B).map_err(|_| PacketError::Job)?.program.sig.validate(x, p, g)
 }

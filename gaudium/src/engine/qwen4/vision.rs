@@ -30,7 +30,7 @@ use crate::engine::qwen3::spec::SpecMethod;
 use crate::engine::EngineConfig;
 use crate::model_spec::ModelSpec;
 use crate::vision::mrope::layout_prompt;
-use crate::vision::vit::{VisionTower, ROPE_ROW_MARGIN};
+use crate::vision::vit::VisionTower;
 use crate::vision::{PreparedImage, PromptLayout, VisionReport, VisionSpec};
 
 pub(super) use crate::engine::graph_shared::VisionRequestState;
@@ -177,13 +177,10 @@ impl Qwen4Engine {
         };
         self.vision_req.last_report = None;
         self.vision_req.last_layout = None;
-        let rope_c = self.addrs.weights["rope_c"];
-        let rope_s = self.addrs.weights["rope_s"];
-        let theta = self.spec.rope_theta;
-        let rot = self.spec.rotary_dim as usize;
+        let tables = (self.addrs.weights["rope_c"], self.addrs.weights["rope_s"]);
         let Some((images, layout)) = prepared else {
             tower.release_host_embeddings();
-            tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
+            self.rope.begin(&self.dev, tables, None, self.lmax as usize)?;
             return Ok((None, 0.0, false));
         };
         if !tower.is_host() {
@@ -198,17 +195,16 @@ impl Qwen4Engine {
         let row_hi = q4_vision_rope_hi_checked(
             prompt_len as u64,
             max_new,
-            ROPE_ROW_MARGIN as u64,
+            crate::engine::rope::ROW_MARGIN as u64,
             self.lmax,
         )
         .ok_or_else(|| "qwen4: RoPE row window overflow".to_owned())? as usize;
 
+        let t_rope = Instant::now();
+        let sections = tower.spec().mrope_section;
+        let rope_rows = self.rope.begin(dev, tables, Some((&layout, sections)), row_hi)?;
+        let rope_ms = t_rope.elapsed().as_secs_f64() * 1000.0;
         let run = |tower: &mut VisionTower| -> Result<Option<VisionReport>, String> {
-            let t_rope = Instant::now();
-            let rope_rows =
-                tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, Some(&layout), row_hi)?;
-            let rope_ms = t_rope.elapsed().as_secs_f64() * 1000.0;
-
             let compile0 = tower.compile_ms();
             let t_enc = Instant::now();
             tower.begin_request(layout.image_tokens())?;
@@ -220,7 +216,6 @@ impl Qwen4Engine {
                 if cancelled {
                     tower.sync(dev)?;
                     tower.release_host_embeddings();
-                    tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, None, 0)?;
                     return Ok(None);
                 }
             }

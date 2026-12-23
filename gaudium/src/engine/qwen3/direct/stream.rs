@@ -233,7 +233,7 @@ impl Weights<'_> {
                     ..StepOpts::default()
                 };
                 let conf = draft.configure(spec, path, &opt)?;
-                super::plan_context(&mut draft.cfg, l.context())?;
+                super::plan_context(&mut draft.cfg, l.program())?;
                 if draft.cfg.fp8 != spec.fp8_weights
                     || draft.cfg.fp8_head != spec.fp8_weights
                     || draft.cfg.nvd != if spec.fp8_weights { spec.vocab } else { 0 }
@@ -255,7 +255,7 @@ impl Weights<'_> {
         let ext = ExtPacker::new(&store, spec, scales, self.quant.map(Path::to_path_buf));
         let mut packer = WeightPacker::new(&store, spec);
         packer.ext = Some(&ext);
-        let ropes = packer.build_rope_tables(l.context() as usize);
+        let ropes = packer.build_rope_tables(l.program() as usize);
         let mut up = Uploader {
             progress: self.live.weight_upload(),
             lease,
@@ -329,7 +329,7 @@ impl Weights<'_> {
                 &packer,
                 self.cache,
                 &weights,
-                l.context(),
+                l.program(),
                 self.verbose,
                 heads.as_ref(),
                 |name, data| up.put(name, data).map_err(|e| e.to_string()),

@@ -433,7 +433,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         and only delays the end
   --circuit-breaker-snapshot <file>
                         Append one JSON line per trip or nudge to <file>
-  --prefix-park-gb <GiB>
+  --prefix-park-gb <GiB|id=GiB>
                         Prefix parking, opt-in (default: off). An engine with one lane
                         keeps up to <GiB> of device memory for prompts another
                         conversation pushed off the lane: before a request overwrites
@@ -442,18 +442,26 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         drafter's context, and a later request of that conversation gets
                         them copied back, not restored from host memory (--cache-ram) or
                         prefilled again. The answer is the one a full prefill gives.
-                        The value is a ceiling: parking is planned after the context
-                        and everything else and takes what is left, down to nothing
-                        (the start log says how many slots a load got). More than 0, at
-                        most 64. Needs prefix reuse (--prefix-cache); off for an engine
-                        with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8
-                        graph engine and on Muse Glimmer Direct (whole 16,384-row
-                        chunks, copied by eDMA programs prepared at load); the other
-                        Direct engines do not park yet (see docs/prefix-park.md)
-  --prefix-park-rows <N>
+                        id=GiB sets it for one model (given again for another); a plain
+                        value is for every model without its own. The value is a
+                        ceiling: parking is planned after the context and everything
+                        else and takes what is left (the start log says how many slots
+                        a load got); the graph engine parks nothing when nothing is
+                        left, a Direct engine refuses the load with the numbers when not
+                        even one slot fits. More than 0, at most 64. Needs prefix reuse
+                        (--prefix-cache); off for an engine with several lanes. Parks on
+                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
+                        and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        chunks, copied by eDMA programs prepared at load), and Qwen4
+                        Direct one row at a time (4,096 positions, a whole prompt in a
+                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
+                        block verifiers, which keep their prompt positions on the card
+                        only (see docs/prefix-park.md)
+  --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
-                        to 1048576). A longer prompt is parked up to its last kept
-                        position inside that; needs --prefix-park-gb
+                        to 1048576); id=N for one model, as --prefix-park-gb. A longer
+                        prompt is parked up to its last kept position inside that; needs
+  --prefix-park-gb for the same model
   --prefix-park-copy <d2d|edma>
                         How parked rows are copied on the card (default: d2d, the
                         runtime's device-to-device copies). edma: the card's idle
@@ -540,7 +548,15 @@ Serve options:
                         card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
-                        prompt is in, 0.6 GiB, covers a long generation after it)
+                        prompt is in, 0.6 GiB, covers a long generation after it).
+                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
+                        a time, 913 MiB each with DFlash2 at 4,096 positions (the
+                        recurrent state with its replay copies and the drafter's
+                        context; the attention rows stay in place). On Qwen4 and
+                        Qwen3.8 Direct the context comes first: without this flag the
+                        default count shrinks to what fits beside the context, down
+                        to 0 (logged); an explicit N that does not fit is refused
+                        with the numbers and the count that fits
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -841,6 +857,8 @@ Serve options:
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
                         if present, else analytical)
+  --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:
+                        auto (default), off, yarn or yarn:FACTOR, as for --generate
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
                         Only the Web UI's files, GET /health and OPTIONS go without it
   --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that
@@ -1096,6 +1114,11 @@ Engine environment variables:
                         host and device time split of single and paired prefill tiles there.
   GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
                         Direct and run single 512-row prompt tiles.
+  GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens
+                        or fewer use, or do not use, the paged layout, which reads
+                        prompts in 512-row tiles between the other lanes' steps
+                        (default: up to 16 lanes use it; more keep the single-shot
+                        layout, which reads a prompt one row per step).
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
                         Glimmer and every program of Qwen3.8 Direct without the
                         matrix-engine operations or without the kernel launches. The
@@ -1259,8 +1282,8 @@ Qwen prefill environment variables:
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. The default is 0.
-                        On a routed server it applies to the one-lane aliases at
-                        4096 positions with a drafter and changes no other alias.
+                        On a routed server it applies to the one-lane aliases
+                        with a drafter, at any context, and changes no other alias.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1302,7 +1325,10 @@ Generate options:
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
                         Use BF16 or FP8 with BF16 KV and head. A single lane
-                        supports context 4096 or 262144. Images are encoded on
+                        supports any context that is a multiple of 4096 up to
+                        262144; above 4096 it runs the 262144-position programs,
+                        with K/V caches sized to the context in 16384-row groups.
+                        Images are encoded on
                         the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
                         with --dfusion-file to learn a seed (K=7 or 15).
@@ -1340,7 +1366,8 @@ Generate options:
                         Standalone block verification excludes prefix caching,
                         NIC taps, captures and --profile-steps.
                         Plain Direct prefix reuse is off by default. With
-                        --prefix-cache 1..16 a state uses about 219 MiB per slot.
+                        --prefix-cache 1..16 a state uses about 219 MiB per slot
+                        (913 MiB with a served DFlash2 alias at 4096).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
@@ -1376,10 +1403,11 @@ Generate options:
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
                         BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
                         One lane holds up to 1048576 tokens of text or images. Two or
-                        more lanes hold text, a multiple of 512 tokens each; above
-                        8192 their full-attention layers read keys in 16384-key
+                        more lanes hold text, a multiple of 512 tokens each. Up to
+                        16 lanes, and any lane above 8192 tokens, read keys in 16384-key
                         chunks, at most 64 chunks over all lanes (4 x 32768 or
-                        2 x 131072). Images are encoded on
+                        2 x 131072), and read prompts in 512-row tiles between the
+                        other lanes' steps. Images are encoded on
                         the card (up to 8192 patches each), or on the host with
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
@@ -1425,7 +1453,20 @@ Generate options:
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
-  --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
+  --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
+                        greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
+                        --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
+                        saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
+                        a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
+                        may reserve; a context that does not fit is refused with its
+                        bytes). The prompt is read in prompt tiles; --step-prompt
+                        runs it through the decode step one token at a time
+                        instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
+                        tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
+                        --plan-only prints the memory plan and packs every weight
+                        against it without opening the card.
+  --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are
+                        internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture
@@ -1808,6 +1849,15 @@ Generate options:
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
                         calibration-free analytical Cauchy-Schwarz V bounds (default:
                         <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
+  --rope-scaling <s>    Positions past the context the model was trained on: auto
+                        (default) runs a request that fits that context with the model's
+                        own positions and a longer one with the YaRN extension its model
+                        card gives (Qwen3: 4 x 32,768; Qwen3.5 / 3.6 / 3.8: 4 x 262,144),
+                        when --max-ctx allows more than the model's own context; off
+                        keeps the model's own positions and its own context; yarn runs
+                        every request extended, yarn:FACTOR with a factor of your own
+                        (yarn:2 suits texts of about twice the trained context). Qwen3,
+                        Qwen3.5, Qwen3.6 and Qwen3.8 models
   --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and
                         Qwen4-MoE when the geometry fits, else dense), dense (one
                         masked wide MLP per layer) or routed (only the selected experts
@@ -1995,13 +2045,13 @@ or reads it to rewrite a file.
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
-| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`. |
+| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_QWEN4_DIR` and the release kernels) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`, or of the Qwen4 drafter whose Direct verifier plans are checked: at every context the verify widths load and the widest prompt tile that fits the HBM budget joins them. |
 | `GAUDIUM_DFLASH2_GGUF` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A BF16 GGUF file of a DFlash2 drafter (architecture `dflash`): the drafter configuration read from its metadata must equal the checkpoint's, and every checkpoint tensor must come out of the GGUF store under its name, shape and dtype, byte for byte, with nothing left over. |
 | `GAUDIUM_QWEN_DIR` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_GGUF`) | The checkpoint directory of the Qwen3.5 / 3.8 model in `GAUDIUM_QWEN_GGUF`. |
 | `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
 | `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
 | `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
-| `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. |
+| `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. Also the Qwen4-35B-A3B checkpoint whose Direct verifier plans that test builds. |
 | `GAUDIUM_MG_MODEL` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | A Muse Glimmer checkpoint directory used by the ignored vision encoder reference tests. |
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
@@ -2009,6 +2059,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_VIT_MODEL` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | A checkpoint directory with a Qwen-VL vision tower: the encoder on the card must match the one on the host. Needs the card, the kernels directory and `GAUDIUM_H6`. |
 | `GAUDIUM_VIT_IMAGE` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | The PPM image that check encodes. |
 | `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->

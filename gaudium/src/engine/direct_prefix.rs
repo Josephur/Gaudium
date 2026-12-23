@@ -12,6 +12,10 @@
 //!   drained prompt tile and read before the first tile of a request that starts like the held
 //!   prompt.
 //!
+//! The block verifiers (Qwen4 DFlash2 and DFusion) read their prompt in blocks and keep a position
+//! only at the end of a full text block ([`block_captures`]), so every row and indexer block below
+//! it is what a cold read writes; they keep positions on the card and park nothing.
+//!
 //! What to keep, where to resume, which parked prompt to evict and when to copy one back are the
 //! shared planner's and the parking tier's decisions, the same as on the graph path; this file
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
@@ -32,9 +36,201 @@ type Guard<'a> = &'a dyn Fn() -> std::result::Result<(), String>;
 /// Most positions an engine keeps.
 pub(crate) const MAX_SLOTS: u64 = 16;
 
+/// The programs that copy the live state into one place and back, run in order.
 struct Slot {
-    save: PreparedDag,
-    restore: PreparedDag,
+    save: Vec<PreparedDag>,
+    restore: Vec<PreparedDag>,
+}
+
+/// An engine's live state (rings, recurrent state, any row a request reset clears) as the
+/// copies that save it into a place of [`LiveState::bytes`] bytes and restore it from there.
+/// The place holds the spans one after another, in order.
+pub(super) trait LiveState {
+    fn bytes(&self) -> u64;
+    /// `[save, restore]` programs for `place`, prepared now.
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]>;
+}
+
+/// Live state copied span by span in pipelined programs, [`PIPELINED_COPIES`] spans to a program.
+pub(super) struct Linear<'a>(pub &'a [Span]);
+
+impl LiveState for Linear<'_> {
+    fn bytes(&self) -> u64 {
+        slot_bytes(self.0)
+    }
+
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
+        let parts = pieces(self.0, place, 1)?;
+        Ok([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?])
+    }
+}
+
+/// Live state copied by [`transfers`]: evenly spaced spans of one size move as one pitched
+/// transfer, so a state of many layers takes a few commands. `within`: the allocation the live
+/// spans lie in.
+pub(super) struct Compact<'a> {
+    pub live: &'a [Span],
+    pub within: Span,
+}
+
+impl LiveState for Compact<'_> {
+    fn bytes(&self) -> u64 {
+        slot_bytes(self.live)
+    }
+
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
+        let t = transfers(&moves(self.live, place)?, [self.within, place])?;
+        Ok([programs(session, &t, true)?, programs(session, &t, false)?])
+    }
+}
+
+/// `(live, kept)` of every live span, the kept ones one after another in `place`.
+// TODO(rusty-bends-overhaul): the kept spans tile `place` exactly, in order, and none overlaps a
+// live span.
+pub(super) fn moves(live: &[Span], place: Span) -> Result<Vec<(Span, Span)>> {
+    Ok(pieces(live, place, 1)?.remove(0).into_iter().map(|[a, b]| (a, b)).collect())
+}
+
+/// One eDMA transfer of `rows` evenly spaced runs of `width` bytes, `pitch` bytes apart on the
+/// live side (`0`) and on the kept side (`1`); `sides` are the whole extents, gaps included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Transfer {
+    pub sides: [Span; 2],
+    pub rows: u64,
+    pub width: u64,
+    pub pitch: [u64; 2],
+}
+
+/// Rows of one pitched transfer at most (the frame copies of the Qwen3.8 recurrent state, 48
+/// rows, are the largest qualified).
+const PITCHED_ROWS: u64 = 64;
+/// Bytes of one pitched transfer at most: those frame copies move 144 MiB each; parked K/V
+/// chunks move up to 256 MiB (eight 32 MiB rows), so a chunk of 32 caches is four commands.
+const PITCHED_BYTES: u64 = 256 << 20;
+
+impl Transfer {
+    fn contiguous(&self) -> bool {
+        self.rows == 1 || self.pitch == [self.width; 2]
+    }
+
+    /// The transfer live to kept (`save`) or back.
+    fn edma(&self, save: bool) -> Result<EdmaTransfer> {
+        let (a, b) = if save { (0, 1) } else { (1, 0) };
+        if self.contiguous() {
+            let n = u32::try_from(self.rows * self.width)?;
+            return Ok(EdmaTransfer::linear(self.sides[a], self.sides[b], n, Element::U32)?);
+        }
+        Ok(EdmaTransfer::pitched(
+            self.sides[a],
+            self.sides[b],
+            u32::try_from(self.rows)?,
+            u32::try_from(self.width)?,
+            [u32::try_from(self.pitch[a])?, u32::try_from(self.pitch[b])?],
+            Element::U32,
+        )?)
+    }
+}
+
+/// The moves (`(live, kept)`, in order) as few transfers. A run of moves of one width whose live
+/// spans and kept spans are each evenly spaced, rising, and no closer than that width, is one
+/// pitched transfer of up to [`PITCHED_ROWS`] rows and [`PITCHED_BYTES`], an extent below 4 GiB on each side
+/// (inside `within`, the live and the kept allocation); a run contiguous on both sides is one
+/// linear transfer of at most [`LARGEST_COPY`] bytes, and a move longer than that is split.
+// TODO(rusty-bends-overhaul): the transfers copy every byte of every move once and no other
+// byte: each one's rows are exactly a run of consecutive moves (or pieces of one move), and
+// each extent lies inside its allocation.
+pub(super) fn transfers(moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec<Transfer>> {
+    let extent = |side: usize, first: Span, rows: u64, width: u64, pitch: u64| -> Result<Span> {
+        let len = (rows - 1).checked_mul(pitch).and_then(|n| n.checked_add(width)).ok_or("transfer overflow")?;
+        let off = first.address().checked_sub(within[side].address()).ok_or("a transfer outside its allocation")?;
+        Ok(within[side].subspan(off, len)?)
+    };
+    let one = |a: Span, b: Span| -> Result<Transfer> {
+        Ok(Transfer { sides: [extent(0, a, 1, a.bytes(), 0)?, extent(1, b, 1, b.bytes(), 0)?], rows: 1, width: a.bytes(), pitch: [a.bytes(); 2] })
+    };
+    let mut out: Vec<Transfer> = Vec::new();
+    for &(a, b) in moves {
+        if a.bytes() != b.bytes() || a.bytes() == 0 {
+            return Err("a Direct state copy changes size".into());
+        }
+        if a.bytes() > LARGEST_COPY {
+            let mut off = 0;
+            while off < a.bytes() {
+                let n = (a.bytes() - off).min(LARGEST_COPY);
+                out.push(one(a.subspan(off, n)?, b.subspan(off, n)?)?);
+                off += n;
+            }
+            continue;
+        }
+        if let Some(t) = out.last_mut() {
+            let gap = |side: usize, at: Span| -> Option<u64> {
+                let gap = at.address().checked_sub(t.sides[side].address())?;
+                let pitch = if t.rows == 1 { gap } else { t.pitch[side] };
+                (pitch >= t.width && pitch.checked_mul(t.rows) == Some(gap)).then_some(pitch)
+            };
+            if t.width == a.bytes() && t.rows < PITCHED_ROWS && (t.rows + 1) * t.width <= PITCHED_BYTES {
+                if let (Some(p0), Some(p1)) = (gap(0, a), gap(1, b)) {
+                    let rows = t.rows + 1;
+                    let both = [p0, p1] == [t.width; 2];
+                    let fits = |p: u64| (rows - 1) * p + t.width < 1 << 32;
+                    if (!both || rows * t.width <= LARGEST_COPY) && fits(p0) && fits(p1) {
+                        let first = [t.sides[0], t.sides[1]];
+                        *t = Transfer {
+                            sides: [extent(0, first[0], rows, t.width, p0)?, extent(1, first[1], rows, t.width, p1)?],
+                            rows,
+                            width: t.width,
+                            pitch: [p0, p1],
+                        };
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(one(a, b)?);
+    }
+    Ok(out)
+}
+
+/// The transfers in programs, in order: a program holds at most [`COPIES_PER_PROGRAM`] of them,
+/// and none whose extent overlaps another's on either side (each program drains before the
+/// next starts). Returns the index of each program's first transfer.
+// TODO(rusty-bends-overhaul): every transfer is in exactly one program, in order, and no two
+// transfers of one program overlap on either side.
+pub(super) fn program_starts(transfers: &[Transfer]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut open: Vec<[Span; 2]> = Vec::new();
+    for (i, t) in transfers.iter().enumerate() {
+        let clash = open.iter().any(|o| o.iter().any(|x| t.sides.iter().any(|y| x.overlaps(*y))));
+        if open.is_empty() || clash || open.len() >= COPIES_PER_PROGRAM {
+            starts.push(i);
+            open.clear();
+        }
+        open.push(t.sides);
+    }
+    starts
+}
+
+/// Command pages the programs of `transfers`, both ways, take: one per transfer. (The measured
+/// pages of the earlier Qwen3.8 Direct prefix copies, 62 and 126 in 22 and 24 programs, equal
+/// their eDMA commands, linear and pitched alike; a program adds none.)
+pub(super) fn pages(transfers: &[Transfer]) -> usize {
+    2 * transfers.len()
+}
+
+fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
+    let starts = program_starts(transfers);
+    let mut out = Vec::with_capacity(starts.len());
+    for (k, &first) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(transfers.len());
+        let nodes = transfers[first..end]
+            .iter()
+            .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
+            .collect::<Result<Vec<_>>>()?;
+        let program = session.prepare(|_| Ok(nodes))?;
+        session.verify_program(&program)?;
+        out.push(program);
+    }
+    Ok(out)
 }
 
 pub(super) struct Snapshots {
@@ -51,9 +247,16 @@ pub(super) struct Rows {
     pub caches: Vec<Span>,
     pub chunks: u64,
     pub chunk_rows: u64,
+    /// The allocation the caches lie in, when a chunk of every cache moves by [`transfers`]
+    /// (evenly spaced caches: a few pitched transfers), not one linear copy per cache.
+    pub compact: Option<Span>,
 }
 
 impl Rows {
+    fn within(&self) -> Result<Span> {
+        Ok(self.compact.ok_or("no allocation for compact row copies")?)
+    }
+
     /// Bytes of one chunk of one cache, and of one row of it.
     // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size
     // that holds a whole number of bytes per row, and no two caches overlap.
@@ -115,8 +318,48 @@ pub(super) fn park_plan(
         .min(rows.chunks)
         .checked_mul(rows.chunk_rows)
         .ok_or("park rows overflow")?;
-    let cfg = crate::prefix_park::Config { rows: whole, ..*cfg };
-    Ok(park_tier::plan(&cfg, &g, 1, kept, base_planned, usable)?)
+    let asked = *cfg;
+    let cfg = crate::prefix_park::Config { rows: whole, ..asked };
+    park_tier::plan(&cfg, &g, 1, kept, base_planned, usable).map_err(|e| {
+        format!(
+            "{} {:.2} with {} {} ({whole} rows in whole chunks of {}): {e}",
+            crate::prefix_park::FLAG_GB,
+            asked.bytes as f64 / (1u64 << 30) as f64,
+            crate::prefix_park::FLAG_ROWS,
+            asked.rows,
+            rows.chunk_rows,
+        )
+        .into()
+    })
+}
+
+/// The parking plan of a Direct load: the one a worker was `told` (`(parking slots, rows per
+/// slot)`, as its parent planned and admitted it), or what `ask` (`--prefix-park-gb`) gets
+/// beside `base` bytes of the rest of the plan in `usable` HBM (`None`: what is asked). `None`:
+/// nothing is parked.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn park_from(
+    told: Option<(u64, u64)>,
+    ask: Option<&crate::prefix_park::Config>,
+    rows: &Rows,
+    tile: u64,
+    state_bytes: u64,
+    kept: u64,
+    base: u64,
+    usable: Option<u64>,
+) -> Result<Option<ParkPlan>> {
+    Ok(match (told, ask) {
+        (Some((0, _)), _) | (None, None) => None,
+        (Some((n, slot_rows)), _) => {
+            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() };
+            let p = park_plan(&all, rows, tile, state_bytes, kept, 0, None)?;
+            if p.slot_rows() != slot_rows || n > p.slots {
+                return Err("the parking plan a worker was told is not its layout's".into());
+            }
+            Some(ParkPlan { slots: n, ..p })
+        }
+        (None, Some(ask)) => Some(park_plan(ask, rows, tile, state_bytes, kept, base, usable)?),
+    })
 }
 
 /// Parking on a Direct engine: the tier, and its copies, prepared at load.
@@ -126,7 +369,7 @@ struct Parking {
     /// Per parking slot: per chunk, the copies of its rows out to the slot and back.
     chunks: Vec<Vec<[Vec<PreparedDag>; 2]>>,
     /// Per parking slot: the copies of the live state out to the slot and back.
-    state: Vec<[PreparedDag; 2]>,
+    state: Vec<[Vec<PreparedDag>; 2]>,
     /// Bytes of one chunk of every cache, and of the live state.
     chunk_bytes: u64,
     state_bytes: u64,
@@ -167,6 +410,32 @@ fn chunk_pieces(at: &SlotLayout, arena: Span, rows: &Rows, slot: usize, c: u64) 
             Ok([from, to])
         })
         .collect()
+}
+
+/// The transfers of one chunk's `pieces` (`[device, slot]`) of compact rows.
+fn chunk_transfers(pieces: &[[Span; 2]], rows: &Rows, arena: Span) -> Result<Vec<Transfer>> {
+    transfers(&pieces.iter().map(|&[a, b]| (a, b)).collect::<Vec<_>>(), [rows.within()?, arena])
+}
+
+/// Command pages, both ways, of the parking copies [`Parking::prepare`] prepares for compact
+/// `rows` and the compact `live` state (in the same allocation as the rows), with the arena of
+/// `plan` at `arena`.
+pub(super) fn park_pages(rows: &Rows, live: &[Span], plan: ParkPlan, arena: Span) -> Result<usize> {
+    let at = SlotLayout { base: arena.address(), plan };
+    let tiles = rows.chunk_rows / plan.tile.max(1);
+    if tiles == 0 || arena.bytes() != plan.bytes() {
+        return Err("the parking plan is not this engine's".into());
+    }
+    let mut n = 0;
+    for i in 0..plan.slots as usize {
+        for c in 0..plan.cap_tiles / tiles {
+            n += pages(&chunk_transfers(&chunk_pieces(&at, arena, rows, i, c)?, rows, arena)?);
+        }
+        let slot = at.slot_addr(i)? - arena.address();
+        let place = arena.subspan(slot + at.state_off(), slot_bytes(live))?;
+        n += pages(&transfers(&moves(live, place)?, [rows.within()?, place])?);
+    }
+    Ok(n)
 }
 
 /// `(from, to)` linear copies of `pieces` (`[device, slot]`) out to the slot (`save`) or back,
@@ -219,9 +488,9 @@ fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) ->
 }
 
 impl Parking {
-    fn prepare(session: &mut DagSession, rows: Rows, live: &[Span], plan: ParkPlan, guard: Guard) -> Result<Self> {
+    fn prepare(session: &mut DagSession, rows: Rows, live: &dyn LiveState, plan: ParkPlan, guard: Guard) -> Result<Self> {
         let (chunk_bytes, _) = rows.chunk_bytes()?;
-        let state_bytes = slot_bytes(live);
+        let state_bytes = live.bytes();
         let tiles = rows.chunk_rows / plan.tile.max(1);
         if plan.slots == 0
             || plan.state_bytes != state_bytes
@@ -241,18 +510,22 @@ impl Parking {
             for c in 0..plan.cap_tiles / tiles {
                 guard()?;
                 let parts = chunk_pieces(&at, arena, &rows, i, c)?;
-                per.push([chunk_copies(session, &parts, true)?, chunk_copies(session, &parts, false)?]);
+                per.push(if rows.compact.is_some() {
+                    let t = chunk_transfers(&parts, &rows, arena)?;
+                    [programs(session, &t, true)?, programs(session, &t, false)?]
+                } else {
+                    [chunk_copies(session, &parts, true)?, chunk_copies(session, &parts, false)?]
+                });
             }
             chunks.push(per);
             let slot = at.slot_addr(i)? - arena.address();
-            let parts = pieces(live, arena.subspan(slot + at.state_off(), state_bytes)?, 1)?;
-            state.push([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?]);
+            state.push(live.copies(session, arena.subspan(slot + at.state_off(), state_bytes)?)?);
         }
         Ok(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes })
     }
 
     fn programs(&self) -> impl Iterator<Item = &PreparedDag> {
-        self.chunks.iter().flatten().flatten().flatten().chain(self.state.iter().flatten())
+        self.chunks.iter().flatten().flatten().flatten().chain(self.state.iter().flatten().flatten())
     }
 }
 
@@ -262,7 +535,7 @@ struct DirectSite<'a> {
     table: &'a mut PrefixCache,
     slots: &'a [Slot],
     chunks: &'a [Vec<[Vec<PreparedDag>; 2]>],
-    state: &'a [[PreparedDag; 2]],
+    state: &'a [[Vec<PreparedDag>; 2]],
     rows: &'a Rows,
     chunk_bytes: u64,
     state_bytes: u64,
@@ -300,14 +573,20 @@ impl DirectSite<'_> {
     fn copy_kept(&mut self, i: usize, save: bool) -> Result<()> {
         let slots = self.slots;
         let slot = slots.get(i).ok_or("invalid Direct prefix slot")?;
-        run_checked(self.session, if save { &slot.save } else { &slot.restore }, self.guard)
+        for program in if save { &slot.save } else { &slot.restore } {
+            run_checked(self.session, program, self.guard)?;
+        }
+        Ok(())
     }
 
     /// Runs the copy of the live state out to parking slot `slot` (`save`) or back.
     fn copy_state(&mut self, slot: usize, save: bool) -> Result<()> {
         let state = self.state;
         let pair = state.get(slot).ok_or("no such parking slot")?;
-        run_checked(self.session, &pair[usize::from(!save)], self.guard)
+        for program in &pair[usize::from(!save)] {
+            run_checked(self.session, program, self.guard)?;
+        }
+        Ok(())
     }
 }
 
@@ -401,22 +680,104 @@ fn pieces(live: &[Span], pool: Span, count: u64) -> Result<Vec<Vec<[Span; 2]>>> 
         .collect()
 }
 
-fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<PreparedDag> {
-    let nodes = pieces
-        .iter()
-        .map(|&[live, kept]| {
-            let (from, to) = if save { (live, kept) } else { (kept, live) };
-            // A copy of bytes: the state may mix formats.
-            let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
-            Ok(Node { op: Operation::Edma(op), after: vec![] })
+/// Copies one pipelined eDMA program takes: one sync counter each, and the pipeline has two.
+const PIPELINED_COPIES: usize = 2;
+
+/// The copies of `pieces` (live to kept: `save`) as the nodes of each pipelined program, in order.
+// TODO(rusty-bends-overhaul): every piece is in exactly one program, in order, and no program
+// holds more copies than the eDMA pipeline has counters.
+fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
+    let node = |&[live, kept]: &[Span; 2]| {
+        let (from, to) = if save { (live, kept) } else { (kept, live) };
+        // A copy of bytes: the state may mix formats.
+        let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
+        Ok(Node { op: Operation::Edma(op), after: vec![] })
+    };
+    pieces.chunks(PIPELINED_COPIES).map(|c| c.iter().map(node).collect()).collect()
+}
+
+fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
+    copy_nodes(pieces, save)?
+        .into_iter()
+        .map(|nodes| {
+            let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
+            if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
+                return Err("invalid Direct prefix transfer".into());
+            }
+            session.verify_program(&program)?;
+            Ok(program)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
-    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        return Err("invalid Direct prefix transfer".into());
+        .collect()
+}
+
+/// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
+/// (`asked`) is kept as asked: a plan it does not fit is refused by its caller with the numbers.
+/// The default count gives way to the context: it shrinks to as many as fit beside the rest of
+/// the plan in the card's `usable` bytes (asked for only then), down to none, and logs how many
+/// it kept and why. A plan that does not fit even without them is left to its caller's refusal,
+/// which then names what the positions take. `plan(n)`: the plan's bytes with `n` positions.
+// TODO(rusty-bends-overhaul): the result is the ask when it was explicit, the plan fits, the
+// card is unknown or even no position fits; otherwise it is the most positions, at most the
+// ask, whose plan fits the usable bytes.
+pub(crate) fn fit_kept(
+    what: &str,
+    ask: u64,
+    asked: bool,
+    usable: impl FnOnce() -> Option<u64>,
+    plan: impl Fn(u64) -> std::result::Result<u64, String>,
+) -> std::result::Result<u64, String> {
+    if ask == 0 || asked {
+        return Ok(ask);
     }
-    session.verify_program(&program)?;
-    Ok(program)
+    let Some(usable) = usable() else { return Ok(ask) };
+    if plan(ask)? <= usable {
+        return Ok(ask);
+    }
+    let rest = plan(0)?;
+    if rest > usable {
+        return Ok(ask);
+    }
+    let each = plan(1)?.saturating_sub(rest);
+    let mut n = crate::core::hbm::grant_prefix_slots(ask, each, rest, usable).min(ask - 1);
+    // (the estimate assumes equal positions: a plan that pads them is checked whole)
+    while n > 0 && plan(n)? > usable {
+        n -= 1;
+    }
+    while n + 1 < ask && plan(n + 1)? <= usable {
+        n += 1;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    eprintln!(
+        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has){}; --prefix-cache N asks for an exact count",
+        gib(each),
+        gib(rest),
+        gib(usable),
+        if n == 0 { ", so every request reads its whole prompt" } else { "" },
+    );
+    Ok(n)
+}
+
+/// What a prompt block that drained the rows `from .. to` does with the positions `plan` keeps in
+/// tiles of `tile` rows: the slot to copy the state into (a position at the block's end, when the
+/// block is `eligible`), and the slots of the positions it went by or cannot keep, to drop.
+// TODO(rusty-bends-overhaul): a position is kept only at the end of an eligible block, every
+// position a block covers is either kept or dropped, and a position past the block is untouched.
+pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligible: bool) -> (Option<usize>, Vec<usize>) {
+    let tile = tile.max(1);
+    let mut keep = None;
+    let mut skip = Vec::new();
+    for &(k, slot) in &plan.captures {
+        let Some(at) = k.checked_mul(tile) else { continue };
+        if at <= from || at > to {
+            continue;
+        }
+        if at == to && eligible {
+            keep = Some(slot);
+        } else {
+            skip.push(slot);
+        }
+    }
+    (keep, skip)
 }
 
 impl Snapshots {
@@ -436,17 +797,38 @@ impl Snapshots {
     }
 
     /// Allocate a slot for each position `table` keeps, and prepare its copies of `live`.
-    pub(super) fn prepare(session: &mut DagSession, table: PrefixCache, live: &[Span], guard: Guard) -> Result<Self> {
+    pub(super) fn prepare(session: &mut DagSession, table: PrefixCache, live: &dyn LiveState, guard: Guard) -> Result<Self> {
         let count = table.slot_count();
         if count == 0 {
             return Ok(Self::off());
         }
         guard()?;
-        let pool = session.alloc_hbm(slot_bytes(live) * count)?;
+        let pool = session.alloc_hbm(live.bytes() * count)?;
+        Self::prepare_in(session, table, live, pool.span(), guard)
+    }
+
+    /// [`Self::prepare`] with the slots in `pool`, planned with the engine's own memory: one
+    /// slot of `live.bytes()` after another, nothing else.
+    pub(super) fn prepare_in(
+        session: &mut DagSession,
+        table: PrefixCache,
+        live: &dyn LiveState,
+        pool: Span,
+        guard: Guard,
+    ) -> Result<Self> {
+        let count = table.slot_count();
+        let bytes = live.bytes();
+        if count == 0 {
+            return Ok(Self::off());
+        }
+        if bytes == 0 || bytes.checked_mul(count) != Some(pool.bytes()) {
+            return Err("invalid Direct prefix allocation".into());
+        }
         let mut slots = Vec::with_capacity(count as usize);
-        for pieces in pieces(live, pool.span(), count)? {
+        for i in 0..count {
             guard()?;
-            slots.push(Slot { save: copy(session, &pieces, true)?, restore: copy(session, &pieces, false)? });
+            let [save, restore] = live.copies(session, pool.subspan(i * bytes, bytes)?)?;
+            slots.push(Slot { save, restore });
         }
         Ok(Self { table, slots, park: None })
     }
@@ -457,11 +839,11 @@ impl Snapshots {
         mut self,
         session: &mut DagSession,
         rows: Rows,
-        live: &[Span],
+        live: &dyn LiveState,
         plan: ParkPlan,
         guard: Guard,
     ) -> Result<Self> {
-        if self.slots.is_empty() || plan.tile != self.table.tile() || slot_bytes(live) != plan.state_bytes {
+        if self.slots.is_empty() || plan.tile != self.table.tile() || live.bytes() != plan.state_bytes {
             return Err("prefix parking needs the kept positions it was planned with".into());
         }
         self.park = Some(Parking::prepare(session, rows, live, plan, guard)?);
@@ -487,9 +869,8 @@ impl Snapshots {
     }
 
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
-        for slot in &self.slots {
-            session.verify_program(&slot.save)?;
-            session.verify_program(&slot.restore)?;
+        for program in self.slots.iter().flat_map(|s| s.save.iter().chain(&s.restore)) {
+            session.verify_program(program)?;
         }
         for program in self.park.iter().flat_map(Parking::programs) {
             session.verify_program(program)?;
@@ -497,20 +878,32 @@ impl Snapshots {
         Ok(())
     }
 
-    fn run(&self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
+    /// Copies the live state into kept slot `index` (`save`) or back.
+    pub(super) fn run(&self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
         let slot = self.slots.get(index).ok_or("invalid Direct prefix slot")?;
-        run_checked(session, if save { &slot.save } else { &slot.restore }, guard)
+        for program in if save { &slot.save } else { &slot.restore } {
+            run_checked(session, program, guard)?;
+        }
+        Ok(())
+    }
+
+    /// The table of kept positions, for an engine that plans its requests itself.
+    pub(super) fn table_mut(&mut self) -> &mut PrefixCache {
+        &mut self.table
     }
 
     /// Prefix parking before the plan: the held prompt goes to a parking slot when this request
     /// drops it, and a parked prompt this one starts like comes back when it resumes further
     /// than what the card holds. Returns what [`PrefixCache::plan_from`] takes after a restore.
-    fn unpark(
+    /// `may_park`: the held prompt may be parked (its kept state is one a later request can
+    /// take whatever it asks for).
+    pub(super) fn unpark(
         &mut self,
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
         wanted: bool,
+        may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
         let Some(p) = self.park.as_mut() else {
@@ -527,7 +920,11 @@ impl Snapshots {
             state_bytes: p.state_bytes,
             guard,
         };
-        p.tier.begin_request(&mut site, prompt, images, wanted, false)?;
+        if may_park {
+            p.tier.begin_request(&mut site, prompt, images, wanted, false)?;
+        } else {
+            p.tier.skip_park();
+        }
         Ok(p.tier.restore_request(&mut site, prompt, images, wanted, false)?)
     }
 
@@ -545,7 +942,7 @@ impl Snapshots {
         if self.slots.is_empty() {
             return Ok(Plan::default());
         }
-        let restored = self.unpark(session, prompt, images, wanted, guard)?;
+        let restored = self.unpark(session, prompt, images, wanted, true, guard)?;
         let plan = self.table.plan_from(prompt, images, wanted, false, restored);
         if plan.resume >= prompt.len() as u64
             || (plan.resume > 0) != plan.resume_slot.is_some()
@@ -568,8 +965,33 @@ impl Snapshots {
         }
     }
 
+    /// A prompt block of an engine whose blocks need not end on tile boundaries drained the rows
+    /// `from .. to`: keep the state there if the plan asks for it and `eligible` (a cold read of
+    /// any longer prompt that starts the same way reaches the same state there), and drop every
+    /// other position the plan keeps in the block. Returns the slot the state went into.
+    pub(super) fn drained(
+        &mut self,
+        session: &mut DagSession,
+        plan: &Plan,
+        from: u64,
+        to: u64,
+        eligible: bool,
+        guard: Guard,
+    ) -> Result<Option<usize>> {
+        let (keep, skip) = block_captures(plan, self.table.tile(), from, to, eligible);
+        for slot in skip {
+            self.table.skip_capture(slot);
+        }
+        if let Some(slot) = keep {
+            self.run(session, slot, true, guard)?;
+        }
+        Ok(keep)
+    }
+
     /// A cancelled prompt pass, drained after `rows` rows: keep them, and the state behind them,
-    /// for the request that asks again. The live state must still be the one at `rows`.
+    /// for the request that asks again. The live state must still be the one at `rows`, unless
+    /// `consistent` is false (then the rows are held and no state behind them is kept). Returns
+    /// the slot the state went into.
     // TODO(rusty-bends-overhaul): a slot becomes readable only behind its finished copy.
     pub(super) fn stopped(
         &mut self,
@@ -577,17 +999,19 @@ impl Snapshots {
         prompt: &[i32],
         images: &[ImageId],
         rows: u64,
+        consistent: bool,
         guard: Guard,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let tiles = rows / self.table.tile().max(1);
         self.table.tiles_done(prompt, images, tiles);
         self.table.prefill_end(prompt, images, rows);
-        if let Some(index) = self.table.keep_stop(prompt, images) {
+        let kept = if consistent { self.table.keep_stop(prompt, images) } else { None };
+        if let Some(index) = kept {
             self.run(session, index, true, guard)?;
             self.table.tiles_done(prompt, images, tiles);
         }
         self.table.request_end(true, rows);
-        Ok(())
+        Ok(kept)
     }
 
     /// The request ran its whole prompt and wrote no row at or past `written`.
@@ -609,6 +1033,28 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The default count gives way to the context, down to none; an explicit count, a plan that
+    // fits, a card that is not known and a plan that fits no way are left as asked.
+    #[test]
+    fn the_default_kept_positions_give_way_to_the_context() {
+        // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count
+        let plan = |n: u64| Ok(100 + 10 * n + (n % 2) * 4);
+        let card = |b: u64| move || Some(b);
+        let fit = |ask, asked, usable| fit_kept("test", ask, asked, card(usable), plan).unwrap();
+        assert_eq!(fit(8, false, 1000), 8, "a plan that fits keeps the ask");
+        assert_eq!(fit(8, false, 160), 6, "the default shrinks to what fits");
+        assert_eq!(fit(8, false, 153), 4, "a padded count is checked whole");
+        assert_eq!(fit(8, false, 105), 0, "down to none");
+        assert_eq!(fit(8, false, 99), 8, "a plan that fits no way is the caller's refusal");
+        assert_eq!(fit(8, true, 160), 8, "an explicit count is kept as asked");
+        assert_eq!(fit_kept("test", 8, false, || None, plan).unwrap(), 8, "an unknown card");
+        // the card is asked only when the default count could have to give way
+        let never = || -> Option<u64> { panic!("the card was asked") };
+        assert_eq!(fit_kept("test", 8, true, never, plan).unwrap(), 8);
+        assert_eq!(fit_kept("test", 0, false, never, plan).unwrap(), 0);
+        assert!(fit_kept("test", 8, false, card(160), |_| Err("no plan".into())).is_err());
+    }
     use g2cf_exec::arena::Arena;
 
     #[test]
@@ -633,6 +1079,110 @@ mod tests {
         assert!(pieces(&[live[0], pool.subspan(0, b).unwrap()], pool, 3).is_err());
     }
 
+    // The block verifiers' live state is five spans (the target's, the token lines and three of the
+    // drafter's), a single lane's one or two: the runtime's packet builder takes the programs of
+    // each, and refuses one program of more copies than PIPELINED_COPIES.
+    #[test]
+    fn a_live_state_of_any_number_of_spans_lowers_to_pipelined_programs() {
+        use g2cf_exec::packets::{dag::Dag, SyncPool};
+        let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+        let mut arena = Arena::hbm(0x1001_6001_0000_0000, 8 << 30).unwrap();
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        // the sizes of Qwen4-35B-A3B with DFlash2 at 131,072 positions
+        let sizes = [923_277_568, 1024, 13_107_968, 19_961_856, 1_310_720];
+        let live: Vec<Span> = sizes.iter().map(|&n| arena.persistent(n, CACHE_LINE).unwrap()).collect();
+        for n in 1..=live.len() {
+            let live = &live[..n];
+            let place = arena.persistent(slot_bytes(live), CACHE_LINE).unwrap();
+            let parts = pieces(live, place, 1).unwrap().remove(0);
+            let buffers: Vec<Span> = live.iter().copied().chain([place]).collect();
+            for save in [true, false] {
+                let programs = copy_nodes(&parts, save).unwrap();
+                assert_eq!(programs.iter().map(Vec::len).sum::<usize>(), n);
+                for nodes in &programs {
+                    Dag::new_edma_pipeline(nodes, &buffers, commands, &[], &sync).unwrap();
+                }
+                let all: Vec<_> = programs.into_iter().flatten().collect();
+                assert_eq!(Dag::new_edma_pipeline(&all, &buffers, commands, &[], &sync).is_ok(), n <= PIPELINED_COPIES, "{n}");
+            }
+        }
+    }
+
+    /// The `(from, to, bytes)` runs a list of transfers copies live to kept.
+    fn runs(t: &[Transfer]) -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        for x in t {
+            for r in 0..x.rows {
+                out.push((x.sides[0].address() + r * x.pitch[0], x.sides[1].address() + r * x.pitch[1], x.width));
+            }
+        }
+        out
+    }
+
+    // Evenly spaced moves of one width are one pitched transfer, contiguous ones one linear
+    // copy of at most 32 MiB, and no transfer passes its limits; every byte moves once.
+    #[test]
+    fn transfers_cover_every_move_once_within_their_limits() {
+        const MIB: u64 = 1 << 20;
+        let mut live = Arena::hbm(0x1001_6000_0000_0000, 6 << 30).unwrap();
+        let mut kept = Arena::hbm(0x1001_6000_0000_0000 + (6 << 30), 2 << 30).unwrap();
+        let (within, place) = (live.backing(), kept.backing());
+        let mut moves = Vec::new();
+        let mut add = |live: &mut Arena, kept: &mut Arena, n: u64, width: u64, gap: u64| {
+            for _ in 0..n {
+                let a = live.persistent(width, CACHE_LINE).unwrap();
+                live.persistent(gap, CACHE_LINE).unwrap();
+                moves.push((a, kept.persistent(width, CACHE_LINE).unwrap()));
+            }
+        };
+        add(&mut live, &mut kept, 48, 3 * MIB, MIB); // a frame: one pitched transfer
+        add(&mut live, &mut kept, 10, MIB, 128); // spaced: one
+        add(&mut live, &mut kept, 40, 8 * MIB, 128); // 8 MiB rows: 256 MiB a transfer
+        add(&mut live, &mut kept, 3, 100 * MIB, 128); // longer than 32 MiB: split, linear
+        add(&mut live, &mut kept, 9, 32 * MIB, 512 * MIB - 32 * MIB); // pitch 512 MiB: 8 rows below 4 GiB
+        let t = transfers(&moves, [within, place]).unwrap();
+        let mut want = Vec::new();
+        for &(a, b) in &moves {
+            let mut off = 0;
+            while off < a.bytes() {
+                let n = (a.bytes() - off).min(32 * MIB);
+                want.push((a.address() + off, b.address() + off, n));
+                off += n;
+            }
+        }
+        // (a pitched run joins pieces of one size; compare by bytes covered in order)
+        let flat = |v: &[(u64, u64, u64)]| v.iter().flat_map(|&(a, b, n)| (0..n / CACHE_LINE).map(move |i| (a + i * CACHE_LINE, b + i * CACHE_LINE))).collect::<Vec<_>>();
+        assert_eq!(flat(&runs(&t)), flat(&want));
+        for x in &t {
+            assert!(x.rows <= PITCHED_ROWS && x.rows * x.width <= PITCHED_BYTES);
+            assert!((x.rows - 1) * x.pitch[0] + x.width < 1 << 32 && (x.rows - 1) * x.pitch[1] + x.width < 1 << 32);
+            assert!(!x.contiguous() || x.rows * x.width <= LARGEST_COPY);
+            assert!(x.pitch[0] >= x.width && x.pitch[1] >= x.width);
+            for (side, all) in x.sides.iter().zip([within, place]) {
+                assert!(side.address() >= all.address() && side.address() + side.bytes() <= all.address() + all.bytes());
+            }
+        }
+        assert_eq!(t.iter().filter(|x| x.width == 3 * MIB).count(), 1);
+        assert_eq!(t.iter().filter(|x| x.width == 8 * MIB).count(), 2);
+        // the last nine moves: 8 rows reach 256 MiB, the ninth is a transfer of its own
+        assert_eq!(t[t.len() - 2..].iter().map(|x| (x.rows, x.pitch[0])).collect::<Vec<_>>(), [(8, 512 * MIB), (1, 32 * MIB)]);
+        // programs: at most 32 transfers, none overlapping another of its program
+        let starts = program_starts(&t);
+        assert_eq!(starts[0], 0);
+        for (k, &first) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(t.len());
+            assert!(end > first && end - first <= COPIES_PER_PROGRAM);
+            for i in first..end {
+                for j in first..i {
+                    assert!(t[i].sides.iter().all(|a| t[j].sides.iter().all(|b| !a.overlaps(*b))));
+                }
+            }
+        }
+        assert_eq!(pages(&t), 2 * t.len());
+        // a move that changes size is refused
+        assert!(transfers(&[(moves[0].0, moves[1].1.subspan(0, MIB).unwrap())], [within, place]).is_err());
+    }
+
     // ---- parking ----
 
     use super::park_tier::{plan as park_tier_plan, ParkGeometry};
@@ -641,6 +1191,39 @@ mod tests {
     const CHUNK: u64 = 8;
     const CHUNKS: u64 = 16;
     const ROWS: u64 = CHUNK * CHUNKS;
+
+    /// How an engine keeps a prompt: its tile, the rows of one K/V chunk, its context, whether
+    /// it keeps the position one row before the held prompt's end (`PrefixCache::single_row`),
+    /// and whether a kept position copies the K/V rows with the state.
+    #[derive(Clone, Copy)]
+    struct Shape {
+        tile: u64,
+        chunk: u64,
+        rows: u64,
+        single_row: bool,
+        kept_rows: bool,
+        /// Rows of a full prompt block (0: the prompt runs row by row): a block verifier runs the
+        /// prompt in blocks of this width, a shorter tail and image blocks that move the blocks
+        /// off the tile boundaries ([`Engine::blocks`]).
+        block: u64,
+    }
+    /// Kept positions at tile boundaries, rows parked by chunks (Muse Glimmer, Qwen3.8 Direct).
+    const TILED: Shape = Shape { tile: TILE, chunk: CHUNK, rows: ROWS, single_row: false, kept_rows: false, block: 0 };
+    /// The position one row before the end, kept with every row, and all rows in one chunk
+    /// (Qwen4 Direct one row at a time).
+    const WHOLE: Shape = Shape { tile: 1, chunk: ROWS, rows: ROWS, single_row: true, kept_rows: true, block: 0 };
+    /// Kept positions at the ends of full prompt blocks, the rows (with their indexer entries)
+    /// in place and the drafter's context in the kept state (the Qwen4 Direct block verifiers).
+    const BLOCKS: Shape = Shape { tile: 8, chunk: ROWS, rows: ROWS, single_row: false, kept_rows: false, block: 8 };
+    /// A token of an image: the block that reaches it is an image block of [`IMAGE_ROWS`] rows.
+    const IMAGE: i32 = 77_777;
+    const IMAGE_ROWS: usize = 2;
+    /// Rows of one indexer entry: entry `b` is written with row `4 b + 3`, from rows `4 b ..`.
+    const INDEX_ROWS: usize = 4;
+
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x100_0000_01b3)
+    }
 
     /// The state after the first `k` tokens of `prompt`, and the K/V row of token `p`, as a
     /// prefill from scratch writes them.
@@ -654,14 +1237,42 @@ mod tests {
     /// A Direct engine's state, as the copies of [`DirectSite`] move it: rows by whole chunks,
     /// the kept state through the live state.
     struct Dev {
+        shape: Shape,
         rows: Vec<u64>,
         kept: Vec<u64>,
+        kept_draft: Vec<u64>,
+        /// The rows a kept position copied with its state (`Shape::kept_rows`).
+        kept_rows: Vec<Vec<u64>>,
         live: u64,
+        /// The drafter's context (rings and block state): kept and restored with the live state.
+        draft: u64,
+        /// The indexer entries of the rows, in place like them.
+        index: Vec<u64>,
         park_rows: Vec<Vec<u64>>,
         park_state: Vec<u64>,
         /// Chunks a copy moves before it fails (`None`: none fails).
         fail_after: Option<usize>,
         copies: u64,
+    }
+
+    impl Dev {
+        /// The live state (and, for a shape that keeps them, the rows) into kept slot `s`.
+        fn keep(&mut self, s: usize) {
+            self.kept[s] = self.live;
+            self.kept_draft[s] = self.draft;
+            if self.shape.kept_rows {
+                self.kept_rows[s] = self.rows.clone();
+            }
+        }
+
+        /// Kept slot `s` back into the live state (and the rows).
+        fn take(&mut self, s: usize) {
+            self.live = self.kept[s];
+            self.draft = self.kept_draft[s];
+            if self.shape.kept_rows {
+                self.rows = self.kept_rows[s].clone();
+            }
+        }
     }
 
     struct Site<'a> {
@@ -671,12 +1282,13 @@ mod tests {
 
     impl Site<'_> {
         fn chunks(&mut self, slot: usize, from: u64, to: u64, save: bool) -> std::result::Result<u64, String> {
-            let range = chunk_range(TILE, CHUNK, from, to);
+            let Shape { tile, chunk, .. } = self.dev.shape;
+            let range = chunk_range(tile, chunk, from, to);
             for (n, c) in range.clone().enumerate() {
                 if self.dev.fail_after == Some(n) {
                     return Err("copy failed".into());
                 }
-                let rows = c * CHUNK as usize..(c + 1) * CHUNK as usize;
+                let rows = c * chunk as usize..(c + 1) * chunk as usize;
                 let park = self.dev.park_rows[slot].get_mut(rows.clone()).ok_or("past the slot")?;
                 if save {
                     park.copy_from_slice(&self.dev.rows[rows]);
@@ -685,7 +1297,7 @@ mod tests {
                 }
             }
             self.dev.copies += 1;
-            Ok(range.len() as u64 * CHUNK)
+            Ok(range.len() as u64 * chunk)
         }
     }
 
@@ -697,10 +1309,10 @@ mod tests {
             self.table
         }
         fn row_tiles(&self) -> u64 {
-            ROWS / TILE
+            self.dev.shape.rows / self.dev.shape.tile
         }
         fn park(&mut self, slot: usize, from: u64, to: u64, kept: usize) -> std::result::Result<HbmCopyStats, String> {
-            self.dev.live = self.dev.kept[kept];
+            self.dev.take(kept);
             let bytes = self.chunks(slot, from, to, true)?;
             self.dev.park_state[slot] = self.dev.live;
             Ok(HbmCopyStats { bytes, ..HbmCopyStats::default() })
@@ -716,7 +1328,7 @@ mod tests {
             let bytes = self.chunks(slot, from, to, false)?;
             if let Some(k) = kept {
                 self.dev.live = self.dev.park_state[slot];
-                self.dev.kept[k] = self.dev.live;
+                self.dev.keep(k);
             }
             Ok(HbmCopyStats { bytes, ..HbmCopyStats::default() })
         }
@@ -731,12 +1343,16 @@ mod tests {
 
     impl Engine {
         fn new(kept: u64, park_slots: u64, slot_rows: u64) -> Self {
+            Self::with(TILED, kept, park_slots, slot_rows)
+        }
+
+        fn with(shape: Shape, kept: u64, park_slots: u64, slot_rows: u64) -> Self {
             let g = ParkGeometry {
                 caches: 2,
                 heads: 1,
                 row_bytes: 64,
                 uniform_rows: true,
-                tile: TILE,
+                tile: shape.tile,
                 state_bytes: 128,
                 ring_bytes: 0,
             };
@@ -748,12 +1364,20 @@ mod tests {
             };
             assert_eq!(plan.slots, park_slots);
             Self {
-                table: PrefixCache::new(TILE, kept, 128, true, 0),
+                table: match shape.single_row {
+                    true => PrefixCache::single_row(kept, 128),
+                    false => PrefixCache::new(shape.tile, kept, 128, true, 0),
+                },
                 tier: ParkTier::new(1 << 40, plan, true, 0, false),
                 dev: Dev {
-                    rows: vec![0; ROWS as usize],
+                    shape,
+                    rows: vec![0; shape.rows as usize],
                     kept: vec![0; kept as usize],
+                    kept_draft: vec![0; kept as usize],
+                    kept_rows: vec![vec![0; shape.rows as usize]; kept as usize],
                     live: 0,
+                    draft: 0,
+                    index: vec![0; shape.rows as usize / INDEX_ROWS],
                     park_rows: vec![vec![0; plan.slot_rows() as usize]; park_slots as usize],
                     park_state: vec![0; park_slots as usize],
                     fail_after: None,
@@ -796,7 +1420,10 @@ mod tests {
             assert!(plan.resume == 0 || (wanted && plan.resume < plan.lcp));
             let resume = plan.resume as usize;
             if let Some(s) = plan.resume_slot {
-                self.dev.live = self.dev.kept[s];
+                self.dev.take(s);
+            }
+            if self.dev.shape.block > 0 {
+                return Some(self.blocks(prompt, &plan, gen, cancel_at));
             }
             // what the request takes over is what a prefill from scratch writes
             if resume > 0 {
@@ -805,23 +1432,24 @@ mod tests {
             for p in 0..resume {
                 assert_eq!(self.dev.rows[p], row(prompt, p), "row {p} of a resume at {resume}");
             }
+            let Shape { tile, rows, .. } = self.dev.shape;
             let end = cancel_at.map_or(n, |c| c.clamp(resume, n));
             for p in resume..end {
                 self.dev.rows[p] = row(prompt, p);
                 self.dev.live = state(prompt, p + 1);
-                if (p + 1) as u64 % TILE == 0 {
-                    if let Some(s) = plan.capture_at((p + 1) as u64 / TILE) {
-                        self.dev.kept[s] = self.dev.live;
+                if (p + 1) as u64 % tile == 0 {
+                    if let Some(s) = plan.capture_at((p + 1) as u64 / tile) {
+                        self.dev.keep(s);
                     }
                 }
             }
             if end < n {
                 // `Snapshots::stopped`
-                let tiles = end as u64 / TILE;
+                let tiles = end as u64 / tile;
                 self.table.tiles_done(prompt, &[], tiles);
                 self.table.prefill_end(prompt, &[], end as u64);
                 if let Some(s) = self.table.keep_stop(prompt, &[]) {
-                    self.dev.kept[s] = self.dev.live;
+                    self.dev.keep(s);
                     self.table.tiles_done(prompt, &[], tiles);
                 }
                 self.table.request_end(true, end as u64);
@@ -829,17 +1457,149 @@ mod tests {
             }
             // generation writes rows past the prompt, and the live state, with what no prefill
             // of any prompt writes
-            let written = (n + gen).min(ROWS as usize);
+            let written = (n + gen).min(rows as usize);
             for p in n..written {
                 self.dev.rows[p] = self.noise();
             }
             self.dev.live = self.noise();
             // `Snapshots::finished`
-            self.table.tiles_done(prompt, &[], n as u64 / TILE);
+            self.table.tiles_done(prompt, &[], n as u64 / tile);
             self.table.prefill_end(prompt, &[], n as u64);
             self.table.request_end(true, written as u64);
             Some(plan.resume)
         }
+
+        /// [`Self::request`] on a block verifier, from its resume position: the prompt in blocks
+        /// (a cancel at `cancel_at` stops at the top of a block, or, inside one, after the
+        /// target wrote it and before the drafter read it), each block's kept position by
+        /// [`block_captures`], then generation. Returns the rows it took over.
+        fn blocks(&mut self, prompt: &[i32], plan: &Plan, gen: usize, cancel_at: Option<usize>) -> u64 {
+            let n = prompt.len();
+            let resume = plan.resume as usize;
+            let Shape { tile, block, rows: ctx, .. } = self.dev.shape;
+            if resume == 0 {
+                // a cold request starts from the reset state
+                (self.dev.live, self.dev.draft) = (0, 0);
+            } else {
+                // what the request takes over is what a cold pass of this prompt writes there:
+                // the rows, their indexer entries, the state and the drafter's context
+                let cold = cold_blocks(self.dev.shape, prompt, resume);
+                assert_eq!(&self.dev.rows[..resume], &cold.rows[..resume], "rows below {resume}");
+                let entries = resume / INDEX_ROWS;
+                assert_eq!(&self.dev.index[..entries], &cold.index[..entries], "indexer entries below {resume}");
+                assert_eq!(self.dev.live, cold.live, "state at {resume}");
+                assert_eq!(self.dev.draft, cold.draft, "drafter context at {resume}");
+            }
+            let mut pos = resume;
+            // the live state is the one a cold read of any longer prompt reaches at `pos`
+            let mut consistent = true;
+            while pos < n {
+                if cancel_at.is_some_and(|c| c <= pos) {
+                    return self.stop_blocks(prompt, plan, pos, consistent);
+                }
+                let (w, image) = next_block(prompt, pos, block as usize);
+                let last = pos + w == n;
+                target_block(&mut self.dev.rows, &mut self.dev.index, &mut self.dev.live, prompt, pos, w, image);
+                if cancel_at.is_some_and(|c| c < pos + w) {
+                    return self.stop_blocks(prompt, plan, pos, false);
+                }
+                draft_block(&mut self.dev.draft, &self.dev.rows, pos, w, last);
+                let eligible = !image && w == block as usize && !last;
+                let (keep, skip) = block_captures(plan, tile, pos as u64, (pos + w) as u64, eligible);
+                for slot in skip {
+                    self.table.skip_capture(slot);
+                }
+                if let Some(slot) = keep {
+                    self.dev.keep(slot);
+                }
+                consistent = eligible;
+                pos += w;
+            }
+            let written = (n + gen).min(ctx as usize);
+            for p in n..written {
+                self.dev.rows[p] = self.noise();
+                if p % INDEX_ROWS == INDEX_ROWS - 1 {
+                    self.dev.index[p / INDEX_ROWS] = index_entry(&self.dev.rows, p / INDEX_ROWS);
+                }
+            }
+            self.dev.live = self.noise();
+            self.dev.draft = self.noise();
+            self.table.tiles_done(prompt, &[], n as u64 / tile);
+            self.table.prefill_end(prompt, &[], n as u64);
+            self.table.request_end(true, written as u64);
+            plan.resume
+        }
+
+        /// `Snapshots::stopped` after `rows` rows of a block pass.
+        fn stop_blocks(&mut self, prompt: &[i32], plan: &Plan, rows: usize, consistent: bool) -> u64 {
+            let tiles = rows as u64 / self.dev.shape.tile;
+            self.table.tiles_done(prompt, &[], tiles);
+            self.table.prefill_end(prompt, &[], rows as u64);
+            if let Some(slot) = consistent.then(|| self.table.keep_stop(prompt, &[])).flatten() {
+                self.dev.keep(slot);
+                self.table.tiles_done(prompt, &[], tiles);
+            }
+            self.table.request_end(true, rows as u64);
+            plan.resume
+        }
+    }
+
+    /// The block a block verifier runs at `pos`, `(rows, image)`: a block that would reach an
+    /// image token is an image block of [`IMAGE_ROWS`] rows (the blocks after it are off the tile
+    /// boundaries); a text block is `block` rows while that many are left, then a narrower one
+    /// (not the last when more than half a block is left), then the tail of the prompt.
+    fn next_block(prompt: &[i32], pos: usize, block: usize) -> (usize, bool) {
+        let left = prompt.len() - pos;
+        let w = if left < block && left > block / 2 { block / 2 } else { left.min(block) };
+        if prompt[pos..pos + w].contains(&IMAGE) {
+            (IMAGE_ROWS.min(left), true)
+        } else {
+            (w, false)
+        }
+    }
+
+    fn index_entry(rows: &[u64], entry: usize) -> u64 {
+        rows[entry * INDEX_ROWS..(entry + 1) * INDEX_ROWS].iter().fold(0, |h, &r| mix(h, r))
+    }
+
+    /// The target's pass over a block: each row's arithmetic depends on the block it runs in, an
+    /// indexer entry is written with its last row, and the state reads every row.
+    #[allow(clippy::too_many_arguments)]
+    fn target_block(rows: &mut [u64], index: &mut [u64], live: &mut u64, prompt: &[i32], pos: usize, w: usize, image: bool) {
+        let arithmetic = mix(mix(pos as u64, w as u64), image as u64);
+        for p in pos..pos + w {
+            rows[p] = mix(row(prompt, p), arithmetic);
+            *live = mix(*live, rows[p]);
+            if p % INDEX_ROWS == INDEX_ROWS - 1 {
+                index[p / INDEX_ROWS] = index_entry(rows, p / INDEX_ROWS);
+            }
+        }
+    }
+
+    /// The drafter reads a block: a context pass, or behind the prompt's last block a proposal.
+    fn draft_block(draft: &mut u64, rows: &[u64], pos: usize, w: usize, last: bool) {
+        *draft = rows[pos..pos + w].iter().fold(mix(*draft, 1 + last as u64), |h, &r| mix(h, r));
+    }
+
+    struct Cold {
+        rows: Vec<u64>,
+        index: Vec<u64>,
+        live: u64,
+        draft: u64,
+    }
+
+    /// A cold block pass of `prompt` up to `upto` rows, which must be the end of one of its blocks.
+    fn cold_blocks(shape: Shape, prompt: &[i32], upto: usize) -> Cold {
+        let mut c = Cold { rows: vec![0; shape.rows as usize], index: vec![0; shape.rows as usize / INDEX_ROWS], live: 0, draft: 0 };
+        let mut pos = 0;
+        while pos < upto {
+            let (w, image) = next_block(prompt, pos, shape.block as usize);
+            target_block(&mut c.rows, &mut c.index, &mut c.live, prompt, pos, w, image);
+            draft_block(&mut c.draft, &c.rows, pos, w, pos + w == prompt.len());
+            pos += w;
+        }
+        assert_eq!(pos, upto, "a resume at {upto} inside a block of a cold pass");
+        c
     }
 
     #[test]
@@ -870,8 +1630,19 @@ mod tests {
 
     #[test]
     fn alternating_conversations_resume_exactly_what_a_cold_prefill_writes() {
-        for (kept, parked, slot_rows, seed) in [(4, 2, 64, 1u64), (2, 1, 32, 2), (8, 3, 128, 3), (4, 4, 16, 4)] {
-            let mut e = Engine::new(kept, parked, slot_rows);
+        for (shape, kept, parked, slot_rows, seed) in [
+            (TILED, 4, 2, 64, 1u64),
+            (TILED, 2, 1, 32, 2),
+            (TILED, 8, 3, 128, 3),
+            (TILED, 4, 4, 16, 4),
+            (WHOLE, 1, 2, ROWS, 5),
+            (WHOLE, 4, 3, ROWS, 6),
+            (WHOLE, 2, 1, ROWS, 7),
+            (BLOCKS, 4, 0, ROWS, 8),
+            (BLOCKS, 8, 0, ROWS, 9),
+            (BLOCKS, 2, 0, ROWS, 10),
+        ] {
+            let mut e = Engine::with(shape, kept, parked, slot_rows);
             let mut rng = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
             let mut next = |m: u64| {
                 rng ^= rng << 13;
@@ -891,7 +1662,9 @@ mod tests {
                     // the conversation's next turn: its prompt, the reply, the new message
                     let t = &mut talks[pick];
                     for _ in 0..1 + next(12) {
-                        t.push(1000 + next(50) as i32);
+                        // a block verifier also gets images, which move its blocks off the tiles
+                        let image = shape.block > 0 && next(30) == 0;
+                        t.push(if image { IMAGE } else { 1000 + next(50) as i32 });
                     }
                     if t.len() + 8 >= ROWS as usize {
                         *t = [system.clone(), vec![100 * (pick as i32 + 1)]].concat();
@@ -915,7 +1688,7 @@ mod tests {
                 let s = e.tier.stats();
                 assert!(s.entries <= parked && s.evictions <= s.parks && s.restores <= s.parks + s.restores);
             }
-            assert!(hits > 100 && restores > 10, "{hits} hits, {restores} restores");
+            assert!(hits > 100 && (parked == 0 || restores > 10), "{hits} hits, {restores} restores");
         }
     }
 
@@ -948,6 +1721,131 @@ mod tests {
         assert_eq!(e.request(&third, true, 5, None), Some(0));
     }
 
+    // An engine whose kept position holds every row (Qwen4 Direct one row at a time): a side
+    // request parks the held prompt whole, and its next turn resumes one row before the old end.
+    #[test]
+    fn a_whole_state_engine_parks_the_main_conversation_for_a_side_request() {
+        for kept in [1, 4] {
+            let mut e = Engine::with(WHOLE, kept, 2, ROWS);
+            let main: Vec<i32> = (1..=60).collect();
+            assert_eq!(e.request(&main, true, 5, None), Some(0));
+            let side: Vec<i32> = (900..910).collect();
+            assert_eq!(e.request(&side, true, 3, None), Some(0));
+            assert!(e.tier.last().parked);
+            let mut next = main.clone();
+            next.extend(500..520);
+            assert_eq!(e.request(&next, true, 5, None), Some(59), "one row before the old end");
+            assert!(e.tier.last().restored);
+            // the same turn without parking reads its prompt again
+            let mut off = Engine::with(WHOLE, kept, 0, ROWS);
+            off.request(&main, true, 5, None);
+            off.request(&side, true, 3, None);
+            assert_eq!(off.request(&next, true, 5, None), Some(0));
+        }
+    }
+
+    // A next turn that changes rows below the kept position, a cancelled prompt and a parked
+    // prompt that a full arena evicts: each resumes no further than what a cold read writes
+    // (`Engine::request` checks every row and the state it takes over).
+    #[test]
+    fn a_whole_state_engine_resumes_only_rows_a_cold_read_writes() {
+        let main: Vec<i32> = (1..=60).collect();
+        let side: Vec<i32> = (900..910).collect();
+        // rows changed below the kept position, after a side request: nothing to resume
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        e.request(&main, true, 5, None);
+        e.request(&side, true, 3, None);
+        let mut changed = main.clone();
+        changed[30] = 7777;
+        changed.extend(500..510);
+        assert!(e.request(&changed, true, 5, None).unwrap() <= 30);
+        // a prompt cancelled after 40 rows resumes from no further than its stop
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(40)), Some(0));
+        assert!(e.request(&main, true, 5, None).unwrap() <= 40);
+        // three conversations, two parking slots: the one parked longest ago is evicted and
+        // read again; the others come back
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        let talks: Vec<Vec<i32>> = (0..3).map(|i| (1..=40).map(|t| t + 100 * i).collect()).collect();
+        for t in &talks {
+            e.request(t, true, 3, None);
+        }
+        e.request(&side, true, 3, None);
+        assert_eq!(e.tier.stats().evictions, 1);
+        let turn = |t: &Vec<i32>| [t.clone(), vec![5000]].concat();
+        assert_eq!(e.request(&turn(&talks[0]), true, 3, None), Some(0), "evicted");
+        assert_eq!(e.request(&turn(&talks[2]), true, 3, None), Some(39));
+        assert!(e.tier.last().restored);
+    }
+
+    // A block verifier keeps a position only at the end of a full text block that is not the
+    // prompt's last: a next turn resumes there with the rows, the indexer entries below it, the
+    // state and the drafter's context of a cold read (`Engine::blocks` checks each of them).
+    #[test]
+    fn a_block_verifier_resumes_only_at_the_full_blocks_of_a_cold_read() {
+        let main: Vec<i32> = (1..=60).collect();
+        let turn = |p: &[i32], more: std::ops::Range<i32>| [p, &more.collect::<Vec<_>>()].concat();
+        // blocks 0..56 by 8 and a tail of 4: the anchor (48) and the ladder behind it are kept
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, None), Some(0));
+        assert_eq!(e.table.held_boundaries(), vec![24, 40, 48]);
+        assert_eq!(e.request(&turn(&main, 500..520), true, 5, None), Some(48));
+        // a prompt of 61 rows: generation completes the indexer entry of rows 60..64, and the
+        // next turn still resumes at a position the prompt pass wrote everything below
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        let odd = turn(&main, 61..62);
+        e.request(&odd, true, 7, None);
+        let next = turn(&odd, 900..930);
+        assert_eq!(e.request(&next, true, 3, None), Some(48));
+        // an image at row 20: the blocks behind it end off the tile boundaries, so the positions
+        // the plan keeps there are dropped, and the next turn reads its prompt again
+        let mut pic = main.clone();
+        pic[20] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&pic, true, 5, None);
+        assert_eq!(e.table.stats().held_positions, 0);
+        assert_eq!(e.request(&turn(&pic, 500..520), true, 5, None), Some(0));
+        // an image block that ends at a planned position (14..16, run because of the image at
+        // row 19) is no place to keep either: a next turn without that image runs 12..20 cold
+        let mut two: Vec<i32> = (1..=36).collect();
+        (two[2], two[19]) = (IMAGE, IMAGE);
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&two, true, 5, None);
+        assert_eq!(e.request(&turn(&two[..19], 500..531), true, 5, None), Some(0));
+        // with the image at row 60 every block before it is a full text block
+        let mut late = turn(&main, 61..90);
+        late[60] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&late, true, 5, None);
+        assert_eq!(e.request(&turn(&late, 500..520), true, 5, None), Some(56));
+    }
+
+    // A cancelled block pass keeps the state behind its last full block when it stops between
+    // blocks, and none when it stops inside one (the drafter has not read that block yet).
+    #[test]
+    fn a_cancelled_block_pass_keeps_only_a_state_a_cold_read_reaches() {
+        let main: Vec<i32> = (1..=60).collect();
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(24)), Some(0));
+        assert_eq!(e.table.held_boundaries(), vec![24]);
+        assert_eq!(e.request(&main, true, 5, None), Some(24));
+        // inside the block 16..24: the rows up to 16 are held, without a state to resume from
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(21)), Some(0));
+        assert_eq!(e.table.stats().held_positions, 0);
+        assert_eq!(e.request(&main, true, 5, None), Some(0));
+        // two image blocks, two full blocks, a narrower block 20..24 that is not the last, and a
+        // tail: a cancel at 24 stops behind the narrower block, which a cold read of a longer
+        // prompt does not run, so nothing is kept there (a longer prompt resumes nowhere)
+        let mut short: Vec<i32> = (1..=26).collect();
+        short[2] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&short, true, 5, Some(24));
+        assert_eq!(e.table.stats().held_positions, 0);
+        let longer = [short.clone(), (100..120).collect()].concat();
+        assert_eq!(e.request(&longer, true, 5, None), Some(0));
+    }
+
     #[test]
     fn chunks_cover_the_tiles_a_copy_asks_for() {
         for tile in [1u64, 2, 4, 8] {
@@ -970,7 +1868,7 @@ mod tests {
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap();
         let caches: Vec<Span> = (0..3).map(|_| arena.persistent(4 * chunk, CACHE_LINE).unwrap()).collect();
         let live = [arena.persistent(8192, CACHE_LINE).unwrap(), arena.persistent(4096, CACHE_LINE).unwrap()];
-        let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024 };
+        let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
         assert_eq!(rows.chunk_bytes().unwrap(), (chunk, 64));
         let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500, copy: Default::default() };
         let plan = park_plan(&ask, &rows, 256, slot_bytes(&live), 4, 0, None).unwrap();

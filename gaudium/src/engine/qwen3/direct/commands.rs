@@ -2,7 +2,8 @@
 //! Start with every operation and parity available through the full view.
 //! Smaller attention views are shortcuts with the same KV allocation.
 use super::Result;
-use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan};
+use crate::engine::qwen3::KV_CHUNK;
+use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan, MAX_STOCK_SHARED_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Attention {
@@ -37,7 +38,7 @@ impl Attention {
 }
 
 /// Optional groups, in order of bit position in the diagnostic mask.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Decode,
     Prompt,
@@ -79,6 +80,42 @@ impl Coverage {
     }
 }
 
+/// The forms of paged attention a load prepares. The attention of 16 and 256 rows, and of whole
+/// groups in a 512-row tile, is always there. Without a form of its own a width runs the next
+/// always-present one: the same sums in the same order for its own rows, at the
+/// cost of the wider tile.
+// TODO(rusty-bends-overhaul): every width has a program for every group of the layout, its own or
+// its host's, whatever the forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Forms {
+    /// One-row attention of its own (else the 16-row one).
+    pub one: bool,
+    /// Eight-row attention of its own (else the 16-row one).
+    pub eight: bool,
+    /// 64- and 128-row attention of their own (else the 256-row one).
+    pub short: bool,
+    /// The first groups where the 512-row tile has programs of one to three pages for the last
+    /// group it reaches. Past them it runs the group's four pages, the unreached ones masked.
+    pub tails: u64,
+}
+impl Forms {
+    /// Only what every load prepares.
+    pub(super) const NONE: Self = Self { one: false, eight: false, short: false, tails: 0 };
+    /// Every form, for a layout of `groups` groups.
+    pub(super) const fn all(groups: u64) -> Self {
+        Self { one: true, eight: true, short: true, tails: groups }
+    }
+    /// The width whose programs a tile of `t` rows runs.
+    pub(super) const fn host(self, t: u32) -> u32 {
+        match t {
+            1 if !self.one => 16,
+            8 if !self.eight => 16,
+            64 | 128 if !self.short => 256,
+            _ => t,
+        }
+    }
+}
+
 // Command pages of the paired 512-row prompt stages: 1807 to 1867 measured
 // with attention glue, depending on where the fold list places each fold.
 const TALL_PAGES: usize = 2350;
@@ -86,9 +123,56 @@ const TALL_PAGES: usize = 2350;
 // one-page programs of three pages each.
 const DIAGONAL_PAGES: usize = 32;
 
+/// Attention layers of the target.
+const LAYERS: usize = 16;
+/// Pages the bill of paged attention keeps over its count: the same programs took one page more
+/// at another address.
+const PAGED_SPARE: usize = 8;
+
+/// Command pages of the paged attention programs (`step::pages::Plan`) of `groups` groups in
+/// `forms`, counted per program shape: a resident group program takes 3 pages in 1, 8, 16 and 256
+/// rows and 10 in 512 (9 in the first group; 3, 5 and 8 for one, two and three pages of keys), the three
+/// copies of a loaded group one each, a fold one. The card took what this counts at 3, 8 and 16
+/// groups (BF16: 955, 2,205 and 4,205 pages; FP8: 2,244, 5,593 and 10,953 with compact
+/// statistics).
+// TODO(rusty-bends-overhaul): the bill covers the programs of every group of the layout.
+fn paged_bill(fp8: bool, compact: bool, groups: u64, forms: Forms) -> Result<usize> {
+    let g = usize::try_from(groups).ok().filter(|&g| g < 1 << 20).ok_or("too many groups of paged attention")?;
+    let tails = usize::try_from(forms.tails)?.min(g);
+    // the query and answer copies of every layer, all that a width on another's programs has
+    let ends = 2 * LAYERS;
+    let own = 3 * LAYERS * g + g + ends;
+    let mut n = PAGED_SPARE + 2 * own;
+    n += if forms.one { own } else { ends };
+    n += if forms.eight { own } else { ends };
+    n += if forms.short {
+        3 * LAYERS * g + 2 * (3 * g + ends) + SHARED_GROUPS
+    } else {
+        2 * ends + usize::from(fp8)
+    };
+    if fp8 {
+        n += LAYERS * (10 * g - usize::from(g > 0)) + g + ends + tails * TAIL_PAGES;
+        n += if compact { STAGED_PAGES } else { 0 };
+    }
+    Ok(n)
+}
+/// Pages of the programs that serve every loaded group, in 64 and 128 rows.
+const SHARED_GROUPS: usize = 13;
+/// Pages of the 512-row programs of one, two and three pages of one group, and of their folds.
+const TAIL_PAGES: usize = LAYERS * (3 + 5 + 8) + 3;
+/// Pages of the four staged diagonal programs.
+const STAGED_PAGES: usize = 12;
+/// Whether a layout of `groups` groups folds with the compact statistics.
+fn compacts(fp8: bool, groups: u64) -> bool {
+    fp8 && super::step::pages::cstat()
+        && groups * (super::step::pages::GROUP_ROWS / KV_CHUNK) <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Choice {
     pub coverage: Coverage,
+    /// The forms of paged attention (every one of a layout of one page, which has none).
+    pub forms: Forms,
     pub plan: StockCommandPlan,
 }
 
@@ -104,6 +188,20 @@ impl Choice {
     }
 }
 
+/// What a load prepares beyond its required programs, where it fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extra {
+    Set(Group),
+    /// `Forms::one`, `Forms::eight` and `Forms::short`.
+    One,
+    Eight,
+    Short,
+    /// The 512-row tile's short programs of one more group (`Forms::tails`).
+    Tail,
+}
+/// The groups whose short programs come before every other optional form.
+const FIRST_TAILS: u64 = 4;
+
 /// Only choices which change the prepared list inventory affect the bill.
 /// The host tower needs a separate embedding gather so callers can replace
 /// its rows. Text-only programs can issue that gather with the next work.
@@ -114,7 +212,17 @@ pub(super) struct Profile {
     pub images: bool,
     /// Layers and patch slots of the on-card vision encoder; none with a host one.
     pub encoder: Option<[usize; 2]>,
+    /// Command pages of the prefix parking copies (`reuse::pages`).
+    pub park: usize,
 }
+
+/// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
+/// At 262,144: three kept positions and the exact end of both banks, what the copies take
+/// (`reuse::pages`, 64 with a drafter, 24 for a seed). At 4,096 the measured pages of the
+/// earlier copies; one kept position and the end take fewer (52, 28 for a seed), and the larger
+/// bill keeps the command sets that load was measured with.
+// TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
+pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
 
 /// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
 /// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
@@ -151,8 +259,10 @@ impl Profile {
             (false, false) => 12202,
         };
         CommandFootprint {
-            command_pages: commands + if self.prefix { 126 } else { 0 } + self.encoder_pages().command_pages,
-            kernel_windows: if self.fp8 { 31 } else { 30 } + self.encoder_pages().kernel_windows,
+            command_pages: commands
+                + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
+                + self.encoder_pages().command_pages,
+            kernel_windows: if self.fp8 { 32 } else { 30 } + self.encoder_pages().kernel_windows,
         }
     }
 
@@ -173,19 +283,22 @@ impl Profile {
         std::array::from_fn(|i| (order[i], pages[i]))
     }
 
-    pub(super) fn for_context(self, paged: bool) -> Result<Vec<Choice>> {
-        if !paged {
+    /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
+    /// none for one page of K/V).
+    pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
+        if groups == 0 {
             return self.choices();
         }
-        self.long_choices(u64::MAX)
+        self.long_choices(u64::MAX, groups)
     }
 
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
     // attention layers and both recurrent banks exactly once. The 512
     // prompt views share the mandatory first-tile programs. Keep them
     // together even when running with a smaller command pool.
-    fn long_choices(self, budget: u64) -> Result<Vec<Choice>> {
+    fn long_choices(self, budget: u64, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
+        // (measured at 16 groups; the paged attention is billed for the layout's own groups below)
         let (commands, windows, pages) = match (self.fp8, self.images) {
             // The FP8 512-row prompt sets include 240 pages each for the
             // two head groups of every seeded recurrence chain, and 50 each
@@ -193,7 +306,7 @@ impl Profile {
             (true, false) => (15246, 34, [1426, 3970, 2480, 1548, 1444, 1452, 1452, 1299]),
             (true, true) => (15250, 34, [1412, 3968, 2480, 1548, 1430, 1440, 1440, 1299]),
             // BF16 windows include the row-parallel prompt prep and the
-            // paired page fold, which FP8 counts in its 9 below.
+            // paired page fold, which FP8 counts in its 10 below.
             (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
             (false, true) => (16415, 33, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
         };
@@ -238,18 +351,51 @@ impl Profile {
         } else {
             0
         };
+        let compact = compacts(self.fp8, groups);
+        // The staged diagonal page of the compact statistics follows the pages before it, so
+        // that pipeline has its short programs in every group.
+        let first = Forms { tails: if compact { groups } else { 0 }, ..Forms::NONE };
+        let paged = paged_bill(self.fp8, compact, groups, first)?;
         let required = CommandFootprint {
-            command_pages: commands
+            // (the totals were measured with every form, and the compact statistics wherever FP8
+            // has them)
+            command_pages: commands - paged_bill(self.fp8, self.fp8, 16, Forms::all(16))?
+                + paged
                 + if self.fp8 { 6800 } else { 0 }
-                + prompt
                 + tall
                 + split
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
-                + if self.prefix { 62 } else { 0 }
+                + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra + self.encoder_pages().kernel_windows,
+            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
-        let groups = [
+        // In the order they are worth their pages. A short tail saves most of the attention of a
+        // tile in the first groups, and a page or two in a hundred past them. The views of a tile
+        // within its first 512 or 2,048 positions come after every form of paged attention that
+        // a layout of 262,144 positions has.
+        let mut items = vec![];
+        let mut forms = first;
+        let mut form = |pick: Extra, set: &dyn Fn(&mut Forms)| -> Result<()> {
+            let without = paged_bill(self.fp8, compact, groups, forms)?;
+            set(&mut forms);
+            items.push((pick, paged_bill(self.fp8, compact, groups, forms)?.saturating_sub(without)));
+            Ok(())
+        };
+        let tails = |to: u64| if self.fp8 && !compact { to.min(groups) } else { 0 };
+        for _ in 0..tails(FIRST_TAILS) {
+            form(Extra::Tail, &|f| f.tails += 1)?;
+        }
+        form(Extra::One, &|f| f.one = true)?;
+        form(Extra::Eight, &|f| f.eight = true)?;
+        for _ in tails(FIRST_TAILS)..tails(16) {
+            form(Extra::Tail, &|f| f.tails += 1)?;
+        }
+        form(Extra::Short, &|f| f.short = true)?;
+        items.push((Extra::Set(Prompt), prompt));
+        for _ in tails(16)..tails(groups) {
+            items.push((Extra::Tail, TAIL_PAGES));
+        }
+        items.extend([
             (Decode, decode),
             (Pairs, pairs),
             (Paired2K, paired),
@@ -257,8 +403,18 @@ impl Profile {
             (Decode2K, two),
             (Decode3K, three),
             (Tail2K, tail),
-        ];
-        Self::select(required, Coverage(Prompt.bit()), &groups, budget)
+        ].map(|(g, n)| (Extra::Set(g), n)));
+        Self::select(required, first, &items, budget).map_err(|e| {
+            format!(
+                "{e}: a long context of {} groups of paged attention needs {} command pages before \
+                 any optional program ({paged} of them its paged attention), and the command arena \
+                 holds {}",
+                groups,
+                required.command_pages,
+                MAX_STOCK_SHARED_BYTES / 4096
+            )
+            .into()
+        })
     }
 
     pub(super) fn choices(self) -> Result<Vec<Choice>> {
@@ -271,13 +427,13 @@ impl Profile {
     // is the cheapest skipped group plus the prefix it saw. At that boundary
     // at least one more important group fits and the allocation grows strictly.
     fn choices_with_budget(self, budget: u64) -> Result<Vec<Choice>> {
-        Self::select(self.required(), Coverage::default(), &self.groups(), budget)
+        Self::select(self.required(), Forms::NONE, &self.groups().map(|(g, n)| (Extra::Set(g), n)), budget)
     }
 
     fn select(
         required: CommandFootprint,
-        initial: Coverage,
-        groups: &[(Group, usize)],
+        forms: Forms,
+        items: &[(Extra, usize)],
         budget: u64,
     ) -> Result<Vec<Choice>> {
         let base = StockCommandPlan::new(required, budget)?;
@@ -285,11 +441,12 @@ impl Profile {
         let mut available = base.allocation_bytes();
         loop {
             let mut choice = Choice {
-                coverage: initial,
+                coverage: Coverage::default(),
+                forms,
                 plan: base,
             };
             let mut next = None;
-            for &(group, pages) in groups {
+            for &(item, pages) in items {
                 if pages == 0 {
                     continue;
                 }
@@ -303,7 +460,13 @@ impl Profile {
                 let bytes = plan.allocation_bytes();
                 if bytes <= available {
                     choice.plan = plan;
-                    choice.coverage.0 |= group.bit();
+                    match item {
+                        Extra::Set(group) => choice.coverage.0 |= group.bit(),
+                        Extra::One => choice.forms.one = true,
+                        Extra::Eight => choice.forms.eight = true,
+                        Extra::Short => choice.forms.short = true,
+                        Extra::Tail => choice.forms.tails += 1,
+                    }
                 } else {
                     next = Some(next.map_or(bytes, |n: u64| n.min(bytes)));
                 }
@@ -328,6 +491,7 @@ mod tests {
             prefix: mask & 2 != 0,
             images: mask & 4 != 0,
             encoder: None,
+            park: 0,
         })
     }
 
@@ -344,22 +508,71 @@ mod tests {
         }
     }
 
+    // The paged attention is billed for the layout's own groups and forms: what the card took at
+    // 3, 8 and 16 groups with every form, and a program less for each form left out.
+    #[test]
+    fn paged_attention_is_billed_by_program() -> Result<()> {
+        let all = |fp8, g| paged_bill(fp8, compacts(fp8, g), g, Forms::all(g)).unwrap() - PAGED_SPARE;
+        assert_eq!([3, 8, 16].map(|g| all(false, g)), [955, 2205, 4205]);
+        assert_eq!([3, 8, 16].map(|g| all(true, g)), [2243, 5593, 10953]);
+        for fp8 in [false, true] {
+            for g in [17, 61, 64] {
+                let bill = |forms| paged_bill(fp8, false, g, forms).unwrap();
+                let full = Forms::all(g);
+                let less = |forms| bill(full) - bill(forms);
+                let g = g as usize;
+                assert_eq!(less(Forms { one: false, ..full }), 49 * g);
+                assert_eq!(less(Forms { eight: false, ..full }), 49 * g);
+                assert_eq!(less(Forms { short: false, ..full }), 54 * g + 13 - usize::from(fp8));
+                assert_eq!(less(Forms { tails: 1, ..full }), if fp8 { 259 * (g - 1) } else { 0 });
+            }
+        }
+        Ok(())
+    }
+
+    // Every form of paged attention that a layout of 262,144 positions had is there up to that
+    // size. Longer ones leave out the forms worth the least first, and one whose required
+    // programs outgrow the command arena is refused with the numbers.
+    #[test]
+    fn a_longer_context_leaves_optional_forms_out() -> Result<()> {
+        for p in profiles() {
+            for g in 1..=16 {
+                let c = *p.for_context(g)?.last().unwrap();
+                assert_eq!(c.forms, Forms { tails: if p.fp8 { g } else { 0 }, ..Forms::all(0) }, "{p:?} {g}");
+                assert!(c.coverage.has(Group::Prompt));
+            }
+            // 1,048,576 positions
+            let mut last = *p.for_context(16)?.last().unwrap();
+            for g in 17..=64 {
+                let c = *p.for_context(g)?.last().unwrap();
+                let [a, b] = [last.forms, c.forms].map(|f| [f.one, f.eight, f.short].map(u8::from).iter().sum::<u8>());
+                assert!(b <= a, "{p:?} {g}: {:?} after {:?}", c.forms, last.forms);
+                assert!(!p.fp8 || c.forms.tails >= FIRST_TAILS, "{p:?} {g}: {:?}", c.forms);
+                last = c;
+            }
+            let g = (65..).find(|&g| p.for_context(g).is_err()).unwrap();
+            let e = p.for_context(g).unwrap_err().to_string();
+            assert!(e.contains(&format!("a long context of {g} groups")) && e.contains("command pages"), "{e}");
+        }
+        Ok(())
+    }
     #[test]
     fn long_pool_fits_whole_sets_and_stops_at_the_measured_total() -> Result<()> {
         for p in profiles() {
-            let all = p.for_context(true)?;
+            let all = p.for_context(16)?;
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
                 (true, false, false) => (31884, 0x43),
-                (true, true, false) => (31842, 0x0b),
+                (true, true, false) => (31844, 0x0b),
                 (true, false, true) => (31872, 0x43),
-                (true, true, true) => (31816, 0x0b),
-                (false, prefix, _) => (31041 - if prefix { 0 } else { 62 }, 0x5f),
+                (true, true, true) => (31818, 0x0b),
+                (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!(last.plan.footprint().command_pages, pages);
             assert_eq!(last.coverage.mask(), mask);
+            assert!(last.coverage.includes(256, Attention::Early));
             assert!(all
                 .windows(2)
                 .all(|w| w[0].plan.allocation_bytes() < w[1].plan.allocation_bytes()));
@@ -367,13 +580,9 @@ mod tests {
                 let bytes = c.plan.allocation_bytes();
                 assert!(bytes <= 128 << 20);
                 assert!(c.coverage.includes(256, Attention::Full));
-                assert!(c.coverage.includes(256, Attention::Early));
-                assert_eq!(p.long_choices(bytes)?.last().unwrap().coverage, c.coverage);
-                assert!(p.long_choices(bytes - 1).map_or(true, |smaller| smaller
-                    .last()
-                    .unwrap()
-                    .coverage
-                    != c.coverage));
+                let picks = |c: &Choice| (c.coverage, c.forms);
+                assert_eq!(picks(p.long_choices(bytes, 16)?.last().unwrap()), picks(c));
+                assert!(p.long_choices(bytes - 1, 16).map_or(true, |smaller| picks(smaller.last().unwrap()) != picks(c)));
             }
         }
         Ok(())
@@ -386,8 +595,9 @@ mod tests {
                 // It takes the room of optional short views only. The FP8 programs of a long
                 // context leave none for the larger encoder: that load is refused up front.
                 for long in [false, true] {
-                    let bare = p.for_context(long)?.last().unwrap().coverage.mask();
-                    match with.for_context(long) {
+                    let groups = if long { 16 } else { 0 };
+                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask();
+                    match with.for_context(groups) {
                         Ok(all) => assert_eq!(all.last().unwrap().coverage.mask() & !bare, 0),
                         Err(_) => assert!(long && p.fp8 && slots == 8192),
                     }
@@ -412,7 +622,7 @@ mod tests {
             let pages = with_prefix - if p.prefix { 0 } else { 126 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
             assert_eq!(max.command_pages, pages);
-            assert_eq!(max.kernel_windows, if p.fp8 { 31 } else { 30 });
+            assert_eq!(max.kernel_windows, if p.fp8 { 32 } else { 30 });
         }
         Ok(())
     }

@@ -24,6 +24,7 @@ use crate::{
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::{qwen_vl::{self, Site}, Tower};
+use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
@@ -140,6 +141,8 @@ struct Load {
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
+    /// Prompts parked beside the held one (`--prefix-park-gb`).
+    park: Option<ParkPlan>,
     stats: cache::Stats,
     teardown: Teardown,
     model: PathBuf,
@@ -177,6 +180,13 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
     Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
+}
+
+/// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
+/// what that load refuses.
+pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
+    crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
+    direct_precision(cfg, spec).map(|_| ()).map_err(|e| e.to_string())
 }
 
 struct Engine {
@@ -297,6 +307,7 @@ pub(super) fn load_with_transport(
         }
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
+    let park = options.park_plan(&spec, cfg, nic.is_some())?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -307,6 +318,7 @@ pub(super) fn load_with_transport(
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
+        park,
         stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
@@ -553,20 +565,47 @@ impl super::Options {
     }
 
     /// Validate the exact per-alias DFlash2 reservation before queue admission.
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
+    /// (as many as [`Self::kept_config`] plans).
+    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
+        let cfg = &self.kept_config(spec, cfg, profile)?;
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        let (_, report) = dflash_plan(self, cfg, spec, taps.as_ref())?;
-        report
-            .totals()
-            .into_iter()
-            .try_fold(0u64, u64::checked_add)
-            .ok_or_else(|| "Direct DFlash2 serving allocation overflow".into())
+        let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
+        Ok((plan_total(&report)?, [prefix_slots(cfg), kept]))
+    }
+
+    /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
+    /// `--prefix-cache` count as asked, or the default count shrunk to what fits beside the
+    /// context in the card's HBM. The worker is told this count and plans it as told.
+    /// `profile`: whether the load was given a staged NIC profile.
+    pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
+        // (the taps each plan below runs, as its load plans them)
+        let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
+        let taps = taps.as_ref();
+        let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+        let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
+        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), cfg.prefix_cache_asked, usable, |n| {
+            match &cfg.spec {
+                Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
+                None => plan_total(&self.serving_plan(spec, n, None, taps)?),
+            }
+            .map_err(|e| e.to_string())
+        })?;
+        Ok(with(slots))
     }
 
     /// Check the same resident plan as the worker without opening a device.
-    pub(crate) fn serving_bytes(self, spec: &ModelSpec, slots: u64, probes: Option<&Path>, profile: bool) -> Reply<u64> {
+    pub(crate) fn serving_bytes(
+        self,
+        spec: &ModelSpec,
+        slots: u64,
+        park: Option<ParkPlan>,
+        probes: Option<&Path>,
+        profile: bool,
+    ) -> Reply<u64> {
         let taps = self.tap_plan(spec, probes, profile, KV_CHUNK)?;
-        let report = self.serving_plan(spec, slots, taps.as_ref())?;
+        let report = self.serving_plan(spec, slots, park, taps.as_ref())?;
         // TODO(rusty-bends-overhaul): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
         report
@@ -576,27 +615,89 @@ impl super::Options {
             .ok_or_else(|| "Direct-SCAL serving allocation overflow".into())
     }
 
-    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, taps:Option<&DirectPlan>)
+    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, park:Option<ParkPlan>, taps:Option<&DirectPlan>)
         -> Reply<crate::engine::mem_report::MemReport>
     {
         let nic_bytes = taps.map_or(0, DirectPlan::hbm_bytes);
         let shortlist_bytes = super::shortlist::reserved_bytes(1);
-        let (plan, _) = if self.schedule == Schedule::Token {
-            DecodePlan::token(spec)?
-        } else {
-            DecodePlan::resident(spec)?
-        };
-        let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
+        let plan = self.decode_plan(spec)?;
+        let cache = cache::Layout::new(&plan, slots)
+            .and_then(|c| c.with_park(park))
+            .map_err(|e| e.to_string())?;
         allocation(&plan, cache, nic_bytes, shortlist_bytes)
             .and_then(|config| memory_plan(&plan, config, cache, nic_bytes, shortlist_bytes))
             .map_err(|e| e.to_string())
     }
+
+    fn decode_plan(self, spec: &ModelSpec) -> Reply<DecodePlan> {
+        Ok(if self.schedule == Schedule::Token {
+            DecodePlan::token(spec)?
+        } else {
+            DecodePlan::resident(spec)?
+        }
+        .0)
+    }
+
+    /// Prefix parking of a T=1 load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`): what
+    /// its parent told a worker, or what is asked beside the rest of the plan in the card's HBM
+    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Refuses
+    /// the load, with the numbers, when not even one slot fits; parks nothing, with a log line,
+    /// when the load keeps no prompt position.
+    pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
+        let block = cfg.spec.is_some();
+        self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)
+    }
+
+    /// [`Self::park_plan`] of a load that keeps `slots` positions, asked `ask`, told `told`;
+    /// `block`: a block verifier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn park_with(
+        self,
+        spec: &ModelSpec,
+        slots: u64,
+        ask: Option<&crate::prefix_park::Config>,
+        told: Option<(u64, u64)>,
+        block: bool,
+        probes: Option<&Path>,
+        profile: bool,
+    ) -> Reply<Option<ParkPlan>> {
+        // (a worker told no slot parks nothing, as one told nothing)
+        let told = told.filter(|&(n, _)| n > 0);
+        if told.is_none() && ask.is_none() {
+            return Ok(None);
+        }
+        if block || slots == 0 {
+            eprintln!(
+                "[gaudium] Qwen4 Direct prefix park: off ({})",
+                if block {
+                    "the block verifiers keep their prompt positions on the card only"
+                } else {
+                    "it parks the positions prefix reuse keeps, and this load keeps none: --prefix-cache 0"
+                }
+            );
+            return Ok(None);
+        }
+        let plan = self.decode_plan(spec)?;
+        let (base, usable) = match told {
+            Some(_) => (0, None),
+            None => (
+                self.serving_bytes(spec, slots, None, probes, profile)?,
+                crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0),
+            ),
+        };
+        cache::park(&plan, slots, told, ask, base, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}"))
+    }
 }
 
-/// Prompt positions a load of `cfg` keeps. The block verifiers keep none: a copy holds no
-/// drafter context.
+/// The HBM bytes of a memory plan.
+fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
+    Ok(report.totals().into_iter().try_fold(0u64, u64::checked_add).ok_or("Direct serving allocation overflow")?)
+}
+
+/// Prompt positions a load of `cfg` keeps (`--prefix-cache`), one row at a time or with a block
+/// verifier (whose copies also hold the drafter's context).
 pub(crate) fn prefix_slots(cfg: &EngineConfig) -> u64 {
-    if cfg.spec.is_some() { 0 } else { cfg.prefix_slots.min(crate::engine::direct_prefix::MAX_SLOTS) }
+    cfg.prefix_slots.min(crate::engine::direct_prefix::MAX_SLOTS)
 }
 
 fn memory_plan(
@@ -621,8 +722,16 @@ fn memory_plan(
         CatCheckpoints,
         "prefix-cache",
         "Direct prompt states",
-        cache.total,
+        cache.kept(),
     );
+    if cache.parked() > 0 {
+        report.add(
+            crate::verified::HbmCat::CatKv,
+            "kv-park",
+            "prompts parked beside the held one (--prefix-park-gb)",
+            cache.parked(),
+        );
+    }
     report.add(
         CatScratch,
         "shortlist",
@@ -645,8 +754,8 @@ fn memory_plan(
         || report.totals()
             != [
                 s.weights,
-                s.kv,
-                s.recurrent + cache.total,
+                s.kv + cache.parked(),
+                s.recurrent + cache.kept(),
                 s.step_io + shortlist_bytes,
                 padding + extra + nic_bytes,
             ]
@@ -785,7 +894,7 @@ fn run(
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
     let (_exclusive, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r|r.queue_member))?;
-    let layout = cache::Layout::new(&plan, load.prefix_slots)?;
+    let layout = cache::Layout::new(&plan, load.prefix_slots)?.with_park(load.park)?;
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let shortlist_bytes = super::shortlist::reserved_bytes(1);
     let config = allocation(&plan, layout, nic_bytes, shortlist_bytes)?;
@@ -931,7 +1040,7 @@ fn run(
             .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
-            let done = owner.generate(
+            let mut done = owner.generate(
                 &mut session,
                 &request,
                 &load.profile,
@@ -939,6 +1048,9 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
+            if let Ok(report) = done.as_mut() {
+                report.park = cache.park_last();
+            }
             if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
                 observer.finish()?;
             }
@@ -1181,12 +1293,12 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let (old, new) = (totals(&base), totals(&plan));
     use super::Options;
     assert_eq!(
-        Options::default().serving_bytes(&spec, 0, None, false).unwrap(),
+        Options::default().serving_bytes(&spec, 0, None, None, false).unwrap(),
         old.iter().sum::<u64>()
     );
     let token = Options::parse(Some("reports"), Some("token")).unwrap();
     assert_eq!(
-        token.serving_bytes(&spec, 0, None, false).unwrap(),
+        token.serving_bytes(&spec, 0, None, None, false).unwrap(),
         new.iter().sum::<u64>()
     );
     let sl = super::shortlist::reserved_bytes(1);
@@ -1195,10 +1307,10 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let with = memory_plan(&plan, cfg, layout, 0, sl).unwrap().totals();
     assert_eq!(with[2], new[2] + layout.total);
     assert_eq!(
-        token.serving_bytes(&spec, 4, None, false).unwrap(),
+        token.serving_bytes(&spec, 4, None, None, false).unwrap(),
         with.iter().sum::<u64>()
     );
-    assert!(token.serving_bytes(&spec, 17, None, false).is_err());
+    assert!(token.serving_bytes(&spec, 17, None, None, false).is_err());
     assert!(memory_plan(
         &plan,
         allocation(&plan, cache::Layout::default(), 0, sl).unwrap(),
@@ -1261,13 +1373,13 @@ fn fp8_formats_resolve_before_the_card() {
 /// checkpoint and the shared converter cache, has its planned bytes.
 #[cfg(test)]
 #[test]
-#[ignore = "needs GAUDIUM_Q4_MODEL, GAUDIUM_Q4_DRAFTER and the model's FP8 table and cache"]
+#[ignore = "needs GAUDIUM_QWEN4_DIR, GAUDIUM_DFLASH2_DIR and the model's FP8 table and cache"]
 fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
     use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
     let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
-    let model = var("GAUDIUM_Q4_MODEL")?;
+    let model = var("GAUDIUM_QWEN4_DIR")?;
     let mut cfg = EngineConfig::new(model.clone(), PathBuf::new());
-    cfg.spec = Some(SpecConfig { method: SpecMethod::DFlash2 { draft_model: var("GAUDIUM_Q4_DRAFTER")? }, draft_k: vec![] });
+    cfg.spec = Some(SpecConfig { method: SpecMethod::DFlash2 { draft_model: var("GAUDIUM_DFLASH2_DIR")? }, draft_k: vec![] });
     cfg.fp8_act = std::env::var("GAUDIUM_FP8_ACT").ok().map(PathBuf::from);
     cfg.fp8_cache = std::env::var("GAUDIUM_FP8_CACHE").ok().map(PathBuf::from);
     let store = SafetensorsStore::open(&model)?;
@@ -1298,4 +1410,46 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Parking bills its arena once, as K/V beside the kept positions, refuses a size that holds no
+// slot with the numbers, and is off for a load that keeps no position.
+#[cfg(test)]
+#[test]
+fn parking_adds_its_arena_to_the_plan_and_nothing_else() {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let token = super::Options::parse(Some("reports"), Some("token")).unwrap();
+    let plan = token.decode_plan(&spec).unwrap();
+    let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 100_000, copy: Default::default() };
+    let park = cache::park(&plan, 2, None, Some(&ask), 0, None).unwrap().unwrap();
+    // a slot holds the whole 4,096-row chunk (the rows asked, in whole chunks) and the
+    // recurrent pairs: the bytes of one kept position
+    assert_eq!(
+        (park.slots, park.slot_rows(), park.slot_bytes, park.state_bytes),
+        (4, 4096, 96_993_280 + 132_317_184, 132_317_184)
+    );
+    let plain = token.serving_plan(&spec, 2, None, None).unwrap();
+    let parked = token.serving_plan(&spec, 2, Some(park), None).unwrap();
+    let [a, b] = [plain.totals(), parked.totals()];
+    assert_eq!(b[1], a[1] + 4 * 229_310_464);
+    assert_eq!([b[0], b[2], b[3], b[4]], [a[0], a[2], a[3], a[4]]);
+    assert_eq!(
+        token.serving_bytes(&spec, 2, Some(park), None, false).unwrap(),
+        b.iter().sum::<u64>()
+    );
+    // what a parent told its worker is planned again the same way
+    assert_eq!(cache::park(&plan, 2, Some((4, 4096)), None, 0, None).unwrap(), Some(park));
+    assert!(cache::park(&plan, 2, Some((4, 8192)), None, 0, None).is_err());
+    assert_eq!(token.park_with(&spec, 2, None, Some((4, 4096)), false, None, false).unwrap(), Some(park));
+    assert_eq!(token.park_with(&spec, 2, None, Some((0, 0)), false, None, false).unwrap(), None);
+    // no slot fits beside the rest of the plan: the load is refused with the numbers
+    let base = plain.total_bytes();
+    let e = cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap_err().to_string();
+    assert!(e.contains("no slot of 0.21 GiB fits beside the rest of the plan"), "{e}");
+    let small = crate::prefix_park::Config { bytes: 100 << 20, ..ask };
+    assert!(cache::park(&plan, 2, None, Some(&small), 0, None).is_err());
+    // nothing asked, no kept position, or a block verifier: nothing is parked
+    assert_eq!(token.park_with(&spec, 2, None, None, false, None, false).unwrap(), None);
+    assert_eq!(token.park_with(&spec, 0, Some(&ask), None, false, None, false).unwrap(), None);
+    assert_eq!(token.park_with(&spec, 2, Some(&ask), None, true, None, false).unwrap(), None);
 }

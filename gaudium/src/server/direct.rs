@@ -7,7 +7,7 @@ use std::path::PathBuf;
 mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
-pub(super) use aliases::admit;
+pub(super) use aliases::{admit, family_of};
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
 pub(super) enum Comparison {
@@ -288,11 +288,12 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: options.serving_bytes(
-            &spec, slots,
-            crate::nic::options::get().probes_for(Some(&model.id)).as_deref(),
-            nic.is_some(),
-        )?,
+        resident_bytes: {
+            let probes = crate::nic::options::get().probes_for(Some(&model.id));
+            let ask = crate::prefix_park::config_for(Some(&model.id));
+            let park = options.park_with(&spec, slots, ask.as_ref(), None, false, probes.as_deref(), nic.is_some())?;
+            options.serving_bytes(&spec, slots, park, probes.as_deref(), nic.is_some())?
+        },
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
@@ -333,6 +334,7 @@ mod tests {
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
+                        kept: [0; 2],
                     },
                 ),
                 (
@@ -342,6 +344,7 @@ mod tests {
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
+                        kept: [0; 2],
                     },
                 ),
             ]
@@ -437,7 +440,7 @@ pub fn run_dspine_server(
         cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
             key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
         }){
-        return Err("--serve --q3-direct requires an external lease, context 4096 or 262144 and one lane".into())
+        return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
     }
     cfg.audio_max_tokens=0;
     cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;

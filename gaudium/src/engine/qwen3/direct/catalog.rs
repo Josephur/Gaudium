@@ -44,7 +44,7 @@ pub(super) const GA_ARGMAX_PIN:[u8;48]=pin("4239fad17da1f63faa088212d7c8e70e0821
 pub(super) const GA_RMSNORM_PIN:[u8;48]=pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161");
 const GDN_F32R_PIN:[u8;48]=pin("8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b");
 const GDN_F32V_PIN:[u8;48]=pin("962fb6d8ddf1122c8217d73aa7b32667763477a6fc63c0bfd2d6a01f05cb930b398d1f0d80c956377159ac3b3a9d024c");
-pub(super) const GDN_F32S_PIN:[u8;48]=pin("1dd71af6021f61519ca13deacee913ec947311939c616073067117a5787212f9007a59c8367dd09f697ab7e72361dbeb");
+pub(super) const GDN_F32S_PIN:[u8;48]=pin("722e5f6eb47db4839a54b3d129bc49bc8402ff52a4028e698a252a73e23acc5d0db0e3ff8b1b185180f396f6c68160cf");
 pub(super) const GDN_GATE_PIN:[u8;48]=pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03");
 const GDN_POSTD_FP8_PIN:[u8;48]=pin("89879bf762abc91e72ba43d633a6ad0f82d700937c03a6cce67f3a204fe2dbf2589d1f9e39279ed4fa72dd2eb03765cd");
 const GDN_POSTDZ_PIN:[u8;48]=pin("e8d83f081dbf70199f3d3713e8290d6f8d28950aec28d76dfe1f30114c8f1f079e3a230ff6406edb25bf36327da891f9");
@@ -264,6 +264,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
 ];
 
 mod paged;
+pub(super) use paged::{fold, LISTED_FOLD};
 
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
     CATALOG
@@ -923,6 +924,49 @@ pub(super) static CATALOG: &[Entry] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2cf_exec::arena::Arena;
+    // Past the listed 64 pages, a fold of any page count is the listed fold's text, grid and
+    // operands with inputs of that many pages: made once, and only for the plain builds.
+    #[test]
+    fn a_fold_past_the_listed_pages_has_the_listed_contract_at_its_pages() -> crate::engine::qwen3::direct::Result<()> {
+        let listed = |t: u32, build: u32| {
+            paged::entries()
+                .find(|e| e.guid == "gaudium_attn_combine" && e.params == [64, build] && e.program.sig.space.grid[0] == 6 * t)
+                .unwrap()
+                .program
+        };
+        for (t, build) in [(1, 1), (8, 1), (16, 1), (64, 1), (128, 1), (256, 1), (512, 1), (256, 2), (512, 2)] {
+            let base = listed(t, build);
+            for n in [65, 244, 256] {
+                let e = fold(t, n, build)?;
+                assert!(std::ptr::eq(e, fold(t, n, build)?));
+                let p = e.program;
+                assert_eq!((e.guid, e.params, p.file, p.spec.text_sha384), ("gaudium_attn_combine", &[n, build][..], base.file, base.spec.text_sha384));
+                assert_eq!((p.sig.space, p.sig.ops, p.sig.scalars), (base.sig.space, base.sig.ops, &[n][..]));
+                let rows = 6 * t;
+                assert_eq!(p.sig.dims, [&[256, rows, 4 * n][..], &[64, 2, rows, 4 * n], &[256, rows, 4]]);
+                // its views: n pages of partials and statistics, and the output
+                let bytes = [256 * rows * 4 * n, 128 * rows * 4 * n, 256 * rows * 4].map(|b| u64::from(b) * 4);
+                let mut at = 0x1001_6000_8000_0000;
+                let views = bytes.map(|b| {
+                    let v = Arena::hbm(at, b).unwrap().backing();
+                    at += b.next_multiple_of(1 << 21);
+                    v
+                });
+                let args = p.args(&views)?;
+                assert!((p.spec.validate)(&args, &[n], &p.sig.space).is_ok());
+                assert!((p.spec.validate)(&args, &[n - 1], &p.sig.space).is_err());
+                assert!((p.spec.validate)(&args[..2], &[n], &p.sig.space).is_err());
+                let short = [views[0].subspan(0, bytes[0] / 2)?, views[1], views[2]];
+                assert!(p.args(&short).is_err());
+            }
+            // the listed pages keep their listed folds
+            assert!(fold(t, 64, build).is_err());
+        }
+        // a compact fold keeps a weight per page in VLM: none is made past the listed pages
+        assert!(fold(512, 65, 3).is_err() && fold(1, 65, 2).is_err());
+        Ok(())
+    }
     // A graph node resolves only when exactly one entry has its GUID,
     // parameters, operand kinds and shapes. Paged views resolve by first
     // match, so a new paged contract must not duplicate any of them.

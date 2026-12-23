@@ -241,7 +241,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, fp8: bool) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
     let mut reduced = Vec::new();
     let mut active = 0;
@@ -256,7 +256,11 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             let want = match field {
                 "mw_pos" => 32 * rows,
                 "mw_scnt" => 256 * lists,
-                "mw_xg2" | "mw_yb2" => 4096 * 512 * lists,
+                "mw_yb2" => 4096 * 512 * lists,
+                "mw_xg2" if !fp8 => 4096 * 512 * lists,
+                // (FP8 experts: one byte an entry, and one scale a slot row on each side)
+                "mw_xg8" if fp8 => 2048 * 512 * lists,
+                "mw_xs2" | "mw_as2" if fp8 => 4 * 512 * lists,
                 _ => {
                     let Some((n, field)) =
                         field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
@@ -268,7 +272,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
                     }
                     match field {
                         "GU" => 512 * 2048,
-                        "ACT" => 512 * 1024,
+                        "ACT" if !fp8 => 512 * 1024,
+                        "ACT8" if fp8 => 512 * 512,
                         _ => continue,
                     }
                 }
@@ -286,7 +291,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             active += 1;
         }
     }
-    if active != 40 * (4 + 2 * lists) {
+    let shared = if fp8 { 6 } else { 4 };
+    if active != 40 * (shared + 2 * lists) {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{rows}"
         ));
@@ -510,7 +516,7 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, rows)?;
+        grouped_workspace(&mut kept, rows, spec.fp8_moe_experts)?;
         prompt_lifetimes(&nodes, &mut kept, prompt_sections(rows))?;
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -724,7 +730,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, spec.fp8_moe_experts)?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -946,7 +952,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, spec.fp8_moe_experts)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();

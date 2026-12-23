@@ -18,6 +18,7 @@ use crate::engine::direct_vit::{
     qwen_vl::{self, Encoder, Fault, QwenVision},
     DirectVit, Tower,
 };
+use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
@@ -185,16 +186,20 @@ pub(super) struct Runner<'a> {
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
-    cache: Option<super::snapshot::Cache>,
+    cache: Option<super::reuse::Reuse>,
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
+    /// What the rows of the rotary tables hold (the load writes every slot's own position).
+    rope_rows: crate::engine::rope::RopeRows,
     observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
     // The conversions of the retained FP8 values in this request.
     values8_done: step::pages::Values8,
     // Rows of the drafter's context rings (0 = linear caches).
     draft_ring: u64,
+    /// Drafter context rows a proposal reads behind its position (0 without a drafter).
+    draft_window: usize,
     // Prompt positions below this bound need no drafter context in this
     // request: later prompt rows overwrite their ring slots.
     draft_skip: usize,
@@ -208,7 +213,7 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
 
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-fn tall_pairs(long: bool, fp8: bool) -> bool {
+pub(super) fn tall_pairs(long: bool, fp8: bool) -> bool {
     long && fp8 && super::layout::pair512() && step::list_order() && step::row_split()
 }
 
@@ -249,6 +254,20 @@ fn draft_skip() -> bool {
     std::env::var("GAUDIUM_DIRECT_DRAFT_SKIP").map_or(true, |v| v.trim() != "0")
 }
 
+/// Bytes of one row of a rotary table (128 F32 lanes).
+const ROPE_ROW: u64 = 128 * 4;
+
+/// The rotary table rows a request's launches can read: its prompt (in whole 512-row tiles, as
+/// the padded last tile runs), its reply, the widest verify window past the last accepted row,
+/// and the drafts' lookahead (`rope::ROW_MARGIN`).
+// TODO(rusty-bends-overhaul): every row a launch of the request reads (prompt tiles, decode,
+// verify windows and lookahead) is below rope_need(prompt, max_new, widths).
+pub(super) fn rope_need(prompt: u64, max_new: u64, widths: &[u64]) -> u64 {
+    let wide = widths.iter().copied().max().unwrap_or(0) + 1;
+    let reply = prompt.saturating_add(max_new).saturating_add(wide).saturating_add(crate::engine::rope::ROW_MARGIN as u64);
+    reply.max(prompt.next_multiple_of(512))
+}
+
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -257,26 +276,47 @@ impl Runner<'_> {
         self.reports.as_ref().map(|_| Instant::now())
     }
 
-    fn install_images(
+    /// Makes rows `[0, need)` of the rotary tables hold this request's positions: its form
+    /// (`positions`) and its images' M-RoPE rows. Only the 4,096-row blocks that hold something
+    /// else are written (`rope::RopeRows`): a text request of the form the tables hold costs
+    /// nothing, leaving an image request restores the blocks from its first image up to the
+    /// rows the next request reads, and a change of form writes only the request's own rows.
+    /// Returns the rows written.
+    // TODO(rusty-bends-overhaul): no launch of a request reads a table row of another form or
+    // of another request's images: every row it reads is below `need`.
+    fn install_positions(
         &mut self,
         model: &super::ModelSpec,
-        vs: &crate::vision::VisionSpec,
+        rope: &crate::engine::rope::RopePlan,
+        positions: crate::engine::rope::Positions,
+        sections: Option<[u64; 3]>,
         images: Option<Images>,
-    ) -> Result<()> {
-        if self.images.is_none() && images.is_none() {
-            return Ok(());
-        }
-        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.context())?;
-        for (name, data) in [("rope_c", cos), ("rope_s", sin)] {
+        need: u64,
+    ) -> Result<u64> {
+        let limit = self.layout.program();
+        let field = |name: &str| -> Result<u64> {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
-            if f.bytes != data.len() as u64 || f.offset + f.bytes > self.layout.weight_bytes {
+            if f.bytes != limit * ROPE_ROW || f.offset + f.bytes > self.layout.weight_bytes {
                 return Err("invalid rotary table".into());
             }
-            self.lease.before_program()?;
-            self.s.upload_range(self.slab, f.offset, &data)?;
-        }
+            Ok(f.offset)
+        };
+        let (cos_at, sin_at) = (field("rope_c")?, field("rope_s")?);
+        let first = images.as_ref().and_then(|v| v.layout.first_image_slot());
+        let (s, slab, lease) = (&mut *self.s, self.slab, self.lease);
+        let rows = self.rope_rows.update(positions, first, need.min(limit) as usize, |r| {
+            let at = r.start as u64 * ROPE_ROW;
+            let (cos, sin) = image::positions(model, rope.rope(positions), sections, images.as_ref(), r, limit)
+                .map_err(|e| e.to_string())?;
+            for (table, data) in [(cos_at, cos), (sin_at, sin)] {
+                lease.before_program().map_err(|e| e.to_string())?;
+                let data = crate::engine::rope::row_bytes(&data);
+                s.upload_range(slab, table + at, &data).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })?;
         self.images = images;
-        Ok(())
+        Ok(rows)
     }
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
@@ -905,6 +945,7 @@ fn plan(
     l: &Layout,
     extra: u64,
     tower: Option<&Tower>,
+    park: Option<&ParkPlan>,
     plan: StockCommandPlan,
 ) -> Result<crate::engine::mem_report::MemReport> {
     let (_, ledger) = memory(l, extra, plan)?;
@@ -915,7 +956,30 @@ fn plan(
         report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
         report.add(CatScratch, "vision workspace", "encoder activations", scratch);
     }
+    if let Some(p) = park {
+        report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
+    }
     Ok(report)
+}
+
+/// The memory report's line of the parked prompts.
+const PARK_PART: &str = "kv-park";
+
+/// The command profile of a load (`images`: its text-and-image programs), with the pages of
+/// the parking copies of `park`.
+fn command_profile(
+    model: &super::ModelSpec,
+    l: &Layout,
+    prefix: bool,
+    images: bool,
+    tower: Option<&Tower>,
+    park: Option<&ParkPlan>,
+) -> Result<commands::Profile> {
+    let park = match park {
+        Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
+        _ => 0,
+    };
+    Ok(commands::Profile { fp8: model.fp8_weights, prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -993,22 +1057,37 @@ pub(super) fn run(
     if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
+    if layout.context() < layout.program() {
+        eprintln!(
+            "[gaudium] Direct {source}: a context of {} positions runs the {}-position programs; its K/V caches and paged attention cover {} rows, its RoPE tables {}",
+            layout.context(),
+            layout.program(),
+            layout.kv_rows(),
+            layout.program(),
+        );
+    }
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
-    let choices = commands::Profile {
-        fp8: load.model.fp8_weights,
-        prefix: cfg.prefix_slots != 0,
-        images: load.vision.is_some(),
-        encoder: tower.as_ref().map(Tower::extent),
+    // a worker parks what its parent planned and admitted (`park_told`)
+    let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
+    let choices = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?
+        .for_context(layout.paged_groups())?;
+    if park.is_some() {
+        let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
+            .for_context(layout.paged_groups())?;
+        let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
+        if a != b {
+            eprintln!("[gaudium] Direct {source} prefix park: its copies leave command sets {:03x} where the load prepares {a:03x} without them", b);
+        }
     }
-    .for_context(layout.long())?;
     let offers = choices.iter().map(|c| c.plan).collect::<Vec<_>>();
     let largest = *offers.last().ok_or("no Direct command plans")?;
     let (mut config, _) = memory(&layout, extra, largest)?;
     config.hbm_bytes += encoder_split(tower.as_ref())?.iter().sum::<u64>();
+    config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     let config = config.validate()?;
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
@@ -1045,7 +1124,7 @@ pub(super) fn run(
             .copied()
             .ok_or("unrecognized Direct command capacity")?;
         let coverage = choice.coverage;
-        let report = plan(&layout, extra, tower.as_ref(), choice.plan)?;
+        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), choice.plan)?;
         let ledger = report.totals();
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
@@ -1269,6 +1348,7 @@ pub(super) fn run(
                     load.model.fp8_weights,
                     prob_sram,
                     values8,
+                    choice.forms,
                 )
             })
             .transpose()?;
@@ -1281,6 +1361,9 @@ pub(super) fn run(
                 "[gaudium] Direct long attention programs: {:?}",
                 s.command_footprint()
             );
+            for (kind, [n, calls, used]) in pages.as_ref().map(|p| p.census()).into_iter().flatten() {
+                eprintln!("[gaudium] Direct long attention {kind}: {n} programs, {calls} calls, {used} command pages");
+            }
         }
         let mut code = BTreeMap::new();
         let mut readouts = BTreeMap::new();
@@ -1442,7 +1525,7 @@ pub(super) fn run(
         let clear = super::clear::Reset::build(&mut s, slab, &layout, &lease)?;
         lease.before_program()?;
         let before_cache = s.free_command_pages();
-        let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())
+        let cache = super::reuse::Reuse::build(&mut s, &layout, slab.span(), load.model.fp8_weights, park, &lease)
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
         let actual = s.command_footprint();
         choice.verify(actual)?;
@@ -1478,11 +1561,16 @@ pub(super) fn run(
             clear,
             cache,
             images: None,
+            rope_rows: crate::engine::rope::RopeRows::loaded(layout.program()),
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
             draft_ring: match &load.proposals {
                 super::engine::Proposals::DSpine { dc, .. } => dc.ring,
+                super::engine::Proposals::Seed { .. } => 0,
+            },
+            draft_window: match &load.proposals {
+                super::engine::Proposals::DSpine { dc, .. } => dc.window as usize,
                 super::engine::Proposals::Seed { .. } => 0,
             },
             draft_skip: 0,
@@ -1524,13 +1612,20 @@ pub(super) fn run(
                     source
                 },
             );
-            let result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            if let Some(cache) = runner.cache.as_mut() {
+                // a cancelled pass keeps its drained rows; any other end keeps nothing
+                cache.close(matches!(result, Ok(Event::Done(..))));
+                if let Ok(Event::Done(_, _, prefix)) = &mut result {
+                    *prefix = cache.stats();
+                }
+            }
             if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
             live.end_request_with(match &result {
-                Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(_, _)) => "done",
+                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
+                Ok(Event::Done(..)) => "done",
                 _ => "error",
             });
             match result {
@@ -1630,7 +1725,7 @@ fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
     signals::term_requested() || flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
-    Event::Done(Box::new(report), vision)
+    Event::Done(Box::new(report), vision, None)
 }
 
 // TODO(rusty-bends-overhaul): only overlap a drained prefix with a
@@ -1719,6 +1814,7 @@ impl Runner<'_> {
             observer.begin(prompt);
             self.reports = Some(Default::default());
         }
+        let need = rope_need(prompt as u64, r.max_new as u64, &r.widths);
         if let Some(vs) = &load.vision {
             let images = if r.images.is_empty() {
                 None
@@ -1729,7 +1825,7 @@ impl Runner<'_> {
                 let patches = r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum();
                 let images = std::mem::take(&mut r.images);
                 self.lease.before_program()?;
-                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, &cancelled) {
+                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, self.layout.context(), &cancelled) {
                     Ok(im) => im,
                     Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
                     Err(_) if cancelled() => {
@@ -1743,17 +1839,26 @@ impl Runner<'_> {
                     patches,
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    rope_rows: self.layout.context(),
+                    rope_rows: self.layout.program(),
                     rope_delta: im.layout.delta,
                     ..Default::default()
                 });
                 Some(im)
             };
             let before = Instant::now();
-            self.install_images(&load.model, vs, images)?;
+            let written = self.install_positions(&load.model, &load.rope, r.positions, Some(vs.mrope_section), images, need)?;
             if let Some(v) = vision.as_mut() {
-                v.rope_ms = before.elapsed().as_secs_f64() * 1000.0
+                v.rope_ms = before.elapsed().as_secs_f64() * 1000.0;
+                v.rope_rows = written;
             }
+        } else {
+            self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
+        }
+        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
+        if let Some(cache) = self.cache.as_mut() {
+            // parking copies go through the live state, which the reset clears next
+            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed, r.positions)?;
+            report.park = cache.park_last();
         }
         self.reset()?;
         let mut reader = Readout::new(p, prompt, load.model.vocab);
@@ -1770,25 +1875,13 @@ impl Runner<'_> {
         let mut policy = WidthPolicy::with_cost(&r.widths, self.cost.clone());
         let mut pos = 0usize;
         let mut odd = false;
-        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
-        if reuse_allowed {
-            if let Some(cache) = self.cache.as_mut() {
-                let found = cache.resume(self.s, self.lease, &r.prompt, spine, self.fp8)?;
-                report.prefix_common = found.common as u64;
-                report.reused_tokens = found.rows as u64;
-                if found.rows > 0 {
-                    pos = found.rows.min(prompt - 1);
-                    odd = if found.rows == prompt {
-                        found.odd
-                    } else {
-                        !found.odd
-                    };
-                }
-            }
-        }
-        if !reuse_allowed {
-            if let Some(cache) = &mut self.cache {
-                cache.retire();
+        if let Some(cache) = self.cache.as_mut() {
+            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed, r.positions)?;
+            report.prefix_common = found.common as u64;
+            report.reused_tokens = found.rows as u64;
+            if found.rows > 0 {
+                pos = found.rows.min(prompt - 1);
+                odd = found.odd;
             }
         }
         if let Some(t) = readouts.as_mut() {
@@ -1976,13 +2069,15 @@ impl Runner<'_> {
                         )
                     })?
                 };
-                if reuse_allowed {
-                    if let Some(cache) = self.cache.as_mut() {
-                        if pos + covered == prompt {
-                            cache.save(self.s, self.lease, &r.prompt, odd, spine)?;
-                        } else if pair.is_some() || tall_pair || self.layout.long() {
-                            cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
-                        }
+                if let Some(cache) = self.cache.as_mut() {
+                    let end = pos + covered;
+                    // the state a cold read reaches at a boundary: a full pair (any tile of a
+                    // long context), with every drafter context row a resume reads
+                    let pairs = pair.is_some() || tall_pair || self.layout.long();
+                    let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
+                    cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
+                    if end == prompt {
+                        cache.save_end(self.s, self.lease, &r.prompt, odd)?;
                     }
                 }
                 ans
@@ -2399,27 +2494,54 @@ pub(super) fn plans(
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.
-    let mut choices = Vec::new();
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let tower = vision_tower(cfg, vs.as_ref())?;
-    for visual in [false, true] {
-        if images.is_some_and(|value| value != visual) {
-            continue;
+    let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
+        let mut choices = Vec::new();
+        for visual in [false, true] {
+            if images.is_some_and(|value| value != visual) {
+                continue;
+            }
+            let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
+            choices.extend(p.for_context(layout.paged_groups())?.into_iter().map(|c| (visual, c)));
         }
-        let p = commands::Profile {
-            fp8: model.fp8_weights,
-            prefix: cfg.prefix_slots != 0,
-            images: visual,
-            encoder: tower.as_ref().filter(|_| visual).map(Tower::extent),
-        };
-        choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
+        choices
+            .into_iter()
+            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, choice.plan))
+            .collect()
+    };
+    let park = park_plan(cfg, model, source, profile)?;
+    base(park.as_ref())
+}
+
+/// The load asks for prefix parking, or was told what to park.
+fn parks(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)
+}
+
+/// The prefix parking of a load of `cfg`: what its parent told a worker, or what is asked
+/// beside the largest plan without it (text or images).
+pub(super) fn park_plan(
+    cfg: &crate::engine::EngineConfig,
+    model: &super::ModelSpec,
+    source: &super::engine::Proposals,
+    profile: bool,
+) -> Result<Option<ParkPlan>> {
+    if !parks(cfg) {
+        return Ok(None);
     }
-    choices
-        .into_iter()
-        .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), choice.plan))
-        .collect()
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    if cfg.park_told.is_some() {
+        return super::reuse::park_for(cfg, &layout, model.fp8_weights, 0);
+    }
+    let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
+        .iter()
+        .map(|r| r.total_bytes())
+        .max()
+        .unwrap_or(0);
+    super::reuse::park_for(cfg, &layout, model.fp8_weights, rest)
 }
 
 #[cfg(test)]
@@ -2533,5 +2655,24 @@ mod prompt_tests {
                 if n < 480 { Pair::Serial } else { Pair::Both }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rope_need_tests {
+    use super::rope_need;
+    use crate::engine::rope::ROW_MARGIN;
+
+    #[test]
+    fn a_request_needs_its_prompt_tiles_its_reply_and_its_widest_verify_window() {
+        let m = ROW_MARGIN as u64;
+        // a short prompt still runs a whole 512-row tile
+        assert_eq!(rope_need(10, 0, &[]), 512);
+        assert_eq!(rope_need(10, 100, &[8, 16]), 512.max(10 + 100 + 17 + m));
+        // past the tile, the reply, the widest window past its last row and the lookahead
+        assert_eq!(rope_need(1000, 4000, &[8, 16]), 1000 + 4000 + 17 + m);
+        assert_eq!(rope_need(1000, 4000, &[]), 1000 + 4000 + 1 + m);
+        // no reply limit wraps around
+        assert_eq!(rope_need(1000, u64::MAX, &[16]), u64::MAX);
     }
 }

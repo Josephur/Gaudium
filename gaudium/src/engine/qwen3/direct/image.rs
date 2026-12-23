@@ -6,7 +6,7 @@ use crate::{
     engine::direct_vit::qwen_vl::{Encoder, Fault},
     vision::{
         kept::KeptImages,
-        mrope::{layout_prompt, mrope_rows, PromptLayout},
+        mrope::{layout_prompt, mrope_section_of, PromptLayout},
         preprocess::PreparedImage,
         VisionSpec,
     },
@@ -32,13 +32,14 @@ impl Images {
         model: &VisionSpec,
         ids: &[u32],
         images: Vec<PreparedImage>,
+        limit: u64,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Self, Fault> {
         let grids = images
             .iter()
             .map(|img| (img.grid_h, img.grid_w))
             .collect::<Vec<_>>();
-        let layout = Self::plan(model, ids, &grids).map_err(|e| e.to_string())?;
+        let layout = Self::plan(model, ids, &grids, limit).map_err(|e| e.to_string())?;
         if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
             return Err(Fault::Request("incomplete image encoding".into()));
         }
@@ -48,14 +49,16 @@ impl Images {
         Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
-    // and patch grids account for the exact rows of the projected images.
+    // and patch grids account for the exact rows of the projected images, inside the context of
+    // `limit` positions.
     pub(super) fn plan(
         model: &VisionSpec,
         ids: &[u32],
         grids: &[(usize, usize)],
+        limit: u64,
     ) -> Result<PromptLayout> {
         if ids.is_empty()
-            || ids.len() > super::LONG as usize
+            || ids.len() as u64 > limit
             || model.out_hidden != 5120
             || model.merge != 2
             || grids.is_empty()
@@ -89,7 +92,7 @@ impl Images {
     pub(super) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
         if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256 | 512)
             || u64::from(pos) + u64::from(t) > limit
-            || !super::supported_context(limit)
+            || !super::whole_pages(limit)
         {
             return Err("invalid visual step".into());
         }
@@ -115,34 +118,105 @@ impl Images {
         Ok(result)
     }
 }
-// Rebuild the full pair when entering or leaving an image request. This
-// also restores the text suffix after a shorter request or cancellation.
+// Rebuild the full pair when entering or leaving an image request, or when a
+// request takes the other form of positions than the tables hold. This also
+// restores the text suffix after a shorter request or cancellation.
+/// Rows `rows` of a request's `rope_c` / `rope_s` pair in a context of `limit` positions: `rope`
+/// is the form its positions take (`RopePlan::rope`: the model's own, or the extension of its
+/// card past the trained context, with the attention factor applied to cos and sin); `images`
+/// places their M-RoPE positions with the tower's `sections`. A text request's rows are every
+/// slot at its own number, as the load's are.
 pub(super) fn positions(
     s: &ModelSpec,
-    vs: &VisionSpec,
+    rope: &crate::engine::rope::Rope,
+    sections: Option<[u64; 3]>,
     images: Option<&Images>,
+    rows: Range<usize>,
     limit: u64,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    if !super::supported_context(limit)
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if !super::whole_pages(limit)
+        || rows.start > rows.end
+        || rows.end as u64 > limit
         || s.rotary_dim != 64
         || s.head_dim != 256
-        || vs.mrope_section.iter().sum::<u64>() != s.rotary_dim / 2
+        || rope.inv.len() as u64 != s.rotary_dim / 2
+        || sections.is_some_and(|v| v.iter().sum::<u64>() != s.rotary_dim / 2)
+        || (images.is_some() && sections.is_none())
     {
         return Err("unqualified rotary layout".into());
     }
-    Ok(mrope_rows(
-        s.rope_theta,
-        s.rotary_dim as usize,
-        vs.mrope_section,
-        0,
-        limit as usize,
-        |slot, section| images.map_or(slot as i64, |v| v.layout.position(slot, section)),
-    ))
+    // (uploaded in place through `row_bytes`: a million rows are a GiB, too much to copy)
+    Ok(match (images, sections) {
+        (Some(v), Some(sections)) => rope.rows(
+            rows.start,
+            rows.end,
+            |pair| mrope_section_of(pair, sections),
+            |slot, section| v.layout.position(slot, section),
+        ),
+        _ => rope.rows(rows.start, rows.end, |_| 0, |slot, _| slot as i64),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Qwen3.8 27B as its checkpoint states it: 262,144 positions, which its card extends with
+    /// YaRN (factor 4).
+    fn bytes(v: &[f32]) -> Vec<u8> {
+        crate::engine::rope::row_bytes(v).into_owned()
+    }
+
+    fn qwen38() -> (ModelSpec, crate::engine::rope::RopePlan) {
+        let mut s = ModelSpec::from_config_json(crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+        s.stated_ctx = Some(262_144);
+        let plan = crate::engine::rope::RopePlan::new(&s.rope_facts(), Default::default()).unwrap();
+        (s, plan)
+    }
+
+    #[test]
+    fn a_native_text_request_gets_the_tables_the_load_uploads() {
+        use crate::engine::rope::Positions;
+        let (s, plan) = qwen38();
+        assert_eq!(plan.limit, Some(1_048_576));
+        let load = crate::engine::packer::rope_tables(&s.own_rope(), 4096);
+        for sections in [None, Some([11, 11, 10])] {
+            let (c, sin) = positions(&s, plan.rope(Positions::Native), sections, None, 0..4096, 4096).unwrap();
+            assert_eq!((bytes(&c), bytes(&sin)), load);
+        }
+        // the old image path's rows for text positions are the same rows
+        let old = crate::vision::mrope::mrope_rows(s.rope_theta, s.rotary_dim as usize, [11, 11, 10], 0, 4096, |slot, _| slot as i64);
+        assert_eq!(old, load);
+    }
+
+    #[test]
+    fn an_extended_request_gets_the_yarn_rows_with_their_attention_factor() {
+        use crate::engine::rope::Positions;
+        let (s, plan) = qwen38();
+        let (native, _) = positions(&s, plan.rope(Positions::Native), None, None, 0..4096, 4096).unwrap();
+        let (long, _) = positions(&s, plan.rope(Positions::Long), None, None, 0..4096, 4096).unwrap();
+        assert_ne!(native, long);
+        let f = |b: &[f32], i: usize| b[i];
+        // position 0: every rotated lane's cos is the attention factor 0.1 ln 4 + 1
+        let m = (0.1 * 4f64.ln() + 1.0) as f32;
+        assert_eq!((f(&native, 0), f(&long, 0)), (1.0, m));
+        // the fastest pair keeps its frequency: at position 1 it differs only by the factor
+        assert!((f(&long, 128) - m * f(&native, 128)).abs() < 1e-6);
+        // the slowest pair turns four times slower
+        let slow = |b: &[f32], pos: usize| f(b, pos * 128 + 64 + 15);
+        assert!((slow(&long, 4) / m - slow(&native, 1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn image_rows_need_the_towers_sections() {
+        use crate::engine::rope::Positions;
+        let (s, plan) = qwen38();
+        let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
+        assert!(positions(&s, plan.rope(Positions::Native), None, Some(&v), 0..4096, 4096).is_err());
+        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 10]), Some(&v), 0..4096, 4096).is_ok());
+        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 11]), Some(&v), 0..4096, 4096).is_err());
+        assert!(positions(&s, plan.rope(Positions::Native), None, None, 0..4096, 4096 + 1).is_err());
+    }
     use crate::vision::mrope::ImageSpan;
     fn small() -> PromptLayout {
         PromptLayout {

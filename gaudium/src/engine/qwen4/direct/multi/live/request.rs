@@ -95,12 +95,17 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
-fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !matches!(largest, 8 | 64) {
+/// The next prompt tile from `pos`: the width the remaining length asks for, or the widest
+/// loaded prompt width (`wide`, a subset of 32 and 64) below it, or 8 rows.
+// TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
+// runs past `limit`.
+fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize]) -> Result<(Vec<i32>, usize)> {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|w| matches!(w, 32 | 64)) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
-    let rows = replay::prompt_width(left).min(largest);
+    let want = replay::prompt_width(left);
+    let rows = if want <= 8 { want } else { wide.iter().copied().filter(|&w| w <= want).max().unwrap_or(8) };
     // After an image tile the cursor can be only 8-aligned, even on
     // engines supporting 64-row prefill. Never pad past the last chunk.
     let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
@@ -111,6 +116,13 @@ fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Res
     let mut block = prompt[pos..pos + n].to_vec();
     block.resize(rows, block[n - 1]);
     Ok((block, n))
+}
+
+/// Whether the state behind a prompt block of `n` rows may be kept: a full text block of the
+/// widest loaded width (`largest`), not the prompt's `last`, that a loaded drafter reads as
+/// context (`drafted`; a request at K=0 leaves the drafter's state behind).
+fn keeps_position(image: bool, n: usize, largest: usize, last: bool, drafted: bool) -> bool {
+    !image && n == largest && !last && drafted
 }
 
 // The one-row replay form consumes the previous verify checkpoint even at
@@ -176,6 +188,9 @@ struct Readout<'a> {
     remote: Option<&'a Remote>,
     local: Option<(crate::engine::qwen4::pick::Picker, &'a GenParams)>,
     position: u64,
+    /// Tokens emitted so far, which index a reference stream.
+    emitted: usize,
+    forks: Vec<crate::engine::qwen3::ForkRecord>,
 }
 
 impl<'a> Readout<'a> {
@@ -183,10 +198,12 @@ impl<'a> Readout<'a> {
         Self {
             remote: remote.filter(|host| host.needs_row()),
             // (penalties, logit_bias and a grammar are applied by the host's pick, at K=0)
-            local: (remote.is_none() && (p.temperature > 0. || p.host_picked())).then(|| {
-                (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)
-            }),
+            local: (remote.is_none()
+                && (p.temperature > 0. || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
+            .then(|| (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)),
             position: prompt.saturating_sub(1) as u64,
+            emitted: 0,
+            forks: Vec::new(),
         }
     }
 
@@ -201,8 +218,17 @@ impl<'a> Readout<'a> {
             host.pick(predicted, scores)?
                 .ok_or_else(|| PickRejected("host rejected Direct row".into()))?
         } else if let Some((picker, params)) = self.local.as_mut() {
-            let id = picker.pick(params, scores, self.position).map_err(PickRejected)?;
+            let id = if params.temperature > 0. || params.host_picked() {
+                picker.pick(params, scores, self.position).map_err(PickRejected)?
+            } else {
+                predicted
+            };
+            // (a reference token replaces the pick, and the row scores the token that is kept)
+            let id = crate::engine::qwen4::record_pick(
+                params, VOCAB as u64, self.emitted, id, Some(scores), &mut self.forks, false,
+            );
             self.position += 1;
+            self.emitted += 1;
             id
         } else {
             predicted
@@ -281,8 +307,31 @@ impl Session<'_, '_> {
 }
 
 impl Resident<'_, '_> {
+    /// Run one request. A request that fails forgets the kept prompt positions: its rows and
+    /// slots may be partly written.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn generate(
+        &mut self,
+        prompt: &[i32],
+        images: &[crate::vision::PreparedImage],
+        params: &GenParams,
+        k: usize,
+        adaptive: bool,
+        budget: SequenceBudget,
+        remote: Option<&Remote>,
+        taps: Option<&mut Taps>,
+        cancelled: impl Fn() -> bool + Sync,
+        token: impl FnMut(i32) -> std::result::Result<(), String>,
+    ) -> Result<GenReport> {
+        let done = self.run(prompt, images, params, k, adaptive, budget, remote, taps, cancelled, token);
+        if done.is_err() {
+            self.kept.failed();
+        }
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
         &mut self,
         prompt: &[i32],
         images: &[crate::vision::PreparedImage],
@@ -304,11 +353,13 @@ impl Resident<'_, '_> {
         };
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
-        let largest = s.pairs.last().ok_or("missing Direct replay plan")?.plan.rows as usize;
+        let wide: Vec<usize> = s.pairs.iter().map(|p| p.plan.rows as usize).filter(|&t| t > 8).collect();
+        let largest = wide.iter().copied().max().unwrap_or(8);
         // Keep the release DFusion and vision proposal protocols independent
         // of the 4K text suffix index. Both use the same target verifier.
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
-            && fusion.is_none() && images.is_empty() && largest == 64;
+            && fusion.is_none() && images.is_empty() && wide.contains(&64)
+            && s.pairs[0].plan.max_ctx == KV_CHUNK;
         let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
@@ -333,31 +384,60 @@ impl Resident<'_, '_> {
         s.live
             .begin_request(prompt.len() as u64, &report.method, "");
         let start = Instant::now();
+        if cancelled() {
+            report.stopped_by_cancel = true;
+            return Ok(report);
+        }
+        let ids = match &self.vision {
+            Some(tower) => tower.image_ids(prompt, images)?,
+            None if images.is_empty() => Vec::new(),
+            None => return Err(PickRejected("Direct vision is disabled".into()).into()),
+        };
+        // From here on the request ends the kept positions' table: finished, stopped or failed.
+        let kept = &mut self.kept;
+        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
+        let mut lane = match restored {
+            Some(lane) => lane,
+            None => self.draft.fresh(s)?,
+        };
+        let resume = lane.pos;
+        if plan.resume != resume as u64 {
+            return Err("a Direct prefix resume left the lane elsewhere".into());
+        }
+        report.reused_tokens = plan.resume;
+        report.prefix_common = plan.lcp.max(plan.resume);
+        if resume > 0 {
+            s.live.set_cached(plan.resume);
+        }
         if let Some(tap) = taps.as_deref_mut() {
-            tap.begin(s, prompt.len(), params)?;
+            tap.begin(s, prompt.len(), params, resume)?;
         }
         let progress = |n: usize| -> Result<bool> {
             Ok(if let Some(r) = remote {
-                r.prompt_progress(n as u64, 0)?
+                r.prompt_progress(n as u64, resume as u64)?
             } else {
                 false
             })
         };
-        if cancelled() || progress(0)? {
+        if cancelled() || progress(resume)? {
+            kept.stopped(s, prompt, &ids, &lane, true)?;
             report.stopped_by_cancel = true;
             return Ok(report);
         }
         if let Some(vision) = &mut self.vision {
             if !vision.begin(s, self.spec, prompt, budget.max_new(), images, &cancelled)? {
+                kept.stopped(s, prompt, &ids, &lane, true)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
-        } else if !images.is_empty() {
-            return Err(PickRejected("Direct vision is disabled".into()).into());
         }
-        let mut lane = self.draft.fresh(s)?;
         let mut lookup =
             use_lookup.then(|| SuffixLookup::new(host));
+        if let Some(index) = &mut lookup {
+            index.push_committed(&prompt[..resume])?;
+        }
+        // the device state is the one a cold read of any longer prompt reaches at the cursor
+        let mut consistent = true;
         let single = cfg!(feature = "q4-direct-single") && adaptive && !host && use_lookup;
         let mut pending_proposal = Proposal::Empty;
         let mut hits = vec![0u64; k];
@@ -400,12 +480,16 @@ impl Resident<'_, '_> {
         };
         while lane.pos < prompt.len() {
             if cancelled() {
+                kept.stopped(s, prompt, &ids, &lane, consistent)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
-            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, largest)?;
+            let from = lane.pos;
+            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, &wide)?;
             let mut residual = None;
+            let mut image = false;
             if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
+                image = true;
                 n = image::ROWS.min(prompt.len() - lane.pos);
                 input = prompt[lane.pos..lane.pos+n].to_vec();
                 input.resize(image::ROWS, input[n-1]);
@@ -418,7 +502,22 @@ impl Resident<'_, '_> {
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
+            // TODO(rusty-bends-overhaul): a position is kept only behind a full text block that is
+            // not the prompt's last and that the loaded drafter reads too: every block before it is
+            // the one a cold read runs.
+            let eligible = keeps_position(image, n, largest, last, flash.is_none() || k > 0);
             if cancelled() || progress(committed)? {
+                // The target has run this block. The drafter reads it too before the stop, so the
+                // request that asks again goes on behind it. (A stopping server launches no more.)
+                let whole = eligible && !crate::signals::term_requested();
+                if whole {
+                    if let Some(draft) = flash {
+                        draft.propose(s, &lane, &r, n, true, true)?;
+                    }
+                    lane.advance(&input, n, committed_gdn)?;
+                    kept.drained(s, &plan, from, &lane, true)?;
+                }
+                kept.stopped(s, prompt, &ids, &lane, whole)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
@@ -447,6 +546,12 @@ impl Resident<'_, '_> {
                 }
             }
             lane.advance(&input, n, committed_gdn)?;
+            kept.drained(s, &plan, from, &lane, eligible)?;
+            consistent = eligible;
+            if last {
+                // generation writes behind the prompt only, and never a slot
+                kept.finished(prompt, &ids);
+            }
             if last && !budget.is_exhausted() {
                 // TODO(rusty-bends-overhaul): a successful host ROW needs one
                 // matching BLOCK before DONE, even if shutdown intervenes.
@@ -690,6 +795,7 @@ impl Resident<'_, '_> {
                 pending_proposal = advance(s, &mut lane, &mut lookup)?;
             }
         }
+        report.forks = reader.forks;
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
         if count as u64 != report.launches + report.draft_accepted {
@@ -715,6 +821,15 @@ impl Resident<'_, '_> {
 mod tests {
     use super::*;
     #[test]
+    fn a_position_is_kept_only_behind_a_full_text_block_the_drafter_reads() {
+        assert!(keeps_position(false, 64, 64, false, true));
+        assert!(!keeps_position(true, 64, 64, false, true), "an image block");
+        assert!(!keeps_position(false, 32, 64, false, true), "a narrower block");
+        assert!(!keeps_position(false, 64, 64, true, true), "the prompt's last block");
+        assert!(!keeps_position(false, 64, 64, false, false), "a K=0 request on a DFlash2 load");
+    }
+
+    #[test]
     fn standalone_draws_use_the_same_input_cursor_as_plain_decode() -> Result<()> {
         let p = GenParams { temperature: 0.8, seed: 317, ..Default::default() };
         let mut readout = Readout::new(None, &p, 13);
@@ -725,7 +840,51 @@ mod tests {
             assert_eq!(readout.position, input + 1);
         }
         assert!(!Readout::new(None, &GenParams::default(), 13).needs_row());
+        // a reference stream replaces each pick in order, and records where the target disagrees
+        let forced = GenParams { force_tokens: Some(vec![5, 9]), ..Default::default() };
+        let mut readout = Readout::new(None, &forced, 13);
+        assert!(readout.needs_row());
+        let mut row = vec![0u16; VOCAB as usize];
+        assert_eq!(readout.choose(5, &mut row)?, 5);
+        assert_eq!(readout.choose(3, &mut row)?, 9);
+        assert_eq!(readout.choose(4, &mut row)?, 4);
+        assert_eq!(readout.forks.iter().map(|f| (f.pos, f.engine_token)).collect::<Vec<_>>(), [(1, 3)]);
         Ok(())
+    }
+
+    // A position the block verifier keeps is the end of a full block that is not the prompt's
+    // last: every longer prompt that starts the same way runs the same blocks up to it, so its
+    // cold read reaches the state the kept position holds (images aside: an image block is
+    // never such a block, and the blocks before one depend only on the rows before it).
+    #[test]
+    fn a_kept_block_end_is_a_block_end_of_every_longer_prompt() {
+        let blocks = |len: usize, limit: usize, wide: &[usize]| {
+            let prompt = vec![1; len];
+            let (mut out, mut pos) = (Vec::new(), 0);
+            while pos < len {
+                let (tile, n) = prompt_block(&prompt, pos, limit, wide).unwrap();
+                out.push((pos, tile.len(), n));
+                pos += n;
+            }
+            out
+        };
+        for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[])] {
+            let largest = wide.iter().copied().max().unwrap_or(8);
+            let near_end = (limit - 300..limit).step_by(7);
+            for short in (1..400).chain(near_end) {
+                let a = blocks(short, limit, wide);
+                let kept: Vec<usize> = (0..a.len())
+                    .filter(|&i| a[i].2 == largest && a[i].0 + largest < short)
+                    .collect();
+                for long in [short + 1, short + 9, short + 64, limit].into_iter().filter(|&l| l <= limit) {
+                    let b = blocks(long, limit, wide);
+                    for &i in kept.iter().rev().take(3) {
+                        assert_eq!(&b[..=i], &a[..=i], "{short} and {long} rows differ before row {}", a[i].0 + largest);
+                        assert!((a[i].0 + largest).is_multiple_of(largest));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -734,7 +893,7 @@ mod tests {
             for end in pos+1..=4096 {
                 let mut cursor = pos;
                 while cursor < end {
-                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, 64).unwrap();
+                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64]).unwrap();
                     assert!(cursor + tile.len() <= 4096 && valid > 0);
                     cursor += valid;
                 }
@@ -827,7 +986,7 @@ mod tests {
             let ids: Vec<_> = (0..limit as i32).collect();
             for count in 1..=16 {
                 let end = limit - 16 + count;
-                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, 8).unwrap();
+                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[]).unwrap();
                 assert_eq!(n, count.min(8));
                 assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
                 assert!(tile.len() <= 8);
@@ -836,9 +995,27 @@ mod tests {
                     assert_eq!(t, if count > k { k + 1 } else { 1 });
                 }
             }
-            assert!(prompt_block(&ids, 0, limit-1, 8).is_err());
+            assert!(prompt_block(&ids, 0, limit-1, &[]).is_err());
         }
         assert_eq!(width_for_ctx(usize::MAX, 1, 4096), 1);
+    }
+
+    #[test]
+    fn prompt_tiles_use_only_the_loaded_prompt_widths() {
+        for wide in [&[][..], &[32], &[64], &[32, 64]] {
+            for len in 1..=200 {
+                let prompt: Vec<_> = (0..len as i32).collect();
+                let mut cursor = 0;
+                while cursor < len {
+                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide).unwrap();
+                    assert!(b.len() <= 8 || wide.contains(&b.len()), "wide={wide:?} len={len}");
+                    assert!(n > 0 && n <= b.len());
+                    cursor += n;
+                }
+                assert_eq!(cursor, len);
+            }
+        }
+        assert!(prompt_block(&[0; 8], 0, 4096, &[16]).is_err());
     }
 
     #[test]
@@ -847,7 +1024,7 @@ mod tests {
             let prompt: Vec<_> = (0..len as i32).collect();
             let mut cursor = 0;
             while cursor < len {
-                let (b, n) = prompt_block(&prompt, cursor, 4096, 64).unwrap();
+                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64]).unwrap();
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
@@ -867,9 +1044,9 @@ mod tests {
             }
             assert_eq!(cursor, len);
         }
-        assert!(prompt_block(&[], 0, 4096, 64).is_err());
-        assert!(prompt_block(&[0; 9], 1, 4096, 64).is_err());
-        assert!(prompt_block(&[0; 4097], 0, 4096, 64).is_err());
+        assert!(prompt_block(&[], 0, 4096, &[32, 64]).is_err());
+        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64]).is_err());
+        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64]).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
                 let w = width_for_ctx(k, p, 4096);

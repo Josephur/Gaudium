@@ -31,10 +31,12 @@ use crate::engine::{
 };
 use g2cf_exec::{
     arena::Span,
-    packets::dag::{EdmaTransfer, Node, Operation},
+    packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
-    tpc::{Coefficients, Element, H6_VERSION},
+    tpc::{Coefficients, H6_VERSION},
 };
+pub(super) use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::UPLOAD_CHUNK;
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
@@ -56,7 +58,6 @@ pub(super) struct Fp8Files {
     pub(super) cache: Option<std::path::PathBuf>,
 }
 
-const UPLOAD_CHUNK: usize = 16 << 20;
 
 pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
     if v.is_nan() {
@@ -135,63 +136,6 @@ pub(super) fn build_rope_tables_len(max_ctx: u32) -> (Vec<u8>, Vec<u8>) {
         }
     }
     (cos_bytes, sin_bytes)
-}
-
-pub(super) fn load_h6(path: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read H6 {}: {e}", path.display()))?;
-    let _ = Coefficients::verify(H6_VERSION, &bytes)
-        .map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
-    Ok(bytes)
-}
-
-pub(super) fn upload_chunked(
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
-    base: u64,
-    dst: Span,
-    src: &[u8],
-) -> Result<()> {
-    if src.len() as u64 != dst.bytes() {
-        return Err(format!(
-            "upload size mismatch: src {} bytes != dst {} bytes",
-            src.len(),
-            dst.bytes()
-        )
-        .into());
-    }
-    let start_off = dst.address() - base;
-    let from = crate::synapse::upload::cold_mapping(src);
-    if let Some((file, file_base)) = from.as_ref() {
-        let threads = crate::synapse::upload::H2dStreamer::default_threads();
-        let mut buf = vec![0u8; UPLOAD_CHUNK + 4095];
-        let start = buf.as_ptr().align_offset(4096);
-        let mut at = 0usize;
-        while at < src.len() {
-            let mut len = UPLOAD_CHUNK.min(src.len() - at);
-            let off = file_base + at as u64;
-            let lead = (4096 - (off as usize % 4096)) % 4096;
-            if lead != 0 {
-                len = len.min(lead);
-                session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-            } else if len >= 4096 {
-                len = (len / 4096) * 4096;
-                let slice = &mut buf[start..start + len];
-                if crate::synapse::upload::read_file_parallel(file, off, slice, threads) {
-                    session.upload_range(hbm, start_off + at as u64, slice)?;
-                } else {
-                    session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-                }
-            } else {
-                session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-            }
-            at += len;
-        }
-        return Ok(());
-    }
-    for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        session.upload_range(hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
-    }
-    Ok(())
 }
 
 pub(super) fn upload_padded_vocab(
@@ -920,7 +864,7 @@ pub(super) fn build_block_readout_nodes(
 /// Build validated tensor args for `mg_attn_prep_vp_gaudi2.o` on a full-attention layer with
 /// dynamic `kv_chunks` (`k_cache [128, 16384, 2, kv_chunks]`, `v_cache [256, 4096, kv_chunks*4]`).
 #[allow(clippy::too_many_arguments)]
-fn attn_prep_vp_nope_args(
+pub(super) fn attn_prep_vp_nope_args(
     prog: super::abi::Program,
     t: u32,
     q_dims: &[u32],
@@ -2272,7 +2216,7 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
     Ok(all)
 }
 
-fn prepare_prefill_dags(
+pub(super) fn prepare_prefill_dags(
     session: &mut DagSession,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
@@ -2715,52 +2659,86 @@ fn prepare_prefill_pair_dags(
     })
 }
 
+/// One 44.5 MiB SRAM pool aliased across disjoint program classes, and `layout`'s prefill dense
+/// A-operands and attention slots repointed into it:
+/// - single-tile prefill dense A-operands (pf_group_pre / pf_post): BF16 44.5 MiB, FP8 22.25 MiB + 20 MiB SWA;
+/// - paired prefill SWA attention (disjoint PrefillPairDags, BF16 & FP8): 40 MiB [0..40M) (20 MiB per tile);
+/// - prefill full attention (disjoint pf_pages DAGs, BF16 & FP8): 32 MiB [0..32M) scores/probs;
+/// - decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
+/// Every class runs alone, so a batched layout's decode slots may alias the pool's start as well.
+pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> Result<ResidentBuffer> {
+    let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
+        Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
+        None => (
+            layout.prefill.nrm_a.bytes(),
+            layout.prefill.mlp_act.bytes(),
+            layout.prefill.ao_flat.bytes(),
+        ),
+    };
+    let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3;
+    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram);
+    let sram = session.alloc_sram_aligned(total_sram, 128)?;
+    let mut off = 0u64;
+    let mut take = |len: u64| -> Result<Span> {
+        let sp = sram.span().subspan(off, len)?;
+        off += len;
+        Ok(sp)
+    };
+    if let Some(f) = layout.fp8.as_mut() {
+        f.prefill.nrm_a = take(sz_nrm)?;
+        f.prefill.nrm_b = take(sz_nrm)?;
+        f.prefill.act = take(sz_act)?;
+        f.pf_ao_swa = [take(sz_ao)?, take(sz_ao)?, take(sz_ao)?];
+        f.prefill.ao = f.pf_ao_swa[0];
+        // FP8 leaves [22.25..44.5 MiB) free during pf_group_pre -> put SWA scores/probs in SRAM!
+        let swa_sz = PagesScratch::PF_SWA_SLOT_BYTES;
+        layout.pages.pf_swa_scores = [take(swa_sz)?, take(swa_sz)?];
+        layout.pages.pf_swa_probs = [take(swa_sz)?, take(swa_sz)?];
+    } else {
+        layout.prefill.nrm_a = take(sz_nrm)?;
+        layout.prefill.nrm_b = take(sz_nrm)?;
+        layout.prefill.mlp_act = take(sz_act)?;
+        layout.prefill.ao_flat_swa[0] = take(sz_ao)?;
+        layout.prefill.ao_flat_swa[1] = take(sz_ao)?;
+        layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
+        layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
+    }
+    // Alias [0..32 MiB) for disjoint prefill full-attention page DAGs (both BF16 & FP8).
+    let mut pf_off = 0u64;
+    let mut take_pf = |len: u64| -> Result<Span> {
+        let sp = sram.span().subspan(pf_off, len)?;
+        pf_off += len;
+        Ok(sp)
+    };
+    let pf_sz = PagesScratch::PF_SLOT_BYTES;
+    layout.pages.pf_scores = [take_pf(pf_sz)?, take_pf(pf_sz)?];
+    layout.pages.pf_probs = [take_pf(pf_sz)?, take_pf(pf_sz)?];
+
+    // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
+    let mut dec_off = 0u64;
+    let mut take_dec = |len: u64| -> Result<Span> {
+        let sp = sram.span().subspan(dec_off, len)?;
+        dec_off += len;
+        Ok(sp)
+    };
+    let ds = PagesScratch::DECODE_SLOT_BYTES;
+    let dp = layout.pages.decode_ao_part[0].bytes();
+    let dst = layout.pages.decode_stats[0].bytes();
+    let swp = layout.pages.decode_swa_part[0].bytes();
+    let sws = layout.pages.decode_swa_stats[0].bytes();
+    layout.pages.decode_scores = [take_dec(ds)?, take_dec(ds)?];
+    layout.pages.decode_probs = [take_dec(ds)?, take_dec(ds)?];
+    layout.pages.decode_ao_part = [take_dec(dp)?, take_dec(dp)?, take_dec(dp)?, take_dec(dp)?];
+    layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
+    layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
+    layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
+    Ok(sram)
+}
+
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
 /// so masked future positions in any page never hold stale NaN/Inf patterns (`0.0 * NaN`).
 fn zero_kv_cache(session: &mut DagSession, sram: ResidentBuffer, layout: &ModelLayout) -> Result<()> {
     zero_spans(session, sram, layout.layers.iter().flat_map(|ls| [ls.k_cache, ls.v_cache]))
-}
-
-/// SRAM bytes [`zero_spans`] uses for its zero tile.
-pub(super) const ZERO_TILE: u64 = 8 << 20;
-
-/// Zero `spans` with stock eDMA copies of a zero tile written at the start of `sram`
-/// (which must hold [`ZERO_TILE`] bytes; they are free again afterwards).
-pub(super) fn zero_spans(
-    session: &mut DagSession,
-    sram: ResidentBuffer,
-    spans: impl IntoIterator<Item = Span>,
-) -> Result<()> {
-    const TILE: u64 = ZERO_TILE;
-    let zero_tile = sram.span().subspan(0, TILE)?;
-    session.upload_range(sram, 0, &vec![0u8; TILE as usize])?;
-    let mut pending: Vec<Node> = Vec::with_capacity(64);
-    let flush = |session: &mut DagSession, nodes: &mut Vec<Node>| -> Result<()> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
-        let batch = std::mem::take(nodes);
-        let dag = session.prepare(|_| Ok(batch))?;
-        session.run_sequence(&[&dag])?;
-        session.release(dag)?;
-        Ok(())
-    };
-    for span in spans {
-        let mut off = 0u64;
-        while off < span.bytes() {
-            let len = TILE.min(span.bytes() - off);
-            let dst = span.subspan(off, len)?;
-            let src = zero_tile.subspan(0, len)?;
-            let tx = EdmaTransfer::linear(src, dst, u32::try_from(len)?, Element::Bf16)?;
-            pending.push(Node { op: Operation::Edma(tx), after: vec![] });
-            if pending.len() >= 64 {
-                flush(session, &mut pending)?;
-            }
-            off += len;
-        }
-    }
-    flush(session, &mut pending)?;
-    Ok(())
 }
 
 fn append_pf_page_programs<'a>(
@@ -2823,6 +2801,48 @@ fn pf_pair_programs<'a>(
     }
     v.push(("tail", &pair.tail_b));
     v
+}
+
+/// One 512-row prompt tile at `base` on `layout`'s caches: the single-lane prefill programs,
+/// which a batched layout also runs for its lanes (one lane's caches at a time).
+pub(super) fn run_prefill_tile(
+    session: &mut DagSession,
+    hbm: ResidentBuffer,
+    layout: &ModelLayout,
+    dags: &PrefillDags,
+    tokens: &[u32; PREFILL_ROWS as usize],
+    base: u32,
+    embeds: &[(u32, &[u16])],
+) -> Result<()> {
+    let pf = &layout.prefill;
+    let mut ids = [0u8; PREFILL_ROWS as usize * 4];
+    for (i, &t) in tokens.iter().enumerate() {
+        ids[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
+    }
+    session.upload_range(hbm, layout.offset(pf.tok_ids), &ids)?;
+    // Every prompt kernel takes the tile's first position and its own offset in the tile.
+    session.upload_range(hbm, layout.offset(pf.cursors[0]), &(base as i32).to_le_bytes())?;
+    if !embeds.is_empty() {
+        session.run_sequence(&[&dags.embed_dag])?;
+        for &(row, row_data) in embeds {
+            if row as usize >= PREFILL_ROWS as usize || row_data.len() != HIDDEN as usize {
+                return Err("vision embedding row does not match prefill-256 layout".into());
+            }
+            let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let off = layout.offset(pf.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
+            session.upload_range(hbm, off, &bytes)?;
+        }
+    }
+    let skip = usize::from(!embeds.is_empty());
+    let programs: Vec<&PreparedDag> = pf_programs(dags, base)
+        .into_iter()
+        .skip(skip)
+        .map(|(_, dag)| dag)
+        .collect();
+    if !programs.is_empty() {
+        session.run_sequence_streamed(&programs)?;
+    }
+    Ok(())
 }
 
 pub(super) struct DraftDags {
@@ -3030,79 +3050,8 @@ impl ResidentModel {
         // two-tile paired prefill can give both tiles 20 MiB + 20 MiB = 40 MiB of SWA SRAM.
         let pf_a_hbm = layout.prefill;
         let fp8_a_hbm = layout.fp8.map(|f| f.prefill);
-        // Single 44.5 MiB SRAM pool aliased across disjoint DAG classes:
-        // - Single-tile prefill dense A-operands (pf_group_pre / pf_post): BF16 44.5 MiB, FP8 22.25 MiB + 20 MiB SWA.
-        // - Paired prefill SWA attention (disjoint PrefillPairDags, BF16 & FP8): 40 MiB [0..40M) (20 MiB per tile).
-        // - Prefill full attention (disjoint pf_pages DAGs, BF16 & FP8): 32 MiB [0..32M) scores/probs.
-        // - Decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
-        let sram = {
-            let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
-                Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
-                None => (
-                    layout.prefill.nrm_a.bytes(),
-                    layout.prefill.mlp_act.bytes(),
-                    layout.prefill.ao_flat.bytes(),
-                ),
-            };
-            let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3;
-            let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram);
-            let sram = session.alloc_sram_aligned(total_sram, 128)?;
-            let mut off = 0u64;
-            let mut take = |len: u64| -> Result<Span> {
-                let sp = sram.span().subspan(off, len)?;
-                off += len;
-                Ok(sp)
-            };
-            if let Some(f) = layout.fp8.as_mut() {
-                f.prefill.nrm_a = take(sz_nrm)?;
-                f.prefill.nrm_b = take(sz_nrm)?;
-                f.prefill.act = take(sz_act)?;
-                f.pf_ao_swa = [take(sz_ao)?, take(sz_ao)?, take(sz_ao)?];
-                f.prefill.ao = f.pf_ao_swa[0];
-                // FP8 leaves [22.25..44.5 MiB) free during pf_group_pre -> put SWA scores/probs in SRAM!
-                let swa_sz = PagesScratch::PF_SWA_SLOT_BYTES;
-                layout.pages.pf_swa_scores = [take(swa_sz)?, take(swa_sz)?];
-                layout.pages.pf_swa_probs = [take(swa_sz)?, take(swa_sz)?];
-            } else {
-                layout.prefill.nrm_a = take(sz_nrm)?;
-                layout.prefill.nrm_b = take(sz_nrm)?;
-                layout.prefill.mlp_act = take(sz_act)?;
-                layout.prefill.ao_flat_swa[0] = take(sz_ao)?;
-                layout.prefill.ao_flat_swa[1] = take(sz_ao)?;
-                layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
-                layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
-            }
-            // Alias [0..32 MiB) for disjoint prefill full-attention page DAGs (both BF16 & FP8).
-            let mut pf_off = 0u64;
-            let mut take_pf = |len: u64| -> Result<Span> {
-                let sp = sram.span().subspan(pf_off, len)?;
-                pf_off += len;
-                Ok(sp)
-            };
-            let pf_sz = PagesScratch::PF_SLOT_BYTES;
-            layout.pages.pf_scores = [take_pf(pf_sz)?, take_pf(pf_sz)?];
-            layout.pages.pf_probs = [take_pf(pf_sz)?, take_pf(pf_sz)?];
-
-            // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
-            let mut dec_off = 0u64;
-            let mut take_dec = |len: u64| -> Result<Span> {
-                let sp = sram.span().subspan(dec_off, len)?;
-                dec_off += len;
-                Ok(sp)
-            };
-            let ds = PagesScratch::DECODE_SLOT_BYTES;
-            let dp = layout.pages.decode_ao_part[0].bytes();
-            let dst = layout.pages.decode_stats[0].bytes();
-            let swp = layout.pages.decode_swa_part[0].bytes();
-            let sws = layout.pages.decode_swa_stats[0].bytes();
-            layout.pages.decode_scores = [take_dec(ds)?, take_dec(ds)?];
-            layout.pages.decode_probs = [take_dec(ds)?, take_dec(ds)?];
-            layout.pages.decode_ao_part = [take_dec(dp)?, take_dec(dp)?, take_dec(dp)?, take_dec(dp)?];
-            layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
-            layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
-            layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
-            sram
-        };
+        // The shared SRAM pool (see `place_sram`).
+        let sram = place_sram(&mut session, &mut layout)?;
 
         // Zero K/V caches once via SRAM eDMA so unwritten trailing slots never hold NaN/Inf.
         zero_kv_cache(&mut session, sram, &layout)?;
@@ -3584,36 +3533,7 @@ impl ResidentModel {
         base: u32,
         embeds: &[(u32, &[u16])],
     ) -> Result<()> {
-        let pf = &self.layout.prefill;
-        let mut ids = [0u8; PREFILL_ROWS as usize * 4];
-        for (i, &t) in tokens.iter().enumerate() {
-            ids[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
-        }
-        self.session
-            .upload_range(self.hbm, self.layout.offset(pf.tok_ids), &ids)?;
-        // Every prompt kernel takes the tile's first position and its own offset in the tile.
-        self.session.upload_range(self.hbm, self.layout.offset(pf.cursors[0]), &(base as i32).to_le_bytes())?;
-        if !embeds.is_empty() {
-            self.session.run_sequence(&[&self.prefill_dags.embed_dag])?;
-            for &(row, row_data) in embeds {
-                if row as usize >= PREFILL_ROWS as usize || row_data.len() != HIDDEN as usize {
-                    return Err("vision embedding row does not match prefill-256 layout".into());
-                }
-                let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let off = self.layout.offset(pf.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
-                self.session.upload_range(self.hbm, off, &bytes)?;
-            }
-        }
-        let skip = usize::from(!embeds.is_empty());
-        let dags: Vec<&PreparedDag> = pf_programs(&self.prefill_dags, base)
-            .into_iter()
-            .skip(skip)
-            .map(|(_, dag)| dag)
-            .collect();
-        if !dags.is_empty() {
-            self.session.run_sequence_streamed(&dags)?;
-        }
-        Ok(())
+        run_prefill_tile(&mut self.session, self.hbm, &self.layout, &self.prefill_dags, tokens, base, embeds)
     }
 
     /// Time breakdown of single prefill tiles at the given bases (`GAUDIUM_MG_PF_PROF`).

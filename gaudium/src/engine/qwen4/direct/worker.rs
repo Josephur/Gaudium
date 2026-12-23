@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERC");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERF");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -194,15 +194,19 @@ pub(crate) fn start(
         return Err("Direct NIC observations require --q4-direct-nic".into());
     }
     let options = Options::parse(Some("reports"), Some("token"))?;
+    // (the kept positions are decided here, once, and the worker plans them as told)
+    let cfg = &options.kept_config(&spec, cfg, profile.is_some())?;
+    let park = options.park_plan(&spec, cfg, profile.is_some())?;
     let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
         Some(_) => {
-            let (draft, report) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
+            let (draft, report, _) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
             (report, Some(dspine::Client::qwen4(cfg, draft)?))
         }
-        None => (options.serving_plan(&spec, decode::prefix_slots(cfg), plan.as_ref())?, None),
+        None => (options.serving_plan(&spec, decode::prefix_slots(cfg), park, plan.as_ref())?, None),
     };
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
-    let worker = spawn(cfg, spec, h6, profile, lease, ask, client)?;
+    let told = park.map_or((0, 0), |p| (p.slots, p.slot_rows()));
+    let worker = spawn(cfg, spec, h6, profile, lease, ask, client, told)?;
     let total = worker.total()?;
     if mem_report.totals() != worker.ledger || !mem_report.matches_plan(total) {
         return Err("Direct worker memory plan changed after preflight".into());
@@ -212,6 +216,8 @@ pub(crate) fn start(
     Ok(Box::new(worker))
 }
 
+/// `park`: the prefix parking a T=1 worker plans, `(parking slots, rows per slot)`.
+#[allow(clippy::too_many_arguments)]
 fn spawn(
     cfg: &EngineConfig,
     spec: ModelSpec,
@@ -220,6 +226,7 @@ fn spawn(
     lease: Option<(&str, &Path)>,
     taps: Ask,
     ds: Option<dspine::Client>,
+    park: (u64, u64),
 ) -> Result<Worker, String> {
     let q3 = ds.as_ref().is_some_and(|c| c.kind == dspine::Kind::DSpine);
     let (entry, label) = if q3 {
@@ -272,6 +279,8 @@ fn spawn(
             ds.open(w, cfg)?
         } else {
             w.send(decode::prefix_slots(cfg))?;
+            w.send(park.0)?;
+            w.send(park.1)?;
         }
         w.flush()?;
         match w.code()? {
@@ -359,7 +368,7 @@ impl GenEngine for Worker {
         self.ledger
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
-        self.prefix
+        self.ds.as_ref().map_or(self.prefix, |client| client.prefix)
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())
@@ -575,6 +584,7 @@ impl Worker {
                     r.prefix_common = w.recv()?;
                     r.reused_tokens = w.recv()?;
                     self.prefix = w.recv_prefix()?;
+                    r.park = w.recv_park()?;
                     // TODO(rusty-bends-overhaul): a reply reports reuse only where it was allowed,
                     // and never more than the prefix it shares with the held prompt.
                     if r.reused_tokens > r.prefix_common

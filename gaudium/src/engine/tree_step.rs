@@ -731,7 +731,7 @@ pub(super) fn decode(
             };
             // every tree step binds the chunks a full shape reaches: the pending path move of
             // the previous step may read a slot up to `n_main - 1` rows past its cursor
-            let chunks = |cur: u64| (cur + n_main).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+            let chunks = |cur: u64| chunks_for(cur + n_main, eng.max_chunks);
             let nch = chunks(cur_hi);
             if chunks(cur_lo) != nch {
                 break;

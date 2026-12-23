@@ -22,9 +22,12 @@ struct Width {
 }
 pub(super) struct Device {
     mem: Carve,
+    /// The drafter's context rings and block state, which a request reset clears.
+    clear: Span,
     areas: [ResidentBuffer; 3],
     widths: Vec<Width>,
     reset: reset::Reset,
+    handles: Handles,
 }
 impl Plans {
     pub(super) fn create(
@@ -82,6 +85,11 @@ impl Plans {
             taps,
         })
     }
+    /// Bytes of [`Device::kept`].
+    pub(super) fn kept_bytes(&self) -> u64 {
+        let s = &self.networks[0].storage;
+        s.caches + s.state + self.tmp + self.taps
+    }
     pub(super) fn memory(&self) -> [u64; 3] {
         let weights = self.networks[0].storage.weights;
         [weights, self.slab - weights, self.tmp + self.taps]
@@ -99,23 +107,10 @@ impl Plans {
         };
         let mut handles = Handles::new();
         let mut widths = vec![];
-        for p in &self.networks {
-            let v = &s
-                .pairs
-                .iter()
-                .find(|v| v.plan.rows == p.geometry.rows)
-                .ok_or("width drift")?
-                .bindings;
-            let mut bind = |m| drafter::prepare(s.s, &self.images, &mut handles, p, v, mem, m);
-            let all = bind(Mode::Full).map_err(|e| format!("draft T{}: {e}", p.geometry.rows))?;
-            let context = bind(Mode::Context).map_err(|e| format!("context T{}: {e}", p.geometry.rows))?;
-            let io = drafter::buffers(p, v, mem)?;
-            widths.push(Width {
-                all,
-                context,
-                rows: p.geometry.rows as usize,
-                io,
-            });
+        // Only the target widths already loaded: the prompt widths join through `add_width`.
+        let loaded: Vec<u64> = s.pairs.iter().map(|v| v.plan.rows).collect();
+        for p in self.networks.iter().filter(|p| loaded.contains(&p.geometry.rows)) {
+            widths.push(self.width(s, &mut handles, mem, p)?);
         }
         let clear = self.networks[0].cleared(mem.slab)?;
         let reset = reset::Reset::new(s, [clear, mem.whole, mem.taps], areas)
@@ -123,11 +118,53 @@ impl Plans {
         let dev = Device {
             areas,
             mem,
+            clear,
             widths,
             reset,
+            handles,
         };
         dev.verify(s)?;
         Ok(dev)
+    }
+
+    /// Both programs of the drafter at one loaded target width; on failure none stays prepared.
+    fn width(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mem: Carve, p: &DraftPlan) -> Result<Width> {
+        let v = &s
+            .pairs
+            .iter()
+            .find(|v| v.plan.rows == p.geometry.rows)
+            .ok_or("width drift")?
+            .bindings;
+        let free = s.s.free_command_pages();
+        let all = drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Full)
+            .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?;
+        let free = s.s.free_command_pages();
+        let context = match drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Context) {
+            Ok(c) => c,
+            Err(e) => {
+                let e = format!("context T{} ({free} pages available): {e}", p.geometry.rows);
+                return super::super::cleanup::finish(Err(e.into()), "release draft program", s.s.release(all.dag));
+            }
+        };
+        let io = drafter::buffers(p, v, mem)?;
+        Ok(Width {
+            all,
+            context,
+            rows: p.geometry.rows as usize,
+            io,
+        })
+    }
+
+    /// Adds the drafter's programs for a target width loaded after [`Self::prepare`].
+    pub(super) fn add_width(&self, s: &mut Session<'_, '_>, dev: &mut Device, rows: u64) -> Result<()> {
+        let Some(p) = self.networks.iter().find(|p| p.geometry.rows == rows) else {
+            return Ok(());
+        };
+        let w = self.width(s, &mut dev.handles, dev.mem, p)?;
+        s.s.verify_program(&w.all.dag)?;
+        s.s.verify_program(&w.context.dag)?;
+        dev.widths.push(w);
+        Ok(())
     }
     pub(super) fn load(
         &self,
@@ -229,6 +266,10 @@ impl Device {
     }
     // TODO(rusty-bends-overhaul): padded cache rows and speculative
     // block state are finite even if this request never writes those rows.
+    /// What a kept prompt position holds of the drafter: everything a request reset clears.
+    pub(super) fn kept(&self) -> [Span; 3] {
+        [self.clear, self.mem.whole, self.mem.taps]
+    }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.run(s)?;
         Ok(Lane::new(s))

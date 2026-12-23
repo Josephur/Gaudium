@@ -1,0 +1,187 @@
+//! Prompt tiles on Direct: the graph-compiler path's tile graphs (embedding, one graph per
+//! application kind, final mix, one-row head), each bound per use.
+//!
+//! An application graph names its tensors generically (`x_in`, `S0..S3`, `L_*`, `A_*`, ...).
+//! [`slot`] says where each one lives for application `a`: a row buffer of the tile (the
+//! wiring's sources, as `source_buffers_keep` assigns them to buffers), one of the stand-in rows
+//! for an unused state input, or a persistent buffer of the plan under the layer's and the
+//! application's own names. The tensors only one graph reads (scores, dequantised experts and the
+//! like) live in the shared scratch area ([`super::plan::prompt_scratch`]).
+
+use super::runtime::PromptKey;
+use crate::engine::inkling2::{IkDims, IkKind, IK_MAX_STATES, PF_DUMMIES};
+
+/// Where one graph tensor of a prompt tile lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// A persistent buffer of the plan by its own name.
+    Named(String),
+    /// The row buffer of wiring source `s` (0: the embedded rows; `a + 1`: application `a`'s
+    /// output).
+    Src(usize),
+    /// Stand-in row `i` for a state input the application leaves unused.
+    Dummy(usize),
+    /// The final mix's rows.
+    Final,
+    /// One row of the final mix's rows, the head's input.
+    FinalRow(u64),
+    /// The tile's token ids.
+    Ids,
+    /// The tile's first position.
+    Cursor,
+}
+
+fn index(name: &str, prefix: char) -> Option<usize> {
+    let rest = name.strip_prefix(prefix)?;
+    (rest.len() == 1).then(|| rest.parse().ok()).flatten()
+}
+
+/// The kind of application `a`.
+pub(crate) fn kind(d: &IkDims, a: usize) -> IkKind {
+    let app = d.apps[a];
+    IkKind { sliding: app.sliding, msgs: app.msgs, expert_fmt: d.routed.then(|| d.layer_fmt[app.layer]) }
+}
+
+/// Where tensor `name` of application `a`'s graph lives.
+// TODO(rusty-bends-overhaul): A_out (source a + 1) never shares a row buffer with a source the
+// application reads, and every state input past the wiring's states gets its own stand-in row.
+pub(crate) fn slot(d: &IkDims, a: usize, name: &str) -> Result<Slot, String> {
+    let w = &d.wires[a];
+    let states = IK_MAX_STATES as usize;
+    Ok(match name {
+        "x_in" => Slot::Src(w.x_in),
+        "A_out" => Slot::Src(a + 1),
+        "cursor" => Slot::Cursor,
+        "ph" => Slot::Src(w.msg_prev.ok_or_else(|| format!("application {a} has no previous pass"))?),
+        n if index(n, 'S').is_some_and(|i| i < states) => {
+            let i = index(n, 'S').unwrap_or(0);
+            w.attn_states.get(i).map_or(Slot::Dummy(i), |&s| Slot::Src(s))
+        }
+        n if index(n, 'P').is_some_and(|i| i < states) => {
+            let i = index(n, 'P').unwrap_or(0);
+            w.msg_states.get(i).map_or(Slot::Dummy(states + i), |&s| Slot::Src(s))
+        }
+        n if n.starts_with("L_") => Slot::Named(format!("L{}_{}", d.apps[a].layer, &n[2..])),
+        n if n.starts_with("A_") => Slot::Named(format!("A{a}_{}", &n[2..])),
+        n => Slot::Named(n.to_string()),
+    })
+}
+
+/// Where tensor `name` of the embedding graph lives.
+pub(crate) fn embed_slot(name: &str) -> Slot {
+    match name {
+        "ids" => Slot::Ids,
+        "x0" => Slot::Src(0),
+        n => Slot::Named(n.to_string()),
+    }
+}
+
+/// Where tensor `name` of the final mix lives.
+pub(crate) fn final_slot(d: &IkDims, name: &str) -> Slot {
+    let fin = d.fin_states();
+    match name {
+        "x_in" => Slot::Src(d.n_apps),
+        "h_final" => Slot::Final,
+        n => match index(n, 'S') {
+            Some(i) if i < IK_MAX_STATES as usize => fin.get(i).map_or(Slot::Dummy(i), |&s| Slot::Src(s)),
+            _ => Slot::Named(n.to_string()),
+        },
+    }
+}
+
+/// Where tensor `name` of the head lives, reading row `row` of the final rows.
+pub(crate) fn head_slot(name: &str, row: u64) -> Slot {
+    match name {
+        "h_in" => Slot::FinalRow(row),
+        n => Slot::Named(n.to_string()),
+    }
+}
+
+/// Which of the `cached` uses to release so that `keys[next]` can be prepared, when `keys[..ran]`
+/// ran and `keys[ran..next]` are prepared and wait to run: one this tile does not use, else the
+/// latest one that ran (every tile runs the same order, so it is needed last), else, with nothing
+/// waiting, the last one of the tile. None: what waits has to run first.
+// TODO(rusty-bends-overhaul): the victim is cached and is not in keys[ran..=next].
+pub(super) fn victim(cached: &[PromptKey], keys: &[PromptKey], ran: usize, next: usize) -> Option<PromptKey> {
+    let held = |k: &&PromptKey| cached.contains(*k);
+    let later = keys.get(next + 1..).filter(|_| ran == next).unwrap_or_default();
+    let stale = cached.iter().find(|&c| !keys.contains(c));
+    stale.or_else(|| keys[..ran].iter().rev().find(held)).or_else(|| later.iter().rev().find(held)).copied()
+}
+
+/// Stand-in rows a tile keeps (attention and message states).
+pub(crate) const DUMMIES: usize = PF_DUMMIES;
+const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_never_takes_a_program_that_still_has_to_run() {
+        let keys: Vec<_> = (0..5).map(|a| PromptKey::App(a, 256, 1)).collect();
+        let old = PromptKey::App(9, 256, 1);
+        assert_eq!(victim(&[keys[0], keys[1], old], &keys, 1, 2), Some(old));
+        // The latest that ran goes first; what waits to run stays.
+        assert_eq!(victim(&[keys[0], keys[1], keys[2], keys[4]], &keys, 2, 3), Some(keys[1]));
+        assert_eq!(victim(&[keys[2], keys[4]], &keys, 2, 3), None);
+        // Nothing waits and nothing that ran is left: the tile's last one is prepared again later.
+        assert_eq!(victim(&[keys[3], keys[4]], &keys, 2, 2), Some(keys[4]));
+        assert_eq!(victim(&[], &keys, 2, 2), None);
+        assert_eq!(victim(&[old], &[], 0, 0), Some(old));
+    }
+    use crate::engine::inkling2::direct::{lower, plan};
+    use crate::engine::inkling2::{
+        build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini, try_build_app_graph,
+        IK_CHUNK,
+    };
+
+    /// Every tensor a prompt graph keeps outside its scratch has a home: a row of the tile or a
+    /// buffer the step's plan holds, at least as large as the graph's view; and a weight is read
+    /// in one layout by every graph.
+    #[test]
+    fn every_prompt_tensor_binds_to_the_plan_or_a_row() {
+        let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
+        let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts);
+        let max_ctx = 4 * IK_CHUNK;
+        let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
+        let step = lower::lower(&crate::engine::inkling2::try_build_step_graph(&d, max_ctx, 4, 1, &[]).unwrap()).unwrap();
+        let row = 2 * d.hid * plan::MAX_TILE;
+        let check = |l: &lower::Lowered, at: &dyn Fn(&str) -> Slot| {
+            for b in l.buffers.iter().filter(|b| b.persistent) {
+                match at(&b.name) {
+                    Slot::Named(n) => {
+                        let have = *p.buffers.get(&n).unwrap_or_else(|| panic!("{} -> {n}: not in the plan", b.name));
+                        assert!(have >= b.bytes, "{} -> {n}: {have} < {}", b.name, b.bytes);
+                    }
+                    Slot::Src(_) | Slot::Dummy(_) | Slot::Final => assert!(b.bytes <= row, "{}", b.name),
+                    Slot::FinalRow(_) => assert_eq!(b.bytes, 2 * d.hid, "{}", b.name),
+                    Slot::Ids => assert!(b.bytes <= 4 * plan::MAX_TILE),
+                    Slot::Cursor => assert_eq!(b.bytes, 4),
+                }
+            }
+            for op in &l.ops {
+                if let lower::Work::Matrix(m) = op.work {
+                    let w = &l.buffers[op.inputs[1].buffer];
+                    if let (g2cf_mme_desc::BLayout::Nk, true, Slot::Named(n)) = (m.b, w.persistent, at(&w.name)) {
+                        assert!(!step.transposed.contains_key(&n), "{} -> {n}: read as [N, K] here, stored [K, N]", w.name);
+                    }
+                }
+            }
+            for (w, nk) in &l.transposed {
+                if let Slot::Named(n) = at(w) {
+                    assert_eq!(step.transposed.get(&n), Some(nk), "{w} -> {n} read as [K, N] here only");
+                }
+            }
+        };
+        for t in [plan::MAX_TILE, 32, 8] {
+            check(&plan::prompt_lower(&build_embed_graph(&d, t, &[])).unwrap(), &embed_slot);
+            check(&plan::prompt_lower(&build_final_graph(&d, t, &[])).unwrap(), &|n| final_slot(&d, n));
+            for a in 0..d.n_apps {
+                let g = try_build_app_graph(&d, kind(&d, a), t, max_ctx, 4, &[]).unwrap();
+                check(&plan::prompt_lower(&g).unwrap(), &|n| slot(&d, a, n).unwrap());
+            }
+        }
+        check(&plan::prompt_lower(&build_head_graph(&d, &[])).unwrap(), &|n| head_slot(n, 0));
+    }
+}

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     engine::{
-        direct_prefix::{park_plan, slot_bytes, Rows, Snapshots, MAX_SLOTS},
+        direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS},
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
             prefix_cache::{Plan, PrefixCache},
@@ -48,6 +48,7 @@ pub(super) fn rows(layout: &ModelLayout) -> Rows {
             .collect(),
         chunks: u64::from(layout.kv_chunks),
         chunk_rows: u64::from(KV_CHUNK),
+        compact: None,
     }
 }
 
@@ -62,20 +63,7 @@ pub(super) fn park(
     base: u64,
     usable: Option<u64>,
 ) -> Result<Option<ParkPlan>> {
-    let state = slot_bytes(&layout.rings);
-    let rows = rows(layout);
-    Ok(match (told, ask) {
-        (Some((0, _)), _) | (None, None) => None,
-        (Some((n, slot_rows)), _) => {
-            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() };
-            let p = park_plan(&all, &rows, TILE as u64, state, slots, 0, None)?;
-            if p.slot_rows() != slot_rows || n > p.slots {
-                return Err("the parking plan a worker was told is not its layout's".into());
-            }
-            Some(ParkPlan { slots: n, ..p })
-        }
-        (None, Some(ask)) => Some(park_plan(ask, &rows, TILE as u64, state, slots, base, usable)?),
-    })
+    Ok(park_from(told, ask, &rows(layout), TILE as u64, slot_bytes(&layout.rings), slots, base, usable)?)
 }
 
 /// The table and the copies of the sliding-window caches. Full-attention K/V is appended only:
@@ -89,11 +77,11 @@ pub(super) fn snapshots(
 ) -> Result<Snapshots> {
     let rings = resident.layout.rings.clone();
     let table = PrefixCache::new(TILE as u64, slots, slot_bytes(&rings), true, 0);
-    let kept = Snapshots::prepare(&mut resident.session, table, &rings, guard)?;
+    let kept = Snapshots::prepare(&mut resident.session, table, &Linear(&rings), guard)?;
     match park {
         Some(plan) => {
             let rows = rows(&resident.layout);
-            kept.with_parking(&mut resident.session, rows, &rings, plan, guard)
+            kept.with_parking(&mut resident.session, rows, &Linear(&rings), plan, guard)
         }
         None => Ok(kept),
     }
@@ -145,7 +133,7 @@ pub(super) fn run(
         kept.capture(&mut resident.session, &plan, rows as u64, guard)
     })?;
     if rows < ids.len() {
-        kept.stopped(&mut resident.session, &ids, images, rows as u64, guard)?;
+        kept.stopped(&mut resident.session, &ids, images, rows as u64, true, guard)?;
     } else {
         // Generation writes behind the prompt only, and never a slot.
         kept.finished(&ids, images, rows as u64);
