@@ -20,8 +20,9 @@ gaudium --prompt-store /data/prompts --generate ... --q3-direct <H6>
 | `--prompt-store <dir>` | Restore from `<dir>` (absolute). It is made for its user only when it is not there. |
 | `--prompt-save last` | Also save each prompt there, at the last position before its end the engine can resume from. |
 | `--prompt-save <N>` | The same, at the last such position up to row `N`. A shorter prompt is not saved. |
+| `--prompt-store-gb <N>` | Size limit of the directory in GiB (default 64). The oldest files make room for a new one. |
 
-Both go before the mode and work with `--generate` and `--serve`. With `--prompt-save` a server
+They go before the mode and work with `--generate` and `--serve`. With `--prompt-save` a server
 saves every text prompt it reads that allows prompt reuse, so use it for tests, not for service.
 
 ## Where it works
@@ -42,9 +43,11 @@ usual.
 - **The same tokens.** The prompt starts with every token of the file. The longest such file wins,
   if it covers more than the card already holds.
 - **The same load.** The file states the checkpoint, the drafter's checkpoint, the weight format
-  (with FP8 its activation table), the K/V format, the form of positions (`--rope-scaling`) and
-  the layout of the state. A difference is named in the log. The context size and the height of
-  the prompt tiles are not part of it, so a prompt saved with one context serves another. With FP8
+  (with FP8 its activation table), the K/V format, the form of positions (`--rope-scaling`), the
+  layout of the state, the prompt tiles, the kernel files, the `GAUDIUM_DIRECT_*` switches that are
+  set, the version of gaudium and a number for the format of the state. A difference is named in
+  the log. The context size is not part of it, so a prompt saved with one context serves another
+  with the same tiles. With FP8
   K/V the scale of the cache changes when a load also takes extended positions, and that is a
   difference.
 - **An undamaged file.** The header and every 8 MiB block have a CRC-32C, checked before the block
@@ -54,16 +57,28 @@ usual.
 The checksums are made from what the card sent. An error in host memory before that is not
 found, so compare the reply with that of a full read once for each saved prompt.
 
+## After a rebuild
+
+A rebuilt binary still takes the files of the one before it, unless the version, the format
+number, the kernels or the tiles changed too. That is the use of the store: a change of the
+decode path is tested behind a prompt an earlier build has read. Each file names the build that
+wrote it, and a restore of another build's file says so in the log. For a change of the code that
+reads prompts, leave the option out. Raise the number of the format in the engine's key when the
+order or the meaning of the state changes.
+
 ## Files
 
 - A row takes 32 KiB with FP8 K/V and 64 KiB with BF16, in whole chunks of 16,384 rows, and the
-  state behind the rows about 0.35 GiB. The free space is checked before the prompt is read, with
-  1 GiB to spare; without room the prompt is read and not saved.
+  state behind the rows about 0.35 GiB.
+- The directory stays under `--prompt-store-gb`, and a save leaves 5 GiB of the disk free. The
+  oldest files are deleted when a new one needs their room. Without room, or when the disk fills
+  while a file is written, the prompt is read and not saved, and the request goes on.
 - **A file holds the prompt's token ids and what the model made of them.** Files are readable by
   their user only (mode 0600). The last chunk can also hold rows of an earlier, longer prompt.
 - A file has its final name only when it is complete. A process that is killed while it saves
   leaves a file named `.saving-*`, which the next load reports.
-- Nothing is deleted. Remove files yourself.
+- A damaged file is deleted when it is found, and the prompt can be saved again. An unfinished file
+  goes after a day. Nothing else in the directory is touched.
 - At most one block is in memory, and the page cache is dropped on the way.
 - The time to save or restore is part of the prompt time the request reports. The log gives it on
   its own.

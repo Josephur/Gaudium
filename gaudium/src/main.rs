@@ -480,17 +480,21 @@ fn print_usage() {
          \x20                       for its user only) copies that part from disk and reads only\n\
          \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
          \x20                       and a context above 4,096. A file is taken only by a load of\n\
-         \x20                       the same checkpoint, drafter, weight and K/V formats and\n\
-         \x20                       positions, and only when every checksum holds; otherwise the\n\
-         \x20                       log says why and the prompt is read. A restored prompt skips\n\
-         \x20                       the code that reads prompts: never use one to qualify a\n\
-         \x20                       change of that code (see docs/prompt-store.md)\n\
+         \x20                       the same checkpoint, drafter, kernels, weight and K/V formats,\n\
+         \x20                       positions and prompt tiles, and only when every checksum\n\
+         \x20                       holds; otherwise the log says why and the prompt is read. A\n\
+         \x20                       restored prompt skips the code that reads prompts: never use\n\
+         \x20                       one to qualify a change of that code (see\n\
+         \x20                       docs/prompt-store.md)\n\
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       32 KiB a row with FP8 K/V, 64 with BF16, checked against the\n\
-         \x20                       free space first; the files hold the prompt; needs\n\
-         \x20                       --prompt-store\n\
+         \x20                       32 KiB a row with FP8 K/V, 64 with BF16. Without room the\n\
+         \x20                       prompt is read and not saved. The files hold the prompt and\n\
+         \x20                       are readable by their user only; needs --prompt-store\n\
+         \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
+         \x20                       make room for a new one. A save also leaves 5 GiB of the disk\n\
+         \x20                       free; needs --prompt-store\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\

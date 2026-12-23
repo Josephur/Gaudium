@@ -588,10 +588,10 @@ fn form(p: Positions) -> usize {
 
 /// The prompts on disk of this load (`--prompt-store`), keyed by all that decides the bytes of its
 /// K/V rows and state but the tokens.
-// TODO(rusty-bends-overhaul): two loads with equal keys write the same bytes for the same prompt,
-// up to the rounding of prompt tiles of another height.
+// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// same prompt.
 pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
-    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
+    use crate::{prompt_store::{kernels_id, switches, Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
     let Some(cfg) = &load.cfg.prompt_store else {
         return Ok(None);
     };
@@ -619,6 +619,13 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
         super::engine::Proposals::DSpine { draft, .. } => identity(draft, false)?,
         super::engine::Proposals::Seed { .. } => "none".into(),
     };
+    let kernels = kernels_id(&load.cfg.kernels_dir).map_err(|e| format!("{FLAG_DIR}: {e}"))?;
+    let tiles = match (l.tall(), super::runtime::early_tiles()) {
+        (false, _) => "256 rows",
+        (true, true) => "512 rows",
+        (true, false) => "512 rows, 256 below row 4096",
+    }
+    .to_string();
     let target = identity(&load.cfg.model_dir, true)?;
     let live = live(l, slab.span(), true)?;
     let stores = [Positions::Native, Positions::Long].map(|p| {
@@ -628,6 +635,10 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
         Ok(Store::new(cfg, Key(vec![
             // (raise it when the order or meaning of the bytes changes)
             ("engine", "Qwen3.8 Direct 1".into()),
+            ("gaudium", env!("CARGO_PKG_VERSION").into()),
+            ("kernels", kernels.clone()),
+            ("prompt tiles", tiles.clone()),
+            ("switches", switches()),
             ("target", target.clone()),
             ("weights", weights.clone()),
             ("K/V", kv.clone()),

@@ -13,7 +13,9 @@
 //!
 //! A file is a header (what the state belongs to, [`Key`], and the token ids it covers), then the
 //! state in blocks of at most [`BLOCK`] bytes. The header and every block carry a CRC-32C, made
-//! when they are written and checked before anything read goes to the card.
+//! when they are written and checked before anything read goes to the card. The files together stay
+//! under a size limit ([`FLAG_LIMIT`]) and leave [`RESERVE`] bytes of the disk free: the oldest
+//! make room for a new one.
 use crate::engine::qwen4_ple::{advise, FileAdvice};
 use crate::synapse::recipe_cache::Sha256;
 use std::{
@@ -27,17 +29,23 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::{Duration, SystemTime},
 };
 
 pub const FLAG_DIR: &str = "--prompt-store";
 pub const FLAG_SAVE: &str = "--prompt-save";
+pub const FLAG_LIMIT: &str = "--prompt-store-gb";
+/// The size limit of a directory when none is given.
+pub const DEFAULT_LIMIT: u64 = 64 << 30;
+/// Bytes of the disk a save always leaves free.
+pub const RESERVE: u64 = 5 << 30;
 /// Bytes of one block: what the card's pinned staging buffer moves at once. No more of a file
 /// than this is ever held in memory.
 pub const BLOCK: usize = 8 << 20;
 /// Bytes written before they are flushed and dropped from the page cache.
 const FLUSH: u64 = 256 << 20;
-/// Room left free beside a file.
-const MARGIN: u64 = 1 << 30;
+/// Age after which an unfinished file belongs to no process that still saves.
+const ABANDONED: Duration = Duration::from_secs(24 * 3600);
 const MAGIC: &[u8; 8] = b"GDPROMPT";
 const FORMAT: u64 = 1;
 const EXTENSION: &str = "prompt";
@@ -59,6 +67,8 @@ pub struct Config {
     pub dir: PathBuf,
     /// `None`: saved prompts are restored and none is written.
     pub save: Option<SaveAt>,
+    /// Bytes the files of the directory may take together.
+    pub limit: u64,
 }
 
 /// The front options as they are taken (any order, before the mode).
@@ -66,12 +76,13 @@ pub struct Config {
 pub struct FrontOptions {
     dir: Option<PathBuf>,
     save: Option<SaveAt>,
+    limit: Option<u64>,
 }
 
 impl FrontOptions {
     /// Takes one option and its value from `args[1..]`, and returns whether it took one.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
-        let Some(name) = args.get(1).filter(|a| *a == FLAG_DIR || *a == FLAG_SAVE).cloned() else {
+        let Some(name) = args.get(1).filter(|a| [FLAG_DIR, FLAG_SAVE, FLAG_LIMIT].contains(&a.as_str())).cloned() else {
             return Ok(false);
         };
         let value = args.get(2).cloned().ok_or_else(|| format!("{name} needs a value"))?;
@@ -81,6 +92,9 @@ impl FrontOptions {
                 return Err(format!("{FLAG_DIR} needs an absolute directory, got '{value}'"));
             }
             self.dir = Some(dir);
+        } else if name == FLAG_LIMIT {
+            let gib = value.parse::<f64>().ok().filter(|g| *g > 0.0 && *g <= 1e6);
+            self.limit = Some((gib.ok_or_else(|| format!("{FLAG_LIMIT} expects GiB above 0, got '{value}'"))? * (1u64 << 30) as f64) as u64);
         } else {
             self.save = Some(match value.as_str() {
                 "last" => SaveAt::Last,
@@ -94,10 +108,11 @@ impl FrontOptions {
     }
 
     pub fn finish(self) -> Result<Option<Config>, String> {
-        match (self.dir, self.save) {
-            (Some(dir), save) => Ok(Some(Config { dir, save })),
-            (None, Some(_)) => Err(format!("{FLAG_SAVE} needs {FLAG_DIR} <dir>")),
-            (None, None) => Ok(None),
+        match (self.dir, self.save, self.limit) {
+            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT) })),
+            (None, Some(_), _) => Err(format!("{FLAG_SAVE} needs {FLAG_DIR} <dir>")),
+            (None, _, Some(_)) => Err(format!("{FLAG_LIMIT} needs {FLAG_DIR} <dir>")),
+            (None, None, None) => Ok(None),
         }
     }
 }
@@ -174,6 +189,11 @@ fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
 pub struct Store {
     dir: PathBuf,
     save: Option<SaveAt>,
+    limit: u64,
+    /// Bytes of the disk to leave free ([`RESERVE`]).
+    reserve: u64,
+    /// This program ([`build_id`]).
+    build: String,
     key: Key,
 }
 
@@ -183,6 +203,8 @@ pub struct Saved {
     file: File,
     /// Rows of the prompt its state covers; it holds one token id more (see [`Store::find`]).
     pub rows: u64,
+    /// Another build of this program wrote it.
+    pub other_build: bool,
 }
 
 impl Store {
@@ -196,8 +218,14 @@ impl Store {
         }
         let mut unfinished = 0;
         for item in fs::read_dir(dir).map_err(fail)? {
-            let name = item.map_err(fail)?.file_name();
-            unfinished += usize::from(name.to_string_lossy().starts_with(".saving-"));
+            let item = item.map_err(fail)?;
+            if !item.file_name().to_string_lossy().starts_with(".saving-") {
+                continue;
+            }
+            let age = item.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_none_or(|a| a < ABANDONED) || fs::remove_file(item.path()).is_err() {
+                unfinished += 1;
+            }
         }
         if unfinished > 0 {
             eprintln!("[gaudium] saved prompts: {unfinished} unfinished file(s) named .saving-* in {}; delete them if no other process is saving", dir.display());
@@ -212,7 +240,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, key }
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), key }
     }
 
     pub fn save_at(&self) -> Option<SaveAt> {
@@ -255,15 +283,15 @@ impl Store {
                 continue;
             }
             match self.open(&path, &prompt[..rows as usize + 1]) {
-                Ok(file) => return Some(Saved { path, file, rows }),
+                Ok((file, build)) => return Some(Saved { path, file, rows, other_build: build != self.build }),
                 Err(why) => eprintln!("[gaudium] saved prompt {} not used: {why}", path.display()),
             }
         }
         None
     }
 
-    /// Opens a file and checks all of it but its blocks.
-    fn open(&self, path: &Path, ids: &[i32]) -> Result<File, String> {
+    /// Opens a file and checks all of it but its blocks. Returns the build that wrote it too.
+    fn open(&self, path: &Path, ids: &[i32]) -> Result<(File, String), String> {
         let text = |e: std::io::Error| e.to_string();
         let mut f = File::open(path).map_err(text)?;
         let meta = f.metadata().map_err(text)?;
@@ -288,6 +316,7 @@ impl Store {
             return Err("its header is damaged (checksum)".into());
         }
         let (body, rest) = head.split_first_chunk::<8>().ok_or("its header is damaged")?;
+        let (build, rest) = rest.split_first_chunk::<BUILD>().ok_or("its header is damaged")?;
         let (n, rest) = rest.split_first_chunk::<8>().ok_or("its header is damaged")?;
         let (key, tokens) = rest.split_at_checked(u64::from_le_bytes(*n) as usize).ok_or("its header is damaged")?;
         let key = std::str::from_utf8(key).map_err(|_| "its header is damaged")?;
@@ -301,34 +330,73 @@ impl Store {
         if meta.len() != size {
             return Err(format!("it has {} bytes and needs {size}", meta.len()));
         }
-        Ok(f)
+        Ok((f, String::from_utf8_lossy(build).into_owned()))
     }
 
     /// Whether a state of `body` bytes behind the prompt `ids` can be written: `Ok(false)` when it
-    /// is there already, and an error with the numbers when the disk has no room for it.
+    /// is there already, and an error with the numbers when there is no room for it even without
+    /// the other files.
     pub fn room(&self, ids: &[i32], body: u64) -> Result<bool, String> {
-        if self.path(ids).exists() {
+        let path = self.path(ids);
+        if path.exists() && self.open(&path, ids).is_ok() {
             return Ok(false);
         }
-        let need = with_sums(body) + 4 * ids.len() as u64 + MARGIN;
-        let free = free_bytes(&self.dir)?;
-        if free < need {
-            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-            return Err(format!("{} has {:.2} GiB free and the file needs {:.2} with 1 GiB to spare", self.dir.display(), gib(free), gib(need)));
+        self.to_drop(ids, body).map(|_| true)
+    }
+
+    /// The oldest files that must go before a state of `body` bytes behind `ids` is written.
+    // TODO(rusty-bends-overhaul): without the returned files the new one stays under the size
+    // limit and leaves the reserve free; when that cannot be, nothing is returned to drop.
+    fn to_drop(&self, ids: &[i32], body: u64) -> Result<Vec<PathBuf>, String> {
+        let need = with_sums(body).saturating_add(4 * ids.len() as u64 + self.key.text().len() as u64 + 128);
+        if need > self.limit {
+            return Err(format!("the file needs {:.2} GiB and {FLAG_LIMIT} allows {:.2}", gib(need), gib(self.limit)));
         }
-        Ok(true)
+        let mut files = self.files().map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        files.sort();
+        let free = free_bytes(&self.dir)?;
+        let held: u64 = files.iter().map(|f| f.2).sum();
+        let short = (held + need).saturating_sub(self.limit).max((need + self.reserve).saturating_sub(free));
+        if short > held {
+            return Err(format!(
+                "{} has {:.2} GiB free and {:.2} in saved prompts, and the file needs {:.2} with {:.2} left free",
+                self.dir.display(), gib(free), gib(held), gib(need), gib(self.reserve)
+            ));
+        }
+        let mut gone = 0;
+        Ok(files.into_iter().take_while(|f| gone < short && { gone += f.2; true }).map(|f| f.1).collect())
+    }
+
+    /// The saved prompts of this user in the directory: when each was written, its path and size.
+    fn files(&self) -> std::io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+        let own = fs::metadata("/proc/self")?.uid();
+        let mut out = Vec::new();
+        for item in fs::read_dir(&self.dir)?.flatten() {
+            // (another process may delete one meanwhile; a link is not followed)
+            let Ok(meta) = item.metadata() else { continue };
+            if meta.is_file() && meta.uid() == own && is_name(&item.path()) {
+                out.push((meta.modified()?, item.path(), meta.len()));
+            }
+        }
+        Ok(out)
     }
 
     /// Writes the state of `body` bytes behind the prompt `ids` (one id past the rows it covers).
-    /// The file appears under its name only when it is whole and on the disk.
+    /// The oldest files are deleted first where they leave no room. The file appears under its name
+    /// only when it is whole and on the disk.
     pub fn write(&self, ids: &[i32], body: u64, card: &mut dyn Card) -> Result<PathBuf, Fault> {
         let path = self.path(ids);
+        for old in self.to_drop(ids, body).map_err(Fault::File)? {
+            fs::remove_file(&old).map_err(file_fault("delete", &old))?;
+            eprintln!("[gaudium] saved prompts: deleted {}, the oldest, to make room", old.display());
+        }
         let temp = Unfinished(self.dir.join(format!(".saving-{}-{}", std::process::id(), ids.len())));
         let fault = file_fault("write", &temp.0);
         let mut f = private(&temp.0).map_err(&fault)?;
         let key = self.key.text();
-        let mut head = Vec::with_capacity(16 + key.len() + 4 * ids.len());
+        let mut head = Vec::with_capacity(16 + BUILD + key.len() + 4 * ids.len());
         head.extend_from_slice(&body.to_le_bytes());
+        head.extend_from_slice(self.build.as_bytes());
         head.extend_from_slice(&(key.len() as u64).to_le_bytes());
         head.extend_from_slice(key.as_bytes());
         head.extend_from_slice(&id_bytes(ids));
@@ -354,6 +422,11 @@ impl Store {
                 f.sync_all().map_err(&fault)?;
                 advise(&f, 0, 0, FileAdvice::DontNeed);
                 dirty = 0;
+                // (another program may have taken the room there was)
+                let free = free_bytes(&self.dir).map_err(Fault::File)?;
+                if free < self.reserve {
+                    return Err(Fault::File(format!("{} has {:.2} GiB left, less than the {:.2} it leaves free", self.dir.display(), gib(free), gib(self.reserve))));
+                }
             }
         }
         fs::rename(&temp.0, &path).map_err(&fault)?;
@@ -381,7 +454,9 @@ impl Saved {
             let mut sum = [0; 4];
             self.file.read_exact(&mut buf[..n]).and_then(|()| self.file.read_exact(&mut sum)).map_err(&fault)?;
             if crc32c(0, &buf[..n]) != u32::from_le_bytes(sum) {
-                return Err(Fault::File(format!("{} is damaged: the checksum of block {} does not match", self.path.display(), (body - left) / BLOCK as u64)));
+                // (so that the next save of this prompt writes it again)
+                let _ = fs::remove_file(&self.path);
+                return Err(Fault::File(format!("{} is damaged: the checksum of block {} does not match; it is deleted", self.path.display(), (body - left) / BLOCK as u64)));
             }
             card.write(&buf[..n]).map_err(Fault::Card)?;
             left -= n as u64;
@@ -402,6 +477,71 @@ impl Drop for Unfinished {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// Whether `path` is named as [`Store::path`] names a file.
+fn is_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".prompt")) else { return false };
+    let parts: Vec<&str> = name.split('-').collect();
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    matches!(parts[..], [rows, ids, key] if rows.parse::<u64>().is_ok() && hex(ids) && hex(key))
+}
+
+/// Characters of [`build_id`].
+const BUILD: usize = 16;
+
+/// This program file: its size and checksum. A file another build wrote is used, and the log says
+/// so.
+fn build_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let sum = || -> std::io::Result<(u64, u32)> {
+            let mut f = File::open("/proc/self/exe")?;
+            let (mut buf, mut size, mut crc) = (vec![0; 1 << 20], 0, 0);
+            loop {
+                match f.read(&mut buf)? {
+                    0 => return Ok((size, crc)),
+                    n => (size, crc) = (size + n as u64, crc32c(crc, &buf[..n])),
+                }
+            }
+        };
+        let (size, crc) = sum().unwrap_or_default();
+        format!("{:08x}{crc:08x}", size as u32)
+    })
+}
+
+/// A digest of the kernel files of `dir`, whatever path they were built in.
+pub fn kernels_id(dir: &Path) -> Result<String, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir).map_err(fail)? {
+        let path = item.map_err(fail)?.path();
+        if path.extension().is_some_and(|e| e == "o") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut all = String::new();
+    for path in files {
+        let hash = crate::synapse::recipe_cache::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
+        all += &format!("{} {hash}\n", path.file_name().unwrap_or_default().to_string_lossy());
+    }
+    Ok(digest(all.as_bytes()))
+}
+
+/// The switches of the Direct engines that are set, which may change the rounding of a prompt pass
+/// (not paths and what only measures).
+pub fn switches() -> String {
+    let mut set: Vec<String> = std::env::vars()
+        .filter(|(k, v)| k.starts_with("GAUDIUM_DIRECT_") && !v.starts_with('/') && !["GAUDIUM_DIRECT_STEP_PROF", "GAUDIUM_DIRECT_SOB_AUDIT"].contains(&k.as_str()))
+        .map(|(k, v)| format!("{}={}", &k["GAUDIUM_DIRECT_".len()..], v.trim()))
+        .collect();
+    set.sort();
+    if set.is_empty() { "none".into() } else { set.join(" ") }
 }
 
 fn private(path: &Path) -> std::io::Result<File> {
@@ -516,9 +656,10 @@ mod tests {
         Key(vec![("target", "abc".into()), ("K/V", kv.into())])
     }
     fn store(d: &Path, kv: &str) -> Store {
-        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last) };
+        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT };
         Store::check_dir(&cfg).unwrap();
-        Store::new(&cfg, key(kv))
+        // (the disk of the tests may be nearly full)
+        Store { reserve: 0, ..Store::new(&cfg, key(kv)) }
     }
     fn restore(s: &Store, prompt: &[i32], body: u64) -> Result<Vec<u8>, Fault> {
         let mut card = Fake { state: vec![], at: 0 };
@@ -576,7 +717,9 @@ mod tests {
         for at in [3, 45, first - 6, first + 9, good.len() - 100, good.len() - 1] {
             let mut bad = good.clone();
             bad[at] ^= 16;
-            fs::write(&path, &bad).unwrap();
+            // (a damaged block had the file deleted)
+            let _ = fs::remove_file(&path);
+            private(&path).unwrap().write_all(&bad).unwrap();
             let mut card = Fake { state: vec![], at: 0 };
             let found = s.find(&prompt, 0, 4);
             assert_eq!(found.is_some(), at >= first, "byte {at}");
@@ -585,7 +728,8 @@ mod tests {
                 assert!(card.state.iter().all(|&b| b == 5) && card.state.len() < body as usize, "byte {at}");
             }
         }
-        fs::write(&path, &good[..good.len() - 1]).unwrap();
+        assert!(!path.exists());
+        private(&path).unwrap().write_all(&good[..good.len() - 1]).unwrap();
         assert!(s.find(&prompt, 0, 4).is_none());
         fs::remove_dir_all(&d).unwrap();
     }
@@ -606,7 +750,88 @@ mod tests {
         assert_eq!(s.write(&[1, 2, 3], 4096, &mut Broken), Err(Fault::Card("gone".into())));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         let why = s.room(&[1, 2, 3], 1 << 60).unwrap_err();
+        assert!(why.contains("--prompt-store-gb allows 64.00"), "{why}");
+        let wide = Store { limit: u64::MAX / 2, ..store(&d, "FP8") };
+        let why = wide.room(&[1, 2, 3], 1 << 60).unwrap_err();
         assert!(why.contains("GiB free") && why.contains("needs 10737"), "{why}");
+        // the disk fills while the file is written: no file, and no error of the card
+        let state = vec![1u8; 4096];
+        let full = Store { reserve: u64::MAX / 2, ..store(&d, "FP8") };
+        assert!(full.room(&[1, 2, 3], 4096).is_err());
+        assert!(matches!(full.write(&[1, 2, 3], 4096, &mut Fake { state, at: 0 }), Err(Fault::File(_))));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_oldest_files_make_room_and_nothing_else_is_deleted() {
+        let d = dir("limit");
+        let body = 4096u64;
+        let mut s = store(&d, "FP8");
+        let prompt = |t: i32| [t; 9];
+        let save = |s: &Store, t: i32| s.write(&prompt(t), body, &mut Fake { state: vec![t as u8; body as usize], at: 0 });
+        let at = |p: &Path, secs: u64| {
+            let f = OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        let paths: Vec<PathBuf> = (1..=3).map(|t| save(&s, t).unwrap()).collect();
+        for (p, secs) in paths.iter().zip([30, 10, 20]) {
+            at(p, secs);
+        }
+        // files that are not the store's, however old
+        for name in ["notes.txt", "8-mine.prompt"] {
+            fs::write(d.join(name), vec![0; 4096]).unwrap();
+            at(&d.join(name), 1);
+        }
+        let one = fs::metadata(&paths[0]).unwrap().len();
+        // room for three and a bit: the oldest goes, then the next
+        s.limit = 3 * one + one / 2;
+        assert_eq!(s.room(&prompt(4), body), Ok(true));
+        assert!(paths.iter().all(|p| p.exists()), "asking deletes nothing");
+        save(&s, 4).unwrap();
+        assert_eq!(paths.iter().map(|p| p.exists()).collect::<Vec<_>>(), [true, false, true]);
+        save(&s, 5).unwrap();
+        assert_eq!(paths.iter().map(|p| p.exists()).collect::<Vec<_>>(), [true, false, false]);
+        // a state larger than the limit deletes nothing
+        assert!(s.room(&prompt(6), 4 * body).is_err());
+        assert!(matches!(s.write(&prompt(6), 4 * body, &mut Fake { state: vec![0; 4 * body as usize], at: 0 }), Err(Fault::File(_))));
+        assert!(paths[0].exists());
+        // a disk that cannot keep the reserve free even without them
+        s.reserve = u64::MAX / 2;
+        assert!(s.room(&prompt(6), body).is_err() && paths[0].exists());
+        assert!(d.join("notes.txt").exists() && d.join("8-mine.prompt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_written_again_and_a_file_of_another_build_is_named() {
+        let d = dir("again");
+        let s = store(&d, "FP8");
+        let prompt: Vec<i32> = (0..40).collect();
+        let save = |s: &Store| s.write(&prompt[..33], 4096, &mut Fake { state: vec![5; 4096], at: 0 }).unwrap();
+        let path = save(&s);
+        assert!(!s.find(&prompt, 0, 4).unwrap().other_build);
+        assert!(Store { build: "0123456789abcdef".into(), ..store(&d, "FP8") }.find(&prompt, 0, 4).unwrap().other_build);
+        let good = fs::read(&path).unwrap();
+        // in the header, and in the state
+        for at in [40, good.len() - 100] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            fs::write(&path, &bad).unwrap();
+            assert!(restore(&s, &prompt, 4096).is_err());
+            assert_eq!(s.room(&prompt[..33], 4096), Ok(true), "byte {at}");
+            assert_eq!(save(&s), path);
+            assert_eq!(restore(&s, &prompt, 4096).unwrap(), [5; 4096]);
+        }
+        // what a killed save left is never read, and goes after a day
+        let left = d.join(".saving-1-33");
+        fs::write(&left, &good[..100]).unwrap();
+        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT };
+        Store::check_dir(&cfg).unwrap();
+        assert!(left.exists());
+        OpenOptions::new().write(true).open(&left).unwrap().set_modified(SystemTime::now() - 2 * ABANDONED).unwrap();
+        Store::check_dir(&cfg).unwrap();
+        assert!(!left.exists() && path.exists());
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -629,10 +854,11 @@ mod tests {
             f.finish().map(|c| (c, args.len()))
         };
         assert_eq!(take(&["--serve", FLAG_DIR, "/x"]), Ok((None, 4)));
-        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None }), 1)));
+        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT }), 1)));
         assert_eq!(take(&[FLAG_SAVE, "last", FLAG_DIR, "/x"]).unwrap().0.unwrap().save, Some(SaveAt::Last));
         assert_eq!(take(&[FLAG_DIR, "/x", FLAG_SAVE, "4096"]).unwrap().0.unwrap().save, Some(SaveAt::Row(4096)));
-        for bad in [&[FLAG_DIR][..], &[FLAG_DIR, "x"], &[FLAG_SAVE, "last"], &[FLAG_DIR, "/x", FLAG_SAVE, "0"], &[FLAG_DIR, "/x", FLAG_SAVE, "end"]] {
+        assert_eq!(take(&[FLAG_DIR, "/x", FLAG_LIMIT, "1.5"]).unwrap().0.unwrap().limit, 3 << 29);
+        for bad in [&[FLAG_DIR][..], &[FLAG_LIMIT, "9"], &[FLAG_DIR, "/x", FLAG_LIMIT, "0"], &[FLAG_DIR, "/x", FLAG_LIMIT, "all"], &[FLAG_DIR, "x"], &[FLAG_SAVE, "last"], &[FLAG_DIR, "/x", FLAG_SAVE, "0"], &[FLAG_DIR, "/x", FLAG_SAVE, "end"]] {
             assert!(take(bad).is_err(), "{bad:?}");
         }
     }

@@ -1140,7 +1140,7 @@ impl Snapshots {
         let Some(file) = store.find(prompt, own, tile) else {
             return Ok(None);
         };
-        let rows = file.rows;
+        let (rows, other_build) = (file.rows, file.other_build);
         let Ok(spans) = saved_spans(&disk.live, &disk.rows, rows) else {
             return Ok(None);
         };
@@ -1159,6 +1159,9 @@ impl Snapshots {
             Ok(path) => {
                 self.table.restore_done(rows / tile);
                 eprintln!("[gaudium] saved prompts: {}", moved("restored", rows, body, t0, &path));
+                if other_build {
+                    eprintln!("[gaudium] saved prompts: ANOTHER BUILD of this program read that prompt: this run says nothing about how this build reads prompts");
+                }
                 Ok(Some((rows + 1, rows + 1)))
             }
             Err(e) => {

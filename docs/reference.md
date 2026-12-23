@@ -475,17 +475,21 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for its user only) copies that part from disk and reads only
                         the rest, in any later process. Direct Qwen3.8 with one lane
                         and a context above 4,096. A file is taken only by a load of
-                        the same checkpoint, drafter, weight and K/V formats and
-                        positions, and only when every checksum holds; otherwise the
-                        log says why and the prompt is read. A restored prompt skips
-                        the code that reads prompts: never use one to qualify a
-                        change of that code (see docs/prompt-store.md)
+                        the same checkpoint, drafter, kernels, weight and K/V formats,
+                        positions and prompt tiles, and only when every checksum
+                        holds; otherwise the log says why and the prompt is read. A
+                        restored prompt skips the code that reads prompts: never use
+                        one to qualify a change of that code (see
+                        docs/prompt-store.md)
   --prompt-save <last|N>
                         Also save prompts there: at the last position before the end
                         the engine can resume from, or at the last one up to row N.
-                        32 KiB a row with FP8 K/V, 64 with BF16, checked against the
-                        free space first; the files hold the prompt; needs
-                        --prompt-store
+                        32 KiB a row with FP8 K/V, 64 with BF16. Without room the
+                        prompt is read and not saved. The files hold the prompt and
+                        are readable by their user only; needs --prompt-store
+  --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
+                        make room for a new one. A save also leaves 5 GiB of the disk
+                        free; needs --prompt-store
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
