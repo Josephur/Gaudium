@@ -1214,10 +1214,12 @@ mod tests {
     fn fp8_steps_authenticate_and_pack_their_windows() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS").map_err(|e| e.to_string())?;
         // FP8, hybrid FP8 experts, and BF16 as the control of the host model.
-        for (dense, experts) in [(true, false), (false, true), (false, false)] {
-            let mut spec = crate::engine::qwen4::tests::spec_35b();
-            spec.fp8_weights = dense;
-            spec.fp8_moe_experts = experts;
+        for (dense, experts) in [(true, true), (false, true), (false, false)] {
+            let spec = if experts {
+                super::super::decode::resolved_fp8_spec(dense)
+            } else {
+                crate::engine::qwen4::tests::spec_35b()
+            };
             let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8)).into_iter().chain([(32, 4096, 64), (64, 4096, 64)]);
             for (t, ctx, widest) in cases {
                 let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
@@ -1370,9 +1372,8 @@ mod tests {
     #[test]
     fn fp8_rows_lower_products_casts_and_experts() -> Result<()> {
         for dense in [true, false] {
-            let mut spec = crate::engine::qwen4::tests::spec_35b();
-            spec.fp8_weights = dense;
-            spec.fp8_moe_experts = !dense;
+            let spec = super::super::decode::resolved_fp8_spec(dense);
+            assert_eq!((spec.fp8_weights, spec.fp8_moe_experts), (dense, true));
             // Row passes at a long context, grouped passes at 4096 with and
             // without the prompt commit.
             let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8, false)).into_iter().chain([

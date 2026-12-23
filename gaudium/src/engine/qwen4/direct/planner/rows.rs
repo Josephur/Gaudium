@@ -1624,7 +1624,6 @@ impl RowsPlan {
         self.slot_spec
     }
 
-    /// Whether the whole-step slab alone fits the on-chip memory.
     /// The weight format of the products this plan runs, for reports.
     pub(in super::super) fn weight_format(&self) -> &'static str {
         if self.dense.iter().any(|d| d.shape.operands != "bf16") {
@@ -1636,6 +1635,7 @@ impl RowsPlan {
         }
     }
 
+    /// Whether the whole-step slab alone fits the on-chip memory.
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
     }

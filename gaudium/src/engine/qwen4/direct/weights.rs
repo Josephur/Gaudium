@@ -76,9 +76,6 @@ pub(super) fn upload(
     )
 }
 
-// The shared packer checks shapes but some transformations index into the
-// source before returning. Check the actual mapped byte counts first.
-// TODO(rusty-bends-overhaul): Shape products fit and equal the complete, mapped source extents.
 /// The resident one-token plan has BF16 programs only. FP8 weights run on
 /// the row steps. Fail before any weight is staged.
 // TODO(rusty-bends-overhaul): no FP8 weight request reaches a BF16 Direct program.
@@ -89,6 +86,9 @@ pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
     Ok(())
 }
 
+// The shared packer checks shapes but some transformations index into the
+// source before returning. Check the actual mapped byte counts first.
+// TODO(rusty-bends-overhaul): Shape products fit and equal the complete, mapped source extents.
 // TODO(rusty-bends-overhaul): a Direct load reads a BF16 checkpoint and keeps a
 // BF16 prediction head; FP8 codes come only from the converter.
 fn check_store(store: &SafetensorsStore, spec: &ModelSpec) -> Result<()> {

@@ -51,10 +51,7 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
 }
 
 fn fp8_spec(dense: bool) -> ModelSpec {
-    let mut spec = spec_35b();
-    spec.fp8_weights = dense;
-    spec.fp8_moe_experts = !dense;
-    spec
+    super::super::decode::resolved_fp8_spec(dense)
 }
 
 /// The FP8 plan places every product but lowers none of them yet: execution

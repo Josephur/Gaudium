@@ -23,8 +23,8 @@ pub(super) trait OwnerLink {
 }
 
 /// The part of a worker's open frame that decides which weights it loads: the precision the parent
-/// planned HBM for, the FP8 table and caches the request named, and the recipe cache. Settings
-/// left to the environment stay there: the worker inherits it.
+/// planned HBM for, the FP8 table and caches it uses, and the recipe cache. The worker starts
+/// with a cleared environment, so a file the parent's environment names crosses as a setting.
 // TODO(rusty-bends-overhaul): the worker loads exactly the precision its parent planned.
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
@@ -34,7 +34,6 @@ pub(super) fn send_weight_files(
     let (fp8, experts) = (format == WeightPrecision::Fp8, format == WeightPrecision::HybridMoeFp8);
     w.put_flag(fp8)?;
     w.put_flag(experts)?;
-    // The worker starts with a cleared environment, so files named there cross as settings.
     let (act, cache) = if fp8 || experts {
         (super::fp8_pack::configured_act(cfg), super::fp8_pack::cache_dir_of(cfg))
     } else {
