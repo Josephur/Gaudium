@@ -1085,6 +1085,9 @@ pub(super) fn run(
             layout.program(),
         );
     }
+    if let Some(line) = load.rope.extended(cfg.max_ctx) {
+        eprintln!("[gaudium] Direct {source}: {line}");
+    }
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
