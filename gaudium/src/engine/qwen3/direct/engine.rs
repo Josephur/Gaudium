@@ -382,9 +382,9 @@ pub(super) fn report(
             .offset
             .checked_add(field.bytes)
             .ok_or("Direct memory span overflow")?;
-        let draft = name.starts_with("df_") || name.starts_with("ds_");
+        let draft = super::layout::drafter_field(name);
         // TODO(rusty-bends-overhaul): a seed plan reports no drafter byte.
-        if l.seed && super::layout::drafter_field(name) {
+        if l.seed && draft {
             return Err("drafter storage in a DFusion seed plan".into());
         }
         let (cat, part, boundary) = if field.offset < l.weight_bytes {

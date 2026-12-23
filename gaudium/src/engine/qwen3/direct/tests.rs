@@ -149,6 +149,10 @@ fn slab_owns_all_views_in_both_precisions() {
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
             assert!(parts.part_bytes("DSpine weights") > 0);
             assert!(parts.part_bytes("target KV") > 0);
+            // the drafter's own layers are the drafter's, weights and K/V
+            let own = |kv: bool| l.fields.iter().filter(|(n, f)| n.starts_with("D0_") && f.offset < l.state_end && (f.offset >= l.weight_bytes) == kv).map(|(_, f)| f.bytes).sum::<u64>();
+            assert!(own(false) > 0 && parts.part_bytes("DSpine weights") > 5 * own(false));
+            assert!(own(true) > 0 && parts.part_bytes("DSpine KV") >= 5 * own(true));
             for category in 0..expected.len() {
                 let mut wrong = expected;
                 wrong[category] += 1;
