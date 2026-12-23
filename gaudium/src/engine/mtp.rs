@@ -1744,7 +1744,7 @@ impl Mtp {
 
 /// After the trunk layers of a prefill tile: the MTP layer's K/V rows of the tile.
 pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Result<(), String> {
-    let nch = (pos + tile_len).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+    let nch = chunks_for(pos + tile_len, eng.max_chunks);
     let x_final = if (eng.spec.n_layers as usize).is_multiple_of(2) {
         eng.pf_x0
     } else {
@@ -1861,7 +1861,7 @@ pub(super) fn first_block(
         // a one-token prompt ran the step recipe, not the prefill head: no hidden row to draft from
         return Ok(ids);
     }
-    let nch = prompt_len.div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+    let nch = chunks_for(prompt_len, eng.max_chunks);
     let Qwen3Engine {
         specdec,
         dev,

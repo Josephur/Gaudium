@@ -703,7 +703,7 @@ pub(super) fn run_super(
         let t_super = prefill::now();
         // recipes of every tile (the last tiles of a long prompt read more cache chunks)
         let (p0s, maxc) = (pos as u64, eng.max_chunks);
-        let nch_of = move |t: u64| (p0s + (t + 1) * tile).div_ceil(KV_CHUNK).clamp(1, maxc);
+        let nch_of = move |t: u64| chunks_for(p0s + (t + 1) * tile, maxc);
         eng.ensure_embed_recipe(tile)?;
         for t in 0..n_tiles {
             eng.ensure_attn_layer_recipe(tile, nch_of(t))?;

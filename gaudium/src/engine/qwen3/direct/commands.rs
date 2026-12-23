@@ -164,7 +164,7 @@ impl Profile {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: if self.fp8 { 31 } else { 30 } + self.encoder_pages().kernel_windows,
+            kernel_windows: if self.fp8 { 32 } else { 30 } + self.encoder_pages().kernel_windows,
         }
     }
 
@@ -259,7 +259,7 @@ impl Profile {
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
                 + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra + self.encoder_pages().kernel_windows,
+            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
         let groups = [
             (Decode, decode),
@@ -425,7 +425,7 @@ mod tests {
             let pages = with_prefix - if p.prefix { 0 } else { 126 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
             assert_eq!(max.command_pages, pages);
-            assert_eq!(max.kernel_windows, if p.fp8 { 31 } else { 30 });
+            assert_eq!(max.kernel_windows, if p.fp8 { 32 } else { 30 });
         }
         Ok(())
     }

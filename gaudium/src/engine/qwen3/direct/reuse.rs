@@ -33,9 +33,10 @@ use crate::engine::{
     direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
-        prefix_cache::{Plan, PrefixCache},
+        prefix_cache::{Plan, PrefixCache, PrefixStats},
     },
     qwen4::direct::device::Lease,
+    rope::{positions_id, Positions},
 };
 use g2cf_exec::{
     arena::{Arena, Span},
@@ -285,6 +286,8 @@ pub(super) fn pages(l: &Layout, park: Option<&ParkPlan>) -> Result<[usize; 2]> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct End {
     ids: Vec<u32>,
+    /// The form of positions its rows were written with: a request of the other form shares none.
+    positions: Positions,
     odd: bool,
     full: bool,
 }
@@ -319,6 +322,8 @@ struct Run {
     captured: Vec<u64>,
     /// Planned positions the pass went by without keeping them.
     passed: Vec<u64>,
+    /// The form of the request's positions (`rope::positions_id` marks its rows in the table).
+    positions: Positions,
 }
 
 /// What Qwen3.8 Direct decides about reuse, on the shared table (`PrefixCache`), without the
@@ -367,11 +372,16 @@ impl Book {
     // run wrote (no request has written a row below its end since). A restored prefix must have
     // used the same recurrence as a cold request: the whole prompt, a full pair, or (at 4,096
     // positions) the same batched prefix; a new tail could change a partial tile's recurrence.
-    fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool) -> Option<(usize, usize, bool)> {
+    // TODO(rusty-bends-overhaul): rows written with one form of positions never resume a request
+    // of the other.
+    fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool, positions: Positions) -> Option<(usize, usize, bool)> {
         let end = self.end.as_ref()?;
+        if end.positions != positions {
+            return Some((0, 0, end.odd));
+        }
         if self.long {
             let (held, images) = table.held();
-            if !images.is_empty() || held.len() < end.ids.len() || held.iter().zip(&end.ids).any(|(&a, &b)| a as u32 != b) {
+            if images != positions_id(positions).as_slice() || held.len() < end.ids.len() || held.iter().zip(&end.ids).any(|(&a, &b)| a as u32 != b) {
                 return None;
             }
         }
@@ -396,7 +406,15 @@ impl Book {
     // TODO(rusty-bends-overhaul): a request starts from at most one restored state, at a row
     // before its last; a request that runs the drafter's context starts only from a state that
     // holds it; a request that may not reuse leaves no kept position behind.
-    pub(super) fn begin(&mut self, table: &mut PrefixCache, prompt: &[u32], wanted: bool, spine: bool, seed: bool) -> Result<Start> {
+    pub(super) fn begin(
+        &mut self,
+        table: &mut PrefixCache,
+        prompt: &[u32],
+        wanted: bool,
+        spine: bool,
+        seed: bool,
+        positions: Positions,
+    ) -> Result<Start> {
         self.run = None;
         let restored = self.restored.take();
         if !wanted {
@@ -408,13 +426,13 @@ impl Book {
             return Ok(Start { rows: 0, odd: false, common: 0, from: From::Cold });
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        let end = self.end_rows(table, prompt, spine);
+        let end = self.end_rows(table, prompt, spine, positions);
         if spine && !self.held_full {
             // kept without the drafter's context: start over, and keep this request's
             table.clear();
             self.held_full = true;
         }
-        let plan = table.plan_from(&ids, &[], true, false, restored);
+        let plan = table.plan_from(&ids, positions_id(positions).as_slice(), true, false, restored);
         if plan.resume >= ids.len() as u64 || (plan.resume > 0) != plan.resume_slot.is_some() || plan.resume > 0 && plan.resume >= plan.lcp {
             table.clear();
             return Err("invalid Direct prefix match".into());
@@ -440,7 +458,7 @@ impl Book {
         if self.long && self.end.as_ref().is_some_and(|e| start.rows < e.ids.len()) {
             self.end = None;
         }
-        self.run = Some(Run { prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new() });
+        self.run = Some(Run { prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new(), positions });
         Ok(start)
     }
 
@@ -482,7 +500,7 @@ impl Book {
         if let Some(run) = self.run.as_mut() {
             let k = end as u64 / self.tile as u64;
             run.captured.push(k);
-            table.tiles_done(&run.prompt, &[], k);
+            table.tiles_done(&run.prompt, positions_id(run.positions).as_slice(), k);
         }
     }
 
@@ -493,8 +511,8 @@ impl Book {
 
     /// The whole prompt ran into bank `odd`, and its end is copied out.
     pub(super) fn end_saved(&mut self, prompt: &[u32], odd: bool) {
-        if self.run.is_some() {
-            self.end = Some(End { ids: prompt.to_vec(), odd, full: self.held_full });
+        if let Some(run) = &self.run {
+            self.end = Some(End { ids: prompt.to_vec(), positions: run.positions, odd, full: self.held_full });
         }
     }
 
@@ -518,7 +536,7 @@ impl Book {
             return;
         }
         let rows = held_rows(&run, run.rows, self.tile as u64);
-        table.prefill_end(&run.prompt, &[], rows);
+        table.prefill_end(&run.prompt, positions_id(run.positions).as_slice(), rows);
         table.request_end(true, rows);
     }
 
@@ -546,6 +564,28 @@ pub(super) struct Reuse {
     /// Per bank: the end's copies out and back.
     end: [[Vec<PreparedDag>; 2]; 2],
     book: Book,
+    counts: Counts,
+}
+
+/// Prompt reuse of the load's requests. The table counts only its kept positions: a request may
+/// also start from the exact end, and one that may not reuse never reaches the table.
+#[derive(Default)]
+struct Counts(PrefixStats);
+
+impl Counts {
+    fn add(&mut self, prompt: usize, start: &Start) {
+        let s = &mut self.0;
+        s.requests += 1;
+        s.hits += u64::from(start.rows > 0);
+        s.reused_rows += start.rows as u64;
+        (s.last_prompt_rows, s.last_reused_rows, s.last_lcp) = (prompt as u64, start.rows as u64, start.common as u64);
+    }
+
+    /// `table`: the slots and what they hold now.
+    fn over(&self, table: PrefixStats) -> PrefixStats {
+        let PrefixStats { slots, slot_bytes, held_positions, held_rows, .. } = table;
+        PrefixStats { slots, slot_bytes, held_positions, held_rows, ..self.0 }
+    }
 }
 
 fn guard(lease: &Lease) -> impl Fn() -> std::result::Result<(), String> + '_ {
@@ -581,7 +621,7 @@ impl Reuse {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8) }))
+        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8), counts: Counts::default() }))
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -605,10 +645,10 @@ impl Reuse {
 
     /// Before the request's reset: park the held prompt if this one drops it, and bring back a
     /// parked one it starts like. The live state is scratch here (the reset clears it next).
-    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool) -> Result<()> {
+    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, positions: Positions) -> Result<()> {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let may_park = self.book.may_park();
-        let restored = self.kept.unpark(s, &ids, &[], wanted, may_park, &guard(lease));
+        let restored = self.kept.unpark(s, &ids, positions_id(positions).as_slice(), wanted, may_park, &guard(lease));
         match restored {
             Ok(r) => {
                 self.book.unparked(r);
@@ -622,8 +662,18 @@ impl Reuse {
     }
 
     /// After the reset: plan the request and restore the state it starts from.
-    pub(super) fn begin(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, spine: bool, seed: bool) -> Result<Start> {
-        let start = self.book.begin(self.kept.table_mut(), prompt, wanted, spine, seed)?;
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin(
+        &mut self,
+        s: &mut DagSession,
+        lease: &Lease,
+        prompt: &[u32],
+        wanted: bool,
+        spine: bool,
+        seed: bool,
+        positions: Positions,
+    ) -> Result<Start> {
+        let start = self.book.begin(self.kept.table_mut(), prompt, wanted, spine, seed, positions)?;
         let copied = match start.from {
             From::Cold => Ok(()),
             From::Slot(i) => self.kept.run(s, i, false, &guard(lease)),
@@ -633,6 +683,7 @@ impl Reuse {
             self.book.close(self.kept.table_mut(), false);
             return Err(e);
         }
+        self.counts.add(prompt.len(), &start);
         Ok(start)
     }
 
@@ -668,6 +719,11 @@ impl Reuse {
         self.book.close(self.kept.table_mut(), ok);
     }
 
+    /// Prompt reuse since the load.
+    pub(super) fn stats(&self) -> Option<PrefixStats> {
+        self.kept.stats().map(|table| self.counts.over(table))
+    }
+
     /// What parking did for the last request (`None`: this load parks nothing).
     pub(super) fn park_last(&self) -> Option<ParkReport> {
         self.kept.park_last()
@@ -678,6 +734,18 @@ impl Reuse {
 mod tests {
     use super::super::{graphs, plan_context, seed_graphs, tests::model};
     use super::*;
+
+    #[test]
+    fn the_counters_cover_the_exact_end_and_cold_requests() {
+        let mut c = Counts::default();
+        let at = |rows, from| Start { rows, odd: false, common: rows + 1, from };
+        c.add(900, &at(0, From::Cold));
+        c.add(900, &at(512, From::Slot(1)));
+        c.add(1000, &at(900, From::End(true)));
+        let table = PrefixStats { slots: 2, slot_bytes: 7, held_positions: 1, held_rows: 1000, requests: 99, hits: 99, ..Default::default() };
+        let want = PrefixStats { requests: 3, hits: 2, reused_rows: 1412, last_prompt_rows: 1000, last_reused_rows: 900, last_lcp: 901, ..table };
+        assert_eq!(c.over(table), want);
+    }
 
     /// Every Qwen3.8 Direct layout with a prefix reservation: `(fp8, context, seed, layout)`.
     fn layouts() -> Vec<(bool, u64, bool, Layout)> {
@@ -849,12 +917,12 @@ mod tests {
             table.prefill_end(&p, &[], p.len() as u64);
             table.request_end(true, p.len() as u64);
         }
-        b.end = Some(End { ids, odd, full });
+        b.end = Some(End { ids, positions: Positions::Native, odd, full });
         (b, table)
     }
 
     fn rows_of(b: &Book, t: &PrefixCache, prompt: &[u32], spine: bool) -> usize {
-        b.end_rows(t, prompt, spine).map_or(0, |r| r.0)
+        b.end_rows(t, prompt, spine, Positions::Native).map_or(0, |r| r.0)
     }
 
     #[test]
@@ -868,7 +936,7 @@ mod tests {
         assert_eq!(rows_of(&x, &t, &[17; 640], true), 0);
         assert_eq!(rows_of(&x, &t, &[17; 4095], false), 0);
         x.end.as_mut().unwrap().ids[300] = 18;
-        let m = x.end_rows(&t, &[17; 500], false).unwrap();
+        let m = x.end_rows(&t, &[17; 500], false, Positions::Native).unwrap();
         assert_eq!((m.1, m.0), (300, 0));
     }
 
@@ -893,7 +961,7 @@ mod tests {
             let (x, t) = book_with(false, vec![7; length], odd, true);
             for spine in [false, true] {
                 assert_eq!(rows_of(&x, &t, &vec![7; total], spine), want, "extension {length} to {total}");
-                assert_eq!(x.end_rows(&t, &vec![7; total], spine).unwrap().1, length);
+                assert_eq!(x.end_rows(&t, &vec![7; total], spine, Positions::Native).unwrap().1, length);
                 assert_eq!(rows_of(&x, &t, &vec![7; length], spine), length);
             }
         }
@@ -1184,7 +1252,7 @@ mod tests {
                 }
             }
             self.card.reset();
-            let start = self.book.begin(&mut self.table, &a.prompt, a.wanted, a.spine, false).unwrap();
+            let start = self.book.begin(&mut self.table, &a.prompt, a.wanted, a.spine, false, Positions::Native).unwrap();
             assert!(start.rows <= n);
             match start.from {
                 From::Cold => assert_eq!(start.rows, 0),
@@ -1452,7 +1520,7 @@ mod tests {
         let mut b = Book::new(true, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
         let p: Vec<u32> = (0..20 * tile as u32 + 100).map(|t| t % 900 + 1).collect();
-        b.begin(&mut table, &p, true, true, false).unwrap();
+        b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
         let mut planned: Vec<u64> = b.run.as_ref().unwrap().plan.captures.iter().map(|&(k, _)| k).collect();
         planned.sort_unstable();
         assert_eq!(planned, [17, 19, 20]);
@@ -1476,7 +1544,7 @@ mod tests {
         // one pair, then parts of two pairs: the last one ends past 20, which alone is dropped
         let mut b = Book::new(true, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
-        b.begin(&mut table, &p, true, true, false).unwrap();
+        b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
         let wide: Vec<usize> = (0..10).map(|k| (2 * k + 1) * tile).chain([p.len()]).collect();
         assert_eq!(pass(&mut b, &mut table, &wide, None), [17, 19]);
         let held: Vec<u64> = table.held_slots().iter().map(|&(t, _)| t).collect();
@@ -1484,8 +1552,44 @@ mod tests {
         // and a request that goes on resumes from the deepest of them
         let mut q = p.clone();
         q.push(7);
-        let start = b.begin(&mut table, &q, true, true, false).unwrap();
+        let start = b.begin(&mut table, &q, true, true, false, Positions::Native).unwrap();
         assert_eq!((start.rows, start.from), (19 * tile, From::Slot(start_slot(&table, 19))));
+    }
+
+    // Rows written with one form of positions never resume a request of the other: neither a
+    // kept position nor the exact end, at either size.
+    #[test]
+    fn rows_of_one_form_of_positions_never_resume_the_other() {
+        for long in [false, true] {
+            let tile = kept_rows(long, false);
+            let n = if long { 3 * tile + 100 } else { tile + 100 };
+            let p: Vec<u32> = (0..n as u32).map(|t| t % 900 + 1).collect();
+            // one whole pass of `p` with positions of `form`, keeping its positions and its end
+            let saved_by = |form: Positions| {
+                let mut b = Book::new(long, false);
+                let mut table = PrefixCache::new(tile as u64, slots(long), 1, true, 0);
+                b.begin(&mut table, &p, true, true, false, form).unwrap();
+                let mut to = 0;
+                while to < p.len() {
+                    to = (to + tile).min(p.len());
+                    if b.part_done(&mut table, to, to.is_multiple_of(tile), true).is_some() {
+                        b.captured(&mut table, to);
+                    }
+                }
+                b.end_saved(&p, true);
+                b.close(&mut table, true);
+                (b, table)
+            };
+            for (saved, asked) in [(Positions::Native, Positions::Long), (Positions::Long, Positions::Native)] {
+                let at = format!("long {long}, {saved:?} then {asked:?}");
+                let (mut b, mut table) = saved_by(saved);
+                let other = b.begin(&mut table, &p, true, true, false, asked).unwrap();
+                assert_eq!((other.rows, other.from), (0, From::Cold), "{at}");
+                // and the same form takes them again
+                let (mut b, mut table) = saved_by(saved);
+                assert_eq!(b.begin(&mut table, &p, true, true, false, saved).unwrap().rows, p.len(), "{at}");
+            }
+        }
     }
 
     fn start_slot(table: &PrefixCache, k: u64) -> usize {

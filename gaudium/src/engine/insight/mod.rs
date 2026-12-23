@@ -996,6 +996,8 @@ struct LaneState {
     /// position in them.
     ctx: Vec<i32>,
     ctx_first_image: u64,
+    /// The form of the positions in those rows.
+    ctx_form: crate::engine::rope::Positions,
 }
 
 /// The tokens of a lane's summarised context after a step whose first row is at `cursor` and
@@ -1255,6 +1257,16 @@ impl Taps {
     pub fn stray(&mut self) {
         self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
         self.last_kind = None;
+    }
+
+    /// The positions the rows of `lane`'s next request have (`engine/rope.rs`), said before
+    /// [`Self::begin_request`]: summaries of rows in the other form are none of its own.
+    pub fn positions(&mut self, lane: usize, form: crate::engine::rope::Positions) {
+        if let Some(st) = self.lanes.get_mut(lane) {
+            if std::mem::replace(&mut st.ctx_form, form) != form {
+                st.ctx.clear();
+            }
+        }
     }
 
     /// A request begins on `lane`: the radar keeps the lane's summaries that are still good for

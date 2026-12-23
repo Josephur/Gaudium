@@ -7,7 +7,7 @@ use super::*;
 // later step has to clamp to the model's positions.
 pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConfig, u64), String> {
     let dir = &cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
-    let cap = cap_of(cfg, id, ModelText::open(dir)?.max_positions());
+    let cap = cap_of(cfg, id, offered(cfg, id, dir));
     if !(1..=cap).contains(&ctx) {
         return Err(format!("Choose a context between 1 and {cap} tokens. This model supports no more."));
     }
@@ -20,23 +20,40 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConf
     Ok((cfg, ctx))
 }
 
-/// The model's own limit in whole KV chunks, once for each slot it is served in (the configured
-/// context is the total of the slots: `ctx_budget`). A model that states none is held to the context the
-/// server was started with.
-fn cap_of(cfg: &ServerConfig, id: &str, positions: Option<u64>) -> u64 {
-    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
-    let slots = ctx_budget::CtxBudget::of(cfg, id).slots;
-    let positions = lane_positions(positions, direct::reach(id));
-    match positions {
-        Some(n) => model_cap(n).saturating_mul(slots),
-        None => model_cap(cfg.max_ctx.max(own.unwrap_or(0)).next_multiple_of(KV_CHUNK)),
+/// The longest context model `id` offers with its own `--rope-scaling` (`engine::offered_ctx`):
+/// past its stated positions for a model whose card extends them.
+pub(super) fn offered(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Option<u64> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    crate::engine::offered_ctx(dir, own.map_or_else(Default::default, |o| o.rope_scaling))
+}
+
+/// The longest context per lane the Direct owner of a `family` model serves.
+fn direct_limit(family: ModelFamily) -> u64 {
+    match family {
+        ModelFamily::Qwen4Moe => crate::engine::qwen4::direct::planner::MAX_CTX,
+        ModelFamily::MuseGlimmer => u64::from(crate::engine::muse_glimmer::direct::MAX_CTX),
+        _ => crate::engine::qwen3::DIRECT_LONG_CTX,
     }
 }
 
-/// The positions a lane offers: the model's own, and no more than its Direct owner reaches.
-// TODO(rusty-bends-overhaul): no size past a Direct owner's reach is offered for its lanes.
-fn lane_positions(own: Option<u64>, reach: Option<u64>) -> Option<u64> {
-    own.map(|n| reach.map_or(n, |r| n.min(r)))
+/// The model's own limit (`positions`, from [`offered`]) in whole KV chunks, once for each slot it
+/// is served in (the configured context is the total of the slots: `ctx_budget`). A Direct alias
+/// is also held to its owner's limit per lane. A model that states none is held to the context
+/// the server was started with.
+// TODO(rusty-bends-overhaul): the cap is a positive multiple of KV_CHUNK, and a Direct alias's
+// cap per slot never exceeds its owner's limit.
+pub(super) fn cap_of(cfg: &ServerConfig, id: &str, positions: Option<u64>) -> u64 {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let slots = ctx_budget::CtxBudget::of(cfg, id).slots;
+    let direct = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id)).map(direct_limit);
+    let per_slot = match (positions, direct) {
+        (Some(n), Some(d)) => Some(n.min(d)),
+        (n, d) => n.or(d),
+    };
+    match per_slot {
+        Some(n) => model_cap(n).saturating_mul(slots),
+        None => model_cap(cfg.max_ctx.max(own.and_then(|o| o.max_ctx).unwrap_or(0)).next_multiple_of(KV_CHUNK)),
+    }
 }
 
 fn model_cap(positions: u64) -> u64 {
@@ -116,7 +133,7 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
     let hbm = card_hbm();
-    let cap = cap_of(base, &m.id, m.n_ctx_train);
+    let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
     let planned = std::cell::Cell::new(true);
     let l = limits(cap, |n| {
         let (cfg, _) = with(base, &m.id, n)?;
@@ -145,9 +162,5 @@ fn every_size_up_to_the_models_own_limit_is_offered() {
     assert_eq!(none, Limits { stops: vec![k, 2 * k, 4 * k], fits: 0, reason: Some("no".into()) });
     assert_eq!(limits(k, under(k)), Limits { stops: vec![k], fits: k, reason: None });
     assert_eq!([100, 3 * k + 1].map(model_cap), [k, 3 * k]);
-    // a Direct owner's reach caps what its lanes offer, never what the model states alone
-    assert_eq!(lane_positions(Some(1_048_576), Some(262_144)), Some(262_144));
-    assert_eq!(lane_positions(Some(40_960), Some(262_144)), Some(40_960));
-    assert_eq!(lane_positions(Some(1_048_576), None), Some(1_048_576));
-    assert_eq!(lane_positions(None, Some(262_144)), None);
 }
+
