@@ -455,8 +455,9 @@ fn print_usage() {
          \x20                       the log says why with the numbers: a context is never refused\n\
          \x20                       for parking. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
-         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
-         \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
+         \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
+         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -473,7 +474,7 @@ fn print_usage() {
          \x20                       network DMA engines, several times faster; experimental, used\n\
          \x20                       only with --no-comm-layer and after trial copies at load were\n\
          \x20                       read back right, else the load says why and copies by d2d;\n\
-         \x20                       Muse Glimmer Direct always copies by its own eDMA programs;\n\
+         \x20                       the Direct engines always copy by their own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
@@ -805,6 +806,8 @@ fn print_usage() {
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\
+         \x20                       A request turns drafting off for itself with\n\
+         \x20                       \"gaudium_method\":\"0\".\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
          \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\
@@ -1374,7 +1377,8 @@ fn print_usage() {
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
          \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory on every Direct backend that runs the stock\n\
-         \x20                       compute firmware (--q3-direct, --mg-direct). With no taps,\n\
+         \x20                       compute firmware (--q3-direct, --mg-direct, --g4-direct).\n\
+         \x20                       With no taps,\n\
          \x20                       just verify the profile. Without a profile, use stock NICs.\n\
          \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
          \x20                       carries another MME image.\n\
@@ -1449,11 +1453,21 @@ fn print_usage() {
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
          \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
-         \x20                       K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to\n\
+         \x20                       greedy or sampled, alone or with the size's own -assistant\n\
+         \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
+         \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
-         \x20                       inputs and shared-key layers, drafters, FP8, images and prefix\n\
-         \x20                       reuse are refused for now.\n\
+         \x20                       inputs and shared-key layers, block drafters, drafters with\n\
+         \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
+         \x20                       towers are refused for now; 12B, which has no tower, takes\n\
+         \x20                       images. In --serve, a follow-up turn resumes at the\n\
+         \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
+         \x20                       at most 16, as many as fit behind the context; each holds the\n\
+         \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
+         \x20                       With a staged --direct-nic profile it runs the NIC taps\n\
+         \x20                       (the radar where a global layer has at most 1,024 key\n\
+         \x20                       elements a position: 12B, not 31B).\n\
          \x20                       Kernels come from --kernels.\n\
          \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
          \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
@@ -3206,11 +3220,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
@@ -3290,6 +3305,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         Ok(spec) => text.tokenizer_for(&spec)?,
         Err(_) => text.tokenizer()?,
     });
+    // tokens the checkpoint must never emit, where the Direct engine does not mask them itself
+    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some() || g4_h6.is_some();
+    if let Some(spec) = text.spec().ok().filter(|s| direct_generation && !gaudium::engine::direct_masks_suppressed(s.family)) {
+        let ids = text.suppressed_ids()?;
+        if !ids.is_empty() {
+            params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
+            params.penalties.ban(&ids)?;
+        }
+    }
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
@@ -3820,7 +3844,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = g4_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::gemma4::direct::load(&cfg, h6)? }
+        { gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
     } else if let Some(h6) = mg_h6.as_deref() {
@@ -6120,11 +6144,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     match (card_telemetry, card_telemetry_device) {
         (Some(v), dev) => gaudium::server::telemetry::configure(
@@ -6175,7 +6200,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 profile: direct_nic.map(PathBuf::from),
             }),
             mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
-            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: None }),
+            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: g4_nic }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );

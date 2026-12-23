@@ -12,6 +12,8 @@ mod direct_dense;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_image;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_abi;
@@ -998,6 +1000,13 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
         | ModelFamily::Inkling2 => true,
         ModelFamily::Gemma4Assistant => false,
     }
+}
+
+/// Whether the Direct engine of `family` masks a checkpoint's `suppress_tokens` in its logits on
+/// the card. The others take them as bans of every request (`Penalties::ban`), which every Direct
+/// engine applies on the host, the same way at `K = 0` and with a drafter.
+pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
+    matches!(family, ModelFamily::Gemma4)
 }
 
 /// The model description of a checkpoint directory (`config.json`) or a GGUF model (built from

@@ -49,9 +49,10 @@ pub(in crate::server) enum Route {
         profile: Option<PathBuf>,
         bytes: u64,
     },
-    /// One Gemma 4 lane, K=0.
+    /// One Gemma 4 lane, with the taps' staged NIC profile.
     Gemma4 {
         h6: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
     },
 }
@@ -207,16 +208,16 @@ impl Route {
                     Err("Direct Muse Glimmer requires Linux x86-64".into())
                 }
             }
-            Self::Gemma4 { h6, .. } => {
+            Self::Gemma4 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::gemma4::direct::worker::start_with_grant(
-                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = (h6, grant);
+                    let _ = (h6, profile, grant);
                     Err("Direct Gemma 4 requires Linux x86-64".into())
                 }
             }
@@ -450,12 +451,17 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
             let parallel = own.parallel.unwrap_or(cfg.parallel);
             let long_plain = family == ModelFamily::Qwen4Moe && !selected
                 && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
-            // Gemma 4 runs one text-only K=0 lane for now.
-            let text_k0 = family == ModelFamily::Gemma4;
-            if parallel > 1 || long_plain || text_k0 {
+            // Gemma 4's admission decides lanes, images and the drafter.
+            if family == ModelFamily::Gemma4 {
+                if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
+                    return Err(format!("Direct alias {id} drafts with an -assistant checkpoint alone, and takes no embedding options"));
+                }
+                continue;
+            }
+            if parallel > 1 || long_plain {
                 if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some()
                     || own.own_mtp || own.draft_model.is_some() || own.pooling.is_some()
-                    || own.embed_batch.is_some() || (text_k0 && selected)
+                    || own.embed_batch.is_some()
                 {
                     return Err(format!("Direct alias {id} uses a text-only K=0 batch worker"));
                 }
@@ -759,17 +765,20 @@ fn routes_of(
             crate::engine::insight::direct::stock::preflight(p)?;
         }
     }
-    if let Some(DirectAliases { ids, h6, profile }) = g4 {
-        if !h6.is_file() || profile.is_some() {
-            return Err("--g4-direct-model needs an H6 file and takes no NIC profile yet".into());
+    if let Some(DirectAliases { ids, h6, profile: nic }) = g4 {
+        if !h6.is_file() {
+            return Err("--g4-direct-model needs an H6 file".into());
         }
         for id in ids {
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg)
+            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, nic.is_some())
                 .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), bytes });
+            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes });
+        }
+        if let Some(p) = nic.as_ref().filter(|_| preflight) {
+            crate::engine::insight::direct::stock::preflight(p)?;
         }
     }
     Ok(routes)

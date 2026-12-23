@@ -16,7 +16,7 @@ use std::{
 
 const MAX_TEXT: usize = 16 * 1024;
 /// Rows of one readout group: the widest committed block of a step.
-const MAX_GROUP: usize = 16;
+pub(crate) const MAX_GROUP: usize = 16;
 
 fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
@@ -175,6 +175,15 @@ pub(crate) fn step_of(item: &Item) -> Option<u64> {
     match item {
         Item::Radar(r) => Some(r.step),
         Item::Probes(p) => Some(p.step),
+        Item::Steer(_) => None,
+    }
+}
+
+/// The decode step of a readout frame, the first reply token it covers and how many.
+pub(crate) fn extent_of(item: &Item) -> Option<(u64, u64, u64)> {
+    match item {
+        Item::Radar(r) => Some((r.step, r.gen_from, r.gen_to.checked_sub(r.gen_from)?)),
+        Item::Probes(p) => Some((p.step, p.gen_from, p.values.len() as u64)),
         Item::Steer(_) => None,
     }
 }

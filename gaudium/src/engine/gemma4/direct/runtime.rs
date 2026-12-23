@@ -4,16 +4,22 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::plan::{self, Acts, Layout, Mat, CHUNK, STEP_ROWS, TILE};
-use super::program::{chunk_blocks, groups, units, width_for, widths, Emit, Prog, Unit, RUN};
+use super::image::{cut, Encoder, Placed};
+use super::draft::DraftPrograms;
+use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
+use super::reuse::Kept;
+use super::program::{chunk_blocks, units, width_for, widths, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
-use crate::engine::gemma4::G4Dims;
+use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
+use crate::engine::gemma4::{vision::G4vDims, G4Dims};
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
+use crate::nic::insight::InsightTap;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
@@ -31,28 +37,41 @@ const STAGE: usize = 64 << 20;
 const READ_AHEAD: usize = 3;
 
 /// The memory report of a layout: the categories the ledger and the dashboard show, then the
-/// session's own reserve.
-// TODO(rusty-bends-overhaul): the report's total is the page-rounded layout plus the session
-// reserve, the bytes the load allocates.
-pub(crate) fn report(l: &Layout) -> std::result::Result<(MemReport, u64), String> {
+/// session's own reserve. Beside the layout: `kept`, what the load keeps of earlier prompts, and
+/// `taps` bytes of the step taps' readers.
+// TODO(rusty-bends-overhaul): the report's total is the page-rounded layout, the kept prompts and
+// the session reserve, the bytes the load allocates.
+pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<(MemReport, u64), String> {
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
     r.add(CatWeights, "target weights", "BF16 matrices and norms", b.weights);
+    if b.draft > 0 {
+        r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
+    }
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
     r.add(CatKv, "target KV", "global caches", b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
+    if kept.slots > 0 {
+        r.add(CatKv, "kv-prefix", "sliding rings at kept prompt positions", kept.slots_bytes);
+    }
+    if kept.park.is_some() {
+        r.add(CatKv, "kv-park", "prompts parked beside the held one (--prefix-park-gb)", kept.park_bytes());
+    }
+    if taps > 0 {
+        r.add(CatScratch, "nic-taps", "radar and probe readers", taps);
+    }
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096))
+    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps)
 }
 
-/// The memory plan of a load of `ctx` positions, refused with its numbers when it does not fit
-/// `card` bytes.
-pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
-    let l = Layout::plan(d, ctx)?;
-    let (r, total) = report(&l)?;
+/// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with
+/// `extra` beside its text steps; refused with its numbers when it does not fit `card` bytes.
+pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
+    let l = Layout::plan(d, ctx, extra)?;
+    let (r, total) = report(&l, &Kept::default(), 0)?;
     if let Some(card) = card {
         plan::check_fit(&l, card)?;
     }
@@ -60,11 +79,12 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::
 }
 
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
-struct Programs<P = PreparedDag> {
+pub(super) struct Programs<P = PreparedDag> {
     /// The chunk counts a step has programs for, and by count the step's programs in order (the
     /// last one ends with the readout).
-    widths: Vec<u32>,
+    pub(super) widths: Vec<u32>,
     step: Vec<Vec<P>>,
+    pub(super) draft: Option<DraftPrograms<P>>,
     /// A prompt tile alone, by unit, on the first tile's buffers.
     tile: Vec<P>,
     /// Two tiles: `pairs[i]` runs unit `i + 1` of the first beside unit `i` of the second. The
@@ -75,6 +95,20 @@ struct Programs<P = PreparedDag> {
     between: [Between<P>; 2],
     /// The readout of a tile's row, for either tile.
     readout: [P; 2],
+    images: Option<ImagePrograms<P>>,
+}
+
+/// What a load that takes images runs beside the text programs.
+struct ImagePrograms<P> {
+    /// The embedding rows of either tile, before its image rows are put among them.
+    gather: [P; 2],
+    /// `tile[0]` and `pairs[0]` for a tile whose embedding rows are in place: the first tile's
+    /// unit 0, and its unit 1 beside the second tile's unit 0.
+    first: P,
+    pair: P,
+    /// The two products of the embedder.
+    dense: P,
+    project: P,
 }
 
 /// A tile's programs between the front and the tail of a global layer.
@@ -107,16 +141,28 @@ impl<P> Between<P> {
 impl<P> Programs<P> {
     fn all(self) -> Vec<P> {
         let mut v: Vec<P> = self.step.into_iter().flatten().collect();
+        v.extend(self.draft.into_iter().flat_map(DraftPrograms::all));
         v.extend(self.tile);
         v.extend(self.pairs);
         v.push(self.last);
         v.extend(self.between.into_iter().flat_map(Between::all));
         v.extend(self.readout);
+        if let Some(i) = self.images {
+            v.extend(i.gather);
+            v.extend([i.first, i.pair, i.dense, i.project]);
+        }
         v
     }
 
+    fn images(&self) -> Result<&ImagePrograms<P>> {
+        Ok(self.images.as_ref().ok_or("this load takes no images")?)
+    }
+
     /// The programs of one tile, or of two consecutive ones, over the first `nch` chunks each.
-    fn prompt(&self, units: &[Unit], nch: &[usize]) -> Result<Vec<&P>> {
+    /// The embedding rows of the tiles in `placed` are already there.
+    fn prompt(&self, units: &[Unit], nch: &[usize], placed: [bool; 2]) -> Result<Vec<&P>> {
+        let first = if placed[0] { Some(&self.images()?.first) } else { self.tile.first() };
+        let first = first.ok_or("a load without layers")?;
         // The programs after unit `i` of tile `slot`, before its next unit.
         let after = |slot: usize, i: usize| -> Result<Vec<&P>> {
             match units[i] {
@@ -128,15 +174,15 @@ impl<P> Programs<P> {
         match nch.len() {
             1 => {
                 for (i, p) in self.tile.iter().enumerate() {
-                    seq.push(p);
+                    seq.push(if i == 0 { first } else { p });
                     seq.extend(after(0, i)?);
                 }
             }
             2 => {
-                seq.push(self.tile.first().ok_or("a load without layers")?);
+                seq.push(first);
                 seq.extend(after(0, 0)?);
                 for (i, p) in self.pairs.iter().enumerate() {
-                    seq.push(p);
+                    seq.push(if i == 0 && placed[1] { &self.images()?.pair } else { p });
                     seq.extend(after(0, i + 1)?);
                     seq.extend(after(1, i)?);
                 }
@@ -146,6 +192,17 @@ impl<P> Programs<P> {
         }
         Ok(seq)
     }
+}
+
+/// Runs a step's programs. The readouts of the step before are published meanwhile, from copies of
+/// its rows.
+pub(super) fn submit(session: &mut DagSession, taps: &mut Option<Taps>, seq: &[&PreparedDag], what: &'static str) -> Result<()> {
+    let mut run = || crate::engine::direct_trace::run_marked(session, seq, true, what);
+    match taps {
+        Some(taps) => taps.beside(run)??,
+        None => run()?,
+    };
+    Ok(())
 }
 
 fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<PreparedDag> {
@@ -167,42 +224,15 @@ fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&m
 }
 
 /// Makes one program from what emits its operations.
-type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
+pub(super) type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
 
-fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
+fn build_programs<P>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
     let l = e.l;
     let d = &l.d;
-    let n = STEP_ROWS;
-    let layers = groups(d);
     let widths = widths(l.chunks());
     phase("preparing Gemma 4 Direct step programs");
-    let mut step = Vec::with_capacity(widths.len());
-    for &nch in &widths {
-        let mut v = Vec::with_capacity(layers.len());
-        for g in &layers {
-            v.push(prep(&format!("step layers {g:?} over {nch} chunks"), &mut |p, b| {
-                if g.start == 0 {
-                    e.embed(p, b, 0, &l.step[0], n)?;
-                }
-                for w in g.clone() {
-                    let a = &l.step[w];
-                    e.pre(p, b, w, a, n)?;
-                    if d.is_global(w) {
-                        e.chunks(p, b, w, a, n, 0, nch)?;
-                        e.merge(p, b, a, n, nch)?;
-                    } else {
-                        e.ring(p, b, w, a, n)?;
-                    }
-                    e.post(p, b, w, a, l.step.get(w + 1).map_or(l.fin, |x| x.h), n)?;
-                }
-                if g.end == d.n_layers {
-                    e.readout(p, b)?;
-                }
-                Ok(())
-            })?);
-        }
-        step.push(v);
-    }
+    let step = super::draft::step_programs(e, &widths, STEP_ROWS, prep)?;
+    let draft = super::draft::programs(e, &widths, ks, prep)?;
     let chunks = l.chunks();
     phase("preparing Gemma 4 Direct prompt programs");
     let t = TILE;
@@ -210,18 +240,18 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
     let units = units(d);
     let mut tile = Vec::with_capacity(units.len());
     for &u in &units {
-        tile.push(prep(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0))?);
+        tile.push(prep(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0, false))?);
     }
     let mut pairs = Vec::with_capacity(units.len());
     for w in units.windows(2) {
         pairs.push(prep(&format!("tiles {:?} and {:?}", w[1], w[0]), &mut |p, b| {
-            e.unit(p, b, w[1], a0)?;
+            e.unit(p, b, w[1], a0, false)?;
             p.beside();
-            e.unit(p, b, w[0], a1)
+            e.unit(p, b, w[0], a1, false)
         })?);
     }
     let end = *units.last().ok_or("a model without layers")?;
-    let last = prep(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1))?;
+    let last = prep(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false))?;
     let mut between = |a: &Acts| -> Result<Between<P>> {
         let mut runs = Vec::new();
         for g in (0..d.n_layers).filter(|&x| d.is_global(x)) {
@@ -239,17 +269,35 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
     let mut readout = |a: &Acts| {
         prep("readout", &mut |p, b| {
             e.select(p, b, a)?;
-            e.readout(p, b)
+            e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
         })
     };
     let readout = [readout(a0)?, readout(a1)?];
-    Ok(Programs { widths, step, tile, pairs, last, between, readout })
+    let images = match (&l.soft, units.as_slice()) {
+        (Some(z), &[u0, u1, ..]) => {
+            let mut gather = |a: &Acts| prep("image tile rows", &mut |p, b| e.gather_rows(p, b, a, t));
+            let gather = [gather(a0)?, gather(a1)?];
+            Some(ImagePrograms {
+                gather,
+                first: prep("image tile start", &mut |p, b| e.unit(p, b, u0, a0, true))?,
+                pair: prep("second image tile start", &mut |p, b| {
+                    e.unit(p, b, u1, a0, false)?;
+                    p.beside();
+                    e.unit(p, b, u0, a1, true)
+                })?,
+                dense: prep("image dense", &mut |p, _| e.soft_dense(p, z))?,
+                project: prep("image projection", &mut |p, b| e.soft_project(p, b, z))?,
+            })
+        }
+        _ => None,
+    };
+    Ok(Programs { widths, step, draft, tile, pairs, last, between, readout, images })
 }
 
 /// Copies a checkpoint matrix `[n][k]` into its padded device matrix, zero beyond the source.
 // TODO(rusty-bends-overhaul): every padded row holds the source row then zeros, the rows past
 // the source are zero, and each copy stays inside the matrix's span.
-fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat, raw: &[u8]) -> Result<()> {
+pub(super) fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat, raw: &[u8]) -> Result<()> {
     let [n, k] = m.src.map(|x| x as usize);
     let (np, kp) = (m.n as usize, m.k as usize);
     if raw.len() != n * k * 2 || n > np || k > kp {
@@ -286,7 +334,7 @@ fn padded_rows(out: &mut [u8], raw: &[u8], r0: usize, n: usize, k: usize, kp: us
 }
 
 /// Copies `bytes` to the start of `span`.
-fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[u8]) -> Result<()> {
+pub(super) fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[u8]) -> Result<()> {
     if bytes.len() as u64 > span.bytes() {
         return Err(format!("{} bytes into a {}-byte span", bytes.len(), span.bytes()).into());
     }
@@ -294,7 +342,7 @@ fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[
 }
 
 /// A bf16 scalar repeated over `width` channels.
-fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
+pub(super) fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
     let [lo, hi] = <[u8; 2]>::try_from(scalar).map_err(|_| "a scalar weight is not one bf16 value")?;
     Ok([lo, hi].repeat(width as usize))
 }
@@ -336,6 +384,11 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
             put_mat(s, hbm, base, m, &w(&name(x))?).map_err(|e| format!("{}: {e}", name(x)))?;
         }
     }
+    if let Some(z) = &l.soft {
+        live.set_phase("loading", "uploading the Gemma 4 Direct image embedder");
+        put_mat(s, hbm, base, z.dense, pk.store().tensor_data("model.vision_embedder.patch_dense.weight").map_err(|e| e.to_string())?.as_ref())?;
+        put_mat(s, hbm, base, z.proj, pk.store().tensor_data("model.embed_vision.embedding_projection.weight").map_err(|e| e.to_string())?.as_ref())?;
+    }
     live.set_phase("loading", "uploading Gemma 4 Direct RoPE tables");
     let ctx = l.ctx as usize;
     let (c, sn) = pk.global_rope_tables(ctx);
@@ -354,12 +407,36 @@ fn state_start(l: &Layout) -> Result<u64> {
 
 /// A resident Gemma 4 load.
 pub(crate) struct Resident {
-    session: DagSession,
+    pub(super) session: DagSession,
     hbm: ResidentBuffer,
     pub(crate) layout: Layout,
-    progs: Option<Programs>,
+    pub(super) progs: Option<Programs>,
+    pub(super) taps: Option<Taps>,
+    /// The host's share of the image embedder.
+    encoder: Option<Encoder>,
+    /// Whether a tile's `ext` table holds anything but zeros.
+    ext_set: [bool; 2],
     /// Command pages after preparation, and those left free.
     pub(crate) pages: (usize, usize),
+}
+
+/// How a load runs its step taps: the staged NIC profile it opens through, and the plan to bind.
+pub(crate) struct Tapping<'a> {
+    pub(super) profile: &'a Path,
+    pub(super) plan: Option<DirectPlan>,
+}
+
+/// What a load opens beside its text programs.
+#[derive(Default)]
+pub(crate) struct Beside<'a> {
+    /// HBM the caller takes from the session behind the layout.
+    pub(super) bytes: u64,
+    pub(super) tapping: Option<Tapping<'a>>,
+    /// The image input, with the embedder's sizes in the layout.
+    pub(super) images: Option<(G4vDims, Soft)>,
+    pub(super) draft: Option<(&'a G4SpecCfg, Draft)>,
+    /// The runs of tokens its readouts mask.
+    pub(super) suppress: Vec<[u32; 2]>,
 }
 
 /// Timing of one prompt.
@@ -372,17 +449,26 @@ pub(crate) struct Prefill {
 impl Resident {
     /// Opens the session, uploads the weights and prepares every program. `live` reports the
     /// load; the caller already holds the card's grant.
-    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, live: &LiveReporter, lease: &Lease) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, beside: Beside<'_>, live: &LiveReporter, lease: &Lease) -> Result<Self> {
         let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let planned = Layout::plan(d, ctx)?;
+        let Beside { bytes: beside, tapping, images, draft, suppress } = beside;
+        let (drafter, draft) = draft.unzip();
+        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress };
+        let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
+        let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
-        let config = crate::engine::direct_owner::stock_config(arena)?;
+        let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
         live.set_phase("loading", "opening Gemma 4 Direct");
-        let mut session = DagSession::open_stock_sram(config)?;
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize))> {
+        let arcs = VerifiedArcs::default();
+        let mut session = match &tapping {
+            Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
+            None => DagSession::open_stock_sram(config)?,
+        };
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize), Option<Taps>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -390,17 +476,18 @@ impl Resident {
             crate::engine::direct_trace::configure_sob_audit(&mut session)?;
             session.install_h6(&coeffs)?;
             let hbm = session.alloc_hbm_aligned(arena, 4096)?;
-            let layout = Layout::build(d, ctx, hbm.address(), hbm.bytes())?;
+            let layout = Layout::build(d, ctx, &extra, hbm.address(), hbm.bytes())?;
             if layout.total() != planned.total() {
                 return Err(format!("Gemma 4 Direct layout of {} bytes differs from its plan of {}", layout.total(), planned.total()).into());
             }
             // Programs first: a layout or binding error surfaces before the weights move.
             let staged = texts.stage(&mut session)?;
             let kernels = Kernels::card(staged);
-            let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
+            let emit = Emit::new(&kernels, &layout);
             let t1 = Instant::now();
             let phase = |what: &str| live.set_phase("loading", what);
-            let progs = build_programs(&emit, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
+            let ks: Vec<u32> = drafter.iter().flat_map(|c| c.ks.iter().map(|&k| k as u32)).collect();
+            let progs = build_programs(&emit, &ks, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
             let fp = session.command_footprint();
             let pages = (fp.command_pages, session.free_command_pages());
             eprintln!(
@@ -411,9 +498,20 @@ impl Resident {
                 pages.1,
                 fp.kernel_windows
             );
+            let taps = match tapping.and_then(|t| t.plan) {
+                Some(plan) => {
+                    lease.before_program()?;
+                    let name = model_dir.file_name().map_or_else(|| "Gemma 4".into(), |n| n.to_string_lossy());
+                    Some(super::taps::bind(plan, &layout, &super::draft::step_rows(&ks), hbm, &name, &mut session, &arcs)?)
+                }
+                None => None,
+            };
             let pk = Gemma4Packer::new(&store, spec, d);
             let t0 = Instant::now();
             load_weights(&mut session, hbm, &layout, &pk, live, lease)?;
+            if let Some(G4Drafter::Assist(a)) = drafter.map(|c| &c.drafter) {
+                super::draft::load(&mut session, hbm, &layout, a, live, lease)?;
+            }
             live.set_phase("loading", "clearing Gemma 4 Direct caches");
             let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
             let from = state_start(&layout)?;
@@ -427,10 +525,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
-            Ok((hbm, layout, progs, pages))
+            Ok((hbm, layout, progs, pages, taps))
         })();
         match opened {
-            Ok((hbm, layout, progs, pages)) => Ok(Self { session, hbm, layout, progs: Some(progs), pages }),
+            Ok((hbm, layout, progs, pages, taps)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, encoder, ext_set: [false; 2], pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -440,7 +538,7 @@ impl Resident {
         }
     }
 
-    fn put_words(&mut self, span: Span, words: &[u32]) -> Result<()> {
+    pub(super) fn put_words(&mut self, span: Span, words: &[u32]) -> Result<()> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let at = self.layout.offset(span);
         if bytes.len() as u64 > span.bytes() {
@@ -462,10 +560,11 @@ impl Resident {
         Ok(u32::from_le_bytes(b[..4].try_into()?))
     }
 
-    /// The soft-capped logits of the last readout, bf16.
-    pub(crate) fn logits(&mut self) -> Result<Vec<u8>> {
-        let at = self.layout.offset(self.layout.capped);
-        Ok(self.session.download_range(self.hbm, at, self.layout.d.vocab * 2)?)
+    /// The soft-capped logits of row `row` of the last readout, bf16.
+    pub(crate) fn logits(&mut self, row: u32) -> Result<Vec<u8>> {
+        let bytes = self.layout.d.vocab * 2;
+        let of = self.layout.capped.subspan(u64::from(row) * bytes, bytes)?;
+        self.read(of, bytes)
     }
 
     /// Bytes of `span` as the card holds them.
@@ -480,7 +579,7 @@ impl Resident {
         let t0 = Instant::now();
         let mut at = 0;
         while at < ids.len().max(1) {
-            at = self.prompt_tiles(ids, at, paired, lease)?;
+            at = self.prompt_tiles(ids, &Placed::default(), at, paired, lease)?;
         }
         Ok(Prefill { tiles: ids.len().div_ceil(TILE as usize) as u32, ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
@@ -489,34 +588,108 @@ impl Resident {
     /// one is left. The one that ends the prompt runs its readout. Returns the rows done.
     // TODO(rusty-bends-overhaul): the tiles cover every prompt position once, in order, and the
     // readout takes the last one's row from the buffers its tile used.
-    pub(crate) fn prompt_tiles(&mut self, ids: &[u32], at: usize, paired: bool, lease: &Lease) -> Result<usize> {
-        let (n, tile) = (ids.len(), TILE as usize);
-        if at >= n || n as u64 > u64::from(self.layout.ctx) {
-            return Err(format!("row {at} of a {n}-token prompt in a {}-position load", self.layout.ctx).into());
+    pub(super) fn prompt_tiles(&mut self, ids: &[u32], images: &Placed, at: usize, paired: bool, lease: &Lease) -> Result<usize> {
+        let (n, tile, ctx) = (ids.len(), TILE as usize, self.layout.ctx as usize);
+        if at >= n || n > ctx {
+            return Err(format!("row {at} of a {n}-token prompt in a {ctx}-position load").into());
         }
-        let both = paired && n - at > tile;
         let mut nch = Vec::with_capacity(2);
+        let mut rows = [vec![], vec![]];
         let mut done = at;
-        for (slot, rows) in ids[at..].chunks(tile).take(if both { 2 } else { 1 }).enumerate() {
+        while done < n && nch.len() < 2 {
+            // The state at a position prompt reuse may keep is the card's only before a later tile.
+            if !nch.is_empty() && (!paired || done.is_multiple_of(super::reuse::INTERVAL as usize)) {
+                break;
+            }
+            let slot = nch.len();
+            let c = cut(done, n, ctx, &images.blocks);
             let flow = self.layout.tile[slot].flow;
-            let mut words = rows.to_vec();
+            let mut words = ids[c.start..c.end].to_vec();
             words.resize(tile, 0);
             self.put_words(flow.ids, &words)?;
-            self.put_words(flow.cursor, &[done as u32])?;
-            nch.push(done / CHUNK as usize + 1);
-            done += rows.len();
-            self.put_words(self.layout.sel, &[rows.len() as u32 - 1])?;
+            self.put_words(flow.cursor, &[c.start as u32])?;
+            rows[slot] = c.images(&images.blocks);
+            if let Some(ext) = flow.ext.filter(|_| self.ext_set[slot] || !rows[slot].is_empty()) {
+                self.put_words(ext, &c.ext(&images.blocks))?;
+                self.ext_set[slot] = !rows[slot].is_empty();
+            }
+            nch.push((c.end - 1) / CHUNK as usize + 1);
+            self.put_words(self.layout.sel, &[(c.end - c.start) as u32 - 1])?;
+            done = c.end;
         }
+        let placed = [!rows[0].is_empty(), !rows[1].is_empty()];
+        self.place_images(images, &rows, lease)?;
         lease.before_program()?;
         let units = units(&self.layout.d);
         let Self { session, progs, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let mut seq = pr.prompt(&units, &nch)?;
+        let mut seq = pr.prompt(&units, &nch, placed)?;
         if done == n {
             seq.push(&pr.readout[nch.len() - 1]);
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         Ok(done)
+    }
+
+    /// The embedding rows of the tiles that hold image rows, with the soft tokens in their places
+    /// (`rows[slot]`: [`super::image::Cut::images`]).
+    // TODO(rusty-bends-overhaul): a soft token lands on its own row of a tile whose embedding rows
+    // are written, before a program reads them.
+    fn place_images(&mut self, images: &Placed, rows: &[Vec<[usize; 4]>; 2], lease: &Lease) -> Result<()> {
+        if rows.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        lease.before_program()?;
+        let Self { session, progs, .. } = &mut *self;
+        let gather = &progs.as_ref().ok_or("Gemma 4 Direct programs were released")?.images()?.gather;
+        let seq: Vec<&PreparedDag> = gather.iter().zip(rows).filter(|(_, r)| !r.is_empty()).map(|(p, _)| p).collect();
+        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 image rows")?;
+        let width = self.layout.hp as usize;
+        for (slot, rows) in rows.iter().enumerate() {
+            let x = self.layout.tile[slot].flow.x[0];
+            for &[row, image, from, count] in rows {
+                let soft = images.rows.get(image).and_then(Option::as_ref).ok_or_else(|| format!("image {image} of the prompt was not encoded"))?;
+                let soft = soft.get(from * width..(from + count) * width).ok_or("image rows past their image")?;
+                let bytes: Vec<u8> = soft.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let to = x.subspan((row * width * 2) as u64, bytes.len() as u64)?;
+                self.session.upload_range(self.hbm, self.layout.offset(to), &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The soft tokens of one image.
+    pub(super) fn encode_image(&mut self, im: &crate::vision::PreparedImage, lease: &Lease) -> Result<Vec<u16>> {
+        let soft = self.layout.soft.ok_or("this load takes no images")?;
+        let encoder = self.encoder.take().ok_or("this load takes no images")?;
+        let out = encoder.encode(self, &soft, im, lease);
+        self.encoder = Some(encoder);
+        out
+    }
+
+    /// The embedder's dense product of the leading normed rows `x`, for every row it holds.
+    pub(super) fn soft_dense(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<f32>> {
+        let z = self.layout.soft.ok_or("this load takes no images")?;
+        let out = self.soft_product(x, z.x, z.sum, |i| &i.dense, lease)?;
+        Ok(out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    }
+
+    /// The embedder's projection of the leading normed rows `x`.
+    pub(super) fn soft_project(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<u16>> {
+        let z = self.layout.soft.ok_or("this load takes no images")?;
+        let out = self.soft_product(x, z.n, z.out, |i| &i.project, lease)?;
+        Ok(out.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+    }
+
+    fn soft_product(&mut self, x: &[u16], from: Span, to: Span, which: impl Fn(&ImagePrograms<PreparedDag>) -> &PreparedDag, lease: &Lease) -> Result<Vec<u8>> {
+        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (at, out) = (self.layout.offset(from.subspan(0, bytes.len() as u64)?), self.layout.offset(to));
+        self.session.upload_range(self.hbm, at, &bytes)?;
+        lease.before_program()?;
+        let Self { session, progs, .. } = &mut *self;
+        let images = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?.images()?;
+        crate::engine::direct_trace::run_marked(session, &[which(images)], true, "Gemma 4 image")?;
+        Ok(self.session.download_range(self.hbm, out, to.bytes())?)
     }
 
     /// One decode step of the token in `ids[0]` at `pos`: the next token lands in `ids[0]` and
@@ -525,14 +698,48 @@ impl Resident {
         if pos >= self.layout.ctx {
             return Err(format!("decode position {pos} beyond the {}-position load", self.layout.ctx).into());
         }
+        if let Some(taps) = &self.taps {
+            taps.rewrite();
+        }
         self.put_words(self.layout.tile[0].flow.cursor, &[pos])?;
         lease.before_program()?;
-        let Self { session, progs, .. } = &mut *self;
+        let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let i = width_for(&pr.widths, pos).ok_or("a step past the widest programs")?;
         let seq: Vec<&PreparedDag> = pr.step[i].iter().collect();
-        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
+        submit(session, taps, &seq, "Gemma 4 step")?;
+        self.committed(pos, STEP_ROWS, STEP_ROWS)
+    }
+
+    /// The step of `width` rows at `pos` is over and its first `rows` rows stay: the readers take
+    /// them before the next step writes over them.
+    pub(super) fn committed(&mut self, pos: u32, width: u32, rows: u32) -> Result<()> {
+        let Some(taps) = &mut self.taps else { return Ok(()) };
+        let step = Step { lane: 0, pos: pos as usize, width, committed: rows as usize, odd: false };
+        Ok(taps.step(&mut self.session, step)?)
+    }
+
+    /// A request starts on a prompt of `prompt` rows; `tap` receives its readouts, if it asked.
+    pub(crate) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
+        if let Some(taps) = &mut self.taps {
+            // The key summaries are made anew: kept rows may have come back from a parking slot.
+            taps.begin(0, tap, 0)?;
+            taps.run(prompt);
+        }
         Ok(())
+    }
+
+    /// The prompt is in the caches, `reused` rows of it from an earlier one, and its first reply
+    /// token is chosen.
+    pub(crate) fn tap_prefilled(&mut self, prompt: usize, reused: u64) {
+        if let Some(taps) = &mut self.taps {
+            taps.prefilled(prompt, reused);
+        }
+    }
+
+    /// The request ended, however it ended: its last readouts are published.
+    pub(crate) fn tap_end(&mut self) -> Result<()> {
+        Ok(self.taps.as_mut().map_or(Ok(()), Taps::end)?)
     }
 
     /// Programs for a check, built on this load's buffers with one more staging of the kernels.
@@ -540,7 +747,7 @@ impl Resident {
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let staged = texts.stage(&mut self.session)?;
         let kernels = Kernels::card(staged);
-        let emit = Emit { k: &kernels, l: &self.layout, cap: self.layout.d.softcap };
+        let emit = Emit::new(&kernels, &self.layout);
         let mut out = Vec::with_capacity(builders.len());
         for (what, f) in builders {
             let mut labels = Vec::new();
@@ -589,13 +796,15 @@ impl Resident {
 
     /// Releases every program and drains and closes the session.
     pub(crate) fn close(mut self) -> Result<()> {
+        // The readers settle before a program or the session is released.
+        let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
         if let Some(p) = self.progs.take() {
             for d in p.all() {
                 let _ = self.session.release(d);
             }
         }
         self.session.close()?;
-        Ok(())
+        Ok(taps?)
     }
 }
 
@@ -604,22 +813,23 @@ impl Resident {
 /// binding, and each program the SDK's dataflow check. `files` are the table's kernel files, in
 /// table order; `extra` are more programs to build the same way. Returns the operations of all.
 #[cfg(test)]
-pub(crate) fn host_check(d: &G4Dims, ctx: u32, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
-    let arena = Layout::plan(d, ctx)?.total().next_multiple_of(4096);
-    let layout = Layout::build(d, ctx, BASE, arena)?;
+    let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
+    let layout = Layout::build(d, ctx, beside, BASE, arena)?;
     let data = [g2cf_exec::arena::Arena::hbm(BASE, arena)?.backing()];
     let text = g2cf_exec::arena::Arena::hbm((BASE + arena).next_multiple_of(window), window)?.backing();
     let kernels = Kernels::host(files, &data, text)?;
-    let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
+    let emit = Emit::new(&kernels, &layout);
     let reuse = emit.reuse();
     let host = |what: &str, f: &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>| -> Result<usize> {
         let mut p = Prog::default();
         f(&mut p, Bind::Host(&data))?;
         Ok(p.finish(Bind::Host(&data), &reuse, what)?.len())
     };
-    let mut ops: usize = build_programs(&emit, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
+    let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
+    let mut ops: usize = build_programs(&emit, &ks, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
     for (what, f) in extra {
         let mut f = Some(f);
         ops += host(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
@@ -675,10 +885,13 @@ mod tests {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
             return;
         }
-        for (spec, ctx) in [(b12(), 4096), (b12(), 12288), (b31(), 8192)] {
+        let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
+        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0)] {
             let d = plan::dims(&spec).unwrap();
+            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist12().decoder_dims(&d), k });
+            let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
-            let ops = host_check(&d, ctx, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
+            let ops = host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
             assert!(ops > 0);
         }
     }
@@ -687,7 +900,7 @@ mod tests {
     fn the_report_holds_the_layout_and_the_session_reserve() {
         for (spec, ctx) in [(b12(), 4096), (b12(), 262_144), (b31(), 262_144)] {
             let d = plan::dims(&spec).unwrap();
-            let (l, r, total) = plan_for(&d, ctx, None).unwrap();
+            let (l, r, total) = plan_for(&d, ctx, &Extra::default(), None).unwrap();
             assert_eq!(total, plan::session_bytes(l.total()));
             assert!(r.matches_plan(total));
             assert_eq!(r.totals().iter().sum::<u64>(), total);
@@ -697,7 +910,7 @@ mod tests {
     #[test]
     fn a_context_the_card_does_not_hold_is_refused_with_its_bytes() {
         let d = plan::dims(&b31()).unwrap();
-        let e = plan_for(&d, 262_144, Some(40 << 30)).err().unwrap();
+        let e = plan_for(&d, 262_144, &Extra::default(), Some(40 << 30)).err().unwrap();
         assert!(e.contains("needs") && e.contains("short"), "{e}");
     }
 

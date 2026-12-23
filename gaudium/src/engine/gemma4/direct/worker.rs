@@ -4,19 +4,33 @@
 //! the CLI or a routed server, runs in a child process that holds the session. The parent owns
 //! penalties, grammars and log-probabilities: a request that uses them gets each logits row
 //! sent back to be picked there ([`HostRows`]).
-use super::engine::{admit, Admitted};
-use super::runtime::{report, Resident};
+//!
+//! A load with a drafter makes several tokens a step ([`super::draft`]). Every row's token is
+//! picked the way a plain step picks it, so a request reads the same tokens with and without it.
+use super::engine::{admit, card_bytes, Admitted};
+use super::draft::Drafted;
+use super::image::Placed;
+use super::reuse::snapshots;
+use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
-    self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
+    self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Features, Reply, WorkerProfile,
 };
+use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
-use crate::engine::{EngineConfig, GenEngine};
+use crate::engine::direct_prefix::Snapshots;
+use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
+use crate::engine::gemma4::spec::G4Widths;
+use crate::engine::insight::direct::link::Ask;
+use crate::engine::qwen3::spec::SpecStats;
+use crate::engine::{EngineConfig, GenEngine, GenReport};
+use crate::vision::{kept::KeptImages, PreparedImage, VisionReport, VisionSpec};
 use std::path::Path;
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW01"),
+    version: u64::from_le_bytes(*b"G4DRAW02"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -25,24 +39,30 @@ const PROFILE: WorkerProfile = WorkerProfile {
     dense_conversion: false,
 };
 
-const METHOD: &str = "k0";
+/// A request's method in its report, plain and drafted.
+const METHODS: [&str; 2] = ["k0", "assistant"];
 
-/// The card-memory size of this host's card, when it reports one.
-fn card_bytes() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
-}
-
-/// Starts a Gemma 4 Direct worker for `cfg`; `grant` is the routed server's card queue.
-pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, _| {
-        let Admitted { spec, report, total, .. } = admit(cfg, card_bytes())?;
-        Ok((spec, report, total))
-    })
+/// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
+/// `grant` is the routed server's card queue.
+pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    let Admitted { spec, report, total, kept, taps, images, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+    // The worker opens what was admitted here, not what it would plan itself.
+    let mut cfg = cfg.clone();
+    cfg.prefix_slots = kept.slots;
+    cfg.park_told = Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows())));
+    let vision = images.map(|(geo, _)| {
+        // A request may hold what the image path plans for one.
+        cfg.vision_max_tokens = geo.max_tokens;
+        geo.spec
+    });
+    let features = Features { staged: nic, taps: ask, vision, drafter: draft.map(|(own, _)| own.info()) };
+    direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
 /// Opens a Gemma 4 load on Direct-SCAL with the H6 tables at `h6`.
-pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    start_with_grant(cfg, h6, None)
+pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    start_with_grant(cfg, h6, nic, None)
 }
 
 /// The child side of [`start_with_grant`] (`gaudium --g4-direct-worker`).
@@ -58,20 +78,158 @@ struct Server {
     eos: Vec<i32>,
     ctx: usize,
     vocab: usize,
-    lane: Option<Lane<u32>>,
+    lane: Option<Lane<u32, Reuse>>,
+    /// The positions of earlier prompts a request can start from.
+    kept: Snapshots,
+    vision: Option<Vision>,
+    /// The draft counts of the load (empty: it has no drafter).
+    widths: Vec<u64>,
+}
+
+/// The image input of a load.
+struct Vision {
+    spec: VisionSpec,
+    limits: ImageLimits,
+    /// The soft tokens of the last request's images.
+    encoded: KeptImages,
+    /// The next request's images.
+    next: Vec<PreparedImage>,
+    report: Option<VisionReport>,
+}
+
+/// A request's side of prompt reuse: its tokens and images as the table compares them, its plan,
+/// and where its images are.
+struct Reuse {
+    ids: Vec<i32>,
+    images: Vec<ImageId>,
+    plan: Plan,
+    placed: Placed,
+    drafting: Drafting,
+}
+
+/// A request's side of drafting.
+#[derive(Default)]
+struct Drafting {
+    /// How many tokens the next step drafts (`None`: the request drafts none).
+    policy: Option<G4Widths>,
+    stats: SpecStats,
+    /// The row of the last step that chose the last token: the next drafts start from its state.
+    state: u32,
+    /// Whether the last token is the one a plain step would embed.
+    on_card: bool,
+    /// Wall time of the last drafting step.
+    took_ms: f64,
+}
+
+/// One decode step of a request: a plain one, or one with drafts where it drafts and the load
+/// has room for them.
+fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply<Option<Drafted>> {
+    let pos = lane.pos as u32;
+    let last = lane.generated.last().copied().ok_or("a decode step before the first token")? as u32;
+    let failed = |e| format!("decode position {pos}: {e}");
+    let made = lane.generated.len();
+    let forced = lane.params.force_tokens.as_ref().is_some_and(|f| made < f.len());
+    let left = lane.params.max_new.saturating_sub(made as u64);
+    let own = &mut lane.auxiliary.drafting;
+    // A forced token and the last one of a reply are no draft's to guess.
+    let k = own.policy.as_ref().filter(|_| !forced && left > 1).and_then(|p| r.draft_room(pos, p.choose() as u32));
+    let Some(k) = k else {
+        if !own.on_card {
+            r.set_token(last).map_err(|e| format!("write token: {e}"))?;
+        }
+        r.step(pos, lease).map_err(failed)?;
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let out = r.speculate(pos, last, own.state, k, lease).map_err(failed)?;
+    own.took_ms = started.elapsed().as_secs_f64() * 1e3;
+    Ok(Some(out))
+}
+
+impl Server {
+    /// Ends the request: its report, with what it took over from an earlier prompt.
+    fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
+        self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
+        self.owner.retire(0);
+        let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
+        let drafting = &lane.auxiliary.drafting;
+        let method = METHODS[usize::from(drafting.policy.is_some())];
+        let ((drafted, accepted), per_pos) = (drafting.stats.drafts(), drafting.stats.accept_per_pos());
+        let mut r = lane.finish(method, eos, cancelled);
+        (r.drafted, r.draft_accepted, r.accept_per_pos) = (drafted, accepted, per_pos);
+        r.reused_tokens = resume;
+        r.prefix_common = common;
+        r.park = self.kept.park_last();
+        if r.ttft_ms > 0.0 {
+            r.prefill_tok_s = (r.prompt_tokens as f64 - resume as f64) / (r.ttft_ms / 1000.0);
+        }
+        Ok(r)
+    }
+
+    /// The soft tokens of a request's images and the rows they take. An image that ends at or
+    /// before row `resume` is in the caches already.
+    fn encode(&mut self, images: Vec<PreparedImage>, blocks: Vec<(usize, usize)>, resume: usize) -> Reply<Placed> {
+        let Some(v) = self.vision.as_mut().filter(|_| !images.is_empty()) else { return Ok(Placed::default()) };
+        let started = Instant::now();
+        let mut report = VisionReport { images: images.len(), ..Default::default() };
+        report.patches = images.iter().map(|i| i.n_patches() as u64).sum();
+        report.image_tokens = images.iter().map(|i| i.n_tokens() as u64).sum();
+        // (the blocks are in prompt order, so the images to encode are the last ones)
+        let held = blocks.iter().take_while(|&&(first, n)| first + n <= resume).count();
+        let rest = images.into_iter().skip(held).collect::<Vec<_>>();
+        let (r, lease) = (&mut self.resident, &self.owner.lease);
+        let mut rows = vec![None; held];
+        if !rest.is_empty() {
+            let encode = |missing: &[&PreparedImage]| missing.iter().map(|im| r.encode_image(im, lease).map_err(|e| format!("encode an image: {e}"))).collect::<Reply<Vec<_>>>();
+            let (soft, reused) = v.encoded.rows(rest, encode)?;
+            report.reused_images = held + reused;
+            rows.extend(soft.iter().map(|(_, rows)| Some(rows.clone())));
+        } else {
+            report.reused_images = held;
+        }
+        report.encode_ms = started.elapsed().as_secs_f64() * 1e3;
+        v.report = Some(report);
+        Ok(Placed { blocks, rows })
+    }
+
+    /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
+    fn prompt(&mut self) -> Reply<()> {
+        let lane = self.lane.as_mut().ok_or("inactive lane")?;
+        let (r, lease) = (&mut self.resident, &self.owner.lease);
+        let ran = (|| {
+            let from = lane.pos as u64;
+            lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, true, lease)?;
+            self.kept.drained(&mut r.session, &lane.auxiliary.plan, from, lane.pos as u64, true, &|| lease.verify()).map(drop)
+        })();
+        if let Err(e) = ran {
+            self.kept.failed();
+            return Err(format!("prompt row {}: {e}", lane.pos));
+        }
+        if lane.pos == lane.prompt.len() {
+            // Generation writes behind the prompt only, and never a kept position.
+            self.kept.finished(&lane.auxiliary.ids, &lane.auxiliary.images, lane.pos as u64);
+        }
+        Ok(())
+    }
 }
 
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let adm = admit(cfg, card_bytes())?;
+        let profile = direct_owner::staged_profile();
+        let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
         let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, &owner.live, &owner.lease);
-        let resident = opened.map_err(|e| {
+        let plan = adm.taps.take();
+        let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
+        let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
+        let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
+        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, suppress: adm.suppress.clone() };
+        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
+        let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
             format!("Gemma 4 Direct load: {e}")
         })?;
         // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout) {
+        match report(&resident.layout, &adm.kept, adm.tap_bytes) {
             Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
                 r.log_plan();
                 r.publish_live(&owner.live);
@@ -82,17 +240,56 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct memory plan changed during loading".into());
             }
         }
+        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.verify()) {
+            Ok(kept) => kept,
+            Err(e) => {
+                let _ = resident.close();
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err(format!("Gemma 4 Direct prompt reuse: {e}"));
+            }
+        };
         owner.live.set_phase("idle", "ready");
         let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None })
+        let vision = adm.images.map(|(geo, _)| Vision {
+            limits: ImageLimits::new(PROFILE.short_name, cfg, Some(&geo.spec)),
+            spec: geo.spec,
+            encoded: KeptImages::default(),
+            next: Vec::new(),
+            report: None,
+        });
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
+    }
+
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        self.vision.as_ref().map(|v| (&v.spec, v.limits))
+    }
+
+    fn set_images(&mut self, _lane: usize, images: Vec<PreparedImage>) {
+        if let Some(v) = &mut self.vision {
+            v.next = images;
+        }
+    }
+
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        self.vision.as_mut().and_then(|v| v.report.take())
     }
 
     fn hbm_bytes(&self) -> [u64; 5] {
         self.owner.ledger
     }
 
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.kept.stats()
+    }
+
     fn clear_all(&mut self) {
-        self.lane = None;
+        if let Some(lane) = self.lane.take() {
+            if lane.pos < lane.prompt.len() {
+                self.kept.failed();
+            }
+            // The request is gone: a reader that fails here fails the next one's start.
+            let _ = self.resident.tap_end();
+        }
         self.owner.clear();
     }
 
@@ -100,8 +297,15 @@ impl BatchLaneServer for Server {
         let mut dones = Vec::new();
         if cancels.contains(&0) {
             if let Some(lane) = self.lane.take() {
-                self.owner.retire(0);
-                dones.push((0, lane.finish(METHOD, false, true)));
+                if lane.pos < lane.prompt.len() {
+                    // Keep what was read for the request that asks again.
+                    let lease = &self.owner.lease;
+                    let Reuse { ids, images, .. } = &lane.auxiliary;
+                    let kept = self.kept.stopped(&mut self.resident.session, ids, images, lane.pos as u64, true, &|| lease.verify());
+                    kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
+                }
+                let report = self.finish(lane, false, true)?;
+                dones.push((0, report));
             }
         }
         for a in admits {
@@ -109,72 +313,117 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct runs one request at a time".into());
             }
             let prompt = check_prompt(&a.prompt, self.ctx, self.vocab)?;
+            let (images, blocks) = match &mut self.vision {
+                Some(v) => {
+                    v.report = None;
+                    let images = std::mem::take(&mut v.next);
+                    let blocks = image_runs(&a.prompt, |t| t == v.spec.image_token_id, &images)?;
+                    (images, blocks)
+                }
+                None => Default::default(),
+            };
+            let ids = image_ids(&images, &blocks);
             let mut params = a.params;
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
+            let widths = request_widths(&self.widths, &params)?;
+            let kmax = widths.iter().max().map_or(0, |&k| k as usize);
+            let policy = (kmax > 0).then(|| G4Widths::new(&widths));
+            let drafting = Drafting { policy, stats: SpecStats::of_width(kmax), ..Default::default() };
             self.owner.admit(0, prompt.len());
-            self.lane = Some(Lane::new(prompt, params, ()));
+            let (started, lease) = (Instant::now(), &self.owner.lease);
+            let begun = self.kept.begin(&mut self.resident.session, &a.prompt, &ids, params.cache_prompt, &|| lease.verify());
+            let plan = begun.map_err(|e| {
+                self.kept.failed();
+                format!("start from a kept prompt: {e}")
+            })?;
+            self.owner.live.set_cached(plan.resume);
+            let placed = self.encode(images, blocks, plan.resume as usize)?;
+            self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
+            let at = plan.resume as usize;
+            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, images: ids, plan, placed, drafting });
+            (lane.pos, lane.started) = (at, started);
+            self.lane = Some(lane);
         }
         let Some(lane) = self.lane.as_mut() else {
             self.owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         };
-        let (r, owner) = (&mut self.resident, &mut self.owner);
         lane.launches += 1;
+        // One submission of prompt tiles per call: a cancellation waits for no more than that.
+        let reading = lane.pos < lane.prompt.len();
+        if reading {
+            self.prompt()?;
+        }
+        let lane = self.lane.as_mut().ok_or("inactive lane")?;
+        let (r, owner) = (&mut self.resident, &mut self.owner);
         if lane.pos < lane.prompt.len() {
-            // One submission of prompt tiles per call: a cancellation waits for no more than that.
-            lane.pos = r.prompt_tiles(&lane.prompt, lane.pos, true, &owner.lease).map_err(|e| format!("prompt row {}: {e}", lane.pos))?;
-            if lane.pos < lane.prompt.len() {
-                owner.advanced(0, lane.pos, lane.started.elapsed());
-                owner.completed();
-                return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
-            }
-        } else {
-            r.step(lane.pos as u32, &owner.lease).map_err(|e| format!("decode position {}: {e}", lane.pos))?;
-            lane.pos += 1;
-        }
-        // The input position whose readout picks the next token.
-        let at = lane.pos - 1;
-        let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
-        let mut picks = Picks::default();
-        picks.add(0, lane, at, &host)?;
-        let mut picked = [0i32];
-        let greedy = !picks.greedy.is_empty();
-        let mut rejected = false;
-        if greedy {
-            picked[0] = r.token().map_err(|e| format!("readout: {e}"))? as i32;
-        } else if picks.needs_rows() {
-            let raw = r.logits().map_err(|e| format!("logits: {e}"))?;
-            rejected = !picks.resolve(&raw, self.vocab, self.vocab, &mut host, &mut picked)?.is_empty();
-        }
-        let now = Instant::now();
-        owner.advanced(0, at + 1, now.duration_since(lane.started));
-        if rejected {
-            let lane = self.lane.take().ok_or("inactive host lane")?;
-            owner.retire(0);
-            dones.push((0, lane.finish(METHOD, false, true)));
+            owner.advanced(0, lane.pos, lane.started.elapsed());
             owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         }
-        let tok = forced.unwrap_or(picked[0]);
-        if tok < 0 || tok as usize >= self.vocab {
-            return Err(format!("Gemma 4 Direct token {tok} outside the vocabulary"));
+        // The input position whose readout picks the next token: a prompt's last row, or a step's first.
+        let (at, step) = if reading { (lane.pos - 1, None) } else { (lane.pos, decode(r, lane, &owner.lease)?) };
+        let drafts = step.as_ref().map_or(&[][..], |s: &Drafted| &s.drafts);
+        let mut tokens = Vec::with_capacity(drafts.len() + 1);
+        let (mut eos, mut full, mut rejected, mut on_card) = (false, false, false, false);
+        // TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before
+        // it are the drafts the rows embed, so each token follows from the ones handed out.
+        for row in 0..=drafts.len() {
+            let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
+            let mut picks = Picks::default();
+            picks.add(0, lane, at + row, &host)?;
+            let mut picked = [0i32];
+            let greedy = !picks.greedy.is_empty();
+            if greedy {
+                picked[0] = match &step {
+                    Some(s) => *s.picks.get(row).ok_or("a step without its choices")? as i32,
+                    None => r.token().map_err(|e| format!("readout: {e}"))? as i32,
+                };
+            } else if picks.needs_rows() {
+                let raw = r.logits(row as u32).map_err(|e| format!("logits: {e}"))?;
+                rejected = !picks.resolve(&raw, self.vocab, self.vocab, &mut host, &mut picked)?.is_empty();
+            }
+            if rejected {
+                break;
+            }
+            let tok = forced.unwrap_or(picked[0]);
+            if tok < 0 || tok as usize >= self.vocab {
+                return Err(format!("Gemma 4 Direct token {tok} outside the vocabulary"));
+            }
+            // The card holds its own argmax; any other choice is written before a plain step.
+            on_card = step.is_none() && greedy && forced.is_none();
+            if lane.first_tok_at.is_none() {
+                lane.first_tok_at = Some(Instant::now());
+                r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
+            }
+            lane.generated.push(tok);
+            tokens.push((0, tok));
+            eos = lane.params.stop_on_eos && (self.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
+            full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= self.ctx;
+            if eos || full || drafts.get(row).is_none_or(|&d| d != tok as u32) {
+                break;
+            }
         }
-        // The card holds its own argmax; any other choice is the next step's input.
-        if forced.is_some() || !greedy {
-            r.set_token(tok as u32).map_err(|e| format!("write token: {e}"))?;
+        let own = &mut lane.auxiliary.drafting;
+        (own.state, own.on_card) = ((tokens.len() as u32).saturating_sub(1), on_card);
+        if let (false, false) = (drafts.is_empty(), tokens.is_empty()) {
+            let (k, accepted) = (drafts.len(), tokens.len() - 1);
+            own.stats.verified_launch(k, accepted);
+            if let Some(policy) = &mut own.policy {
+                policy.observe(k as u64, accepted, Some(own.took_ms));
+            }
+            let rows = tokens.len() as u32;
+            r.committed(at as u32, k as u32 + 1, rows).map_err(|e| format!("Direct taps: {e}"))?;
         }
-        lane.first_tok_at.get_or_insert(now);
-        lane.generated.push(tok);
-        let eos = lane.params.stop_on_eos && (self.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
-        let full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= self.ctx;
-        if eos || full {
+        lane.pos = at + tokens.len().max(1);
+        owner.advanced(0, lane.pos, lane.started.elapsed());
+        if eos || full || rejected {
             let lane = self.lane.take().ok_or("inactive lane")?;
-            owner.retire(0);
-            dones.push((0, lane.finish(METHOD, eos, false)));
+            dones.push((0, self.finish(lane, eos, rejected)?));
         }
-        owner.completed();
-        Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
+        self.owner.completed();
+        Ok(BatchLaneStepResult { tokens, dones })
     }
 
     fn close(self) -> Reply<()> {
@@ -214,7 +463,7 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW01"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW02"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(!PROFILE.dense_conversion && !PROFILE.predicted_position);
     }

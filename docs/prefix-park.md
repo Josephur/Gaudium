@@ -146,8 +146,15 @@ restores.
 | Family | Bytes a parked token | Fixed per parked prompt | Parks today |
 |---|---|---|---|
 | Muse Glimmer Direct | 13,312 | rings at the kept position (~150 MB with the drafter) | yes |
+| Gemma 4 Direct (12B) | 16,384 (global K/V, whole 4,096-row chunks) | sliding rings (640 MiB) | yes |
 | Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
 | Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+
+## Gemma 4 Direct
+
+Gemma 4's Direct engine parks on the same code: the rows are the global layers' K/V in whole
+4,096-row chunks, the live state is every sliding ring, and kept positions are 1,024 rows (two
+prompt tiles) apart, so a resumed prompt runs the tile pairs a cold one runs.
 
 ## Qwen4 Direct
 
