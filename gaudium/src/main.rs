@@ -1330,7 +1330,10 @@ fn print_usage() {
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
-         \x20                       supports context 4096 or 262144. Images are encoded on\n\
+         \x20                       supports any context that is a multiple of 4096 up to\n\
+         \x20                       262144; above 4096 it runs the 262144-position programs,\n\
+         \x20                       with K/V caches sized to the context in 16384-row groups.\n\
+         \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
          \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\

@@ -109,7 +109,7 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
         if name.ends_with("cache") {
             caches += 1;
             if l.long() && name.starts_with('L') {
-                if f.bytes != LONG * 2048 || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
+                if f.bytes != l.kv_rows() * 2048 || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
                     return Err("invalid in-place prefix bank".into());
                 }
                 continue;
@@ -198,8 +198,8 @@ fn h_final(l: &Layout, slab: Span) -> Result<Span> {
     Ok(slab.subspan(h.offset, HIDDEN)?)
 }
 
-/// The pinned caches of a 262,144-position layout, as the rows prefix parking moves (`None` at
-/// 4,096 positions: there every kept position holds all K/V).
+/// The pinned caches of a long layout, as the rows prefix parking moves (`None` at 4,096
+/// positions: there every kept position holds all K/V).
 // TODO(rusty-bends-overhaul): the rows are every pinned cache, each whole 16,384-row chunks,
 // and none of them is part of the live state a kept position copies.
 pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
@@ -216,7 +216,10 @@ pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
     if caches.len() != 2 * (LAYERS / 4) {
         return Err("incomplete pinned K/V".into());
     }
-    let rows = Rows { caches, chunks: LONG / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
+    if !l.kv_rows().is_multiple_of(PARK_CHUNK) {
+        return Err("pinned K/V of no whole parking chunks".into());
+    }
+    let rows = Rows { caches, chunks: l.kv_rows() / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
     rows.chunk_bytes()?;
     Ok(Some(rows))
 }

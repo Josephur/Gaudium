@@ -348,7 +348,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
-        return Err("Direct DSpine requires one lane and context 4096 or 262144".into());
+        return Err("Direct DSpine requires one lane and a context that is a multiple of 4096 up to 262144".into());
     }
     Ok(())
 }
@@ -536,7 +536,7 @@ fn routes_of(
                 || own.parallel.unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
-                    "Direct alias {id} requires context 4096 or 262144 and one lane"
+                    "Direct alias {id} requires a context that is a multiple of 4096 up to 262144 and one lane"
                 ));
             }
             if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {
@@ -986,7 +986,7 @@ mod tests {
     #[test]
     fn only_direct_dspine_can_select_the_full_context() {
         let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
-        for (ctx, ok) in [(4096, true), (8192, false), (262_144, true), (262_145, false)] {
+        for (ctx, ok) in [(4096, true), (8192, true), (8192 + 512, false), (262_144, true), (262_145, false)] {
             cfg.max_ctx = ctx;
             assert_eq!(validate_dspine(&cfg).is_ok(), ok);
         }

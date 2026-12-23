@@ -157,7 +157,7 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
                 && args
                     .iter()
                     .zip(e.program.sig.ops.iter().zip(e.program.sig.dims))
-                    .all(|(a, (&op, dims))| a.elem == op && a.dims == *dims)
+                    .all(|(a, (&op, dims))| a.elem == op && crate::engine::direct_abi::dims_match(dims, &a.dims))
         });
     if let Some(p) = found.next() {
         if found.next().is_none() {
@@ -483,8 +483,10 @@ impl Lower<'_> {
                 {
                     return Err("invalid paged attention output".into());
                 }
-                a.dims[2] = 256;
-                a.span = self.v.part(a.name, super::LONG * 2048)?;
+                // (pages x 4 heads of the served context's whole groups)
+                let rows = self.v.layout.kv_rows();
+                a.dims[2] = u32::try_from(rows / 4096 * 4)?;
+                a.span = self.v.part(a.name, rows * 2048)?;
             }
             // Paired 512-row tiles with attention glue: the prep stores the
             // scaled queries straight into the attention workspace.

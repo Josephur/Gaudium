@@ -67,7 +67,7 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 Every Direct-SCAL target with one lane can capture (see [the tap
 interface](#the-tap-interface)). Qwen4 uses 4,096 positions. Qwen3.8
-DSpine supports 4,096 or 262,144 positions. Muse Glimmer 1.5 serves any
+DSpine supports any multiple of 4,096 positions up to 262,144. Muse Glimmer 1.5 serves any
 context it loads. Use the [Direct setup and lease rules](g2cfirm.md). The
 observatory requires the observer release of the
 [Gaudium NIC firmware](../firmware/nic-core/README.md). Its full SHA-256 is

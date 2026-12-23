@@ -1325,7 +1325,10 @@ Generate options:
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
                         Use BF16 or FP8 with BF16 KV and head. A single lane
-                        supports context 4096 or 262144. Images are encoded on
+                        supports any context that is a multiple of 4096 up to
+                        262144; above 4096 it runs the 262144-position programs,
+                        with K/V caches sized to the context in 16384-row groups.
+                        Images are encoded on
                         the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
                         with --dfusion-file to learn a seed (K=7 or 15).
