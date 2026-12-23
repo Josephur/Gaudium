@@ -485,8 +485,8 @@ drafter stay BF16. Several lanes, plain K=0 loads and FP8 checkpoints are
 refused before the card opens.
 
 BF16 is the default. Perplexity is 2.9 % above BF16's with full FP8 and 0.7 %
-above it with the experts only. Both forms read prompts slower than BF16,
-which has wide prompt tiles that FP8 does not have yet. See the
+above it with the experts only. Both forms read long prompts in the same
+wide tiles as BF16. See the
 [measurements](measurements/qwen4-direct-token/precision.md#fp8-on-the-block-verifier).
 
 With DFlash2 or a DFusion seed, this ID also takes images and larger

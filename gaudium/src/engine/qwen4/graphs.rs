@@ -2571,6 +2571,7 @@ fn append_q4_decoder_slots_mode(
             spfx,
             grouped,
             routed_group,
+            moe_mode,
             Some(layer_node_start),
         )
     } else {
@@ -3140,24 +3141,25 @@ fn append_q4_decoder_trunk_slots_mode(
 /// The residuals the Direct drafter reads after a prompt tile.
 pub(crate) const Q4_DRAFT_TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
 
-/// Committed prompt-only Direct-SCAL Qwen4-35B-A3B BF16 step (`rows` in `{128, 256}`):
+/// Committed prompt-only Direct-SCAL Qwen4-35B-A3B step in the checkpoint's formats, BF16 or
+/// FP8 (`rows` in `{128, 256, 512}`):
 /// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
 /// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
 /// It has no vocabulary product: the prompt's last row, the only one whose next token is asked
 /// for, is always in a narrower tile.
-/// Never alters replay/decode/speculative/Synapse graphs. Any other width, precision or
-/// expert layout is an error, returned before a graph is built.
+/// Never alters replay/decode/speculative/Synapse graphs. Any other width or expert layout is
+/// an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
     rows: u64,
 ) -> Result<GraphBuilder, String> {
-    if !(spec.moe_routed && !spec.fp8_weights && !spec.fp8_moe_experts) {
+    if !spec.moe_routed {
         return Err(format!(
-            "direct wide prompt step requires BF16 routed Qwen4 (got T={rows})"
+            "direct wide prompt step requires routed Qwen4 experts (got T={rows})"
         ));
     }
     let grouped =
@@ -3166,7 +3168,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
     let hid = spec.hidden;
 
     let mut gb = GraphBuilder::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
-    gb.set_fp8_weights(false);
+    gb.set_fp8_weights(spec.fp8_weights);
     gb.set_mme_wave(true);
 
     let i32s = SynDataType::Int32;

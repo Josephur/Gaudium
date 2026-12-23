@@ -1283,9 +1283,18 @@ mod tests {
             } else {
                 crate::engine::qwen4::tests::spec_35b()
             };
-            let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8)).into_iter().chain([(32, 4096, 64), (64, 4096, 64)]);
+            let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8)).into_iter().chain([
+                (32, 4096, 64),
+                (64, 4096, 64),
+                (128, 8192, 0),
+                (256, 8192, 0),
+                (512, 8192, 0),
+            ]);
             for (t, ctx, widest) in cases {
-                let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
+                let p = match t {
+                    65.. => RowsPlan::build_wide_prompt_ctx(&spec, t, ctx)?,
+                    _ => RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?,
+                };
                 let lib = proof(&p, Path::new(&dir), false)?;
                 let auth = lib.authenticate(rows::Rows::new(t.min(8) as u32)?)?;
                 let [model, scratch, id_lines, routes] = storage(&p)?;
@@ -1443,9 +1452,18 @@ mod tests {
                 (32, 4096, 64, false),
                 (64, 4096, 64, false),
                 (64, 4096, 64, true),
+                (128, 8192, 0, false),
+                (256, 8192, 0, false),
+                (512, 8192, 0, false),
             ]);
             for (t, ctx, widest, commit) in cases {
-                let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
+                // (a wide prompt tile leaves out the last layer's experts and what follows them)
+                let p = match t {
+                    65.. => RowsPlan::build_wide_prompt_ctx(&spec, t, ctx)?,
+                    _ => RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?,
+                };
+                let layers = p.expert_layers();
+                let left_out = LAYERS - layers;
                 assert_eq!(p.weight_format(), if dense { "FP8" } else { "HYBRID-MOE-FP8" });
                 let [model, scratch, id_lines, routes] = storage(&p)?;
                 let mut last = None;
@@ -1465,13 +1483,13 @@ mod tests {
                             .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == f))
                             .count()
                     };
-                    assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 } else { 0 });
-                    assert_eq!(files("#native_cast_2048"), if dense { 80 } else { 0 });
+                    assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 - left_out } else { 0 });
+                    assert_eq!(files("#native_cast_2048"), if dense { 80 - left_out } else { 0 });
                     for f in [rows::GATHER_FP8, rows::COMB_FP8] {
-                        assert_eq!(files(f), 40, "{f}");
+                        assert_eq!(files(f), layers, "{f}");
                     }
                     let batches = if t > 8 { route_batches(t) as usize } else { 1 };
-                    assert_eq!(files(rows::SWIGLU_FP8), 40 * batches);
+                    assert_eq!(files(rows::SWIGLU_FP8), layers * batches);
                     let fp8_kernels = [
                         "gdn_postd_fp8_k16r2s_gaudi2.o",
                         "attn_post_f32_fp8_g2q8_gaudi2.o",
@@ -1479,10 +1497,10 @@ mod tests {
                         "hc_comb_norm_fp8_gaudi2.o",
                     ];
                     let fused: usize = fp8_kernels.iter().map(|f| files(f)).sum();
-                    assert_eq!(fused, if dense { 30 + 10 + 40 + 40 } else { 0 });
+                    assert_eq!(fused, if dense { 30 + 10 - left_out + 2 * layers } else { 0 });
                     let routed = seq.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count();
                     let batches = if t > 8 { route_batches(t) as usize } else { 1 };
-                    assert_eq!(routed, 80 * batches);
+                    assert_eq!(routed, 2 * layers * batches);
                     // The served MME images route no transposed or pitched bank.
                     for w in &seq.ops {
                         if let Work::Routed(train, _) = w {
