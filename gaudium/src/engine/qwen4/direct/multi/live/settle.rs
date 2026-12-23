@@ -35,20 +35,21 @@ fn transfers(model: Span, copies: &[Commit]) -> Result<Vec<EdmaTransfer>> {
 }
 
 impl Settle {
-    /// The copies behind prompt tiles of `widths` rows.
+    /// The copies behind prompt tiles of `widths` rows: all of them, or none stays prepared.
     pub(super) fn prepare(s: &mut Session<'_, '_>, widths: &[u64]) -> Result<Self> {
+        use crate::engine::direct_prefix::{copy_programs, each, release};
         let model = s.buf.model.span();
         let layout = &s.pairs[0].plan.layout;
         let [even, odd] = layout.sides().ok_or("state pairs without separate sides")?;
         let whole = Commit { from: odd.0, to: even.0, rows: 1, bytes: odd.1, pitch: odd.1 };
-        let whole = crate::engine::direct_prefix::copy_programs(s.s, &transfers(model, &[whole])?)?;
-        let (state, _) = split(layout.commits(0)?);
-        let state = crate::engine::direct_prefix::copy_programs(s.s, &transfers(model, &state)?)?;
-        let mut rows = Vec::new();
+        let mut copies = vec![transfers(model, &[whole])?, transfers(model, &split(layout.commits(0)?).0)?];
         for &t in widths {
-            let (_, conv) = split(layout.commits(t - 1)?);
-            rows.push((usize::try_from(t)?, crate::engine::direct_prefix::copy_programs(s.s, &transfers(model, &conv)?)?));
+            copies.push(transfers(model, &split(layout.commits(t - 1)?).1)?);
         }
+        let mut made = each(s.s, copies, |s, c| copy_programs(s, &c), |s, p| release(s, p))?.into_iter();
+        let mut next = || made.next().ok_or("missing state copy");
+        let (whole, state) = (next()?, next()?);
+        let rows = widths.iter().map(|&t| Ok((usize::try_from(t)?, next()?))).collect::<Result<_>>()?;
         Ok(Self { state, rows, whole })
     }
 

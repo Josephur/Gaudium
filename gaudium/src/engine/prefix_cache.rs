@@ -275,6 +275,14 @@ impl PrefixCache {
         }
     }
 
+    /// Keeps the first `n` slots of a table nothing is held in yet, or no reuse at all.
+    // TODO(rusty-bends-overhaul): afterwards the table names no slot past `n`.
+    pub(crate) fn keep_first(&mut self, n: u64) {
+        self.slots.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+        self.stats.slots = self.slots.len() as u64;
+        self.supported &= !self.slots.is_empty();
+    }
+
     pub fn enabled(&self) -> bool {
         self.supported
     }
@@ -1194,6 +1202,17 @@ mod tests {
         assert_ne!(pixel_digest(&a, (2, 2)), pixel_digest(&b, (2, 2)));
         assert_ne!(pixel_digest(&a, (2, 2)), pixel_digest(&a, (1, 4)));
         assert_ne!(pixel_digest(&a[..4093], (2, 2)), pixel_digest(&a[..4094], (2, 2)));
+    }
+
+    #[test]
+    fn a_table_keeps_the_slots_that_could_be_prepared() {
+        let mut t = PrefixCache::new(512, 4, 100, true, 0);
+        t.keep_first(2);
+        assert_eq!((t.slot_count(), t.stats().slots, t.enabled()), (2, 2, true));
+        let ids: Vec<i32> = (0..9000).collect();
+        assert!(t.plan(&ids, &[], true, true).captures.iter().all(|&(_, slot)| slot < 2));
+        t.keep_first(0);
+        assert_eq!((t.slot_count(), t.stats().slots, t.enabled()), (0, 0, false));
     }
 
     #[test]
