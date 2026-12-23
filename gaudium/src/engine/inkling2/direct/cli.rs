@@ -10,17 +10,13 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Device bytes a load may reserve unless `--hbm-gib` says otherwise: the Gaudi 2 card's 96 GiB
-/// less the driver's own reserve, as the other Direct owners budget it.
-pub(crate) const DEFAULT_HBM_GIB: u64 = 93;
-
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     crate::signals::run_direct_command(|| run(args))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
-    let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, DEFAULT_HBM_GIB, false, false);
+    let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, None, false, false);
     let mut step_prompt = false;
     let mut score_last = 0u64;
     let (mut profile, mut profile_at) = (None, None);
@@ -41,7 +37,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--max-new" => max_new = number(value()?)?,
             "--max-ctx" => max_ctx = number(value()?)?,
-            "--hbm-gib" => hbm_gib = number(value()?)?,
+            "--hbm-gib" => hbm_gib = Some(number(value()?)?),
             "--dump" => dump = Some(PathBuf::from(value()?)),
             "--profile" => profile = Some(PathBuf::from(value()?)),
             "--profile-at" => profile_at = Some(number(value()?)?),
@@ -58,7 +54,10 @@ fn run(args: &[String]) -> Result<(), String> {
         kernels_dir: kernels.ok_or("--ik2-direct-batch requires --kernels <dir>")?,
         h6: h6.ok_or("--ik2-direct-batch requires --h6 <file>")?,
         max_ctx,
-        hbm_budget: hbm_gib.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
+        hbm_budget: match hbm_gib {
+            Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
+            None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
+        },
         verbose,
         parent: None,
     };

@@ -1463,7 +1463,8 @@ fn print_usage() {
          \x20                       greedy, with --model <dir>, --kernels <dir>, --h6 <file> and\n\
          \x20                       --prompts <file> (JSONL, prompt_ids or prompt). --out <file>\n\
          \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
-         \x20                       a multiple of 4096) and --hbm-gib <n> (93: the HBM the load\n\
+         \x20                       a multiple of 4096) and --hbm-gib <n> (default the card's\n\
+         \x20                       HBM less SCAL's pools: the HBM the load\n\
          \x20                       may reserve; a context that does not fit is refused with its\n\
          \x20                       bytes). The prompt is read in prompt tiles; --step-prompt\n\
          \x20                       runs it through the decode step one token at a time\n\

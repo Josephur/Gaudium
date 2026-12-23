@@ -1458,7 +1458,8 @@ Generate options:
                         greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
                         --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
                         saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
-                        a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
+                        a multiple of 4096) and --hbm-gib <n> (default the card's
+                        HBM less SCAL's pools: the HBM the load
                         may reserve; a context that does not fit is refused with its
                         bytes). The prompt is read in prompt tiles; --step-prompt
                         runs it through the decode step one token at a time

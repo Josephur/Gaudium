@@ -25,9 +25,6 @@ const PROFILE: WorkerProfile = WorkerProfile {
     dense_conversion: false,
 };
 
-/// Device bytes a load may reserve: the card's HBM less the driver's own reserve.
-pub(crate) const HBM_BUDGET: u64 = super::cli::DEFAULT_HBM_GIB << 30;
-
 /// What a served load is asked for, from the server's configuration.
 fn options(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Options> {
     if cfg.lanes > 1 {
@@ -38,7 +35,7 @@ fn options(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Options>
         kernels_dir: cfg.kernels_dir.clone(),
         h6: h6.to_path_buf(),
         max_ctx: cfg.max_ctx,
-        hbm_budget: HBM_BUDGET,
+        hbm_budget: crate::engine::direct_hbm::limit()?,
         verbose: false,
         parent,
     })
