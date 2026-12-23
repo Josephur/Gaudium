@@ -684,13 +684,6 @@ pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
     out
 }
 
-/// The blocks that cover chunks `1..nch`, in order: each block's index and how many of its chunks.
-// TODO(rusty-bends-overhaul): block i covers chunks 1 + RUN i .. 1 + RUN i + len, and the blocks
-// cover 1..nch once each.
-pub(crate) fn chunk_blocks(nch: u32) -> impl Iterator<Item = (usize, usize)> {
-    (1..nch).step_by(RUN as usize).enumerate().map(move |(i, first)| (i, RUN.min(nch - first) as usize))
-}
-
 /// The chunk counts a step has programs for, ascending to `chunks`: every count up to 8, then
 /// four per doubling, so a pass reads at most a quarter more keys than its chunks hold.
 // TODO(rusty-bends-overhaul): widths(c) ascends strictly from 1 to c.
@@ -705,12 +698,60 @@ pub(crate) fn widths(chunks: u32) -> Vec<u32> {
     out
 }
 
-/// The narrowest of `widths` that holds position `pos`.
-// TODO(rusty-bends-overhaul): the width at the returned index covers pos + 1 positions.
-pub(crate) fn width_for(widths: &[u32], pos: u32) -> Option<usize> {
-    let need = pos / CHUNK + 1;
-    let i = widths.partition_point(|&w| w < need);
-    (i < widths.len()).then_some(i)
+/// The counts of [`widths`] that serve every step alone: each doubling, and the load's own.
+// TODO(rusty-bends-overhaul): coarse(c) is a subset of widths(c) that ends with c.
+pub(crate) fn coarse(chunks: u32) -> Vec<u32> {
+    (0..).map(|i| 1 << i).take_while(|&w| w < chunks).chain([chunks]).collect()
+}
+
+/// What a load has for some of the chunk counts, ascending.
+#[derive(Debug)]
+pub(crate) struct ByWidth<T>(Vec<(u32, T)>);
+
+impl<T> Default for ByWidth<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> ByWidth<T> {
+    pub(crate) fn insert(&mut self, width: u32, t: T) {
+        let i = self.0.partition_point(|x| x.0 < width);
+        self.0.insert(i, (width, t));
+    }
+
+    pub(crate) fn widths(&self) -> Vec<u32> {
+        self.0.iter().map(|x| x.0).collect()
+    }
+
+    /// The entry of the narrowest width that holds position `pos`.
+    // TODO(rusty-bends-overhaul): the width of the returned entry covers pos + 1 positions.
+    pub(crate) fn holding(&self, pos: u32) -> Option<&T> {
+        let need = pos / CHUNK + 1;
+        self.0.get(self.0.partition_point(|x| x.0 < need)).map(|x| &x.1)
+    }
+
+    /// The entry of the greatest width up to `most`, with its width.
+    pub(crate) fn within(&self, most: u32) -> Option<(u32, &T)> {
+        self.0[..self.0.partition_point(|x| x.0 <= most)].last().map(|x| (x.0, &x.1))
+    }
+
+    pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
+        self.0.into_iter().map(|x| x.1)
+    }
+}
+
+/// The runs that cover chunks `1..nch` in order, from `by_first[c - 1]`, the runs a load has from
+/// chunk `c` on by their length. `None` when they leave a chunk out.
+// TODO(rusty-bends-overhaul): the runs cover 1..nch once each, in order.
+pub(crate) fn chunk_runs<T>(by_first: &[ByWidth<T>], nch: u32) -> Option<Vec<&T>> {
+    let (mut c, mut out) = (1, Vec::new());
+    while c < nch {
+        let (len, t) = by_first.get(c as usize - 1)?.within(nch - c)?;
+        out.push(t);
+        c += len;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -746,11 +787,49 @@ mod tests {
         }
     }
 
+    /// A load's runs over `chunks` chunks: single ones, and those of `more` where they fit.
+    fn runs(chunks: u32, more: &[u32]) -> Vec<ByWidth<(u32, u32)>> {
+        (1..chunks)
+            .map(|first| {
+                let mut v = ByWidth::default();
+                for &len in more.iter().filter(|&&len| (first - 1) % RUN == 0 && first + len <= chunks) {
+                    v.insert(len, (first, len));
+                }
+                v.insert(1, (first, 1));
+                v
+            })
+            .collect()
+    }
+
     #[test]
-    fn chunk_blocks_cover_every_chunk_after_the_first_once() {
-        for nch in 1..=64u32 {
-            let got: Vec<u32> = chunk_blocks(nch).flat_map(|(i, len)| (0..len as u32).map(move |c| 1 + RUN * i as u32 + c)).collect();
-            assert_eq!(got, (1..nch).collect::<Vec<_>>(), "{nch}");
+    fn the_runs_of_a_tile_cover_every_chunk_after_the_first_once() {
+        for more in [&[][..], &[RUN], &[4, 2, 3]] {
+            for chunks in 1..=64u32 {
+                let have = runs(chunks, more);
+                for nch in 1..=chunks {
+                    let got = chunk_runs(&have, nch).unwrap();
+                    assert_eq!(got.iter().flat_map(|&&(c, len)| c..c + len).collect::<Vec<_>>(), (1..nch).collect::<Vec<_>>(), "{nch} of {chunks}");
+                    // a load with every length runs whole blocks and one rest
+                    assert!(more.len() < 3 || got.len() as u32 == (nch - 1).div_ceil(RUN));
+                }
+                assert!(chunk_runs(&have, chunks + 1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn the_coarse_widths_serve_every_position() {
+        for chunks in 1..=64u32 {
+            let (all, few) = (widths(chunks), coarse(chunks));
+            assert!(few.iter().all(|w| all.contains(w)) && few.windows(2).all(|x| x[0] < x[1]), "{few:?}");
+            let mut have = ByWidth::default();
+            few.iter().rev().for_each(|&w| have.insert(w, w));
+            assert_eq!(have.widths(), few);
+            for need in 1..=chunks {
+                let got = *have.holding(need * CHUNK - 1).unwrap();
+                assert!(got >= need && got < 2 * need, "{need} chunks run {got}");
+            }
+            assert_eq!(have.holding(chunks * CHUNK), None);
         }
     }
 
@@ -760,13 +839,14 @@ mod tests {
             let w = widths(chunks);
             assert_eq!((w[0], w.last().copied()), (1, Some(chunks)), "{chunks}");
             assert!(w.windows(2).all(|x| x[0] < x[1]), "{w:?}");
+            let mut have = ByWidth::default();
+            w.iter().for_each(|&w| have.insert(w, w));
             for need in 1..=chunks {
                 for pos in [(need - 1) * CHUNK, need * CHUNK - 1] {
-                    let got = w[width_for(&w, pos).unwrap()];
+                    let got = *have.holding(pos).unwrap();
                     assert!(got >= need && got * 4 <= need * 5, "{need} chunks run {got} of {w:?}");
                 }
             }
-            assert_eq!(width_for(&w, chunks * CHUNK), None);
         }
     }
 }
