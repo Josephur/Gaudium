@@ -3,9 +3,10 @@ mod image;
 mod kept;
 mod request;
 pub(super) mod reset;
+mod settle;
 mod speculate;
 mod taps;
-use super::super::planner::WIDTHS;
+use super::super::planner::{Commit, WIDTHS};
 use super::*;
 use crate::engine::direct_vit::qwen_vl::Site;
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
@@ -85,7 +86,7 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit)
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true])
     }
 
     fn with_vision(
@@ -96,6 +97,9 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         vision: bool,
         prefill_commit: bool,
+        // The state parities to prepare programs for ([`settle`]: a prompt width that commits
+        // its state needs only the even one).
+        parities: &[bool],
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
@@ -135,7 +139,7 @@ impl<'a> Pair<'a> {
         let mut pairs = [Vec::new(), Vec::new()];
         let prepared = (|| -> Result<_> {
             let mut counts = None;
-            for odd in [false, true] {
+            for &odd in parities {
                 lease.verify()?;
                 let b = Bound {
                     p,
@@ -273,6 +277,8 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
+    /// Set when the prompt widths hold only their even programs.
+    settle: Option<settle::Settle>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -358,7 +364,18 @@ impl Session<'_, '_> {
         if let Some(sl) = &self.shortlist {
             sl.verify(self.s)?;
         }
+        if let Some(settle) = &self.settle {
+            settle.verify(self.s)?;
+        }
         Ok(())
+    }
+    /// After a full prompt tile of `t` rows: the lane goes on even at slot 0, when the prompt
+    /// widths hold only their even programs. A tile that committed nothing stays as it is.
+    fn settle(&mut self, l: &mut Lane, t: usize, committed: bool) -> Result<()> {
+        match &self.settle {
+            Some(settle) if committed => settle.tile(self.s, l, t),
+            _ => Ok(()),
+        }
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
         self.step_with(l, input, None, None).map(|(r, _)| r)
@@ -369,6 +386,9 @@ impl Session<'_, '_> {
             return Err("stop requested between steps".into());
         }
         let t = input.len();
+        if l.odd && self.pairs.iter().any(|p| p.plan.rows == t as u64 && p.programs[1].is_empty()) {
+            self.settle.as_ref().ok_or("an odd lane on an even-only width")?.turn(self.s, l)?;
+        }
         let pair = self
             .pairs
             .iter()
@@ -613,7 +633,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit)
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true])
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -652,6 +672,8 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
+            // Set once the prompt widths are in.
+            settle: None,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -903,7 +925,8 @@ impl<'a, 'b> Resident<'a, 'b> {
             };
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             // The target pair, then the drafter's programs for the same width: both or neither.
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit) {
+            let parities: &[bool] = if commit { &[false] } else { &[false, true] };
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit, parities) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -933,6 +956,9 @@ impl<'a, 'b> Resident<'a, 'b> {
             if p.rows == 64 && !loaded.contains(&64) {
                 commit = false;
             }
+        }
+        if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
+            s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
         }
         self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(

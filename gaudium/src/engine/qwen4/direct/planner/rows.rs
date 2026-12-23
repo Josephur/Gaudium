@@ -82,6 +82,63 @@ impl Layout {
         self.pairs.len()
     }
 
+    /// One region each for side 0 and side 1 of every state pair, laid out alike (`None`: this
+    /// layout does not keep the sides apart).
+    // TODO(rusty-bends-overhaul): both regions hold every pair at the same offset and nothing else.
+    pub(in super::super) fn sides(&self) -> Option<[(u64, u64); 2]> {
+        let side = |i: usize| {
+            let start = self.pairs.values().map(|p| p[i].offset).min()?;
+            let end = self.pairs.values().map(|p| p[i].offset + p[i].bytes).max()?;
+            Some((start, end.next_multiple_of(CACHE_LINE) - start))
+        };
+        let [even, odd] = [side(0)?, side(1)?];
+        let alike = self.pairs.values().all(|[a, b]| a.bytes == b.bytes && a.offset - even.0 == b.offset.wrapping_sub(odd.0));
+        (alike && even.1 == odd.1 && even.0 + even.1 <= odd.0).then_some([even, odd])
+    }
+
+    /// The state a prompt step that commits leaves on side 1, as copies onto side 0 that make it
+    /// the input of an even step at slot 0: the whole recurrent state, and row `slot` of the two
+    /// convolution states, moved to their row 0. `[from, to]` offsets with rows, row bytes and
+    /// pitch.
+    // TODO(rusty-bends-overhaul): the copies read committed side 1 rows only, write side 0 only,
+    // and cover the recurrent state and one row of each convolution state of every layer once.
+    pub(in super::super) fn commits(&self, slot: u64) -> Result<Vec<Commit>> {
+        const CONV: u64 = 8192 * 4;
+        if slot >= RING || self.sides().is_none() {
+            return Err("no committed state rows".into());
+        }
+        let mut out: Vec<Commit> = Vec::new();
+        for (kind, row) in [("S", None), ("cs", Some(3 * CONV)), ("ps", Some(9 * CONV))] {
+            let mut last: Option<(u64, u64)> = None;
+            let mut pairs: Vec<_> = self.pairs.iter().collect();
+            pairs.sort_by_key(|(_, p)| p[0].offset);
+            for (name, [even, odd]) in pairs {
+                if split_layer(name).is_none_or(|(_, k)| k != kind) {
+                    continue;
+                }
+                let bytes = row.unwrap_or(even.bytes);
+                if row.is_some_and(|r| r * RING != even.bytes) {
+                    return Err(format!("unexpected convolution state {name}"));
+                }
+                let from = odd.offset + row.map_or(0, |r| r * slot);
+                // Layers of one kind sit at one pitch: they join into one transfer.
+                match (&mut last, out.last_mut()) {
+                    (Some((at, pitch)), Some(c)) if even.offset > *at && (c.rows == 1 || even.offset - *at == *pitch) => {
+                        *pitch = even.offset - *at;
+                        *at = even.offset;
+                        c.pitch = *pitch;
+                        c.rows += 1;
+                    }
+                    _ => {
+                        out.push(Commit { from, to: even.offset, rows: 1, bytes, pitch: bytes });
+                        last = Some((even.offset, bytes));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // TODO(rusty-bends-overhaul): Every region is nonempty, cache-line aligned and disjoint from all earlier ones.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {
@@ -105,6 +162,16 @@ impl Layout {
         }
         Ok(self.bytes - start)
     }
+}
+
+/// One row-pitched copy of [`Layout::commits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) struct Commit {
+    pub from: u64,
+    pub to: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub pitch: u64,
 }
 
 /// A BF16 product with a fixed weight. Routed expert products are not here.
@@ -734,8 +801,13 @@ impl RowsPlan {
         layout.weights = layout.fixed(src.weights)?;
         layout.kv = layout.fixed(src.kv)?;
         let start = layout.bytes;
-        for (name, bytes) in src.pairs {
-            let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
+        // Side 0 of every pair, then side 1 in the same order, layers of one kind together: a
+        // prompt step's commit goes back to side 0 in a few long copies ([`Layout::commits`]).
+        let mut pairs: Vec<_> = src.pairs.into_iter().collect();
+        pairs.sort_by_cached_key(|(name, _)| split_layer(name).map(|(l, kind)| (kind.to_owned(), l)));
+        let even = pairs.iter().map(|(_, bytes)| layout.reserve(*bytes)).collect::<Result<Vec<_>>>()?;
+        for ((name, bytes), even) in pairs.into_iter().zip(even) {
+            let pair = [even, layout.reserve(bytes)?];
             layout.pairs.insert(name, pair);
         }
         layout.fixed(src.ckpts)?;

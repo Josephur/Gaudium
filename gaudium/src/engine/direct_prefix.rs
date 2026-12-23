@@ -710,17 +710,30 @@ fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
     pieces.chunks(PIPELINED_COPIES).map(|c| c.iter().map(node).collect()).collect()
 }
 
+/// Pipelined programs for `copies`, in order, [`PIPELINED_COPIES`] to a program.
+pub(super) fn copy_programs(session: &mut DagSession, copies: &[EdmaTransfer]) -> Result<Vec<PreparedDag>> {
+    copies
+        .chunks(PIPELINED_COPIES)
+        .map(|c| {
+            let nodes = c.iter().map(|&op| Node { op: Operation::Edma(op), after: vec![] }).collect();
+            copy_program(session, nodes)
+        })
+        .collect()
+}
+
+fn copy_program(session: &mut DagSession, nodes: Vec<Node>) -> Result<PreparedDag> {
+    let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
+    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
+        return Err("invalid Direct prefix transfer".into());
+    }
+    session.verify_program(&program)?;
+    Ok(program)
+}
+
 fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
     copy_nodes(pieces, save)?
         .into_iter()
-        .map(|nodes| {
-            let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
-            if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-                return Err("invalid Direct prefix transfer".into());
-            }
-            session.verify_program(&program)?;
-            Ok(program)
-        })
+        .map(|nodes| copy_program(session, nodes))
         .collect()
 }
 
