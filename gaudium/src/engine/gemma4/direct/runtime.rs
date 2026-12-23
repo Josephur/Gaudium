@@ -27,6 +27,8 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Host staging for a padded matrix (whole padded rows per copy).
 const STAGE: usize = 64 << 20;
+/// Layers the checkpoint is read ahead of the upload.
+const READ_AHEAD: usize = 3;
 
 /// The memory report of a layout: the categories the ledger and the dashboard show, then the
 /// session's own reserve.
@@ -300,6 +302,17 @@ fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
 fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4Packer<'_>, live: &LiveReporter, lease: &Lease) -> Result<()> {
     let base = l.base;
     let w = |name: &str| pk.pack_weight(name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
+    // Matrices go through a padded host copy, page by page: a checkpoint that is not in the page
+    // cache would be read at the pace of single faults. The next layers are read meanwhile.
+    let ahead = |i: usize| {
+        if i < l.layers.len() {
+            for x in ["W_qg", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down"] {
+                pk.read_ahead(&format!("L{i}_{x}"));
+            }
+        }
+    };
+    pk.read_ahead("embed_table");
+    (0..READ_AHEAD).for_each(ahead);
     put_mat(s, hbm, base, l.embed, &w("embed_table")?)?;
     put(s, hbm, base, l.embed_scale, &spread(&w("embed_scale")?, l.hp)?)?;
     put(s, hbm, base, l.w_final, &w("w_final")?)?;
@@ -307,6 +320,7 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
     for (i, lw) in l.layers.iter().enumerate() {
         lease.verify()?;
         live.set_phase("loading", format!("uploading Gemma 4 Direct layer {} of {n}", i + 1));
+        ahead(i + READ_AHEAD);
         let name = |x: &str| format!("L{i}_{x}");
         for (span, x) in [(lw.w_in, "w_in"), (lw.w_pa, "w_pa"), (lw.w_post, "w_post"), (lw.w_pf, "w_pf"), (lw.qn, "qn_w")] {
             put(s, hbm, base, span, &w(&name(x))?)?;
