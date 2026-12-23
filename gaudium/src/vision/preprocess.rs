@@ -397,7 +397,7 @@ pub(crate) fn checked_direct_image(vs: &VisionSpec, im: &PreparedImage, left: &m
         || !im.grid_w.is_multiple_of(m)
         || im.merge != m
         || im.row_len == 0
-        || im.row_len != crate::engine::gemma4::vision::row_len(vs)
+        || im.row_len != vs.row_len()
     {
         return Err(bad("invalid Direct image shape"));
     }
@@ -432,7 +432,7 @@ impl PreparedImage {
             height: rh,
             grid_h: rh / p,
             grid_w: rw / p,
-            row_len: crate::engine::gemma4::vision::row_len(vs),
+            row_len: vs.row_len(),
             merge: vs.merge as usize,
             pixels: Vec::new(),
         }

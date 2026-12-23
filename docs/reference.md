@@ -777,6 +777,8 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
+                        A request turns drafting off for itself with
+                        "gaudium_method":"0".
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
