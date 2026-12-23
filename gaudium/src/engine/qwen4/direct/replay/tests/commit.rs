@@ -84,6 +84,13 @@ fn prefill_commit_contracts_only_swap_gdn_on_t32_and_t64_preserving_all_pins() {
             if node.guid == "gaudium_gdn_f32r" && matches!(rows, 32 | 64) {
                 assert_eq!(classic.file, "gdn_f32r_gaudi2.o");
                 assert_eq!(fast.file, GDN_F32RC_FILE);
+                // The block form: the same operands, two half-head points a head, whole blocks.
+                let block = contract_as(node.guid, rows, true, true).unwrap();
+                assert!(is_commit_build(block.file) && is_commit_build(fast.file) && !is_commit_build(classic.file));
+                assert_eq!((block.file, block.scalars), (GDN_F32BC_FILE, classic.scalars));
+                assert_eq!(block.spec.operands, classic.spec.operands);
+                assert_eq!(block.space.grid, [64, 1, 1, 1, 1]);
+                assert!(rows.is_multiple_of(4) && contract_as(node.guid, rows, false, true).is_none());
                 // Validate fast contract on real graph spans at both parities.
                 for parity in [false, true] {
                     let args: Vec<_> = node
@@ -97,8 +104,10 @@ fn prefill_commit_contracts_only_swap_gdn_on_t32_and_t64_preserving_all_pins() {
                             Tensor::dense(sp, &dims).unwrap()
                         })
                         .collect();
-                    (fast.spec.validate)(&args, fast.scalars, &fast.space)
-                        .unwrap_or_else(|e| panic!("{} T{rows}: {e}", node.name));
+                    for form in [&fast, &block] {
+                        (form.spec.validate)(&args, form.scalars, &form.space)
+                            .unwrap_or_else(|e| panic!("{} T{rows}: {e}", node.name));
+                    }
                 }
             } else {
                 assert_eq!(fast.file, classic.file, "{} T{rows}", node.name);

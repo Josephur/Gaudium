@@ -76,6 +76,15 @@ written down before any variant was scored on them:
 The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
 (their first 6,000 characters), and every text's SHA-256 is in the config.
 
+Qwen3-8B on the same engine: pass `--config tools/quality/variants.qwen3-8b-direct.json` and a wrapper
+that appends `--q3-direct <H6>` alone. It scores FP8 against BF16 weights.
+
+A layer can have one activation thousands of times as large as the others. The scale that holds it
+then turns most of the others into zero. The dense Qwen3 Direct engine keeps the feed-forward block
+of such a layer in BF16: the calibration does so where a feed-forward input would lose more than
+half of its nonzero values, and writes `bf16` in the place of that site's scale. `--verbose` prints
+the lost share of every site. Other engines refuse a table with such a line.
+
 A calibration reads each `--prompt-file` as a conversation in the model's chat template: its first
 third is a user message, its second the model's answer and its last another user message. Where the
 model has no template it is read after the begin token. The begin token and the turn markers carry a

@@ -23,7 +23,7 @@
 //! language-model head, norms, convolution taps, the DeltaNet gate projection and MoE routers stay
 //! BF16 / f32.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use g2cf_proto::mme_indirect::{fp8_143_bias, G2cfMmeSlotV2};
@@ -38,8 +38,7 @@ use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
 
 /// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
 const CAST_ROUND_HALF_NE: u32 = 0;
-/// Headroom factor of the static activation scales: one binade above the calibrated maximum.
-pub const ACT_MARGIN: f32 = 2.0;
+pub use crate::fp8::ACT_MARGIN;
 
 /// Device precision of the projection and MLP weight matrices, chosen at load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,6 +176,10 @@ impl WeightPrecision {
 pub const FP8_MATRIX_SUFFIXES: [&str; 8] = [
     "W_qkvz", "W_o", "W_gate", "W_up", "W_down", "W_qg", "W_k", "W_v",
 ];
+
+/// The matrices of a layer's feed-forward block, and the sites they read.
+pub const MLP_MATRICES: [&str; 3] = ["W_gate", "W_up", "W_down"];
+pub const MLP_SITES: [&str; 2] = ["h2", "m"];
 
 /// Splits a layer tensor name into its layer index and suffix: `"L12_W_o"` -> `(Some(12), "W_o")`,
 /// the generic per-layer prefill form `"L_W_o"` -> `(None, "W_o")`. `None` for any other name.
@@ -502,6 +505,13 @@ impl Sizes {
     fn clipped(&self, k: i32) -> u64 {
         self.0.iter().enumerate().filter(|&(i, _)| i as i32 - 134 > -k).map(|(_, n)| n).sum()
     }
+    /// Values that are not zero, and those of them that are at scale `2^k`: at most 240 / 2^18
+    /// there, under half the smallest FP8 step of 2^-9.
+    // TODO(rusty-bends-overhaul): a value counted as lost is zero in FP8 at scale 2^k.
+    fn lost(&self, k: i32) -> (u64, u64) {
+        let values = self.0.iter().enumerate().skip(1);
+        (values.clone().map(|(_, n)| n).sum(), values.filter(|&(i, _)| i as i32 - 134 <= -18 - k).map(|(_, n)| n).sum())
+    }
 }
 
 /// What a table's scale does to the values a calibration saw at one site.
@@ -555,6 +565,7 @@ pub struct ActCalibrator {
     rows_seen: u64,
     host: Vec<u8>,
     non_finite: Option<String>,
+    keeps_mlp: bool,
 }
 
 impl ActCalibrator {
@@ -706,6 +717,28 @@ impl ActCalibrator {
             });
         }
         (clips, missing)
+    }
+
+    /// The engine this measures for can keep a layer's feed-forward block in BF16.
+    pub(crate) fn keeping_mlp(self) -> Self {
+        Self { keeps_mlp: true, ..self }
+    }
+
+    /// Of the values of `site` that are not zero, the share its scale turns into zero.
+    pub fn lost(&self, site: &str) -> f64 {
+        let (values, lost) = match (self.sizes.get(site), self.sites.get(site)) {
+            (Some(s), Some(a)) => s.lost(a.k),
+            _ => (0, 0),
+        };
+        lost as f64 / values.max(1) as f64
+    }
+
+    /// The feed-forward sites to keep in BF16: a scale that holds the largest value turns more
+    /// than half of the others into zero. Empty for an engine that cannot keep them.
+    // TODO(rusty-bends-overhaul): only the inputs of a feed-forward block are kept.
+    pub fn kept(&self) -> BTreeSet<String> {
+        let mlp = |site: &str| split_layer_name(site).is_some_and(|(_, s)| MLP_SITES.contains(&s));
+        self.sites.keys().filter(|s| self.keeps_mlp && mlp(s) && self.lost(s) > 0.5).cloned().collect()
     }
 
     /// The calibration table gathered so far.
@@ -919,6 +952,39 @@ mod tests {
         assert_eq!(xq.3, 64 * 4);
         let w = specs.iter().find(|s| s.0 == "L0_W_gate").unwrap();
         assert_eq!((w.1, w.3), (SynDataType::Fp8_143, 64 * 128));
+    }
+
+    /// Every value the count takes as lost is zero in FP8, and no value of a normal FP8 number is.
+    #[test]
+    fn lost_values_are_the_ones_fp8_turns_into_zero() {
+        for k in [-7, 0, 5] {
+            for x in 0..0x7f80u16 {
+                let v = bf16_to_f32(x);
+                let mut s = Sizes([0; 257]);
+                s.0[Sizes::slot(x)] += 1;
+                let at = f64::from(v) * 2f64.powi(k);
+                let (values, lost) = s.lost(k);
+                assert!(lost <= values);
+                if lost == 1 {
+                    assert_eq!(crate::engine::fp8_pack::e4m3_rne(at as f32), 0, "{v} at 2^{k}");
+                }
+                assert!(lost == 1 || values == 0 || at > 0.9 / 1024.0, "{v} at 2^{k}");
+            }
+        }
+    }
+
+    /// One huge value keeps the block in BF16 where the engine can, and only a feed-forward block.
+    #[test]
+    fn an_outlier_that_empties_a_site_keeps_its_block_in_bf16() {
+        let bytes = |v: &[f32]| v.iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect::<Vec<u8>>();
+        let mut c = ActCalibrator::new();
+        for site in ["L6_m", "L6_core"] {
+            c.observe_bytes(site, &bytes(&[10816.0, 0.1, -0.05, 0.02, 0.0]));
+        }
+        c.observe_bytes("L7_m", &bytes(&[40.0, 0.1, -0.05, 0.02, 0.0]));
+        assert_eq!((c.lost("L6_m"), c.lost("L7_m"), c.lost("L8_m")), (0.75, 0.0, 0.0));
+        assert!(c.kept().is_empty());
+        assert_eq!(c.keeping_mlp().kept(), ["L6_m".to_string()].into());
     }
 
     #[test]

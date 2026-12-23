@@ -77,6 +77,7 @@ object direct_embed_gaudi2.o direct_embed_gaudi2.c
 object direct_f32_add_gaudi2.o direct_f32_add_gaudi2.c
 object direct_f32_state_gaudi2.o direct_f32_state_gaudi2.c
 object direct_f32_sum_gaudi2.o direct_f32_sum_gaudi2.c
+object direct_gdn_f32bc_gaudi2.o gdn_f32b_gaudi2.c
 object direct_gdn_f32rc_gaudi2.o gdn_f32r_gaudi2.c
 object direct_mcomb_pad_gaudi2.o moe_mme_gc_gaudi2.c
 object direct_prompt_postb_gaudi2.o direct_prompt_postb_gaudi2.c
@@ -131,6 +132,7 @@ object gdn_batch_post_fp8_gaudi2.o gdn_post_gaudi2.c
 object gdn_batch_post_gaudi2.o gdn_post_gaudi2.c
 object gdn_batch_prep_gaudi2.o gdn_prep_dec_gaudi2.c
 object gdn_coeffkh_gaudi2.o gdn_batch_coeff_gaudi2.c
+object gdn_f32b_gaudi2.o gdn_f32b_gaudi2.c
 object gdn_f32r_gaudi2.o gdn_f32r_gaudi2.c
 object gdn_f32s_gaudi2.o gdn_f32_gaudi2.c
 object gdn_f32v_gaudi2.o gdn_f32v_gaudi2.c
@@ -380,6 +382,7 @@ source d7bf030c6991824b65388fdde0900889c8b8f552c685709f092c7c02caf276ae mg_attn_
 source d94a14bda350ff1f2db3eb97b04e2e05905f5e9a8b3be5325beca5468f28ccfe ga_prep_gaudi2.c
 source db46ce6f64a5a894d6de108bf8a3227c5d1e5564fb4039b62617df3b1e40d18c gdn_unit_gaudi2.c
 source dc36e376bd757822c6baae14eb982dfe975d2c1ac2ff0ee4a2ef2f3296eeb34e mg_rmsnorm_gaudi2.c
+source de467073eced2d6c9d54c5444020974fea5c7d5da27f8fc28dafc8bd60ae7fe4 gdn_f32b_gaudi2.c
 source dfa355cc6dcce5c05ac9cd60c7dcf5d9b341f31a6b547944c0ab1ae96464e821 mg_argmax_gaudi2.c
 source e56c60178b880d76743ce7c1052ac09db679544b6afaf729e0bc280c8a8bfbcf ds_softr_gaudi2.c
 source e58dc2cda21ced0bf9f5c8c09ed436acbec67e33d587ff470644e6e66435ae93 direct_chscale_gaudi2.c

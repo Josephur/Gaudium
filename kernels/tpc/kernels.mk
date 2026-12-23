@@ -696,6 +696,13 @@ KERNEL_OBJS += $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o
 $(KDIR)/gdn_f32v_gaudi2.o: $(TPC_SRC)/gdn_f32v_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/gdn_f32v_gaudi2.o
+# gdn_f32b: the committed prompt recurrence with the state read and stored once per four rows (a new numerical path)
+$(KDIR)/gdn_f32b_gaudi2.o: $(TPC_SRC)/gdn_f32b_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+# direct_gdn_f32bc: the same behind a step whose rows the state does not hold yet
+$(KDIR)/direct_gdn_f32bc_gaudi2.o: $(TPC_SRC)/gdn_f32b_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREPLAY -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/gdn_f32b_gaudi2.o $(KDIR)/direct_gdn_f32bc_gaudi2.o
 # ds_ctxr / ds_softr: a block drafter's context as rings of its sliding window (cost independent of the engine's context size)
 $(KDIR)/ds_ctxr_gaudi2.o: $(TPC_SRC)/ds_ctxr_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@

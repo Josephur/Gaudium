@@ -17,12 +17,25 @@ pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
 
 /// The 8B model of the family and its drafter, in BF16 at one page.
 pub(super) fn model_8b() -> (ModelSpec, DSpineCfg) {
+    model_8b_in(false)
+}
+
+pub(super) fn model_8b_in(fp8: bool) -> (ModelSpec, DSpineCfg) {
     use spec::dspine::tests::{target_8b, CFG_8B};
-    let s = target_8b();
+    let s = ModelSpec { fp8_weights: fp8, ..target_8b() };
     let mut d = DSpineCfg::from_json(CFG_8B).unwrap();
+    (d.fp8, d.fp8_head, d.nvd) = (fp8, fp8, if fp8 { s.vocab } else { 0 });
     plan_context(&mut d, KV_CHUNK).unwrap();
     d.check_target(&s).unwrap();
     (s, d)
+}
+
+/// The 8B model in each form its loads take: BF16, FP8, and FP8 with a BF16 drafter and the
+/// feed-forward blocks of some layers, the first and the last among them, in BF16.
+pub(super) fn forms_8b() -> [(&'static str, ModelSpec, DSpineCfg); 3] {
+    let ((bf16, d16), (fp8, d8)) = (model_8b_in(false), model_8b_in(true));
+    let mixed = ModelSpec { bf16_mlp: [0, 6, 16, 35].into(), ..fp8.clone() };
+    [("BF16", bf16, d16.clone()), ("FP8", fp8, d8), ("mixed", mixed, d16)]
 }
 
 #[test]
@@ -1128,8 +1141,8 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     });
     assert!(engine::seed_shape(&cfg).is_err());
     assert!(engine::descriptor(&seed_config(KV_CHUNK, &[7])).is_err());
-    // The measured target takes either precision, the other sizes with kernels BF16 only, and the
-    // rest are refused by their sizes.
+    // The measured target and the other sizes with kernels take either precision, and the rest are
+    // refused by their sizes.
     let target = spec::dspine::tests::target_27b;
     for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
         let mut cfg = seed_config(KV_CHUNK, &[15]);
@@ -1145,8 +1158,8 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     };
     assert_eq!(asked(&|_| ()), Ok(false));
     assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
-    let refused: [(&dyn Fn(&mut EngineConfig), &str); 4] = [
-        (&|c| c.precision = WeightPrecision::Fp8, "FP8 weights"),
+    assert_eq!(asked(&|c| (c.max_ctx, c.precision) = (32 * KV_CHUNK, WeightPrecision::Fp8)), Ok(true));
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 3] = [
         (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
         (&|c| c.lanes = 2, "several lanes"),
         (&|c| c.vision_max_patches = 4096, "images"),

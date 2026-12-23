@@ -1320,6 +1320,11 @@ Qwen prefill environment variables:
                         output, sooner. The default is 0.
                         On a routed server it applies to the one-lane aliases
                         with a drafter, at any context, and changes no other alias.
+  GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct
+                        prompt steps of 32 rows and more one row at a time.
+                        1 = four rows at a time, which is faster and rounds
+                        differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1
+                        and is the default with it.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1360,7 +1365,9 @@ Generate options:
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
-                        Qwen3-8B so far runs in BF16 on one lane.
+                        Qwen3-8B so far runs on one lane, in BF16 or, with
+                        --precision fp8 and a table from --fp8-calibrate, with
+                        FP8 weights over BF16 KV.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -1741,6 +1748,8 @@ Generate options:
   --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /
                         Inkling 2 MTP: on by default when the drafter's activation-scale
                         table exists. --mg-direct DFlash2: the target's format by default.
+                        --q3-direct DSpine: BF16 beside a BF16 model. Beside an FP8 one
+                        Qwen3.8-27B takes FP8 only, the other sizes take either.
                         The verify stays as it is: the output is unchanged
   --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
                         bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or

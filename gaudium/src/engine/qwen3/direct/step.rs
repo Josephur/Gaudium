@@ -327,6 +327,7 @@ impl Lower<'_> {
         counts: &BTreeMap<usize, usize>,
         params: &[u32],
     ) -> Result<()> {
+        let (hidden, inter) = (self.v.layout.geom.hidden, self.v.layout.geom.inter);
         let mut gemms = vec![];
         for item in &group[..2] {
             let ([x, w, scales @ ..], [y]) = (item.inputs.as_slice(), item.outputs.as_slice())
@@ -341,7 +342,7 @@ impl Lower<'_> {
                 || element(self.g, x)? != Element::Fp8_143
                 || element(self.g, w)? != Element::Fp8_143
                 || element(self.g, y)? != Element::Bf16
-                || (k, cols, m, r, batches, count) != (5120, 17408, 512, 512, 1, 1)
+                || (u64::from(k), u64::from(cols), m, r, batches, count) != (hidden, inter, 512, 512, 1, 1)
                 || shape(w)? != (k, cols, 1)
             {
                 return Err(format!("unsplittable SwiGLU projection {}", item.name).into());
@@ -379,7 +380,7 @@ impl Lower<'_> {
             return Err("short swiglu group".into());
         };
         let t = self.v.t;
-        let width = 17408;
+        let width = u32::try_from(self.v.layout.geom.inter)?;
         let ([g], [u], [a], [m], [out]) = (
             gate.outputs.as_slice(),
             up.outputs.as_slice(),
@@ -409,7 +410,6 @@ impl Lower<'_> {
             || cs.dims != [1]
             || element(self.g, out)? != Element::Fp8_143
             || shape(out)? != (width, t, 1)
-            || CastShape::of(t, width)?.lanes != 1024
         {
             return Err(format!("changed swiglu geometry at {}", gate.name).into());
         }
@@ -431,7 +431,7 @@ impl Lower<'_> {
             ),
             (
                 self.v.resolve(&direct_fp8::cast_name(cs.name))?,
-                vec![1024],
+                vec![CastShape::of(t, width)?.lanes],
                 "cast",
             ),
         ] {
@@ -1051,7 +1051,15 @@ pub(super) fn lower(
                 }
             }
         }
-        if produced.len() != v.layout.geom.layers * bank.sites() {
+        // An FP8 bank has no slice for the feed-forward block of a layer that stays in BF16.
+        // TODO(rusty-bends-overhaul): every layer writes each of its sites once, and a layer writes
+        // one site less than the others only if its own feed-forward weights are BF16.
+        let mut kept = 0;
+        for w in nodes.iter().filter(|_| bank.fp8()).flat_map(|n| &n.inputs) {
+            let own = w.name.ends_with("_W_down") && super::layout::layer(w.name).is_some();
+            kept += usize::from(own && element(g, w)? == Element::Bf16);
+        }
+        if produced.len() + kept != v.layout.geom.layers * bank.sites() {
             return Err(format!("wrong number of local projections: {}", produced.len()).into());
         }
     }
