@@ -2,7 +2,7 @@ import { at, banks, board, camera, hit, stack } from './geometry.js';
 import { chipActivity } from './chip.js';
 import { gpu } from './gpu.js';
 import { fallback } from './fallback.js';
-import { clamp } from './trace.js';
+import { clamp, sampledRows } from './trace.js';
 
 const $ = id => document.getElementById(id);
 const defaults = chip => ({yaw: chip ? .43 : .18, pitch: chip ? .69 : .22, zoom: 1});
@@ -49,7 +49,7 @@ function annotate(scene) {
   const p = scene.selected;
   const line = make('leader'), pin = make('pin','Layer '+p.id);
   const last = scene.faces.length - 1;
-  const stride = scene.faces.length === 40 ? 4 : 8;
+  const stride = scene.faces.length <= 48 ? 4 : 8;
   const ticks = scene.faces.filter(o => !(o.id%stride) || o.id === last).map(o =>
     ({p:o, el:make('tick'+(o.id === p.id ? ' chosen' : ''),o.id || 'L0')}));
   return cam => {
@@ -234,7 +234,7 @@ export function stage(pick, notify) {
   function show(f,chip,index,prev = null) {
     const changed = scene?.chip !== chip;
     frame = f;
-    const lanes = f.sample === 'ok' ? (f.routes ? 8 : f.rows) : 0;
+    const lanes = f.sample === 'ok' ? (f.routes ? 8 : sampledRows(f)) : 0;
     const committed = f.routes ? lanes : f.committed;
     const chipState = chip ? chipActivity(f, prev) : null;
     const chipKey = chip && backend.name === 'Canvas 2D' ? `${f.run}:${f.step}:${f.sample}` : 0;

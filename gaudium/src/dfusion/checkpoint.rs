@@ -698,7 +698,16 @@ impl<'a> Reader<'a> {
 /// Keep a stable side-file locked across atomic replacement of the data file.
 pub(crate) struct Store {
     path: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Store {
+    // TODO(rusty-bends-overhaul): a checkpoint is locked exactly as long as its store lives.
+    fn drop(&mut self) {
+        // The lock belongs to the open file, which a process started by another thread shares
+        // until it runs its program: closing ours would leave the checkpoint locked until then.
+        let _ = self.lock.unlock();
+    }
 }
 
 fn private() -> OpenOptions {
@@ -798,7 +807,7 @@ impl Store {
             .map_err(|e| format!("cannot lock DFusion checkpoint (another writer?): {e}"))?;
         let this = Self {
             path: path.clone(),
-            _lock: file,
+            lock: file,
         };
         let state = match read_file(path, limit)? {
             Some(s) => {
@@ -1010,6 +1019,27 @@ mod tests {
         bad[60] ^= 1;
         assert!(State::decode(&bad).is_err());
     }
+    /// A process started by another thread shares the lock's open file until it runs its program.
+    /// A closed checkpoint must not stay locked for that long.
+    #[test]
+    fn a_copy_of_the_lock_in_a_child_process_does_not_outlive_the_store() {
+        let dir = std::env::temp_dir().join(format!("gaudium-dfusion-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let mut a = Arguments::default();
+        a.set("--dfusion-file", dir.join("learned.gdf").to_string_lossy().into()).unwrap();
+        let o = a.finish().unwrap().unwrap();
+        let (store, _) = Store::open(&o, binding()).unwrap();
+        let store = store.unwrap();
+        let inherited = store.lock.try_clone().unwrap();
+        assert!(Store::open(&o, binding()).is_err(), "one writer at a time");
+        drop(store);
+        let again = Store::open(&o, binding()).expect("the lock ends with its store");
+        assert!(Store::open(&o, binding()).is_err(), "the new writer holds it");
+        drop((inherited, again));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn atomic_private_exclusive_and_reject_mismatch() {
         let path = std::env::temp_dir().join(format!(

@@ -357,7 +357,7 @@ fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn file(hidden: usize, n: usize) -> String {

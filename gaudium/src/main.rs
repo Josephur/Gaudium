@@ -343,9 +343,11 @@ fn print_usage() {
          \x20                       --context-radar (a model that cannot take it, or one the probes\n\
          \x20                       are not for, is handled the same way; graphs as for\n\
          \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
-         \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
-         \x20                       gives a model probes of its own, and a model with neither has\n\
-         \x20                       the mind reader off (/props says why). With no file, or with\n\
+         \x20                       for every model it was made for; <model id>=<file>\n\
+         \x20                       (repeatable, one per id) gives a model probes of its own, and a\n\
+         \x20                       model with neither has the mind reader off (/props says why).\n\
+         \x20                       A one-lane Direct model that the plain file does not fit, or\n\
+         \x20                       that it was not calibrated for, runs as with auto. With no file, or with\n\
          \x20                       auto, a Direct model makes its own probes the first time\n\
          \x20                       gaudium --serve loads it (at most 160 built-in prompts and\n\
          \x20                       300 s, before the load is ready; never inside a request) and\n\

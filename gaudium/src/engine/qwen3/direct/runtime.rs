@@ -1164,7 +1164,6 @@ pub(super) fn run(
     if let Some(line) = load.rope.extended(cfg.max_ctx) {
         eprintln!("[gaudium] Direct {source}: {line}");
     }
-    layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
@@ -1636,6 +1635,7 @@ pub(super) fn run(
                 &arcs,
                 slab,
                 plan,
+                &cfg.model_dir,
                 load.model.fp8_weights,
             )?);
         }

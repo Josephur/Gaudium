@@ -407,8 +407,10 @@ configuration, a changed boot timestamp and nonzero fault registers.
 For synchronous readouts, request radar, probes or both before the mode.
 Use a fresh external lease and the Reports image. Supply a probe file
 trained for the model's layer and all four residual streams, with 8192
-BF16 values per row on Qwen4-35B-A3B. A mismatched probe file fails a
-single-model load. Keep `--nic-firmware` and `--no-comm-layer` for Wave.
+BF16 values per row on Qwen4-35B-A3B. A probe file made for another
+checkpoint is not used: the server makes this model's own probes at its
+first load (`docs/mind-reader.md`). To name a file for one model and fail
+on a mismatch, use `--mind-reader q4="$PROBES"`. Keep `--nic-firmware` and `--no-comm-layer` for Wave.
 
 ```sh
 with_profile gaudium --context-radar --mind-reader "$PROBES" --serve \

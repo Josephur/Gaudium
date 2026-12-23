@@ -60,6 +60,38 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The file named for every model is one model's only if it fits and, where it says what it was
+/// calibrated for, was calibrated for this checkpoint at this precision.
+#[test]
+fn a_file_for_every_model_is_foreign_to_the_checkpoints_it_was_not_made_for() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let (dir, mut cfg) = checkpoint("foreign");
+    cfg.precision = WeightPrecision::Bf16;
+    let file = dir.join("shared.json");
+    let by_hand = crate::nic::probes::tests::file(24, 2); // layer 47, rows of 24 values
+    let foreign = |cfg: &EngineConfig, hidden, units| super::foreign(cfg, &file, hidden, units).unwrap();
+    std::fs::write(&file, &by_hand).unwrap();
+    assert_eq!(foreign(&cfg, 24, 64), None, "made by hand and it fits");
+    assert_eq!(foreign(&cfg, 24, 48), None);
+    for (hidden, units) in [(24, 47), (24, 40), (16, 64), (32, 64)] {
+        let why = foreign(&cfg, hidden, units).unwrap();
+        assert!(why.contains("layer 47") && why.contains(&format!("rows of {hidden}")), "{why}");
+    }
+    // a calibrated file is its own checkpoint's, at its own precision
+    let made_for = |key: &str| std::fs::write(&file, by_hand.replacen('{', &format!("{{\"calibration\":{{\"fingerprint\":\"{key}\"}},"), 1)).unwrap();
+    made_for(&fingerprint(&cfg).unwrap());
+    assert_eq!(foreign(&cfg, 24, 64), None);
+    cfg.precision = WeightPrecision::Auto;
+    assert!(foreign(&cfg, 24, 64).unwrap().contains("another checkpoint or precision"));
+    cfg.precision = WeightPrecision::Bf16;
+    std::fs::write(cfg.model_dir.join("config.json"), "{\"a\":1}").unwrap();
+    assert!(foreign(&cfg, 24, 64).is_some());
+    // a file that cannot be read fails the start, whoever it is for
+    std::fs::write(&file, "{}").unwrap();
+    assert!(super::foreign(&cfg, &file, 24, 64).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // SIGTERM during a calibration: the engine ends the reply early and as a success. The
 // calibration must not train on it, write a file, record a failure or open the model again.
 #[test]

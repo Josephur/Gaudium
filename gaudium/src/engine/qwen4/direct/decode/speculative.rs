@@ -193,7 +193,7 @@ pub(super) fn run(
         owner.verify()?;
         taps = load
             .taps
-            .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
+            .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
         owner.add_prompt_widths(&setup)?;
         if let Some((store, weights)) = &load.store {
