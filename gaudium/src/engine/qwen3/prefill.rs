@@ -36,6 +36,7 @@ use super::{
     add_rmsnorm, append_post_and_mlp, build_embed_graph, build_prefill_attn_layer_graph,
     build_prefill_linear_layer_graph, is_generic_layer_weight, Qwen3Config, KV_CHUNK,
 };
+use crate::core::chunks::recipe_chunk_counts;
 use crate::kernels::KernelEnv;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
@@ -53,11 +54,18 @@ pub const TILE_MAX: u64 = 512;
 pub const PREFILL_OPT_TILE_MAX: u64 = 2048;
 /// Tile widths tried in order when the width is not fixed: the widest whose scratch fits.
 const TILE_CANDIDATES: [u64; 2] = [512, 256];
-/// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`), measured on the card
-/// (SynapseAI 1.24, issue #63): the 512-row FP8 attention tile gives NaN rows once it reads more
-/// than one cache chunk (any softmax build, with or without chunk groups); 256-row tiles are
-/// correct at every chunk count.
-pub const KV8_TILE_MAX: u64 = 256;
+/// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`): the same width as a BF16
+/// cache. On SynapseAI 1.24 an earlier 512-row FP8 attention tile gave NaN rows past one cache
+/// chunk (issue #63); the present recipes were checked on the card at 512 rows up to 46,595
+/// tokens (12 chunks), with the replies and logprobs of 256-row tiles.
+pub const KV8_TILE_MAX: u64 = TILE_MAX;
+/// Contexts above this many tokens prefill with the chunk groups on a ring of buffers.
+pub const RING_FROM: u64 = 262_144;
+/// Ring slots: one group's scores are written while the softmax of another and the PV GEMM of a
+/// third run.
+pub const RING_SLOTS: u64 = 3;
+/// Chunks of a ring slot.
+pub const RING_GROUP: u64 = 4;
 /// The prefill levers as the user sets them (`--prefill`, `GAUDIUM_PREFILL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillOpts {
@@ -72,6 +80,9 @@ pub struct PrefillOpts {
     pub fastexp: bool,
     /// Chunk groups of a tile attention layer (1 = one QK / softmax / PV node each).
     pub groups: u64,
+    /// Ring slots the chunk groups' score and `P` buffers take in turn (0 = every group its own
+    /// buffers); `None` = by context ([`RING_SLOTS`] past [`RING_FROM`] tokens, else 0).
+    pub ring: Option<u64>,
     /// Half-width attention core: 0 = f32 scores, 1 = BF16 scores, 2 = BF16 scores and FP8 `P`;
     /// `None` = by model (2 for dense FP8 weights, else 0).
     pub s16: Option<u32>,
@@ -96,6 +107,7 @@ impl Default for PrefillOpts {
             rows: 2,
             fastexp: true,
             groups: 16,
+            ring: None,
             s16: None,
             profile: false,
             stats: false,
@@ -114,6 +126,7 @@ impl PrefillOpts {
             rows: 0,
             fastexp: false,
             groups: 1,
+            ring: Some(0),
             s16: Some(0),
             profile: false,
             stats: false,
@@ -122,7 +135,7 @@ impl PrefillOpts {
         }
     }
 
-    /// Parses `k=v[,k=v..]`: `tile`, `mme`, `rows`, `fastexp`, `groups`, `s16`, `wave`, and the bare
+    /// Parses `k=v[,k=v..]`: `tile`, `mme`, `rows`, `fastexp`, `groups`, `ring`, `s16`, `wave`, and the bare
     /// words `plain` (every lever off, 256-row tiles), `profile` and `stats`. Later entries win.
     pub fn parse(s: &str) -> Result<Self, String> {
         let mut o = Self::default();
@@ -167,6 +180,13 @@ impl PrefillOpts {
                 }
                 "fastexp" => o.fastexp = num("fastexp")? != 0,
                 "groups" => o.groups = num("groups")?.max(1),
+                "ring" => {
+                    let r = num("ring")?;
+                    if r > 16 {
+                        return Err(format!("prefill ring {r}: 0 (off) to 16 slots"));
+                    }
+                    o.ring = Some(r);
+                }
                 "s16" => {
                     let s = num("s16")?;
                     if s > 2 {
@@ -176,7 +196,7 @@ impl PrefillOpts {
                 }
                 other => {
                     return Err(format!(
-                        "unknown prefill option '{other}' (tile, mme, rows, fastexp, groups, s16, wave, plain, profile, stats, halfprobe)"
+                        "unknown prefill option '{other}' (tile, mme, rows, fastexp, groups, ring, s16, wave, plain, profile, stats, halfprobe)"
                     ))
                 }
             }
@@ -212,6 +232,8 @@ pub struct TileForm {
     pub rows: u32,
     pub fastexp: bool,
     pub groups: u64,
+    /// Ring slots of the groups' score and `P` buffers (0 = none; see [`GroupRing`]).
+    pub ring: u64,
     pub s16: u32,
 }
 
@@ -221,8 +243,39 @@ impl TileForm {
         rows: 0,
         fastexp: false,
         groups: 1,
+        ring: 0,
         s16: 0,
     };
+
+    /// This form for a context of `max_ctx` tokens: past [`RING_FROM`] the chunk groups share a
+    /// ring of buffers, so the prompt's scratch does not grow with the context.
+    pub fn for_context(self, o: &PrefillOpts, max_ctx: u64) -> Self {
+        let auto = if max_ctx > RING_FROM { RING_SLOTS } else { 0 };
+        Self {
+            ring: if self.fastexp { o.ring.unwrap_or(auto) } else { 0 },
+            ..self
+        }
+    }
+
+    /// Most chunk groups an `nch`-chunk attention layer is split into: `groups`, and with a ring
+    /// as many more as keep a group (a ring slot) at [`RING_GROUP`] chunks.
+    pub fn groups_at(&self, nch: u64) -> u64 {
+        if self.ring > 0 {
+            self.groups.max(nch.div_ceil(RING_GROUP))
+        } else {
+            self.groups
+        }
+    }
+
+    /// The chunk groups of an `nch`-chunk layer in a recipe's name.
+    fn groups_label(&self, nch: u64) -> String {
+        let n = chunk_groups(nch, self.groups_at(nch)).len() as u64;
+        if self.ring > 0 && n > self.ring {
+            format!("G{n}_R{}", self.ring)
+        } else {
+            format!("G{n}")
+        }
+    }
 
     /// Resolves the levers for `spec`. The throughput forms are built for the dense families
     /// whose kernel shapes were measured: plain Qwen3 (attention levers) and the dense hybrid
@@ -264,6 +317,7 @@ impl TileForm {
             rows: if mme { o.rows } else { 0 },
             fastexp,
             groups: if fastexp { o.groups.max(1) } else { 1 },
+            ring: 0,
             s16,
         }
     }
@@ -342,7 +396,7 @@ impl TileForm {
 
     fn label(&self) -> String {
         format!(
-            "DeltaNet {} | attention softmax {}, {} chunk group(s), {}",
+            "DeltaNet {} | attention softmax {}, {} chunk group(s){}, {}",
             if self.mme {
                 match self.rows {
                     0 => "chunked on the MME (per-block prep/post)",
@@ -354,6 +408,11 @@ impl TileForm {
             },
             if self.fastexp { "fast-exp" } else { "plain" },
             self.groups,
+            if self.ring > 0 {
+                format!(" or groups of {RING_GROUP} chunks on a ring of {} buffers", self.ring)
+            } else {
+                String::new()
+            },
             match self.s16 {
                 0 => "f32 scores",
                 1 => "BF16 scores",
@@ -373,6 +432,56 @@ pub fn chunk_groups(nch: u64, groups: u64) -> Vec<u64> {
     (0..ng)
         .map(|g| crate::verified::attn_group_len(nch, groups, g))
         .collect()
+}
+
+/// The buffers the chunk groups of one attention layer take in turn: group `g` writes its scores
+/// and its `P` into slot `g % slots`, so the scratch of a layer stays the same however many
+/// chunks the context has.
+///
+/// The slots are places in ONE persistent section. The graph compiler orders the nodes that touch
+/// overlapping tensors of a section: the group that takes a slot over writes it only after the
+/// last group that held it has been read, on whichever engines the nodes run. Every group's
+/// results leave its slot before that (the partials and the statistics have buffers of their
+/// own), so the order in which the groups take a slot does not matter for the values.
+struct GroupRing {
+    section: crate::synapse::graph::SectionId,
+    slots: u64,
+    /// Bytes of a slot's scores (the `P` follows them) and of the whole slot.
+    scores: u64,
+    slot: u64,
+}
+
+impl GroupRing {
+    /// A ring of `slots` buffers for groups of `gsz` chunks whose tensors hold `per_chunk`
+    /// elements a chunk (`None`: no ring asked for, or no more groups than slots).
+    fn new(
+        gb: &mut GraphBuilder,
+        slots: u64,
+        gsz: &[u64],
+        per_chunk: u64,
+        scores: SynDataType,
+        p: SynDataType,
+    ) -> Option<Self> {
+        if slots == 0 || gsz.len() as u64 <= slots {
+            return None;
+        }
+        let widest = gsz.iter().copied().max().unwrap_or(0) * per_chunk;
+        let scores = align_up(widest * scores.byte_size(), 256);
+        Some(Self {
+            section: gb.add_persistent_section(false),
+            slots,
+            scores,
+            slot: scores + align_up(widest * p.byte_size(), 256),
+        })
+    }
+
+    fn scores_at(&self, g: usize) -> u64 {
+        g as u64 % self.slots * self.slot
+    }
+
+    fn p_at(&self, g: usize) -> u64 {
+        self.scores_at(g) + self.scores
+    }
 }
 
 /// Views of `src {d0, d1, NKV * nch}` per chunk group along the outermost axis (no copies).
@@ -456,7 +565,7 @@ fn append_attn_first_tile(
     nch: u64,
     form: &TileForm,
 ) -> TensorId {
-    let gsz = chunk_groups(nch, form.groups);
+    let gsz = chunk_groups(nch, form.groups_at(nch));
     let output_plan = crate::verified::attn_group_output_plan(gsz.len() as u64);
     let join_outputs = match output_plan {
         AttnGroupOutputPlan::NoGroupOutputs => panic!("prefill attention needs at least one KV chunk"),
@@ -521,7 +630,7 @@ fn append_attn_first_tile(
     let g_acomb = kv.combine_guid(g_acomb);
     // The scaled BF16-cache prep can reuse a window of query copies across groups.
     let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
-    let query = crate::verified::prefill_query_layout(nch, s16, form.groups);
+    let query = crate::verified::prefill_query_layout(nch, s16, form.groups_at(nch));
     let q_batches = crate::verified::prefill_query_batches(query, nkv);
     let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, q_batches]);
     let kcache =
@@ -697,13 +806,21 @@ fn append_attn_first_tile(
             } else {
                 GraphBuilder::add_persistent_tensor
             };
+        let ring = GroupRing::new(gb, form.ring, &gsz, KV_CHUNK * r * nkv, sdt, pdt);
         let mut c0 = 0u64;
         for (g, &n) in gsz.iter().enumerate() {
             let gp = format!("{lpfx}g{g}_");
             let bg = nkv * n;
-            let sc = gb.add_persistent_tensor(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
+            let dims = [KV_CHUNK, r, bg];
+            let sc = match &ring {
+                Some(ring) => gb.add_tensor_in_section(format!("{gp}scores"), sdt, &dims, ring.section, ring.scores_at(g)),
+                None => gb.add_persistent_tensor(format!("{gp}scores"), sdt, &dims),
+            };
             gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
-            let pg = gb.add_persistent_tensor(format!("{gp}P"), pdt, &[KV_CHUNK, r, bg]);
+            let pg = match &ring {
+                Some(ring) => gb.add_tensor_in_section(format!("{gp}P"), pdt, &dims, ring.section, ring.p_at(g)),
+                None => gb.add_persistent_tensor(format!("{gp}P"), pdt, &dims),
+            };
             let stg = group_output(gb, format!("{gp}stats"), SynDataType::Float, &[64, 2, r, bg]);
             let base = (c0 * KV_CHUNK) as u32;
             if s16 {
@@ -1032,7 +1149,7 @@ fn append_linear_layer_mme(
     t: u64,
     form: &TileForm,
 ) -> TensorId {
-    let core = append_linear_first_mme(gb, spec, x, slot, lpfx, t, form);
+    let core = append_linear_first_mme(gb, spec, x, slot, true, lpfx, t, form);
     let attn = super::add_linear_bf16_interm(
         gb,
         core,
@@ -1047,12 +1164,18 @@ fn append_linear_layer_mme(
 
 /// The first half of a Gated DeltaNet tile layer with the chunked MME recurrence: everything up
 /// to the gated, normed recurrence rows `core` (`{value heads * value dim, t}` BF16), which it
-/// returns. Reads and writes the layer's recurrent and conv state.
+/// returns. Reads and writes the layer's recurrent and conv state. With `valid_rows`, `slot` is
+/// the tile's `pf_rows` pair `[slot, valid rows]`: the conv prep and the gate stop at the valid
+/// rows and treat the rows past them as the pad rows of the last chunk (zero q / k / v, the last
+/// real row's decay, beta 0), so a tile padded past the prompt's end leaves the conv and
+/// recurrent states as its prompt rows do. Without it `slot` is `[slot]` and every row is real.
+#[allow(clippy::too_many_arguments)]
 fn append_linear_first_mme(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     slot: TensorId,
+    valid_rows: bool,
     lpfx: &str,
     t: u64,
     form: &TileForm,
@@ -1134,10 +1257,11 @@ fn append_linear_first_mme(
 
     // gate: lanes 0..63 the chunk-local cumulative log decay, 64..127 beta
     let gate = gb.add_intermediate(format!("{lpfx}gb"), f32t, &[128, tp]);
+    let gate_in = [ba, a_log, dt_bias, slot];
     gb.add_node(
         "gaudium_gdn_gate",
         format!("{lpfx}gdn_gate"),
-        &[ba, a_log, dt_bias],
+        &gate_in[..if valid_rows { 4 } else { 3 }],
         &[gate],
         &u32_params(&[c as u32]),
     );
@@ -1210,8 +1334,8 @@ pub fn build_attn_tile_graph(
         _ => "h8",
     };
     let mut gb = GraphBuilder::new(format!(
-        "g_qwen_attn{tag}_T{t}_C{nch}_G{}",
-        chunk_groups(nch, form.groups).len()
+        "g_qwen_attn{tag}_T{t}_C{nch}_{}",
+        form.groups_label(nch)
     ));
     for (k, h) in elf_base.iter().chain(elf_tile) {
         gb.record_kernel_elf_hash(k, h);
@@ -1242,7 +1366,8 @@ pub fn build_lin_tile_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let slot = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+    // the tile's valid rows: a prompt's last tile runs padded up the ladder (`q3_tile_at`)
+    let slot = gb.get_or_add_persistent_tensor("pf_rows", SynDataType::Int32, &[2]);
     let _ = append_linear_layer_mme(&mut gb, spec, x_in, slot, "L_", t, form);
     gb
 }
@@ -1476,9 +1601,9 @@ pub fn build_half_graph(
         None => String::new(),
         Some(FirstHalf::Lin) => format!("_Fl{}", form.rows),
         Some(FirstHalf::Attn(nch)) => format!(
-            "_Fa{}_C{nch}_G{}",
+            "_Fa{}_C{nch}_{}",
             form.s16,
-            chunk_groups(nch, form.groups).len()
+            form.groups_label(nch)
         ),
     };
     let wtag = match (first.is_some() && second, weave) {
@@ -1514,8 +1639,9 @@ pub fn build_half_graph(
         None => {}
         Some(FirstHalf::Lin) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
+            // the wavefront runs full tiles only: every row is real
             let slot = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
-            let _ = append_linear_first_mme(&mut gb, spec, x_in, slot, "L_", t, form);
+            let _ = append_linear_first_mme(&mut gb, spec, x_in, slot, false, "L_", t, form);
         }
         Some(FirstHalf::Attn(nch)) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
@@ -1561,16 +1687,7 @@ fn is_half_bound(name: &str) -> bool {
 
 /// Offsets of a half-layer graph's scratch tensors in the shared region, and the bytes they span.
 pub(super) fn half_scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
-    let mut map = BTreeMap::new();
-    let mut off = 0u64;
-    for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
-        if is_loop_bound(&name) || is_half_bound(&name) {
-            continue;
-        }
-        map.insert(name, off);
-        off += align_up(bytes.max(256), 256);
-    }
-    (map, off)
+    lay_out(&scratch_regions(gb, |name| is_loop_bound(name) || is_half_bound(name)))
 }
 
 // ============================================================================
@@ -1710,6 +1827,7 @@ fn is_loop_bound(name: &str) -> bool {
             | "rope_s"
             | "norm_ones"
             | "zero_slot"
+            | "pf_rows"
             | "L_kcache"
             | "L_vcache"
             | "L_vscale"
@@ -1726,25 +1844,71 @@ fn is_loop_bound(name: &str) -> bool {
 /// (`moe::ROUTED_PREFILL_INPUTS`) at a padded row count (`moe::routed_prefill_rows`): those get
 /// room for the padded rows, so the padded reads stay inside their own section.
 pub(crate) fn scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
-    let mut map = BTreeMap::new();
-    let mut off = 0u64;
-    for (name, _dt, dims, bytes) in gb.persistent_tensor_specs() {
-        if is_loop_bound(&name) {
-            continue;
-        }
-        let rows = dims.get(1).copied().unwrap_or(0);
-        let bytes = if rows > 0
-            && dims.len() == 2
+    let mut regions = scratch_regions(gb, is_loop_bound);
+    for (region, t) in regions.iter_mut().filter_map(|r| {
+        let one = (r.tensors.len() == 1).then(|| r.tensors[0].clone())?;
+        Some((r, one))
+    }) {
+        let rows = t.dims.get(1).copied().unwrap_or(0);
+        if rows > 0
+            && t.dims.len() == 2
             && crate::engine::moe::ROUTED_PREFILL_INPUTS
                 .iter()
-                .any(|(_, src)| *src == name)
+                .any(|(_, src)| *src == t.name)
         {
-            bytes / rows * crate::engine::moe::routed_prefill_rows(rows, super::MAX_PREFILL_TILE)
-        } else {
-            bytes
-        };
-        map.insert(name, off);
-        off += align_up(bytes.max(256), 256);
+            region.bytes =
+                t.bytes / rows * crate::engine::moe::routed_prefill_rows(rows, super::MAX_PREFILL_TILE);
+        }
+    }
+    lay_out(&regions)
+}
+
+/// One region of a tile recipe's scratch: the tensors of one persistent section (a single tensor,
+/// or the members of a [`GroupRing`], which share its bytes) and the bytes it spans.
+struct ScratchRegion {
+    tensors: Vec<crate::synapse::graph::PersistentPlace>,
+    bytes: u64,
+}
+
+impl ScratchRegion {
+    /// Its name in the memory report.
+    fn label(&self) -> String {
+        match self.tensors.as_slice() {
+            [one] => one.name.clone(),
+            many => format!("{} (a ring {} buffers share)", many[0].name, many.len()),
+        }
+    }
+}
+
+/// The scratch regions of a tile graph, in the order its tensors were declared; `bound`: the
+/// tensors the tile loop binds itself.
+fn scratch_regions(gb: &GraphBuilder, bound: impl Fn(&str) -> bool) -> Vec<ScratchRegion> {
+    let mut regions: Vec<ScratchRegion> = Vec::new();
+    for t in gb.persistent_places() {
+        if bound(&t.name) {
+            continue;
+        }
+        let end = t.offset + t.bytes;
+        match regions.iter_mut().find(|r| r.tensors[0].section == t.section) {
+            Some(r) => {
+                r.bytes = r.bytes.max(end);
+                r.tensors.push(t);
+            }
+            None => regions.push(ScratchRegion { bytes: end, tensors: vec![t] }),
+        }
+    }
+    regions
+}
+
+/// Places the regions one behind another: each tensor's offset, and the bytes of all.
+fn lay_out(regions: &[ScratchRegion]) -> (BTreeMap<String, u64>, u64) {
+    let mut map = BTreeMap::new();
+    let mut off = 0u64;
+    for r in regions {
+        for t in &r.tensors {
+            map.insert(t.name.clone(), off + t.offset);
+        }
+        off += align_up(r.bytes.max(256), 256);
     }
     (map, off)
 }
@@ -1814,8 +1978,8 @@ pub(super) struct TileRt {
 impl TileRt {
     /// Resolves the forms and initial tile width for `spec` without fingerprinting kernel ELFs
     /// (for host-only memory planning and report checks).
-    pub(super) fn for_plan(opts: PrefillOpts, spec: &ModelSpec) -> Self {
-        let form = TileForm::resolve(&opts, spec);
+    pub(super) fn for_plan(opts: PrefillOpts, spec: &ModelSpec, max_ctx: u64) -> Self {
+        let form = TileForm::resolve(&opts, spec).for_context(&opts, max_ctx);
         let tile = if opts.tile > 0 {
             crate::verified::kv_tile_rows(opts.tile, super::kv8::trunk_dtype(spec), KV8_TILE_MAX)
         } else {
@@ -1843,10 +2007,11 @@ impl TileRt {
     pub(super) fn new(
         opts: PrefillOpts,
         spec: &ModelSpec,
+        max_ctx: u64,
         kenv: &KernelEnv,
         elf_base: &[(String, String)],
     ) -> Result<Self, String> {
-        let mut rt = Self::for_plan(opts, spec);
+        let mut rt = Self::for_plan(opts, spec, max_ctx);
         let mut required = rt.form.extra_elfs(spec);
         if rt.form.s16 > 0 {
             // The glue picks the shape-specific ELF from tensor dimensions. Hash every
@@ -1944,7 +2109,7 @@ impl TileRt {
             WaveKey { first: Some(FirstHalf::Lin), second: true },
         ];
         if spec.n_full_attention_layers() > 0 {
-            keys.extend((1..=max_chunks).map(|nch| WaveKey {
+            keys.extend(recipe_chunk_counts(max_chunks).into_iter().map(|nch| WaveKey {
                 first: Some(FirstHalf::Attn(nch)),
                 second: true,
             }));
@@ -2007,12 +2172,11 @@ impl TileRt {
         max_chunks: u64,
     ) -> Vec<(String, u64)> {
         let items = |gb: &GraphBuilder, half: bool| -> (u64, Vec<(String, u64)>) {
-            let v: Vec<(String, u64)> = gb
-                .persistent_tensor_specs()
-                .into_iter()
-                .filter(|(name, ..)| !is_loop_bound(name) && !(half && is_half_bound(name)))
-                .map(|(name, _dt, _dims, bytes)| (name, align_up(bytes.max(256), 256)))
-                .collect();
+            let v: Vec<(String, u64)> =
+                scratch_regions(gb, |name| is_loop_bound(name) || (half && is_half_bound(name)))
+                    .iter()
+                    .map(|r| (r.label(), align_up(r.bytes.max(256), 256)))
+                    .collect();
             (v.iter().map(|x| x.1).sum(), v)
         };
         let mut best: (u64, Vec<(String, u64)>) = (0, Vec::new());
@@ -2022,7 +2186,7 @@ impl TileRt {
             }
         };
         if spec.n_full_attention_layers() > 0 {
-            for nch in 1..=max_chunks {
+            for nch in recipe_chunk_counts(max_chunks) {
                 take(items(&self.attn_graph(spec, tile, lmax, nch, &[]), false));
             }
         }
@@ -2051,7 +2215,7 @@ impl TileRt {
     ) -> u64 {
         let mut bytes = 0u64;
         if spec.n_full_attention_layers() > 0 {
-            for nch in 1..=max_chunks {
+            for nch in recipe_chunk_counts(max_chunks) {
                 let gb = self.attn_graph(spec, tile, lmax, nch, &[]);
                 bytes = bytes.max(scratch_layout(&gb).1);
             }
@@ -2121,7 +2285,7 @@ impl TileRt {
             let mut ws = 0u64;
             let mut built: Vec<((u64, u64), CompiledRecipe)> = Vec::new();
             if spec.n_full_attention_layers() > 0 && tile > 1 {
-                for nch in 1..=max_chunks {
+                for nch in recipe_chunk_counts(max_chunks) {
                     let gb = self.attn_graph(spec, tile, lmax, nch, elf_base);
                     let r = gb
                         .compile(std::sync::Arc::clone(api), cache, driver_version)
@@ -2600,6 +2764,63 @@ mod tests {
         assert_eq!(a.fingerprint("d"), b.fingerprint("d"));
     }
 
+    /// The plain DeltaNet tile reads its valid rows: the conv prep and the recurrence take the
+    /// `pf_rows` pair `[slot, valid rows]` as their slot input (the kernels stop at the valid
+    /// rows and zero the outputs past them), so a tile padded past the prompt's end leaves the
+    /// conv and recurrent states as its prompt rows do. The tile loop binds it itself.
+    #[test]
+    fn the_plain_deltanet_tile_reads_its_valid_rows() {
+        let spec = dense_spec();
+        let lin = build_prefill_linear_layer_graph(&spec, 64, &[]);
+        let rows = lin
+            .persistent_tensor_specs()
+            .into_iter()
+            .find(|s| s.0 == "pf_rows")
+            .expect("pf_rows");
+        assert_eq!((rows.1, rows.2), (SynDataType::Int32, vec![2]));
+        assert!(!lin.persistent_tensor_specs().iter().any(|s| s.0 == "zero_slot"));
+        assert!(is_loop_bound("pf_rows"));
+        let nodes = lin.node_io_views();
+        for guid in ["gaudium_gdn_prep", "gaudium_gdn_f32"] {
+            let n = nodes.iter().find(|n| n.guid == guid).expect(guid);
+            assert!(n.inputs.iter().any(|t| t.name == "pf_rows"), "{guid}");
+        }
+    }
+
+    /// The chunked MME DeltaNet tile reads its valid rows too, in each of its prep forms: the
+    /// conv prep (`gdn_prepa` / the row-parallel and the single-row `gdn_prep`) and the gate
+    /// take the `pf_rows` pair, so a padded tile's rows past the prompt are the last chunk's pad
+    /// rows (zero q / k / v, beta 0, the last real row's decay) and reach no state. The
+    /// wavefront's half-layer graphs run full tiles and keep the one-word slot and the
+    /// three-input gate.
+    #[test]
+    fn the_chunked_deltanet_tile_reads_its_valid_rows() {
+        let spec = dense_spec();
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        assert!(form.mme);
+        for rows in [0, 1, 2] {
+            let f = TileForm { rows, ..form };
+            let lin = build_lin_tile_graph(&spec, 192, &f, &[], &[]);
+            let specs = lin.persistent_tensor_specs();
+            let pr = specs.iter().find(|s| s.0 == "pf_rows").expect("pf_rows");
+            assert_eq!((pr.1, pr.2.clone()), (SynDataType::Int32, vec![2]));
+            assert!(!specs.iter().any(|s| s.0 == "zero_slot"), "rows {rows}");
+            let nodes = lin.node_io_views();
+            let prep = if rows >= 2 { "gaudium_gdn_prepa" } else { "gaudium_gdn_prep" };
+            for guid in [prep, "gaudium_gdn_gate"] {
+                let n = nodes.iter().find(|n| n.guid == guid).expect(guid);
+                assert!(n.inputs.iter().any(|t| t.name == "pf_rows"), "rows {rows}: {guid}");
+            }
+            let gate = nodes.iter().find(|n| n.guid == "gaudium_gdn_gate").unwrap();
+            assert_eq!(gate.inputs.len(), 4, "rows {rows}");
+        }
+        let half = build_half_graph(&spec, 512, 8192, Some(FirstHalf::Lin), false, Weave::SecondFirst, &form, &[], &[]);
+        let gate = half.node_io_views().into_iter().find(|n| n.guid == "gaudium_gdn_gate").unwrap();
+        assert_eq!(gate.inputs.len(), 3);
+        assert!(half.persistent_tensor_specs().iter().any(|s| s.0 == "zero_slot"));
+        assert!(!half.persistent_tensor_specs().iter().any(|s| s.0 == "pf_rows"));
+    }
+
     #[test]
     fn tile_graphs_keep_the_loop_interface_and_plan_scratch() {
         let spec = dense_spec();
@@ -2617,7 +2838,7 @@ mod tests {
             "L_S_out",
             "L_cs_in",
             "L_cs_out",
-            "zero_slot",
+            "pf_rows",
         ] {
             assert!(names.iter().any(|x| x == n), "missing {n}");
         }
@@ -2711,6 +2932,129 @@ mod tests {
             let prep = nodes.iter().find(|n| n.guid == "gaudium_attn_prep").unwrap();
             assert_eq!(prep.outputs[0].dims, [dh, r, nkv * chunks]);
             assert!(nodes.iter().any(|n| n.name == "L_qb_split"));
+        }
+    }
+
+    #[test]
+    fn a_context_up_to_262144_keeps_its_recipes() {
+        let o = PrefillOpts::default();
+        for (fp8, kv8) in [(false, false), (true, false), (true, true)] {
+            let mut spec = dense_spec();
+            spec.fp8_weights = fp8;
+            if kv8 {
+                spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+            }
+            let form = TileForm::resolve(&o, &spec);
+            assert_eq!(form.for_context(&o, RING_FROM), form);
+            assert_eq!(form.for_context(&o, 40_960).ring, 0);
+            assert_eq!(form.for_context(&o, RING_FROM + 1).ring, RING_SLOTS);
+            assert_eq!(form.groups_label(64), "G16");
+        }
+        // asked for by hand it holds at every length, and `ring=0` switches it off at every length
+        let spec = dense_spec();
+        let on = PrefillOpts::parse("ring=2").unwrap();
+        assert_eq!(TileForm::resolve(&on, &spec).for_context(&on, 8192).ring, 2);
+        let off = PrefillOpts::parse("ring=0").unwrap();
+        assert_eq!(TileForm::resolve(&off, &spec).for_context(&off, 1_000_000).ring, 0);
+        assert!(PrefillOpts::parse("ring=17").is_err());
+        // the plain softmax has no chunk groups to put on a ring
+        assert_eq!(TileForm::PLAIN.for_context(&on, 1_000_000), TileForm::PLAIN);
+    }
+
+    #[test]
+    fn a_long_context_prefills_on_a_ring_of_buffers() {
+        let o = PrefillOpts::default();
+        let lmax = 245 * KV_CHUNK;
+        for kv8 in [false, true] {
+            let mut spec = dense_spec();
+            spec.fp8_weights = true;
+            if kv8 {
+                spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+            }
+            let form = TileForm::resolve(&o, &spec).for_context(&o, lmax);
+            let key = WaveKey { first: Some(FirstHalf::Attn(245)), second: true };
+            let tile = build_attn_tile_graph(&spec, 256, lmax, 245, &form, &[], &[]);
+            let wave = build_wave_graph(&spec, 256, lmax, key, &form, &[], &[]).unwrap();
+            assert!(tile.recipe_name().ends_with("_C245_G62_R3"), "{}", tile.recipe_name());
+            for (graph, half) in [(tile, false), (wave, true)] {
+                let (layout, total) =
+                    if half { half_scratch_layout(&graph) } else { scratch_layout(&graph) };
+                let places: HashMap<String, crate::synapse::graph::PersistentPlace> =
+                    graph.persistent_places().into_iter().map(|t| (t.name.clone(), t)).collect();
+                let range = |n: &str| {
+                    let at = layout[n];
+                    (at, at + places[n].bytes)
+                };
+                let apart = |a: (u64, u64), b: (u64, u64)| a.1 <= b.0 || b.1 <= a.0;
+                // the groups cover the chunks at four a group, and every group's buffers lie in
+                // the one section, where its address is the section's plus its offset
+                let groups = chunk_groups(245, form.groups_at(245));
+                assert_eq!((groups.len(), groups[0], *groups.last().unwrap()), (62, 4, 1));
+                let section = places["L_g0_scores"].section;
+                let base = layout["L_g0_scores"];
+                for g in 0..groups.len() {
+                    for n in ["scores", "P"] {
+                        let n = format!("L_g{g}_{n}");
+                        assert_eq!(places[&n].section, section);
+                        assert_eq!(layout[&n], base + places[&n].offset);
+                    }
+                    let mine = [range(&format!("L_g{g}_scores")), range(&format!("L_g{g}_P"))];
+                    assert!(apart(mine[0], mine[1]));
+                    // the next groups stay out of its slot until the ring comes round
+                    for later in 1..form.ring as usize {
+                        for n in ["scores", "P"] {
+                            let Some(other) = places.get(&format!("L_g{}_{n}", g + later)) else {
+                                continue;
+                            };
+                            assert!(mine.iter().all(|&m| apart(m, range(&other.name))));
+                        }
+                    }
+                    if g + 3 < groups.len() {
+                        assert_eq!(layout[&format!("L_g{g}_P")], layout[&format!("L_g{}_P", g + 3)]);
+                    }
+                }
+                // nothing else lies in the ring
+                let ring = (base, base + form.ring * (layout["L_g1_scores"] - base));
+                for (n, t) in &places {
+                    if t.section != section && layout.contains_key(n) {
+                        assert!(apart(ring, range(n)), "{n} lies in the ring");
+                    }
+                }
+                assert!(places.keys().filter(|n| layout.contains_key(*n)).all(|n| range(n).1 <= total));
+                assert!(total < 5 << 30, "{total} B of scratch");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ring_leaves_the_nodes_and_their_shapes_alone() {
+        // 64 chunks are 16 groups of four with and without a ring: only the places differ
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let ringed = TileForm { ring: 3, ..form };
+        let plain = build_attn_tile_graph(&spec, 512, 262_144, 64, &form, &[], &[]);
+        let ring = build_attn_tile_graph(&spec, 512, 262_144, 64, &ringed, &[], &[]);
+        assert_eq!(plain.persistent_tensor_specs(), ring.persistent_tensor_specs());
+        let shape = |g: &GraphBuilder| -> Vec<String> {
+            g.node_io_views()
+                .iter()
+                .map(|n| {
+                    let io = |v: &[crate::synapse::graph::TensorView]| {
+                        v.iter().map(|t| format!("{} {:?}", t.name, t.dims)).collect::<Vec<_>>().join(", ")
+                    };
+                    format!("{} {}: {} -> {}", n.guid, n.name, io(&n.inputs), io(&n.outputs))
+                })
+                .collect()
+        };
+        assert_eq!(shape(&plain), shape(&ring));
+        assert_ne!(plain.fingerprint("d"), ring.fingerprint("d"), "another recipe");
+        assert!(scratch_layout(&ring).1 < scratch_layout(&plain).1 / 2);
+        // up to as many groups as slots there is nothing to share
+        for nch in 1..=3 {
+            let a = build_attn_tile_graph(&spec, 512, 262_144, nch, &form, &[], &[]);
+            let b = build_attn_tile_graph(&spec, 512, 262_144, nch, &ringed, &[], &[]);
+            assert_eq!(a.fingerprint("d"), b.fingerprint("d"));
         }
     }
 

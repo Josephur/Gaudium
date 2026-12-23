@@ -2201,6 +2201,7 @@ pub struct Qwen4Engine {
     pub(super) spec_rt: Option<Q4Spec>,
     pub(super) vision: Option<crate::vision::vit::VisionTower>,
     vision_req: vision::VisionRequestState,
+    rope: crate::engine::rope::RopeTables,
     tiles: HashMap<u64, TileRecipes>,
     head_t1: CompiledRecipe,
     decode_step: CompiledRecipe,
@@ -4246,6 +4247,12 @@ impl Qwen4Engine {
             None => None,
         };
         let vocab = spec.vocab;
+        let rope = crate::engine::rope::RopeTables::new(
+            dev_slot.as_ref().expect("device opened"),
+            crate::engine::rope::RopePlan::plain(spec.rope_theta, spec.rotary_dim as usize),
+            lmax,
+            vision.is_some(),
+        )?;
         let mut engine = Box::new(Self {
             insight: insight_rt,
             breaker: None,
@@ -4253,6 +4260,7 @@ impl Qwen4Engine {
             spec_rt,
             vision,
             vision_req: vision::VisionRequestState::default(),
+            rope,
             tiles,
             head_t1,
             decode_step,
@@ -4331,6 +4339,7 @@ impl Qwen4Engine {
         if let Some(v) = self.vision.as_mut() {
             v.preserve_for_teardown();
         }
+        self.rope.preserve_for_teardown();
         if let Some(sr) = self.spec_rt.as_mut() {
             sr.leak_recipes_for_device_teardown();
         }
