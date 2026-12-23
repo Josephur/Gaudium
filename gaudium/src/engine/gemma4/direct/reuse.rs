@@ -1,0 +1,164 @@
+//! Prompt reuse of Gemma 4 Direct on the shared Direct prefix code (`engine/direct_prefix.rs`):
+//! this file describes the family's state and sizes the positions a load keeps.
+//!
+//! - The global layers' K/V rows are only appended: they stay where the prefill wrote them.
+//! - The sliding layers' rings are overwritten by later rows: a kept position holds a copy of all
+//!   of them.
+//! - Positions are two prompt tiles apart, so a resumed prompt runs the same tile pairs over the
+//!   same rows as a cold one, and its picks are the same bits.
+//! - A prompt another conversation pushes off the card goes to a parking slot
+//!   (`--prefix-park-gb`), by whole chunks of the global caches.
+use super::plan::{Layout, CHUNK, TILE};
+use super::runtime::Resident;
+use crate::core::hbm::check_hbm_fit;
+use crate::engine::direct_prefix::{fit_kept, park_from, Linear, Rows, Snapshots, MAX_SLOTS};
+use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
+use crate::engine::EngineConfig;
+
+/// Rows between two positions a request can resume at.
+pub(super) const INTERVAL: u64 = 2 * TILE as u64;
+
+/// What a load keeps of earlier prompts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kept {
+    /// Prompt positions kept on the card, and the bytes of all of them.
+    pub(crate) slots: u64,
+    pub(crate) slots_bytes: u64,
+    /// Whole prompts parked beside the held one.
+    pub(crate) park: Option<ParkPlan>,
+}
+
+impl Kept {
+    pub(crate) fn park_bytes(&self) -> u64 {
+        self.park.as_ref().map_or(0, ParkPlan::bytes)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.slots_bytes + self.park_bytes()
+    }
+}
+
+/// The global caches, which a prompt pass only appends to.
+// TODO(rusty-bends-overhaul): the rings and the append-only rows are every cache of the layout,
+// each in exactly one of the two.
+fn rows(l: &Layout) -> Rows {
+    let caches = l.kv.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).filter_map(|(_, kv)| *kv).flat_map(|kv| [kv.k, kv.v]).collect();
+    Rows { caches, chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
+}
+
+/// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
+/// bytes (`None`: what is asked). Kept positions and parking give way to the context, asked for or
+/// not (`direct_prefix::fit_kept`, `park_from`); a load is refused only when the rest of its plan
+/// does not fit.
+// TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
+// a worker told its parent's counts plans the same bytes.
+pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
+    let each = l.rings.bytes();
+    let asked = cfg.prefix_slots.min(MAX_SLOTS);
+    let usable = || card;
+    let slots = fit_kept("Gemma 4 Direct", asked, usable, |n| Ok(base + n * each))?;
+    let slots_bytes = slots * each;
+    if let Some(card) = card {
+        check_hbm_fit(base, card).map_err(|_| format!("Gemma 4 Direct needs {base} bytes of HBM without kept prompt positions, {card} usable"))?;
+    }
+    let ask = cfg.park.as_ref();
+    let park = if slots > 0 {
+        park_from("Gemma 4 Direct", cfg.park_told, ask, &rows(l), INTERVAL, each, slots, base + slots_bytes, card).map_err(|e| format!("Gemma 4 Direct prefix park: {e}"))?
+    } else {
+        if ask.is_some() {
+            eprintln!("[g4-direct] prefix park: off (it parks the positions prompt reuse keeps, and this load keeps none)");
+        }
+        None
+    };
+    Ok(Kept { slots, slots_bytes, park })
+}
+
+/// The table of kept positions and the copies behind it, prepared at load.
+pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Result<(), String>) -> super::runtime::Result<Snapshots> {
+    let (rings, rows) = (r.layout.rings, rows(&r.layout));
+    let live = Linear(&[rings]);
+    let table = PrefixCache::new(INTERVAL, kept.slots, rings.bytes(), true, 0);
+    let s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
+    match kept.park {
+        Some(plan) => s.with_parking(&mut r.session, rows, &live, plan, guard),
+        None => Ok(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan::Extra;
+    use super::super::plan::dims;
+    use super::*;
+    use crate::engine::gemma4::tests::{b12, b31};
+
+    const GIB: u64 = 1 << 30;
+
+    fn cfg(slots: u64) -> EngineConfig {
+        let mut c = EngineConfig::new("model".into(), "kernels".into());
+        c.prefix_slots = slots;
+        c
+    }
+
+    #[test]
+    fn the_rings_and_the_rows_are_every_cache_once() {
+        for spec in [b12(), b31()] {
+            let l = Layout::plan(&dims(&spec).unwrap(), 12_288, &Extra::default()).unwrap();
+            let b = rows(&l);
+            assert_eq!(l.rings.bytes(), l.bytes.kv_ring);
+            assert_eq!(b.caches.iter().map(|s| s.bytes()).sum::<u64>(), l.bytes.kv_global);
+            assert!(b.caches.iter().all(|y| !l.rings.overlaps(*y)));
+            // the rings of the sliding layers tile the one allocation the copies move
+            let mut at = l.rings.address();
+            for (_, kv) in l.kv.iter().enumerate().filter(|&(i, _)| !l.d.is_global(i)) {
+                for s in kv.map(|kv| [kv.k, kv.v]).unwrap() {
+                    assert_eq!(s.address(), at);
+                    at += s.bytes();
+                }
+            }
+            assert_eq!(at, l.rings.address() + l.rings.bytes());
+            assert_eq!(b.chunk_bytes().unwrap().0 * 3 * b.caches.len() as u64, l.bytes.kv_global);
+        }
+    }
+
+    #[test]
+    fn a_load_keeps_what_fits_behind_its_context() {
+        let l = Layout::plan(&dims(&b12()).unwrap(), 4096, &Extra::default()).unwrap();
+        let each = l.bytes.kv_ring;
+        let base = 30 * GIB;
+        let slots = |asked, card| plan_kept(&cfg(asked), &l, base, card).unwrap().slots;
+        assert_eq!(slots(8, None), 8);
+        assert_eq!(slots(99, None), MAX_SLOTS);
+        assert_eq!(slots(8, Some(base + 8 * each)), 8);
+        assert_eq!(slots(8, Some(base + 8 * each - 1)), 7);
+        assert_eq!(slots(8, Some(base)), 0);
+        assert_eq!(plan_kept(&cfg(0), &l, base, None).unwrap().bytes(), 0);
+        // a count asked for on the command line gives way like the default one
+        let mut c = cfg(8);
+        c.prefix_cache_asked = true;
+        for (room, want) in [(8 * each, 8), (8 * each - 1, 7), (0, 0)] {
+            assert_eq!(plan_kept(&c, &l, base, Some(base + room)).unwrap().slots, want);
+        }
+        // only the rest of the plan refuses a load
+        let e = plan_kept(&c, &l, base, Some(base - 1)).unwrap_err();
+        assert!(e.contains(&base.to_string()), "{e}");
+    }
+
+    #[test]
+    fn a_worker_plans_the_parking_its_parent_did() {
+        let l = Layout::plan(&dims(&b12()).unwrap(), 12_288, &Extra::default()).unwrap();
+        let mut c = cfg(2);
+        c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000, copy: Default::default() });
+        let parent = plan_kept(&c, &l, 30 * GIB, Some(90 * GIB)).unwrap();
+        let p = parent.park.unwrap();
+        // whole chunks of the global caches
+        assert_eq!(p.slot_rows(), 8192);
+        assert!(p.slots > 0 && p.bytes() <= 4 * GIB);
+        let mut child = cfg(parent.slots);
+        child.park_told = Some((p.slots, p.slot_rows()));
+        assert_eq!(plan_kept(&child, &l, 30 * GIB, Some(90 * GIB)).unwrap().bytes(), parent.bytes());
+        // asked and no room for one slot: nothing is parked, and the load goes on
+        let k = plan_kept(&c, &l, 30 * GIB, Some(30 * GIB + parent.slots_bytes)).unwrap();
+        assert_eq!((k.slots, k.park), (parent.slots, None));
+    }
+}

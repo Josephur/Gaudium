@@ -123,6 +123,8 @@ fn every_engine_with_prefix_reuse_reports_prompt_cached() {
                 && !t.contains("reused_tokens: 0")
                 && !t.contains("reused_tokens = 0")
                 && !t.contains("pub reused_tokens:")
+                // (the worker link carries what the engine behind it reported)
+                && !t.contains("self.recv_")
         });
         if !assigns_nonzero_reused {
             continue;

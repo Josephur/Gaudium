@@ -54,10 +54,10 @@ use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
 use super::VOCAB;
 use crate::engine::direct_batch_pick::Control;
+use crate::engine::direct_image::ImageLimits;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
-        park_tier::ParkReport,
         prefix_cache::PrefixStats,
         spec::{SpecConfig, SpecMethod},
     },
@@ -121,9 +121,7 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERC");
-/// Longest per-position acceptance list a report may carry.
-const MAX_ACCEPT_ROWS: usize = 64;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERE");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -285,8 +283,8 @@ impl Link {
     fn send_controls(&mut self, p: &GenParams, pace: Option<Pace>) -> io::Result<()> {
         self.tag(u8::from(p.non_speculative))?;
         self.tag(u8::from(p.cache_prompt))?;
-        self.send_u64(p.spec_k.unwrap_or(u64::MAX))?;
-        self.send_u64(p.force_draft_k.unwrap_or(u64::MAX))?;
+        self.send_width(p.spec_k)?;
+        self.send_width(p.force_draft_k)?;
         match pace {
             Some(pace) => {
                 self.tag(1)?;
@@ -304,11 +302,10 @@ impl Link {
             1 => Ok(true),
             _ => Err(bad("invalid worker flag")),
         };
-        let pin = |v: u64| (v != u64::MAX).then_some(v);
         p.non_speculative = flag(self.code()?)?;
         p.cache_prompt = flag(self.code()?)?;
-        p.spec_k = pin(self.recv_u64()?);
-        p.force_draft_k = pin(self.recv_u64()?);
+        p.spec_k = self.recv_width()?;
+        p.force_draft_k = self.recv_width()?;
         if !flag(self.code()?)? {
             return Ok(None);
         }
@@ -327,67 +324,14 @@ impl Link {
 
     fn send_report(&mut self, report: &GenReport, include_tokens: bool) -> io::Result<()> {
         self.send_base_report(report, include_tokens)?;
-        self.send_u64(report.drafted)?;
-        self.send_u64(report.draft_accepted)?;
-        self.send_u64(report.reused_tokens)?;
-        self.send_u64(report.prefix_common)?;
-        self.tag(u8::from(report.park.is_some()))?;
-        for v in report.park.iter().flat_map(ParkReport::words) {
-            self.send_u64(v)?;
-        }
-        let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
-        self.send_u64(rows as u64)?;
-        for &rate in &report.accept_per_pos[..rows] {
-            self.send_f64(rate)?;
-        }
-        Ok(())
-    }
-
-    /// The prompt reuse counters, behind the readiness and every finished request.
-    fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
-        self.tag(u8::from(stats.is_some()))?;
-        for v in stats.iter().flat_map(PrefixStats::words) {
-            self.send_u64(v)?;
-        }
-        Ok(())
-    }
-
-    fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
-        if self.code()? == 0 {
-            return Ok(None);
-        }
-        let mut words = [0; 10];
-        for v in &mut words {
-            *v = self.recv_u64()?;
-        }
-        Ok(Some(PrefixStats::of_words(words)))
+        self.send_acceptance(report)?;
+        self.send_reuse(report)
     }
 
     fn recv_report(&mut self, generated: Option<Vec<i32>>) -> io::Result<GenReport> {
         let mut report = self.recv_base_report(generated)?;
-        report.drafted = self.recv_u64()?;
-        report.draft_accepted = self.recv_u64()?;
-        report.reused_tokens = self.recv_u64()?;
-        report.prefix_common = self.recv_u64()?;
-        if report.reused_tokens > report.prefix_common
-            || report.prefix_common > report.prompt_tokens as u64
-        {
-            return Err(bad("worker prompt reuse out of range"));
-        }
-        if self.code()? != 0 {
-            let mut words = [0; 11];
-            for v in &mut words {
-                *v = self.recv_u64()?;
-            }
-            report.park = Some(ParkReport::of_words(words));
-        }
-        let rows = self.recv_u64()? as usize;
-        if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
-            return Err(bad("worker acceptance report out of range"));
-        }
-        report.accept_per_pos = (0..rows)
-            .map(|_| self.recv_f64())
-            .collect::<io::Result<_>>()?;
+        self.recv_acceptance(&mut report)?;
+        self.recv_reuse(&mut report)?;
         Ok(report)
     }
 }
@@ -401,7 +345,7 @@ struct Proxy {
     child: Child,
     spec: ModelSpec,
     vision_spec: Option<VisionSpec>,
-    limits: super::engine::ImageLimits,
+    limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     max_ctx: u64,
     /// The block verifier the child loaded (one lane only).
@@ -485,7 +429,7 @@ pub(crate) fn start_with_grant(
         link,
         child,
         spec: spec.clone(),
-        limits: super::engine::ImageLimits::new(cfg, vision_spec.as_ref()),
+        limits: ImageLimits::new("Muse Glimmer", cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         max_ctx: cfg.max_ctx,
@@ -793,18 +737,7 @@ impl Proxy {
         let link = &mut self.link;
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
-            link.send_u64(images.len() as u64)?;
-            for img in &images {
-                link.send_u64(img.grid_h as u64)?;
-                link.send_u64(img.grid_w as u64)?;
-                link.send_u64(img.row_len as u64)?;
-                link.send_u64(img.merge as u64)?;
-                link.send_u64(img.width as u64)?;
-                link.send_u64(img.height as u64)?;
-                link.send_u64(img.pixels.len() as u64)?;
-                let bytes: Vec<u8> = img.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
-                link.write.write_all(&bytes)?;
-            }
+            link.send_images(&images)?;
             link.tag(GENERATE)?;
             link.send_u64(prompt.len() as u64)?;
             for &t in prompt {
@@ -1044,57 +977,9 @@ fn serve(link: &mut Link) -> Reply<()> {
 }
 
 fn serve_images(link: &mut Link, engine: &mut Engine) -> Reply<()> {
-    let frame = (|| -> io::Result<Reply<Vec<PreparedImage>>> {
-        let n = link.recv_u64()? as usize;
-        let mut left = engine.limits.tokens;
-        if n > left {
-            return Err(bad("worker image count too large"));
-        }
-        let mut images = Vec::with_capacity(n);
-        for _ in 0..n {
-            let grid_h = link.recv_u64()? as usize;
-            let grid_w = link.recv_u64()? as usize;
-            let row_len = link.recv_u64()? as usize;
-            let merge = link.recv_u64()? as usize;
-            let width = link.recv_u64()? as usize;
-            let height = link.recv_u64()? as usize;
-            let npx = link.recv_u64()? as usize;
-            let mut image = PreparedImage {
-                src_width: width,
-                src_height: height,
-                width,
-                height,
-                grid_h,
-                grid_w,
-                row_len,
-                merge,
-                pixels: Vec::new(),
-            };
-            if npx
-                != engine
-                    .limits
-                    .size(engine.vision_spec(), &image, &mut left)?
-            {
-                return Err(bad("inconsistent worker image data"));
-            }
-            let mut bytes = vec![0u8; npx * 2];
-            link.read.read_exact(&mut bytes)?;
-            image.pixels = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes)
-                .collect();
-            images.push(image);
-        }
-        Ok(Ok(images))
-    })();
-    let images = match frame {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(format!("Muse Glimmer Direct worker images: {e}")),
-    };
+    let limits = engine.limits;
+    let images = link.recv_images(&limits, engine.vision_spec());
+    let images = images.map_err(|e| format!("Muse Glimmer Direct worker images: {e}"))?;
     engine.set_request_images(images)
 }
 

@@ -6,7 +6,11 @@ use crate::{
         direct_owner, mem_report::MemReport, EngineConfig, FeedHead, GenEngine, GenParams,
         GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
     },
+    engine::insight::direct::link as taps,
+    engine::qwen3::prefix_cache::PrefixStats,
+    nic::insight::{InsightTap, Item},
     model_spec::ModelSpec,
+    vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
     fs::File,
@@ -27,19 +31,31 @@ use std::{
 pub(crate) type Reply<T> = Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
-// The batch worker link carries prompts, sampler settings, stop ids and
-// forced tokens only. Speculation and host callbacks never reach the worker,
-// so refuse them before a header is sent or a lane is occupied.
-// TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 and
-// has no steering, ghost draft or insight callback the worker would drop.
-pub(crate) fn untransmitted(p: &GenParams) -> Option<&'static str> {
-    if p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some() {
+// The batch worker link carries prompts, sampler settings, stop ids, draft
+// widths and forced tokens, and the readouts of a `tapped` one-lane request.
+// A load that does not draft (`drafts`) and other host callbacks refuse the
+// request before a header is sent or a lane is occupied.
+// TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 unless
+// the load drafts, and has no steering, ghost draft or insight callback the
+// worker would drop.
+pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool) -> Option<&'static str> {
+    if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some()) {
         Some("speculative decoding (only K=0)")
-    } else if p.steer.is_some() || p.ghost.is_some() || p.insight.is_some() {
+    } else if p.steer.is_some() || p.ghost.is_some() || (p.insight.is_some() && !tapped) {
         Some("steering, ghost drafts or insight taps")
     } else {
         None
     }
+}
+
+/// The draft widths a request runs on a load that has `loaded`: all of them, the one it pins, or
+/// none. A pinned width the load does not have is refused.
+// TODO(rusty-bends-overhaul): every returned width is a loaded one.
+pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
+    if loaded.is_empty() || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
+        return Ok(Vec::new());
+    }
+    super::option_support::pinned_widths(loaded, p)
 }
 
 /// Why a batched lane refuses a request before it takes a lane: images, an empty prompt, a
@@ -52,7 +68,7 @@ pub(crate) fn lane_refusal(
     max_ctx: u64,
     params: &GenParams,
 ) -> Option<String> {
-    if let Some(what) = untransmitted(params) {
+    if let Some(what) = untransmitted(params, false, false) {
         Some(format!("batched {short} Direct does not support {what}"))
     } else if has_images || prompt_len == 0 || prompt_len as u64 >= max_ctx {
         Some(format!("invalid prompt or vision request for batched {short} Direct"))
@@ -112,6 +128,20 @@ pub(crate) trait BatchLaneServer: Sized {
         parent: Option<u32>,
     ) -> Reply<Self>;
     fn hbm_bytes(&self) -> [u64; 5];
+    /// Prompt reuse as of the last finished request (`None`: this load keeps no position).
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        None
+    }
+    /// The image input of this load (`None`: it takes none).
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        None
+    }
+    /// The images of the request that `lane` admits next, in prompt order, inside the load's limits.
+    fn set_images(&mut self, _lane: usize, _images: Vec<PreparedImage>) {}
+    /// What the encoder did for the last finished request, if it had images.
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        None
+    }
     fn clear_all(&mut self);
     fn step_lanes(
         &mut self,
@@ -123,12 +153,21 @@ pub(crate) trait BatchLaneServer: Sized {
 }
 
 use super::direct_batch_pick::{Control, HostRows, ROW};
+use super::direct_image::ImageLimits;
 use super::direct_wire::{bad, Link};
+use super::qwen3::spec::readout::SpecInfo;
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
 /// Behind each engine step of a one-request generation that did not end it. The parent answers
 /// with [`GO`] or [`STOP`].
 const STEPPED: u8 = 16;
+/// One completed observatory record of the worker.
+const OBSERVATION: u8 = 17;
+/// A readout of a one-lane request: its step, the reply tokens it covers (first and count), then
+/// the frame behind the tag of its kind.
+const READOUT: u8 = 18;
+const RADAR: u8 = 19;
+const PROBES: u8 = 20;
 const GO: u8 = 0;
 const STOP: u8 = 1;
 /// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
@@ -143,10 +182,40 @@ struct Proxy {
     max_ctx: u64,
     lanes: usize,
     ledger: [u64; 5],
+    prefix: Option<PrefixStats>,
+    /// Whether the worker bound the shared taps.
+    tapped: bool,
+    /// The drafter it loaded.
+    drafter: Option<SpecInfo>,
+    images: Images,
     teardown: Teardown,
     broken: bool,
 }
 
+/// The parent's side of image input.
+struct Images {
+    spec: Option<VisionSpec>,
+    limits: ImageLimits,
+    /// The images of the next request, and what the encoder did for the last one's.
+    next: Vec<PreparedImage>,
+    report: Option<VisionReport>,
+}
+
+/// What a family's worker does beyond text requests.
+#[derive(Default)]
+pub(crate) struct Features<'a> {
+    /// The staged NIC profile the worker opens through.
+    pub staged: Option<&'a Path>,
+    /// The step taps it runs.
+    pub taps: Option<taps::Ask>,
+    /// The image input it takes.
+    pub vision: Option<VisionSpec>,
+    /// What it runs with the drafter of `cfg.spec`: a request may pin one of its widths, or ask
+    /// for none.
+    pub drafter: Option<SpecInfo>,
+}
+
+/// Starts a worker whose family binds no taps and takes no images.
 pub(crate) fn start_with_grant<F>(
     profile: WorkerProfile,
     cfg: &EngineConfig,
@@ -158,11 +227,41 @@ pub(crate) fn start_with_grant<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
+    crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
+    start_featured(profile, cfg, h6, Features { staged, ..Default::default() }, grant, plan_fn)
+}
+
+/// Starts a worker with `features`.
+pub(crate) fn start_featured<F>(
+    profile: WorkerProfile,
+    cfg: &EngineConfig,
+    h6: &Path,
+    features: Features<'_>,
+    grant: direct_owner::Grant<'_>,
+    plan_fn: F,
+) -> Reply<Box<dyn GenEngine>>
+where
+    F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
+{
+    let Features { staged, taps: ask, vision, drafter } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
-    crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
     let lanes = cfg.lanes.max(1);
+    if lanes > 1 && ask.is_some() {
+        return Err(format!("{} runs its taps on one lane", profile.long_name));
+    }
+    if lanes > 1 && vision.is_some() {
+        return Err(format!("{} takes images on one lane", profile.long_name));
+    }
+    if lanes > 1 && drafter.is_some() {
+        return Err(format!("{} drafts on one lane", profile.long_name));
+    }
+    let checkpoint = drafter.as_ref().map(|d| {
+        let dir = cfg.spec.as_ref().and_then(super::qwen3::spec::SpecConfig::draft_model);
+        dir.map(|dir| (dir, d.draft_k.clone())).ok_or_else(|| format!("{} drafts with a drafter checkpoint", profile.long_name))
+    });
+    let checkpoint = checkpoint.transpose()?;
     if lanes > 64 {
         return Err("batch control mask supports at most 64 lanes".into());
     }
@@ -203,6 +302,10 @@ where
         max_ctx: cfg.max_ctx,
         lanes: lanes as usize,
         ledger: [0; 5],
+        prefix: None,
+        tapped: ask.is_some(),
+        drafter,
+        images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
         teardown,
         broken: false,
     };
@@ -213,6 +316,17 @@ where
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
         proxy.link.send_u64(lanes)?;
+        // The kept and the parked prompt positions the plan holds: a family that keeps none
+        // plans none and ignores them.
+        proxy.link.send_u64(cfg.prefix_slots)?;
+        let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
+        proxy.link.send_u64(park)?;
+        proxy.link.send_u64(park_rows)?;
+        let images = proxy.images.spec.is_some();
+        proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
+        proxy.link.send_u64(cfg.vision_max_tokens)?;
+        ask.unwrap_or_default().write(&mut proxy.link.write)?;
+        proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (*dir, ks.as_slice())))?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
         }
@@ -225,6 +339,7 @@ where
                 if proxy.link.recv_u64()? != profile.version {
                     return Ok(Err(format!("incompatible {} worker", profile.long_name)));
                 }
+                proxy.prefix = proxy.link.recv_prefix()?;
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -307,11 +422,29 @@ impl GenEngine for Proxy {
     fn lanes(&self) -> usize {
         self.lanes
     }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix
+    }
     fn is_poisoned(&self) -> bool {
         self.broken
     }
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
+    }
+    fn spec_info(&self) -> Option<SpecInfo> {
+        self.drafter.clone()
+    }
+    fn vision_spec(&self) -> Option<&VisionSpec> {
+        self.images.spec.as_ref()
+    }
+    fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Reply<()> {
+        self.images.next.clear();
+        self.images.limits.validate(self.images.spec.as_ref(), &images)?;
+        self.images.next = images;
+        Ok(())
+    }
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.images.report.clone()
     }
 
     fn generate_cancellable(
@@ -321,12 +454,17 @@ impl GenEngine for Proxy {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
+        // (a refused request takes its images with it)
+        let images = std::mem::take(&mut self.images.next);
+        self.images.report = None;
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
-        if let Some(what) = untransmitted(p) {
+        if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some()) {
             return Err(format!("{} does not support {what}", self.profile.long_name));
         }
+        // A width the load does not have is refused here: the worker takes only what it can run.
+        request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?;
         let mut control = Control::new(p, prompt.len());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
@@ -334,16 +472,21 @@ impl GenEngine for Proxy {
             } else {
                 GENERATE
             })?;
-            self.link.send_u64(prompt.len() as u64)?;
-            for &t in prompt {
-                self.link.send_i32(t)?;
-            }
-            self.link.send_params(p)?;
+            send_request(&mut self.link, prompt, p, &images)?;
             self.link.flush()?;
             let mut generated = Vec::new();
             let mut stopped = false;
+            let mut readouts = Readouts::default();
+            // Rows picked of a step whose tokens are still to come: a drafting step has several.
+            // TODO(rusty-bends-overhaul): row i of a step is picked at output index generated + i.
+            let mut picked = 0;
             loop {
                 match self.link.code()? {
+                    OBSERVATION => taps::read_observation(&mut self.link.read)?,
+                    READOUT => {
+                        let tap = p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?;
+                        tap.push(readouts.read(&mut self.link, tap.base(), generated.len())?);
+                    }
                     STEPPED => {
                         stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
                         self.link.tag(if stopped { STOP } else { GO })?;
@@ -360,19 +503,25 @@ impl GenEngine for Proxy {
                                 &mut self.link,
                                 p,
                                 self.spec.vocab,
-                                (prompt.len() + generated.len()) as u64,
+                                (prompt.len() + generated.len() + picked) as u64,
                                 self.profile.predicted_position,
                             )?;
+                        picked += 1;
                     }
                     TOKEN => {
                         let id = self.link.recv_i32()?;
                         generated.push(id);
+                        picked = picked.saturating_sub(1);
                         if !stopped {
                             on_token(id);
                         }
                     }
                     DONE => {
-                        let report = self.link.recv_base_report(Some(generated))?;
+                        let mut report = self.link.recv_base_report(Some(generated))?;
+                        self.link.recv_acceptance(&mut report)?;
+                        self.link.recv_reuse(&mut report)?;
+                        self.prefix = self.link.recv_prefix()?;
+                        self.images.report = self.link.recv_vision_report()?;
                         return Ok(Ok(report));
                     }
                     ERROR => return Ok(Err(self.link.recv_text()?)),
@@ -397,10 +546,12 @@ impl GenEngine for Proxy {
             }
             Ok(Err(e)) => {
                 self.broken = true;
+                unread(p);
                 Err(e)
             }
             Err(e) => {
                 self.broken = true;
+                unread(p);
                 Err(format!("{} worker link: {e}", self.profile.long_name))
             }
         }
@@ -535,11 +686,7 @@ impl GenEngine for Proxy {
                     for &idx in &admit_indices {
                         let job = active[idx].as_ref().unwrap();
                         self.link.send_u64(idx as u64)?;
-                        self.link.send_u64(job.prompt.len() as u64)?;
-                        for &t in &job.prompt {
-                            self.link.send_i32(t)?;
-                        }
-                        self.link.send_params(&job.params)?;
+                        send_request(&mut self.link, &job.prompt, &job.params, &[])?;
                     }
                     self.link.send_u64(cancels.len() as u64)?;
                     for &idx in &cancels {
@@ -595,10 +742,13 @@ impl GenEngine for Proxy {
                         let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
                         for _ in 0..n_dones {
                             let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                            let report = self
+                            let mut report = self
                                 .link
                                 .recv_base_report(None)
                                 .map_err(|e| e.to_string())?;
+                            self.link.recv_acceptance(&mut report).map_err(|e| e.to_string())?;
+                            self.link.recv_reuse(&mut report).map_err(|e| e.to_string())?;
+                            self.prefix = self.link.recv_prefix().map_err(|e| e.to_string())?;
                             if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
                                 mask &= !(1u64 << idx);
                                 let error = controls[idx].take().and_then(|c| c.error);
@@ -607,7 +757,7 @@ impl GenEngine for Proxy {
                                 (job.out)(LaneOut::Done(Box::new(LaneDone {
                                     report: error.map_or(Ok(report), Err),
                                     vision: None,
-                                    prefix: None,
+                                    prefix: self.prefix,
                                     host_tier: None,
                                 })));
                             }
@@ -636,6 +786,105 @@ impl GenEngine for Proxy {
         }
         res
     }
+}
+
+/// Tells the request's tap that its worker stopped.
+fn unread(p: &GenParams) {
+    if let Some(tap) = &p.insight {
+        tap.no_readout("the Direct worker did not finish the request");
+    }
+}
+
+/// The parent's side of a request's readouts.
+#[derive(Default)]
+struct Readouts {
+    /// The first step a radar and a probe frame may still belong to, and its first reply token.
+    next: [(u64, u64); 2],
+}
+
+impl Readouts {
+    // TODO(rusty-bends-overhaul): a readout covers reply tokens the parent has, and each step has at
+    // most one of each kind, in order, behind the tokens of the one before.
+    fn read(&mut self, link: &mut Link, base: u64, generated: usize) -> io::Result<Item> {
+        let (step, offset, rows) = (link.recv_u64()?, link.recv_u64()?, link.recv_u64()?);
+        let (kind, next) = match link.code()? {
+            RADAR => (taps::Kind::Radar, &mut self.next[0]),
+            PROBES => (taps::Kind::Probes, &mut self.next[1]),
+            _ => return Err(bad("unknown worker readout")),
+        };
+        let end = offset.checked_add(rows).filter(|&end| rows > 0 && end <= generated as u64);
+        let Some(end) = end.filter(|_| step >= next.0 && offset >= next.1) else {
+            return Err(bad("worker readout outside the reply"));
+        };
+        *next = (step + 1, end);
+        taps::read_frame(&mut link.read, kind, taps::Expect { base, step, offset, rows: rows as usize, grouped: true })
+    }
+}
+
+/// The worker's side: what its taps have published by now.
+fn send_readouts(link: &mut Link, tap: Option<&InsightTap>) -> io::Result<()> {
+    taps::write_observations(&mut link.write, OBSERVATION)?;
+    for item in tap.map(InsightTap::drain).unwrap_or_default() {
+        let (step, from, rows) = taps::extent_of(&item).ok_or_else(|| bad("unexpected Direct steering"))?;
+        let offset = from.checked_sub(tap.map_or(0, InsightTap::base)).ok_or_else(|| bad("a readout before its reply"))?;
+        link.tag(READOUT)?;
+        for n in [step, offset, rows] {
+            link.send_u64(n)?;
+        }
+        taps::write_items(&mut link.write, [item], true, |kind| match kind {
+            taps::Kind::Radar => RADAR,
+            taps::Kind::Probes => PROBES,
+        })?;
+    }
+    Ok(())
+}
+
+/// A request as the worker reads it: the prompt, the sampler settings, whether it may start from
+/// a kept position, whether it wants readouts (behind how many reply tokens), and its images.
+fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[PreparedImage]) -> io::Result<()> {
+    link.send_u64(prompt.len() as u64)?;
+    for &t in prompt {
+        link.send_i32(t)?;
+    }
+    link.send_params(p)?;
+    link.tag(u8::from(p.non_speculative))?;
+    link.send_width(p.spec_k)?;
+    link.send_width(p.force_draft_k)?;
+    link.tag(u8::from(p.cache_prompt))?;
+    link.tag(u8::from(p.insight.is_some()))?;
+    link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
+    link.send_images(images)
+}
+
+fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -> io::Result<BatchLaneAdmit> {
+    let n = link.recv_u64()? as usize;
+    let prompt = (0..n).map(|_| link.recv_i32()).collect::<io::Result<_>>()?;
+    let mut params = link.recv_params()?;
+    let flag = |link: &mut Link| match link.code()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(bad("invalid worker flag")),
+    };
+    params.non_speculative = flag(link)?;
+    params.spec_k = link.recv_width()?;
+    params.force_draft_k = link.recv_width()?;
+    params.cache_prompt = flag(link)?;
+    let wants = flag(link)?;
+    let base = link.recv_u64()?;
+    if wants {
+        let tap = InsightTap::new();
+        tap.set_base(base);
+        params.insight = Some(tap);
+    }
+    match srv.image_input() {
+        Some((spec, limits)) => {
+            let images = link.recv_images(&limits, Some(spec))?;
+            srv.set_images(lane, images);
+        }
+        None if link.recv_u64()? == 0 => {}
+        None => return Err(bad("a text load received images")),
+    }
+    Ok(BatchLaneAdmit { lane, prompt, params })
 }
 
 pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<()> {
@@ -668,9 +917,25 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         if !(1..=64).contains(&lanes) {
             return Err(bad("invalid batch lane count"));
         }
+        let prefix_slots = link.recv_u64()?;
+        let park = (link.recv_u64()?, link.recv_u64()?);
+        let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
+        let ask = taps::Ask::read(&mut link.read)?;
+        let drafter = link.recv_drafter()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        // This process runs the features its parent selected and no other.
+        cfg.probes_file = ask.probes.clone();
+        if ask != taps::Ask::default() {
+            ask.configure();
+        }
+        // The family reads the kind of drafter off its checkpoint.
+        cfg.spec = drafter.map(|(draft_model, draft_k)| super::qwen3::spec::SpecConfig { method: super::qwen3::spec::SpecMethod::Assistant { draft_model }, draft_k });
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
+        cfg.prefix_slots = prefix_slots;
+        (cfg.vision_max_patches, cfg.vision_max_tokens) = (patches, tokens);
+        // What the parent planned and admitted: nothing else is parked here.
+        cfg.park_told = Some(park);
         if profile.dense_conversion {
             direct_owner::recv_weight_files(link, &mut cfg)?;
         }
@@ -715,6 +980,7 @@ fn serve_on_link<S: BatchLaneServer>(
             link.send_u64(n)?;
         }
         link.send_u64(profile.version)?;
+        link.send_prefix(srv.prefix_stats())?;
         link.flush()
     })();
     if let Err(e) = ready {
@@ -783,17 +1049,7 @@ fn serve_session<S: BatchLaneServer>(
                 let mut admits = Vec::with_capacity(n_admits);
                 for _ in 0..n_admits {
                     let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let plen = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let mut prompt = Vec::with_capacity(plen);
-                    for _ in 0..plen {
-                        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-                    }
-                    let params = link.recv_params().map_err(|e| e.to_string())?;
-                    admits.push(BatchLaneAdmit {
-                        lane,
-                        prompt,
-                        params,
-                    });
+                    admits.push(recv_request(link, lane, srv).map_err(|e| e.to_string())?);
                 }
                 let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
                 let mut cancels = Vec::with_capacity(n_cancels);
@@ -819,6 +1075,9 @@ fn serve_session<S: BatchLaneServer>(
                     for (lane, report) in &step.dones {
                         link.send_u64(*lane as u64)?;
                         link.send_base_report(report, true)?;
+                        link.send_acceptance(report)?;
+                        link.send_reuse(report)?;
+                        link.send_prefix(srv.prefix_stats())?;
                     }
                     link.flush()
                 })();
@@ -856,18 +1115,10 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
 }
 
 fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
-    let n = link.recv_u64().map_err(|e| e.to_string())? as usize;
-    let mut prompt = Vec::with_capacity(n);
-    for _ in 0..n {
-        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-    }
-    let params = link.recv_params().map_err(|e| e.to_string())?;
+    let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
+    let tap = first.params.insight.clone();
     srv.clear_all();
-    let mut admits = vec![BatchLaneAdmit {
-        lane: 0,
-        prompt,
-        params,
-    }];
+    let mut admits = vec![first];
     let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
     loop {
         stop |= answers(link, &mut owed, ahead)?;
@@ -884,9 +1135,14 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
                 .and_then(|_| link.send_i32(tok))
                 .map_err(|e| e.to_string())?;
         }
+        send_readouts(link, tap.as_ref()).map_err(|e| format!("Direct worker readouts: {e}"))?;
         if let Some((_, report)) = step.dones.into_iter().next() {
             link.tag(DONE)
                 .and_then(|_| link.send_base_report(&report, false))
+                .and_then(|_| link.send_acceptance(&report))
+                .and_then(|_| link.send_reuse(&report))
+                .and_then(|_| link.send_prefix(srv.prefix_stats()))
+                .and_then(|_| link.send_vision_report(srv.vision_report().as_ref()))
                 .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
             return answers(link, &mut owed, 0).map(drop);
@@ -903,17 +1159,24 @@ mod tests {
     #[test]
     fn batch_requests_refuse_what_the_link_cannot_carry() {
         let plain = || GenParams { max_new: 1, ..Default::default() };
-        assert_eq!(untransmitted(&plain()), None);
-        assert_eq!(untransmitted(&GenParams { spec_k: Some(0), ..plain() }), None);
+        assert_eq!(untransmitted(&plain(), true, false), None);
+        assert_eq!(untransmitted(&GenParams { spec_k: Some(0), ..plain() }, false, false), None);
+        // A drafting load takes a pinned width, and nothing else more.
+        let pinned = GenParams { spec_k: Some(3), ..plain() };
+        assert_eq!(untransmitted(&pinned, false, true), None);
+        assert!(untransmitted(&GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() }, false, true).is_some());
         for p in [
             GenParams { spec_k: Some(1), ..plain() },
             GenParams { force_draft_k: Some(0), ..plain() },
             GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() },
             GenParams { ghost: Some(crate::ghost::GhostTap::new(|_| {})), ..plain() },
-            GenParams { insight: Some(crate::nic::insight::InsightTap::new()), ..plain() },
         ] {
-            assert!(untransmitted(&p).is_some());
+            assert!(untransmitted(&p, true, false).is_some());
         }
+        // Readouts only from a worker that bound the taps.
+        let read = GenParams { insight: Some(InsightTap::new()), ..plain() };
+        assert!(untransmitted(&read, false, false).is_some());
+        assert_eq!(untransmitted(&read, true, false), None);
     }
 
     #[test]
@@ -1046,6 +1309,10 @@ mod tests {
             self.ledger
         }
 
+        fn prefix_stats(&self) -> Option<PrefixStats> {
+            Some(PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+        }
+
         fn clear_all(&mut self) {
             self.clears += 1;
         }
@@ -1068,6 +1335,9 @@ mod tests {
                 tokens.push((admit.lane, tok));
                 let mut r = GenReport::default();
                 r.prompt_tokens = admit.prompt.len();
+                // A stand-in for a reused prefix: all but the last token, when it may.
+                r.prefix_common = r.prompt_tokens as u64;
+                r.reused_tokens = if admit.params.cache_prompt { r.prefix_common - 1 } else { 0 };
                 r.generated_tokens = vec![tok];
                 r.stopped_by_eos = true;
                 r.method = "fake-batch".into();
@@ -1121,6 +1391,13 @@ mod tests {
             } else {
                 *n as i32
             };
+            if let Some(tap) = &p.insight {
+                // A step's readout is published beside the next one.
+                if let Some(step) = (out.len() as u64).checked_sub(1) {
+                    let at = tap.base() + step;
+                    tap.push(Item::Probes(crate::nic::insight::ProbeFrame { step, base: tap.base(), gen_from: at, values: vec![vec![at as f32]], core_us: 1.0 }));
+                }
+            }
             out.push(tok);
             let dones = if out.len() as u64 >= p.max_new { vec![(0, end(self.lane.take().unwrap().2, false))] } else { vec![] };
             Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
@@ -1153,6 +1430,7 @@ mod tests {
         for _ in 0..6 {
             link.recv_u64().unwrap();
         }
+        assert!(link.recv_prefix().unwrap().is_none());
         let mut spec = crate::engine::gemma4::tests::b12();
         spec.vocab = 4;
         let mut proxy = Proxy {
@@ -1164,6 +1442,10 @@ mod tests {
             max_ctx: 4096,
             lanes: 1,
             ledger: [0; 5],
+            prefix: None,
+            tapped: true,
+            drafter: None,
+            images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
             teardown: Teardown::default(),
             broken: false,
         };
@@ -1179,6 +1461,17 @@ mod tests {
         assert_eq!(got, vec![4, 5, 6, 7]);
         let r = proxy.generate_cancellable(&[1, 2], &penal(3), None, &mut |_| {}).unwrap();
         assert_eq!((r.generated_tokens, r.stopped_by_cancel), (vec![1, 1, 1], false));
+        // A request's readouts arrive in its own tap, numbered behind its earlier tokens.
+        let tap = InsightTap::new();
+        tap.set_base(10);
+        let read = GenParams { insight: Some(tap.clone()), ..plain(4) };
+        let r = proxy.generate_cancellable(&[1, 2], &read, None, &mut |_| {}).unwrap();
+        assert_eq!(r.generated_tokens, vec![4, 5, 6, 7]);
+        let got: Vec<_> = tap.drain().into_iter().map(|i| match i {
+            Item::Probes(p) => (p.step, p.gen_from, p.values[0][0]),
+            _ => panic!("probes"),
+        }).collect();
+        assert_eq!(got, vec![(0, 10, 10.0), (1, 11, 11.0), (2, 12, 12.0)]);
         // Cancelled before the prompt is read, and after a few tokens; both ways of picking.
         for p in [plain(1_000_000), penal(1_000_000)] {
             let stop = AtomicBool::new(true);
@@ -1236,19 +1529,23 @@ mod tests {
         }
         assert_eq!(got_ledger, ledger);
         assert_eq!(client.recv_u64()?, PROFILE.version);
+        let reuse = PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
 
         // Single-shot GENERATE round trip.
         client.tag(GENERATE)?;
-        client.send_u64(2)?;
-        client.send_i32(4)?;
-        client.send_i32(9)?;
-        client.send_params(&GenParams::default())?;
+        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() }, &[])?;
         client.flush()?;
         assert_eq!(client.code()?, TOKEN);
         let tok = client.recv_i32()?;
         assert_eq!(tok, 10);
         assert_eq!(client.code()?, DONE);
-        let report = client.recv_base_report(Some(vec![tok]))?;
+        let mut report = client.recv_base_report(Some(vec![tok]))?;
+        client.recv_acceptance(&mut report)?;
+        client.recv_reuse(&mut report)?;
+        assert_eq!((report.reused_tokens, report.prefix_common), (1, 2));
+        assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
+        assert!(client.recv_vision_report()?.is_none());
         assert_eq!(report.prompt_tokens, 2);
         assert_eq!(report.method, "fake-batch");
 
@@ -1257,9 +1554,7 @@ mod tests {
         client.tag(LANE_STEP)?;
         client.send_u64(1)?;
         client.send_u64(1)?;
-        client.send_u64(1)?;
-        client.send_i32(41)?;
-        client.send_params(&GenParams::default())?;
+        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() }, &[])?;
         client.send_u64(1)?;
         client.send_u64(0)?;
         client.flush()?;
@@ -1269,10 +1564,17 @@ mod tests {
         assert_eq!(client.recv_i32()?, 42);
         assert_eq!(client.recv_u64()?, 2);
         assert_eq!(client.recv_u64()?, 0);
-        let cancelled = client.recv_base_report(None)?;
+        let mut cancelled = client.recv_base_report(None)?;
+        client.recv_acceptance(&mut cancelled)?;
+        client.recv_reuse(&mut cancelled)?;
+        client.recv_prefix()?;
         assert!(cancelled.stopped_by_cancel);
         assert_eq!(client.recv_u64()?, 1);
-        let completed = client.recv_base_report(None)?;
+        let mut completed = client.recv_base_report(None)?;
+        client.recv_acceptance(&mut completed)?;
+        client.recv_reuse(&mut completed)?;
+        client.recv_prefix()?;
+        assert_eq!(completed.reused_tokens, 0);
         assert_eq!(completed.generated_tokens, vec![42]);
 
         client.tag(LANE_SESSION_END)?;

@@ -1,5 +1,6 @@
 //! Shared transport for Direct workers. Model extensions follow the common
 //! frame and are decoded by the owner that negotiated them.
+use super::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use super::{direct_owner, GenParams, GenReport};
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
@@ -209,6 +210,106 @@ impl Link {
         report.tokens_per_launch = self.recv_f64()?;
         report.method = self.recv_text()?;
         Ok(report)
+    }
+}
+
+/// Longest per-position acceptance list a report may carry.
+const MAX_ACCEPT_ROWS: usize = 64;
+
+/// Drafting: the width a request pins, and what became of its drafts.
+impl Link {
+    pub(super) fn send_width(&mut self, k: Option<u64>) -> io::Result<()> {
+        self.send_u64(k.unwrap_or(u64::MAX))
+    }
+
+    pub(super) fn recv_width(&mut self) -> io::Result<Option<u64>> {
+        Ok(Some(self.recv_u64()?).filter(|&k| k != u64::MAX))
+    }
+
+    /// The drafter checkpoint of a load and its draft widths (`None`: it does not draft).
+    pub(super) fn send_drafter(&mut self, drafter: Option<(&Path, &[u64])>) -> io::Result<()> {
+        let Some((dir, widths)) = drafter else { return self.send_u64(0) };
+        self.send_u64(widths.len() as u64)?;
+        widths.iter().try_for_each(|&k| self.send_u64(k))?;
+        self.send_path(dir)
+    }
+
+    pub(super) fn recv_drafter(&mut self) -> io::Result<Option<(PathBuf, Vec<u64>)>> {
+        let n = self.recv_u64()? as usize;
+        if n > MAX_ACCEPT_ROWS {
+            return Err(bad("too many draft widths"));
+        }
+        let widths = (0..n).map(|_| self.recv_u64()).collect::<io::Result<Vec<_>>>()?;
+        Ok(if n == 0 { None } else { Some((PathBuf::from(self.recv_text()?), widths)) })
+    }
+
+    pub(super) fn send_acceptance(&mut self, report: &GenReport) -> io::Result<()> {
+        self.send_u64(report.drafted)?;
+        self.send_u64(report.draft_accepted)?;
+        let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
+        self.send_u64(rows as u64)?;
+        report.accept_per_pos[..rows].iter().try_for_each(|&rate| self.send_f64(rate))
+    }
+
+    // TODO(rusty-bends-overhaul): a report never accepts more drafts than were made.
+    pub(super) fn recv_acceptance(&mut self, report: &mut GenReport) -> io::Result<()> {
+        report.drafted = self.recv_u64()?;
+        report.draft_accepted = self.recv_u64()?;
+        let rows = self.recv_u64()? as usize;
+        if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
+            return Err(bad("worker acceptance report out of range"));
+        }
+        report.accept_per_pos = (0..rows).map(|_| self.recv_f64()).collect::<io::Result<_>>()?;
+        Ok(())
+    }
+}
+
+/// Prompt reuse: what a finished request took over, and the counters of the table behind it.
+impl Link {
+    pub(super) fn send_reuse(&mut self, report: &GenReport) -> io::Result<()> {
+        self.send_u64(report.reused_tokens)?;
+        self.send_u64(report.prefix_common)?;
+        self.tag(u8::from(report.park.is_some()))?;
+        for v in report.park.iter().flat_map(ParkReport::words) {
+            self.send_u64(v)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recv_reuse(&mut self, report: &mut GenReport) -> io::Result<()> {
+        report.reused_tokens = self.recv_u64()?;
+        report.prefix_common = self.recv_u64()?;
+        if report.reused_tokens > report.prefix_common || report.prefix_common > report.prompt_tokens as u64 {
+            return Err(bad("worker prompt reuse out of range"));
+        }
+        if self.code()? != 0 {
+            let mut words = [0; 11];
+            for v in &mut words {
+                *v = self.recv_u64()?;
+            }
+            report.park = Some(ParkReport::of_words(words));
+        }
+        Ok(())
+    }
+
+    /// The prompt reuse counters, behind the readiness and every finished request.
+    pub(super) fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
+        self.tag(u8::from(stats.is_some()))?;
+        for v in stats.iter().flat_map(PrefixStats::words) {
+            self.send_u64(v)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
+        if self.code()? == 0 {
+            return Ok(None);
+        }
+        let mut words = [0; 10];
+        for v in &mut words {
+            *v = self.recv_u64()?;
+        }
+        Ok(Some(PrefixStats::of_words(words)))
     }
 }
 

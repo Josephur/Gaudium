@@ -43,7 +43,7 @@ pub mod graphs;
 pub mod run;
 #[cfg(test)]
 #[path = "gemma4_vision_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// The family's image text: the template writes the pad, the processor puts the begin and end
 /// tokens around it (read from `tokenizer_config.json` when there is one).
@@ -281,18 +281,6 @@ impl G4vDims {
     /// (`g4v_row_values`).
     pub fn row_len(&self) -> u64 {
         self.row_len
-    }
-}
-
-/// Values of one prepared input row of a checkpoint's processor. For Gemma 4 the verified
-/// `g4v_row_values`, which never overflows for a spec `VisionSpec::validate` took (0 marks one it
-/// did not take).
-pub fn row_len(vs: &VisionSpec) -> usize {
-    match vs.processor {
-        ImageProcessor::Gemma4 { merged } => {
-            g4v_row_values(merged, vs.patch, vs.merge).map_or(0, |v| v as usize)
-        }
-        _ => vs.patch_row() as usize,
     }
 }
 
@@ -553,7 +541,7 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
             }
         }
     }
-    let row_len = row_len(vs);
+    let row_len = vs.row_len();
     debug_assert!(row_len > 0 && pixels.len().is_multiple_of(row_len));
     Ok(PreparedImage {
         src_width: img.width,
