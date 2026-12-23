@@ -213,6 +213,40 @@ impl Link {
     }
 }
 
+/// Longest per-position acceptance list a report may carry.
+const MAX_ACCEPT_ROWS: usize = 64;
+
+/// Drafting: the width a request pins, and what became of its drafts.
+impl Link {
+    pub(super) fn send_width(&mut self, k: Option<u64>) -> io::Result<()> {
+        self.send_u64(k.unwrap_or(u64::MAX))
+    }
+
+    pub(super) fn recv_width(&mut self) -> io::Result<Option<u64>> {
+        Ok(Some(self.recv_u64()?).filter(|&k| k != u64::MAX))
+    }
+
+    pub(super) fn send_acceptance(&mut self, report: &GenReport) -> io::Result<()> {
+        self.send_u64(report.drafted)?;
+        self.send_u64(report.draft_accepted)?;
+        let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
+        self.send_u64(rows as u64)?;
+        report.accept_per_pos[..rows].iter().try_for_each(|&rate| self.send_f64(rate))
+    }
+
+    // TODO(rusty-bends-overhaul): a report never accepts more drafts than were made.
+    pub(super) fn recv_acceptance(&mut self, report: &mut GenReport) -> io::Result<()> {
+        report.drafted = self.recv_u64()?;
+        report.draft_accepted = self.recv_u64()?;
+        let rows = self.recv_u64()? as usize;
+        if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
+            return Err(bad("worker acceptance report out of range"));
+        }
+        report.accept_per_pos = (0..rows).map(|_| self.recv_f64()).collect::<io::Result<_>>()?;
+        Ok(())
+    }
+}
+
 /// Prompt reuse: what a finished request took over, and the counters of the table behind it.
 impl Link {
     pub(super) fn send_reuse(&mut self, report: &GenReport) -> io::Result<()> {

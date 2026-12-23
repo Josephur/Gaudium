@@ -439,7 +439,7 @@ fn soft_chunk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(
         && b.is_multiple_of(*nch)
         && *st > 0
         && r.is_multiple_of(*st)
-        && *mode == 0
+        && *mode <= 1
         && *coff == 0
         && pbase.is_multiple_of(c)
         && shaped(&t[0], &[c, r, b], false)
@@ -593,6 +593,29 @@ pub(crate) struct Kernels<'k> {
     table: Table<'k>,
 }
 
+/// Which positions the rows of a pass stand at and attend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sight {
+    /// Row `t` stands at `cursor + t` and attends the positions up to its own.
+    Causal,
+    /// Every row stands at the cursor and attends the positions below it: a drafter's pass.
+    Below,
+}
+
+/// The query half of a front end, for a layer that reads another layer's keys.
+pub(crate) struct Query {
+    /// q `{nh dh, t}`.
+    pub(crate) q: Tensor,
+    pub(crate) qn: Span,
+    pub(crate) rope: (Span, Span),
+    pub(crate) cursor: Span,
+    pub(crate) qb: Span,
+    pub(crate) dh: u32,
+    pub(crate) nkv: u32,
+    pub(crate) rv: u32,
+    pub(crate) positions: u32,
+}
+
 /// A front end's launch: the rows of the pass, the caches, the positions.
 pub(crate) struct Front {
     /// q `{nh dh, t}`, k and v `{nkv dh, t}` row views (v absent: the k_eq_v build).
@@ -692,30 +715,41 @@ impl<'k> Kernels<'k> {
         self.go(b, k, &t, &s, [nh + f.nkv, 1])
     }
 
-    /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots; with `ext`, row
-    /// `t` of the pass also attends the `ext[t]` positions after its own.
+    /// The query blocks of `n` rows of a layer without keys of its own.
+    pub(crate) fn query(&self, b: Bind<'_, '_>, f: &Query, n: u32, sight: Sight) -> Result<Operation> {
+        let nh = f.q.size[0] / f.dh;
+        let gq = nh / f.nkv;
+        let rope = |s| dense(s, F32, &[128 * f.rv, f.positions]);
+        let t = [f.q, dense(f.qn, F32, &[f.dh])?, rope(f.rope.0)?, rope(f.rope.1)?, dense(f.cursor, I32, &[1])?, dense(f.qb, Bf16, &[f.dh, gq * n, f.nkv])?];
+        let s = [n, 0, 1, f.nkv, gq, f.dh / 128, f.rv, u32::from(sight == Sight::Below)];
+        self.go(b, K::QPrep, &t, &s, [nh, 1])
+    }
+
+    /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots, `window` positions
+    /// back; with `ext`, row `t` of the pass also attends the `ext[t]` positions after its own.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn soft_ring(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], ext: Option<Span>, ring: u32, r: u32, g: u32, n: u32, window: u32) -> Result<Operation> {
+    pub(crate) fn soft_ring(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], ext: Option<Span>, ring: u32, r: u32, g: u32, n: u32, window: u32, sight: Sight) -> Result<Operation> {
         let mut t = vec![dense(sc, F32, &[ring, r, g])?, dense(cur, I32, &[1])?];
         if let Some(ext) = ext {
             t.push(dense(ext, I32, &[n])?);
         }
         t.extend([dense(p, Bf16, &[ring, r, g])?, dense(st, F32, &[64, 2, r, g])?]);
         let k = if ext.is_some() { K::SoftRingX } else { K::SoftRing };
-        self.go(b, k, &t, &[n, 0, window, 0], [r * g, 1])
+        // Below the cursor the window counts the positions seen, not the row's own among them.
+        let (window, below) = if sight == Sight::Below { (window + 1, 1) } else { (window, 0) };
+        self.go(b, k, &t, &[n, 0, window, below], [r * g, 1])
     }
 
-    /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`: a
-    /// row at position `p` sees the positions up to `p`.
+    /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32, nch: u32) -> Result<Operation> {
+    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32, nch: u32, sight: Sight) -> Result<Operation> {
         let t = [
             dense(sc, F32, &[c, r, g * nch])?,
             dense(cur, I32, &[1])?,
             dense(p, Bf16, &[c, r, g * nch])?,
             dense(st, F32, &[64, 2, r, g * nch])?,
         ];
-        self.go(b, K::SoftChunk, &t, &[n, nch, c, 0, 0, first], [r, g * nch])
+        self.go(b, K::SoftChunk, &t, &[n, nch, c, 0, u32::from(sight == Sight::Below), first], [r, g * nch])
     }
 
     /// The merge of `nch` chunk-major partials of `g` groups of `gq n` rows of width `dh` into

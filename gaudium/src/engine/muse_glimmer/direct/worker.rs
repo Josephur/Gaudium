@@ -121,9 +121,7 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERD");
-/// Longest per-position acceptance list a report may carry.
-const MAX_ACCEPT_ROWS: usize = 64;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERE");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -285,8 +283,8 @@ impl Link {
     fn send_controls(&mut self, p: &GenParams, pace: Option<Pace>) -> io::Result<()> {
         self.tag(u8::from(p.non_speculative))?;
         self.tag(u8::from(p.cache_prompt))?;
-        self.send_u64(p.spec_k.unwrap_or(u64::MAX))?;
-        self.send_u64(p.force_draft_k.unwrap_or(u64::MAX))?;
+        self.send_width(p.spec_k)?;
+        self.send_width(p.force_draft_k)?;
         match pace {
             Some(pace) => {
                 self.tag(1)?;
@@ -304,11 +302,10 @@ impl Link {
             1 => Ok(true),
             _ => Err(bad("invalid worker flag")),
         };
-        let pin = |v: u64| (v != u64::MAX).then_some(v);
         p.non_speculative = flag(self.code()?)?;
         p.cache_prompt = flag(self.code()?)?;
-        p.spec_k = pin(self.recv_u64()?);
-        p.force_draft_k = pin(self.recv_u64()?);
+        p.spec_k = self.recv_width()?;
+        p.force_draft_k = self.recv_width()?;
         if !flag(self.code()?)? {
             return Ok(None);
         }
@@ -327,29 +324,14 @@ impl Link {
 
     fn send_report(&mut self, report: &GenReport, include_tokens: bool) -> io::Result<()> {
         self.send_base_report(report, include_tokens)?;
-        self.send_u64(report.drafted)?;
-        self.send_u64(report.draft_accepted)?;
-        self.send_reuse(report)?;
-        let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
-        self.send_u64(rows as u64)?;
-        for &rate in &report.accept_per_pos[..rows] {
-            self.send_f64(rate)?;
-        }
-        Ok(())
+        self.send_acceptance(report)?;
+        self.send_reuse(report)
     }
 
     fn recv_report(&mut self, generated: Option<Vec<i32>>) -> io::Result<GenReport> {
         let mut report = self.recv_base_report(generated)?;
-        report.drafted = self.recv_u64()?;
-        report.draft_accepted = self.recv_u64()?;
+        self.recv_acceptance(&mut report)?;
         self.recv_reuse(&mut report)?;
-        let rows = self.recv_u64()? as usize;
-        if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
-            return Err(bad("worker acceptance report out of range"));
-        }
-        report.accept_per_pos = (0..rows)
-            .map(|_| self.recv_f64())
-            .collect::<io::Result<_>>()?;
         Ok(report)
     }
 }

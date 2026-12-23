@@ -76,8 +76,27 @@ pub(crate) struct LayerKv {
     pub(crate) v: Span,
 }
 
-/// Rows of a decode step (one lane).
+/// Rows of a plain decode step (one lane). A step that verifies `k` drafts runs `k` more.
 pub(crate) const STEP_ROWS: u32 = 1;
+/// The most rows a step verifies: their choices share one cache line.
+pub(crate) const MAX_ROWS: u32 = 32;
+
+/// What a load runs beside plain text steps.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extra {
+    /// The image embedder's sizes, on a load that takes images.
+    pub(crate) soft: Option<Soft>,
+    pub(crate) draft: Option<Draft>,
+}
+
+/// The drafter of a load: a small decoder that attends the target's keys, one token a pass.
+#[derive(Clone, Debug)]
+pub(crate) struct Draft {
+    /// Its dims; none of its layers has keys of its own.
+    pub(crate) d: G4Dims,
+    /// The most tokens a step drafts.
+    pub(crate) k: u32,
+}
 
 /// The sliding-window attention buffers of one pass: query block, scores, weights, partial
 /// output, statistics and the combined output, for `gq rows` query rows of each kv head.
@@ -192,6 +211,7 @@ pub(crate) struct Glob {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bytes {
     pub(crate) weights: u64,
+    pub(crate) draft: u64,
     pub(crate) rope: u64,
     pub(crate) kv_global: u64,
     pub(crate) kv_ring: u64,
@@ -202,53 +222,124 @@ pub(crate) struct Bytes {
 
 impl Bytes {
     pub(crate) fn total(&self) -> u64 {
-        self.weights + self.rope + self.kv_global + self.kv_ring + self.acts + self.attn + self.io
+        self.weights + self.draft + self.rope + self.kv_global + self.kv_ring + self.acts + self.attn + self.io
     }
 }
 
-/// Every device buffer of one load.
+/// A decoder: its weights, the caches its layers write and read, and the tables and
+/// global-attention buffers its passes use.
 #[derive(Clone, Debug)]
-pub(crate) struct Layout {
+pub(crate) struct Decoder {
     pub(crate) d: G4Dims,
     pub(crate) ctx: u32,
     /// Padded hidden width.
     pub(crate) hp: u32,
+    pub(crate) layers: Vec<LayerWeights>,
+    pub(crate) w_final: Span,
+    /// Keys and values of the layers that own them.
+    pub(crate) kv: Vec<Option<LayerKv>>,
+    /// The keys and values each layer attends: its own, or those of the layer it shares.
+    pub(crate) seen: Vec<LayerKv>,
+    /// RoPE `(cos, sin)` f32 `[ctx][128 rv]`: global layers, then sliding layers.
+    pub(crate) rope_g: (Span, Span),
+    pub(crate) rope_s: (Span, Span),
+    /// Global attention, sized for a tile; a step uses the leading rows of each chunk.
+    pub(crate) glob: Glob,
+}
+
+impl Decoder {
+    /// Chunks of the global caches.
+    pub(crate) fn chunks(&self) -> u32 {
+        self.ctx / CHUNK
+    }
+}
+
+/// The drafter's weights and buffers.
+#[derive(Clone, Debug)]
+pub(crate) struct Drafter {
+    pub(crate) dec: Decoder,
+    pub(crate) k: u32,
+    /// `[hid][2 target hid]` in front of its layers, `[target hid][hid]` behind them, and its
+    /// own token table, the readout.
+    pub(crate) pre: Mat,
+    pub(crate) post: Mat,
+    pub(crate) table: Mat,
+    /// Each pass's input: the token's scaled embedding, then the state the pass before it (or the
+    /// target) left, `[k + 1][2][target hp]`. The last row takes the last pass's state.
+    pub(crate) cat: Span,
+    /// One row's buffers, by layer.
+    pub(crate) acts: Vec<Acts>,
+    /// The final norm of a pass.
+    pub(crate) y: Span,
+    /// Token ids i32, a cache line each: the last chosen token, then the drafts. The line after
+    /// them holds the target's choice behind each verified row, in one array.
+    pub(crate) tok: Span,
+    /// The verified row whose state starts the next drafts (word 0).
+    pub(crate) sel: Span,
+}
+
+impl Drafter {
+    /// The line of draft `i` (0: the token the drafts follow).
+    pub(crate) fn token(&self, i: u32) -> Result<Span, String> {
+        self.tok.subspan(u64::from(i) * LINE, LINE).map_err(|e| format!("draft token {i}: {e}"))
+    }
+
+    /// The target's choices of a step of `n` rows.
+    pub(crate) fn picks(&self, n: u32) -> Result<Span, String> {
+        self.tok.subspan(u64::from(self.k + 1) * LINE, u64::from(n) * 4).map_err(|e| format!("{n} choices: {e}"))
+    }
+
+    /// The input of pass `i`: the token's half and the state's half.
+    pub(crate) fn input(&self, i: u32) -> Result<[Span; 2], String> {
+        let half = self.cat.bytes() / (2 * u64::from(self.k + 1));
+        let part = |n: u64| self.cat.subspan(n * half, half).map_err(|e| format!("draft input {i}: {e}"));
+        Ok([part(2 * u64::from(i))?, part(2 * u64::from(i) + 1)?])
+    }
+}
+
+/// Every device buffer of one load: the target decoder and what its passes run on.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub(crate) dec: Decoder,
     /// Token embeddings `[vocab][hp]`: the gather table and the tied readout.
     pub(crate) embed: Mat,
     /// `sqrt(hid)` repeated over `hp` (bf16).
     pub(crate) embed_scale: Span,
-    pub(crate) w_final: Span,
-    /// RoPE `(cos, sin)` f32 `[ctx][128 rv]`: global layers, then sliding layers.
-    pub(crate) rope_g: (Span, Span),
-    pub(crate) rope_s: (Span, Span),
     /// Per-layer input table and projection (`ple > 0`; laid out, not run yet).
     #[allow(dead_code)]
     pub(crate) ple: Option<(Span, Mat, Span)>,
-    pub(crate) layers: Vec<LayerWeights>,
-    /// Keys and values of the layers that own them.
-    pub(crate) kv: Vec<Option<LayerKv>>,
     /// Every sliding ring: the state later rows overwrite.
     pub(crate) rings: Span,
     /// The buffers of the two prompt tiles in flight, each shared by its tile's layers (one
     /// program per layer).
     pub(crate) tile: [Acts; 2],
+    /// The rows a step holds: one, or the token and the drafts it verifies.
+    pub(crate) rows: u32,
     /// The buffers of each layer in a decode step (several layers per program), on the first
     /// tile's flow.
     pub(crate) step: Vec<Acts>,
-    /// Global attention, sized for a tile; a step uses the leading rows of each chunk.
-    pub(crate) glob: Glob,
-    /// The readout's row of a tile (word 0). A readout's argmax lands in word 0 of the first
-    /// flow's ids, where a step reads its token.
+    /// The readout's row of a tile (word 0). A one-row readout's argmax lands in word 0 of the
+    /// first flow's ids, where a plain step reads its token.
     pub(crate) sel: Span,
     /// The image embedder of a load that takes images.
     pub(crate) soft: Option<Embedder>,
-    /// The readout: the final norm of the selected row (`[hp]`), logits and capped logits `[vocab]`.
+    pub(crate) draft: Option<Drafter>,
+    /// The readout: the final norm of a step's rows (`[rows][hp]`, a tile's selected row in the
+    /// first), logits and capped logits `[rows][vocab]`.
     pub(crate) fin: Span,
     pub(crate) logits: Span,
     pub(crate) capped: Span,
     pub(crate) bytes: Bytes,
     pub(crate) base: u64,
     pub(crate) end: u64,
+}
+
+impl std::ops::Deref for Layout {
+    type Target = Decoder;
+
+    fn deref(&self) -> &Decoder {
+        &self.dec
+    }
 }
 
 /// Derives the family's dims for a Direct load (row norm everywhere, rings that hold a window
@@ -336,14 +427,19 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
 }
 
 impl Layout {
-    /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]), with the image
-    /// embedder `soft` if it takes images.
-    pub(crate) fn plan(d: &G4Dims, ctx: u32, soft: Option<Soft>) -> Result<Self, String> {
-        Self::build(d, ctx, soft, PLAN_BASE, u64::MAX)
+    /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]).
+    pub(crate) fn plan(d: &G4Dims, ctx: u32, extra: &Extra) -> Result<Self, String> {
+        Self::build(d, ctx, extra, PLAN_BASE, u64::MAX)
     }
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
-    pub(crate) fn build(d: &G4Dims, ctx: u32, soft: Option<Soft>, base: u64, room: u64) -> Result<Self, String> {
+    pub(crate) fn build(d: &G4Dims, ctx: u32, extra: &Extra, base: u64, room: u64) -> Result<Self, String> {
+        let Extra { soft, draft } = extra;
+        let soft = *soft;
+        let rows = draft.as_ref().map_or(0, |x| x.k) + STEP_ROWS;
+        if rows > MAX_ROWS {
+            return Err(format!("Gemma 4 Direct verifies up to {} drafts a step, not {}", MAX_ROWS - 1, rows - 1));
+        }
         if !ctx.is_multiple_of(CHUNK) || ctx == 0 {
             return Err(format!("Gemma 4 Direct context {ctx} is not a multiple of {CHUNK}"));
         }
@@ -384,41 +480,46 @@ impl Layout {
         } else {
             None
         };
-        let mut layers = Vec::with_capacity(d.n_layers);
-        for l in 0..d.n_layers {
-            let glob = d.is_global(l);
-            let shared = d.is_shared(l);
-            let (nkv, dh) = d.heads(glob);
-            let inter = d.layer_inter(l);
-            let w_in = vec(&mut a, hid * bf, &mut w)?;
-            let w_pa = vec(&mut a, hid * bf, &mut w)?;
-            let w_post = vec(&mut a, hid * bf, &mut w)?;
-            let w_pf = vec(&mut a, hid * bf, &mut w)?;
-            let ls = vec(&mut a, hp * bf, &mut w)?;
-            let q = mat(&mut a, d.nh * dh, hid, &mut w)?;
-            let qn = vec(&mut a, dh * 4, &mut w)?;
-            let (k, kn, v) = if shared {
-                (None, None, None)
-            } else {
-                let k = mat(&mut a, nkv * dh, hid, &mut w)?;
-                let kn = vec(&mut a, dh * 4, &mut w)?;
-                let v = if glob && d.keqv { None } else { Some(mat(&mut a, nkv * dh, hid, &mut w)?) };
-                (Some(k), Some(kn), v)
-            };
-            let o = mat(&mut a, hid, d.nh * dh, &mut w)?;
-            let gate = mat(&mut a, inter, hid, &mut w)?;
-            let up = mat(&mut a, inter, hid, &mut w)?;
-            let down = mat(&mut a, hid, inter, &mut w)?;
-            let ple = if d.ple > 0 {
-                let pg = mat(&mut a, d.ple, hid, &mut w)?;
-                let pp = mat(&mut a, hid, d.ple, &mut w)?;
-                let pl = vec(&mut a, hid * bf, &mut w)?;
-                Some((pg, pp, pl))
-            } else {
-                None
-            };
-            layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, q, k, v, qn, kn, o, gate, up, down, ple });
-        }
+        let decoder = |a: &mut Bump, d: &G4Dims, w: &mut u64| -> Result<Vec<LayerWeights>, String> {
+            let (hid, hp) = (d.hid, padded_hidden(d));
+            let mut layers = Vec::with_capacity(d.n_layers);
+            for l in 0..d.n_layers {
+                let glob = d.is_global(l);
+                let shared = d.is_shared(l);
+                let (nkv, dh) = d.heads(glob);
+                let inter = d.layer_inter(l);
+                let w_in = vec(a, hid * bf, w)?;
+                let w_pa = vec(a, hid * bf, w)?;
+                let w_post = vec(a, hid * bf, w)?;
+                let w_pf = vec(a, hid * bf, w)?;
+                let ls = vec(a, hp * bf, w)?;
+                let q = mat(a, d.nh * dh, hid, w)?;
+                let qn = vec(a, dh * 4, w)?;
+                let (k, kn, v) = if shared {
+                    (None, None, None)
+                } else {
+                    let k = mat(a, nkv * dh, hid, w)?;
+                    let kn = vec(a, dh * 4, w)?;
+                    let v = if glob && d.keqv { None } else { Some(mat(a, nkv * dh, hid, w)?) };
+                    (Some(k), Some(kn), v)
+                };
+                let o = mat(a, hid, d.nh * dh, w)?;
+                let gate = mat(a, inter, hid, w)?;
+                let up = mat(a, inter, hid, w)?;
+                let down = mat(a, hid, inter, w)?;
+                let ple = if d.ple > 0 {
+                    let pg = mat(a, d.ple, hid, w)?;
+                    let pp = mat(a, hid, d.ple, w)?;
+                    let pl = vec(a, hid * bf, w)?;
+                    Some((pg, pp, pl))
+                } else {
+                    None
+                };
+                layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, q, k, v, qn, kn, o, gate, up, down, ple });
+            }
+            Ok(layers)
+        };
+        let layers = decoder(&mut a, d, &mut w)?;
         // TODO(rusty-bends-overhaul): an embedder's rows hold the largest image, and its output rows
         // are as wide as the decoder's.
         let soft_w = match soft {
@@ -430,6 +531,23 @@ impl Layout {
             Some(z) => return Err(format!("Gemma 4 Direct takes images of 1 to {TILE} soft tokens, not {}", z.budget)),
             None => None,
         };
+        // The drafter's weights: its layers read the target's keys, so the head shapes are the target's.
+        let mut dw = 0u64;
+        let drafter = draft
+            .as_ref()
+            .map(|x| -> Result<_, String> {
+                if hp != hid {
+                    return Err(format!("Gemma 4 Direct drafts at a hidden width in multiples of 128, not {hid}"));
+                }
+                let (n, w) = (x.d.hid, &mut dw);
+                let table = mat(&mut a, x.d.vocab, n, w)?;
+                let pre = mat(&mut a, n, 2 * hid, w)?;
+                let post = mat(&mut a, hid, n, w)?;
+                let w_final = vec(&mut a, n * bf, w)?;
+                Ok((x, table, pre, post, w_final, decoder(&mut a, &x.d, w)?))
+            })
+            .transpose()?;
+        bytes.draft = dw;
         bytes.weights = w;
 
         let lpos = u64::from(ctx);
@@ -461,6 +579,8 @@ impl Layout {
             bytes.kv_global += k.bytes() + v.bytes();
             kv[l] = Some(LayerKv { k, v });
         }
+        let keys = |l: Option<usize>| l.and_then(|l| kv.get(l).copied().flatten()).ok_or("Gemma 4 Direct: a layer without keys to read");
+        let seen = (0..d.n_layers).map(|l| keys(Some(d.kv_source(l)))).collect::<Result<Vec<_>, _>>()?;
 
         // Activations: shared by the layers of a tile, one set per layer in a step.
         let t = u64::from(TILE);
@@ -482,12 +602,12 @@ impl Layout {
         let mut tile = |f: Flow| acts(&mut a, d, TILE, hp, f, [f.x[0]; 2], q, &mut ab);
         let tile = [tile(flows[0])?, tile(flows[1])?];
         let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
-        let s = u64::from(STEP_ROWS);
+        let s = u64::from(rows);
         for l in 0..d.n_layers {
             let input = step.last().map_or(flows[0].x[0], |p| p.x[1]);
             let out = vec(&mut a, s * hp * bf, &mut ab)?;
             let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
-            step.push(acts(&mut a, d, STEP_ROWS, hp, flows[0], [input, out], q, &mut ab)?);
+            step.push(acts(&mut a, d, rows, hp, flows[0], [input, out], q, &mut ab)?);
         }
         let soft = soft_w
             .map(|(size, dense, proj)| -> Result<Embedder, String> {
@@ -496,6 +616,16 @@ impl Layout {
                 Ok(Embedder { size, dense, proj, x: rows(size.values, bf)?, sum: rows(size.hid, 4)?, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
             })
             .transpose()?;
+        // A draft pass runs alone, one row on the first tile's flow, with buffers by layer.
+        let mut draft_acts = Vec::new();
+        if let Some((x, ..)) = &drafter {
+            let n = padded_hidden(&x.d);
+            for _ in 0..x.d.n_layers {
+                let input = draft_acts.last().map_or(flows[0].x[0], |p: &Acts| p.x[1]);
+                let out = vec(&mut a, n * bf, &mut ab)?;
+                draft_acts.push(acts(&mut a, &x.d, STEP_ROWS, n, flows[0], [input, out], q, &mut ab)?);
+            }
+        }
         bytes.acts = ab;
 
         // Global attention: a tile's query rows against one chunk, every chunk's partials.
@@ -511,31 +641,45 @@ impl Layout {
         bytes.attn = sb;
 
         let sel = vec(&mut a, LINE, &mut io)?;
-        let fin = vec(&mut a, hp * bf, &mut io)?;
-        let logits = vec(&mut a, d.vocab * bf, &mut io)?;
-        let capped = vec(&mut a, d.vocab * bf, &mut io)?;
+        let fin = vec(&mut a, s * hp * bf, &mut io)?;
+        let logits = vec(&mut a, s * d.vocab * bf, &mut io)?;
+        let capped = vec(&mut a, s * d.vocab * bf, &mut io)?;
+        let draft = drafter
+            .map(|(x, table, pre, post, w_final, layers)| -> Result<Drafter, String> {
+                let seen = (0..x.d.n_layers).map(|l| keys(if x.d.is_global(l) { d.src_g } else { d.src_s })).collect::<Result<Vec<_>, _>>()?;
+                let n = padded_hidden(&x.d);
+                let dec = Decoder { d: x.d.clone(), ctx, hp: u32w(n, "drafter width")?, layers, w_final, kv: vec![None; x.d.n_layers], seen, rope_g, rope_s, glob };
+                Ok(Drafter {
+                    dec,
+                    k: x.k,
+                    pre,
+                    post,
+                    table,
+                    cat: vec(&mut a, s * 2 * hp * bf, &mut io)?,
+                    acts: draft_acts,
+                    y: vec(&mut a, n * bf, &mut io)?,
+                    tok: vec(&mut a, (s + 1) * LINE, &mut io)?,
+                    sel: vec(&mut a, LINE, &mut io)?,
+                })
+            })
+            .transpose()?;
         bytes.io = io;
 
         let used = a.used();
         debug_assert_eq!(used, bytes.total());
+        let dec = Decoder { d: d.clone(), ctx, hp: u32w(hp, "hidden width")?, layers, w_final, kv, seen, rope_g, rope_s, glob };
         Ok(Self {
-            d: d.clone(),
-            ctx,
-            hp: u32w(hp, "hidden width")?,
+            dec,
             embed,
             embed_scale,
-            w_final,
-            rope_g,
-            rope_s,
             ple,
-            layers,
-            kv,
             rings,
             tile,
+            rows,
             step,
-            glob,
             sel,
             soft,
+            draft,
             fin,
             logits,
             capped,
@@ -553,11 +697,6 @@ impl Layout {
     /// Offset of `s` inside the layout (for uploads to the session's buffer).
     pub(crate) fn offset(&self, s: Span) -> u64 {
         s.address() - self.base
-    }
-
-    /// Chunks of the global caches.
-    pub(crate) fn chunks(&self) -> u32 {
-        self.ctx / CHUNK
     }
 }
 
@@ -694,7 +833,7 @@ mod tests {
     #[test]
     fn every_size_runs_at_its_own_width() {
         for (name, d, _) in sizes() {
-            let l = Layout::plan(&d, CHUNK, None).unwrap();
+            let l = Layout::plan(&d, CHUNK, &Extra::default()).unwrap();
             assert_eq!(u64::from(l.hp), d.hid, "{name}");
             for w in &l.layers {
                 for m in [&w.q, &w.o, &w.gate, &w.up, &w.down].into_iter().chain(&w.k).chain(&w.v) {

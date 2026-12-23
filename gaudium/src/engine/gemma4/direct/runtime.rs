@@ -44,6 +44,9 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<
     let b = l.bytes;
     let mut r = MemReport::new();
     r.add(CatWeights, "target weights", "padded BF16 matrices and norms", b.weights);
+    if b.draft > 0 {
+        r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
+    }
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
     r.add(CatKv, "target KV", "global caches", b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
@@ -62,10 +65,10 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<
     crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps)
 }
 
-/// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with the image
-/// embedder `soft` if it takes images; refused with its numbers when it does not fit `card` bytes.
-pub(crate) fn plan_for(d: &G4Dims, ctx: u32, soft: Option<Soft>, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
-    let l = Layout::plan(d, ctx, soft)?;
+/// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with
+/// `extra` beside its text steps; refused with its numbers when it does not fit `card` bytes.
+pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
+    let l = Layout::plan(d, ctx, extra)?;
     let (r, total) = report(&l, &Kept::default(), 0)?;
     if let Some(card) = card {
         plan::check_fit(&l, card)?;
@@ -74,11 +77,12 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, soft: Option<Soft>, card: Option<u6
 }
 
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
-struct Programs<P = PreparedDag> {
+pub(super) struct Programs<P = PreparedDag> {
     /// The chunk counts a step has programs for, and by count the step's programs in order (the
     /// last one ends with the readout).
-    widths: Vec<u32>,
+    pub(super) widths: Vec<u32>,
     step: Vec<Vec<P>>,
+    pub(super) draft: Option<DraftPrograms<P>>,
     /// A prompt tile alone, by unit, on the first tile's buffers.
     tile: Vec<P>,
     /// Two tiles: `pairs[i]` runs unit `i + 1` of the first beside unit `i` of the second. The
@@ -135,6 +139,7 @@ impl<P> Between<P> {
 impl<P> Programs<P> {
     fn all(self) -> Vec<P> {
         let mut v: Vec<P> = self.step.into_iter().flatten().collect();
+        v.extend(self.draft.into_iter().flat_map(DraftPrograms::all));
         v.extend(self.tile);
         v.extend(self.pairs);
         v.push(self.last);
@@ -206,42 +211,15 @@ fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&m
 }
 
 /// Makes one program from what emits its operations.
-type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
+pub(super) type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
 
-fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
+fn build_programs<P>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
     let l = e.l;
     let d = &l.d;
-    let n = STEP_ROWS;
-    let layers = groups(d);
     let widths = widths(l.chunks());
     phase("preparing Gemma 4 Direct step programs");
-    let mut step = Vec::with_capacity(widths.len());
-    for &nch in &widths {
-        let mut v = Vec::with_capacity(layers.len());
-        for g in &layers {
-            v.push(prep(&format!("step layers {g:?} over {nch} chunks"), &mut |p, b| {
-                if g.start == 0 {
-                    e.embed(p, b, 0, &l.step[0], n)?;
-                }
-                for w in g.clone() {
-                    let a = &l.step[w];
-                    e.pre(p, b, w, a, n)?;
-                    if d.is_global(w) {
-                        e.chunks(p, b, w, a, n, 0, nch)?;
-                        e.merge(p, b, a, n, nch)?;
-                    } else {
-                        e.ring(p, b, w, a, n)?;
-                    }
-                    e.post(p, b, w, a, l.step.get(w + 1).map_or(l.fin, |x| x.h), n)?;
-                }
-                if g.end == d.n_layers {
-                    e.readout(p, b)?;
-                }
-                Ok(())
-            })?);
-        }
-        step.push(v);
-    }
+    let step = super::draft::step_programs(e, &widths, STEP_ROWS, prep)?;
+    let draft = super::draft::programs(e, &widths, ks, prep)?;
     let chunks = l.chunks();
     phase("preparing Gemma 4 Direct prompt programs");
     let t = TILE;
@@ -278,7 +256,7 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
     let mut readout = |a: &Acts| {
         prep("readout", &mut |p, b| {
             e.select(p, b, a)?;
-            e.readout(p, b)
+            e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
         })
     };
     let readout = [readout(a0)?, readout(a1)?];
@@ -300,13 +278,13 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
         }
         _ => None,
     };
-    Ok(Programs { widths, step, tile, pairs, last, between, readout, images })
+    Ok(Programs { widths, step, draft, tile, pairs, last, between, readout, images })
 }
 
 /// Copies a checkpoint matrix `[n][k]` into its padded device matrix, zero beyond the source.
 // TODO(rusty-bends-overhaul): every padded row holds the source row then zeros, the rows past
 // the source are zero, and each copy stays inside the matrix's span.
-fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat, raw: &[u8]) -> Result<()> {
+pub(super) fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat, raw: &[u8]) -> Result<()> {
     let [n, k] = m.src.map(|x| x as usize);
     let (np, kp) = (m.n as usize, m.k as usize);
     if raw.len() != n * k * 2 || n > np || k > kp {
@@ -343,7 +321,7 @@ fn padded_rows(out: &mut [u8], raw: &[u8], r0: usize, n: usize, k: usize, kp: us
 }
 
 /// Copies `bytes` to the start of `span`.
-fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[u8]) -> Result<()> {
+pub(super) fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[u8]) -> Result<()> {
     if bytes.len() as u64 > span.bytes() {
         return Err(format!("{} bytes into a {}-byte span", bytes.len(), span.bytes()).into());
     }
@@ -351,7 +329,7 @@ fn put(s: &mut DagSession, hbm: ResidentBuffer, base: u64, span: Span, bytes: &[
 }
 
 /// A bf16 scalar repeated over `width` channels.
-fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
+pub(super) fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
     let [lo, hi] = <[u8; 2]>::try_from(scalar).map_err(|_| "a scalar weight is not one bf16 value")?;
     Ok([lo, hi].repeat(width as usize))
 }
@@ -419,8 +397,8 @@ pub(crate) struct Resident {
     pub(super) session: DagSession,
     hbm: ResidentBuffer,
     pub(crate) layout: Layout,
-    progs: Option<Programs>,
-    taps: Option<Taps>,
+    pub(super) progs: Option<Programs>,
+    pub(super) taps: Option<Taps>,
     /// The host's share of the image embedder.
     encoder: Option<Encoder>,
     /// Whether a tile's `ext` table holds anything but zeros.
@@ -443,6 +421,7 @@ pub(crate) struct Beside<'a> {
     pub(super) tapping: Option<Tapping<'a>>,
     /// The image input, with the embedder's sizes in the layout.
     pub(super) images: Option<(G4vDims, Soft)>,
+    pub(super) draft: Option<(&'a G4SpecCfg, Draft)>,
 }
 
 /// Timing of one prompt.
@@ -461,10 +440,11 @@ impl Resident {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let Beside { bytes: beside, tapping, images } = beside;
-        let soft = images.map(|(_, z)| z);
+        let Beside { bytes: beside, tapping, images, draft } = beside;
+        let (drafter, draft) = draft.map(|(c, x)| (c, x)).unzip();
+        let extra = Extra { soft: images.map(|(_, z)| z), draft };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
-        let planned = Layout::plan(d, ctx, soft)?;
+        let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
         let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
         live.set_phase("loading", "opening Gemma 4 Direct");
@@ -481,17 +461,18 @@ impl Resident {
             crate::engine::direct_trace::configure_sob_audit(&mut session)?;
             session.install_h6(&coeffs)?;
             let hbm = session.alloc_hbm_aligned(arena, 4096)?;
-            let layout = Layout::build(d, ctx, soft, hbm.address(), hbm.bytes())?;
+            let layout = Layout::build(d, ctx, &extra, hbm.address(), hbm.bytes())?;
             if layout.total() != planned.total() {
                 return Err(format!("Gemma 4 Direct layout of {} bytes differs from its plan of {}", layout.total(), planned.total()).into());
             }
             // Programs first: a layout or binding error surfaces before the weights move.
             let staged = texts.stage(&mut session)?;
             let kernels = Kernels::card(staged);
-            let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
+            let emit = Emit::new(&kernels, &layout);
             let t1 = Instant::now();
             let phase = |what: &str| live.set_phase("loading", what);
-            let progs = build_programs(&emit, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
+            let ks: Vec<u32> = drafter.iter().flat_map(|c| c.ks.iter().map(|&k| k as u32)).collect();
+            let progs = build_programs(&emit, &ks, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
             let fp = session.command_footprint();
             let pages = (fp.command_pages, session.free_command_pages());
             eprintln!(
@@ -513,6 +494,9 @@ impl Resident {
             let pk = Gemma4Packer::new(&store, spec, d);
             let t0 = Instant::now();
             load_weights(&mut session, hbm, &layout, &pk, live, lease)?;
+            if let Some(G4Drafter::Assist(a)) = drafter.map(|c| &c.drafter) {
+                super::draft::load(&mut session, hbm, &layout, a, live, lease)?;
+            }
             live.set_phase("loading", "clearing Gemma 4 Direct caches");
             let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
             let from = state_start(&layout)?;
@@ -539,7 +523,7 @@ impl Resident {
         }
     }
 
-    fn put_words(&mut self, span: Span, words: &[u32]) -> Result<()> {
+    pub(super) fn put_words(&mut self, span: Span, words: &[u32]) -> Result<()> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let at = self.layout.offset(span);
         if bytes.len() as u64 > span.bytes() {
@@ -745,7 +729,7 @@ impl Resident {
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let staged = texts.stage(&mut self.session)?;
         let kernels = Kernels::card(staged);
-        let emit = Emit { k: &kernels, l: &self.layout, cap: self.layout.d.softcap };
+        let emit = Emit::new(&kernels, &self.layout);
         let mut out = Vec::with_capacity(builders.len());
         for (what, f) in builders {
             let mut labels = Vec::new();
@@ -811,22 +795,23 @@ impl Resident {
 /// binding, and each program the SDK's dataflow check. `files` are the table's kernel files, in
 /// table order; `extra` are more programs to build the same way. Returns the operations of all.
 #[cfg(test)]
-pub(crate) fn host_check(d: &G4Dims, ctx: u32, soft: Option<Soft>, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
-    let arena = Layout::plan(d, ctx, soft)?.total().next_multiple_of(4096);
-    let layout = Layout::build(d, ctx, soft, BASE, arena)?;
+    let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
+    let layout = Layout::build(d, ctx, beside, BASE, arena)?;
     let data = [g2cf_exec::arena::Arena::hbm(BASE, arena)?.backing()];
     let text = g2cf_exec::arena::Arena::hbm((BASE + arena).next_multiple_of(window), window)?.backing();
     let kernels = Kernels::host(files, &data, text)?;
-    let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
+    let emit = Emit::new(&kernels, &layout);
     let reuse = emit.reuse();
     let host = |what: &str, f: &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>| -> Result<usize> {
         let mut p = Prog::default();
         f(&mut p, Bind::Host(&data))?;
         Ok(p.finish(Bind::Host(&data), &reuse, what)?.len())
     };
-    let mut ops: usize = build_programs(&emit, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
+    let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
+    let mut ops: usize = build_programs(&emit, &ks, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
     for (what, f) in extra {
         let mut f = Some(f);
         ops += host(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
@@ -895,7 +880,7 @@ mod tests {
     fn the_report_holds_the_layout_and_the_session_reserve() {
         for (spec, ctx) in [(b12(), 4096), (b12(), 262_144), (b31(), 262_144)] {
             let d = plan::dims(&spec).unwrap();
-            let (l, r, total) = plan_for(&d, ctx, None, None).unwrap();
+            let (l, r, total) = plan_for(&d, ctx, &Extra::default(), None).unwrap();
             assert_eq!(total, plan::session_bytes(l.total()));
             assert!(r.matches_plan(total));
             assert_eq!(r.totals().iter().sum::<u64>(), total);
@@ -905,7 +890,7 @@ mod tests {
     #[test]
     fn a_context_the_card_does_not_hold_is_refused_with_its_bytes() {
         let d = plan::dims(&b31()).unwrap();
-        let e = plan_for(&d, 262_144, None, Some(40 << 30)).err().unwrap();
+        let e = plan_for(&d, 262_144, &Extra::default(), Some(40 << 30)).err().unwrap();
         assert!(e.contains("needs") && e.contains("short"), "{e}");
     }
 

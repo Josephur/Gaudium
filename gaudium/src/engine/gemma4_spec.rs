@@ -276,6 +276,27 @@ impl G4Assist {
         Ok(())
     }
 
+    /// The drafter's layers as a decoder beside the target: none has keys of its own, and the
+    /// head shapes, window, ring and rotary tables are the target's.
+    // TODO(rusty-bends-overhaul): every layer of these dims is shared, so no pass writes a cache.
+    pub(crate) fn decoder_dims(&self, target: &G4Dims) -> G4Dims {
+        G4Dims {
+            hid: self.hid,
+            inter: self.inter,
+            inter_shared: self.inter,
+            vocab: self.vocab,
+            n_layers: self.glob.len(),
+            nh: self.nh,
+            ple: 0,
+            first_shared: 0,
+            fp8: false,
+            tap_keep: Vec::new(),
+            steer: None,
+            global: self.glob.clone(),
+            ..target.clone()
+        }
+    }
+
     fn dh(&self, l: usize) -> u64 {
         if self.glob[l] {
             self.g_dh
@@ -1514,7 +1535,7 @@ pub(super) fn build_batched_spec_step_graph(
 
 /// Device byte image of drafter / table tensor `name` (the forms of the target's packer: `W_qg`
 /// rows in lane order inside each 128-row block, `qn_w` as an f32 table in the kernels' view).
-fn pack_assist_weight(
+pub(crate) fn pack_assist_weight(
     store: &SafetensorsStore,
     a: &G4Assist,
     name: &str,

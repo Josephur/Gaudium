@@ -23,6 +23,7 @@ mod image;
 mod reuse;
 pub(crate) mod runtime;
 mod check;
+mod draft;
 mod engine;
 mod taps;
 pub(crate) mod worker;

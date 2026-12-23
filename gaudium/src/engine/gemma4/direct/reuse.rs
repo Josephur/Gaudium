@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn the_rings_and_the_rows_are_every_cache_once() {
         for spec in [b12(), b31()] {
-            let l = Layout::plan(&dims(&spec).unwrap(), 12_288, None).unwrap();
+            let l = Layout::plan(&dims(&spec).unwrap(), 12_288, &Extra::default()).unwrap();
             let b = rows(&l);
             assert_eq!(l.rings.bytes(), l.bytes.kv_ring);
             assert_eq!(b.caches.iter().map(|s| s.bytes()).sum::<u64>(), l.bytes.kv_global);
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn a_load_keeps_what_fits_behind_its_context() {
-        let l = Layout::plan(&dims(&b12()).unwrap(), 4096, None).unwrap();
+        let l = Layout::plan(&dims(&b12()).unwrap(), 4096, &Extra::default()).unwrap();
         let each = l.bytes.kv_ring;
         let base = 30 * GIB;
         let slots = |asked, card| plan_kept(&cfg(asked), &l, base, card).unwrap().slots;
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn a_worker_plans_the_parking_its_parent_did() {
-        let l = Layout::plan(&dims(&b12()).unwrap(), 12_288, None).unwrap();
+        let l = Layout::plan(&dims(&b12()).unwrap(), 12_288, &Extra::default()).unwrap();
         let mut c = cfg(2);
         c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000, copy: Default::default() });
         let parent = plan_kept(&c, &l, 30 * GIB, Some(90 * GIB)).unwrap();
