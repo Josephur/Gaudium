@@ -42,6 +42,12 @@ impl Section {
 // TODO(rusty-bends-overhaul): every program `runtime::run` prepares from these graphs is in
 // `required` or in its own group.
 pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<Bill> {
+    let mut lib = Library::new();
+    lib.texts.unread = true;
+    count(gs, l, verifies, &mut lib, Path::new(""))
+}
+
+fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool, lib: &mut Library, dir: &Path) -> Result<Bill> {
     if l.long() {
         return Err("the pages of a long context are not counted yet".into());
     }
@@ -50,8 +56,6 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
         0 => None,
         n => Some(Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n)?.backing()),
     };
-    let (mut lib, dir) = (Library::new(), Path::new(""));
-    lib.texts.unread = true;
     let mut out = Bill { required: 0, groups: [0; 8], windows: 0 };
     // a load prepares equal sections once
     let mut bank: BTreeMap<String, Vec<Section>> = BTreeMap::new();
@@ -72,7 +76,7 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
             continue;
         }
         if t <= 16 {
-            let parts = lower(&sampler::graph(t, l.geom.vocab), l.bind(slab, t, false)?, &mut lib, dir, false)?;
+            let parts = lower(&sampler::graph(t, l.geom.vocab), l.bind(slab, t, false)?, lib, dir, false)?;
             out.required += parts.iter().map(Section::pages).sum::<usize>();
         }
         for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
@@ -87,7 +91,7 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
             };
             for odd in [false, true] {
                 let v = Views { attention: view, ..l.bind(slab, t, odd)? };
-                let mut parts = lower(g, v, &mut lib, dir, false)?;
+                let mut parts = lower(g, v, lib, dir, false)?;
                 if matches!(t, 8 | 16) && !l.seed {
                     let head = parts.pop().ok_or("missing readout")?;
                     if view == Attention::Full {
@@ -98,7 +102,7 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
                 let pages = fresh(parts);
                 *group.map_or(&mut out.required, |g| &mut out.groups[g as usize]) += pages;
                 if native.is_some() && matches!(t, 128 | 256) && view == Attention::Early && !odd {
-                    out.required += fresh(lower(g, Views { native, ..v }, &mut lib, dir, false)?);
+                    out.required += fresh(lower(g, Views { native, ..v }, lib, dir, false)?);
                 }
             }
         }
@@ -110,7 +114,7 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
                 }
                 for (view, group) in [(Attention::Full, None), (Attention::Early, Some(Group::Pairs)), (Attention::K2, Some(middle))] {
                     let v = Views { native: second, attention: view, ..l.bind(slab, t, false)? };
-                    let stages = stagger::paired(g, v, second, &mut lib, dir)?;
+                    let stages = stagger::paired(g, v, second, lib, dir)?;
                     let pages = stages.iter().filter(|s| group.is_none() || s.has_attention()).map(stagger::Stage::pages).sum::<usize>();
                     *group.map_or(&mut out.required, |g| &mut out.groups[g as usize]) += pages;
                 }
@@ -145,6 +149,22 @@ mod tests {
             for (count, measured) in [b.required].iter().chain(&b.groups).zip([required].iter().chain(&groups)) {
                 assert!(count >= measured && *count <= measured + measured / 2, "{count} for {measured}");
             }
+        }
+        Ok(())
+    }
+
+    /// The kernels as built carry the texts the 8B's programs name, in the windows billed.
+    #[test]
+    #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+    fn the_8b_lowers_with_the_built_kernels() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        let (s, d) = tests::model_8b();
+        for (gs, seed) in [(graphs(&s, &d), false), (seed_graphs(&s, KV_CHUNK), true)] {
+            let l = if seed { Layout::plan_seed_ctx(&gs, true, KV_CHUNK, false)? } else { Layout::plan(&gs, true)? };
+            let mut lib = Library::new();
+            let read = count(&gs, &l, |_| !seed, &mut lib, dir.as_ref())?;
+            assert_eq!(read, bill(&gs, &l, |_| !seed)?);
+            assert!(lib.window_kernels()?.len() <= read.windows, "{} of {}", lib.window_kernels()?.len(), read.windows);
         }
         Ok(())
     }
