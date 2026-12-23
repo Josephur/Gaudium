@@ -44,7 +44,7 @@ pub(super) const SLIDING_WINDOW: u32 = 2048;
 // and SWA_RING % 128 == 0 prevent ring wrap aliasing across partial spec acceptance.
 pub(super) const SWA_RING: u32 = 2560;
 /// Full model maximum context length (`max_position_embeddings` = 1,048,576).
-pub(super) const MAX_CTX: u32 = 1_048_576;
+pub(crate) const MAX_CTX: u32 = 1_048_576;
 /// Global-attention K/softmax chunk length (16,384 keys per chunk -> 64 chunks across 1M).
 pub(super) const KV_CHUNK: u32 = 16_384;
 /// Global-attention V/PV half-chunk length (8,192 keys, matching the MME BF16 K limit).
