@@ -899,6 +899,105 @@ fn a_park_request_interrupts_an_eager_load_at_the_next_recipe_boundary() {
     assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Parked));
 }
 
+/// A load that ends only when it is asked to stop, and says when it runs.
+fn load_until_stopped(state: &AppState, idx: usize, running: std::sync::mpsc::Sender<()>) -> Result<(), String> {
+    state.ensure_loaded_using(idx, true, &|| false, &|| false, |cfg| {
+        running.send(()).unwrap();
+        await_recipe_case("the load was asked to stop", || cfg.load_stop.asked());
+        Err("stopped by the test".into())
+    })
+}
+
+#[test]
+fn an_unload_stops_the_load_that_runs_and_the_idle_watchdog_does_not() {
+    let h = harness();
+    drop(engine_for_test_load(&h.state));
+    let state = &h.state;
+    let (running, runs) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let load = scope.spawn(move || load_until_stopped(state, 0, running));
+        runs.recv_timeout(Duration::from_secs(5)).unwrap();
+        let idle = scope.spawn(|| state.park_when(false, None, &|| None));
+        await_recipe_case("the watchdog claimed the card", || state.turn.parks.load(Ordering::SeqCst) == 1);
+        assert!(!state.turn.load_stop.lock().unwrap().asked());
+        state.park(false, "unloaded by the test").unwrap();
+        assert_eq!(load.join().unwrap().unwrap_err(), "stopped by the test");
+        idle.join().unwrap().unwrap();
+    });
+    assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Parked));
+    // the unload has the card: the next load is not stopped
+    assert!(!state.turn.load_stop.lock().unwrap().next().asked());
+}
+
+#[test]
+fn a_model_switch_stops_a_load_no_request_waits_for_and_keeps_the_card() {
+    let dir = std::env::temp_dir().join(format!("gaudium-load-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("queue")).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS)).unwrap();
+    let mock = || harness_with(None, Some((dir.clone(), 100_000.0)));
+    let mut h = mock();
+    let mut other = Arc::get_mut(&mut mock().state).unwrap().models.pop().unwrap();
+    other.id = "other".into();
+    {
+        let st = Arc::get_mut(&mut h.state).unwrap();
+        st.models.push(other);
+        let mut s = st.slot.lock().unwrap();
+        s.engine = None;
+        s.resident_idx = None;
+        s.lifecycle = Lifecycle::Parked;
+        s.waiting = vec![0; 2];
+        s.insight_off = vec![None; 2];
+        drop(s);
+        st.card = Some(card_queue::CardQueue::new(card_queue::tests::test_config(&dir)));
+    }
+    let state = &h.state;
+    let cq = state.card.as_ref().unwrap();
+    cq.start();
+    std::fs::write(dir.join("grant"), "").unwrap();
+    let (running, runs) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let load = scope.spawn(move || load_until_stopped(state, 0, running));
+        runs.recv_timeout(Duration::from_secs(10)).unwrap();
+        // a request waits for the model that loads: the switch waits for the load
+        state.slot.lock().unwrap().waiting[0] = 1;
+        let waits = scope.spawn(|| state.switch_to(1));
+        await_recipe_case("the switch waits for the card", || state.turn.blockers.load(Ordering::SeqCst) == 2);
+        assert!(!state.turn.load_stop.lock().unwrap().asked());
+        // none waits any more: the next switch ends the load
+        state.slot.lock().unwrap().waiting[0] = 0;
+        state.switch_to(1).unwrap();
+        waits.join().unwrap().unwrap();
+        assert_eq!(load.join().unwrap().unwrap_err(), "stopped by the test");
+    });
+    assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(1)));
+    assert_eq!(state.turn.switches.load(Ordering::SeqCst), 0);
+    assert_eq!(cq.state(), CsState::CsHeld);
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(calls.lines().filter(|l| l.starts_with("lock ")).count(), 1, "one turn served both loads: {calls}");
+    assert!(!calls.contains("unlock"), "{calls}");
+    state.park(true, "test end").unwrap();
+    cq.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switch_that_does_not_load_gives_the_kept_card_back() {
+    let dir = std::env::temp_dir().join(format!("gaudium-kept-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = harness();
+    drop(engine_for_test_load(&h.state));
+    let q = card_queue::CardQueue::new(card_queue::tests::test_config(&dir));
+    card_queue::tests::grant_test_turn(&q);
+    Arc::get_mut(&mut h.state).unwrap().card = Some(Arc::clone(&q));
+    assert_eq!(q.state(), CsState::CsHeld);
+    h.state.give_back_unused_turn();
+    assert_ne!(q.state(), CsState::CsHeld);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn half_closed_http_clients_can_read_the_reply_in_every_recipe_mode() {
     for mode in [RecipePreparation::OnDemand, RecipePreparation::Eager, RecipePreparation::Idle] {

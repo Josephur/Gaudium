@@ -8,6 +8,7 @@ use super::{
     Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, PV_CHUNK,
     Q_DIM, VOCAB, VOCAB_PAD,
 };
+use crate::engine::direct_load;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, CACHE_LINE},
@@ -227,11 +228,7 @@ fn run_step3_unit_checks(
     })?;
 
     let upload = |session: &mut DagSession, sp: g2cf_exec::arena::Span, bytes: &[u8]| -> Result<()> {
-        let off = sp.address() - base;
-        for (i, ch) in bytes.chunks(16 << 20).enumerate() {
-            session.upload_range(hbm, off + (i * (16 << 20)) as u64, ch)?;
-        }
-        Ok(())
+        direct_load::upload(session, hbm, sp.address() - base, bytes)
     };
     let download = |session: &mut DagSession, sp: g2cf_exec::arena::Span| -> Result<Vec<u8>> {
         Ok(session.download_range(hbm, sp.address() - base, sp.bytes())?)
@@ -245,9 +242,7 @@ fn run_step3_unit_checks(
     {
         let emb_src = require_bf16(&store, &format!("{prefix}embed_tokens.weight"))?;
         let off = s_vocab_w.address() - base;
-        for (i, ch) in emb_src.chunks(16 << 20).enumerate() {
-            session.upload_range(hbm, off + (i * (16 << 20)) as u64, ch)?;
-        }
+        direct_load::upload(&mut session, hbm, off, emb_src)?;
         upload(&mut session, s_tok, &1917i32.to_le_bytes())?;
         let dag = session.prepare(|b| {
             let args = texts.programs[slots.embed].args(&[s_vocab_w, s_tok, s_y])?;
@@ -489,9 +484,7 @@ fn run_step3_unit_checks(
     {
         let lm_src = require_bf16(&store, "lm_head.weight")?;
         let off = s_vocab_w.address() - base;
-        for (i, ch) in lm_src.chunks(16 << 20).enumerate() {
-            session.upload_range(hbm, off + (i * (16 << 20)) as u64, ch)?;
-        }
+        direct_load::upload(&mut session, hbm, off, lm_src)?;
         let pad = (VOCAB_PAD as usize - VOCAB) * HIDDEN as usize * 2;
         session.upload_range(hbm, off + lm_src.len() as u64, &vec![0u8; pad])?;
 

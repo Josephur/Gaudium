@@ -81,7 +81,11 @@ pub(crate) fn check_free(planned: u64) -> Result<(), String> {
         || crate::media::probe::dram_usage().map(|u| u.free_bytes),
         crate::signals::term_requested,
         || std::thread::sleep(LOOK),
-    )?;
+    )
+    .map_err(|short| match crate::signals::term_requested() {
+        true => super::direct_load::STOPPED.to_string(),
+        false => short,
+    })?;
     if let Some(free) = free {
         eprintln!(
             "[gaudium] HBM before the open: {:.2} GiB free for a {:.2} GiB plan (waited {} ms)",

@@ -62,7 +62,7 @@ const PREFIX_PART: &str = "kv-prefix";
 /// The memory report's line of the parked prompts.
 const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
-use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
+use crate::engine::direct_owner::{load_failed, STOCK_RESERVE as SESSION_BYTES};
 
 // `tap_bytes`: what the shared readers allocate beside the layout. `vit`: the weights and the
 // scratch of the on-card vision encoder.
@@ -978,27 +978,26 @@ fn owner_loop(
             match card {
                 Ok(card) => Some(Vision::Card(card)),
                 Err(e) => {
-                    let _ = resident.close();
-                    return Err(format!("Muse Glimmer vision load: {e}"));
+                    return Err(load_failed(format!("Muse Glimmer vision load: {e}"), resident.close()));
                 }
             }
         }
         (None, true) => {
             live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
-            Some(Vision::Host(
-                GlimmerVision::load(&load.model_dir)
-                    .map_err(|e| format!("Muse Glimmer vision load: {e}"))?,
-            ))
+            match GlimmerVision::load(&load.model_dir) {
+                Ok(tower) => Some(Vision::Host(tower)),
+                Err(e) => return Err(load_failed(format!("Muse Glimmer vision load: {e}"), resident.close())),
+            }
         }
         _ => None,
     };
     let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
             live.set_phase("loading", "uploading DFlash2 drafter weights");
-            Some(
-                super::spec::upload_draft_weights(&mut resident, dir)
-                    .map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?,
-            )
+            match super::spec::upload_draft_weights(&mut resident, dir) {
+                Ok(host) => Some(host),
+                Err(e) => return Err(load_failed(format!("Muse Glimmer DFlash2 load: {e}"), resident.close())),
+            }
         }
         (None, true) => {
             let _ = resident.close();
@@ -1007,11 +1006,10 @@ fn owner_loop(
         _ => None,
     };
 
-    let mut kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.verify()) {
+    let mut kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.before_program()) {
         Ok(kept) => kept,
         Err(e) => {
-            let _ = resident.close();
-            return Err(format!("Muse Glimmer prefix cache: {e}"));
+            return Err(load_failed(format!("Muse Glimmer prefix cache: {e}"), resident.close()));
         }
     };
 
@@ -1028,8 +1026,7 @@ fn owner_loop(
     let mut disk = match disk {
         Ok(disk) => disk,
         Err(e) => {
-            let _ = resident.close();
-            return Err(format!("Muse Glimmer saved prompts: {e}"));
+            return Err(load_failed(format!("Muse Glimmer saved prompts: {e}"), resident.close()));
         }
     };
 

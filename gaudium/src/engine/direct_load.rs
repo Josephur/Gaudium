@@ -1,5 +1,9 @@
 //! Loading helpers every Direct family uses: the verified H6 tables, weight uploads that stream
 //! from a mapped checkpoint, and zeroing device state with eDMA copies of an SRAM zero tile.
+//!
+//! A load ends when the process is asked to stop. Every transfer and program here has completed
+//! when its call returns, so between two of them nothing is in flight: [`check_stop`] is asked
+//! there, and the error it returns takes the loader's ordinary way out, which closes the device.
 
 use g2cf_exec::{
     arena::Span,
@@ -13,6 +17,40 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Bytes of one host-to-device upload.
 pub(crate) const UPLOAD_CHUNK: usize = 16 << 20;
+
+/// Why a load ended early.
+pub(crate) const STOPPED: &str = "stop requested while the model was loading";
+
+/// An error once SIGINT or SIGTERM asked this process to stop. A loader asks before each upload,
+/// each weight it converts and each program it prepares, so none of them starts afterwards.
+// TODO(rusty-bends-overhaul): a load starts no device work after it saw a stop request.
+pub(crate) fn check_stop() -> std::result::Result<(), String> {
+    stop_error(crate::signals::term_requested())
+}
+
+fn stop_error(asked: bool) -> std::result::Result<(), String> {
+    if asked { Err(STOPPED.into()) } else { Ok(()) }
+}
+
+/// `bytes` in order, in pieces of at most [`UPLOAD_CHUNK`], each with its offset. `check` is asked
+/// before every piece, and its error ends the walk.
+// TODO(rusty-bends-overhaul): the pieces cover `bytes` once, in order, up to the first refusal.
+fn in_pieces(
+    bytes: &[u8],
+    check: impl Fn() -> std::result::Result<(), String>,
+    mut send: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for (i, piece) in bytes.chunks(UPLOAD_CHUNK).enumerate() {
+        check()?;
+        send((i * UPLOAD_CHUNK) as u64, piece)?;
+    }
+    Ok(())
+}
+
+/// Upload `bytes` to `buffer` at byte `at`. A stop request ends it between two pieces.
+pub(crate) fn upload(session: &mut DagSession, buffer: ResidentBuffer, at: u64, bytes: &[u8]) -> Result<()> {
+    in_pieces(bytes, check_stop, |offset, piece| Ok(session.upload_range(buffer, at + offset, piece)?))
+}
 
 /// The H6 tables at `path`, verified against the version this SDK runs.
 pub(crate) fn load_h6(path: &Path) -> Result<Vec<u8>> {
@@ -47,6 +85,7 @@ pub(crate) fn upload_chunked(
         let start = buf.as_ptr().align_offset(4096);
         let mut at = 0usize;
         while at < src.len() {
+            check_stop()?;
             let mut len = UPLOAD_CHUNK.min(src.len() - at);
             let off = file_base + at as u64;
             let lead = (4096 - (off as usize % 4096)) % 4096;
@@ -68,10 +107,7 @@ pub(crate) fn upload_chunked(
         }
         return Ok(());
     }
-    for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        session.upload_range(hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
-    }
-    Ok(())
+    upload(session, hbm, start_off, src)
 }
 
 /// SRAM bytes [`zero_spans`] uses for its zero tile.
@@ -92,6 +128,7 @@ pub(crate) fn zero_spans(
         if nodes.is_empty() {
             return Ok(());
         }
+        check_stop()?;
         let batch = std::mem::take(nodes);
         let dag = session.prepare(|_| Ok(batch))?;
         session.run_sequence(&[&dag])?;
@@ -114,4 +151,42 @@ pub(crate) fn zero_spans(
     }
     flush(session, &mut pending)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn an_upload_covers_its_bytes_once_and_in_order() {
+        let bytes: Vec<u8> = (0..2 * UPLOAD_CHUNK + 5).map(|i| (i >> 16) as u8 ^ i as u8).collect();
+        let mut seen = Vec::new();
+        in_pieces(&bytes, || Ok(()), |at, piece| {
+            assert_eq!(at, seen.len() as u64);
+            assert!(!piece.is_empty() && piece.len() <= UPLOAD_CHUNK);
+            seen.extend_from_slice(piece);
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen == bytes);
+        in_pieces(&[], || Err("asked for nothing".into()), |_, _| panic!("no piece")).unwrap();
+    }
+
+    #[test]
+    fn a_stop_request_ends_an_upload_before_the_next_piece() {
+        let bytes = vec![1u8; 4 * UPLOAD_CHUNK];
+        let (asked, sent) = (Cell::new(false), Cell::new(0));
+        let out = in_pieces(&bytes, || stop_error(asked.get()), |_, _| {
+            sent.set(sent.get() + 1);
+            // The request arrives while a piece is on its way: that piece completes.
+            asked.set(sent.get() == 2);
+            Ok(())
+        });
+        assert_eq!(out.unwrap_err().to_string(), STOPPED);
+        assert_eq!(sent.get(), 2);
+        // One that came first lets nothing start.
+        let none = in_pieces(&bytes, || stop_error(true), |_, _| panic!("started after the request"));
+        assert_eq!(none.unwrap_err().to_string(), STOPPED);
+    }
 }

@@ -417,6 +417,9 @@ pub(crate) fn start_with_grant(
         None => direct_owner::stock_environment(&mut cmd)?,
     }
     let open = direct_owner::configure(&mut cmd, grant)?;
+    if cfg.load_stop.asked() {
+        return Err(crate::engine::direct_load::STOPPED.into());
+    }
     let child = cmd
         .arg("--mg-direct-worker")
         .stdin(Stdio::from(std::os::unix::io::OwnedFd::from(socket)))
@@ -473,6 +476,7 @@ pub(crate) fn start_with_grant(
         ask.write(&mut proxy.link.write)?;
         direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec))?;
         proxy.link.flush()?;
+        direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
             READY => {
                 for n in &mut proxy.ledger {
@@ -496,6 +500,8 @@ pub(crate) fn start_with_grant(
         }
     })();
     match init {
+        // Ready in the moment it was asked to stop: the proxy closes it as it drops.
+        Ok(Ok(())) if cfg.load_stop.asked() => Err(crate::engine::direct_load::STOPPED.into()),
         Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
         Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => Err(e),
@@ -909,7 +915,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         };
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes, nic)))
     })();
-    let (cfg, h6, lanes, nic) = match opened {
+    let (mut cfg, h6, lanes, nic) = match opened {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             let _ = link.tag(ERROR);
@@ -924,13 +930,15 @@ fn serve(link: &mut Link) -> Reply<()> {
         return Err("batch request on single-lane protocol".into());
     }
 
+    let teardown = Teardown::default();
+    cfg.teardown_err = Some(teardown.clone());
     let mut engine = match super::engine::load_owner(&cfg, &h6, nic.as_deref(), parent) {
         Ok(engine) => engine,
         Err(e) => {
             let _ = link.tag(ERROR);
             let _ = link.send_text(&e);
             let _ = link.flush();
-            return Err(e);
+            return direct_owner::end_of_failed_load(e, &teardown);
         }
     };
     let ledger = engine.hbm_bytes();
