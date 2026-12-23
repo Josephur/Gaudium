@@ -326,6 +326,12 @@ impl LaneViews {
         self.active = true;
     }
 
+    /// `rows` rows of lane `lane`'s prompt were kept from an earlier one.
+    pub fn cached(&self, live: &LiveReporter, lane: usize, rows: usize) {
+        live.select_prefill_lane(lane);
+        live.set_cached(rows as u64);
+    }
+
     /// Called once per live lane after the collective step completes.
     pub fn advanced(&mut self, live: &LiveReporter, lane: usize, pos: usize, elapsed: Duration) {
         let row = &mut self.lanes[lane];

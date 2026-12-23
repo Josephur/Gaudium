@@ -249,7 +249,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.kv_calibrate
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
-        || cfg.prefix_slots > 1
+        || cfg.lanes <= 1 && cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
@@ -658,35 +658,46 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     settle(cfg, fp8, super::reuse::usable, |c| quietly(|| largest_plan(c, nic)), |c| quietly(|| Ok(park_told(c, nic)?.0)))
 }
 
-/// `cfg` for several lanes, which keep no prompt between requests: the 512-row prompt tiles where
-/// they fit beside the context asked for. A context the card has no room for is refused with the
+/// `cfg` for several lanes. Beside the context asked for come one kept prompt position a lane, if any
+/// are asked for, then the 512-row prompt tiles, then the other kept positions: without one a
+/// follow-up reads its whole chat again. A context the card has no room for is refused with the
 /// largest one that fits. `card`: the HBM a load may plan.
-// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs
-// does not fit, and the one named instead fits.
+// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs and
+// kept positions does not fit, and the one named instead fits.
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
-    let with = |max_ctx: u64, tall: bool| EngineConfig {
+    let with = |max_ctx: u64, tall: bool, prefix_slots: u64| EngineConfig {
         max_ctx,
         direct_tall: Some(tall),
-        prefix_slots: 0,
+        prefix_slots,
         park: None,
         prompt_store: None,
         probes_file: None,
         ..cfg.clone()
     };
-    let fits = |max_ctx, tall| plan(&with(max_ctx, tall)).is_ok_and(|n| n <= card);
-    if runtime::may_be_tall(cfg.max_ctx) && fits(cfg.max_ctx, true) {
-        return Ok(with(cfg.max_ctx, true));
+    let fits = |max_ctx, tall, kept| plan(&with(max_ctx, tall, kept)).is_ok_and(|n| n <= card);
+    let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
+    let may = runtime::may_be_tall(cfg.max_ctx);
+    let some = [true, false].into_iter().flat_map(|tall| (1..=asked).rev().map(move |kept| (tall, kept)));
+    for (tall, kept) in some.chain([(true, 0), (false, 0)]).filter(|c| may || !c.0) {
+        if fits(cfg.max_ctx, tall, kept) {
+            if kept < asked {
+                crate::engine::direct_prefix::note(format!(
+                    "[gaudium] Direct lanes prefix cache: {kept} of {asked} kept prompt positions a lane fit beside {} lanes of {} positions{}",
+                    cfg.lanes, cfg.max_ctx, if kept == 0 { ", so every request reads its whole prompt" } else { "" },
+                ));
+            }
+            return Ok(with(cfg.max_ctx, tall, kept));
+        }
     }
     let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-    let why = match plan(&with(cfg.max_ctx, false)) {
-        Ok(n) if n <= card => return Ok(with(cfg.max_ctx, false)),
+    let why = match plan(&with(cfg.max_ctx, false, 0)) {
         Ok(n) => format!("they need {:.2} GiB of HBM and a load may take {:.2}", gib(n), gib(card)),
         Err(e) => e,
     };
     let (mut low, mut high) = (0, cfg.max_ctx / KV_CHUNK);
     while high - low > 1 {
         let mid = (low + high) / 2;
-        if fits(mid * KV_CHUNK, false) { low = mid } else { high = mid }
+        if fits(mid * KV_CHUNK, false, 0) { low = mid } else { high = mid }
     }
     let least = if low == 0 { "no context fits that many lanes".into() } else {
         let ctx = low * KV_CHUNK;

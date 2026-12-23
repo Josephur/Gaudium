@@ -18,10 +18,12 @@ use super::{layout::Layout, runtime::{self, Runner}};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply},
-    direct_lanes::{LaneEngine, LaneLoop, LaneStage, StagePairs},
+    direct_lanes::{copy_pages, LaneEngine, LaneLoop, LaneStage, StagePairs},
     direct_load,
     direct_owner::LaneViews,
-    rope::{Positions, RopePlan, RopeRows},
+    lane_reuse::Kept,
+    qwen3::prefix_cache::{ImageId, PrefixStats},
+    rope::{positions_id, Positions, RopePlan, RopeRows},
     EngineConfig, GenParams,
 };
 use crate::model_spec::ModelSpec;
@@ -491,6 +493,8 @@ struct Q3LayerSpans {
     spare: [Vec<Span>; 2],
     k_cache: Vec<Span>,
     v_cache: Vec<Span>,
+    /// The state behind each kept position of the lanes, a lane's one after another.
+    kept: [Vec<Span>; 2],
 }
 
 struct Q3BatchLayout {
@@ -502,6 +506,8 @@ struct Q3BatchLayout {
     kv_bytes: u64,
     state_bytes: u64,
     total_bytes: u64,
+    /// Row 0 of each lane's caches: a step writes it over in a lane without output.
+    spared: Vec<Span>,
     embed_table: Span,
     w_final: Span,
     w_lm: Span,
@@ -546,10 +552,10 @@ struct Q3BatchLayout {
 impl Q3BatchLayout {
 
     /// The lanes' own buffers at `base`, beside the load of `one` in `slab`: its weights are theirs.
-    /// `tables`: every lane has rotary tables of its own.
+    /// `tables`: every lane has rotary tables of its own. `kept`: positions a lane keeps a state of.
     // TODO(rusty-bends-overhaul): every weight a step of the lanes reads is a whole weight of the
     // load, and every row of a rotary table inside its table.
-    fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32, tables: bool, one: &Layout, slab: Span) -> Result<Self> {
+    fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32, tables: bool, kept: u64, one: &Layout, slab: Span) -> Result<Self> {
         if !(1..=64).contains(&lanes) || u64::from(max_ctx) != one.context() {
             return Err(format!("{lanes} lanes of {max_ctx} positions on a load of {}", one.context()).into());
         }
@@ -660,6 +666,7 @@ impl Q3BatchLayout {
                 spare: [Vec::new(), Vec::new()],
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
+                kept: [Vec::new(), Vec::new()],
             });
         }
 
@@ -687,12 +694,14 @@ impl Q3BatchLayout {
         if recurrent.len() != d.full.iter().filter(|f| !**f).count() {
             return Err("the load holds other recurrences than its checkpoint".into());
         }
-        for bank in 0..3 {
-            for _ in 0..lanes {
+        // Two banks and the spare one a lane, then the kept positions.
+        for bank in 0..4 {
+            for _ in 0..if bank == 3 { b * kept } else { b } {
                 for (kind, bytes) in [s_bytes, cs_bytes].into_iter().enumerate() {
                     for &l in &recurrent {
                         let ly = &mut layers[l];
                         let to = match (bank, kind) {
+                            (3, _) => &mut ly.kept[kind],
                             (2, _) => &mut ly.spare[kind],
                             (_, 0) => &mut ly.s_bank[bank],
                             _ => &mut ly.cs_bank[bank],
@@ -703,6 +712,8 @@ impl Q3BatchLayout {
             }
         }
         let state_bytes = al.used - kv0 - kv_bytes;
+        let full = d.full.iter().filter(|f| **f).count() as u64;
+        let spared = (0..lanes).map(|_| al.take(2 * full * u64::from(d.kv()) * 2)).collect::<Result<Vec<_>>>()?;
         let mut ropes = Vec::with_capacity(lanes as usize);
         for _ in 0..lanes {
             ropes.push(if tables { [al.take(rows)?, al.take(rows)?] } else { [field("rope_c", rows)?, field("rope_s", rows)?] });
@@ -760,6 +771,7 @@ impl Q3BatchLayout {
             kv_bytes,
             state_bytes,
             total_bytes: al.used,
+            spared,
             embed_table,
             w_final,
             w_lm,
@@ -839,6 +851,18 @@ impl Q3BatchLayout {
             }
             out.chunks.push(pairs);
         }
+        // Row 0 is a run of each head's first page.
+        let head = u64::from(self.dims.head) * 2;
+        let mut at = 0;
+        for suffix in ["kcache", "vcache"] {
+            // (the same head of evenly spaced caches moves as one transfer)
+            for h in 0..u64::from(self.dims.kv_heads) {
+                for &l in &full {
+                    out.spared.push((field(l, suffix)?.subspan(h * u64::from(KV_CHUNK) * head, head)?, self.spared[lane].subspan(at, head)?));
+                    at += head;
+                }
+            }
+        }
         if !recurrent.is_empty() {
             let state = |from: usize, to: &dyn Fn(&Q3LayerSpans, usize) -> Span| -> Result<Vec<(Span, Span)>> {
                 let mut pairs = Vec::with_capacity(2 * recurrent.len());
@@ -867,7 +891,33 @@ impl Q3BatchLayout {
         }
         Ok(out)
     }
+
+    /// The staging's state in bank 0, where a kept position has it, and the place of each.
+    // TODO(rusty-bends-overhaul): the places are disjoint, and each holds the state of every
+    // recurrence once.
+    fn kept_pairs(&self, one: &Layout, slab: Span) -> Result<Vec<Vec<(Span, Span)>>> {
+        let mut order: Vec<usize> = (0..self.layers.len()).filter(|&l| !self.layers[l].kept[0].is_empty()).collect();
+        order.sort_by_key(|&l| self.layers[l].kept[0][0].address());
+        let slots = order.first().map_or(0, |&l| self.layers[l].kept[0].len());
+        (0..slots)
+            .map(|slot| {
+                let mut pairs = Vec::with_capacity(2 * order.len());
+                for (kind, name) in ["s.0", "cs.0"].into_iter().enumerate() {
+                    for &l in &order {
+                        let f = one.fields.get(&staged(l, name)).ok_or("a staged buffer is not in the load")?;
+                        let place = self.layers[l].kept[kind][slot];
+                        pairs.push((slab.subspan(f.offset, place.bytes())?, place));
+                    }
+                }
+                Ok(pairs)
+            })
+            .collect()
+    }
 }
+
+/// Positions a lane keeps between requests where each has a state (as one lane does), if there is
+/// room for them.
+pub(super) const KEPT: u64 = super::reuse::slots(true);
 
 /// The rows of a chunk of the staged caches: a group of pages of the load's paged attention, or its
 /// one page.
@@ -887,6 +937,8 @@ pub(super) struct Plan {
     lanes: u32,
     max_ctx: u32,
     tables: bool,
+    /// Positions a lane keeps.
+    kept: u64,
     /// The page counts their attention has programs for: the whole context and the first of the
     /// shorter ones ([`page_counts`]).
     views: Vec<u32>,
@@ -911,12 +963,14 @@ impl Plan {
         let tables = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.two_forms(cfg.max_ctx);
         let slab = Arena::hbm(PLAN_BASE, one.bytes)?.backing();
         let base = PLAN_BASE + one.bytes.next_multiple_of(1 << 30);
-        let layout = Q3BatchLayout::build(&dims, base, PLAN_END.saturating_sub(base), lanes, max_ctx, tables, one, slab)
+        let kept = cfg.prefix_slots.min(KEPT);
+        let layout = Q3BatchLayout::build(&dims, base, PLAN_END.saturating_sub(base), lanes, max_ctx, tables, kept, one, slab)
             .map_err(|e| format!("they take more than 1 TiB of HBM ({e})"))?;
         let total = layout.total_bytes.next_multiple_of(4096);
         let bytes = [layout.kv_bytes, layout.state_bytes, total - layout.kv_bytes - layout.state_bytes];
         let own = Arena::hbm(base, total)?.backing();
-        let copies = lanes as usize * layout.stage_pairs(one, slab, own, 0)?.pages()?;
+        let kept_copies = layout.kept_pairs(one, slab)?.iter().map(|p| copy_pages(p, Some([slab, own]))).sum::<Result<usize>>()?;
+        let copies = lanes as usize * layout.stage_pairs(one, slab, own, 0)?.pages()? + 2 * kept_copies;
         let mut texts = Texts::new();
         texts.unread = true;
         let counts = page_counts(max_ctx / KV_CHUNK);
@@ -940,6 +994,7 @@ impl Plan {
                 lanes,
                 max_ctx,
                 tables,
+                kept,
                 views: counts[..n].iter().chain(counts.last()).copied().collect(),
                 bytes,
                 commands: CommandFootprint {
@@ -994,6 +1049,7 @@ pub(super) struct Lanes {
     views: Vec<(u32, Vec<Vec<PreparedDag>>)>,
     readout: PreparedDag,
     stage: LaneStage,
+    kept: Kept,
 }
 
 impl Lanes {
@@ -1010,7 +1066,7 @@ impl Lanes {
         let (d, kernels) = (&plan.dims, bound.programs);
         let before = session.free_command_pages();
         let hbm = session.alloc_hbm_aligned(plan.total(), 4096)?;
-        let layout = Q3BatchLayout::build(d, hbm.address(), hbm.bytes(), plan.lanes, plan.max_ctx, plan.tables, one, slab)?;
+        let layout = Q3BatchLayout::build(d, hbm.address(), hbm.bytes(), plan.lanes, plan.max_ctx, plan.tables, plan.kept, one, slab)?;
         let first = slots.first().ok_or("lanes without kernels")?;
         let launch = |b: &g2cf_exec::runtime::dag::DagBinder<'_>, at: usize, spans: &[Span], after: Vec<usize>| -> Result<Node> {
             Ok(Node { op: Operation::Tpc(bound.launch(b, first[at], &kernels[first[at]].args(spans)?)?), after })
@@ -1045,17 +1101,21 @@ impl Lanes {
             .map_err(|e| format!("lane readout: {e}"))?;
         let steps = before - session.free_command_pages();
         let own = hbm.span();
-        let stage = LaneStage::prepare(session, plan.lanes as usize, chunk_rows(one) as usize, |lane| layout.stage_pairs(one, slab, own, lane))?;
+        let stage = LaneStage::prepare(session, plan.lanes as usize, chunk_rows(one) as usize, |lane| layout.stage_pairs(one, slab, own, lane), &layout.kept_pairs(one, slab)?)?;
+        let recurrence: u64 = layout.layers.iter().filter(|l| !l.is_full).map(|l| l.spare[0][0].bytes() + l.spare[1][0].bytes()).sum();
+        let kept = Kept::of(super::reuse::kept_rows(one.tall()) as u64, plan.kept, recurrence);
         eprintln!(
-            "[q3-batch] {} lanes of {} positions beside the prompt programs: {:.2} GiB of K/V, attention over {:?} pages, {} command pages of {} billed ({steps} of the steps)",
+            "[q3-batch] {} lanes of {} positions beside the prompt programs: {:.2} GiB of K/V, {} kept prompt positions a lane ({:.2} GiB each), attention over {:?} pages, {} command pages of {} billed ({steps} of the steps)",
             plan.lanes,
             plan.max_ctx,
             layout.kv_bytes as f64 / (1u64 << 30) as f64,
+            kept.slots,
+            kept.state as f64 / (1u64 << 30) as f64,
             plan.views,
             before - session.free_command_pages(),
             plan.commands.command_pages,
         );
-        Ok(Self { hbm, layout, embed, layers, views, readout, stage })
+        Ok(Self { hbm, layout, embed, layers, views, readout, stage, kept })
     }
 }
 
@@ -1069,6 +1129,8 @@ struct Reading {
     need: u64,
     /// Where the load left the normed row of the last token read.
     row: u64,
+    /// The state behind the last tile is one every prompt that starts like this one reaches there.
+    whole: bool,
 }
 
 struct Engine<'r, 'a> {
@@ -1135,6 +1197,10 @@ impl<'r, 'a> Server<'r, 'a> {
 impl LaneServer for Server<'_, '_> {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
+    }
+
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.lanes.prefix_stats()
     }
 
     fn clear_all(&mut self) {
@@ -1228,8 +1294,39 @@ impl LaneEngine for Engine<'_, '_> {
         }
         let read = self.runner.read_tile(prompt, base, at.odd, alone)?;
         self.lanes.stage.read(lane, read.end, usize::from(read.odd))?;
-        self.reading[lane] = Reading { odd: read.odd, row: read.row, ..at };
+        self.reading[lane] = Reading { odd: read.odd, row: read.row, whole: read.whole, ..at };
         Ok(read.end)
+    }
+
+    fn kept(&self) -> Option<Kept> {
+        Some(self.lanes.kept)
+    }
+
+    fn marks(&self, lane: usize) -> Vec<ImageId> {
+        positions_id(self.reading[lane].positions).into_iter().collect()
+    }
+
+    fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
+        // (nothing is cleared: the state another lane left there goes back to it first, and all that
+        // the next tile reads comes in)
+        self.runner.lease.before_program()?;
+        self.lanes.stage.resume(self.runner.s, lane, from, rows, slot)?;
+        self.views.cached(self.runner.live, lane, rows);
+        Ok(())
+    }
+
+    fn state_is_whole(&self, lane: usize) -> bool {
+        self.reading[lane].whole
+    }
+
+    fn keep(&mut self, slot: usize) -> Result<()> {
+        self.runner.lease.before_program()?;
+        self.lanes.stage.keep(self.runner.s, slot)
+    }
+
+    fn prompt_stopped(&mut self, lane: usize) -> Result<bool> {
+        self.runner.lease.before_program()?;
+        self.lanes.stage.stopped(self.runner.s, lane)
     }
 
     /// Lands the prompt in the lane's own caches, its state in the bank the next step reads, and
@@ -1250,20 +1347,16 @@ impl LaneEngine for Engine<'_, '_> {
         self.lanes.stage.dropped(lane);
     }
 
-    // TODO(rusty-bends-overhaul): the row a lane without output writes is one its request does not
-    // need: past the rows of a prompt being read, or any while the staging holds them.
+    /// A lane without output writes row 0, which keeps the pages in view few: the staging puts that
+    /// row back when it takes the lane's rows.
+    // TODO(rusty-bends-overhaul): the row a lane without output writes is read by nobody before it
+    // is put back.
     fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> {
         let b = self.lanes.layout.lanes as usize;
         if [tok_ids.len(), cursors.len(), parked.len()] != [b; 3] {
             return Err("a step of other lanes".into());
         }
-        let at: Vec<i32> = (0..b)
-            .map(|lane| match cursors[lane] {
-                -1 if self.lanes.stage.holds(lane) => 0,
-                -1 => parked[lane] as i32,
-                row => row,
-            })
-            .collect();
+        let at: Vec<i32> = cursors.iter().map(|&row| row.max(0)).collect();
         let ids: Vec<u8> = tok_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.upload(self.lanes.layout.tok_ids, &ids)?;
         for (lane, row) in at.iter().enumerate() {
@@ -1476,7 +1569,7 @@ mod tests {
     fn built(spec: &ModelSpec, lanes: u32, ctx: u32, tables: bool) -> (Q3BatchLayout, Layout, Span) {
         let (one, slab) = shared(spec, ctx);
         let base = PLAN_BASE + one.bytes.next_multiple_of(1 << 30);
-        let l = Q3BatchLayout::build(&Dims::of(spec).unwrap(), base, PLAN_END - base, lanes, ctx, tables, &one, slab).unwrap();
+        let l = Q3BatchLayout::build(&Dims::of(spec).unwrap(), base, PLAN_END - base, lanes, ctx, tables, KEPT, &one, slab).unwrap();
         (l, one, slab)
     }
 
@@ -1654,6 +1747,15 @@ mod tests {
                         assert_eq!((at, at <= f.bytes), (own.bytes(), true));
                     }
                 }
+                // Row 0 of every head of every cache has a place of its own.
+                let row = 4 * u64::from(l.dims.kv()) * l.layers.iter().filter(|ly| ly.is_full).count() as u64;
+                assert_eq!((p.spared.iter().map(|s| s.1.bytes()).sum::<u64>(), l.spared[lane].bytes()), (row, row));
+                for (a, b) in &p.spared {
+                    let (from, _) = p.chunks[0].iter().find(|(c, _)| c.overlaps(*a)).unwrap();
+                    let page = u64::from(KV_CHUNK) * a.bytes();
+                    assert!((a.address() - from.address()).is_multiple_of(page) && a.address() - from.address() < page * u64::from(l.dims.kv_heads));
+                    assert!(l.spared[lane].overlaps(*b));
+                }
                 let recurrent = l.layers.iter().any(|ly| !ly.is_full);
                 assert_eq!((p.save.len(), p.load.len()), if recurrent { (6, 2) } else { (0, 0) });
                 if recurrent {
@@ -1668,8 +1770,13 @@ mod tests {
                         }
                     }
                 }
-                lanes.extend(p.save.iter().take(1).chain(&p.chunks).flatten().map(|(_, b)| (b.address(), b.bytes())));
+                lanes.extend(p.save.iter().take(1).chain(&p.chunks).flatten().chain(&p.spared).map(|(_, b)| (b.address(), b.bytes())));
             }
+            let kept = l.kept_pairs(&one, slab).unwrap();
+            let recurrent = l.layers.iter().filter(|ly| !ly.is_full).count();
+            assert_eq!(kept.len() as u64, if recurrent > 0 { 3 * KEPT } else { 0 });
+            assert!(kept.iter().all(|p| p.len() == 2 * recurrent && p.iter().all(|(a, b)| a.bytes() == b.bytes())));
+            lanes.extend(kept.iter().flatten().map(|(_, b)| (b.address(), b.bytes())));
             lanes.sort_unstable();
             assert!(lanes.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "two lanes share a byte");
         }
@@ -1696,13 +1803,16 @@ mod tests {
     #[test]
     fn a_context_without_room_is_refused_with_the_one_that_fits() {
         let asked = EngineConfig { prefix_slots: 1, ..config(4, 40_960) };
-        // 1 GiB, and one more for every 4,096 positions of a lane; the tiles take 1 GiB
-        let plan = |c: &EngineConfig| Ok((1 + c.lanes * c.max_ctx / 4096 + u64::from(c.direct_tall == Some(true))) << 30);
+        // 1 GiB, and one more for every 4,096 positions of a lane; the tiles and every kept position
+        // take 1 GiB
+        let plan = |c: &EngineConfig| Ok((1 + c.prefix_slots + c.lanes * c.max_ctx / 4096 + u64::from(c.direct_tall == Some(true))) << 30);
         let kept = |card: u64| lanes_config(&asked, card << 30, plan);
-        for (card, tall) in [(42, true), (41, false)] {
+        for (card, tall, slots) in [(45, true, 3), (43, true, 1), (42, false, 1), (41, false, 0)] {
             let c = kept(card).unwrap();
-            assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (40_960, Some(tall), 0));
+            assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (40_960, Some(tall), slots), "{card}");
         }
+        let c = lanes_config(&EngineConfig { prefix_slots: 0, ..asked.clone() }, 42 << 30, plan).unwrap();
+        assert_eq!((c.direct_tall, c.prefix_slots), (Some(true), 0));
         let e = kept(30).unwrap_err();
         for part in ["4 lanes of 40960 positions", "41.00 GiB", "take 30.00", "is 28672 positions a lane (114688 in total)"] {
             assert!(e.contains(part), "{part}: {e}");

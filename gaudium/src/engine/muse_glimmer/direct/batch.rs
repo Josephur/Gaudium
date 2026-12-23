@@ -1589,8 +1589,8 @@ impl BatchEngine {
                 let stage = LaneStage::prepare(&mut session, lanes as usize, KV_CHUNK as usize, |lane| {
                     let rings = layout.stage_pairs(lane as u32, None)?;
                     let chunks = (0..chunks).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
-                    Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, within: None })
-                })?;
+                    Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, ..StagePairs::default() })
+                }, &[])?;
                 Some(LanePrompts { dags, stage })
             }
             _ => None,

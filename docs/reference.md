@@ -1376,7 +1376,12 @@ Generate options:
                         K=0 and take the context one lane takes. With lanes, either
                         model reads a prompt in the tiles of one lane, with a decode
                         step of the other lanes after each, on caches of their own
-                        beside the lanes'. A context that does not fit is refused with
+                        beside the lanes'. A lane keeps the rows of its last prompt
+                        (--prefix-cache 0: not): a follow-up goes to the lane of its
+                        conversation, or takes the rows from there if that lane is
+                        busy, and reads only what is new. Qwen3.8-27B keeps up to
+                        three positions a lane for that, 0.15 GiB each, as many as
+                        fit. A context that does not fit is refused with
                         the largest one that does. With --serve or --embed it
                         also embeds texts, on one lane in BF16: an embedding
                         checkpoint of this size, or --embeddings. Texts are packed

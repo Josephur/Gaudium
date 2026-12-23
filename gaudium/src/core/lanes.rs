@@ -38,6 +38,14 @@ pub struct Offer {
     pub loss: u64,
 }
 
+/// The lane that makes the best offer by the verified order, of `(lane, offer, when it was used last)`.
+pub fn best_offer(offers: impl Iterator<Item = (usize, Offer, u64)>) -> Option<usize> {
+    let better = |a: &(usize, Offer, u64), b: &(usize, Offer, u64)| {
+        ln_route_better(a.1.resume, a.1.loss, a.1.shared, a.2, b.1.resume, b.1.loss, b.1.shared, b.2)
+    };
+    offers.reduce(|best, x| if better(&x, &best) { x } else { best }).map(|b| b.0)
+}
+
 /// A transition the lane lifecycle does not allow (the lane is left as it was).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaneError {
@@ -112,35 +120,11 @@ impl LaneTable {
         )
     }
 
-    /// The lane a request goes to: among the lanes routing may use, the best by the verified
-    /// order. `reuse(lane)` = what that lane offers the request: [`Offer`]. `None`: no lane is
-    /// free.
+    /// The lane a request goes to: among the lanes routing may use, the [`best_offer`].
+    /// `reuse(lane)` = what that lane offers the request: [`Offer`]. `None`: no lane is free.
     pub fn route(&self, reuse: impl Fn(usize) -> Offer) -> Option<usize> {
-        let mut best: Option<(usize, Offer)> = None;
-        for (i, &s) in self.states.iter().enumerate() {
-            if !ln_route_eligible(s) {
-                continue;
-            }
-            let o = reuse(i);
-            best = match best {
-                Some((b, ob))
-                    if !ln_route_better(
-                        o.resume,
-                        o.loss,
-                        o.shared,
-                        self.stamps[i],
-                        ob.resume,
-                        ob.loss,
-                        ob.shared,
-                        self.stamps[b],
-                    ) =>
-                {
-                    Some((b, ob))
-                }
-                _ => Some((i, o)),
-            };
-        }
-        best.map(|(i, _)| i)
+        let free = self.states.iter().enumerate().filter(|(_, &s)| ln_route_eligible(s));
+        best_offer(free.map(|(i, _)| (i, reuse(i), self.stamps[i])))
     }
 
     fn apply(&mut self, lane: usize, event: LaneEvent) -> Result<LaneState, LaneError> {

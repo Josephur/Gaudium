@@ -1381,7 +1381,12 @@ fn print_usage() {
          \x20                       K=0 and take the context one lane takes. With lanes, either\n\
          \x20                       model reads a prompt in the tiles of one lane, with a decode\n\
          \x20                       step of the other lanes after each, on caches of their own\n\
-         \x20                       beside the lanes'. A context that does not fit is refused with\n\
+         \x20                       beside the lanes'. A lane keeps the rows of its last prompt\n\
+         \x20                       (--prefix-cache 0: not): a follow-up goes to the lane of its\n\
+         \x20                       conversation, or takes the rows from there if that lane is\n\
+         \x20                       busy, and reads only what is new. Qwen3.8-27B keeps up to\n\
+         \x20                       three positions a lane for that, 0.15 GiB each, as many as\n\
+         \x20                       fit. A context that does not fit is refused with\n\
          \x20                       the largest one that does. With --serve or --embed it\n\
          \x20                       also embeds texts, on one lane in BF16: an embedding\n\
          \x20                       checkpoint of this size, or --embeddings. Texts are packed\n\
