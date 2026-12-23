@@ -32,14 +32,15 @@ One lane and text prompts of:
 
 - **Direct Qwen3.8** with a context above 4,096 positions and BF16 or FP8 K/V. Positions are 1,024
   rows apart with 512-row prompt tiles and 512 rows apart without them.
+- **Direct Muse Glimmer** with BF16 or FP8 weights, with or without a drafter, at any context.
+  Positions are 1,024 rows apart.
 - **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are as far apart as
   the widest prompt tile the load has room for: 256, 128, 64, 32 or 8 rows. One row at a time
   (`--q4-direct` without a drafter) is not covered.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
-room for one runs without saved prompts, and the log says so. Any other engine
-refuses the options when it is served alone; beside other models it is served without them, and
-`/props` lists them as off. The file format is shared code, so other Direct engines can use it.
+room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
+models it is served without them, and `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
 
 ## When a file is used
 
@@ -80,6 +81,8 @@ in the engine's key when the order or the meaning of the state changes.
 
 - Qwen3.8: a row takes 32 KiB with FP8 K/V and 64 KiB with BF16, in whole chunks of 16,384 rows,
   and the state behind the rows about 0.35 GiB.
+- Muse Glimmer: a row takes 13 KiB, in whole chunks of 16,384 rows, and the state behind the rows
+  about 0.1 GiB, a little more with a drafter.
 - Qwen4: a row takes 23 KiB, in whole chunks of 4,096 rows, and the state behind the rows about
   0.9 GiB.
 - The directory stays under `--prompt-store-gb`, and a save leaves 5 GiB of the disk free. The

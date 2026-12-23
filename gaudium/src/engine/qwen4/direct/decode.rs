@@ -189,12 +189,9 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
 /// decide the bytes of the state too.
 // TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
 // equal names.
-fn stored_weights(spec: &ModelSpec, fp8: &super::weights::packed::Fp8Source) -> String {
-    match (spec.fp8_weights, spec.fp8_moe_experts) {
-        (true, _) => format!("FP8, activation table {}", crate::engine::fp8_pack::act_table_id(&fp8.act)),
-        (false, true) => "BF16 with FP8 experts".into(),
-        (false, false) => "BF16".into(),
-    }
+fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
+    let dense = crate::engine::direct_prefix::Disk::weights(cfg, spec.fp8_weights);
+    if spec.fp8_moe_experts && !spec.fp8_weights { format!("{dense} with FP8 experts") } else { dense }
 }
 
 /// What a load says about the measured quality of its converted weights.
@@ -362,7 +359,7 @@ pub(super) fn load_with_transport(
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
-        store: cfg.prompt_store.clone().map(|store| (store, stored_weights(&spec, &fp8))),
+        store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
         park,
         stats: stats.clone(),
         teardown: teardown.clone(),
@@ -1428,8 +1425,8 @@ fn fp8_formats_resolve_before_the_card() {
     let mut stored = |precision| {
         cfg.precision = precision;
         let mut spec = base.clone();
-        let fp8 = direct_precision(&cfg, &mut spec).unwrap();
-        stored_weights(&spec, &fp8)
+        direct_precision(&cfg, &mut spec).unwrap();
+        stored_weights(&cfg, &spec)
     };
     let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
     assert_eq!((bf16.as_str(), hybrid.as_str()), ("BF16", "BF16 with FP8 experts"));
