@@ -172,9 +172,8 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
-            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}, the {} pages one fold of its paged attention takes; --max-ctx {} is not one",
+            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
             super::REACH,
-            crate::engine::qwen3::DIRECT_FOLD_PAGES,
             cfg.max_ctx
         ));
     }

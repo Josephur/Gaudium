@@ -264,6 +264,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
 ];
 
 mod paged;
+pub(super) use paged::{fold, LISTED_FOLD};
 
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
     CATALOG
@@ -923,6 +924,49 @@ pub(super) static CATALOG: &[Entry] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2cf_exec::arena::Arena;
+    // Past the listed 64 pages, a fold of any page count is the listed fold's text, grid and
+    // operands with inputs of that many pages: made once, and only for the plain builds.
+    #[test]
+    fn a_fold_past_the_listed_pages_has_the_listed_contract_at_its_pages() -> crate::engine::qwen3::direct::Result<()> {
+        let listed = |t: u32, build: u32| {
+            paged::entries()
+                .find(|e| e.guid == "gaudium_attn_combine" && e.params == [64, build] && e.program.sig.space.grid[0] == 6 * t)
+                .unwrap()
+                .program
+        };
+        for (t, build) in [(1, 1), (8, 1), (16, 1), (64, 1), (128, 1), (256, 1), (512, 1), (256, 2), (512, 2)] {
+            let base = listed(t, build);
+            for n in [65, 244, 256] {
+                let e = fold(t, n, build)?;
+                assert!(std::ptr::eq(e, fold(t, n, build)?));
+                let p = e.program;
+                assert_eq!((e.guid, e.params, p.file, p.spec.text_sha384), ("gaudium_attn_combine", &[n, build][..], base.file, base.spec.text_sha384));
+                assert_eq!((p.sig.space, p.sig.ops, p.sig.scalars), (base.sig.space, base.sig.ops, &[n][..]));
+                let rows = 6 * t;
+                assert_eq!(p.sig.dims, [&[256, rows, 4 * n][..], &[64, 2, rows, 4 * n], &[256, rows, 4]]);
+                // its views: n pages of partials and statistics, and the output
+                let bytes = [256 * rows * 4 * n, 128 * rows * 4 * n, 256 * rows * 4].map(|b| u64::from(b) * 4);
+                let mut at = 0x1001_6000_8000_0000;
+                let views = bytes.map(|b| {
+                    let v = Arena::hbm(at, b).unwrap().backing();
+                    at += b.next_multiple_of(1 << 21);
+                    v
+                });
+                let args = p.args(&views)?;
+                assert!((p.spec.validate)(&args, &[n], &p.sig.space).is_ok());
+                assert!((p.spec.validate)(&args, &[n - 1], &p.sig.space).is_err());
+                assert!((p.spec.validate)(&args[..2], &[n], &p.sig.space).is_err());
+                let short = [views[0].subspan(0, bytes[0] / 2)?, views[1], views[2]];
+                assert!(p.args(&short).is_err());
+            }
+            // the listed pages keep their listed folds
+            assert!(fold(t, 64, build).is_err());
+        }
+        // a compact fold keeps a weight per page in VLM: none is made past the listed pages
+        assert!(fold(512, 65, 3).is_err() && fold(1, 65, 2).is_err());
+        Ok(())
+    }
     // A graph node resolves only when exactly one entry has its GUID,
     // parameters, operand kinds and shapes. Paged views resolve by first
     // match, so a new paged contract must not duplicate any of them.

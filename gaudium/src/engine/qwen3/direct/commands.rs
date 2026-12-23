@@ -2,7 +2,8 @@
 //! Start with every operation and parity available through the full view.
 //! Smaller attention views are shortcuts with the same KV allocation.
 use super::Result;
-use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan};
+use crate::engine::qwen3::KV_CHUNK;
+use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan, MAX_STOCK_SHARED_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Attention {
@@ -85,6 +86,35 @@ const TALL_PAGES: usize = 2350;
 // Command pages of the staged diagonal attention programs: at most eight
 // one-page programs of three pages each.
 const DIAGONAL_PAGES: usize = 32;
+
+/// Command pages of the paged attention programs (`step::pages::Plan`) of `groups` groups: a
+/// fixed part and the same part again for every group, as measured on the card at 3, 8 and 16
+/// groups (BF16: 955, 2,205 and 4,205 pages). FP8 bills its compact statistics (2,244, 5,593 and
+/// 10,953 pages) or its plain ones (5,581 and 10,941 at 8 and 16 groups), which every layout of
+/// more pages than the compact fold holds runs.
+// TODO(rusty-bends-overhaul): the bill covers the programs of every group of the layout.
+fn paged_pages(fp8: bool, groups: u64) -> Result<usize> {
+    let compact = fp8
+        && super::step::pages::cstat()
+        && groups * (super::step::pages::GROUP_ROWS / KV_CHUNK) <= crate::engine::qwen3::DIRECT_COMPACT_PAGES;
+    paged_bill(fp8, compact, groups)
+}
+/// The same for statistics that are `compact` or not.
+fn paged_bill(fp8: bool, compact: bool, groups: u64) -> Result<usize> {
+    let (fixed, per_group) = match (fp8, compact) {
+        (false, _) => (205, 250),
+        (true, true) => (FP8_COMPACT_FIXED, FP8_COMPACT_GROUP),
+        (true, false) => (FP8_PLAIN_FIXED, FP8_PLAIN_GROUP),
+    };
+    usize::try_from(groups)
+        .ok()
+        .and_then(|g| g.checked_mul(per_group)?.checked_add(fixed))
+        .ok_or_else(|| format!("{groups} groups of paged attention overflow the command bill").into())
+}
+const FP8_COMPACT_FIXED: usize = 234;
+const FP8_COMPACT_GROUP: usize = 670;
+const FP8_PLAIN_FIXED: usize = 221;
+const FP8_PLAIN_GROUP: usize = 670;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Choice {
@@ -185,19 +215,22 @@ impl Profile {
         std::array::from_fn(|i| (order[i], pages[i]))
     }
 
-    pub(super) fn for_context(self, paged: bool) -> Result<Vec<Choice>> {
-        if !paged {
+    /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
+    /// none for one page of K/V).
+    pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
+        if groups == 0 {
             return self.choices();
         }
-        self.long_choices(u64::MAX)
+        self.long_choices(u64::MAX, groups)
     }
 
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
     // attention layers and both recurrent banks exactly once. The 512
     // prompt views share the mandatory first-tile programs. Keep them
     // together even when running with a smaller command pool.
-    fn long_choices(self, budget: u64) -> Result<Vec<Choice>> {
+    fn long_choices(self, budget: u64, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
+        // (measured at 16 groups; the paged attention is billed for the layout's own groups below)
         let (commands, windows, pages) = match (self.fp8, self.images) {
             // The FP8 512-row prompt sets include 240 pages each for the
             // two head groups of every seeded recurrence chain, and 50 each
@@ -250,8 +283,11 @@ impl Profile {
         } else {
             0
         };
+        let paged = paged_pages(self.fp8, groups)?;
         let required = CommandFootprint {
-            command_pages: commands
+            // (the totals were measured with the compact statistics wherever FP8 has them)
+            command_pages: commands - paged_bill(self.fp8, self.fp8, 16)?
+                + paged
                 + if self.fp8 { 6800 } else { 0 }
                 + prompt
                 + tall
@@ -261,7 +297,7 @@ impl Profile {
                 + self.encoder_pages().command_pages,
             kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
-        let groups = [
+        let sets = [
             (Decode, decode),
             (Pairs, pairs),
             (Paired2K, paired),
@@ -270,7 +306,17 @@ impl Profile {
             (Decode3K, three),
             (Tail2K, tail),
         ];
-        Self::select(required, Coverage(Prompt.bit()), &groups, budget)
+        Self::select(required, Coverage(Prompt.bit()), &sets, budget).map_err(|e| {
+            format!(
+                "{e}: a long context of {} groups of paged attention needs {} command pages before \
+                 any optional program ({paged} of them its paged attention), and the command arena \
+                 holds {}",
+                groups,
+                required.command_pages,
+                MAX_STOCK_SHARED_BYTES / 4096
+            )
+            .into()
+        })
     }
 
     pub(super) fn choices(self) -> Result<Vec<Choice>> {
@@ -357,10 +403,34 @@ mod tests {
         }
     }
 
+    // The paged attention is billed for the layout's own groups: what the card measured at 3, 8
+    // and 16 groups, and as much again per group past them. A context whose mandatory programs
+    // outgrow the command arena is refused with the numbers.
+    #[test]
+    fn paged_attention_is_billed_per_group() -> Result<()> {
+        assert_eq!([3, 8, 16].map(|g| paged_pages(false, g).unwrap()), [955, 2205, 4205]);
+        for p in profiles() {
+            let at = |g: u64| p.for_context(g).map(|c| c[0].plan.footprint().command_pages);
+            let per = paged_pages(p.fp8, 17)? - paged_pages(p.fp8, 16)?;
+            assert!(per > 0);
+            for g in 1..16 {
+                assert_eq!(at(g)? + (16 - g as usize) * (paged_pages(p.fp8, 16)? - paged_pages(p.fp8, 15)?), at(16)?, "{p:?} {g}");
+            }
+            let mut g = 16;
+            while let Ok(pages) = at(g + 1) {
+                assert!(pages >= at(g)? + per);
+                g += 1;
+            }
+            let e = p.for_context(g + 1).unwrap_err().to_string();
+            assert!(e.contains(&format!("a long context of {} groups", g + 1)) && e.contains("command pages"), "{e}");
+            assert!(g >= 16, "{p:?}");
+        }
+        Ok(())
+    }
     #[test]
     fn long_pool_fits_whole_sets_and_stops_at_the_measured_total() -> Result<()> {
         for p in profiles() {
-            let all = p.for_context(true)?;
+            let all = p.for_context(16)?;
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
@@ -381,8 +451,8 @@ mod tests {
                 assert!(bytes <= 128 << 20);
                 assert!(c.coverage.includes(256, Attention::Full));
                 assert!(c.coverage.includes(256, Attention::Early));
-                assert_eq!(p.long_choices(bytes)?.last().unwrap().coverage, c.coverage);
-                assert!(p.long_choices(bytes - 1).map_or(true, |smaller| smaller
+                assert_eq!(p.long_choices(bytes, 16)?.last().unwrap().coverage, c.coverage);
+                assert!(p.long_choices(bytes - 1, 16).map_or(true, |smaller| smaller
                     .last()
                     .unwrap()
                     .coverage
@@ -399,8 +469,9 @@ mod tests {
                 // It takes the room of optional short views only. The FP8 programs of a long
                 // context leave none for the larger encoder: that load is refused up front.
                 for long in [false, true] {
-                    let bare = p.for_context(long)?.last().unwrap().coverage.mask();
-                    match with.for_context(long) {
+                    let groups = if long { 16 } else { 0 };
+                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask();
+                    match with.for_context(groups) {
                         Ok(all) => assert_eq!(all.last().unwrap().coverage.mask() & !bare, 0),
                         Err(_) => assert!(long && p.fp8 && slots == 8192),
                     }
