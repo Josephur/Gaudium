@@ -126,7 +126,7 @@ impl Layout {
         }
         let table = PrefixCache::single_row(self.count, self.bytes);
         let live = self.live(model.span(), weights)?;
-        let guard = || lease.verify();
+        let guard = || lease.before_program();
         let kept = Snapshots::prepare(session, table, &Linear(&[live]), &guard)?;
         Ok(Cache(match self.park {
             None => kept,

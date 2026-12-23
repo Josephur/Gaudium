@@ -161,7 +161,7 @@ impl Kept {
         let table = table(widths, slots, bytes);
         let lease = s.lease;
         let free = s.s.free_command_pages();
-        let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;
+        let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.before_program())?;
         eprintln!(
             "[gaudium] Qwen4 Direct prefix cache: {} kept position(s) of {:.2} GiB, {} command pages ({} free)",
             snaps.stats().map_or(0, |t| t.slots),

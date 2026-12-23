@@ -121,7 +121,7 @@ impl<'a> Pair<'a> {
         let entries = window::entries(&layout, auth)?;
         let mut slots = BTreeMap::new();
         for (&name, k) in auth {
-            lease.verify()?;
+            lease.before_program()?;
             let (handle, entry) = if let Some((index, entry)) = entries.get(name) {
                 let handle = if let Some(&h) = slots.get(index) {
                     h
@@ -166,6 +166,7 @@ impl<'a> Pair<'a> {
                 }
                 let parts = &mut pairs[usize::from(odd)];
                 for mut section in seq.sections(p)? {
+                    lease.before_program()?;
                 if vision && t == image::ROWS as u64 && parts.is_empty() {
                     let prefix = image::split_lookup(&mut section, t)?;
                     let dag = s.prepare_tiled_mixed_pipeline(|binder| {
