@@ -202,6 +202,7 @@ pub(super) fn build_embed_harness(
             chat: None,
             qwen4_protocol: false,
             format: OutputFormat::default(),
+            suppressed: Vec::new(),
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train,
