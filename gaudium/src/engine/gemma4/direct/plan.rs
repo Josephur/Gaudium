@@ -20,22 +20,17 @@ pub(crate) const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 /// Lanes of one row of softmax statistics (`{64, 2}` f32: max and sum).
 const STATS_ROW: u64 = 64 * 2 * 4;
 
-/// The packed full-K walk of the matrix engine takes K in `4096..=32768` (a multiple of 128) and
-/// N a multiple of 512 (`Gemm::bf16_long_nk`, `Gemm::bf16_panel_nk`). A width outside that is
-/// carried with zero padding: zero weight columns and zero activation channels add nothing.
-// TODO(rusty-bends-overhaul): pad_k(k) >= k, pad_k(k) in 4096..=32768 for k <= 32768, and
-// pad_k(k) % 128 == 0; pad_n(n) >= n and pad_n(n) % 512 == 0.
-pub(crate) fn pad_k(k: u64) -> u64 {
-    k.max(4096).next_multiple_of(128)
-}
-
-pub(crate) fn pad_n(n: u64) -> u64 {
-    n.next_multiple_of(512)
+/// A width as the matrix engine carries it: the packed walks (`Gemm::bf16_long_nk`,
+/// `Gemm::bf16_panel_nk`) take K and N in multiples of 128. A width between two is carried with
+/// zero padding: zero weight columns and zero activation channels add nothing.
+// TODO(rusty-bends-overhaul): pad(w) >= w, pad(w) - w < 128 and pad(w) % 128 == 0.
+pub(crate) fn pad(w: u64) -> u64 {
+    w.next_multiple_of(128)
 }
 
 /// The hidden width a load carries, in elements.
 pub(crate) fn padded_hidden(d: &G4Dims) -> u64 {
-    pad_k(d.hid).max(pad_n(d.hid))
+    pad(d.hid)
 }
 
 /// A device matrix `[n][k]` bf16 (the checkpoint's `[out][in]` order) at padded extents.
@@ -163,7 +158,7 @@ pub(crate) struct Acts {
     /// (`[rows][hp]`, zero beyond `hid`).
     pub(crate) h: Span,
     pub(crate) h2: Span,
-    /// Projections (`[rows][pad_n(nh dh)]`, `[rows][pad_n(nkv dh)]`).
+    /// Projections (`[rows][pad(nh dh)]`, `[rows][pad(nkv dh)]`).
     pub(crate) q: Span,
     pub(crate) k: Span,
     pub(crate) v: Span,
@@ -321,14 +316,14 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
         gqb,
         h: take(r * hp * bf)?,
         h2: take(r * hp * bf)?,
-        q: take(r * pad_n(q_w) * bf)?,
-        k: take(r * pad_n(kv_w) * bf)?,
-        v: take(r * pad_n(kv_w) * bf)?,
+        q: take(r * pad(q_w) * bf)?,
+        k: take(r * pad(kv_w) * bf)?,
+        v: take(r * pad(kv_w) * bf)?,
         core: take(r * q_w * bf)?,
         o: take(r * hp * bf)?,
-        gate: take(r * pad_n(inter) * bf)?,
-        up: take(r * pad_n(inter) * bf)?,
-        m: take(r * pad_n(inter) * bf)?,
+        gate: take(r * pad(inter) * bf)?,
+        up: take(r * pad(inter) * bf)?,
+        m: take(r * pad(inter) * bf)?,
         mo: take(r * hp * bf)?,
         ring: Ring {
             qb: take(s_dh * rows_s * s_nkv * bf)?,
@@ -361,7 +356,7 @@ impl Layout {
         let hid = d.hid;
         let hp = padded_hidden(d);
         let mat = |a: &mut Bump, n: u64, k: u64, w: &mut u64| -> Result<Mat, String> {
-            let (np, kp) = (pad_n(n), pad_k(k));
+            let (np, kp) = (pad(n), pad(k));
             let span = a.take(np * kp * bf)?;
             *w += span.bytes();
             Ok(Mat { span, n: u32w(np, "matrix rows")?, k: u32w(kp, "matrix columns")?, src: [n as u32, k as u32] })
@@ -697,22 +692,17 @@ mod tests {
     }
 
     #[test]
-    fn padded_widths_suit_the_packed_walk() {
-        for k in [1536u64, 2560, 3840, 4096, 5376, 8192, 15360, 21504] {
-            let p = pad_k(k);
-            assert!(p >= k && (4096..=32768).contains(&p) && p % 128 == 0, "{k}");
+    fn every_size_runs_at_its_own_width() {
+        for (name, d, _) in sizes() {
+            let l = Layout::plan(&d, CHUNK, None).unwrap();
+            assert_eq!(u64::from(l.hp), d.hid, "{name}");
+            for w in &l.layers {
+                for m in [&w.q, &w.o, &w.gate, &w.up, &w.down].into_iter().chain(&w.k).chain(&w.v) {
+                    assert_eq!([m.n, m.k], m.src, "{name}");
+                }
+            }
         }
-        for n in [256u64, 512, 2048, 3840, 5376, 15360, 262_144] {
-            let p = pad_n(n);
-            assert!(p >= n && p % 512 == 0 && p - n < 512, "{n}");
-        }
-        let l = Layout::plan(&dims(&b12()).unwrap(), CHUNK, None).unwrap();
-        assert_eq!(l.hp, 4096);
-        let w = &l.layers[0];
-        assert_eq!((w.q.n, w.q.k), (4096, 4096));
-        assert_eq!((w.o.n, w.o.k), (4096, 4096));
-        assert_eq!((w.down.n, w.down.k), (4096, 15360));
-        assert_eq!(l.embed.k, 4096);
+        assert_eq!((pad(1), pad(128), pad(3841)), (128, 128, 3968));
     }
 
     #[test]

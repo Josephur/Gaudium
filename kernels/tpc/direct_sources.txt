@@ -107,6 +107,7 @@ object ga_rmsnorm_gaudi2.o ga_rmsnorm_gaudi2.c
 object ga_rmsnorm_pad_gaudi2.o ga_rmsnorm_gaudi2.c
 object ga_softcap_gaudi2.o ga_softcap_gaudi2.c
 object ga_softmax_ring_gaudi2.o ga_softmax_ring_gaudi2.c
+object ga_softmax_ringx_gaudi2.o ga_softmax_ring_gaudi2.c
 object gdn_batch_coeff_gaudi2.o gdn_batch_coeff_gaudi2.c
 object gdn_batch_gate_gaudi2.o gdn_gate_gaudi2.c
 object gdn_batch_post_fp8_gaudi2.o gdn_post_gaudi2.c
