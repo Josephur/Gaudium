@@ -9308,3 +9308,40 @@ fn detokenize_refuses_ids_outside_the_vocabulary_with_400() {
         assert!(body.contains(&needle), "{ids}: {body}");
     }
 }
+
+/// A Qwen3.8 checkpoint offers on the model screen the 1,048,576 positions its card gives with
+/// YaRN, and its stated 262,144 without; a Direct alias of it is held to its owner's limit per lane.
+#[test]
+fn the_context_picker_offers_the_cards_yarn_context_and_a_direct_owners_limit() {
+    use crate::engine::rope::RopeScaling;
+    let dir = std::env::temp_dir().join(format!("gaudium-ctx-offered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = crate::vision::test_util::QWEN38_27B_CONFIG
+        .replacen("\"vocab_size\": 248320,", "\"vocab_size\": 248320, \"max_position_embeddings\": 262144,", 1);
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut cfg = harness().state.cfg.clone();
+    cfg.parallel = 1;
+    cfg.max_ctx = KV_CHUNK;
+    cfg.models = ["auto", "native", "q38-direct", "q4-direct"]
+        .map(|id| ModelSpecEntry { id: id.into(), dir: dir.clone() })
+        .to_vec();
+    let own = |f: &dyn Fn(&mut ModelRunOptions)| {
+        let mut o = ModelRunOptions::default();
+        f(&mut o);
+        o
+    };
+    cfg.per_model = vec![
+        ("native".into(), own(&|o| o.rope_scaling = RopeScaling::Off)),
+        ("q38-direct".into(), own(&|o| o.direct_family = Some(ModelFamily::Qwen35Dense))),
+        ("q4-direct".into(), own(&|o| o.direct_family = Some(ModelFamily::Qwen4Moe))),
+    ];
+    let cap = |id: &str| super::context::cap_of(&cfg, id, super::context::offered(&cfg, id, &dir));
+    assert_eq!(cap("auto"), 1_048_576, "the card's YaRN context");
+    assert_eq!(cap("native"), 262_144, "the stated positions without YaRN");
+    assert_eq!(cap("q38-direct"), 1_048_576, "the Direct Qwen3.8 owner reaches the card's YaRN context");
+    assert_eq!(cap("q4-direct"), 1_048_576);
+    assert_eq!(super::context::with(&cfg, "auto", 1_048_576).map(|(_, n)| n), Ok(1_048_576));
+    assert_eq!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).map(|(_, n)| n), Ok(262_144 + KV_CHUNK));
+    assert!(super::context::with(&cfg, "q38-direct", 1_048_576 + KV_CHUNK).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

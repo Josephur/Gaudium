@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     engine::mem_report::MemReport,
-    engine::qwen3::KV_CHUNK,
+    engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
     engine::rope::{Positions, RopePlan},
     engine::{
         lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams,
@@ -107,7 +107,8 @@ pub(super) struct Prepared {
 pub(super) enum Event {
     Token(i32),
     Preview(Vec<i32>, u64),
-    Done(Box<GenReport>, Option<VisionReport>),
+    /// The reply, its vision report and the load's prompt reuse counters after it.
+    Done(Box<GenReport>, Option<VisionReport>, Option<PrefixStats>),
     Rejected(String),
 }
 pub(super) struct Request {
@@ -129,6 +130,7 @@ struct Engine {
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
     last: Option<VisionReport>,
+    prefix: Option<PrefixStats>,
     widths: Vec<u64>,
     // A DFusion seed verifier: `widths` is its one loaded width.
     seed: bool,
@@ -517,6 +519,7 @@ pub(crate) fn load_with_transport(
         vision,
         pending: vec![],
         last: None,
+        prefix: None,
         widths,
         seed,
         ready,
@@ -637,6 +640,9 @@ impl GenEngine for Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ready.ledger
     }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix
+    }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.ready.profile.clone())
     }
@@ -739,8 +745,9 @@ impl GenEngine for Engine {
                         tap.preview_inputs(&inputs, room)
                     }
                 }
-                Ok(Ok(Event::Done(report, vs))) => {
+                Ok(Ok(Event::Done(report, vs, prefix))) => {
                     self.last = vs;
+                    self.prefix = prefix;
                     return Ok(*report);
                 }
                 Ok(Ok(Event::Rejected(e))) => return Err(e),

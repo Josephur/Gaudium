@@ -121,19 +121,22 @@ impl Images {
 // Rebuild the full pair when entering or leaving an image request, or when a
 // request takes the other form of positions than the tables hold. This also
 // restores the text suffix after a shorter request or cancellation.
-/// The `rope_c` / `rope_s` rows `[0, limit)` of a request: `rope` is the form
-/// its positions take (`RopePlan::rope`: the model's own, or the extension of
-/// its card past the trained context, with the attention factor applied to cos
-/// and sin); `images` places their M-RoPE positions with the tower's `sections`.
-/// A text request's rows are every slot at its own number, as the load's are.
+/// Rows `rows` of a request's `rope_c` / `rope_s` pair in a context of `limit` positions: `rope`
+/// is the form its positions take (`RopePlan::rope`: the model's own, or the extension of its
+/// card past the trained context, with the attention factor applied to cos and sin); `images`
+/// places their M-RoPE positions with the tower's `sections`. A text request's rows are every
+/// slot at its own number, as the load's are.
 pub(super) fn positions(
     s: &ModelSpec,
     rope: &crate::engine::rope::Rope,
     sections: Option<[u64; 3]>,
     images: Option<&Images>,
+    rows: Range<usize>,
     limit: u64,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<(Vec<f32>, Vec<f32>)> {
     if !super::whole_pages(limit)
+        || rows.start > rows.end
+        || rows.end as u64 > limit
         || s.rotary_dim != 64
         || s.head_dim != 256
         || rope.inv.len() as u64 != s.rotary_dim / 2
@@ -142,19 +145,16 @@ pub(super) fn positions(
     {
         return Err("unqualified rotary layout".into());
     }
-    let (cos, sin) = match (images, sections) {
+    // (uploaded in place through `row_bytes`: a million rows are a GiB, too much to copy)
+    Ok(match (images, sections) {
         (Some(v), Some(sections)) => rope.rows(
-            0,
-            limit as usize,
+            rows.start,
+            rows.end,
             |pair| mrope_section_of(pair, sections),
             |slot, section| v.layout.position(slot, section),
         ),
-        _ => rope.rows(0, limit as usize, |_| 0, |slot, _| slot as i64),
-    };
-    Ok((
-        crate::engine::rope::row_bytes(&cos).into_owned(),
-        crate::engine::rope::row_bytes(&sin).into_owned(),
-    ))
+        _ => rope.rows(rows.start, rows.end, |_| 0, |slot, _| slot as i64),
+    })
 }
 
 #[cfg(test)]
@@ -163,6 +163,10 @@ mod tests {
 
     /// Qwen3.8 27B as its checkpoint states it: 262,144 positions, which its card extends with
     /// YaRN (factor 4).
+    fn bytes(v: &[f32]) -> Vec<u8> {
+        crate::engine::rope::row_bytes(v).into_owned()
+    }
+
     fn qwen38() -> (ModelSpec, crate::engine::rope::RopePlan) {
         let mut s = ModelSpec::from_config_json(crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
         s.stated_ctx = Some(262_144);
@@ -177,7 +181,8 @@ mod tests {
         assert_eq!(plan.limit, Some(1_048_576));
         let load = crate::engine::packer::rope_tables(&s.own_rope(), 4096);
         for sections in [None, Some([11, 11, 10])] {
-            assert_eq!(positions(&s, plan.rope(Positions::Native), sections, None, 4096).unwrap(), load);
+            let (c, sin) = positions(&s, plan.rope(Positions::Native), sections, None, 0..4096, 4096).unwrap();
+            assert_eq!((bytes(&c), bytes(&sin)), load);
         }
         // the old image path's rows for text positions are the same rows
         let old = crate::vision::mrope::mrope_rows(s.rope_theta, s.rotary_dim as usize, [11, 11, 10], 0, 4096, |slot, _| slot as i64);
@@ -188,17 +193,17 @@ mod tests {
     fn an_extended_request_gets_the_yarn_rows_with_their_attention_factor() {
         use crate::engine::rope::Positions;
         let (s, plan) = qwen38();
-        let (native, _) = positions(&s, plan.rope(Positions::Native), None, None, 4096).unwrap();
-        let (long, _) = positions(&s, plan.rope(Positions::Long), None, None, 4096).unwrap();
+        let (native, _) = positions(&s, plan.rope(Positions::Native), None, None, 0..4096, 4096).unwrap();
+        let (long, _) = positions(&s, plan.rope(Positions::Long), None, None, 0..4096, 4096).unwrap();
         assert_ne!(native, long);
-        let f = |b: &[u8], i: usize| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let f = |b: &[f32], i: usize| b[i];
         // position 0: every rotated lane's cos is the attention factor 0.1 ln 4 + 1
         let m = (0.1 * 4f64.ln() + 1.0) as f32;
         assert_eq!((f(&native, 0), f(&long, 0)), (1.0, m));
         // the fastest pair keeps its frequency: at position 1 it differs only by the factor
         assert!((f(&long, 128) - m * f(&native, 128)).abs() < 1e-6);
         // the slowest pair turns four times slower
-        let slow = |b: &[u8], pos: usize| f(b, pos * 128 + 64 + 15);
+        let slow = |b: &[f32], pos: usize| f(b, pos * 128 + 64 + 15);
         assert!((slow(&long, 4) / m - slow(&native, 1)).abs() < 1e-6);
     }
 
@@ -207,10 +212,10 @@ mod tests {
         use crate::engine::rope::Positions;
         let (s, plan) = qwen38();
         let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
-        assert!(positions(&s, plan.rope(Positions::Native), None, Some(&v), 4096).is_err());
-        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 10]), Some(&v), 4096).is_ok());
-        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 11]), Some(&v), 4096).is_err());
-        assert!(positions(&s, plan.rope(Positions::Native), None, None, 4096 + 1).is_err());
+        assert!(positions(&s, plan.rope(Positions::Native), None, Some(&v), 0..4096, 4096).is_err());
+        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 10]), Some(&v), 0..4096, 4096).is_ok());
+        assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 11]), Some(&v), 0..4096, 4096).is_err());
+        assert!(positions(&s, plan.rope(Positions::Native), None, None, 0..4096, 4096 + 1).is_err());
     }
     use crate::vision::mrope::ImageSpan;
     fn small() -> PromptLayout {

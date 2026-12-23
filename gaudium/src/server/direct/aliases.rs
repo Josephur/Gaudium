@@ -351,10 +351,12 @@ struct Selection {
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
 
-/// The most positions a lane of `id` reaches on its Direct owner (`None`: no Direct owner caps it).
-pub(in crate::server) fn reach(id: &str) -> Option<u64> {
-    let (ids, ..) = SELECTION.get()?.families[0].as_ref()?;
-    ids.iter().any(|own| own == id).then_some(crate::engine::qwen3::DIRECT_REACH)
+/// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
+pub(in crate::server) fn family_of(id: &str) -> Option<crate::model_spec::ModelFamily> {
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    let sel = SELECTION.get()?;
+    let f = (0..3).find(|&f| sel.families[f].as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id)))?;
+    Some([Qwen35Dense, Qwen4Moe, MuseGlimmer][f])
 }
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
