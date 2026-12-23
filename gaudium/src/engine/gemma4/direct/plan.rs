@@ -777,6 +777,12 @@ mod tests {
         ]
     }
 
+    /// A load that drafts four tokens with the size's own drafter.
+    fn drafting(d: &G4Dims) -> Extra {
+        let own = Draft { d: super::super::draft::tests::assist(d).decoder_dims(d), k: 4 };
+        Extra { draft: Some(own), ..Default::default() }
+    }
+
     fn spans(l: &Layout) -> Vec<Span> {
         let mut v = vec![l.embed.span, l.embed_scale, l.w_final, l.rope_g.0, l.rope_g.1, l.rope_s.0, l.rope_s.1];
         let own = l.draft.iter();
@@ -817,10 +823,13 @@ mod tests {
 
     #[test]
     fn every_context_of_every_size_is_laid_out_without_overlap() {
-        let own = Draft { d: super::super::draft::tests::assist12().decoder_dims(&dims(&b12()).unwrap()), k: 4 };
         let plain = sizes().into_iter().map(|(name, d, limit)| (name, d, limit, Extra::default()));
-        let drafting = ("12B drafting", dims(&b12()).unwrap(), 262_144, Extra { draft: Some(own), ..Default::default() });
-        for (name, d, limit, extra) in plain.chain([drafting]) {
+        let drafting = [("12B drafting", b12()), ("31B drafting", b31())].map(|(name, spec)| {
+            let d = dims(&spec).unwrap();
+            let extra = drafting(&d);
+            (name, d, 262_144, extra)
+        });
+        for (name, d, limit, extra) in plain.chain(drafting) {
             let mut last = 0;
             let n = contexts(limit).count() as u64;
             assert_eq!(n, limit / u64::from(CHUNK), "{name}");
@@ -890,6 +899,12 @@ mod tests {
         for (name, d, limit) in sizes() {
             let l = Layout::plan(&d, limit as u32, &Extra::default()).unwrap();
             check_fit(&l, usable).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // Drafting at the largest context leaves room for kept prompts, a copy of the rings each.
+        for (spec, kept) in [(b12(), 103), (b31(), 6)] {
+            let d = dims(&spec).unwrap();
+            let l = Layout::plan(&d, 262_144, &drafting(&d)).unwrap();
+            assert_eq!((usable - session_bytes(l.total())) / l.bytes.kv_ring, kept, "{} layers", d.n_layers);
         }
         let l = Layout::plan(&dims(&b31()).unwrap(), 262_144, &Extra::default()).unwrap();
         let e = check_fit(&l, 40 * GIB).unwrap_err();

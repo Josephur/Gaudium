@@ -8,7 +8,7 @@ use super::image::{cut, Encoder, Placed};
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
 use super::reuse::Kept;
-use super::program::{chunk_blocks, units, width_for, widths, Emit, Prog, Unit, RUN};
+use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
@@ -23,6 +23,7 @@ use crate::nic::insight::InsightTap;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
+    packets::PacketError,
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
@@ -80,10 +81,8 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -
 
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
 pub(super) struct Programs<P = PreparedDag> {
-    /// The chunk counts a step has programs for, and by count the step's programs in order (the
-    /// last one ends with the readout).
-    pub(super) widths: Vec<u32>,
-    step: Vec<Vec<P>>,
+    /// By chunk count, a step's programs in order (the last one ends with the readout).
+    step: ByWidth<Vec<P>>,
     pub(super) draft: Option<DraftPrograms<P>>,
     /// A prompt tile alone, by unit, on the first tile's buffers.
     tile: Vec<P>,
@@ -96,6 +95,30 @@ pub(super) struct Programs<P = PreparedDag> {
     /// The readout of a tile's row, for either tile.
     readout: [P; 2],
     images: Option<ImagePrograms<P>>,
+    left: LeftOut,
+}
+
+/// The spare programs a load found no command pages for: by kind, which ones.
+#[derive(Default)]
+struct LeftOut(std::collections::BTreeMap<String, Vec<String>>);
+
+impl LeftOut {
+    fn add(&mut self, kind: String, which: String) {
+        self.0.entry(kind).or_default().push(which);
+    }
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("no spare program left out");
+        }
+        f.write_str("left out for want of command pages:")?;
+        for (i, (kind, which)) in self.0.iter().enumerate() {
+            write!(f, "{} {kind} {}", if i > 0 { ";" } else { "" }, which.join(" "))?;
+        }
+        Ok(())
+    }
 }
 
 /// What a load that takes images runs beside the text programs.
@@ -113,9 +136,9 @@ struct ImagePrograms<P> {
 
 /// A tile's programs between the front and the tail of a global layer.
 struct Between<P> {
-    /// By global layer, then by block of [`RUN`] chunks from chunk 1, the block's first one, two,
-    /// and so on chunks.
-    runs: Vec<Vec<Vec<P>>>,
+    /// By global layer, then by first chunk from chunk 1 on, the runs of chunks by their length.
+    /// Single chunks are always there; longer runs begin [`RUN`] chunks apart.
+    runs: Vec<Vec<ByWidth<P>>>,
     /// By chunk count, the merge of all chunks.
     merge: Vec<P>,
 }
@@ -124,23 +147,30 @@ impl<P> Between<P> {
     /// The programs over `nch` chunks of global layer `g` (chunk 0 ran with the layer's front).
     fn seq(&self, g: usize, nch: usize) -> Result<Vec<&P>> {
         let missing = || format!("no programs for {nch} chunks of global layer {g}");
-        let blocks = self.runs.get(g).ok_or_else(missing)?;
-        let mut v = Vec::new();
-        for (block, len) in chunk_blocks(nch as u32) {
-            v.push(blocks.get(block).and_then(|x| x.get(len - 1)).ok_or_else(missing)?);
-        }
+        let mut v = chunk_runs(self.runs.get(g).ok_or_else(missing)?, nch as u32).ok_or_else(missing)?;
         v.push(nch.checked_sub(1).and_then(|i| self.merge.get(i)).ok_or_else(missing)?);
         Ok(v)
     }
 
     fn all(self) -> impl Iterator<Item = P> {
-        self.runs.into_iter().flatten().flatten().chain(self.merge)
+        self.runs.into_iter().flatten().flat_map(ByWidth::into_values).chain(self.merge)
     }
 }
 
 impl<P> Programs<P> {
+    /// Which spare programs a load has: the chunk counts of its steps, plain and drafting, and how
+    /// many of a prompt's chunk runs are longer than one chunk.
+    fn told(&self) -> String {
+        let runs = self.between.iter().flat_map(|b| b.runs.iter().flatten()).map(|x| x.widths().len() - 1).sum::<usize>();
+        let drafting = self.draft.as_ref().map_or_else(String::new, |d| {
+            let v: Vec<String> = d.ks.iter().zip(&d.verify).map(|(k, v)| format!("k {k} {:?}", v.widths())).collect();
+            format!(", drafting {} passes {:?}", v.join(" "), d.draft.widths())
+        });
+        format!("step chunks {:?}{drafting}, {runs} longer prompt runs; {}", self.step.widths(), self.left)
+    }
+
     fn all(self) -> Vec<P> {
-        let mut v: Vec<P> = self.step.into_iter().flatten().collect();
+        let mut v: Vec<P> = self.step.into_values().flatten().collect();
         v.extend(self.draft.into_iter().flat_map(DraftPrograms::all));
         v.extend(self.tile);
         v.extend(self.pairs);
@@ -220,54 +250,166 @@ fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&m
         }
         p.finish(Bind::Card(b), &reuse, what)
     })
-    .map_err(|err| format!("prepare {what}: {err}").into())
 }
 
-/// Makes one program from what emits its operations.
-pub(super) type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
+/// Emits one program.
+pub(super) type Emitter<'a> = dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()> + 'a;
 
-fn build_programs<P>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
+/// Makes the programs of a load. Command memory is a pool of fixed size, so a load makes the
+/// programs that serve every request first, and then the ones that only save time while there is
+/// room.
+pub(super) trait Prepare {
+    type P;
+    fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Self::P>;
+    /// `None` without room for it.
+    fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<Self::P>>;
+    fn release(&mut self, v: Vec<Self::P>) -> Result<()>;
+    /// A stage of the load begins.
+    fn stage(&mut self, _what: &str) {}
+}
+
+/// The `n` programs of one set. A `spare` set is made whole, or released again and `None`.
+pub(super) fn set<M: Prepare>(m: &mut M, spare: bool, n: usize, what: impl Fn(usize) -> String, mut f: impl FnMut(usize, &mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<Option<Vec<M::P>>> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut emit = |p: &mut Prog, b: Bind<'_, '_>| f(i, p, b);
+        if !spare {
+            v.push(m.make(&what(i), &mut emit)?);
+        } else if let Some(p) = m.spare(&what(i), &mut emit)? {
+            v.push(p);
+        } else {
+            m.release(v)?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(v))
+}
+
+/// Command pages a load leaves free of spare programs: the copies of kept and parked prompts and
+/// the step taps are prepared behind them.
+const COPY_PAGES: usize = 2048;
+
+/// [`Prepare`] on a session.
+struct OnCard<'a, 'e> {
+    session: &'a mut DagSession,
+    emit: &'a Emit<'e>,
+    /// Programs made so far.
+    made: usize,
+}
+
+impl OnCard<'_, '_> {
+    fn pages(&self) -> String {
+        let (free, total) = (self.session.free_command_pages(), self.session.total_command_pages());
+        format!("{} programs in {} of {total} command pages", self.made, total.saturating_sub(free))
+    }
+}
+
+impl Prepare for OnCard<'_, '_> {
+    type P = PreparedDag;
+
+    fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
+        let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
+        self.made += 1;
+        Ok(p)
+    }
+
+    // TODO(rusty-bends-overhaul): a spare program is made only with more than COPY_PAGES pages
+    // free, and one that finds no room leaves the session as it was.
+    fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<PreparedDag>> {
+        if self.session.free_command_pages() <= COPY_PAGES {
+            return Ok(None);
+        }
+        match prepare(self.session, self.emit, what, f) {
+            Ok(p) => {
+                self.made += 1;
+                Ok(Some(p))
+            }
+            Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => Ok(None),
+            Err(e) => Err(format!("prepare {what}: {e}, after {}", self.pages()).into()),
+        }
+    }
+
+    fn stage(&mut self, what: &str) {
+        eprintln!("[g4-direct] {what}: {} so far", self.pages());
+    }
+
+    fn release(&mut self, v: Vec<PreparedDag>) -> Result<()> {
+        self.made -= v.len();
+        v.into_iter().try_for_each(|p| self.session.release(p))
+    }
+}
+
+fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m: &mut M) -> Result<Programs<M::P>> {
     let l = e.l;
     let d = &l.d;
-    let widths = widths(l.chunks());
-    phase("preparing Gemma 4 Direct step programs");
-    let step = super::draft::step_programs(e, &widths, STEP_ROWS, prep)?;
-    let draft = super::draft::programs(e, &widths, ks, prep)?;
     let chunks = l.chunks();
-    phase("preparing Gemma 4 Direct prompt programs");
+    let begin = |m: &mut M, what: &str| {
+        phase(&format!("preparing Gemma 4 Direct {what}"));
+        m.stage(what);
+    };
+    let mut left = LeftOut::default();
+    begin(m, "step programs");
+    let mut step = ByWidth::default();
+    let mut draft = l.draft.as_ref().map(|_| DraftPrograms::new(ks));
+    // The programs of every kind of step over `nch` chunks. A plain step runs beside the drafting
+    // ones only at the end of the context or when a request asks for it.
+    let mut steps = |m: &mut M, left: &mut LeftOut, nch: u32, spare: bool| -> Result<()> {
+        let mut keep = |into: &mut ByWidth<Vec<M::P>>, v: Option<Vec<M::P>>, kind: String| match v {
+            Some(v) => into.insert(nch, v),
+            None => left.add(kind, nch.to_string()),
+        };
+        if let Some(dr) = &mut draft {
+            keep(&mut dr.draft, super::draft::draft_programs(e, nch, m, spare)?, "draft passes over chunks".into());
+            for (&k, have) in dr.ks.iter().zip(&mut dr.verify) {
+                keep(have, super::draft::step_programs(e, nch, k + STEP_ROWS, m, spare)?, format!("steps of {k} drafts over chunks"));
+            }
+        }
+        keep(&mut step, super::draft::step_programs(e, nch, STEP_ROWS, m, spare)?, "plain steps over chunks".into());
+        Ok(())
+    };
+    let need = coarse(chunks);
+    for &nch in &need {
+        steps(m, &mut left, nch, false)?;
+    }
+    begin(m, "prompt programs");
     let t = TILE;
     let [a0, a1] = &l.tile;
     let units = units(d);
     let mut tile = Vec::with_capacity(units.len());
     for &u in &units {
-        tile.push(prep(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0, false))?);
+        tile.push(m.make(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0, false))?);
     }
     let mut pairs = Vec::with_capacity(units.len());
     for w in units.windows(2) {
-        pairs.push(prep(&format!("tiles {:?} and {:?}", w[1], w[0]), &mut |p, b| {
+        pairs.push(m.make(&format!("tiles {:?} and {:?}", w[1], w[0]), &mut |p, b| {
             e.unit(p, b, w[1], a0, false)?;
             p.beside();
             e.unit(p, b, w[0], a1, false)
         })?);
     }
     let end = *units.last().ok_or("a model without layers")?;
-    let last = prep(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false))?;
-    let mut between = |a: &Acts| -> Result<Between<P>> {
+    let last = m.make(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false))?;
+    let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
+    let run = |m: &mut M, a: &Acts, g: usize, first: u32, len: u32, spare: bool| {
+        set(m, spare, 1, |_| format!("tile layer {g} chunks {first}+{len}"), |_, p, b| e.chunk_run(p, b, g, a, t, first, len))
+    };
+    let mut between = |a: &Acts| -> Result<Between<M::P>> {
         let mut runs = Vec::new();
-        for g in (0..d.n_layers).filter(|&x| d.is_global(x)) {
-            let mut blocks = Vec::new();
-            for first in (1..chunks).step_by(RUN as usize) {
-                let lens = 1..=RUN.min(chunks - first);
-                blocks.push(lens.map(|len| prep(&format!("tile layer {g} chunks {first}+{len}"), &mut |p, b| e.chunk_run(p, b, g, a, t, first, len))).collect::<Result<Vec<_>>>()?);
+        for &g in &globals {
+            let mut by_first = Vec::new();
+            for first in 1..chunks {
+                let mut v = ByWidth::default();
+                run(m, a, g, first, 1, false)?.into_iter().flatten().for_each(|p| v.insert(1, p));
+                by_first.push(v);
             }
-            runs.push(blocks);
+            runs.push(by_first);
         }
-        let merge = (1..=chunks).map(|nch| prep(&format!("tile merge {nch}"), &mut |p, b| e.merge(p, b, a, t, nch))).collect::<Result<Vec<_>>>()?;
+        let merge = (1..=chunks).map(|nch| m.make(&format!("tile merge {nch}"), &mut |p, b| e.merge(p, b, a, t, nch))).collect::<Result<Vec<_>>>()?;
         Ok(Between { runs, merge })
     };
-    let between = [between(a0)?, between(a1)?];
+    let mut between = [between(a0)?, between(a1)?];
     let mut readout = |a: &Acts| {
-        prep("readout", &mut |p, b| {
+        m.make("readout", &mut |p, b| {
             e.select(p, b, a)?;
             e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
         })
@@ -275,23 +417,46 @@ fn build_programs<P>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), prep: &mut 
     let readout = [readout(a0)?, readout(a1)?];
     let images = match (&l.soft, units.as_slice()) {
         (Some(z), &[u0, u1, ..]) => {
-            let mut gather = |a: &Acts| prep("image tile rows", &mut |p, b| e.gather_rows(p, b, a, t));
+            let mut gather = |a: &Acts| m.make("image tile rows", &mut |p, b| e.gather_rows(p, b, a, t));
             let gather = [gather(a0)?, gather(a1)?];
             Some(ImagePrograms {
                 gather,
-                first: prep("image tile start", &mut |p, b| e.unit(p, b, u0, a0, true))?,
-                pair: prep("second image tile start", &mut |p, b| {
+                first: m.make("image tile start", &mut |p, b| e.unit(p, b, u0, a0, true))?,
+                pair: m.make("second image tile start", &mut |p, b| {
                     e.unit(p, b, u1, a0, false)?;
                     p.beside();
                     e.unit(p, b, u0, a1, true)
                 })?,
-                dense: prep("image dense", &mut |p, _| e.soft_dense(p, z))?,
-                project: prep("image projection", &mut |p, b| e.soft_project(p, b, z))?,
+                dense: m.make("image dense", &mut |p, _| e.soft_dense(p, z))?,
+                project: m.make("image projection", &mut |p, b| e.soft_project(p, b, z))?,
             })
         }
         _ => None,
     };
-    Ok(Programs { widths, step, draft, tile, pairs, last, between, readout, images })
+    // Spare programs, the ones that save most first: whole runs of chunks, which keep both engines
+    // busy; steps that read fewer empty keys, from the longest caches down; the rest of the runs.
+    begin(m, "spare programs");
+    let mut runs = |m: &mut M, left: &mut LeftOut, lens: std::ops::RangeInclusive<u32>| -> Result<()> {
+        for (i, &g) in globals.iter().enumerate() {
+            for (slot, (at, a)) in between.iter_mut().zip(&l.tile).enumerate() {
+                for first in (1..chunks).step_by(RUN as usize) {
+                    for len in lens.clone().filter(|len| first + len <= chunks) {
+                        match run(m, a, g, first, len, true)? {
+                            Some(v) => v.into_iter().for_each(|p| at.runs[i][first as usize - 1].insert(len, p)),
+                            None => left.add(format!("tile {slot} layer {g} chunks"), format!("{first}+{len}")),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    runs(m, &mut left, RUN..=RUN)?;
+    for nch in widths(chunks).into_iter().rev().filter(|w| !need.contains(w)) {
+        steps(m, &mut left, nch, true)?;
+    }
+    runs(m, &mut left, 2..=RUN - 1)?;
+    Ok(Programs { step, draft, tile, pairs, last, between, readout, images, left })
 }
 
 /// Copies a checkpoint matrix `[n][k]` into its padded device matrix, zero beyond the source.
@@ -487,16 +652,17 @@ impl Resident {
             let t1 = Instant::now();
             let phase = |what: &str| live.set_phase("loading", what);
             let ks: Vec<u32> = drafter.iter().flat_map(|c| c.ks.iter().map(|&k| k as u32)).collect();
-            let progs = build_programs(&emit, &ks, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
+            let progs = build_programs(&emit, &ks, &phase, &mut OnCard { session: &mut session, emit: &emit, made: 0 })?;
             let fp = session.command_footprint();
             let pages = (fp.command_pages, session.free_command_pages());
             eprintln!(
-                "[g4-direct] programs ready in {:.1} s: ctx {ctx}, chunks {}, cmd_pages {}, free_pages {}, kernel_windows {}",
+                "[g4-direct] programs ready in {:.1} s: ctx {ctx}, chunks {}, cmd_pages {}, free_pages {}, kernel_windows {}; {}",
                 t1.elapsed().as_secs_f64(),
                 layout.chunks(),
                 pages.0,
                 pages.1,
-                fp.kernel_windows
+                fp.kernel_windows,
+                progs.told()
             );
             let taps = match tapping.and_then(|t| t.plan) {
                 Some(plan) => {
@@ -705,8 +871,7 @@ impl Resident {
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let i = width_for(&pr.widths, pos).ok_or("a step past the widest programs")?;
-        let seq: Vec<&PreparedDag> = pr.step[i].iter().collect();
+        let seq: Vec<&PreparedDag> = pr.step.holding(pos).ok_or("a step past the widest programs")?.iter().collect();
         submit(session, taps, &seq, "Gemma 4 step")?;
         self.committed(pos, STEP_ROWS, STEP_ROWS)
     }
@@ -757,7 +922,7 @@ impl Resident {
                     for (d, _) in out {
                         let _ = self.session.release(d);
                     }
-                    return Err(e);
+                    return Err(format!("prepare {what}: {e}").into());
                 }
             }
         }
@@ -808,12 +973,45 @@ impl Resident {
     }
 }
 
+/// [`Prepare`] on the host: a program is its operation count, and `spare` more spare ones fit.
+#[cfg(test)]
+struct OnHost<'a, 'e> {
+    emit: &'a Emit<'e>,
+    data: &'a [Span],
+    spare: usize,
+}
+
+#[cfg(test)]
+impl Prepare for OnHost<'_, '_> {
+    type P = usize;
+
+    fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<usize> {
+        let mut p = Prog::default();
+        f(&mut p, Bind::Host(self.data))?;
+        Ok(p.finish(Bind::Host(self.data), &self.emit.reuse(), what)?.len())
+    }
+
+    fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<usize>> {
+        if self.spare == 0 {
+            return Ok(None);
+        }
+        self.spare -= 1;
+        self.make(what, f).map(Some)
+    }
+
+    fn release(&mut self, v: Vec<usize>) -> Result<()> {
+        self.spare += v.len();
+        Ok(())
+    }
+}
+
 /// Builds every program of a `ctx`-position load on the host, at a stand-in device address, as a
 /// session would before preparing it: each launch passes its kernel's contract and the SDK's
 /// binding, and each program the SDK's dataflow check. `files` are the table's kernel files, in
-/// table order; `extra` are more programs to build the same way. Returns the operations of all.
+/// table order; `extra` are more programs to build the same way, and `spare` is how many spare
+/// programs there is room for. Returns the operations of all.
 #[cfg(test)]
-pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>, spare: usize) -> Result<usize> {
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
     let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
@@ -822,17 +1020,28 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
     let text = g2cf_exec::arena::Arena::hbm((BASE + arena).next_multiple_of(window), window)?.backing();
     let kernels = Kernels::host(files, &data, text)?;
     let emit = Emit::new(&kernels, &layout);
-    let reuse = emit.reuse();
-    let host = |what: &str, f: &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>| -> Result<usize> {
-        let mut p = Prog::default();
-        f(&mut p, Bind::Host(&data))?;
-        Ok(p.finish(Bind::Host(&data), &reuse, what)?.len())
-    };
     let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
-    let mut ops: usize = build_programs(&emit, &ks, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
+    let mut m = OnHost { emit: &emit, data: &data, spare };
+    let progs = build_programs(&emit, &ks, &|_| {}, &mut m)?;
+    // from three chunks on there is a run of two, which is a spare program
+    if spare == usize::MAX && !progs.left.0.is_empty() || spare == 0 && layout.chunks() > 2 && progs.left.0.is_empty() {
+        return Err(format!("room for {spare} spare programs, and {}", progs.left).into());
+    }
+    // whatever spare programs there are, every tile and every step has its programs
+    let units = units(d);
+    for nch in 1..=layout.chunks() {
+        progs.prompt(&units, &[nch as usize, nch as usize], [false; 2])?;
+        let pos = nch * CHUNK - 1;
+        progs.step.holding(pos).ok_or("a step without programs")?;
+        if let Some(dr) = &progs.draft {
+            dr.draft.holding(pos).ok_or("a draft pass without programs")?;
+            dr.verify.iter().try_for_each(|v| v.holding(pos).map(drop)).ok_or("a drafting step without programs")?;
+        }
+    }
+    let mut ops: usize = progs.all().into_iter().sum();
     for (what, f) in extra {
         let mut f = Some(f);
-        ops += host(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
+        ops += m.make(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
     }
     Ok(ops)
 }
@@ -849,7 +1058,7 @@ pub(crate) enum Probe<'a> {
     Unit(usize),
     Pair(usize),
     /// `len` chunks from chunk 1 of the first tile's first global layer.
-    Run(usize),
+    Run(u32),
     /// Program `part` of a step over the narrowest width (the last one ends with the readout).
     Step(usize),
 }
@@ -861,8 +1070,8 @@ impl Probe<'_> {
             Probe::TileMerge(nch) => nch.checked_sub(1).and_then(|i| pr.between[0].merge.get(i)).ok_or_else(|| format!("no merge program for {nch} chunks"))?,
             Probe::Unit(i) => pr.tile.get(i).ok_or_else(|| format!("no tile unit {i}"))?,
             Probe::Pair(i) => i.checked_sub(1).and_then(|i| pr.pairs.get(i)).ok_or_else(|| format!("no tile pair {i}"))?,
-            Probe::Run(len) => (|| pr.between[0].runs.first()?.first()?.get(len.checked_sub(1)?))().ok_or_else(|| format!("no run of {len} chunks"))?,
-            Probe::Step(part) => pr.step[0].get(part).ok_or_else(|| format!("no step program {part}"))?,
+            Probe::Run(len) => (|| pr.between[0].runs.first()?.first()?.within(len).filter(|x| x.0 == len))().ok_or_else(|| format!("no run of {len} chunks"))?.1,
+            Probe::Step(part) => pr.step.holding(0).and_then(|v| v.get(part)).ok_or_else(|| format!("no step program {part}"))?,
         })
     }
 }
@@ -886,14 +1095,30 @@ mod tests {
             return;
         }
         let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
-        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0)] {
+        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 40_960, None, 4), (b31(), 262_144, None, 4)] {
             let d = plan::dims(&spec).unwrap();
-            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist12().decoder_dims(&d), k });
+            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
-            let ops = host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
-            assert!(ops > 0);
+            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl), spare).unwrap_or_else(|e| panic!("{} layers at {ctx}, {spare} spare: {e}", d.n_layers));
+            if ctx > 65_536 {
+                ops(usize::MAX);
+                continue;
+            }
+            // room for no spare program, for a part of a set, and for all
+            let [none, few, all] = [0, 45, usize::MAX].map(ops);
+            assert!(none > 0 && none <= few && few <= all && (ctx < 40_960 || none < few && few < all), "{none} {few} {all}");
         }
+    }
+
+    #[test]
+    fn a_load_names_the_spare_programs_it_left_out() {
+        let mut l = LeftOut::default();
+        assert_eq!(l.to_string(), "no spare program left out");
+        l.add("plain steps over chunks".into(), "3".into());
+        l.add("tile 0 layer 5 chunks".into(), "1+4".into());
+        l.add("plain steps over chunks".into(), "5".into());
+        assert_eq!(l.to_string(), "left out for want of command pages: plain steps over chunks 3 5; tile 0 layer 5 chunks 1+4");
     }
 
     #[test]

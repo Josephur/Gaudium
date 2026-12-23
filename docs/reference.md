@@ -1460,11 +1460,12 @@ Generate options:
                         not hold is refused with the plan's byte counts. Per-layer
                         inputs and shared-key layers, block drafters, drafters with
                         ordered embeddings (the E sizes), FP8, audio and vision
-                        towers are refused for now; 12B, which has no tower, takes
+                        towers are refused for now: 31B serves text with
+                        --no-vision; 12B, which has no tower, takes
                         images. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
-                        sliding-window K/V, 0.63 GiB on 12B).
+                        sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).
                         With a staged --direct-nic profile it runs the NIC taps
                         (the radar where a global layer has at most 1,024 key
                         elements a position: 12B, not 31B).
