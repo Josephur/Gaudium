@@ -11,13 +11,13 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, LayoutError
 /// Widest column group of the repeated long walk.
 const REPEAT_COLUMNS: u32 = 32768;
 
-/// Whether the packed walks take K and N: K in `4096..=32768` by 128, N a positive multiple
-/// of 512. A width outside that runs zero-padded or on another walk.
+/// Whether the packed walks take K and N: K in `128..=32768` and N in `128..=262144`, both by
+/// 128. A width outside that runs zero-padded or on another walk.
 // TODO(rusty-bends-overhaul): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
 // m in 1..=256 and every m in {256, 512, 768, 1024} on dense aligned views.
 #[cfg(test)]
 pub(crate) const fn fits(k: u32, n: u32) -> bool {
-    k >= 4096 && k <= 32768 && k.is_multiple_of(128) && n > 0 && n.is_multiple_of(512)
+    k >= 128 && k <= 32768 && k.is_multiple_of(128) && n >= 128 && n <= 262_144 && n.is_multiple_of(128)
 }
 
 /// Whether `m` rows take the panel walk.
@@ -35,7 +35,8 @@ pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Ge
     if panel(m) {
         let g = Gemm::bf16_panel_nk(m, k, n, a, b, c)?;
         let height = if m.is_multiple_of(512) { 512 } else { 256 };
-        Ok(g.with_panel_walk(height, n.clamp(512, REPEAT_COLUMNS), false).unwrap_or(g))
+        // The last column block clips to N.
+        Ok(g.with_panel_walk(height, n.next_multiple_of(512).min(REPEAT_COLUMNS), false).unwrap_or(g))
     } else {
         let g = Gemm::bf16_long_nk(m, k, n, a, b, c)?;
         Ok(if m <= 16 { g.with_repeated_nk(REPEAT_COLUMNS).unwrap_or(g) } else { g })
@@ -79,18 +80,18 @@ mod tests {
 
     #[test]
     fn every_row_count_of_a_step_and_a_tile_plans() {
-        for (k, n) in [(4096, 4096), (4096, 15360), (15360, 4096), (4096, 262_144), (5376, 21504)] {
+        for (k, n) in [(4096, 4096), (4096, 15360), (3840, 15360), (15360, 3840), (3840, 2048), (4096, 262_144), (3840, 262_144), (5376, 21504), (8192, 5376), (1536, 256)] {
             assert!(fits(k, n));
             for m in [1, 2, 16, 17, 64, 256, 512, 1024] {
-                if panel(m) && n > 32768 {
-                    // The panel walk takes N up to 32,768: a readout runs on the step's rows.
-                    assert!(bf16_nk(m, k, n, spans(m, k, n)).is_err());
-                    continue;
+                let g = bf16_nk(m, k, n, spans(m, k, n)).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));
+                // One activation of each engine pair covers up to 32,768 columns of a row block.
+                if panel(m) {
+                    let height = if m.is_multiple_of(512) { 512 } else { 256 };
+                    assert_eq!(g.tile_count(), m / height * n.div_ceil(REPEAT_COLUMNS), "{m}x{k}x{n}");
                 }
-                bf16_nk(m, k, n, spans(m, k, n)).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));
             }
         }
-        assert!(!fits(3840, 4096) && !fits(4096, 3840) && !fits(4096, 0));
+        assert!(!fits(3900, 4096) && !fits(4096, 3900) && !fits(4096, 0) && !fits(0, 4096));
     }
 
     fn f32_spans(m: u32, k: u32, n: u32) -> [Span; 3] {
