@@ -1442,6 +1442,21 @@ Generate options:
                         positions (at most 16, about 0.15 GiB each with a drafter,
                         less without) of its sliding-window K/V are copied. A follow-up
                         turn resumes at the last kept multiple of 1024 tokens.
+  --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
+                        (--generate first). One lane, BF16 weights, K/V and readout,
+                        K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
+                        the model's max_position_embeddings; a context the card does
+                        not hold is refused with the plan's byte counts. Per-layer
+                        inputs and shared-key layers, drafters, FP8, images and prefix
+                        reuse are refused for now.
+                        Kernels come from --kernels.
+                        With --serve, --g4-direct-model <id> selects a Gemma 4
+                        alias it serves (repeatable). --g4-direct-worker is an
+                        internal socket entry point.
+  --g4-direct-check     With --g4-direct: run the first sliding and the first global
+                        layer on the prompt's embedding (up to 40 rows, then 4 steps)
+                        against a host reference from the checkpoint, print the
+                        error of each, then generate --max-new tokens greedily.
   --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant
                         at K=15. With --dfusion-file, --draft-model is also
                         accepted. Omit both to learn a seed with DFusion.
