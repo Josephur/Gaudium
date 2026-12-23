@@ -133,6 +133,8 @@ pub(crate) fn start_dspine(
     // while a tap option is set.
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
+    // (the kept positions are decided here, once, and the worker plans them as told)
+    let cfg = &ds::kept_config(cfg, profile.is_some())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
     let client = Client {

@@ -483,6 +483,7 @@ fn harness_with(
         vision_host_mb: 0,
             audio_max_tokens: 0,
             prefix_slots: 0,
+            prefix_cache_asked: false,
             mcp_proxy: ProxyOptions::default(),
             pdf: crate::pdf::Limits::default(),
             tls_cert: None,
@@ -2627,6 +2628,7 @@ fn served_engine_configuration_follows_the_server_options() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 5,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
         tls_cert: None,
@@ -3083,6 +3085,7 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
             h6: "unused".into(),
             profile: Some("unused".into()),
             bytes: 1,
+            kept: [0; 2],
         };
         direct::Comparison::Aliases([(name, worker)].into())
     };
@@ -3529,6 +3532,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
         tls_cert: None,
@@ -3749,6 +3753,7 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
         tls_cert: None,
@@ -6020,6 +6025,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         tls_cert: None,
         tls_key: None,
@@ -6148,6 +6154,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         tls_cert: None,
         tls_key: None,
@@ -8442,6 +8449,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
         tls_cert: None,
@@ -8993,6 +9001,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         tls_cert: None,
         tls_key: None,
@@ -9142,6 +9151,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         tls_cert: None,
         tls_key: None,
@@ -9338,9 +9348,10 @@ fn the_context_picker_offers_the_cards_yarn_context_and_a_direct_owners_limit() 
     let cap = |id: &str| super::context::cap_of(&cfg, id, super::context::offered(&cfg, id, &dir));
     assert_eq!(cap("auto"), 1_048_576, "the card's YaRN context");
     assert_eq!(cap("native"), 262_144, "the stated positions without YaRN");
-    assert_eq!(cap("q38-direct"), 262_144, "the Direct Qwen3.8 owner's limit, not the Synapse one");
+    assert_eq!(cap("q38-direct"), 1_048_576, "the Direct Qwen3.8 owner reaches the card's YaRN context");
     assert_eq!(cap("q4-direct"), 1_048_576);
     assert_eq!(super::context::with(&cfg, "auto", 1_048_576).map(|(_, n)| n), Ok(1_048_576));
-    assert!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).is_err());
+    assert_eq!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).map(|(_, n)| n), Ok(262_144 + KV_CHUNK));
+    assert!(super::context::with(&cfg, "q38-direct", 1_048_576 + KV_CHUNK).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }

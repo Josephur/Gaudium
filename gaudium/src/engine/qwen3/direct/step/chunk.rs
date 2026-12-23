@@ -1523,7 +1523,7 @@ mod seeded_tests {
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let full = Arena::hbm(slab.address() + l.bytes, storage(l.prompt_rows))?.backing();
             let mut lib = Library::new();
-            let _plan = pages::Plan::new(&l, slab, &mut lib, dir, fp8, None, None)?;
+            let _plan = pages::Plan::new(&l, slab, &mut lib, dir, fp8, None, None, crate::engine::qwen3::direct::commands::Forms::all(l.paged_groups()))?;
             for (t, g) in &gs {
                 let t = *t;
                 if t < 64 {

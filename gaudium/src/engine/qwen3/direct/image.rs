@@ -32,13 +32,14 @@ impl Images {
         model: &VisionSpec,
         ids: &[u32],
         images: Vec<PreparedImage>,
+        limit: u64,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Self, Fault> {
         let grids = images
             .iter()
             .map(|img| (img.grid_h, img.grid_w))
             .collect::<Vec<_>>();
-        let layout = Self::plan(model, ids, &grids).map_err(|e| e.to_string())?;
+        let layout = Self::plan(model, ids, &grids, limit).map_err(|e| e.to_string())?;
         if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
             return Err(Fault::Request("incomplete image encoding".into()));
         }
@@ -48,14 +49,16 @@ impl Images {
         Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
-    // and patch grids account for the exact rows of the projected images.
+    // and patch grids account for the exact rows of the projected images, inside the context of
+    // `limit` positions.
     pub(super) fn plan(
         model: &VisionSpec,
         ids: &[u32],
         grids: &[(usize, usize)],
+        limit: u64,
     ) -> Result<PromptLayout> {
         if ids.is_empty()
-            || ids.len() > super::LONG as usize
+            || ids.len() as u64 > limit
             || model.out_hidden != 5120
             || model.merge != 2
             || grids.is_empty()
@@ -89,7 +92,7 @@ impl Images {
     pub(super) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
         if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256 | 512)
             || u64::from(pos) + u64::from(t) > limit
-            || !super::supported_context(limit)
+            || !super::whole_pages(limit)
         {
             return Err("invalid visual step".into());
         }
@@ -131,7 +134,7 @@ pub(super) fn positions(
     rows: Range<usize>,
     limit: u64,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    if !super::supported_context(limit)
+    if !super::whole_pages(limit)
         || rows.start > rows.end
         || rows.end as u64 > limit
         || s.rotary_dim != 64

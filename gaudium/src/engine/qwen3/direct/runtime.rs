@@ -1074,10 +1074,10 @@ pub(super) fn run(
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let choices = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?
-        .for_context(layout.long())?;
+        .for_context(layout.paged_groups())?;
     if park.is_some() {
         let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
-            .for_context(layout.long())?;
+            .for_context(layout.paged_groups())?;
         let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
         if a != b {
             eprintln!("[gaudium] Direct {source} prefix park: its copies leave command sets {:03x} where the load prepares {a:03x} without them", b);
@@ -1348,6 +1348,7 @@ pub(super) fn run(
                     load.model.fp8_weights,
                     prob_sram,
                     values8,
+                    choice.forms,
                 )
             })
             .transpose()?;
@@ -1360,6 +1361,9 @@ pub(super) fn run(
                 "[gaudium] Direct long attention programs: {:?}",
                 s.command_footprint()
             );
+            for (kind, [n, calls, used]) in pages.as_ref().map(|p| p.census()).into_iter().flatten() {
+                eprintln!("[gaudium] Direct long attention {kind}: {n} programs, {calls} calls, {used} command pages");
+            }
         }
         let mut code = BTreeMap::new();
         let mut readouts = BTreeMap::new();
@@ -1821,7 +1825,7 @@ impl Runner<'_> {
                 let patches = r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum();
                 let images = std::mem::take(&mut r.images);
                 self.lease.before_program()?;
-                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, &cancelled) {
+                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, self.layout.context(), &cancelled) {
                     Ok(im) => im,
                     Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
                     Err(_) if cancelled() => {
@@ -2501,7 +2505,7 @@ pub(super) fn plans(
                 continue;
             }
             let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
-            choices.extend(p.for_context(layout.long())?.into_iter().map(|c| (visual, c)));
+            choices.extend(p.for_context(layout.paged_groups())?.into_iter().map(|c| (visual, c)));
         }
         choices
             .into_iter()
