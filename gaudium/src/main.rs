@@ -451,9 +451,9 @@ fn print_usage() {
          \x20                       value is for every model without its own. The value is a\n\
          \x20                       ceiling: parking is planned after the context and everything\n\
          \x20                       else and takes what is left (the start log says how many slots\n\
-         \x20                       a load got); the graph engine parks nothing when nothing is\n\
-         \x20                       left, a Direct engine refuses the load with the numbers when not\n\
-         \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
+         \x20                       a load got). When not even one slot fits, nothing is parked and\n\
+         \x20                       the log says why with the numbers: a context is never refused\n\
+         \x20                       for parking. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
          \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
@@ -476,6 +476,31 @@ fn print_usage() {
          \x20                       read back right, else the load says why and copies by d2d;\n\
          \x20                       the Direct engines always copy by their own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
+         \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
+         \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
+         \x20                       for its user only) copies that part from disk and reads only\n\
+         \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
+         \x20                       and a context above 4,096. A file is taken only by a load of\n\
+         \x20                       the same build of this program, checkpoint, drafter, kernels,\n\
+         \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
+         \x20                       when every checksum holds; otherwise the log says why and the\n\
+         \x20                       prompt is read. A restored prompt skips the code that reads\n\
+         \x20                       prompts: never use one to qualify a change of that code (see\n\
+         \x20                       docs/prompt-store.md)\n\
+         \x20 --prompt-save <last|N>\n\
+         \x20                       Also save prompts there: at the last position before the end\n\
+         \x20                       the engine can resume from, or at the last one up to row N.\n\
+         \x20                       32 KiB a row with FP8 K/V, 64 with BF16. Without room the\n\
+         \x20                       prompt is read and not saved. The files hold the prompt and\n\
+         \x20                       are readable by their user only; needs --prompt-store\n\
+         \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
+         \x20                       make room for a new one. A save also leaves 5 GiB of the disk\n\
+         \x20                       free; needs --prompt-store\n\
+         \x20 --prompt-store-any-build\n\
+         \x20                       Also take files another build of this program wrote, for tests\n\
+         \x20                       of what comes after the prompt (default: they are skipped). A\n\
+         \x20                       fault in how that build read prompts stays in them; needs\n\
+         \x20                       --prompt-store\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -559,10 +584,9 @@ fn print_usage() {
          \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
          \x20                       recurrent state with its replay copies and the drafter's\n\
          \x20                       context; the attention rows stay in place). On Qwen4 and\n\
-         \x20                       Qwen3.8 Direct the context comes first: without this flag the\n\
-         \x20                       default count shrinks to what fits beside the context, down\n\
-         \x20                       to 0 (logged); an explicit N that does not fit is refused\n\
-         \x20                       with the numbers and the count that fits\n\
+         \x20                       Qwen3.8 Direct the context comes first: the count, given or\n\
+         \x20                       default, shrinks to what fits beside the context, down to 0\n\
+         \x20                       (logged with the numbers)\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -1205,7 +1229,7 @@ fn print_usage() {
          \x20                       output norm and gate, SwiGLU and residual norms run as two\n\
          \x20                       256-row halves so TPC and MME work overlap (token-identical).\n\
          \x20 GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8\n\
-         \x20                       prompt as 256-row pairs (256-row tiles with images). Default on:\n\
+         \x20                       prompt as 256-row pairs (256-row tiles where images are). Default:\n\
          \x20                       aligned 512-row tiles from row 0, whose paged attention runs only\n\
          \x20                       the KV pages they reach. Rounding differs between the two, so\n\
          \x20                       long FP8 replies can be worded differently (not token-identical).\n\
@@ -3793,6 +3817,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
+    if mg_h6.is_some() || direct_h6.is_some() {
+        gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
+    }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
     if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
@@ -6505,6 +6532,7 @@ fn main() {
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
+    let mut direct_store_args = 0;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -6516,6 +6544,7 @@ fn main() {
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
+    let mut prompts = gaudium::prompt_store::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
@@ -6602,6 +6631,18 @@ fn main() {
             }
         }) {
             Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match prompts.take_one(&mut args) {
+            Ok(true) => {
+                // (a standalone Direct owner takes these too)
+                direct_store_args += before - args.len();
+                continue;
+            }
             Ok(false) => break,
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -6611,7 +6652,7 @@ fn main() {
     }
     // Direct taps use only the independently authenticated deployment.
     // Reject any other front option before staging a Wave image or controls.
-    let direct_front = args.len() + direct_tap_args == original_count;
+    let direct_front = args.len() + direct_tap_args + direct_store_args == original_count;
     let mode = args.get(1).map(String::as_str);
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
@@ -6624,7 +6665,7 @@ fn main() {
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps");
+            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps and --prompt-store");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
@@ -6644,6 +6685,13 @@ fn main() {
         process::exit(2);
     }
     let park = match park.finish() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    };
+    let prompts = match prompts.finish() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -6770,6 +6818,9 @@ fn main() {
     }
     if let Some(opts) = park {
         gaudium::prefix_park::configure(opts);
+    }
+    if let Some(cfg) = prompts {
+        gaudium::prompt_store::configure(cfg);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

@@ -1495,6 +1495,35 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
     })?;
     Ok(())
 }
+// The largest context of BF16 weights with FP8 K/V fits the card alone. Parking and a kept position
+// asked for on the command line must not take it away.
+#[test]
+fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
+    use crate::engine::EngineConfig;
+    let (mut s, mut dc) = model(false);
+    s.kv_dtype = crate::verified::KvDtype::KvFp8;
+    plan_context(&mut dc, 4 * LONG)?;
+    let source = engine::Proposals::DSpine { draft: "draft".into(), dc };
+    let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+    (cfg.max_ctx, cfg.vision_max_patches, cfg.prefix_slots, cfg.prefix_cache_asked) = (4 * LONG, 0, 1, true);
+    cfg.park = Some(crate::prefix_park::Config { bytes: 15 << 30, rows: 100_000, copy: Default::default() });
+    let park = |c: &EngineConfig| runtime::park_plan(c, &s, &source, false).map_err(|e| e.to_string());
+    let plan = |c: &EngineConfig| {
+        let told = EngineConfig { park: None, park_told: park(c)?.map(|p| (p.slots, p.slot_rows())), ..c.clone() };
+        let plans = runtime::plans(&told, &s, &source, false, None).map_err(|e| e.to_string())?;
+        Ok(plans.iter().map(|r| r.total_bytes()).max().unwrap())
+    };
+    let card = crate::engine::direct_hbm::limit()?;
+    assert!(plan(&EngineConfig { direct_tall: Some(false), park: None, ..cfg.clone() })? > card, "the position does not fit");
+    let c = engine::settle(&cfg, false, || Some(card), plan, |c| Ok(park(c)?.map_or(0, |p| p.slots)))?;
+    assert_eq!((c.direct_tall, c.prefix_slots), (Some(false), 0));
+    assert!(park(&c)?.is_none() && plan(&c)? <= card);
+    // parking whose copies leave the programs no command pages is left out alone
+    let small = EngineConfig { max_ctx: LONG, ..cfg };
+    let c = engine::settle(&small, true, || Some(100), |c| if c.park.is_some() { Err("no command pages".into()) } else { Ok(90) }, |_| Ok(1))?;
+    assert_eq!((c.park, c.prefix_slots), (None, 1));
+    Ok(())
+}
 fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
     use crate::engine::EngineConfig;
     let (mut s, mut dc) = model(fp8);
@@ -1532,7 +1561,10 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
         let kept = card >= if tall { marks[3] } else { marks[1] };
         assert_eq!(settle(false, Some(card)), (tall, u64::from(kept)), "{at}");
         assert!(need(tall, u64::from(kept)) <= card, "{at}");
-        assert_eq!(settle(true, Some(card)), (fp8 || card >= marks[3], 1), "{at}");
+        // (asked for on the command line, a position comes before the tiles, and after the context)
+        let tall = fp8 || card >= if card >= marks[1] { marks[3] } else { marks[2] };
+        let kept = card >= if tall { marks[3] } else { marks[1] };
+        assert_eq!(settle(true, Some(card)), (tall, u64::from(kept)), "{at}");
     }
     assert_eq!(settle(false, None), (fp8, 1), "an unknown card");
     // programs that do not fit the command arena leave the tiles out, whatever the memory

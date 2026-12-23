@@ -542,7 +542,7 @@ impl super::Options {
     }
 
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
-    /// `--prefix-cache` count as asked, or the default count shrunk to what fits beside the
+    /// `--prefix-cache` count, or the default, shrunk to what fits beside the
     /// context in the card's HBM. The worker is told this count and plans it as told.
     /// `profile`: whether the load was given a staged NIC profile.
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
@@ -552,7 +552,7 @@ impl super::Options {
         let taps = taps.as_ref();
         let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
-        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), cfg.prefix_cache_asked, usable, |n| {
+        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
             match &cfg.spec {
                 Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
                 None => plan_total(&self.serving_plan(spec, n, None, taps)?),
@@ -607,9 +607,9 @@ impl super::Options {
 
     /// Prefix parking of a T=1 load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`): what
     /// its parent told a worker, or what is asked beside the rest of the plan in the card's HBM
-    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Refuses
-    /// the load, with the numbers, when not even one slot fits; parks nothing, with a log line,
-    /// when the load keeps no prompt position.
+    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Parks
+    /// nothing, with a log line, when not even one slot fits or the load keeps no prompt
+    /// position.
     pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
         let block = cfg.spec.is_some();
         self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)
@@ -1321,12 +1321,11 @@ fn parking_adds_its_arena_to_the_plan_and_nothing_else() {
     assert!(cache::park(&plan, 2, Some((4, 8192)), None, 0, None).is_err());
     assert_eq!(token.park_with(&spec, 2, None, Some((4, 4096)), false, None, false).unwrap(), Some(park));
     assert_eq!(token.park_with(&spec, 2, None, Some((0, 0)), false, None, false).unwrap(), None);
-    // no slot fits beside the rest of the plan: the load is refused with the numbers
+    // no slot fits beside the rest of the plan, or in the size asked: nothing is parked
     let base = plain.total_bytes();
-    let e = cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap_err().to_string();
-    assert!(e.contains("no slot of 0.21 GiB fits beside the rest of the plan"), "{e}");
+    assert_eq!(cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap(), None);
     let small = crate::prefix_park::Config { bytes: 100 << 20, ..ask };
-    assert!(cache::park(&plan, 2, None, Some(&small), 0, None).is_err());
+    assert_eq!(cache::park(&plan, 2, None, Some(&small), 0, None).unwrap(), None);
     // nothing asked, no kept position, or a block verifier: nothing is parked
     assert_eq!(token.park_with(&spec, 2, None, None, false, None, false).unwrap(), None);
     assert_eq!(token.park_with(&spec, 0, Some(&ask), None, false, None, false).unwrap(), None);
