@@ -38,7 +38,7 @@ pub(crate) fn report(l: &Layout) -> std::result::Result<(MemReport, u64), String
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
-    r.add(CatWeights, "target weights", "BF16 matrices and norms", b.weights);
+    r.add(CatWeights, "target weights", "padded BF16 matrices and norms", b.weights);
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
     r.add(CatKv, "target KV", "global caches", b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
