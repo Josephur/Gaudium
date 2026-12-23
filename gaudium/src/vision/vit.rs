@@ -29,7 +29,6 @@ use crate::synapse::ops::{as_param_bytes, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, vis_hbm_bytes, vis_plan_raise, VisDevice};
 use crate::vision::host_vit::{HostEncodeOutcome, HostVision};
-use crate::vision::mrope::{mrope_rows, PromptLayout};
 use crate::vision::packer::{pos_embed, vit_rope_tables, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
 use crate::vision::VisionSpec;
@@ -84,11 +83,10 @@ pub const BLOCK_WEIGHTS: &[&str] = &[
 /// Tensors bound per launch to the block ping-pong buffers or the embedding buffer.
 const CHAIN_TENSORS: &[&str] = &["v_x0", "vb_x_in", "vb_x_out", "vm_x_in", "v_merged"];
 
-/// Rows of the request RoPE table kept valid past `prompt + max_new` (speculative drafts read a
-/// few slots ahead of the accepted cursor).
-pub const ROPE_ROW_MARGIN: usize = 64;
+/// Rows of the request RoPE table kept valid past `prompt + max_new` (`rope::ROW_MARGIN`).
+pub const ROPE_ROW_MARGIN: usize = crate::engine::rope::ROW_MARGIN;
 
-/// Host pinned staging buffer for per-image inputs and RoPE rows.
+/// Host pinned staging buffer for per-image inputs.
 const VISION_STAGE_BYTES: usize = 8 * 1024 * 1024;
 
 fn generic_block_weight(name: &str) -> Option<&str> {
@@ -464,8 +462,6 @@ pub struct VisionTower {
     tables_grid: Option<(usize, usize)>,
     /// Launches of the previous image may still read the shared input buffers.
     compute_pending: bool,
-    /// Decoder RoPE rows `[lo, hi)` currently holding a vision request's positions.
-    rope_dirty: Option<(usize, usize)>,
     compile_ms: f64,
 }
 
@@ -552,7 +548,6 @@ impl VisionTower {
             pos_table: Vec::new(),
             tables_grid: None,
             compute_pending: false,
-            rope_dirty: None,
             compile_ms: 0.0,
         })
     }
@@ -1120,63 +1115,6 @@ impl VisionTower {
         Ok(())
     }
 
-    /// Rewrites the decoder's slot-indexed RoPE rows for the next request and restores rows a
-    /// previous vision request changed. `layout` is `None` for a text-only request (a no-op
-    /// unless rows are still dirty). Rows `[first image slot, row_hi)` take the layout's M-RoPE
-    /// positions. Returns the number of rows uploaded.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_request_rope(
-        &mut self,
-        dev: &HpuDevice,
-        rope_c_addr: u64,
-        rope_s_addr: u64,
-        theta: f64,
-        rotary_dim: usize,
-        layout: Option<&PromptLayout>,
-        row_hi: usize,
-    ) -> Result<u64, String> {
-        let new = layout
-            .and_then(|l| l.first_image_slot())
-            .filter(|&lo| lo < row_hi)
-            .map(|lo| (lo, row_hi));
-        let (lo, hi) = match (new, self.rope_dirty) {
-            (None, None) => return Ok(0),
-            (Some(n), None) => n,
-            (None, Some(d)) => d,
-            (Some(n), Some(d)) => (n.0.min(d.0), n.1.max(d.1)),
-        };
-        let mut stage = self.stage.take().ok_or("vision tower is not loaded")?;
-        let rows_per_chunk = (stage.len() / (128 * 4)).max(1);
-        let sections = self.vs.mrope_section;
-        let res = (|| -> Result<(), String> {
-            let mut a = lo;
-            while a < hi {
-                let b = (a + rows_per_chunk).min(hi);
-                let (c, s) = mrope_rows(theta, rotary_dim, sections, a, b, |slot, sec| {
-                    match (new, layout) {
-                        (Some((nlo, nhi)), Some(l)) if slot >= nlo && slot < nhi => {
-                            l.position(slot, sec)
-                        }
-                        _ => slot as i64,
-                    }
-                });
-                let off = (a as u64) * 128 * 4;
-                dev.upload_h2d_chunked(&c, rope_c_addr + off, &mut stage)
-                    .map_err(|e| format!("upload RoPE cos rows: {e}"))?;
-                dev.upload_h2d_chunked(&s, rope_s_addr + off, &mut stage)
-                    .map_err(|e| format!("upload RoPE sin rows: {e}"))?;
-                a = b;
-            }
-            Ok(())
-        })();
-        self.stage = Some(stage);
-        // rows outside the new range now hold text positions again; on failure everything
-        // touched stays marked dirty so the next request rewrites it
-        self.rope_dirty = if res.is_ok() { new } else { Some((lo, hi)) };
-        res?;
-        Ok((hi - lo) as u64)
-    }
-
     pub fn compile_ms(&self) -> f64 {
         self.compile_ms
     }
@@ -1192,18 +1130,6 @@ impl VisionTower {
             set.block.leak_for_device_teardown();
             set.merge.leak_for_device_teardown();
         }
-    }
-
-    /// Which `[lo, hi)` decoder RoPE rows were last overwritten by a vision prompt on the active
-    /// decode tables (`None` when clean).
-    pub fn rope_dirty(&self) -> Option<(usize, usize)> {
-        self.rope_dirty
-    }
-
-    /// Mutable handle to the decoder M-RoPE dirty span so lane switching swaps it alongside the
-    /// lane's private `rope_c` / `rope_s` device tables.
-    pub fn rope_dirty_mut(&mut self) -> &mut Option<(usize, usize)> {
-        &mut self.rope_dirty
     }
 }
 

@@ -2201,6 +2201,7 @@ pub struct Qwen4Engine {
     pub(super) spec_rt: Option<Q4Spec>,
     pub(super) vision: Option<crate::vision::vit::VisionTower>,
     vision_req: vision::VisionRequestState,
+    rope: crate::engine::rope::RopeTables,
     tiles: HashMap<u64, TileRecipes>,
     head_t1: CompiledRecipe,
     decode_step: CompiledRecipe,
@@ -2613,6 +2614,7 @@ fn launch_verdict(
     card_bytes: u64,
     ws_cached: u64,
     ple_required: u64,
+    park_bytes: u64,
 ) -> Result<crate::engine::LaunchCheck, String> {
     use crate::engine::LaunchCheck;
     let over = || "qwen4 minimum HBM plan overflows u64".to_owned();
@@ -2633,7 +2635,7 @@ fn launch_verdict(
         crate::core::qwen4::lane_shared_bytes(weights, scratch, ple_required, ws_min).ok_or_else(over)?;
     // a load with PLE fills the spare HBM with PLE rows, less the parking slots
     let reserve = if ple_required > 0 {
-        HBM_HEADROOM_BYTES.saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
+        HBM_HEADROOM_BYTES.saturating_add(park_bytes)
     } else {
         HBM_HEADROOM_BYTES
     };
@@ -3205,6 +3207,7 @@ impl Qwen4Engine {
                 card_bytes,
                 ws_cached,
                 required_ple,
+                cfg.park.map_or(0, |c| c.bytes),
             )
             .map(Q4Done::Launch);
         }
@@ -3675,7 +3678,7 @@ impl Qwen4Engine {
                 gib(shortfall),
             ));
         }
-        let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
+        let park = cfg.park.map_or(0, |c| c.bytes);
         let spare = free_hbm
             .saturating_sub(total)
             .saturating_sub(HBM_HEADROOM_BYTES)
@@ -4244,6 +4247,12 @@ impl Qwen4Engine {
             None => None,
         };
         let vocab = spec.vocab;
+        let rope = crate::engine::rope::RopeTables::new(
+            dev_slot.as_ref().expect("device opened"),
+            crate::engine::rope::RopePlan::plain(spec.rope_theta, spec.rotary_dim as usize),
+            lmax,
+            vision.is_some(),
+        )?;
         let mut engine = Box::new(Self {
             insight: insight_rt,
             breaker: None,
@@ -4251,6 +4260,7 @@ impl Qwen4Engine {
             spec_rt,
             vision,
             vision_req: vision::VisionRequestState::default(),
+            rope,
             tiles,
             head_t1,
             decode_step,
@@ -4329,6 +4339,7 @@ impl Qwen4Engine {
         if let Some(v) = self.vision.as_mut() {
             v.preserve_for_teardown();
         }
+        self.rope.preserve_for_teardown();
         if let Some(sr) = self.spec_rt.as_mut() {
             sr.leak_recipes_for_device_teardown();
         }
@@ -6940,11 +6951,11 @@ mod tests {
         let per_lane = tkv + dkv + plan.state_bytes().unwrap();
         let shared = total1 - per_lane;
         let run = |n: u64, usable: u64| {
-            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0, 0).unwrap()
+            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0, 0, 0).unwrap()
         };
         // a workspace read from cached recipes replaces the smallest one when it is larger
         let run_ws = |usable: u64, ws_cached: u64| {
-            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached, 0)
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached, 0, 0)
                 .unwrap()
         };
         let big = 2 * MIN_SHARED_WORKSPACE_BYTES;
@@ -6961,11 +6972,11 @@ mod tests {
             panic!("a card one byte short passed")
         };
         assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
-        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30) - 1, 0, 1 << 30).unwrap();
+        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30) - 1, 0, 1 << 30, 0).unwrap();
         assert!(matches!(refusal, LaunchCheck::Refused(ref why) if why.contains("PLE 1.000")));
         // nothing is kept beside a PLE plan but the parking slots (none here): it fits to the byte
         assert!(matches!(
-            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30), 0, 1 << 30).unwrap(),
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (1 << 30), 0, 1 << 30, 0).unwrap(),
             LaunchCheck::Passed(_)
         ));
         // every lane is counted

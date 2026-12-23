@@ -1,12 +1,26 @@
-//! Prompt reuse of the T=1 decode loop. The slots, their copies and the common planner are
-//! shared ([`Snapshots`]); this file says which state of the model they hold.
+//! Prompt reuse of the T=1 decode loop. The slots, their copies, the common planner and prefix
+//! parking are shared ([`Snapshots`]); this file says which state of the model they hold.
 //! Only a drained prompt creates readable slots. Generation never writes them.
+//!
+//! A kept position holds the whole prompt state: the K/V and indexer rows of the one 4,096-row
+//! chunk and the recurrent pairs after them. A parked prompt (`--prefix-park-gb`) takes the
+//! same bytes in the tier's two parts: the rows, as one cache of one chunk, and the recurrent
+//! pairs as its state. Parking and restoring go through a kept position, so the rows a parked
+//! prompt holds are the ones its kept position held, not rows a later generation wrote.
 use super::*;
 use crate::engine::{
-    direct_prefix::{Snapshots, MAX_SLOTS},
-    qwen3::prefix_cache::{Plan, PrefixCache, PrefixStats},
+    direct_prefix::{park_from, Linear, Rows, Snapshots, MAX_SLOTS},
+    qwen3::{
+        park_tier::{ParkPlan, ParkReport},
+        prefix_cache::{Plan, PrefixCache, PrefixStats},
+    },
 };
 use g2cf_exec::arena::{Span, CACHE_LINE};
+
+/// Rows of a prompt tile of the one-row table (`PrefixCache::single_row`).
+const TILE: u64 = 1;
+/// Where the spans of a plan made before the card is opened lie.
+const PLAN_BASE: u64 = 0x1001_6000_0000_0000;
 
 pub(super) type Stats = Arc<Mutex<Option<PrefixStats>>>;
 
@@ -14,6 +28,10 @@ pub(super) type Stats = Arc<Mutex<Option<PrefixStats>>>;
 pub(super) struct Layout {
     count: u64,
     bytes: u64,
+    /// The K/V and indexer rows at the start of a kept state.
+    kv: u64,
+    park: Option<ParkPlan>,
+    /// The kept positions and the parking arena.
     pub total: u64,
 }
 
@@ -32,11 +50,64 @@ impl Layout {
             return Err("invalid Direct prefix extent".into());
         }
         let total = bytes.checked_mul(count).ok_or("prefix budget overflow")?;
+        let kv = plan.storage.kv;
+        if kv == 0 || kv >= bytes || !kv.is_multiple_of(CACHE_LINE) {
+            return Err("invalid Direct K/V extent".into());
+        }
         Ok(Self {
             count,
             bytes,
+            kv,
+            park: None,
             total,
         })
+    }
+
+    /// This layout with prefix parking on an arena of `park` beside the kept positions.
+    // TODO(rusty-bends-overhaul): a parking slot holds the rows and the recurrent state of one
+    // kept position, both arenas are billed once, and a load that keeps no position parks
+    // nothing.
+    pub fn with_park(mut self, park: Option<ParkPlan>) -> Result<Self> {
+        let Some(p) = park else {
+            return Ok(self);
+        };
+        if self.count == 0
+            || p.slots == 0
+            || p.tile != TILE
+            || p.runs != 1
+            || p.ring_bytes != 0
+            || p.state_bytes != self.bytes - self.kv
+            || p.slot_rows() != KV_CHUNK
+            || p.slot_bytes != self.bytes
+        {
+            return Err("the parking plan is not this Direct load's".into());
+        }
+        self.total = self.total.checked_add(p.bytes()).ok_or("prefix budget overflow")?;
+        self.park = Some(p);
+        Ok(self)
+    }
+
+    /// Bytes of the kept positions.
+    pub fn kept(self) -> u64 {
+        self.count * self.bytes
+    }
+
+    /// Bytes of the parking arena.
+    pub fn parked(self) -> u64 {
+        self.park.map_or(0, |p| p.bytes())
+    }
+
+    /// The prompt state of a model at `model` as the parking tier copies it: the K/V and
+    /// indexer rows, one cache of one chunk, and the recurrent pairs after them.
+    fn parts(self, model: Span, weights: u64) -> Result<(Rows, Span)> {
+        let live = self.live(model, weights)?;
+        let rows = Rows {
+            caches: vec![live.subspan(0, self.kv)?],
+            chunks: 1,
+            chunk_rows: KV_CHUNK,
+            compact: None,
+        };
+        Ok((rows, live.subspan(self.kv, self.bytes - self.kv)?))
     }
 
     fn live(self, model: Span, weights: u64) -> Result<Span> {
@@ -55,8 +126,33 @@ impl Layout {
         }
         let table = PrefixCache::single_row(self.count, self.bytes);
         let live = self.live(model.span(), weights)?;
-        Ok(Cache(Snapshots::prepare(session, table, &[live], &|| lease.verify())?))
+        let guard = || lease.verify();
+        let kept = Snapshots::prepare(session, table, &Linear(&[live]), &guard)?;
+        Ok(Cache(match self.park {
+            None => kept,
+            Some(plan) => {
+                let (rows, state) = self.parts(model.span(), weights)?;
+                kept.with_parking(session, rows, &Linear(&[state]), plan, &guard)?
+            }
+        }))
     }
+}
+
+/// Prefix parking of a load of `plan` that keeps `slots` positions: `(parking slots, rows per
+/// slot)` a worker was `told`, or what `ask` (`--prefix-park-gb`) gets beside `base` bytes of
+/// the rest of the plan in `usable` HBM (`None`: what is asked).
+pub(super) fn park(
+    plan: &DecodePlan,
+    slots: u64,
+    told: Option<(u64, u64)>,
+    ask: Option<&crate::prefix_park::Config>,
+    base: u64,
+    usable: Option<u64>,
+) -> Result<Option<ParkPlan>> {
+    let layout = Layout::new(plan, slots)?;
+    let model = Arena::hbm(PLAN_BASE, plan.storage.bytes())?.backing();
+    let (rows, state) = layout.parts(model, plan.storage.weights)?;
+    park_from(told, ask, &rows, TILE, state.bytes(), slots, base, usable)
 }
 
 pub(super) struct Cache(Snapshots);
@@ -64,6 +160,11 @@ pub(super) struct Cache(Snapshots);
 impl Cache {
     pub fn stats(&self) -> Option<PrefixStats> {
         self.0.stats()
+    }
+
+    /// What parking did for the last request (`None`: this load parks nothing).
+    pub fn park_last(&self) -> Option<ParkReport> {
+        self.0.park_last()
     }
 
     pub fn verify(&self, session: &mut DagSession) -> Result<()> {
@@ -122,6 +223,38 @@ mod tests {
         assert_eq!(Layout::new(&plan, 0).unwrap().total, 0);
         assert!(Layout::new(&plan, 17).is_err());
         assert!(Layout::new(&plan, u64::MAX).is_err());
+    }
+
+    // A parking slot is the bytes of one kept position, split into the rows and the recurrent
+    // pairs after them; a plan of another load, or parking without a kept position, is refused.
+    #[test]
+    fn parking_splits_a_kept_state_into_rows_and_recurrent_pairs() {
+        let plan = plan();
+        let layout = Layout::new(&plan, 2).unwrap();
+        let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() };
+        let park = park(&plan, 2, None, Some(&ask), 0, None).unwrap().unwrap();
+        let with = layout.with_park(Some(park)).unwrap();
+        assert_eq!((with.kept(), with.parked()), (layout.total, park.bytes()));
+        assert_eq!(with.total, layout.total + park.bytes());
+        assert_eq!(layout.with_park(None).unwrap().total, layout.total);
+        let size = plan.storage.bytes();
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, size).unwrap();
+        let model = arena.persistent(size, CACHE_LINE).unwrap();
+        let (rows, state) = with.parts(model, plan.storage.weights).unwrap();
+        let live = with.live(model, plan.storage.weights).unwrap();
+        assert_eq!(rows.caches, vec![live.subspan(0, 96_993_280).unwrap()]);
+        assert_eq!(rows.chunk_bytes().unwrap(), (96_993_280, 23_680));
+        assert_eq!((state.address(), state.address() + state.bytes()), (rows.caches[0].address() + 96_993_280, live.address() + live.bytes()));
+        assert_eq!(state.bytes(), park.state_bytes);
+        assert!(Layout::new(&plan, 0).unwrap().with_park(Some(park)).is_err());
+        for bad in [
+            ParkPlan { state_bytes: park.state_bytes + 128, ..park },
+            ParkPlan { tile: 512, ..park },
+            ParkPlan { slots: 0, ..park },
+            ParkPlan { ring_bytes: 128, ..park },
+        ] {
+            assert!(layout.with_park(Some(bad)).is_err());
+        }
     }
 
     #[test]

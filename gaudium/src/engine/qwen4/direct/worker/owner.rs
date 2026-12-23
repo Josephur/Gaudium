@@ -161,6 +161,7 @@ impl Remote {
                     w.send(r.prefix_common)?;
                     w.send(r.reused_tokens)?;
                     w.send_prefix(engine.prefix_stats())?;
+                    w.send_park(r.park)?;
                     w.tag(r.stopped_by_eos as u8)?;
                     w.tag(r.stopped_by_cancel as u8)?;
                     w.flush()?;
@@ -228,7 +229,14 @@ fn run(ds: bool) -> io::Result<()> {
         if kind == Some(dspine::Kind::DFlash2) {
             fusion::configure(&mut *remote.link()?, &mut cfg)?;
         } else {
-            cfg.prefix_slots = remote.link()?.recv()?;
+            let mut w = remote.link()?;
+            cfg.prefix_slots = w.recv()?;
+            let park = (w.recv()?, w.recv()?);
+            if park.0 > crate::engine::direct_prefix::MAX_SLOTS * 64 || (park.0 == 0) != (park.1 == 0) {
+                return Err(bad("invalid worker prefix parking"));
+            }
+            cfg.park_told = Some(park);
+            cfg.park = None;
         }
         let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
         decode::load_with_transport(

@@ -42,6 +42,25 @@ pub(crate) fn untransmitted(p: &GenParams) -> Option<&'static str> {
     }
 }
 
+/// Why a batched lane refuses a request before it takes a lane: images, an empty prompt, a
+/// prompt that leaves no row for a reply, or a setting the link cannot carry.
+// TODO(rusty-bends-overhaul): an admitted request has no images and 1 <= prompt length < max_ctx.
+pub(crate) fn lane_refusal(
+    short: &str,
+    has_images: bool,
+    prompt_len: usize,
+    max_ctx: u64,
+    params: &GenParams,
+) -> Option<String> {
+    if let Some(what) = untransmitted(params) {
+        Some(format!("batched {short} Direct does not support {what}"))
+    } else if has_images || prompt_len == 0 || prompt_len as u64 >= max_ctx {
+        Some(format!("invalid prompt or vision request for batched {short} Direct"))
+    } else {
+        None
+    }
+}
+
 const READY: u8 = 2;
 const GENERATE: u8 = 3;
 const TOKEN: u8 = 4;
@@ -436,19 +455,15 @@ impl GenEngine for Proxy {
                                 break;
                             }
                             let Some(mut job) = feed.take() else { break };
-                            let refused = untransmitted(&job.params);
-                            if job.has_images()
-                                || job.prompt.is_empty()
-                                || job.prompt.len() >= self.max_ctx as usize
-                                || refused.is_some()
-                            {
+                            if let Some(err) = lane_refusal(
+                                short,
+                                job.has_images(),
+                                job.prompt.len(),
+                                self.max_ctx,
+                                &job.params,
+                            ) {
                                 (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Err(match refused {
-                                        Some(what) => format!("batched {short} Direct does not support {what}"),
-                                        None => format!(
-                                            "invalid prompt or vision request for batched {short} Direct"
-                                        ),
-                                    }),
+                                    report: Err(err),
                                     vision: None,
                                     prefix: None,
                                     host_tier: None,
@@ -861,6 +876,19 @@ mod tests {
         ] {
             assert!(untransmitted(&p).is_some());
         }
+    }
+
+    #[test]
+    fn lanes_refuse_images_and_prompts_without_room_but_take_long_prompts() {
+        let p = GenParams { max_new: 1, ..Default::default() };
+        let refuse = |images, len, ctx| lane_refusal("MG", images, len, ctx, &p);
+        assert!(refuse(true, 10, 32_768).is_some_and(|e| e.contains("vision")));
+        assert!(refuse(false, 0, 32_768).is_some());
+        assert!(refuse(false, 32_768, 32_768).is_some());
+        assert_eq!(refuse(false, 32_767, 32_768), None);
+        assert_eq!(refuse(false, 131_071, 131_072), None);
+        let spec = GenParams { spec_k: Some(2), ..p.clone() };
+        assert!(lane_refusal("MG", false, 10, 4096, &spec).is_some_and(|e| e.contains("K=0")));
     }
 
     #[test]

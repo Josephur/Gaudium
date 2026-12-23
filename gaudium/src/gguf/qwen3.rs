@@ -165,8 +165,9 @@ pub fn config_json(g: &Gguf) -> Result<String, String> {
         .join(",");
 
     Ok(format!(
-        r#"{{"architectures":["{arch_name}"],"model_type":"{model_type}","hidden_size":{hidden},"intermediate_size":{intermediate},"vocab_size":{vocab},"num_hidden_layers":{n_layers},"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{head_dim},"rms_norm_eps":{eps},"rope_theta":{theta},"partial_rotary_factor":{prf:.12},"max_position_embeddings":{ctx},"tie_word_embeddings":{tie},"eos_token_id":[{eos_list}],"gaudium_embedding":{is_emb},"gaudium_pooling":"{pooling}"}}"#,
+        r#"{{"architectures":["{arch_name}"],"model_type":"{model_type}","hidden_size":{hidden},"intermediate_size":{intermediate},"vocab_size":{vocab},"num_hidden_layers":{n_layers},"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{head_dim},"rms_norm_eps":{eps},"rope_theta":{theta},"partial_rotary_factor":{prf:.12},"max_position_embeddings":{ctx},"rope_scaling":{{{scaling}}},"tie_word_embeddings":{tie},"eos_token_id":[{eos_list}],"gaudium_embedding":{is_emb},"gaudium_pooling":"{pooling}"}}"#,
         model_type = g.arch(),
+        scaling = g.rope_scaling_fields(),
     ))
 }
 
