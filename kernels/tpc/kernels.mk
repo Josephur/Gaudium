@@ -21,6 +21,13 @@ $(KDIR)/attn_prepr_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DROWSPACE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_preprq_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DROWSPACE -DPREFILL_QS16 -x c++ -c $(notdir $<) -o $@
+# the same with FP8 K/V caches: prompt tiles (bf16 queries) and decode widths (fp8 queries)
+$(KDIR)/attn_preprk8_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DROWSPACE -DROWKV8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_preprk8q_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DROWSPACE -DROWKV8 -DROWQ8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_kexp8_gaudi2.o: $(TPC_SRC)/attn_kexp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax_gaudi2.o: $(TPC_SRC)/attn_softmax_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_gaudi2.o: $(TPC_SRC)/attn_post_gaudi2.c | $(KDIR)
@@ -224,6 +231,8 @@ $(KDIR)/attn_cursors_gaudi2.o: $(TPC_SRC)/attn_cursors_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_stage_gaudi2.o: $(TPC_SRC)/attn_stage_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_stagek8_gaudi2.o: $(TPC_SRC)/attn_stage_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_prepa_gaudi2.o: $(TPC_SRC)/gdn_prepa_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_prepb_gaudi2.o: $(TPC_SRC)/gdn_prepb_gaudi2.c | $(KDIR)
@@ -283,6 +292,10 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_prepq_gaudi2.o \
   $(KDIR)/attn_prepr_gaudi2.o \
   $(KDIR)/attn_preprq_gaudi2.o \
+  $(KDIR)/attn_preprk8_gaudi2.o \
+  $(KDIR)/attn_preprk8q_gaudi2.o \
+  $(KDIR)/attn_kexp8_gaudi2.o \
+  $(KDIR)/attn_stagek8_gaudi2.o \
   $(KDIR)/attn_softmax_gaudi2.o \
   $(KDIR)/attn_post_gaudi2.o \
   $(KDIR)/attn_softmax_chunk_gaudi2.o \

@@ -257,6 +257,7 @@ impl Weights<'_> {
         lease: &crate::engine::qwen4::direct::device::Lease,
     ) -> Result<()> {
         let begin = Instant::now();
+        let spec = &super::emitted(spec);
         let store = SafetensorsStore::open(self.model)?;
         if self.draft.is_some() == l.seed {
             return Err("Direct layout and drafter checkpoint disagree".into());
@@ -291,6 +292,9 @@ impl Weights<'_> {
         let ext = ExtPacker::new(&store, spec, scales, self.quant.map(Path::to_path_buf));
         let mut packer = WeightPacker::new(&store, spec);
         packer.ext = Some(&ext);
+        // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
+        // values take none (V / 2, as the retained FP8 copy of a BF16 cache).
+        packer.kv8 = l.kv8().then_some(&crate::engine::qwen3::kv8::Kv8Tables::QkOnly);
         let ropes = packer.build_rope_tables(l.program() as usize);
         let mut up = Uploader {
             progress: self.live.weight_upload(),

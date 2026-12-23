@@ -23,6 +23,10 @@ const HEADS: u64 = 4;
 pub(in super::super) const GROUP_ROWS: u64 = KV_CHUNK * N;
 const ROWS: u64 = GROUP_ROWS;
 const BANK: u64 = ROWS * 2048;
+/// Bytes of one group of a layer's K or V cache.
+fn bank(l: &Layout) -> u64 {
+    ROWS * l.kv_row()
+}
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
 /// Six query heads of each of the four K/V heads.
@@ -104,9 +108,10 @@ pub(in super::super) fn qk_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_QK_AHEAD")
 }
-/// HBM for the retained FP8 values of a layout (zero without 512-row tiles).
+/// HBM for the retained FP8 values of a layout (zero without 512-row tiles, and with FP8 K/V,
+/// whose V cache holds those values itself).
 pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
-    if l.long() && l.prompt_rows > 256 && fp8_values() {
+    if l.long() && l.prompt_rows > 256 && fp8_values() && !l.kv8() {
         16 * values8_layer(l.kv_rows())
     } else {
         0
@@ -178,9 +183,9 @@ pub(in super::super) fn device_cursors() -> bool {
 /// (GAUDIUM_DIRECT_DIAGONAL=0 opts out). The keys it skips are the masked
 /// ones: their scores never reach a probability, their products add only
 /// zeros, and the fold reads the page's slot in the same order.
-pub(in super::super) fn diagonal_pages() -> bool {
+pub(in super::super) fn diagonal_pages(kv8: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    tall_glue() && cstat() && opt_out(&ON, "GAUDIUM_DIRECT_DIAGONAL")
+    tall_glue() && cstat(kv8) && opt_out(&ON, "GAUDIUM_DIRECT_DIAGONAL")
 }
 /// Only a tile that starts fewer than this many keys into its diagonal
 /// page stages it. Past this, a tile that also reads earlier pages finishes
@@ -200,18 +205,18 @@ pub(in super::super) fn fused_query() -> bool {
 /// of one vector of each per row (GAUDIUM_DIRECT_CSTAT=0 opts out). Both
 /// of its folds read only those, in the plain fold's order of operations
 /// for every lane, so the output is bit-identical for every score that is
-/// not NaN.
-pub(in super::super) fn cstat() -> bool {
+/// not NaN. It needs FP8 values that outlast a program: the retained ones, or those of FP8 K/V.
+pub(in super::super) fn cstat(kv8: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_CSTAT") && sram_scores() && sram_prob() && fp8_values()
+    opt_out(&ON, "GAUDIUM_DIRECT_CSTAT") && sram_scores() && sram_prob() && (kv8 || fp8_values())
 }
 /// Whether the 512-row jobs of `groups` groups with these SRAM slots and retained values use the
 /// split pipeline with compact statistics: only while its fold holds a weight for every page.
 // TODO(rusty-bends-overhaul): no compact fold is built for more pages than its VLM weights hold.
-fn compact(sram: Option<Span>, values8: Option<Span>, groups: u64) -> bool {
-    cstat()
+fn compact(sram: Option<Span>, values8: bool, kv8: bool, groups: u64) -> bool {
+    cstat(kv8)
         && sram.is_some()
-        && values8.is_some()
+        && (values8 || kv8)
         && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 /// The queries of the attention workspace of a long layout with 512-row
@@ -259,6 +264,9 @@ pub(in super::super) fn glue(
         .get("#attention")
         .ok_or("no long attention scratch")?;
     let groups = groups_of(l);
+    let kv8 = l.kv8();
+    let compact = compact(sram, values8.is_some(), kv8, groups);
+    let bank = bank(l);
     let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram, groups)?;
     // The later tile folds from its own cursor into its own output, and
     // both tiles share every key and value page.
@@ -279,19 +287,22 @@ pub(in super::super) fn glue(
         let ao = private(&name("ao"), x.answer.bytes())?;
         // With a fused prep, the tile's prep already stored the queries.
         let mut query = vec![];
-        if !fused_query() {
+        if !fused_query() && !kv8 {
             query.push((
                 Scratch::kernel(lib, dir, "gaudium_attn_qs16", &[], &[qb, x.query])?,
                 QUERY_COST,
             ));
         }
         let mut staged = None;
-        if let Some(all) = values8 {
+        let value = v.part(&name("vcache"), bank * groups)?;
+        if value != first.part(&name("vcache"), bank * groups)? {
+            return Err("paired tiles need one value cache".into());
+        }
+        if kv8 {
+            // the prep stored them
+            staged = Some(value);
+        } else if let Some(all) = values8 {
             let v8 = part(all, 16, (layer as u64 - 3) / 4)?;
-            let value = v.part(&name("vcache"), BANK * groups)?;
-            if value != first.part(&name("vcache"), BANK * groups)? {
-                return Err("paired tiles need one value cache".into());
-            }
             // Each tile converts the range in its own slot.
             query.push((convert(lib, dir, value, x.cursor, u32::from(v.odd), v8)?, CONVERT_COST));
             staged = Some(v8);
@@ -306,11 +317,11 @@ pub(in super::super) fn glue(
         }
         // Likewise the other tile's diagonal program read the staged page
         // before this tile's query work copies its own.
-        let diagonal = diagonal_pages() && compact(sram, values8, groups);
+        let diagonal = diagonal_pages(kv8) && compact;
         if diagonal {
             let v8 = staged.ok_or("diagonal pages need the retained FP8 values")?;
-            let key = v.part(&name("kcache"), BANK * groups)?;
-            if key != first.part(&name("kcache"), BANK * groups)? {
+            let key = v.part(&name("kcache"), bank * groups)?;
+            if key != first.part(&name("kcache"), bank * groups)? {
                 return Err("paired tiles need one key cache".into());
             }
             let (keys, values, line) = x.staged()?;
@@ -318,7 +329,7 @@ pub(in super::super) fn glue(
                 Scratch::kernel(
                     lib,
                     dir,
-                    "gaudium_attn_stage",
+                    if kv8 { "gaudium_attn_stagek8" } else { "gaudium_attn_stage" },
                     &[DIAGONAL_LIMIT],
                     &[cursor, key, v8, keys, values, line],
                 )?,
@@ -331,7 +342,7 @@ pub(in super::super) fn glue(
                 dir,
                 if diagonal {
                     "gaudium_attn_combine_dynct"
-                } else if compact(sram, values8, groups) {
+                } else if compact {
                     "gaudium_attn_combine_dync"
                 } else {
                     "gaudium_attn_combine_dyn"
@@ -417,6 +428,9 @@ struct Scratch {
     sram: Option<Span>,
     // The group's pages of the retained FP8 values (512-row resident jobs).
     values8: Option<Span>,
+    // The group's pages of an FP8 key cache. The prompt widths widen each into `k`, the decode
+    // widths read them in place.
+    keys8: Option<Span>,
     // The next group's keys: a 512-row resident job ends with the first
     // score product of the following group (see `qk_ahead`).
     next_k: Option<Span>,
@@ -465,6 +479,7 @@ impl Scratch {
             sums: take(groups * N * out / 2)?,
             sram: sram.filter(|_| shrinks(t)),
             values8: None,
+            keys8: None,
             next_k: None,
             ahead: false,
             split: false,
@@ -478,15 +493,20 @@ impl Scratch {
 
     /// The staged diagonal page of a paired 512-row tile: every head's keys,
     /// its retained FP8 values and the line whose word 0 is the page cursor.
-    /// No 512-row program reads the key or value bank of the workspace; the
-    /// narrower widths load them only in their own programs.
+    /// No other 512-row program uses the value bank of the workspace; the narrower widths load
+    /// it only in their own programs.
     fn staged(&self) -> Result<(Span, Span, Span)> {
         let values = HEADS * KV_CHUNK * 256;
         Ok((
-            self.k.subspan(0, 2 * values)?,
+            self.v.subspan(2 * values, 2 * values)?,
             self.v.subspan(0, values)?,
             self.v.subspan(values, LINE)?,
         ))
+    }
+
+    /// The two halves of the value bank that hold a loaded group of FP8 keys and values.
+    fn loaded8(&self) -> Result<[Span; 2]> {
+        Ok([part(self.v, 2, 0)?, part(self.v, 2, 1)?])
     }
 
     fn kernel(
@@ -505,6 +525,9 @@ impl Scratch {
     }
 
     fn group(&self, t: u32, lib: &mut Library, dir: &Path) -> Result<Job> {
+        if self.keys8.is_some() {
+            return self.tight(t, lib, dir);
+        }
         let rows = 6 * t;
         let score = Dense {
             kind: Format::Scores,
@@ -811,6 +834,7 @@ impl Plan {
             return Err("invalid long context slab".into());
         }
         let groups = groups_of(l);
+        let (kv8, bank) = (l.kv8(), bank(l));
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
             if t > l.prompt_rows.max(256) {
@@ -822,20 +846,21 @@ impl Plan {
                 continue;
             }
             let mut x = Scratch::new(area, t, sram, groups)?;
-            let half = fp8 && t >= 64;
+            // The queries of FP8 K/V come from their prep already scaled.
+            let half = (fp8 || kv8) && t >= 64;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
-            x.compact = half && resident && shrinks(t) && compact(x.sram, values8, groups);
+            x.compact = half && resident && shrinks(t) && compact(x.sram, values8.is_some(), kv8, groups);
             if !resident {
-                jobs.insert(
-                    Key::Group(t),
-                    if half {
-                        x.half(t, N, lib, dir)?
-                    } else {
-                        x.group(t, lib, dir)?
-                    },
-                );
+                // FP8 K/V is loaded into the two halves of the value bank.
+                let y = if kv8 {
+                    let [keys, values] = x.loaded8()?;
+                    Scratch { keys8: Some(keys), values8: Some(values), ..x }
+                } else {
+                    Scratch { ..x }
+                };
+                jobs.insert(Key::Group(t), if half { y.half(t, N, lib, dir)? } else { y.group(t, lib, dir)? });
             }
             for g in 0..groups {
                 if !resident {
@@ -862,7 +887,7 @@ impl Plan {
             // A paired tile's diagonal page goes to the fold's last slot,
             // which no page in place of any tile reaches: page N - 1 of the
             // last group is only ever a diagonal page.
-            if x.compact && diagonal_pages() && crate::engine::qwen3::direct::layout::pair512() {
+            if x.compact && diagonal_pages(kv8) && crate::engine::qwen3::direct::layout::pair512() {
                 let area = x.sram.ok_or("diagonal pages need the SRAM slots")?;
                 let last = |all: Span| part(part(all, groups, groups - 1)?, N, N - 1);
                 let (partial, stats) = (last(x.values)?, last(x.sums)?);
@@ -885,7 +910,7 @@ impl Plan {
                 };
                 let qb = span("qb", x.query.bytes())?;
                 let ao = span("ao", x.answer.bytes())?;
-                let scale = half;
+                let scale = half && !kv8;
                 // The tile's pages of this layer's retained FP8 values. The
                 // host writes the page range next to the group cursors.
                 let v8 = match values8.filter(|_| shrinks(t)) {
@@ -893,7 +918,7 @@ impl Plan {
                     None => None,
                 };
                 let convert = |lib: &mut Library| -> Result<Option<Call>> {
-                    v8.map(|v8| convert(lib, dir, span("vcache", BANK * groups)?, x.cursor, 0, v8))
+                    v8.map(|v8| convert(lib, dir, span("vcache", bank * groups)?, x.cursor, 0, v8))
                         .transpose()
                 };
                 let q = if scale {
@@ -901,6 +926,10 @@ impl Plan {
                         Scratch::kernel(lib, dir, "gaudium_attn_qs16", &[], &[qb, x.query])?;
                     let calls = std::iter::once(scale).chain(convert(lib)?).collect();
                     Job::compute(format!("scale T{t} L{layer}"), calls, lib)?
+                } else if kv8 && t < 64 {
+                    // FP8 queries fill the first half of the BF16 ones' place
+                    let n = x.query.bytes() / 2;
+                    Job::copy(&[(qb.subspan(0, n)?, x.query.subspan(0, n)?)])?
                 } else {
                     Job::copy(&[(qb, x.query)])?
                 };
@@ -929,21 +958,23 @@ impl Plan {
                     jobs.insert(Key::LateQuery(layer), q);
                     jobs.insert(Key::LateAnswer(layer), Job::copy(&[(x.answer, ao)])?);
                 }
+                let key = span("kcache", bank * groups)?;
+                let value = span("vcache", bank * groups)?;
                 if resident {
-                    let key = span("kcache", BANK * groups)?;
-                    let value = span("vcache", BANK * groups)?;
-                    let ahead = half && shrinks(t) && qk_ahead();
+                    // (the keys of the next group are not widened yet)
+                    let ahead = half && shrinks(t) && qk_ahead() && !kv8;
                     for g in 0..groups {
                         // TODO(rusty-bends-overhaul): each in-place job reads
                         // the current layer, group and relative cursor only.
                         // Its writes occupy one disjoint slot of the fold.
                         let group = Scratch {
                             cursor: part(x.cursors, groups, g)?,
-                            k: part(key, groups, g)?,
-                            v: part(value, groups, g)?,
+                            k: if kv8 { x.k } else { part(key, groups, g)? },
+                            v: if kv8 { x.v } else { part(value, groups, g)? },
                             partial: part(x.values, groups, g)?,
                             stats: part(x.sums, groups, g)?,
-                            values8: v8.map(|v| part(v, groups, g)).transpose()?,
+                            values8: v8.or(kv8.then_some(value)).map(|v| part(v, groups, g)).transpose()?,
+                            keys8: kv8.then(|| part(key, groups, g)).transpose()?,
                             next_k: (ahead && g + 1 < groups)
                                 .then(|| part(key, groups, g + 1))
                                 .transpose()?,
@@ -970,14 +1001,13 @@ impl Plan {
                     }
                 } else if t == 64 {
                     // Cursors and KV slots have a width-independent base.
-                    let key = span("kcache", BANK * groups)?;
-                    let value = span("vcache", BANK * groups)?;
+                    let [keys, values] = if kv8 { x.loaded8()? } else { [x.k, x.v] };
                     for g in 0..groups {
                         jobs.insert(
                             Key::Load(layer, g),
                             Job::copy(&[
-                                (part(key, groups, g)?, x.k),
-                                (part(value, groups, g)?, x.v),
+                                (part(key, groups, g)?, keys),
+                                (part(value, groups, g)?, values),
                                 (part(x.cursors, groups, g)?, x.cursor),
                             ])?,
                         );
@@ -1013,7 +1043,8 @@ impl Plan {
     ) -> Result<()> {
         // The FP8 prompt widths read scaled queries: the copy fills the answer's place, free
         // until the fold, and one program scales it into theirs.
-        let scaled = fp8 && host >= 64;
+        let kv8 = l.kv8();
+        let scaled = fp8 && host >= 64 && !kv8;
         let filled = if scaled { x.answer.subspan(0, x.query.bytes())? } else { x.query };
         if scaled && !jobs.contains_key(&Key::Scale(host)) {
             let scale = Scratch::kernel(lib, dir, "gaudium_attn_qs16", &[], &[filled, x.query])?;
@@ -1030,7 +1061,10 @@ impl Plan {
                 }
                 Ok(a)
             };
-            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", x.query.bytes() / own)?, filled, t * 512, [t * 512, host * 512], Element::Bf16)?);
+            // The decode widths' queries are FP8 with FP8 K/V, in the first half of their place.
+            let (row, kind) = if kv8 && t < 64 { (256, Element::Fp8_143) } else { (512, Element::Bf16) };
+            let n = x.query.bytes() / 512 * u64::from(row);
+            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", n / own)?, filled.subspan(0, n)?, t * row, [t * row, host * row], kind)?);
             jobs.insert(Key::Answer(layer, t), Job::heads(x.answer, span("ao", x.answer.bytes() / own)?, t * 1024, [host * 1024, t * 1024], Element::F32)?);
         }
         Ok(())
@@ -1241,8 +1275,8 @@ mod tests {
         let s = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
         let limit = crate::engine::qwen3::DIRECT_COMPACT_PAGES / N;
         for groups in [1, limit, limit + 1, 61, 256] {
-            assert_eq!(compact(Some(s), Some(s), groups), cstat() && groups <= limit, "{groups}");
-            assert!(!compact(None, Some(s), groups) && !compact(Some(s), None, groups));
+            assert_eq!(compact(Some(s), true, false, groups), cstat(false) && groups <= limit, "{groups}");
+            assert!(!compact(None, true, false, groups) && !compact(Some(s), false, false, groups));
         }
         Ok(())
     }
