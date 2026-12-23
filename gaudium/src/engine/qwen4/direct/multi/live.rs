@@ -754,7 +754,6 @@ fn staging(plans: &[RowsPlan]) -> u64 {
     line_bytes(plans.iter().map(|p| p.rows).fold(super::super::planner::RING, u64::max))
 }
 
-/// What a verifier with given target plans takes of the card.
 /// The shared-HBM arenas for commands and kernels, the larger one first: the most a Compact
 /// session takes, and the size every load fits. A prompt tile's command pages grow with its rows
 /// and the context (a page per 64 rows, attention layer and 4,096 positions), so a long context
@@ -773,6 +772,7 @@ fn command_arena(wide: bool, limit: u64, planned: impl Fn(u64) -> Result<u64>) -
     Ok(if wide && planned(large)? <= limit { large } else { small })
 }
 
+/// What a verifier with given target plans takes of the card.
 struct Memory {
     draft: Option<speculate::Plans>,
     scratch: u64,
