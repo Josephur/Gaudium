@@ -728,8 +728,9 @@ thread_local! {
     static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with nothing logged by [`note`]: a plan that is only weighed against another one.
-pub(super) fn quietly<T>(f: impl FnOnce() -> T) -> T {
+/// Runs `f` with nothing logged by [`note`]: a plan that is only weighed against another one,
+/// or a context that is only tried.
+pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
     let before = QUIET.replace(true);
     let out = f();
     QUIET.set(before);
