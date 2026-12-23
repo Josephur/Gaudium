@@ -302,6 +302,22 @@ BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
 Perplexity ratio was 1, KL and mean negative log likelihood change
 were zero. The check uses a short input in a larger allocation.
 
+### No next-token product in wide steps
+
+A step of 128 rows and more predicts no token. Its graph ends after the
+last layer's cache writes, so it has no vocabulary product, argmax or
+final mixer, and layer 39 runs neither its block search, its attention
+product nor its experts. Every state write and the five residuals the
+drafter reads stay, as a host test checks. The prompt's last row always
+goes to a narrower step: a prompt of exactly 512 tokens takes one 256-row
+step and reads the rest in replay steps.
+
+On the resident single-lane server a second thread also reads the
+embedding rows of the next step while the card runs the current one.
+
+**Not measured on the card yet.** From the step trace of a 256-row step,
+the removed work takes about 9 ms of 130 ms.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the
