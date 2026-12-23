@@ -1467,6 +1467,8 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        --score-last <n> scores the last n tokens of every prompt as
+                        its forced continuation and prints their mean NLL.
                         --plan-only prints the memory plan and packs every weight
                         against it without opening the card.
   --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are
