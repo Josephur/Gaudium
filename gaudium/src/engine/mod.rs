@@ -50,6 +50,7 @@ mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_fp8;
 pub mod embed;
+mod file_awake;
 pub mod fp8_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fp8_onescale;
