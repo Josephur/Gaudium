@@ -1285,6 +1285,9 @@ Qwen prefill environment variables:
                         steps keep replay. The default is 0.
                         On a routed server it applies to the one-lane aliases
                         with a drafter, at any context, and changes no other alias.
+  GAUDIUM_Q4_DIRECT_BLOCK_GDN  1 = run the DeltaNet recurrence of 128- and 256-row
+                        Qwen4 Direct prompt steps four rows at a time, which
+                        rounds differently. Default 0: one row at a time.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

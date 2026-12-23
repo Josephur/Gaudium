@@ -1290,6 +1290,9 @@ fn print_usage() {
          \x20                       steps keep replay. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
+         \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  1 = run the DeltaNet recurrence of 128- and 256-row\n\
+         \x20                       Qwen4 Direct prompt steps four rows at a time, which\n\
+         \x20                       rounds differently. Default 0: one row at a time.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
