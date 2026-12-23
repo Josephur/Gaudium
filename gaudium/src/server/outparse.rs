@@ -190,6 +190,15 @@ impl OutputFormat {
         }
     }
 
+    /// What opens a plain answer after the generation prompt, so that no reasoning comes before
+    /// it (empty: this form has no such opening).
+    pub fn answer_prefix(&self) -> &'static str {
+        match self.style {
+            CallStyle::MuseGlimmer => muse_glimmer::ANSWER_OPEN,
+            CallStyle::Params | CallStyle::Json | CallStyle::Call | CallStyle::Blocks => "",
+        }
+    }
+
     /// Whether this form can write the opening of a forced call (`name` empty: `tool_choice`
     /// required, any function).
     pub fn can_force(&self, name: &str) -> bool {
