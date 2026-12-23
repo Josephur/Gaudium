@@ -11,8 +11,7 @@ use super::{
     weights::packed,
     Program,
 };
-use super::wide_prompt::SWIGLU_FP8 as WIDE_SWIGLU_FP8;
-use crate::engine::direct_experts::{Pass, SlotShape};
+use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::qwen4::split_layer;
 use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
@@ -30,10 +29,6 @@ use std::{
 
 const LAYERS: usize = 40;
 pub(super) const ROUTES: u64 = 128 << 10;
-const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
-
-const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
-
 /// The SDK's arena for the route tables of every width a session loads (`COMPACT_ROUTE_BYTES`).
 pub(super) const ROUTE_ARENA: u64 = 1 << 20;
 
@@ -139,22 +134,7 @@ pub(super) fn widen(
 }
 
 pub(super) const fn line_bytes(t: u64) -> u64 {
-    if t >= 8 {
-        t * CACHE_LINE + 512 * LAYERS as u64 * route_batches(t)
-    } else {
-        t * CACHE_LINE
-    }
-}
-fn publisher(t: u32) -> Program {
-    let mut p = point::contract("gaudium_moe_wave_plan").unwrap();
-    p.file = if t == 8 { rows::PLAN8 } else { rows::PLAN };
-    p.spec.validate = rows::validate_plan;
-    p.spec.text_sha384 = if t == 8 {
-        abi::pin(TEXT8)
-    } else {
-        abi::pin(TEXT)
-    };
-    p
+    t * CACHE_LINE + LAYERS as u64 * step_experts(t, SlotShape::of_rows(t)).line_bytes()
 }
 fn route(t: u64) -> Option<Program> {
     use g2cf_exec::tpc::{
@@ -227,25 +207,17 @@ enum Work {
     Kernel(Program, Vec<Tensor>, Vec<u32>),
     Routed(CompactTrain, u32),
 }
+impl From<Step> for Work {
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Kernel(p, args, scalars) => Self::Kernel(p, args, scalars),
+            Step::Routed(train, descriptors) => Self::Routed(train, descriptors),
+        }
+    }
+}
 impl Work {
-    fn kernel(p: Program, args: Vec<Tensor>, offset: Option<u32>) -> Result<Self> {
-        let scalars = match (p.file, offset) {
-            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8, Some(v)) => vec![v],
-            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8, None) | (_, Some(_)) => {
-                return Err("invalid route publication".into())
-            }
-            _ => p.scalars.to_vec(),
-        };
-        (p.spec.validate)(&args, &scalars, &p.space).map_err(|e| {
-            format!(
-                "{}: {e}, tensors={:?}",
-                p.file,
-                args.iter()
-                    .map(|a| (&a.size, a.buffer.bytes()))
-                    .collect::<Vec<_>>()
-            )
-        })?;
-        Ok(Self::Kernel(p, args, scalars))
+    fn kernel(p: Program, args: Vec<Tensor>) -> Result<Self> {
+        Step::kernel(p, args, None).map(Self::from)
     }
     fn stock(&self) -> u32 {
         match self {
@@ -314,17 +286,10 @@ impl Library {
     fn authenticate(&self, width: rows::Rows) -> Result<Auth<'_>> {
         let mut out = BTreeMap::new();
         for (&name, Image(p, bytes)) in &self.0 {
-            let k = if name == group::COPY {
+            let k = if let Some(words) = direct_experts::published(name, width)? {
                 p.spec
-                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, group::SLICE)
-                    .map_err(|e| format!("full row publisher: {e}"))?
-            } else if matches!(name, rows::PLAN | rows::PLAN8) {
-                if (name == rows::PLAN8) != (width.get() == 8) {
-                    return Err("wrong publisher width".into());
-                }
-                p.spec
-                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, width.slice())
-                    .map_err(|e| format!("row publisher: {e}"))?
+                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, words)
+                    .map_err(|e| format!("route publisher {name}: {e}"))?
             } else if let Some(lanes) = super::fp8::cast_lanes(name) {
                 let k = crate::engine::direct_fp8::cast_plan(lanes)
                     .authenticate(Kernel::binary(bytes)?)
@@ -438,7 +403,7 @@ impl Bound<'_> {
         if replay && !replay::spans(n.guid, &args, self.p.max_ctx) {
             return Err(format!("{} does not span the planned context", n.name).into());
         }
-        Work::kernel(p, args, None)
+        Work::kernel(p, args)
     }
     /// The score sums of a program for the first `positions` positions: the kernel of a context of
     /// that length on the packed products of [`RowsBindings::attention_front`], its rows at the
@@ -452,7 +417,7 @@ impl Bound<'_> {
         for t in rest.iter().chain(&n.outputs) {
             args.push(self.tensor(t, false)?);
         }
-        Work::kernel(p, args, None)
+        Work::kernel(p, args)
     }
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
         let table = self.b.bank("embed_table")?;
@@ -476,7 +441,6 @@ impl Bound<'_> {
                     Tensor::dense(self.t("ids")?, &[1])?,
                     Tensor::dense(residual, &[8192, 1])?,
                 ],
-                None,
             )?);
         } else if self.p.prompt_only {
             let (p, views) = super::wide_prompt::embed(
@@ -486,7 +450,7 @@ impl Bound<'_> {
                 residual,
             )?;
             for args in views {
-                out.push(Work::kernel(p, args.into(), None)?);
+                out.push(Work::kernel(p, args.into())?);
             }
         } else {
             let count = point::rows::Rows::new(self.p.rows)?;
@@ -497,7 +461,7 @@ impl Bound<'_> {
                 residual,
             )?;
             for args in views {
-                out.push(Work::kernel(p, args.into(), None)?);
+                out.push(Work::kernel(p, args.into())?);
             }
         }
         Ok(())
@@ -625,7 +589,7 @@ impl Bound<'_> {
         if scaled {
             let table = self.b.bank(&crate::engine::direct_fp8::table_name(b))?;
             let (p, args) = super::fp8::scale(t.try_into()?, n.try_into()?, c, table, out)?;
-            ops.push(Work::kernel(p, args, None)?);
+            ops.push(Work::kernel(p, args)?);
         }
         Ok(())
     }
@@ -643,92 +607,45 @@ impl Bound<'_> {
         let table = self.b.bank(&crate::engine::direct_fp8::cast_name(cs.name))?;
         let (p, args) =
             super::fp8::cast(r.try_into()?, k.try_into()?, self.t(x.name)?, table, self.t(y.name)?)?;
-        Work::kernel(p, args, None)
+        Work::kernel(p, args)
     }
 
+    /// The routed experts of layer `l`, whose first descriptor takes the route word at `offset`.
     fn experts(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
-        let key = |s: &str| format!("L{l}_{s}");
-        let t = |s: &str| self.t(&key(s));
-        let fp8 = self.p.layout.fp8_experts();
-        if self.p.rows > 8 {
-            return self.grouped(l, storage, offset);
+        if l >= LAYERS {
+            return Err("bad expert layer".into());
         }
-        let (xg, act) = if fp8 { ("mw_xg8", "mw_ACT8") } else { ("mw_xg2", "mw_ACT") };
-        let layer = rows::Layer {
+        let name = |s: &str| format!("L{l}_{s}");
+        let t = |s: &str| self.t(&name(s));
+        let bank = |s: &str| self.b.bank(&name(s));
+        let (pass, fp8) = (self.p.experts, self.p.layout.fp8_experts());
+        // (the lines of the step's token ids come first, then those of each layer's experts)
+        let lines = match pass.line_bytes() {
+            0 => None,
+            bytes => Some(self.id_lines.subspan(self.p.rows * CACHE_LINE + l as u64 * bytes, bytes)?),
+        };
+        if lines.is_some_and(|lines| !self.b.disjoint(lines)) {
+            return Err("overlapping expert words".into());
+        }
+        let trim = !fp8 && group::t64_route_trim(self.p.rows, self.prefill_commit, self.p.batched, self.p.prompt_only);
+        let layer = Layer {
             rid: t("rid")?,
             rw: t("rw")?,
             x: t("h2")?,
             add: t("mo")?,
             out: t("mlp_sr")?,
-            pos: t("mw_pos")?,
-            count: t("mw_scnt")?,
-            xg: t(xg)?,
-            gu: t("mw_GU")?,
-            act: t(act)?,
-            yb: t("mw_yb2")?,
-            w12: self.b.bank(&key("EW12"))?,
-            w3: self.b.bank(&key("EW3"))?,
-            fp8: if fp8 {
-                Some(rows::Fp8 {
-                    xs: t("mw_xs2")?,
-                    scale: t("mw_AS3")?,
-                    s12: self.b.bank(&key("EW12_scale"))?,
-                    s3: self.b.bank(&key("EW3_scale"))?,
-                    words: self.t(&RowsPlan::fp8_words(l))?,
-                })
-            } else {
-                None
-            },
+            w12: bank("EW12")?,
+            w3: bank("EW3")?,
+            scales: if fp8 { Some([bank("EW12_scale")?, bank("EW3_scale")?]) } else { None },
+            real_rows: if trim { Some(self.t("sp_rp_first")?) } else { None },
+            own: Buffers::find(pass, fp8, |part| match part {
+                Part::Words => self.t(&RowsPlan::fp8_words(l)),
+                _ => t(&format!("mw_{}", super::planner::expert_field(pass, fp8, part))),
+            })?,
+            lines,
         };
-        // FP8 codes take one byte per value.
-        let code = if fp8 { 1 } else { 2 };
-        let width = rows::Rows::new(self.p.rows.min(8).try_into()?)?;
-        if l >= LAYERS {
-            return Err("bad expert layer".into());
-        }
-        // Only the 8-row pass uses two publishers for a single train pair.
-        let mirror = if width.get() == 8 {
-            Some(
-                self.id_lines
-                    .subspan(self.p.rows * CACHE_LINE + l as u64 * 512, 512)?,
-            )
-        } else {
-            None
-        };
-        let t = u64::from(width.get());
-        let positions = u64::from(width.positions());
-        let layer = rows::Layer {
-            rid: layer.rid.subspan(0, t * 32)?,
-            rw: layer.rw.subspan(0, t * 32)?,
-            x: layer.x.subspan(0, t * 4096)?,
-            add: layer.add.subspan(0, t * 4096)?,
-            out: layer.out.subspan(0, t * 4096)?,
-            pos: layer.pos.subspan(0, t * 32)?,
-            count: layer.count.subspan(0, t * 32)?,
-            xg: layer.xg.subspan(0, positions * 2048 * code)?,
-            gu: layer.gu.subspan(0, positions * 2048)?,
-            act: layer.act.subspan(0, positions * 512 * code)?,
-            yb: layer.yb.subspan(0, positions * 4096)?,
-            fp8: layer.fp8.map(|f| -> Result<_> {
-                Ok(rows::Fp8 {
-                    xs: f.xs.subspan(0, positions * 4)?,
-                    scale: f.scale.subspan(0, positions * 4)?,
-                    ..f
-                })
-            }).transpose()?,
-            ..layer
-        };
-        let steps = rows::lower_with_mirror(width, &layer, storage, offset, mirror)
-            .map_err(|e| format!("layer {l} routing: {e}"))?;
-        steps
-            .into_iter()
-            .map(|step| match step {
-                rows::Step::Publish(a, v) => Work::kernel(publisher(width.get()), a, Some(v)),
-                rows::Step::Tpc(p, a) => Work::kernel(p, a, None),
-                rows::Step::Words(p, a, v) => Work::kernel(p, a, Some(v)),
-                rows::Step::Compact(train) => Ok(Work::Routed(train, width.slots())),
-            })
-            .collect()
+        let steps = direct_experts::lower(pass, &layer, storage, offset).map_err(|e| format!("layer {l} routing: {e}"))?;
+        Ok(steps.into_iter().map(Work::from).collect())
     }
 }
 
@@ -858,30 +775,7 @@ impl Bound<'_> {
                             return Err("incomplete route".into());
                         }
                         published.push(cursor);
-                        if t > 8 {
-                            for s in ["group", "gather"] {
-                                labels.push(format!("L{l}_mw_{s}"));
-                            }
-                            for batch in 0..batches {
-                                for s in ["pa", "pb", "W12", "swiglu", "W3"] {
-                                    labels.push(format!("L{l}_mw_{batch}_{s}"));
-                                }
-                            }
-                            labels.push(format!("L{l}_mw_combine"));
-                        } else {
-                            for batch in 0..batches {
-                                labels.push(format!("L{l}_mw_{batch}_plan"));
-                                if t >= 8 {
-                                    labels.push(format!("L{l}_mw_{batch}_duplicate"));
-                                }
-                                if fp8 {
-                                    labels.push(format!("L{l}_mw_{batch}_words"));
-                                }
-                                for s in ["gather", "W12", "swiglu", "W3", "combine"] {
-                                    labels.push(format!("L{l}_mw_{batch}_{s}"));
-                                }
-                            }
-                        }
+                        labels.extend(self.p.experts.labels(fp8).iter().map(|s| format!("L{l}_mw_{s}")));
                         ops.extend(set);
                         cursor = cursor
                             .checked_add(batches * width.words())
@@ -1036,7 +930,7 @@ impl Bound<'_> {
             || !attn.is_empty()
             || expected_split.is_some()
             || (self.p.slot_spec.is_some() && !seen_ids_cat)
-            || cursor != width.body_words(stock, batches * expert_layers as u32)
+            || u64::from(cursor) != u64::from(stock) + self.p.experts.route_words() * expert_layers as u64
             || u64::from(cursor) * 4 > storage.bytes()
         {
             return Err("incomplete row lowering".into());
@@ -3466,7 +3360,6 @@ mod tests {
 pub mod batch;
 mod cleanup;
 mod drafter;
-mod group;
 pub(super) mod live;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;

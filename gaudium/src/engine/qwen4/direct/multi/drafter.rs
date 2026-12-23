@@ -151,7 +151,7 @@ fn connect<'a>(
         args.push(Tensor::dense(target, &[2048, t as u32])?);
         handoff.insert(format!("df_tap_{i}"), target);
     }
-    let taps = Work::kernel(taps_program(t)?, args, None)?;
+    let taps = Work::kernel(taps_program(t)?, args)?;
     for (name, &n) in plan.inputs.iter().chain(&plan.shared) {
         if handoff.contains_key(name) {
             continue;
@@ -192,7 +192,7 @@ fn kernel_work(k: &draft::Kernel, g: Geometry, b: &draft::Bindings<'_>) -> Resul
         if draft::custom::contract(k, g)?.is_some() {
             return Err("ambiguous contract".into());
         }
-        return Work::kernel(launch.program, tensors, None);
+        return Work::kernel(launch.program, tensors);
     }
     let p = as_kernel(k, g)?;
     let args = k
@@ -214,7 +214,7 @@ fn kernel_work(k: &draft::Kernel, g: Geometry, b: &draft::Bindings<'_>) -> Resul
             Ok(Tensor::dense(part, &dims)?)
         })
         .collect::<Result<Vec<_>>>()?;
-    Work::kernel(p, args, None).map_err(|e| format!("drafter {} {}: {e}", k.guid, k.node).into())
+    Work::kernel(p, args).map_err(|e| format!("drafter {} {}: {e}", k.guid, k.node).into())
 }
 impl Step {
     // TODO(rusty-bends-overhaul): every visible level completes after every

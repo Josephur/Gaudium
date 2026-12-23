@@ -211,6 +211,103 @@ impl Program {
     }
 }
 
+/// The index space of one point.
+pub(crate) const ONE: IndexSpace = IndexSpace {
+    base: [0; 5],
+    grid: [1; 5],
+    box_size: [1; 5],
+    first_tpc: 0,
+};
+
+// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
+pub(crate) const fn grid([x, y]: [u32; 2], width: u32) -> IndexSpace {
+    assert!(x > 0 && y > 0 && width > 0 && x.is_multiple_of(width) && x / width <= 24 / y);
+    IndexSpace {
+        grid: [x, y, 1, 1, 1],
+        box_size: [width, 1, 1, 1, 1],
+        ..ONE
+    }
+}
+
+// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
+pub(crate) const fn boxes([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
+    assert!(w > 0 && h > 0 && x.is_multiple_of(w) && y.is_multiple_of(h));
+    assert!((x / w) * (y / h) <= 24);
+    IndexSpace {
+        grid: [x, y, 1, 1, 1],
+        box_size: [w, h, 1, 1, 1],
+        ..ONE
+    }
+}
+
+/// The cores a kernel launch can use at once.
+pub(crate) const CORES: u32 = 24;
+
+/// Boxes whose last one per axis may be smaller, so a count that 24 does not divide still uses
+/// (nearly) every core.
+// TODO(rusty-bends-overhaul): the boxes cover every point once, at most one box per core. Only
+// for kernels whose points depend on no other point of their box and whose boxes write no
+// cache line in common.
+pub(crate) const fn split([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
+    assert!(w > 0 && h > 0 && w <= x && h <= y);
+    assert!(x.div_ceil(w) * y.div_ceil(h) <= CORES);
+    IndexSpace {
+        grid: [x, y, 1, 1, 1],
+        box_size: [w, h, 1, 1, 1],
+        ..ONE
+    }
+}
+
+/// The boxes a row kernel is cut into: the prompt-only widths use every core, other steps 16.
+pub(crate) const fn row_boxes(rows: u32) -> u32 {
+    if rows > 64 {
+        CORES
+    } else {
+        16
+    }
+}
+
+/// Rows in one box of a kernel that works row by row.
+pub(crate) const fn row_box(rows: u32) -> u32 {
+    rows.div_ceil(row_boxes(rows))
+}
+
+/// Checks a dense operand: whole cache lines from its start, and exactly the bytes of `dims`.
+pub(crate) fn dense(tensor: &Tensor, dims: &[u32], bytes: u64) -> std::result::Result<(), PacketError> {
+    if !tensor.buffer.address().is_multiple_of(CACHE_LINE)
+        || *tensor != Tensor::dense(tensor.buffer, dims)?
+        || tensor.buffer.bytes() != bytes * dims.iter().copied().map(u64::from).product::<u64>()
+    {
+        return Err(PacketError::Job);
+    }
+    Ok(())
+}
+
+/// A pinned kernel with one launch of it: its scalars and its index space.
+#[derive(Clone, Copy)]
+pub(crate) struct Pinned {
+    pub file: &'static str,
+    pub spec: KernelSpec<'static>,
+    pub scalars: &'static [u32],
+    pub space: IndexSpace,
+}
+
+/// An object, the build that some launches take in its place, and the digest of that build's text.
+pub(crate) type Build = (&'static str, &'static str, [u8; 48]);
+
+impl Pinned {
+    /// The program with its object replaced by the build `builds` has for it, if any.
+    // TODO(rusty-bends-overhaul): a build replaces the file and its digest together, never the
+    // operands, scalars, index space or validation.
+    pub(crate) fn rebuilt(mut self, builds: &[Build]) -> Self {
+        if let Some(&(_, file, text)) = builds.iter().find(|b| b.0 == self.file) {
+            self.file = file;
+            self.spec.text_sha384 = text;
+        }
+        self
+    }
+}
+
 pub(crate) const fn space(grid: [u32; 5], bx: [u32; 5]) -> IndexSpace {
     let mut count = 1;
     let mut i = 0;

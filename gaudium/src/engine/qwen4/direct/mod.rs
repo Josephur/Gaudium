@@ -27,14 +27,8 @@ pub(crate) mod worker;
 #[doc(hidden)]
 pub use worker::{serve_worker,serve_dspine_worker};
 
-/// Pinned BF16 decode kernel and its single, validated launch contract.
-#[derive(Clone, Copy)]
-pub(super) struct Program {
-    pub file: &'static str,
-    pub spec: g2cf_exec::tpc::KernelSpec<'static>,
-    pub scalars: &'static [u32],
-    pub space: g2cf_exec::tpc::IndexSpace,
-}
+pub(super) use crate::engine::direct_abi::Pinned as Program;
+use crate::engine::direct_experts::rows;
 pub use replay::prefill_commit_env;
 pub(crate) use replay::PREFILL_COMMIT_ENV;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
@@ -524,5 +518,4 @@ mod tests {
 
 mod draft;
 mod replay;
-mod rows;
 pub mod multi;

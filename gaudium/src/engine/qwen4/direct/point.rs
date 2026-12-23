@@ -132,8 +132,8 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
             scalars: &[0],
         },
         "gaudium_moe_mgather" => program!(
-            "moe_mgather_gaudi2.o",
-            "f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45",
+            super::rows::GATHER,
+            super::rows::GATHER_TEXT,
             ONE, [8],
             Input(Bf16) => [2048, 1],
             Input(I32) => [8, 1],

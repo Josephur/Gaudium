@@ -9,6 +9,7 @@
 //! step. It alternates the state parity once per step and keeps the four
 //! attention caches live. Tensor descriptors cannot check data.
 use super::{abi::program, experts::ONE, Program};
+pub(super) use crate::engine::direct_abi::{boxes, row_box, row_boxes, split};
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
@@ -137,49 +138,6 @@ pub(super) fn decode_rp_control(raw: i32, step_rows: usize) -> (i32, usize) {
         0
     };
     (first, commit_n)
-}
-
-// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
-pub(super) const fn boxes([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
-    assert!(w > 0 && h > 0 && x.is_multiple_of(w) && y.is_multiple_of(h));
-    assert!((x / w) * (y / h) <= 24);
-    IndexSpace {
-        grid: [x, y, 1, 1, 1],
-        box_size: [w, h, 1, 1, 1],
-        ..ONE
-    }
-}
-
-/// The cores a kernel launch can use at once.
-pub(super) const CORES: u32 = 24;
-
-/// Boxes whose last one per axis may be smaller, so a count that 24 does not divide still uses
-/// (nearly) every core.
-// TODO(rusty-bends-overhaul): the boxes cover every point once, at most one box per core. Only
-// for kernels whose points depend on no other point of their box and whose boxes write no
-// cache line in common.
-pub(super) const fn split([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
-    assert!(w > 0 && h > 0 && w <= x && h <= y);
-    assert!(x.div_ceil(w) * y.div_ceil(h) <= CORES);
-    IndexSpace {
-        grid: [x, y, 1, 1, 1],
-        box_size: [w, h, 1, 1, 1],
-        ..ONE
-    }
-}
-
-/// The boxes a row kernel is cut into: the prompt-only widths use every core, other steps 16.
-pub(super) const fn row_boxes(rows: u32) -> u32 {
-    if rows > 64 {
-        CORES
-    } else {
-        16
-    }
-}
-
-/// Rows in one box of a kernel that works row by row.
-pub(super) const fn row_box(rows: u32) -> u32 {
-    rows.div_ceil(row_boxes(rows))
 }
 
 // Rank slices of the gather: 48 index points per pass, at most 24 per row.
