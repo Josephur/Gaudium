@@ -1950,6 +1950,52 @@ static std::string case_ga_softcap_ban(Glue& g) {
     }
     return "";
 }
+// The per-layer inputs of the Gemma 4 E sizes: each block against the chain it stands for, rounded where that rounds.
+static std::string case_ga_ple(Glue& g) {
+    constexpr unsigned V = 37;
+    const float scales[3] = {1.0f / std::sqrt(1536.0f), 16.0f, std::sqrt(0.5f)}, eps = 1e-6f;
+    std::vector<uint32_t> params(1);
+    memcpy(params.data(), &eps, 4);
+    float m[3];
+    for (int i = 0; i < 3; ++i) { params.push_back(f32_to_bf16(scales[i])); m[i] = bf16_to_f32(f32_to_bf16(scales[i])); }
+    std::mt19937 rng(31);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    for (unsigned D : {128u, 256u, 384u}) for (unsigned L : {1u, 5u, 35u}) for (unsigned T : {1u, 9u}) {
+        Buf proj(DATA_BF16, {D * L, T}), w(DATA_BF16, {D}), lo(DATA_BF16, {D * L, 20}), hi(DATA_BF16, {D * L, V - 20}), ids(DATA_I32, {1, T}), out(DATA_BF16, {D, T, L});
+        for (unsigned i = 0; i < proj.count(); ++i) proj.bf16()[i] = f32_to_bf16(40.f * normal(rng));
+        std::vector<uint16_t> table(size_t(D) * L * V);
+        for (uint16_t& x : table) x = f32_to_bf16(0.05f * normal(rng));
+        std::copy_n(table.begin(), lo.count(), lo.bf16());
+        std::copy_n(table.begin() + lo.count(), hi.count(), hi.bf16());
+        for (unsigned i = 0; i < D; ++i) w.bf16()[i] = f32_to_bf16(0.5f + 0.01f * i);
+        if (T > 1) std::fill_n(proj.bf16() + D * L, D, 0);   // a block of zeros: its norm is the epsilon's
+        std::vector<int32_t> id(T);
+        for (unsigned t = 0; t < T; ++t) id[t] = t == 3 ? -1 : t == 4 ? int(V) : t == 5 ? 19 : t == 6 ? 20 : int(rng() % V);
+        memcpy(ids.bytes.data(), id.data(), 4 * T);
+        std::fill(out.bytes.begin(), out.bytes.end(), 0xa5);
+        std::string e = simulate(g, "ga_ple", {&proj, &w, &lo, &hi, &ids}, {&out}, params, nullptr, false, T, L);
+        if (!e.empty()) return e;
+        size_t off = 0;
+        for (unsigned t = 0; t < T; ++t) for (unsigned l = 0; l < L; ++l) {
+            double sum = 0;
+            std::vector<float> p(D);
+            for (unsigned k = 0; k < D; ++k) { p[k] = round_bf16(bf16_to_f32(proj.bf16()[t * D * L + l * D + k]) * m[0]); sum += double(p[k]) * p[k]; }
+            const double r = 1.0 / std::sqrt(sum / D + eps);
+            for (unsigned k = 0; k < D; ++k) {
+                const float n = round_bf16(float(p[k] * r * bf16_to_f32(w.bf16()[k])));
+                const bool known = id[t] >= 0 && id[t] < int(V);
+                const float own = known ? round_bf16(bf16_to_f32(table[id[t] * D * L + l * D + k]) * m[1]) : 0.f;
+                const uint16_t want = f32_to_bf16(round_bf16(n + own) * m[2]), got = out.bf16()[(l * T + t) * D + k];
+                // The table reciprocal root may round a norm the other way, by one unit of the larger term.
+                if (std::fabs(bf16_to_f32(got) - bf16_to_f32(want)) > std::ldexp(std::fabs(n) + std::fabs(own), -7) + 1e-30)
+                    return "row " + std::to_string(t) + ", layer " + std::to_string(l) + ", channel " + std::to_string(k) + ": " + std::to_string(bf16_to_f32(got)) + ", not " + std::to_string(bf16_to_f32(want));
+                off += got != want;
+            }
+        }
+        if (off * 50 > out.count()) return std::to_string(off) + " of " + std::to_string(out.count()) + " values differ";
+    }
+    return "";
+}
 static std::string case_direct_embed(Glue& g) {
     Buf table(DATA_BF16, {2048, 2}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
     for (unsigned i = 0; i < table.count(); ++i) table.bf16()[i] = i + 1;
@@ -2313,6 +2359,7 @@ static const Case CASES[] = {
     {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
     {"ga_softcap_ban", case_ga_softcap_ban},
+    {"ga_ple", case_ga_ple},
     {"direct_wave", case_direct_wave_plan},
     {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},
     {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},

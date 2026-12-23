@@ -1,15 +1,19 @@
 //! `--g4-direct-check`: the smallest card check of a Gemma 4 Direct load. One sliding layer and
 //! one global layer run on the embedding of a short prompt, as a prompt tile and as decode steps,
 //! against a host reference computed in f32 from the checkpoint's own weights in their natural
-//! order (rounded to bf16 where the card stores bf16). Then the whole model generates greedily.
+//! order (rounded to bf16 where the card stores bf16); so do a layer of each kind without keys of
+//! its own. A prompt whose tiles leave those out must end in the bits of one whose tiles do not. Then the whole model generates greedily.
 use super::engine::admit;
-use super::plan::{CHUNK, TILE};
-use super::program::{groups, units, Prog, Unit};
+use super::kernels::Bind;
+use super::plan::{prompt_layers, Layout, CHUNK, TILE};
+use super::program::{groups, units, Emit, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
 use crate::engine::qwen4::direct::device::Lease;
+use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::PreparedDag;
 use crate::engine::gemma4::G4Dims;
+use crate::engine::gemma4_packer::ple_scales;
 use crate::engine::EngineConfig;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::model_spec::ModelSpec;
@@ -120,8 +124,30 @@ fn embed(w: &Weights<'_>, d: &G4Dims, ids: &[u32]) -> Reply<Vec<Vec<f32>>> {
     Ok(ids.iter().map(|&id| bf16s(&table[id as usize * hid * 2..(id as usize + 1) * hid * 2]).into_iter().map(|v| r(v * scale)).collect()).collect())
 }
 
+/// Layer `l`'s per-layer input of each row of the pass input `x`, on a model that has them.
+fn per_layer(w: &Weights<'_>, d: &G4Dims, l: usize, ids: &[u32], x: &[Vec<f32>]) -> Reply<Vec<Vec<f32>>> {
+    if d.ple == 0 {
+        return Ok(Vec::new());
+    }
+    let (ple, hid, wide) = (d.ple as usize, d.hid as usize, d.n_layers * d.ple as usize);
+    let [ps, ts, mix] = ple_scales(d).map(r);
+    let block = l * ple..(l + 1) * ple;
+    let proj = w.raw("per_layer_model_projection.weight")?.get(block.start * hid * 2..block.end * hid * 2).ok_or("a short per-layer projection")?;
+    let (proj, norm_w, table) = (matmul(x, proj, ple, hid)?, w.vec("per_layer_projection_norm.weight")?, w.raw("embed_tokens_per_layer.weight")?);
+    let own = |id: u32| (id as usize * wide + block.start) * 2..(id as usize * wide + block.end) * 2;
+    ids.iter()
+        .zip(&proj)
+        .map(|(&id, p)| {
+            let n = norm(&p.iter().map(|v| r(v * ps)).collect::<Vec<_>>(), &norm_w);
+            let own = bf16s(table.get(own(id)).ok_or("a token past the per-layer table")?);
+            Ok(n.into_iter().zip(own).map(|(a, b)| r(r(r(a) + r(b * ts)) * mix)).collect())
+        })
+        .collect()
+}
+
 /// One decoder layer over positions `0..x.len()` (causal; sliding layers see the last window).
-fn reference_layer(w: &Weights<'_>, d: &G4Dims, l: usize, x: &[Vec<f32>]) -> Reply<Vec<Vec<f32>>> {
+/// `own`: the rows' per-layer inputs, on a model that has them.
+fn reference_layer(w: &Weights<'_>, d: &G4Dims, l: usize, x: &[Vec<f32>], own: &[Vec<f32>]) -> Reply<Vec<Vec<f32>>> {
     let hid = d.hid as usize;
     let glob = d.is_global(l);
     let (nkv, dh) = d.heads(glob);
@@ -131,12 +157,17 @@ fn reference_layer(w: &Weights<'_>, d: &G4Dims, l: usize, x: &[Vec<f32>]) -> Rep
     let lp = format!("layers.{l}.");
     let ap = format!("{lp}self_attn.");
     let inter = d.layer_inter(l) as usize;
-    let w_in = w.vec(&format!("{lp}input_layernorm.weight"))?;
-    let h: Vec<Vec<f32>> = x.iter().map(|row| norm(row, &w_in).into_iter().map(r).collect()).collect();
+    let input = |l: usize| -> Reply<Vec<Vec<f32>>> {
+        let w_in = w.vec(&format!("layers.{l}.input_layernorm.weight"))?;
+        Ok(x.iter().map(|row| norm(row, &w_in).into_iter().map(r).collect()).collect())
+    };
+    // The keys and values of a layer without its own are those its source made of the same rows.
+    let src = d.kv_source(l);
+    let (h, hs, sp) = (input(l)?, input(src)?, format!("layers.{src}.self_attn."));
     let q = matmul(&h, w.raw(&format!("{ap}q_proj.weight"))?, nh * dh, hid)?;
-    let k = matmul(&h, w.raw(&format!("{ap}k_proj.weight"))?, nkv * dh, hid)?;
-    let v = if glob && d.keqv { k.clone() } else { matmul(&h, w.raw(&format!("{ap}v_proj.weight"))?, nkv * dh, hid)? };
-    let (qw, kw) = (w.vec(&format!("{ap}q_norm.weight"))?, w.vec(&format!("{ap}k_norm.weight"))?);
+    let k = matmul(&hs, w.raw(&format!("{sp}k_proj.weight"))?, nkv * dh, hid)?;
+    let v = if glob && d.keqv { k.clone() } else { matmul(&hs, w.raw(&format!("{sp}v_proj.weight"))?, nkv * dh, hid)? };
+    let (qw, kw) = (w.vec(&format!("{ap}q_norm.weight"))?, w.vec(&format!("{sp}k_norm.weight"))?);
     let heads = |rows: &[Vec<f32>], n: usize, wt: Option<&[f32]>, rot: bool| -> Vec<Vec<Vec<f32>>> {
         rows.iter()
             .enumerate()
@@ -188,7 +219,18 @@ fn reference_layer(w: &Weights<'_>, d: &G4Dims, l: usize, x: &[Vec<f32>]) -> Rep
     let m: Vec<Vec<f32>> = g.iter().zip(&u).map(|(gr, ur)| gr.iter().zip(ur).map(|(a, b)| r(r(gelu(*a)) * b)).collect()).collect();
     let mo = matmul(&m, w.raw(&format!("{lp}mlp.down_proj.weight"))?, hid, inter)?;
     let ls = w.vec(&format!("{lp}layer_scalar"))?.first().copied().ok_or("empty layer scalar")?;
-    Ok(x1.iter().zip(&mo).map(|(xr, mr)| xr.iter().zip(norm(mr, &w_pf)).map(|(a, b)| r(r(a + r(b)) * ls)).collect()).collect())
+    let end = |x: &[Vec<f32>], y: &[Vec<f32>], w: &[f32], s: f32| -> Vec<Vec<f32>> {
+        x.iter().zip(y).map(|(xr, yr)| xr.iter().zip(norm(yr, w)).map(|(a, b)| r(r(a + r(b)) * s)).collect()).collect()
+    };
+    if own.is_empty() {
+        return Ok(end(&x1, &mo, &w_pf, ls));
+    }
+    let ple = d.ple as usize;
+    let xs = end(&x1, &mo, &w_pf, 1.0);
+    let g = matmul(&xs, w.raw(&format!("{lp}per_layer_input_gate.weight"))?, ple, hid)?;
+    let m: Vec<Vec<f32>> = g.iter().zip(own).map(|(gr, pr)| gr.iter().zip(pr).map(|(a, b)| r(r(gelu(*a)) * b)).collect()).collect();
+    let po = matmul(&m, w.raw(&format!("{lp}per_layer_projection.weight"))?, hid, ple)?;
+    Ok(end(&xs, &po, &w.vec(&format!("{lp}post_per_layer_input_norm.weight"))?, ls))
 }
 
 /// Relative RMS and largest absolute error of card rows against reference rows.
@@ -205,10 +247,18 @@ fn compare(card: &[Vec<f32>], want: &[Vec<f32>]) -> (f64, f64) {
     ((num / den.max(1e-30)).sqrt(), max)
 }
 
-/// Rows `0..n` of `x[0]`, the hidden channels only.
-fn rows_of_x(res: &mut Resident, n: usize) -> Reply<Vec<Vec<f32>>> {
+/// The residual stream behind `layer` in the check's program of a tile, or of a step: a step's layers
+/// each leave theirs in a buffer of their own.
+// TODO(rusty-bends-overhaul): it is what the last operation of that program (or of the tail behind
+// the tile's) writes.
+fn stream_behind(l: &Layout, layer: usize, step: bool) -> Span {
+    if step { l.step[layer].x[1] } else { l.tile[0].x[1] }
+}
+
+/// Rows `0..n` of a pass's residual stream `x`, the hidden channels only.
+fn rows_of(res: &mut Resident, x: Span, n: usize) -> Reply<Vec<Vec<f32>>> {
     let (hp, hid) = (res.layout.hp as usize, res.layout.d.hid as usize);
-    let raw = res.read(res.layout.tile[0].flow.x[0], (n * hp * 2) as u64).map_err(|e| e.to_string())?;
+    let raw = res.read(x, (n * hp * 2) as u64).map_err(|e| e.to_string())?;
     Ok(raw.chunks(hp * 2).map(|row| bf16s(&row[..hid * 2])).collect())
 }
 
@@ -221,8 +271,7 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
         return Err("the check needs a prompt".into());
     }
     let d = adm.d.clone();
-    let sliding = (0..d.n_layers).find(|&l| !d.is_global(l)).ok_or("no sliding layer")?;
-    let global = (0..d.n_layers).find(|&l| d.is_global(l)).ok_or("no global layer")?;
+    let layers = checked(&d)?;
     let rows = prompt.len().min(ROWS);
     let ids: Vec<u32> = prompt.iter().cycle().take(rows + STEPS).map(|&t| t as u32).collect();
     if ids.iter().any(|&t| u64::from(t) >= d.vocab) {
@@ -232,45 +281,137 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
     let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.beside_bytes(), fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
-    let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, [sliding, global], prompt, max_new, &adm.eos);
+    let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, &layers, prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));
     owner.live.set_phase("idle", "closed");
     ran.and(closed)
 }
 
-/// The check's own programs: a tile and a step of sliding layer `sl`, and of global layer `gl`
-/// (in a tile around the load's merge and tail programs).
-pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
-    vec![
-        (format!("check tile layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
+/// The layers the check runs alone: a sliding and a global one with keys of their own, and on a model
+/// with shared-key layers, one of each kind that reads the keys the first two just wrote.
+pub(super) fn checked(d: &G4Dims) -> Reply<Vec<usize>> {
+    let own = prompt_layers(d);
+    let first = |from: usize, glob: bool| (from..d.n_layers).find(|&l| d.is_global(l) == glob).ok_or("a model without one of its layer kinds");
+    if own == d.n_layers {
+        return Ok(vec![first(0, false)?, first(0, true)?]);
+    }
+    let shared = [first(own, false)?, first(own, true)?];
+    Ok(shared.iter().map(|&l| d.kv_source(l)).chain(shared).collect())
+}
+
+/// All of a prompt tile's `layer` over the first `nch` chunks, for a layer the load's tiles leave out.
+fn whole_layer(e: &Emit<'_>, p: &mut Prog, b: Bind<'_, '_>, layer: usize, nch: u32) -> super::runtime::Result<()> {
+    let a = &e.l.tile[0];
+    e.pre(p, b, layer, a, TILE)?;
+    if e.l.d.is_global(layer) {
+        e.chunk_run(p, b, layer, a, TILE, 0, nch)?;
+        e.merge(p, b, layer, a, TILE, nch)?;
+    } else {
+        e.ring(p, b, layer, a, TILE)?;
+    }
+    e.post(p, b, layer, a, a.h, TILE)
+}
+
+/// The check's own programs: a tile and a step of each of `layers` on the embedding of its rows. The
+/// tile of a global layer with keys ends in front of the load's merge and tail programs.
+pub(super) fn probes(layers: &[usize]) -> Vec<(String, Builder<'static>)> {
+    let mut out: Vec<(String, Builder<'static>)> = Vec::new();
+    for &layer in layers {
+        out.push((format!("check tile layer {layer}"), Box::new(move |e, p: &mut Prog, b| {
             let a = &e.l.tile[0];
-            e.embed(p, b, sl, a, TILE)?;
-            e.pre(p, b, sl, a, TILE)?;
-            e.ring(p, b, sl, a, TILE)?;
-            e.post(p, b, sl, a, a.h, TILE)
-        })),
-        (format!("check tile layer {gl} front"), Box::new(move |e, p: &mut Prog, b| {
-            let a = &e.l.tile[0];
-            e.embed(p, b, gl, a, TILE)?;
-            e.pre(p, b, gl, a, TILE)?;
-            e.chunk_run(p, b, gl, a, TILE, 0, 1)
-        })),
-        (format!("check step layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
-            let a = &e.l.step[sl];
-            e.embed(p, b, sl, a, 1)?;
-            e.pre(p, b, sl, a, 1)?;
-            e.ring(p, b, sl, a, 1)?;
-            e.post(p, b, sl, a, e.l.fin, 1)
-        })),
-        (format!("check step layer {gl}"), Box::new(move |e, p: &mut Prog, b| {
-            let a = &e.l.step[gl];
-            e.embed(p, b, gl, a, 1)?;
-            e.pre(p, b, gl, a, 1)?;
-            e.chunks(p, b, gl, a, 1, 0, 1)?;
-            e.merge(p, b, gl, a, 1, 1)?;
-            e.post(p, b, gl, a, e.l.fin, 1)
-        })),
-    ]
+            e.embed(p, b, layer, a, TILE)?;
+            if e.l.d.is_global(layer) && layer < prompt_layers(&e.l.d) {
+                e.pre(p, b, layer, a, TILE)?;
+                return e.chunk_run(p, b, layer, a, TILE, 0, 1);
+            }
+            whole_layer(e, p, b, layer, 1)
+        })));
+        out.push((format!("check step layer {layer}"), Box::new(move |e, p: &mut Prog, b| {
+            let a = &e.l.step[layer];
+            e.embed(p, b, layer, a, 1)?;
+            e.pre(p, b, layer, a, 1)?;
+            if e.l.d.is_global(layer) {
+                e.chunks(p, b, layer, a, 1, 0, 1)?;
+                e.merge(p, b, layer, a, 1, 1)?;
+            } else {
+                e.ring(p, b, layer, a, 1)?;
+            }
+            e.post(p, b, layer, a, e.l.fin, 1)
+        })));
+    }
+    out
+}
+
+/// The chunks the check's longest prompt reaches into.
+fn tail_chunks(l: &Layout) -> u32 {
+    l.chunks().min(2)
+}
+
+/// What a tile would run behind its last program if it left no layer out, over so many chunks: every
+/// row through the shared-key layers, and the readout of row `sel`. One set of programs a chunk count.
+pub(super) fn whole_tail(d: &G4Dims, chunks: u32) -> Vec<(String, Builder<'static>)> {
+    let mut out: Vec<(String, Builder<'static>)> = Vec::new();
+    for nch in 1..=chunks {
+        for layer in prompt_layers(d)..d.n_layers {
+            out.push((format!("check whole tile layer {layer} over {nch} chunks"), Box::new(move |e, p: &mut Prog, b| whole_layer(e, p, b, layer, nch))));
+        }
+        out.push(("check whole tile readout".into(), Box::new(move |e, p: &mut Prog, b| {
+            e.select(p, b, &e.l.tile[0])?;
+            e.readout(p, b, 1, e.l.tile[0].flow.ids)
+        })));
+    }
+    out
+}
+
+/// On a model whose tiles leave layers out: the logits a prompt ends with, and the normed row its first
+/// drafts start from, are bit for bit those of a tile that runs every layer for every row. The
+/// prompts end in tiles of one row to a whole one, past a chunk, and behind a prefix that ends
+/// inside a tile.
+fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32], lease: &Lease) -> Reply<Vec<String>> {
+    let mut failed = Vec::new();
+    if prompt_layers(d) == d.n_layers {
+        return Ok(failed);
+    }
+    let e = |e: Box<dyn std::error::Error>| e.to_string();
+    let (tile, chunks) = (TILE as usize, tail_chunks(&res.layout));
+    let progs = res.probes(&cfg.kernels_dir, whole_tail(d, chunks)).map_err(e)?;
+    let each = progs.len() / chunks as usize;
+    // (rows of the prefix, rows of the prompt)
+    let mut cases = vec![(0, 1), (0, 2), (0, 40), (0, tile - 1), (0, tile), (0, tile + 1), (0, 2 * tile), (0, 3 * tile + 1), (700, 701), (700, 1300)];
+    if chunks > 1 {
+        cases.extend([(0, CHUNK as usize), (0, CHUNK as usize + 1), (CHUNK as usize - 100, CHUNK as usize + 300)]);
+    }
+    let mut run = || -> Reply<()> {
+        for &(prefix, n) in &cases {
+            let ids: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
+            if prefix > 0 {
+                res.prefill(&ids[..prefix], false, lease).map_err(e)?;
+            }
+            let mut at = prefix;
+            while at < n {
+                at = res.prompt_tiles(&ids, &Default::default(), at, false, lease).map_err(e)?;
+            }
+            let row = u64::from(res.layout.hp) * 2;
+            let end = |res: &mut Resident| -> Reply<(Vec<u8>, Vec<u8>, u32)> { Ok((res.logits(0).map_err(e)?, res.read(res.layout.fin, row).map_err(e)?, res.token().map_err(e)?)) };
+            let short = end(res)?;
+            let set = (n - 1) / CHUNK as usize * each;
+            let seq: Vec<Probe<'_>> = progs[set..set + each].iter().map(|p| Probe::Own(&p.0)).collect();
+            res.run_probe(&seq, lease).map_err(e)?;
+            let whole = end(res)?;
+            let nan = bf16s(&whole.0).iter().any(|v| v.is_nan());
+            let same = short == whole && !nan;
+            println!("[g4-direct-check] prompt of {n} behind {prefix}: last row alone and whole tile {} (token {} and {})", if same { "identical PASS" } else { "differ FAIL" }, short.2, whole.2);
+            if !same {
+                failed.push(format!("last row of {n} behind {prefix}"));
+            }
+        }
+        Ok(())
+    };
+    let ran = run();
+    for (p, _) in progs {
+        let _ = res.release(p);
+    }
+    ran.map(|()| failed)
 }
 
 /// Times the check's programs, a tile's chunk and a step's outer programs once each with queue
@@ -280,10 +421,10 @@ fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]
     let front = units(&res.layout.d).iter().position(|u| matches!(u, Unit::Front { .. })).unwrap_or(1);
     let named = |i: usize| (Probe::Own(&progs[i].0), Some(&progs[i].1));
     let runs = [
-        ("step sliding layer", named(2)),
+        ("step sliding layer", named(1)),
         ("step global layer", named(3)),
         ("tile sliding layer", named(0)),
-        ("tile global front", named(1)),
+        ("tile global front", named(2)),
         ("two tiles, sliding layers", (Probe::Pair(2), None)),
         ("two tiles, global front beside sliding layer", (Probe::Pair(front), None)),
         ("two tiles, global tail beside its front", (Probe::Pair(front + 1), None)),
@@ -313,29 +454,25 @@ fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, [sl, gl]: [usize; 2], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
+fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, layers: &[usize], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
     let lease = &owner.lease;
-    let tail = units(d).iter().position(|&u| u == Unit::Tail { layer: gl }).ok_or("no tail unit")?;
-    let progs = res.probes(&cfg.kernels_dir, probes(sl, gl)).map_err(|e| e.to_string())?;
+    let progs = res.probes(&cfg.kernels_dir, probes(layers)).map_err(|e| e.to_string())?;
     let measured = (|| -> Reply<Vec<(usize, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         let mut out = Vec::new();
-        for (layer, tile_seq, step_seq) in [
-            (sl, vec![Probe::Own(&progs[0].0)], vec![Probe::Own(&progs[2].0)]),
-            (
-                gl,
-                vec![Probe::Own(&progs[1].0), Probe::TileMerge(1), Probe::Unit(tail)],
-                vec![Probe::Own(&progs[3].0)],
-            ),
-        ] {
+        for (i, &layer) in layers.iter().enumerate() {
+            let (mut tile_seq, step_seq) = (vec![Probe::Own(&progs[2 * i].0)], [Probe::Own(&progs[2 * i + 1].0)]);
+            if let Some(tail) = units(d).iter().position(|&u| u == Unit::Tail { layer }) {
+                tile_seq.extend([Probe::TileMerge(1), Probe::Unit(tail)]);
+            }
             res.inputs(&ids[..rows], 0).map_err(|e| e.to_string())?;
             res.run_probe(&tile_seq, lease).map_err(|e| format!("tile of layer {layer}: {e}"))?;
-            let tile = rows_of_x(res, rows)?;
+            let tile = rows_of(res, stream_behind(&res.layout, layer, false), rows)?;
             let mut steps = Vec::new();
             for i in 0..STEPS {
                 let pos = rows + i;
                 res.inputs(&ids[pos..=pos], pos as u32).map_err(|e| e.to_string())?;
                 res.run_probe(&step_seq, lease).map_err(|e| format!("step {i} of layer {layer}: {e}"))?;
-                steps.extend(rows_of_x(res, 1)?);
+                steps.extend(rows_of(res, stream_behind(&res.layout, layer, true), 1)?);
             }
             out.push((layer, tile, steps));
         }
@@ -354,7 +491,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
     let mut failed = Vec::new();
     for (layer, tile, steps) in measured {
         let t0 = Instant::now();
-        let want = reference_layer(&w, d, layer, &x)?;
+        let want = reference_layer(&w, d, layer, &x, &per_layer(&w, d, layer, ids, &x)?)?;
         let kind = if d.is_global(layer) { "global" } else { "sliding" };
         let (rel, max) = compare(&tile, &want[..rows]);
         let verdict = if rel <= BOUND { "PASS" } else { "FAIL" };
@@ -372,6 +509,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
         }
     }
     let prompt: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+    failed.extend(check_tail(res, cfg, d, &prompt, lease)?);
     // Two tiles at once only reorder the work of each alone: the logits agree in every bit. The
     // lengths end in the second tile of a pair and in a tile of its own, past the first chunk
     // where the load has more.
@@ -439,6 +577,31 @@ mod tests {
         let mut y = before.clone();
         rope(&mut y, 0, 4, 10_000.0);
         assert_eq!(y, before);
+    }
+
+    /// The check reads a layer's rows where the last operation of its program leaves them.
+    #[test]
+    fn the_check_reads_what_its_programs_write() {
+        use crate::engine::gemma4::tests::{b12, e2b, e4b};
+        for spec in [e2b(), e4b(), b12()] {
+            let d = super::super::plan::dims(&spec).unwrap();
+            let l = Layout::plan(&d, 8192, &super::super::plan::Extra::default()).unwrap();
+            let k = super::super::kernels::Kernels::dry();
+            let e = Emit::new(&k, &l);
+            let layers = checked(&d).unwrap();
+            for (i, (what, build)) in probes(&layers).into_iter().enumerate() {
+                let (layer, step) = (layers[i / 2], i % 2 == 1);
+                let mut p = Prog::default();
+                build(&e, &mut p, Bind::Host(&[])).unwrap();
+                if !step && d.is_global(layer) && layer < prompt_layers(&d) {
+                    // the load's own program ends this layer
+                    let a = &l.tile[0];
+                    e.post(&mut p, Bind::Host(&[]), layer, a, a.h, TILE).unwrap();
+                }
+                let x = stream_behind(&l, layer, step).address();
+                assert!(p.last_writes().iter().any(|w| w.start == x), "{what} of {} layers", d.n_layers);
+            }
+        }
     }
 
     #[test]

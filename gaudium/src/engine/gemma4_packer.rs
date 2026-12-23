@@ -217,9 +217,9 @@ impl<'a> Gemma4Packer<'a> {
         let d = self.dims;
         let scalar = match name {
             "embed_scale" => Some((d.hid as f32).sqrt()),
-            "ple_scale" if d.ple > 0 => Some((d.ple as f32).sqrt()),
-            "plm_scale" if d.ple > 0 => Some((d.hid as f64).powf(-0.5) as f32),
-            "ple_mix" if d.ple > 0 => Some(2.0f64.powf(-0.5) as f32),
+            "plm_scale" if d.ple > 0 => Some(ple_scales(d)[0]),
+            "ple_scale" if d.ple > 0 => Some(ple_scales(d)[1]),
+            "ple_mix" if d.ple > 0 => Some(ple_scales(d)[2]),
             _ => None,
         };
         if let Some(x) = scalar {
@@ -321,6 +321,12 @@ impl<'a> Gemma4Packer<'a> {
             _ => Err(format!("unsupported Gemma 4 weight tensor '{name}'")),
         }
     }
+}
+
+/// The factors of the per-layer inputs: of the pass input's projection, of the token's own row,
+/// and of their sum.
+pub(crate) fn ple_scales(d: &G4Dims) -> [f32; 3] {
+    [(d.hid as f64).powf(-0.5) as f32, (d.ple as f32).sqrt(), 2.0f64.powf(-0.5) as f32]
 }
 
 // TODO(rusty-bends-overhaul): every patch destination is aligned and contained in the

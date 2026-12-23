@@ -9,7 +9,7 @@ use super::codes;
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
 use super::reuse::Kept;
-use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
+use super::program::{chunk_runs, coarse, groups, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_vit::{DirectVit, Tower};
@@ -102,8 +102,12 @@ pub(super) struct Programs<P = PreparedDag> {
     last: P,
     /// What runs between a global layer's two units, for either tile.
     between: [Between<P>; 2],
-    /// The readout of a tile's row, for either tile.
+    /// The readout of a tile's row, for either tile. On a model whose tiles leave layers out, the
+    /// row's way into the step programs of those layers.
     readout: [P; 2],
+    /// The first of a step's programs that ends a prompt: past the last one where the tiles run
+    /// every layer.
+    tail: usize,
     images: Option<ImagePrograms<P>>,
     left: LeftOut,
 }
@@ -199,6 +203,12 @@ impl<P> Programs<P> {
 
     fn images(&self) -> Result<&ImagePrograms<P>> {
         Ok(self.images.as_ref().ok_or("this load takes no images")?)
+    }
+
+    /// What ends a prompt whose last row, at `pos`, is in the buffers of tile `slot`: its readout.
+    fn finish(&self, slot: usize, pos: u32) -> Result<Vec<&P>> {
+        let step = self.step.holding(pos).ok_or("a prompt past the widest programs")?;
+        Ok(std::iter::once(&self.readout[slot]).chain(step.get(self.tail..).unwrap_or_default()).collect())
     }
 
     /// The programs of one tile, or of two consecutive ones, over the first `nch` chunks each.
@@ -403,7 +413,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
     }
     let end = *units.last().ok_or("a model without layers")?;
     let last = m.make(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false))?;
-    let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
+    let globals: Vec<usize> = (0..plan::prompt_layers(d)).filter(|&x| d.is_global(x)).collect();
     let run = |m: &mut M, a: &Acts, g: usize, first: u32, len: u32, spare: bool| {
         set(m, spare, 1, |_| format!("tile layer {g} chunks {first}+{len}"), |_, p, b| e.chunk_run(p, b, g, a, t, first, len))
     };
@@ -426,6 +436,9 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
     let mut between = [between(a0)?, between(a1)?];
     let mut readout = |a: &Acts| {
         m.make("readout", &mut |p, b| {
+            if l.tail.is_some() {
+                return e.resume(p, b, a);
+            }
             e.select(p, b, a)?;
             e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
         })
@@ -473,7 +486,8 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         steps(m, &mut left, nch, true)?;
     }
     runs(m, &mut left, 2..=RUN - 1)?;
-    Ok(Programs { step, draft, tile, pairs, last, between, readout, images, left })
+    let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
+    Ok(Programs { step, draft, tile, pairs, last, between, readout, tail, images, left })
 }
 
 /// Copies a matrix `[n][k]`, in the format of `m`, into its padded device matrix, zero beyond the
@@ -549,6 +563,13 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
     put_mat(s, hbm, base, l.embed, &w("embed_table")?)?;
     put(s, hbm, base, l.embed_scale, &spread(&w("embed_scale")?, l.hp)?)?;
     put(s, hbm, base, l.w_final, &w("w_final")?)?;
+    if let Some(x) = &l.ple {
+        live.set_phase("loading", "uploading the Gemma 4 Direct per-layer inputs");
+        pk.read_ahead("ple_table");
+        put(s, hbm, base, x.table, &w("ple_table")?)?;
+        put_mat(s, hbm, base, x.proj, &w("W_plm")?)?;
+        put(s, hbm, base, x.norm, &w("w_plm")?)?;
+    }
     let n = l.layers.len();
     for (i, lw) in l.layers.iter().enumerate() {
         lease.before_program()?;
@@ -561,6 +582,11 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
         put(s, hbm, base, lw.ls, &spread(&w(&name("ls"))?, l.hp)?)?;
         if let Some(kn) = lw.kn {
             put(s, hbm, base, kn, &w(&name("kn_w"))?)?;
+        }
+        if let Some((pg, pp, norm)) = lw.ple {
+            put_mat(s, hbm, base, pg, &w(&name("W_pg"))?)?;
+            put_mat(s, hbm, base, pp, &w(&name("W_pp"))?)?;
+            put(s, hbm, base, norm, &w(&name("w_pl"))?)?;
         }
         let mut mats = vec![(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")];
         mats.extend(lw.k.map(|m| (m, "W_k")));
@@ -814,7 +840,7 @@ impl Resident {
         }
         let mut nch = Vec::with_capacity(2);
         let mut rows = [vec![], vec![]];
-        let mut done = at;
+        let (mut done, mut row) = (at, 0);
         while done < n && nch.len() < 2 {
             // The state at a position prompt reuse may keep is the card's only before a later tile.
             if !nch.is_empty() && (!paired || done.is_multiple_of(super::reuse::INTERVAL as usize)) {
@@ -834,8 +860,19 @@ impl Resident {
                 self.ext_set[slot] = both_ways;
             }
             nch.push((c.end - 1) / CHUNK as usize + 1);
-            self.put_words(self.layout.sel, &[(c.end - c.start) as u32 - 1])?;
+            row = (c.end - c.start) as u32 - 1;
+            self.put_words(self.layout.sel, &[row])?;
             done = c.end;
+        }
+        let last = done - 1;
+        if let Some(tail) = self.layout.tail.filter(|_| done == n) {
+            // The last row's step reads its own cursor, and its per-layer inputs out of the tile's.
+            let sel: Vec<u32> = (0..self.layout.d.n_layers as u32).map(|l| l * TILE + row).collect();
+            self.put_words(tail.sel, &sel)?;
+            self.put_words(self.layout.step[0].flow.cursor, &[last as u32])?;
+            if let Some(taps) = &self.taps {
+                taps.rewrite();
+            }
         }
         let placed = [!rows[0].is_empty(), !rows[1].is_empty()];
         self.place_media(media, &rows, lease)?;
@@ -845,7 +882,7 @@ impl Resident {
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let mut seq = pr.prompt(&units, &nch, placed)?;
         if done == n {
-            seq.push(&pr.readout[nch.len() - 1]);
+            seq.extend(pr.finish(nch.len() - 1, last as u32)?);
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         Ok(done)
@@ -978,7 +1015,7 @@ impl Resident {
         if let Some(taps) = &self.taps {
             taps.rewrite();
         }
-        self.put_words(self.layout.tile[0].flow.cursor, &[pos])?;
+        self.put_words(self.layout.step[0].flow.cursor, &[pos])?;
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
@@ -1063,7 +1100,10 @@ impl Resident {
         let mut words = ids.to_vec();
         words.resize(TILE as usize, 0);
         self.put_words(self.layout.tile[0].flow.ids, &words)?;
-        self.put_words(self.layout.tile[0].flow.cursor, &[cursor])
+        for flow in [self.layout.tile[0].flow, self.layout.step[0].flow] {
+            self.put_words(flow.cursor, &[cursor])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn release(&mut self, p: PreparedDag) -> Result<()> {
@@ -1146,6 +1186,7 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
     for nch in 1..=layout.chunks() {
         progs.prompt(&units, &[nch as usize, nch as usize], [false; 2])?;
         let pos = nch * CHUNK - 1;
+        progs.finish(1, pos)?;
         progs.step.holding(pos).ok_or("a step without programs")?;
         if let Some(dr) = &progs.draft {
             dr.draft.holding(pos).ok_or("a draft pass without programs")?;
@@ -1158,6 +1199,40 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
         ops += m.make(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
     }
     Ok(ops)
+}
+
+/// Every program of a load as text, its launches, products and the bytes each touches, built
+/// without kernel files: what a change to one size must leave alone in the others.
+#[cfg(test)]
+pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<String> {
+    struct Text<'a> {
+        k: &'a Kernels<'a>,
+        out: String,
+    }
+    impl Prepare for Text<'_> {
+        type P = ();
+
+        fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<()> {
+            let mut p = Prog::default();
+            f(&mut p, Bind::Host(&[]))?;
+            self.out += &format!("{what}\n{}\n{}\n", p.text(), self.k.launches().join("\n"));
+            Ok(())
+        }
+
+        fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<()>> {
+            self.make(what, f).map(Some)
+        }
+
+        fn release(&mut self, _: Vec<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+    let layout = Layout::plan(d, ctx, beside)?;
+    let k = Kernels::dry();
+    let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
+    let mut m = Text { k: &k, out: String::new() };
+    build_programs(&Emit::new(&k, &layout), &ks, &|_| {}, &mut m)?;
+    Ok(m.out)
 }
 
 /// Emits one check program.
@@ -1193,7 +1268,7 @@ impl Probe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::gemma4::tests::{b12, b31};
+    use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
     /// Every program binds and passes the dataflow check, with the kernel files of
     /// `GAUDIUM_KERNELS` (skipped when they are not there: kernels are built on the SDK host).
@@ -1210,12 +1285,13 @@ mod tests {
         }
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
         let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
-        for (spec, ctx, soft, k, fp8) in [(b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
+        for (spec, ctx, soft, k, fp8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
-            let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
-            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}), {spare} spare: {e}", d.n_layers));
+            let layers = super::super::check::checked(&d).unwrap();
+            let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, 1 + u32::from(ctx > 4096))).collect();
+            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}), {spare} spare: {e}", d.n_layers));
             if ctx > 65_536 {
                 ops(usize::MAX);
                 continue;
@@ -1224,6 +1300,48 @@ mod tests {
             let [none, few, all] = [0, 45, usize::MAX].map(ops);
             assert!(none > 0 && none <= few && few <= all && (ctx < 40_960 || none < few && few < all), "{none} {few} {all}");
         }
+    }
+
+    /// The programs of the sizes that were qualified on the card. A change here needs that again.
+    #[test]
+    fn qualified_sizes_keep_their_programs() {
+        let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
+        let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
+        let digest = |spec, soft, fp8| {
+            let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
+            let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let all = programs_text(&d, 12_288, &Extra { soft, draft, suppress: vec![[258_882, 2]] }).unwrap();
+            crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string()
+        };
+        let got = [digest(b12(), soft, false), digest(b12(), soft, true), digest(b31(), towered, false), digest(b31(), towered, true)];
+        assert_eq!(got, ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
+    }
+
+    /// The tiles of a size with shared-key layers stop in front of them, and a step's programs run
+    /// them for the prompt's last row.
+    #[test]
+    fn a_prompt_runs_the_layers_behind_the_last_keys_for_one_row() {
+        for (spec, layers, own) in [(e2b(), 35, 15), (e4b(), 42, 24)] {
+            let d = plan::dims(&spec).unwrap();
+            assert_eq!((d.n_layers, plan::prompt_layers(&d)), (layers, own));
+            let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let all = programs_text(&d, 12_288, &Extra { draft, ..Default::default() }).unwrap();
+            let programs = |of: &str| all.lines().filter(|l| l.starts_with(of)).count();
+            // tiles: one program a sliding layer, two a global one, and none of a shared layer
+            let globals = (0..own).filter(|&l| d.is_global(l)).count();
+            assert_eq!(programs("tile Sliding") + programs("tile Front") + programs("tile Tail"), own + globals);
+            assert!((own..layers).all(|l| programs(&format!("tile Sliding {{ layer: {l} }}")) == 0));
+            // each tile makes its per-layer inputs once, with either tile on its own buffers
+            assert_eq!(all.matches("ga_ple").count(), 2 + 3 * 3);
+            // the step's programs behind the tiles begin with the first layer the tiles leave out
+            let tail = groups(&d)[groups(&d).iter().take_while(|g| g.start < own).count()].clone();
+            assert_eq!(tail.start, own);
+            let l = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
+            assert_ne!(l.step[0].flow.cursor, l.tile[0].flow.cursor);
+        }
+        let d = plan::dims(&b12()).unwrap();
+        let l = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
+        assert!(l.tail.is_none() && l.ple.is_none() && l.step[0].flow.cursor == l.tile[0].flow.cursor);
     }
 
     #[test]

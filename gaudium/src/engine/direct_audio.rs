@@ -42,7 +42,7 @@ impl AudioInput {
         }
         let (dims, budget) = audio_model(&cfg.model_dir, cfg.audio_max_tokens)?.ok_or("--audio-max-tokens: this model has no audio input")?;
         if dims.kind != G4aKind::Raw {
-            return Err(format!("{family} Direct does not run this size's audio encoder yet, only the form that projects raw samples"));
+            return Err(format!("{family} Direct does not run this size's audio encoder yet, only the form that projects raw samples; --audio-max-tokens 0 leaves audio out"));
         }
         if pad < 0 {
             return Err("the checkpoint names no audio placeholder token".into());

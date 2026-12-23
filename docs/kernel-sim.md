@@ -34,6 +34,7 @@ simulated cycle count, or what differed.
 | `vit_normheads` | `vit_normheads` (`vit_normheads_gaudi2.c`, Direct, no glue) | every head row's norm, weight and rotation against the formula in double precision (at most 0.5 % of the values a BF16 unit or more off), for rows in place and in key order; a row of zeros stays zero |
 | `vit_sandwich` | `vit_sandwich` (`vit_sandwich_gaudi2.c`, Direct, no glue) | the residual stream within 1e-4 of `x + rms(y) g1` and the normed rows of it as above; a zero sublayer output leaves the stream as it was |
 | `vit_softmax` | `vit_softmax`, `vit_softmax_held` (`vit_softmax*_gaudi2.c`, Direct, no glue) | the weights of rows with different key ranges against the formula, zero outside the range; both kernels give the same bits. Also prints the cycles of each |
+| `ga_ple` | `gaudium_ga_ple` (`ga_ple_gaudi2.c`, Direct, no glue) | the per-layer inputs of the Gemma 4 E sizes against the reference chain with its BF16 roundings, for 128 to 384 channels, 1 to 35 layers and 1 or 9 rows: ids at both ends of the table's two halves, ids outside the table (their own row is zero) and a block of zeros; at most one unit of the larger term off, and at most 2 % of the values |
 | `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |
 
 ## What it does not see
