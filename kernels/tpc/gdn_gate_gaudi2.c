@@ -149,11 +149,17 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor eg, tensor beta, int T
     // ONE special-function table at a time (2026-11-11, level-1 traces): sigmoid and log are LUT functions and a TPC holds one table; a
     // loop that alternates them per row reloads a table every row (this kernel 0.51 -> 0.14 ms per 16-row step with one table) and leaves
     // ~9 us of idle time after the node. All rows' sigmoids first, then all rows' softplus: same operations per element, bit-identical.
+#ifdef WIDE_ROWS   // four rows interleaved (gdn_shape.h)
+    #pragma unroll 4
+#endif
     for (int t = 0; t < T; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
         v_f32_st_tnsr(bc, beta, v_sigmoid_f32(f.v1));
     }
+#ifdef WIDE_ROWS   // four rows interleaved (gdn_shape.h)
+    #pragma unroll 4
+#endif
     for (int t = 0; t < T; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));

@@ -10,6 +10,8 @@ $(KDIR)/gdn_prep_gaudi2.o: $(TPC_SRC)/gdn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_gate_gaudi2.o: $(TPC_SRC)/gdn_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_gatep_gaudi2.o: $(TPC_SRC)/gdn_gate_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_post_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_prep_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
@@ -544,7 +546,10 @@ GDN_SIG_SHAPES := k16r3s:16:3 k16r2s:16:2
 GDN_SIG_KERNELS := gdn_post:gdn_post_gaudi2.c:-DGATE_SIGMOID gdn_postd:gdn_post_gaudi2.c:-DDECODE+-DGATE_SIGMOID gdn_post2:gdn_post2_gaudi2.c:-DGATE_SIGMOID gdn_postb:gdn_postb_gaudi2.c:-DGATE_SIGMOID
 $(foreach sh,$(GDN_SIG_SHAPES),$(foreach k,$(GDN_SIG_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
 # The Direct prompts of the 32-value-head models visit two 32-row panels per value head.
-$(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DGDN_PROMPT,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
+$(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DGDN_PROMPT+-DWIDE_ROWS,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
+# Their conv prep and gate for steps above 64 rows, four rows at a time.
+$(eval $(call SHAPE_VARIANT_RULE,gdn_prepsdp,gdn_prep_dec_gaudi2.c,-DSLOT+-DWIDE_ROWS,k16r2,-DGDN_HK=16 -DGDN_REP=2))
+$(eval $(call SHAPE_VARIANT_RULE,gdn_postdp_fp8,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DFP8_OUT+-DWIDE_ROWS,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
 $(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGDN_PROMPT,k16r2,-DGDN_HK=16 -DGDN_REP=2))
 $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
 
@@ -816,6 +821,8 @@ $(KDIR)/moe_act_fp8_gaudi2.o: $(TPC_SRC)/moe_act_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_FUSED -x c++ -c $(notdir $<) -o $@
 $(KDIR)/hc_combine_fp8_gaudi2.o: $(TPC_SRC)/hc_combine_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/hc_comb_normp_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/hc_comb_norm_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o \
@@ -827,7 +834,12 @@ $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_post_g2q8_gaudi2.o: $(TPC_SRC)/df_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
+# Row kernels of the Direct prompt steps above 64 rows: more rows or vectors in flight, bit-identical to the plain builds.
+KERNEL_OBJS += $(KDIR)/gdn_gatep_gaudi2.o $(KDIR)/moe_wave_swiglup_gaudi2.o $(KDIR)/direct_swiglup_fp8_gaudi2.o \
+  $(KDIR)/moe_wave_combp_fp8_gaudi2.o $(KDIR)/hc_comb_normp_gaudi2.o $(KDIR)/hc_comb_normp_fp8_gaudi2.o
 # ---- Fused hyper-connection combine + per-stream RMSNorm (Qwen4-MoE)
+$(KDIR)/hc_comb_normp_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/hc_comb_norm_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 # ---- Direct 24-TPC indexed routed-MoE matvec (decode & speculative verify, BF16 + FP8)
@@ -886,6 +898,8 @@ $(KDIR)/moe_wave_plan_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_c
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_PLAN -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_swiglu_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_wave_swiglup_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_plan_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_PLAN -DWAVE_PLAN_FP8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_gather_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
@@ -894,6 +908,10 @@ $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/mo
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/direct_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -DSLOT_WORDS -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_swiglup_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -DSLOT_WORDS -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_wave_combp_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_COMB_FP8 -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_comb_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_COMB_FP8 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \

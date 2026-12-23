@@ -84,6 +84,33 @@ __local__ float64 YV[32];   // 16 rows: a kernel that uses special functions has
                 } \
             } \
         } while (0)
+#ifdef WIDE_ROWS
+// PREP_NORM of four rows: every norm first, then every store. KIND 0 = q, 1 = k. Same operations per element, bit-identical.
+template <int KIND>
+static inline void prep_norm4(tensor out, int head, int t, uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+{
+    float64 a[4], b[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float64 ya = YV[2 * ((t + i) & 15)], yb = YV[2 * ((t + i) & 15) + 1];
+        const float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1);
+        float64 r = v_rsqrt_f32(ss + 1e-6f);
+        if (KIND == 0) r = r * 0.08838834764831845f;
+        a[i] = ya * r;
+        b[i] = yb * r;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int rep = 0; rep < GDN_REP; ++rep) {
+            int5 oc = PREP_COORD(GDN_REP * head, t + i);
+            oc[PREP_HEAD] = GDN_REP * head + rep;
+            v_f32_st_tnsr(oc, out, a[i]); oc[0] = 64;
+            v_f32_st_tnsr(oc, out, b[i]);
+        }
+    }
+}
+#endif
 #ifdef TREE
 // -DTREE (implies SLOT): + parent int32 {T} (row 0 = the root). Rows 0..NCH-1 form the chain prefix (parent = the row before) and use
 // the conv ring; any other row (a tree leaf) is computed from its ancestors' input rows and does not touch the ring; its checkpoint is
@@ -170,6 +197,28 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #pragma nounroll
         for (int u = u0; u < u1 && kind != 2; ++u) PREP_NORM(u);
         }
+#elif defined(WIDE_ROWS)
+        // One loop per kind of block, without the checkpoint and kq paths (no wide step takes them), so that the rows of a loop
+        // interleave. `kind` and `flags` of PREP_ROW and PREP_NORM are constants here.
+#define PREP_ROWS(KIND_) do { \
+            const int kind = KIND_, flags = 0; \
+            for (int t0 = 0; t0 < Te; t0 += 16) { const int t1 = t0 + 16 < Te ? t0 + 16 : Te; \
+                _Pragma("unroll 4") \
+                for (int t = t0; t < t1; ++t) { \
+                    float128 xf; PREP_ROW(t, x3a, x3b, x2a, x2b, x1a, x1b, xf); \
+                    x3a = x2a; x3b = x2b; x2a = x1a; x2b = x1b; x1a = xf.v1; x1b = xf.v2; \
+                } \
+                if (kind != 2) { \
+                    int t = t0; \
+                    for (; t + 4 <= t1; t += 4) prep_norm4<KIND_>((KIND_) == 0 ? q : k, head, t, P8, P4, P2, P1); \
+                    for (; t < t1; ++t) PREP_NORM(t); \
+                } \
+            } \
+        } while (0)
+        if (flags & (2 | 128)) return;
+        if (kind == 0) PREP_ROWS(0);
+        else if (kind == 1) PREP_ROWS(1);
+        else PREP_ROWS(2);
 #else
         for (int t0 = 0; t0 < Te; t0 += 16) { const int t1 = t0 + 16 < Te ? t0 + 16 : Te;   // 16 rows of SiLU, then their l2-norms
 #pragma nounroll

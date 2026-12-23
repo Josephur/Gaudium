@@ -15,7 +15,7 @@
 //!   (`RV[32]`, 32-row chunks);
 //! - QSA preserves exact causal Top-512 block selection across `1..=256` 4K chunks.
 use super::{
-    abi::{program, Signature},
+    abi::{pin, program, Signature},
     hc, point,
     replay::{boxes, row_box, split},
     Program,
@@ -50,6 +50,80 @@ pub(super) const fn is_wide_rows(rows: u64) -> bool {
         i += 1;
     }
     false
+}
+
+/// The FP8 activation of [`WIDE_BUILDS`]. Its slot word coordinate is bound per launch.
+pub(super) const SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
+
+/// Ordinary objects, and the build that prompt tiles above 64 rows launch in their place, with
+/// its text digest. A row of these kernels is a chain of dependent vector operations, so the
+/// ordinary loop of one row mostly waits for results. The wide builds hold two or four rows in
+/// flight: the same operations on the same values, and the same bits.
+const WIDE_BUILDS: &[(&str, &str, [u8; 48])] = &[
+    (
+        "direct_swiglu_fp8_gaudi2.o",
+        SWIGLU_FP8,
+        pin("314907ec022695b243cd30726747d1dcda5fa6743c88f9f67418b0b3eedf11eb804da051426d942f8ad25318c603c91a"),
+    ),
+    (
+        "gdn_gate_gaudi2.o",
+        "gdn_gatep_gaudi2.o",
+        pin("70e83371dd79ae406381031d866d2224e390e3376f661a999c12d8dc8a60635eeadb8281eb73eb2a8b5a25f86ae311e9"),
+    ),
+    (
+        "gdn_postd_fp8_k16r2s_gaudi2.o",
+        "gdn_postdp_fp8_k16r2s_gaudi2.o",
+        pin("2f4f25cc2087c75b8de65e5bd68011724350ec27e5bb215788d3a98e64437a064fc1b06eab19dd8048415c117a056aef"),
+    ),
+    (
+        "gdn_prepsd_k16r2_gaudi2.o",
+        "gdn_prepsdp_k16r2_gaudi2.o",
+        pin("5490ace77db1bb54d0ba2cce6be052da3008d2b78537cc5139ddde350599241e420a4e0afa47bee290d7e6d6c4b180c7"),
+    ),
+    (
+        "hc_comb_norm_fp8_gaudi2.o",
+        "hc_comb_normp_fp8_gaudi2.o",
+        pin("df3ddd4288b7deae08e592a5c8404a2ff3cddb9479244a384b9267462e69402e3975068f00d4c37e68ca1545f42e8c43"),
+    ),
+    (
+        "hc_comb_norm_gaudi2.o",
+        "hc_comb_normp_gaudi2.o",
+        pin("75b77da4de54dd7275113a7f8a7c1af0d0f5b7d17acc87d180ef3859e006b84920694295592c9a65a0c14375b469bb62"),
+    ),
+    (
+        "moe_wave_comb_fp8_gaudi2.o",
+        "moe_wave_combp_fp8_gaudi2.o",
+        pin("ffb0819abfb7de19aeb86647c7546ec7ba948b28fb2b8ea195b0b99a0e45c40ddb615043dc85e4c8c0783d12d322c56e"),
+    ),
+    (
+        "moe_wave_swiglu_gaudi2.o",
+        "moe_wave_swiglup_gaudi2.o",
+        pin("3adf6eda1059154d670dd1b7d7c13bb1b154a3cb746bdd747a6b828ca90899af964ca720f554dc51f62634f8b59227fa"),
+    ),
+];
+
+/// `p` as a tile of `rows` rows launches it.
+// TODO(rusty-bends-overhaul): a wide build replaces the file and its digest together, never the
+// operands, scalars, index space or validation, and only at a width of WIDE_ROWS.
+pub(super) fn wide_build(mut p: Program, rows: u64) -> Program {
+    let build = WIDE_BUILDS.iter().find(|b| b.0 == p.file);
+    if let Some(&(_, file, text)) = build.filter(|_| is_wide_rows(rows)) {
+        p.file = file;
+        p.spec.text_sha384 = text;
+    }
+    p
+}
+
+/// The object a tile of `rows` rows launches for `file`.
+#[cfg(test)]
+pub(super) fn wide_file(file: &'static str, rows: u64) -> &'static str {
+    let build = WIDE_BUILDS.iter().find(|b| b.0 == file && is_wide_rows(rows));
+    build.map_or(file, |b| b.1)
+}
+
+/// Whether `file` is one of the builds only [`wide_build`] launches.
+pub(super) fn is_wide_build(file: &str) -> bool {
+    WIDE_BUILDS.iter().any(|b| b.1 == file)
 }
 
 /// The block recurrence takes four rows a pass over the state, one point per
@@ -338,7 +412,7 @@ macro_rules! wide_contracts {
         /// Bind only the committed wide prompt widths. Decode and replay widths stay unchanged.
         pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
             let block = guid != "gaudium_gdn_f32v" || block_gdn()?;
-            contract_as(guid, rows, lmax, block)
+            contract_as(guid, rows, lmax, block).map(|p| wide_build(p, rows))
         }
 
         fn contract_as(guid: &str, rows: u64, lmax: u64, block: bool) -> Option<Program> {
@@ -523,6 +597,36 @@ mod tests {
                 // Scalar mutation must fail closed.
                 assert!((score.spec.validate)(&args, &[0, 0, 513], &score.space).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn only_wide_tiles_launch_the_wide_builds_and_nothing_else_of_a_program_changes() {
+        for (guid, file) in [
+            ("gaudium_gdn_prep", "gdn_prepsdp_k16r2_gaudi2.o"),
+            ("gaudium_gdn_gate", "gdn_gatep_gaudi2.o"),
+            ("gaudium_gdn_post_fp8", "gdn_postdp_fp8_k16r2s_gaudi2.o"),
+            ("gaudium_hc_comb_norm", "hc_comb_normp_gaudi2.o"),
+            ("gaudium_hc_comb_norm_fp8", "hc_comb_normp_fp8_gaudi2.o"),
+            // No faster build.
+            ("gaudium_hc_mix", "hc_mix_gaudi2.o"),
+        ] {
+            for &rows in WIDE_ROWS {
+                let p = contract(guid, rows, 4096).unwrap();
+                assert_eq!(p.file, file);
+                let plain = contract_as(guid, rows, 4096, true).unwrap();
+                assert_eq!((p.space, p.scalars, p.spec.operands), (plain.space, plain.scalars, plain.spec.operands));
+                assert_eq!(p.spec.text_sha384 == plain.spec.text_sha384, p.file == plain.file);
+            }
+            for rows in [8, 32, 64] {
+                if let Some(p) = super::super::replay::contract(guid, rows) {
+                    assert!(!is_wide_build(p.file), "{guid}");
+                    assert_eq!(wide_build(p, rows).file, p.file);
+                }
+            }
+        }
+        for (i, b) in WIDE_BUILDS.iter().enumerate() {
+            assert!(!is_wide_build(b.0) && WIDE_BUILDS[..i].iter().all(|a| a.0 != b.0 && a.1 != b.1));
         }
     }
 
