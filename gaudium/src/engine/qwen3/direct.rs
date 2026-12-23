@@ -88,7 +88,10 @@ fn seed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
     build_graphs(s, ctx, None)
 }
 
+// TODO(rusty-bends-overhaul): the graphs never depend on the K/V precision: the layout sizes FP8
+// caches and the lowering stores and reads them.
 fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, GraphBuilder)> {
+    let s = &emitted(s);
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
@@ -106,6 +109,12 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, Gr
         graphs.push((512, prompt_tile(s, ctx, dc, 512)));
     }
     graphs
+}
+
+/// The model as its graphs are emitted and its weights are packed: with BF16 K/V, whatever the
+/// load keeps (`Layout::kv8`).
+fn emitted(s: &ModelSpec) -> ModelSpec {
+    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, ..s.clone() }
 }
 
 fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> GraphBuilder {

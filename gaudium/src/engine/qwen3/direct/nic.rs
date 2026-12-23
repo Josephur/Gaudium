@@ -3,7 +3,7 @@
 use super::{layout::Layout, ModelSpec, Result};
 use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use crate::{
-    core::kv_cache::{self, KvDtype},
+    core::kv_cache,
     engine::{
         insight::{
             direct::{DirectPlan, TapSource, Taps, VerifiedArcs, View},
@@ -26,7 +26,7 @@ pub(super) fn plan(
     limit: u64,
 ) -> Result<Option<DirectPlan>> {
     Ok(DirectPlan::new(
-        tap_model(model, KvDtype::KvBf16),
+        tap_model(model, model.kv_dtype),
         limit,
         1,
         probes,
@@ -88,7 +88,8 @@ impl TapSource for Rows<'_> {
 
     fn query(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
         let m = self.model;
-        let row = m.nkv * m.gq * m.dh * kv_cache::elem_bytes(KvDtype::KvBf16);
+        // the decode widths' queries have the type of the keys (`step::Lower::ordinary`)
+        let row = m.nkv * m.gq * m.dh * kv_cache::elem_bytes(m.kv_dtype);
         self.field(&(m.query_name)(unit), row * u64::from(width))
     }
 
