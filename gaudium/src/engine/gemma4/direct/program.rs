@@ -559,27 +559,35 @@ impl<'a> Emit<'a> {
         self.first_norm(p, b, 0, a, n)
     }
 
-    /// Pass `i` of the drafter over the first `nch` chunks of the target's cache: from the token in
-    /// line `i` and the state beside it to the draft in line `i + 1` and the next pass's state. Pass
-    /// 0 takes its state from the verified row the host selects.
-    // TODO(rusty-bends-overhaul): pass i reads token line i and input row i, and writes token line
-    // i + 1 and the state half of input row i + 1; it writes no byte of the target's caches.
+    /// The token half of a drafter pass's input: the scaled embedding of token line `i`.
+    fn draft_token(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32) -> Result<()> {
+        let (l, hp) = (self.l, self.hp());
+        let (id, out) = (lead(dr.token(i)?, 4)?, dr.input(i)?[0]);
+        // Pass 0 makes two inputs: each token has its own row of the gathered embeddings.
+        let emb = part(dr.acts[0].flow.emb, u64::from(i) * out.bytes(), out.bytes())?;
+        let op = self.k.embed(b, l.embed.span, id, emb, hp, l.embed.n, 1)?;
+        p.push(op, &[l.embed.span, id], &[emb]);
+        let op = self.k.chscale(b, emb, l.embed_scale, out, hp, 1)?;
+        p.push(op, &[emb, l.embed_scale], &[out]);
+        Ok(())
+    }
+
+    /// Pass `i` of the drafter over the first `nch` chunks of the target's cache: from input row
+    /// `i` to the draft in token line `i + 1` and input row `i + 1`. Pass 0 makes its own input,
+    /// from token line 0 and the verified row the host selects.
+    // TODO(rusty-bends-overhaul): pass i reads input row i, which one program wrote whole, and
+    // writes token line i + 1 and input row i + 1; it writes no byte of the target's caches.
     pub(crate) fn draft(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, nch: u32) -> Result<()> {
         p.mark(format!("draft {i} input"));
         let (l, n) = (self.l, STEP_ROWS);
-        let hp = self.hp();
-        let [tok, state] = dr.input(i)?;
         let first = &dr.acts[0];
+        let [tok, state] = dr.input(i)?;
         if i == 0 {
             let (rows, sel) = (self.hidden(l.fin, l.rows)?, lead(dr.sel, 4)?);
-            let op = self.k.embed(b, rows, sel, state, hp, l.rows, 1)?;
+            let op = self.k.embed(b, rows, sel, state, self.hp(), l.rows, 1)?;
             p.push(op, &[rows, sel], &[state]);
+            self.draft_token(p, b, dr, 0)?;
         }
-        let (id, emb) = (lead(dr.token(i)?, 4)?, self.hidden(first.flow.emb, 1)?);
-        let op = self.k.embed(b, l.embed.span, id, emb, hp, l.embed.n, 1)?;
-        p.push(op, &[l.embed.span, id], &[emb]);
-        let op = self.k.chscale(b, emb, l.embed_scale, tok, hp, 1)?;
-        p.push(op, &[emb, l.embed_scale], &[tok]);
         let both = part(dr.cat, u64::from(i) * 2 * tok.bytes(), 2 * tok.bytes())?;
         self.project(p, b, both, dr.pre, first.x[0], n)?;
         let e = self.drafter(dr);
@@ -601,7 +609,11 @@ impl<'a> Emit<'a> {
         let (lg, id) = (lead(l.logits, u64::from(vocab) * 2)?, lead(dr.token(i + 1)?, 4)?);
         let op = self.k.argmax(b, lg, id, vocab, n)?;
         p.push(op, &[lg], &[id]);
-        self.project(p, b, dr.y, dr.post, dr.input(i + 1)?[1], n)
+        if i + 1 < dr.k {
+            self.draft_token(p, b, dr, i + 1)?;
+            self.project(p, b, dr.y, dr.post, dr.input(i + 1)?[1], n)?;
+        }
+        Ok(())
     }
 }
 

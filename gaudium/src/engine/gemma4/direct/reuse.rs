@@ -88,6 +88,7 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::Extra;
     use super::super::plan::dims;
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31};

@@ -38,7 +38,7 @@
 //! stream of the same seed.
 
 use super::*;
-use crate::engine::qwen3::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
+use crate::engine::qwen3::spec::{SpecConfig, SpecStats, SPEC_MAX_ROWS};
 use crate::synapse::ops::GatherParams;
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 use std::path::{Path, PathBuf};
@@ -345,16 +345,11 @@ impl G4SpecCfg {
     /// Reads the drafter named by a `--spec` configuration. The drafter kind is read off the
     /// checkpoint's own `config.json`, whichever method name carried its directory.
     pub fn open(sc: &SpecConfig) -> Result<Self, String> {
-        let dir = match &sc.method {
-            SpecMethod::Assistant { draft_model }
-            | SpecMethod::DSpine { draft_model }
-            | SpecMethod::DFlash2 { draft_model } => draft_model,
-            _ => {
-                return Err(format!(
-                    "--spec {}: a Gemma 4 model drafts with a drafter checkpoint (--spec assistant, or --spec dflash2 --draft-model <dir> for a block drafter)",
-                    sc.method_name()
-                ))
-            }
+        let Some(dir) = sc.draft_model() else {
+            return Err(format!(
+                "--spec {}: a Gemma 4 model drafts with a drafter checkpoint (--spec assistant, or --spec dflash2 --draft-model <dir> for a block drafter)",
+                sc.method_name()
+            ));
         };
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
@@ -428,6 +423,23 @@ impl G4SpecCfg {
     /// Single fixed draft width collapsed for batched lane decoding (`ln_lane_width_pick`).
     pub fn lane_width(&self) -> u64 {
         crate::core::lanes::lane_width(self.ks.iter().copied()).unwrap_or(0)
+    }
+
+    /// What a load reports of its drafter. The size's own drafter drafts one token per pass, as an
+    /// MTP head does (`mtp`); a block drafter is reported under the block drafters' name.
+    pub fn info(&self) -> crate::engine::qwen3::spec::readout::SpecInfo {
+        let mut draft_k = self.ks.clone();
+        draft_k.sort_unstable_by(|a, b| b.cmp(a));
+        crate::engine::qwen3::spec::readout::SpecInfo {
+            method: match self.drafter {
+                G4Drafter::Assist(_) => "mtp",
+                G4Drafter::DFlash(_) => "dflash2",
+            },
+            draft_k,
+            samples: true,
+            tree: None,
+            drafter_matrix: None,
+        }
     }
 
     pub fn method_name(&self) -> &'static str {
@@ -2308,16 +2320,13 @@ pub(super) fn decode(
     let first_tok = *generated.last().expect("prefill produced the first token");
     let n0 = generated.len();
     let mut cursor = prompt_len as u64;
-    let mut stats = SpecStats::default();
     let mut stopped_by_eos = false;
     let mut stopped_by_cancel = false;
 
     let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
-    let kmax = ks[0] as usize;
+    let mut stats = SpecStats::of_width(ks[0] as usize);
     // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
     let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
-    stats.accept_hist = vec![0; kmax + 1];
-    stats.verified = vec![0; kmax];
     let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
         eng.step_act_addr
             .get(name)
@@ -2471,12 +2480,7 @@ pub(super) fn decode(
         let step_ms = now.duration_since(last_done.max(f.launched)).as_secs_f64() * 1000.0;
         last_done = now;
 
-        stats.launches += 1;
-        stats.accept_hist[a] += 1;
-        for v in stats.verified.iter_mut().take(f.k as usize) {
-            *v += 1;
-        }
-        *stats.widths.entry(f.k).or_insert(0) += 1;
+        stats.verified_launch(f.k as usize, a);
         policy.observe(f.k, a, (f.k == f.kd).then_some(step_ms));
 
         let mut step_emitted = 0u64;
@@ -2560,16 +2564,13 @@ pub(super) fn decode_sampled(
 ) -> Result<G4SpecOut, String> {
     let n0 = generated.len();
     let mut cursor = prompt_len as u64;
-    let mut stats = SpecStats::default();
     let mut stopped_by_eos = false;
     let mut stopped_by_cancel = false;
 
     let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
-    let kmax = ks[0] as usize;
+    let mut stats = SpecStats::of_width(ks[0] as usize);
     // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
     let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
-    stats.accept_hist = vec![0; kmax + 1];
-    stats.verified = vec![0; kmax];
     let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
         eng.step_act_addr
             .get(name)
@@ -2642,12 +2643,7 @@ pub(super) fn decode_sampled(
         stats.host_ms[0] += t_launched;
         stats.host_ms[1] += t_synced - t_launched;
         stats.host_ms[2] += step_ms - t_synced;
-        stats.launches += 1;
-        stats.accept_hist[a] += 1;
-        for v in stats.verified.iter_mut().take(kd as usize) {
-            *v += 1;
-        }
-        *stats.widths.entry(kd).or_insert(0) += 1;
+        stats.verified_launch(kd as usize, a);
         policy.observe(kd, a, Some(step_ms));
 
         let mut step_emitted = 0u64;

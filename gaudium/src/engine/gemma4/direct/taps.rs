@@ -2,10 +2,11 @@
 //! at this layout's strides, and where a step's rows are. A step keeps every layer's output row
 //! and every global layer's query block until the next one ([`super::plan::Acts`]), so the taps
 //! add nothing to a program.
-use super::plan::{Layout, CHUNK, STEP_ROWS};
+use super::plan::{Layout, CHUNK};
 use crate::engine::gemma4::ins_rt::tap_model;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::insight::direct::observer::{Model, Source};
+use crate::engine::insight::direct::link::MAX_GROUP;
 use crate::engine::insight::direct::{stock, DirectPlan, TapSource, Taps, VerifiedArcs, View};
 use crate::engine::insight::TapModel;
 use g2cf_exec::{
@@ -19,11 +20,14 @@ fn model(d: &G4Dims) -> TapModel {
     TapModel { hidden_stride: super::plan::padded_hidden(d) * 2, kv_chunk: u64::from(CHUNK), ..tap_model(d) }
 }
 
-/// The taps a load of `ctx` positions runs with the model's `probes`. `profile`: whether a
-/// staged NIC profile was given to it.
-pub(super) fn plan(d: &G4Dims, ctx: u32, probes: Option<&Path>, profile: bool) -> Result<Option<DirectPlan>, String> {
+/// The taps a load of `ctx` positions and steps of up to `rows` rows runs with the model's
+/// `probes`. `profile`: whether a staged NIC profile was given to it.
+pub(super) fn plan(d: &G4Dims, ctx: u32, rows: u32, probes: Option<&Path>, profile: bool) -> Result<Option<DirectPlan>, String> {
     let plan = DirectPlan::new(model(d), u64::from(ctx), 1, probes)?;
     stock::require_profile(plan.is_some(), profile)?;
+    if plan.is_some() && rows as usize > MAX_GROUP {
+        return Err(format!("Gemma 4 Direct reads its step taps for up to {} drafts a step, not {}", MAX_GROUP - 1, rows - 1));
+    }
     Ok(plan)
 }
 
@@ -36,60 +40,67 @@ pub(super) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> 
 struct Rows<'a> {
     l: &'a Layout,
     hbm: ResidentBuffer,
+    /// The rows a step may run.
+    widths: &'a [u32],
 }
 
-/// The output row of layer `unit` after a step.
-fn hidden(l: &Layout, unit: u64) -> Result<Span, String> {
+/// The output rows of layer `unit` after a step of `rows` rows.
+fn hidden(l: &Layout, unit: u64, rows: u32) -> Result<Span, String> {
     let a = l.step.get(unit as usize).ok_or_else(|| format!("no layer {unit}"))?;
-    Ok(a.x[1])
+    leading(a.x[1], l, rows)
 }
 
-/// The query block and the whole key cache of global layer `unit`.
+/// What a step of `rows` rows writes of a buffer sized for the widest one.
+fn leading(all: Span, l: &Layout, rows: u32) -> Result<Span, String> {
+    all.subspan(0, all.bytes() / u64::from(l.rows) * u64::from(rows)).map_err(|e| format!("{rows} rows of a step: {e}"))
+}
+
+/// The query block of a step of `rows` rows and the whole key cache of global layer `unit`.
 // TODO(rusty-bends-overhaul): a radar unit is a global layer, whose step query block no other
 // layer writes and whose keys are the load's positions in chunks of 4,096.
-fn attention(l: &Layout, unit: u64) -> Result<(Span, Span), String> {
+fn attention(l: &Layout, unit: u64, rows: u32) -> Result<(Span, Span), String> {
     let layer = unit as usize;
     if layer >= l.d.n_layers || !l.d.is_global(layer) {
         return Err(format!("layer {unit} keeps no keys of the whole context"));
     }
     let kv = l.kv[l.d.kv_source(layer)].ok_or("a global layer without a cache")?;
-    Ok((l.step[layer].gqb, kv.k))
+    Ok((leading(l.step[layer].gqb, l, rows)?, kv.k))
 }
 
 impl TapSource for Rows<'_> {
     fn widths(&self) -> Vec<u32> {
-        vec![STEP_ROWS]
+        self.widths.to_vec()
     }
 
-    fn hidden(&self, unit: u64, _: usize, _: u32, _: bool) -> Result<View, String> {
-        Ok((self.hbm, hidden(self.l, unit)?))
+    fn hidden(&self, unit: u64, _: usize, rows: u32, _: bool) -> Result<View, String> {
+        Ok((self.hbm, hidden(self.l, unit, rows)?))
     }
 
-    fn query(&self, unit: u64, _: usize, _: u32, _: bool) -> Result<View, String> {
-        Ok((self.hbm, attention(self.l, unit)?.0))
+    fn query(&self, unit: u64, _: usize, rows: u32, _: bool) -> Result<View, String> {
+        Ok((self.hbm, attention(self.l, unit, rows)?.0))
     }
 
     fn keys(&self, unit: u64, _: usize) -> Result<View, String> {
-        Ok((self.hbm, attention(self.l, unit)?.1))
+        Ok((self.hbm, attention(self.l, unit, self.l.rows)?.1))
     }
 }
 
 /// Binds the readers, after authenticated discovery and before the first model program. `name`:
-/// the model as the observatory shows it.
-pub(super) fn bind(plan: DirectPlan, l: &Layout, hbm: ResidentBuffer, name: &str, session: &mut DagSession, arcs: &VerifiedArcs) -> Result<Taps, String> {
+/// the model as the observatory shows it; `widths`: the rows a step may run.
+pub(super) fn bind(plan: DirectPlan, l: &Layout, widths: &[u32], hbm: ResidentBuffer, name: &str, session: &mut DagSession, arcs: &VerifiedArcs) -> Result<Taps, String> {
     let stride = plan.model().hidden_stride;
     let observe = plan.observes().then(|| Source {
         model: Model::dense(name, "BF16", l.d.n_layers, stride),
         allocation: hbm,
         planes: l.step.iter().map(|a| a.x[1]).collect(),
-        max_rows: STEP_ROWS,
+        max_rows: l.rows,
     });
-    Taps::bind(plan, &Rows { l, hbm }, session, arcs, observe)
+    Taps::bind(plan, &Rows { l, hbm, widths }, session, arcs, observe)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::plan::dims;
+    use super::super::plan::{dims, Extra, STEP_ROWS};
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31};
 
@@ -103,12 +114,12 @@ mod tests {
                 let plan = DirectPlan::planned(model(&d), u64::from(ctx), radar, true, true).unwrap();
                 let l = Layout::plan(&d, ctx, &Extra::default()).unwrap();
                 let (query_row, hidden_row) = plan.row_bytes();
-                assert_eq!(hidden(&l, plan.probe_unit().unwrap()).unwrap().bytes(), hidden_row);
+                assert_eq!(hidden(&l, plan.probe_unit().unwrap(), STEP_ROWS).unwrap().bytes(), hidden_row);
                 if let Some(unit) = plan.radar_unit() {
-                    let (q, keys) = attention(&l, unit).unwrap();
+                    let (q, keys) = attention(&l, unit, STEP_ROWS).unwrap();
                     assert_eq!(q.bytes(), query_row);
                     plan.check_keys(&[keys]).unwrap();
-                    assert!(attention(&l, unit - 1).is_err());
+                    assert!(attention(&l, unit - 1, STEP_ROWS).is_err());
                 }
                 // each layer reads the row the one before it left
                 assert!(l.step.windows(2).all(|w| w[0].x[1] == w[1].x[0]));

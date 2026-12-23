@@ -48,6 +48,16 @@ pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool) -> Option
     }
 }
 
+/// The draft widths a request runs on a load that has `loaded`: all of them, the one it pins, or
+/// none. A pinned width the load does not have is refused.
+// TODO(rusty-bends-overhaul): every returned width is a loaded one.
+pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
+    if loaded.is_empty() || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
+        return Ok(Vec::new());
+    }
+    super::option_support::pinned_widths(loaded, p)
+}
+
 /// Why a batched lane refuses a request before it takes a lane: images, an empty prompt, a
 /// prompt that leaves no row for a reply, or a setting the link cannot carry.
 // TODO(rusty-bends-overhaul): an admitted request has no images and 1 <= prompt length < max_ctx.
@@ -145,6 +155,7 @@ pub(crate) trait BatchLaneServer: Sized {
 use super::direct_batch_pick::{Control, HostRows, ROW};
 use super::direct_image::ImageLimits;
 use super::direct_wire::{bad, Link};
+use super::qwen3::spec::readout::SpecInfo;
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
 /// Behind each engine step of a one-request generation that did not end it. The parent answers
@@ -152,8 +163,8 @@ const HOST_STEP: u8 = 14;
 const STEPPED: u8 = 16;
 /// One completed observatory record of the worker.
 const OBSERVATION: u8 = 17;
-/// A readout of a one-lane request: its step, then the frame behind the tag of its kind. A step
-/// decodes one row: step `n` reads the row of reply token `n`.
+/// A readout of a one-lane request: its step, the reply tokens it covers (first and count), then
+/// the frame behind the tag of its kind.
 const READOUT: u8 = 18;
 const RADAR: u8 = 19;
 const PROBES: u8 = 20;
@@ -174,6 +185,8 @@ struct Proxy {
     prefix: Option<PrefixStats>,
     /// Whether the worker bound the shared taps.
     tapped: bool,
+    /// The drafter it loaded.
+    drafter: Option<SpecInfo>,
     images: Images,
     teardown: Teardown,
     broken: bool,
@@ -197,8 +210,9 @@ pub(crate) struct Features<'a> {
     pub taps: Option<taps::Ask>,
     /// The image input it takes.
     pub vision: Option<VisionSpec>,
-    /// Whether it drafts: a request may pin its width, or ask for none.
-    pub drafts: bool,
+    /// What it runs with the drafter of `cfg.spec`: a request may pin one of its widths, or ask
+    /// for none.
+    pub drafter: Option<SpecInfo>,
 }
 
 /// Starts a worker whose family binds no taps and takes no images.
@@ -229,7 +243,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    let Features { staged, taps: ask, vision } = features;
+    let Features { staged, taps: ask, vision, drafter } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
@@ -240,6 +254,14 @@ where
     if lanes > 1 && vision.is_some() {
         return Err(format!("{} takes images on one lane", profile.long_name));
     }
+    if lanes > 1 && drafter.is_some() {
+        return Err(format!("{} drafts on one lane", profile.long_name));
+    }
+    let checkpoint = drafter.as_ref().map(|d| {
+        let dir = cfg.spec.as_ref().and_then(super::qwen3::spec::SpecConfig::draft_model);
+        dir.map(|dir| (dir, d.draft_k.clone())).ok_or_else(|| format!("{} drafts with a drafter checkpoint", profile.long_name))
+    });
+    let checkpoint = checkpoint.transpose()?;
     if lanes > 64 {
         return Err("batch control mask supports at most 64 lanes".into());
     }
@@ -282,6 +304,7 @@ where
         ledger: [0; 5],
         prefix: None,
         tapped: ask.is_some(),
+        drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
         teardown,
         broken: false,
@@ -303,6 +326,7 @@ where
         proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
         ask.unwrap_or_default().write(&mut proxy.link.write)?;
+        proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (*dir, ks.as_slice())))?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
         }
@@ -407,6 +431,9 @@ impl GenEngine for Proxy {
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
     }
+    fn spec_info(&self) -> Option<SpecInfo> {
+        self.drafter.clone()
+    }
     fn vision_spec(&self) -> Option<&VisionSpec> {
         self.images.spec.as_ref()
     }
@@ -433,9 +460,11 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
-        if let Some(what) = untransmitted(p, self.tapped, self.drafts) {
+        if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some()) {
             return Err(format!("{} does not support {what}", self.profile.long_name));
         }
+        // A width the load does not have is refused here: the worker takes only what it can run.
+        request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?;
         let mut control = Control::new(p, prompt.len());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
@@ -761,25 +790,26 @@ fn unread(p: &GenParams) {
 /// The parent's side of a request's readouts.
 #[derive(Default)]
 struct Readouts {
-    /// The first step a radar and a probe frame may still belong to.
-    next: [u64; 2],
+    /// The first step a radar and a probe frame may still belong to, and its first reply token.
+    next: [(u64, u64); 2],
 }
 
 impl Readouts {
-    // TODO(rusty-bends-overhaul): a readout belongs to a step whose token the parent has, and each
-    // step has at most one of each kind, in order.
+    // TODO(rusty-bends-overhaul): a readout covers reply tokens the parent has, and each step has at
+    // most one of each kind, in order, behind the tokens of the one before.
     fn read(&mut self, link: &mut Link, base: u64, generated: usize) -> io::Result<Item> {
-        let step = link.recv_u64()?;
+        let (step, offset, rows) = (link.recv_u64()?, link.recv_u64()?, link.recv_u64()?);
         let (kind, next) = match link.code()? {
             RADAR => (taps::Kind::Radar, &mut self.next[0]),
             PROBES => (taps::Kind::Probes, &mut self.next[1]),
             _ => return Err(bad("unknown worker readout")),
         };
-        if step < *next || step >= generated as u64 {
+        let end = offset.checked_add(rows).filter(|&end| rows > 0 && end <= generated as u64);
+        let Some(end) = end.filter(|_| step >= next.0 && offset >= next.1) else {
             return Err(bad("worker readout outside the reply"));
-        }
-        *next = step + 1;
-        taps::read_frame(&mut link.read, kind, taps::Expect { base, step, offset: step, rows: 1, grouped: false })
+        };
+        *next = (step + 1, end);
+        taps::read_frame(&mut link.read, kind, taps::Expect { base, step, offset, rows: rows as usize, grouped: true })
     }
 }
 
@@ -787,10 +817,13 @@ impl Readouts {
 fn send_readouts(link: &mut Link, tap: Option<&InsightTap>) -> io::Result<()> {
     taps::write_observations(&mut link.write, OBSERVATION)?;
     for item in tap.map(InsightTap::drain).unwrap_or_default() {
-        let step = taps::step_of(&item).ok_or_else(|| bad("unexpected Direct steering"))?;
+        let (step, from, rows) = taps::extent_of(&item).ok_or_else(|| bad("unexpected Direct steering"))?;
+        let offset = from.checked_sub(tap.map_or(0, InsightTap::base)).ok_or_else(|| bad("a readout before its reply"))?;
         link.tag(READOUT)?;
-        link.send_u64(step)?;
-        taps::write_items(&mut link.write, [item], false, |kind| match kind {
+        for n in [step, offset, rows] {
+            link.send_u64(n)?;
+        }
+        taps::write_items(&mut link.write, [item], true, |kind| match kind {
             taps::Kind::Radar => RADAR,
             taps::Kind::Probes => PROBES,
         })?;
@@ -880,12 +913,15 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         let park = (link.recv_u64()?, link.recv_u64()?);
         let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
         let ask = taps::Ask::read(&mut link.read)?;
+        let drafter = link.recv_drafter()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         // This process runs the features its parent selected and no other.
         cfg.probes_file = ask.probes.clone();
         if ask != taps::Ask::default() {
             ask.configure();
         }
+        // The family reads the kind of drafter off its checkpoint.
+        cfg.spec = drafter.map(|(draft_model, draft_k)| super::qwen3::spec::SpecConfig { method: super::qwen3::spec::SpecMethod::Assistant { draft_model }, draft_k });
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.prefix_slots = prefix_slots;
@@ -1400,6 +1436,7 @@ mod tests {
             ledger: [0; 5],
             prefix: None,
             tapped: true,
+            drafter: None,
             images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
             teardown: Teardown::default(),
             broken: false,

@@ -265,7 +265,7 @@ pub(crate) struct Drafter {
     pub(crate) post: Mat,
     pub(crate) table: Mat,
     /// Each pass's input: the token's scaled embedding, then the state the pass before it (or the
-    /// target) left, `[k + 1][2][target hp]`. The last row takes the last pass's state.
+    /// target) left, `[k][2][target hp]`.
     pub(crate) cat: Span,
     /// One row's buffers, by layer.
     pub(crate) acts: Vec<Acts>,
@@ -291,7 +291,7 @@ impl Drafter {
 
     /// The input of pass `i`: the token's half and the state's half.
     pub(crate) fn input(&self, i: u32) -> Result<[Span; 2], String> {
-        let half = self.cat.bytes() / (2 * u64::from(self.k + 1));
+        let half = self.cat.bytes() / (2 * u64::from(self.k));
         let part = |n: u64| self.cat.subspan(n * half, half).map_err(|e| format!("draft input {i}: {e}"));
         Ok([part(2 * u64::from(i))?, part(2 * u64::from(i) + 1)?])
     }
@@ -655,7 +655,7 @@ impl Layout {
                     pre,
                     post,
                     table,
-                    cat: vec(&mut a, s * 2 * hp * bf, &mut io)?,
+                    cat: vec(&mut a, u64::from(x.k) * 2 * hp * bf, &mut io)?,
                     acts: draft_acts,
                     y: vec(&mut a, n * bf, &mut io)?,
                     tok: vec(&mut a, (s + 1) * LINE, &mut io)?,
@@ -786,7 +786,7 @@ mod tests {
             let n = contexts(limit).count() as u64;
             assert_eq!(n, limit / u64::from(CHUNK), "{name}");
             for ctx in contexts(limit) {
-                let l = Layout::plan(&d, ctx, None).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
+                let l = Layout::plan(&d, ctx, &Extra::default()).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
                 assert_eq!(l.total(), l.bytes.total(), "{name} {ctx}");
                 assert!(l.total() > last, "{name} {ctx}: the plan grows with the context");
                 last = l.total();
@@ -811,7 +811,7 @@ mod tests {
         for (name, d, limit) in sizes() {
             assert!(d.ring >= d.window + u64::from(TILE) - 1, "{name}");
             for ctx in [CHUNK, limit as u32] {
-                let l = Layout::plan(&d, ctx, None).unwrap();
+                let l = Layout::plan(&d, ctx, &Extra::default()).unwrap();
                 let mut global = 0;
                 let mut ring = 0;
                 for (i, kv) in l.kv.iter().enumerate() {
@@ -849,10 +849,10 @@ mod tests {
         // HL-225: 96 GiB of HBM, about 1 GiB taken by the driver at start (measured 95.06 GiB free).
         let usable = crate::core::hbm::usable_hbm_bytes(96 * GIB, GIB, 0);
         for (name, d, limit) in sizes() {
-            let l = Layout::plan(&d, limit as u32, None).unwrap();
+            let l = Layout::plan(&d, limit as u32, &Extra::default()).unwrap();
             check_fit(&l, usable).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        let l = Layout::plan(&dims(&b31()).unwrap(), 262_144, None).unwrap();
+        let l = Layout::plan(&dims(&b31()).unwrap(), 262_144, &Extra::default()).unwrap();
         let e = check_fit(&l, 40 * GIB).unwrap_err();
         assert!(e.contains("needs") && e.contains("short") && e.contains(&format!("{}", 40 * GIB)), "{e}");
     }

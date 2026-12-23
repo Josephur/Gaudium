@@ -5,11 +5,13 @@
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
 use super::image::{cut, Encoder, Placed};
-use super::plan::{self, Acts, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
+use super::draft::DraftPrograms;
+use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
 use super::reuse::Kept;
-use super::program::{chunk_blocks, groups, units, width_for, widths, Emit, Prog, Unit, RUN};
+use super::program::{chunk_blocks, units, width_for, widths, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
@@ -190,6 +192,17 @@ impl<P> Programs<P> {
         }
         Ok(seq)
     }
+}
+
+/// Runs a step's programs. The readouts of the step before are published meanwhile, from copies of
+/// its rows.
+pub(super) fn submit(session: &mut DagSession, taps: &mut Option<Taps>, seq: &[&PreparedDag], what: &'static str) -> Result<()> {
+    let mut run = || crate::engine::direct_trace::run_marked(session, seq, true, what);
+    match taps {
+        Some(taps) => taps.beside(run)??,
+        None => run()?,
+    };
+    Ok(())
 }
 
 fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<PreparedDag> {
@@ -441,7 +454,7 @@ impl Resident {
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
         let Beside { bytes: beside, tapping, images, draft } = beside;
-        let (drafter, draft) = draft.map(|(c, x)| (c, x)).unzip();
+        let (drafter, draft) = draft.unzip();
         let extra = Extra { soft: images.map(|(_, z)| z), draft };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
@@ -487,7 +500,7 @@ impl Resident {
                 Some(plan) => {
                     lease.before_program()?;
                     let name = model_dir.file_name().map_or_else(|| "Gemma 4".into(), |n| n.to_string_lossy());
-                    Some(super::taps::bind(plan, &layout, hbm, &name, &mut session, &arcs)?)
+                    Some(super::taps::bind(plan, &layout, &super::draft::step_rows(&ks), hbm, &name, &mut session, &arcs)?)
                 }
                 None => None,
             };
@@ -545,10 +558,11 @@ impl Resident {
         Ok(u32::from_le_bytes(b[..4].try_into()?))
     }
 
-    /// The soft-capped logits of the last readout, bf16.
-    pub(crate) fn logits(&mut self) -> Result<Vec<u8>> {
-        let at = self.layout.offset(self.layout.capped);
-        Ok(self.session.download_range(self.hbm, at, self.layout.d.vocab * 2)?)
+    /// The soft-capped logits of row `row` of the last readout, bf16.
+    pub(crate) fn logits(&mut self, row: u32) -> Result<Vec<u8>> {
+        let bytes = self.layout.d.vocab * 2;
+        let of = self.layout.capped.subspan(u64::from(row) * bytes, bytes)?;
+        self.read(of, bytes)
     }
 
     /// Bytes of `span` as the card holds them.
@@ -691,14 +705,16 @@ impl Resident {
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let i = width_for(&pr.widths, pos).ok_or("a step past the widest programs")?;
         let seq: Vec<&PreparedDag> = pr.step[i].iter().collect();
-        let Some(taps) = taps else {
-            crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
-            return Ok(());
-        };
-        // The readouts of the step before are published meanwhile, from copies of its rows.
-        taps.beside(|| crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step"))??;
-        let step = Step { lane: 0, pos: pos as usize, width: STEP_ROWS, committed: STEP_ROWS as usize, odd: false };
-        Ok(taps.step(session, step)?)
+        submit(session, taps, &seq, "Gemma 4 step")?;
+        self.committed(pos, STEP_ROWS, STEP_ROWS)
+    }
+
+    /// The step of `width` rows at `pos` is over and its first `rows` rows stay: the readers take
+    /// them before the next step writes over them.
+    pub(super) fn committed(&mut self, pos: u32, width: u32, rows: u32) -> Result<()> {
+        let Some(taps) = &mut self.taps else { return Ok(()) };
+        let step = Step { lane: 0, pos: pos as usize, width, committed: rows as usize, odd: false };
+        Ok(taps.step(&mut self.session, step)?)
     }
 
     /// A request starts on a prompt of `prompt` rows; `tap` receives its readouts, if it asked.
@@ -867,11 +883,13 @@ mod tests {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
             return;
         }
-        let soft = Soft { budget: 280, values: 6912, hid: 3840 };
-        for (spec, ctx, soft) in [(b12(), 4096, None), (b12(), 12288, Some(soft)), (b31(), 8192, None)] {
+        let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
+        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0)] {
             let d = plan::dims(&spec).unwrap();
+            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist12().decoder_dims(&d), k });
+            let extra = Extra { soft, draft };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
-            let ops = host_check(&d, ctx, soft, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
+            let ops = host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
             assert!(ops > 0);
         }
     }

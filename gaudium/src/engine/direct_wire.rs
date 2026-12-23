@@ -226,6 +226,23 @@ impl Link {
         Ok(Some(self.recv_u64()?).filter(|&k| k != u64::MAX))
     }
 
+    /// The drafter checkpoint of a load and its draft widths (`None`: it does not draft).
+    pub(super) fn send_drafter(&mut self, drafter: Option<(&Path, &[u64])>) -> io::Result<()> {
+        let Some((dir, widths)) = drafter else { return self.send_u64(0) };
+        self.send_u64(widths.len() as u64)?;
+        widths.iter().try_for_each(|&k| self.send_u64(k))?;
+        self.send_path(dir)
+    }
+
+    pub(super) fn recv_drafter(&mut self) -> io::Result<Option<(PathBuf, Vec<u64>)>> {
+        let n = self.recv_u64()? as usize;
+        if n > MAX_ACCEPT_ROWS {
+            return Err(bad("too many draft widths"));
+        }
+        let widths = (0..n).map(|_| self.recv_u64()).collect::<io::Result<Vec<_>>>()?;
+        Ok(if n == 0 { None } else { Some((PathBuf::from(self.recv_text()?), widths)) })
+    }
+
     pub(super) fn send_acceptance(&mut self, report: &GenReport) -> io::Result<()> {
         self.send_u64(report.drafted)?;
         self.send_u64(report.draft_accepted)?;

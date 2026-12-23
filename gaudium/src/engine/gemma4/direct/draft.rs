@@ -8,12 +8,14 @@
 //! them. So every token is the target's choice, whatever was drafted.
 use super::plan::{Draft, Layout, STEP_ROWS};
 use super::program::{groups, width_for, Emit};
-use super::runtime::{put, put_mat, spread, Prep, Resident, Result};
+use super::runtime::{put, put_mat, spread, submit, Prep, Resident, Result};
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::G4Dims;
 use crate::engine::qwen4::direct::device::Lease;
-use crate::live::LiveReporter;
+use crate::live_report::LiveReporter;
 use crate::safetensors::SafetensorsStore;
+#[cfg(test)]
+use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag, ResidentBuffer};
 
 /// The drafter a load runs, checked against the target.
@@ -41,6 +43,12 @@ pub(super) struct DraftPrograms<P> {
     verify: Vec<Vec<Vec<P>>>,
     /// By pass, then by chunk count, the drafter's program.
     draft: Vec<Vec<P>>,
+}
+
+/// The rows a step of a load that drafts `ks` tokens may run: a plain step's, and a draft count's
+/// with the token before it.
+pub(super) fn step_rows(ks: &[u32]) -> Vec<u32> {
+    std::iter::once(STEP_ROWS).chain(ks.iter().map(|k| k + STEP_ROWS)).collect()
 }
 
 impl<P> DraftPrograms<P> {
@@ -169,12 +177,7 @@ impl Resident {
         let at = dp.ks.iter().position(|&x| x == k).ok_or("a draft count without programs")?;
         let mut seq: Vec<&PreparedDag> = dp.draft[..k as usize].iter().map(|pass| &pass[behind]).collect();
         seq.extend(&dp.verify[at][last]);
-        let mut run = || crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 drafting step");
-        match taps {
-            // The readouts of the step before are published meanwhile, from copies of its rows.
-            Some(taps) => taps.beside(run)??,
-            None => run()?,
-        };
+        submit(session, taps, &seq, "Gemma 4 drafting step")?;
         let raw = self.read(all, all.bytes())?;
         let word = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a short draft readback");
         let line = (all.bytes() / u64::from(self.layout.rows + 1)) as usize;
@@ -183,5 +186,79 @@ impl Resident {
             drafts: (1..=k as usize).map(|i| word(i * line)).collect::<std::result::Result<_, _>>()?,
             picks: (0..n as usize).map(|i| word(from + i * 4)).collect::<std::result::Result<_, _>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::plan::{dims, Extra, MAX_ROWS};
+    use super::*;
+    use crate::engine::gemma4::tests::b12;
+
+    /// The 12B's own drafter.
+    pub(in super::super) fn assist12() -> G4Assist {
+        let text = r#"{
+            "model_type": "gemma4_unified_assistant", "backbone_hidden_size": 3840, "use_ordered_embeddings": false,
+            "text_config": {
+                "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": 16, "vocab_size": 262144,
+                "num_hidden_layers": 4, "num_kv_shared_layers": 4, "hidden_size_per_layer_input": 0,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "num_key_value_heads": 8, "head_dim": 256, "num_global_key_value_heads": 1, "global_head_dim": 512,
+                "sliding_window": 1024, "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": null
+            }
+        }"#;
+        G4Assist::from_config_json(std::path::Path::new("/assist"), text).unwrap()
+    }
+
+    fn load(ks: &[u64]) -> std::result::Result<(G4Dims, Draft), String> {
+        let d = dims(&b12()).unwrap();
+        let cfg = G4SpecCfg::new(G4Drafter::Assist(assist12()), ks)?;
+        admit(&cfg, &d).map(|x| (d, x))
+    }
+
+    #[test]
+    fn a_drafting_step_runs_the_token_and_every_draft() {
+        assert_eq!(step_rows(&[4, 2]), [1, 5, 3]);
+        let (d, draft) = load(&[4, 2]).unwrap();
+        assert_eq!(draft.k, 4);
+        let plain = Layout::plan(&d, 8192, &Extra::default()).unwrap();
+        let l = Layout::plan(&d, 8192, &Extra { draft: Some(draft), soft: None }).unwrap();
+        let dr = l.draft.as_ref().unwrap();
+        assert_eq!((plain.rows, l.rows), (1, 5));
+        assert!(plain.draft.is_none() && plain.bytes.draft == 0 && l.bytes.draft > 0);
+        assert_eq!(l.bytes.weights, plain.bytes.weights);
+        // It reads the target's last ring and last global cache, and owns none.
+        assert!(dr.dec.kv.iter().all(Option::is_none));
+        let last = |g: bool| l.kv[(0..d.n_layers).rfind(|&x| d.is_global(x) == g).unwrap()].unwrap().k;
+        assert!(dr.dec.seen.iter().enumerate().all(|(i, kv)| kv.k == last(dr.dec.d.is_global(i))));
+    }
+
+    #[test]
+    fn the_tokens_and_states_of_a_step_never_overlap() {
+        let (d, draft) = load(&[4]).unwrap();
+        let l = Layout::plan(&d, 4096, &Extra { draft: Some(draft), soft: None }).unwrap();
+        let dr = l.draft.as_ref().unwrap();
+        let mut spans: Vec<Span> = (0..=dr.k).map(|i| dr.token(i).unwrap()).collect();
+        spans.push(dr.picks(l.rows).unwrap());
+        spans.extend((0..dr.k).flat_map(|i| dr.input(i).unwrap()));
+        spans.sort_by_key(|s| s.address());
+        assert!(spans.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
+        // Token lines and the choices stay inside the buffer the host reads at once.
+        let end = |s: Span| s.address() + s.bytes();
+        assert!(end(dr.picks(l.rows).unwrap()) <= end(dr.tok));
+    }
+
+    #[test]
+    fn drafters_this_backend_does_not_run_are_refused() {
+        let d = dims(&b12()).unwrap();
+        assert!(load(&[u64::from(MAX_ROWS)]).is_err());
+        let mut ordered = assist12();
+        ordered.ordered = Some((2048, 32, 128));
+        let cfg = G4SpecCfg::new(G4Drafter::Assist(ordered), &[4]).unwrap();
+        assert!(admit(&cfg, &d).unwrap_err().contains("ordered"));
+        let mut two = assist12();
+        two.glob = vec![false, true, false, true];
+        let cfg = G4SpecCfg::new(G4Drafter::Assist(two), &[4]).unwrap();
+        assert!(admit(&cfg, &d).unwrap_err().contains("one global layer"));
     }
 }

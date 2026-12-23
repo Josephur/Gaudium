@@ -380,7 +380,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
         let long: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
         let mut read = |paired: bool| -> Reply<(Vec<u8>, f64)> {
             let pf = res.prefill(&long, paired, lease).map_err(|e| format!("prompt of {n} (paired {paired}): {e}"))?;
-            Ok((res.logits().map_err(|e| e.to_string())?, pf.ms))
+            Ok((res.logits(0).map_err(|e| e.to_string())?, pf.ms))
         };
         let ((alone, ms1), (pairs, ms2)) = (read(false)?, read(true)?);
         let same = alone == pairs;
