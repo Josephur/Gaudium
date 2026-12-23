@@ -68,13 +68,12 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         whole: vec![true; d.layers as usize],
         eps: d.eps,
         gelu_tanh: true,
-        slots: Tower::loop_slots(patches, 1),
+        slots: Tower::slots_for(patches, 1, false),
         merge: word(d.ppt())?,
         adapter: vec![],
         adapter_tanh: false,
         activations: 0,
         routed: false,
-        loops: true,
     }))
 }
 

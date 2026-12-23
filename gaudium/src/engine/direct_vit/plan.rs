@@ -12,8 +12,8 @@ pub(super) const BLOCK_ROWS: u32 = 1024;
 /// Slots of one run come in steps of this many; the attention product takes at most 8,192 keys.
 const SLOT_STEP: u32 = 4096;
 const MAX_SLOTS: u32 = 8192;
-/// The same of a [`Tower::loops`] encoder: a row loop takes 512 rows a step and at least two of them, and covers a product
-/// of up to 4,096 keys whole.
+/// The same of an encoder on row loops: one takes 512 rows a step and at least two of them, and
+/// covers a product of up to 4,096 keys whole.
 const LOOP_STEP: u32 = 512;
 const LOOP_KEYS: u32 = 4096;
 /// Outputs of a dense product step.
@@ -65,47 +65,36 @@ pub(crate) struct Tower {
     pub(crate) adapter_tanh: bool,
     /// How many of the steps are followed by the activation.
     pub(crate) activations: usize,
-    /// For a session with routed matrix-engine firmware. It takes no tiled windows and holds fewer
-    /// commands, so programs over one block of rows and one head serve the whole layer.
+    /// For a session with routed matrix-engine firmware. It takes no hardware loops over rows and
+    /// holds fewer commands: there every 64 rows and 128 outputs are a command, and programs over one
+    /// block of rows and one head serve the whole layer. Any other session runs the products as loops
+    /// over whole panels of rows, their weights stored `[outputs, inputs]`.
     pub(crate) routed: bool,
-    /// The products run as hardware loops over whole panels of rows, their weights stored
-    /// `[outputs, inputs]`, instead of one command for every 64 rows and 128 outputs.
-    pub(crate) loops: bool,
 }
 
 impl Tower {
-    /// The slots a run needs for images of up to `patches`.
-    pub(crate) fn slots_for(patches: u64) -> u32 {
-        patches.next_multiple_of(u64::from(SLOT_STEP)).clamp(u64::from(SLOT_STEP), u64::from(MAX_SLOTS)) as u32
-    }
-
-    /// [`Self::slots_for`] of a [`Self::loops`] encoder. `merge` is the patches of a row of its
+    /// The slots a run needs for images of up to `patches`. `merge` is the patches of a row of the
     /// adapter, 1 without one.
-    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them, is a multiple of
-    // LOOP_STEP, at least two steps, and its merged rows fill panels.
-    pub(crate) fn loop_slots(patches: u64, merge: u32) -> u32 {
-        let step = u64::from(LOOP_STEP.max(PANEL_STEP * merge));
-        patches.next_multiple_of(step).clamp(u64::from(2 * LOOP_STEP), u64::from(MAX_SLOTS)) as u32
+    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them and is a multiple of
+    // the encoder's step; loops have at least two steps, and their merged rows fill panels.
+    pub(crate) fn slots_for(patches: u64, merge: u32, routed: bool) -> u32 {
+        let (step, least) = if routed { (SLOT_STEP, SLOT_STEP) } else { (LOOP_STEP.max(PANEL_STEP * merge), 2 * LOOP_STEP) };
+        patches.next_multiple_of(u64::from(step)).clamp(u64::from(least), u64::from(MAX_SLOTS)) as u32
     }
 
     /// The encoder for every number of slots it has programs for, the smallest first and itself
     /// last. A run takes the first that holds its patches.
     // TODO(rusty-bends-overhaul): the slots grow, end with the tower's own, and each passes `check`.
     pub(super) fn sizes(&self) -> Vec<Self> {
-        let small = if self.loops { 2 * LOOP_STEP } else { self.slots };
+        let small = if self.routed { self.slots } else { 2 * LOOP_STEP };
         let steps = std::iter::successors(Some(small), |&n| Some(2 * n)).take_while(|&n| n < self.slots);
         steps.chain([self.slots]).map(|slots| Self { slots, ..self.clone() }).collect()
-    }
-
-    /// Whether the layer's programs work on one block of rows, or one head, after the other.
-    pub(super) fn in_blocks(&self) -> bool {
-        self.routed && !self.loops
     }
 
     /// Whether a product of `k` inputs and `n` outputs runs as a panel, over a weight stored
     /// `[n, k]`. Otherwise the weight is stored `[k, n]`.
     pub(super) fn is_panel(&self, k: u32, n: u32) -> bool {
-        self.loops || k >= PANEL_INPUTS && n.is_multiple_of(OUTPUT_STEP)
+        !self.routed || k >= PANEL_INPUTS && n.is_multiple_of(OUTPUT_STEP)
     }
 
     /// Whether one run holds an image of `patches`.
@@ -126,7 +115,7 @@ impl Tower {
     /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so
     /// the matrix and vector engines still work on different ones.
     pub(super) fn score_rows(&self) -> u32 {
-        match self.in_blocks() {
+        match self.routed {
             true => SCORE_ROWS / 2,
             _ if self.whole_heads() => self.slots,
             _ => SCORE_ROWS,
@@ -136,7 +125,7 @@ impl Tower {
     /// Whether one product takes a head's scores, and one its result: a loop over every slot, whose
     /// sums stay in f32 until the heads are joined.
     pub(super) fn whole_heads(&self) -> bool {
-        self.loops && self.slots <= LOOP_KEYS
+        !self.routed && self.slots <= LOOP_KEYS
     }
 
     /// Bytes of one value of the attention's result ([`Layout::mixed`]).
@@ -150,7 +139,7 @@ impl Tower {
 
     /// The MLP's inner width as stored: padded with zero channels to a product step.
     pub(super) fn inner(&self) -> u32 {
-        self.mlp.next_multiple_of(if self.loops { GATED_STEP } else { OUTPUT_STEP })
+        self.mlp.next_multiple_of(if self.routed { OUTPUT_STEP } else { GATED_STEP })
     }
 
     pub(crate) fn tokens(&self) -> u32 {
@@ -175,18 +164,18 @@ impl Tower {
             && self.mlp > 0
             && !self.whole.is_empty()
             && self.eps > 0.0
-            && match self.loops {
-                true => self.slots.is_multiple_of(LOOP_STEP) && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots),
-                false => self.slots.is_multiple_of(SLOT_STEP) && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots) && self.slots.is_multiple_of(BLOCK_ROWS),
+            && match self.routed {
+                false => self.slots.is_multiple_of(LOOP_STEP) && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots),
+                true => self.slots.is_multiple_of(SLOT_STEP) && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots) && self.slots.is_multiple_of(BLOCK_ROWS),
             }
             && self.merge > 0
             // the gated activation has the tanh form alone
             && (self.form == Form::PreNorm || self.gelu_tanh)
             && (steps == 0
                 || steps >= 2
-                    && self.slots.is_multiple_of(self.merge * if self.loops { PANEL_STEP } else { PANEL_ROWS })
+                    && self.slots.is_multiple_of(self.merge * if self.routed { PANEL_ROWS } else { PANEL_STEP })
                     && self.activations < steps
-                    && self.adapter[..steps - 1].iter().all(|&k| (self.loops || k >= PANEL_INPUTS) && k.is_multiple_of(LANES))
+                    && self.adapter[..steps - 1].iter().all(|&k| (!self.routed || k >= PANEL_INPUTS) && k.is_multiple_of(LANES))
                     && self.adapter[1..].iter().all(|&n| n.is_multiple_of(OUTPUT_STEP)));
         if ok { Ok(()) } else { Err(Error::from("this vision tower has no on-card layout")) }
     }
@@ -397,7 +386,7 @@ impl Layout {
         let mut p = Take { from, used: 0 };
         let held = Held::take(&mut p, t)?;
         let weights = p.used;
-        if !t.loops {
+        if t.routed {
             let layout = Self::tiles(&mut p, t, held)?;
             return Ok((vec![layout], weights, p.used));
         }
@@ -474,17 +463,15 @@ impl Layout {
         })
     }
 
+    /// The scratch of a [`Tower::routed`] encoder: whole buffers, and one block of rows of each.
     fn tiles(p: &mut Take, t: &Tower, held: Held) -> Result<Self> {
-        let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());
+        let (c, n, block, wide, inner) = (t.width, t.slots, BLOCK_ROWS, t.heads * LANES, t.inner());
         let no_turn = p.take(LANES, n, 4)?;
         let mut adapter = Vec::new();
         for (i, (weight, bias)) in held.adapter.into_iter().enumerate() {
             let [_, n] = t.adapter_step(i);
             adapter.push(AdapterStep { weight, bias, out: p.take(n, t.tokens(), 2)?, active: p.take(n, t.tokens(), 2)? });
         }
-        let block = if t.routed { BLOCK_ROWS } else { n };
-        // one block of `whole`, or `whole` itself
-        let part = |p: &mut Take, whole: Span, width: u32, el: u64| if t.routed { p.take(width, block, el) } else { Ok(whole) };
         let three = |p: &mut Take, width: u32, rows: u32| -> Result<[Span; 3]> {
             Ok([p.take(width, rows, 2)?, p.take(width, rows, 2)?, p.take(width, rows, 2)?])
         };
@@ -497,23 +484,23 @@ impl Layout {
         let mixed = p.take(wide, n, 2)?;
         let rows = Rows {
             n: block,
-            h: part(p, h, c, 2)?,
+            h: p.take(c, block, 2)?,
             h2: p.take(c, block, 2)?,
-            turn: part(p, turn, LANES, 4)?,
+            turn: p.take(LANES, block, 4)?,
             no_turn: no_turn.subspan(0, u64::from(LANES * block) * 4)?,
             flat: three(p, wide, block)?,
-            heads: if t.routed { three(p, wide, block)? } else { heads },
-            mixed: part(p, mixed, wide, 2)?,
+            heads: three(p, wide, block)?,
+            mixed: p.take(wide, block, 2)?,
             joined: p.take(wide, block, 2)?,
             attended: p.take(c, block, 2)?,
             up: p.take(inner, block, 2)?,
             gate: (t.form == Form::Sandwich).then(|| p.take(inner, block, 2)).transpose()?,
             active: p.take(inner, block, 2)?,
             down: p.take(c, block, 2)?,
-            stream: [part(p, stream, c, 4)?, p.take(c, block, 4)?, part(p, stream, c, 4)?],
-            next_h: part(p, h, c, 2)?,
+            stream: [p.take(c, block, 4)?, p.take(c, block, 4)?, p.take(c, block, 4)?],
+            next_h: p.take(c, block, 2)?,
         };
-        let head = if t.routed { Some([p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?]) } else { None };
+        let head = Some([p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?]);
         Ok(Self {
             layers: held.layers,
             first_norm: held.first_norm,

@@ -10,8 +10,9 @@ use crate::vision::{
 use g2cf_exec::runtime::dag::DagSession;
 use std::path::Path;
 
-/// The tower of `vs` for images of up to `max_patches`.
-pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> {
+/// The tower of `vs` for images of up to `max_patches`, for the matrix-engine firmware of the session
+/// ([`Tower::routed`]).
+pub(crate) fn tower(vs: &VisionSpec, max_patches: u64, routed: bool) -> Result<Tower, String> {
     Tower::check_patches(max_patches)?;
     let n = |v: u64| u32::try_from(v).map_err(|_| "vision tower is too wide".to_string());
     Ok(Tower {
@@ -24,13 +25,12 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         whole: vec![true; vs.depth as usize],
         eps: LAYER_NORM_EPS,
         gelu_tanh: vs.gelu_tanh,
-        slots: Tower::loop_slots(max_patches, n(vs.merge * vs.merge)?),
+        slots: Tower::slots_for(max_patches, n(vs.merge * vs.merge)?, routed),
         merge: n(vs.merge * vs.merge)?,
         adapter: vec![n(vs.merged_width())?, n(vs.merged_width())?, n(vs.out_hidden)?],
         adapter_tanh: false,
         activations: 1,
-        routed: false,
-        loops: true,
+        routed,
     })
 }
 
@@ -216,7 +216,7 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::direct_vit::card_tests::{cosines, differing, on_card, path, tiled, Case};
+    use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
     use crate::vision::{preprocess::prepare_image, RgbImage};
     use std::{path::PathBuf, time::Instant};
 
@@ -237,71 +237,31 @@ mod tests {
         let images = images.collect();
         // the routed experts of this family need their own matrix-engine firmware
         let routed = crate::engine::model_spec(&model).unwrap().family == crate::model_spec::ModelFamily::Qwen4Moe;
-        let tower = Tower { routed, ..tower(&vs, patches).unwrap() };
+        let tower = tower(&vs, patches, routed).unwrap();
         (model, vs, tower, images)
     }
 
-    /// Both forms of the encoder return the same bits, for images of every slot count. Needs the
-    /// variables of [`input`], `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
-    #[test]
-    #[ignore = "needs the card"]
-    fn card_loops_match_the_tiles() {
-        for (patches, sizes) in [(4096, &[600, 1024, 1500, 2048, 3000, 4096][..]), (8192, &[8192])] {
-            let (model, vs, looped, images) = input(patches, sizes);
-            let (kernels, store) = (path("GAUDIUM_KERNELS"), SafetensorsStore::open(&model).unwrap());
-            let towers = [tiled(&looped, patches), looped];
-            on_card(&model, &towers, |session, live| {
-                let mut load = |t: &Tower| {
-                    let before = session.command_footprint();
-                    let v = QwenVision::load(session, &kernels, &store, &vs, t.clone()).unwrap();
-                    eprintln!("up to {patches} patches, loops {}: {before:?} -> {:?}", t.loops, session.command_footprint());
-                    v
-                };
-                let [tiles, loops] = [load(&towers[0]), load(&towers[1])];
-                let cases: Vec<Case<'_>> = images
-                    .iter()
-                    .map(|img| Case {
-                        name: format!("{} patches", img.n_patches()),
-                        patches: Box::new(|| loops.patches(img, &|| false)),
-                        merge: Box::new(|rows| rows.to_vec()),
-                    })
-                    .collect();
-                let bad = differing(session, live, [("tiles", &tiles.vit), ("loops", &loops.vit)], &cases);
-                drop(cases);
-                tiles.release(session);
-                loops.release(session);
-                assert!(bad.is_empty(), "{bad:?}");
-            });
-        }
-    }
-
-    /// Both forms of the on-card encoder against the host one. Needs what
-    /// [`card_loops_match_the_tiles`] needs.
+    /// The on-card encoder against the host one. Needs the variables of [`input`], `GAUDIUM_KERNELS`,
+    /// `GAUDIUM_H6` and the card.
     #[test]
     #[ignore = "needs the card"]
     fn card_encoder_matches_the_host() {
-        let (model, vs, looped, images) = input(4096, &[1800, 4096]);
+        let (model, vs, tower, images) = input(4096, &[1800, 4096]);
         let (kernels, store) = (path("GAUDIUM_KERNELS"), SafetensorsStore::open(&model).unwrap());
-        let towers = [tiled(&looped, 4096), looped];
         let width = vs.out_hidden as usize;
         let mut worst = Vec::new();
-        on_card(&model, &towers, |session, live| {
+        on_card(&model, &[tower.clone()], |session, live| {
             live.set_phase("prefill", "encoding images");
             let run = [&images[0], &images[1], &images[0]];
-            let got = towers.each_ref().map(|t| {
-                let card = QwenVision::load(session, &kernels, &store, &vs, t.clone()).unwrap();
-                let got = card.encode(session, &run, &|| false).unwrap().unwrap();
-                card.release(session);
-                got
-            });
+            let card = QwenVision::load(session, &kernels, &store, &vs, tower).unwrap();
+            let got = card.encode(session, &run, &|| false).unwrap().unwrap();
+            card.release(session);
             let mut host = Encoder::Host(Box::new(HostVision::load(&store, &vs, 0).unwrap()));
             let want = host.encode(session, &run[..2], &|| false).unwrap();
-            for (form, got) in ["tiles", "loops"].iter().zip(&got) {
-                for (i, got) in got.iter().enumerate() {
-                    let c = cosines(got, &want[i % 2], width);
-                    eprintln!("{form}, image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
-                    worst.push(c[0]);
-                }
+            for (i, got) in got.iter().enumerate() {
+                let c = cosines(got, &want[i % 2], width);
+                eprintln!("image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
+                worst.push(c[0]);
             }
         });
         assert!(worst.iter().all(|&c| c > 0.99), "{worst:?}");

@@ -49,7 +49,7 @@ fn programs_of(t: &Tower, l: &Layout) -> String {
     let mut out = String::new();
     let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
         let all = Launches { form: t.form, all: RefCell::default() };
-        let mut g = Graph { mode, ..Graph::default() };
+        let mut g = Graph::default();
         build(&Bind::Host(&all), &mut g).unwrap_or_else(|e| panic!("{what}: {e}"));
         let mut cuts = vec![0];
         while mode == Mode::Cut && *cuts.last().unwrap() < g.nodes.len() {
@@ -82,7 +82,7 @@ fn programs_of(t: &Tower, l: &Layout) -> String {
 fn a_tower_with_norms_on_both_sides_has_its_programs() {
     for routed in [false, true] {
         let t = Tower { routed, ..sandwich() };
-        let all = programs(&t);
+        let all = programs_of(&t, &layout(&t));
         let count = |file: &str| all.matches(file).count();
         let blocks = (t.slots / t.score_rows() * if routed { 1 } else { t.heads }) as usize;
         assert_eq!(["vit_normheads", "vit_softmax", "vit_join", "vit_sandwich", "ga_gelu"].map(count), [3, blocks, 1, 3, 1]);
@@ -108,7 +108,7 @@ fn rows_come_back_from_lane_order() {
 fn qualified_towers_keep_their_programs() {
     let all: Vec<String> = towers().iter().flat_map(|t| [false, true].map(|routed| programs(&Tower { routed, ..t.clone() }))).collect();
     let digest = |p: &String| sha256_hex(p.as_bytes())[..16].to_string();
-    assert_eq!(all.iter().map(digest).collect::<Vec<_>>(), ["605bdf2967c2d499", "be0b95abcf672fe0", "7c54a26f7a0c251b", "4dabc74c3e735cdb"]);
+    assert_eq!(all.iter().map(digest).collect::<Vec<_>>(), ["90b522648b1fb23c", "be0b95abcf672fe0", "2a31ba9d56fbb0b3", "4dabc74c3e735cdb"]);
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
@@ -129,7 +129,6 @@ fn towers() -> [Tower; 2] {
         adapter_tanh: false,
         activations: 2,
         routed: false,
-        loops: false,
     };
     let b = Tower {
         width: 1152,
@@ -150,12 +149,12 @@ pub(super) fn sandwich() -> Tower {
     Tower { form: Form::Sandwich, turns: 2, eps: 1e-6, slots: 4096, merge: 9, adapter: vec![], activations: 0, ..towers()[1].clone() }
 }
 
-/// [`sandwich`] on row loops.
-pub(super) fn looped(slots: u32) -> Tower {
-    Tower { loops: true, slots, ..sandwich() }
+/// [`sandwich`] for `slots`.
+pub(super) fn with_slots(slots: u32) -> Tower {
+    Tower { slots, ..sandwich() }
 }
 
-/// Row loops take a few commands where tiles take thousands, for slots closer to the image.
+/// A layer on row loops is a few commands, for slots close to the image.
 #[test]
 fn row_loops_need_few_commands() {
     let tiles = |t: &Tower| -> u32 {
@@ -169,31 +168,24 @@ fn row_loops_need_few_commands() {
             _ => 0,
         }).sum()
     };
-    assert_eq!((tiles(&sandwich()), tiles(&looped(2560))), (3328, 67));
+    assert_eq!(tiles(&with_slots(2560)), 67);
     // more keys than a loop takes leave the attention, and it alone, on tiles
-    assert_eq!(tiles(&looped(8192)), 6256);
-    let slots = |merge| [1, 2520, 2561, 1 << 20].map(|patches| Tower::loop_slots(patches, merge));
+    assert_eq!(tiles(&with_slots(8192)), 6256);
+    let slots = |merge| [1, 2520, 2561, 1 << 20].map(|patches| Tower::slots_for(patches, merge, false));
     assert_eq!((slots(1), slots(4)), ([1024, 2560, 3072, 8192], [1024, 3072, 3072, 8192]));
-    for bad in [looped(512), looped(2600), Tower { loops: true, slots: 2560, ..towers()[0].clone() }] {
+    for bad in [with_slots(512), with_slots(2600), Tower { slots: 2560, ..towers()[0].clone() }] {
         assert!(DirectVit::hbm_bytes(&bad).is_err());
     }
 }
 
-/// Every program of the row loops meets its kernels' contracts, on either firmware.
+/// Every program of the row loops meets its kernels' contracts.
 #[test]
 fn row_loops_have_their_programs() {
-    let tall = towers().map(|t| Tower { loops: true, ..t });
-    for t in tall.into_iter().chain([looped(2560)]).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]) {
+    for t in towers().into_iter().chain([with_slots(2560)]) {
         let all = programs(&t);
         // a whole head at a time, its softmax and the join in the forms for that
         let small = t.sizes().iter().filter(|t| t.whole_heads()).count();
         assert_eq!((all.matches("vit_softmax_held").count(), all.matches("vit_join_wide").count()), (small * t.heads as usize, small));
-        // without tiled windows a layer is cut into a few programs
-        if t.routed {
-            let cuts = |t: &Tower, l: &Layout| programs_of(t, l).lines().find(|l| l.starts_with("layer")).unwrap().matches(',').count();
-            let n: Vec<_> = sizes(&t).iter().map(|(t, l)| cuts(t, l)).collect();
-            eprintln!("{} heads, {:?}: a layer in {n:?} programs", t.heads, t.form);
-        }
     }
 }
 
@@ -201,9 +193,9 @@ fn row_loops_have_their_programs() {
 #[test]
 fn every_size_shares_the_weights_and_what_the_host_writes() {
     let slots = |t: &Tower| t.sizes().iter().map(|t| t.slots).collect::<Vec<_>>();
-    assert_eq!((slots(&looped(2560)), slots(&looped(8192))), (vec![1024, 2048, 2560], vec![1024, 2048, 4096, 8192]));
-    assert_eq!((slots(&looped(1024)), slots(&sandwich())), (vec![1024], vec![4096]));
-    for t in [looped(2560), Tower { loops: true, ..towers()[0].clone() }] {
+    assert_eq!((slots(&with_slots(2560)), slots(&with_slots(8192))), (vec![1024, 2048, 2560], vec![1024, 2048, 4096, 8192]));
+    assert_eq!((slots(&with_slots(1024)), slots(&Tower { routed: true, ..sandwich() })), (vec![1024], vec![4096]));
+    for t in [with_slots(2560), towers()[0].clone()] {
         let all = sizes(&t);
         let whole = &all.last().unwrap().1;
         let shared = |l: &Layout| [l.input, l.turn, l.no_turn, l.zero_rows, l.ranges, l.whole, l.windows].into_iter().chain(l.merged).collect::<Vec<_>>();
@@ -248,6 +240,7 @@ fn stored_weights_keep_their_products() {
         Projection::new(w, inputs, Vec::new()).unwrap()
     };
     let at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+    t.routed = true;
     let stored = load::to_heads(&make(12, 128), &t).unwrap();
     for (o, i) in [(0, 0), (4, 7), (11, 127)] {
         assert_eq!(at(&stored, i * 256 + load::column(o, &t)), value(o, i));
@@ -261,7 +254,7 @@ fn stored_weights_keep_their_products() {
     assert_eq!(at(&long, 2 * 4096 + 9), value(2, 9));
     assert_eq!(at(&long, 3 * 4096), 0);
     // and every reduction of row loops is one
-    let short = load::stored(&make(3, 128), &Tower { loops: true, ..t.clone() }, [128, 256]).unwrap();
+    let short = load::stored(&make(3, 128), &Tower { routed: false, ..t.clone() }, [128, 256]).unwrap();
     assert_eq!((at(&short, 2 * 128 + 9), at(&short, 3 * 128)), (value(2, 9), 0));
     assert!(load::stored(&make(3, 4096), &t, [2048, 512]).is_err());
     assert!(load::to_heads(&make(11, 128), &t).is_err());
@@ -289,11 +282,11 @@ fn accesses_to_one_buffer_run_in_order() {
 
 #[test]
 fn every_tower_has_a_layout_and_admissible_products() {
-    let tiled = towers().into_iter().chain([sandwich()]).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]);
-    let tall = towers().into_iter().flat_map(|t| [1024, 3072, 8192].map(|slots| Tower { loops: true, slots, ..t.clone() }));
-    let loops = [1024, 2560, 4096, 8192].map(looped).into_iter().chain(tall).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]);
-    for t in tiled.chain(loops) {
-        let routed = t.in_blocks();
+    let tiles = towers().into_iter().chain([sandwich()]).map(|t| Tower { routed: true, ..t });
+    let tall = towers().into_iter().flat_map(|t| [1024, 3072, 8192].map(|slots| Tower { slots, ..t.clone() }));
+    let loops = [1024, 2560, 4096, 8192].map(with_slots).into_iter().chain(tall);
+    for t in tiles.chain(loops) {
+        let routed = t.routed;
         let bytes = DirectVit::hbm_bytes(&t).unwrap();
         let [weights, scratch] = DirectVit::hbm_split(&t).unwrap();
         assert_eq!(weights + scratch, bytes);
@@ -332,7 +325,7 @@ fn every_tower_has_a_layout_and_admissible_products() {
         let to = Fp32Matrix::new(l.scores[0].address(), l.scores[0].bytes(), n);
         let scores = Fp32Gemm::new(score, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to).unwrap();
         assert!(scores.tile_count() <= 64);
-        assert!(!t.loops || scores.with_row_loop().is_some() == (n <= 4096));
+        assert!(routed || scores.with_row_loop().is_some() == (n <= 4096));
         let out = rows_of(mixed, LANES, t.mixed_bytes(), 0, score).unwrap();
         weigh(&mut g, &t, score, l.weights[0], keys, out).unwrap();
         // the buffers a layer works on are all distinct
@@ -349,7 +342,7 @@ fn every_tower_has_a_layout_and_admissible_products() {
     let mut odd = towers()[0].clone();
     odd.slots = 4000;
     assert!(DirectVit::hbm_bytes(&odd).is_err());
-    assert_eq!((Tower::slots_for(1), Tower::slots_for(4097), Tower::slots_for(1 << 20)), (4096, 8192, 8192));
+    assert_eq!([1, 4097, 1 << 20].map(|patches| Tower::slots_for(patches, 4, true)), [4096, 8192, 8192]);
 }
 
 /// The copies of all blocks move every element of every head once, and the work of a layer runs
@@ -400,11 +393,11 @@ fn images_share_a_run_without_sharing_keys() {
 /// once and stay below a completion group's credits.
 #[test]
 fn a_cut_graph_runs_every_node_once_in_order() {
-    let t = &towers()[0];
+    let t = &Tower { routed: true, ..towers()[0].clone() };
     let arena = Arena::hbm(0x1001_6000_8000_0000, 1 << 30).unwrap();
     let l = |at: u64| arena.backing().subspan(at << 24, 1 << 24).unwrap();
     let (w, x) = (l(0), l(1));
-    let mut g = Graph { mode: Mode::Cut, ..Graph::default() };
+    let mut g = Graph::default();
     for i in 0..40u64 {
         let slot = rows_of(l(2 + i % 3), 1024, 2, 0, 512).unwrap();
         g.project(t, [512, t.width, 1024], x, w, slot).unwrap();
@@ -430,10 +423,10 @@ fn a_cut_graph_runs_every_node_once_in_order() {
 /// A read of a whole buffer does not share a program with only some of its writers.
 #[test]
 fn a_cut_leaves_no_read_partly_written() {
-    let t = &towers()[0];
+    let t = &Tower { routed: true, ..towers()[0].clone() };
     let arena = Arena::hbm(0x1001_6000_8000_0000, 1 << 30).unwrap();
     let l = |at: u64| arena.backing().subspan(at << 25, 1 << 25).unwrap();
-    let mut g = Graph { mode: Mode::Cut, ..Graph::default() };
+    let mut g = Graph::default();
     let whole = rows_of(l(2), 1024, 2, 0, 4096).unwrap();
     for i in 0..8 {
         let (to, x) = (rows_of(whole, 1024, 2, i * 512, 512).unwrap(), rows_of(l(1), t.width, 2, 0, 512).unwrap());

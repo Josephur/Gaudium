@@ -1132,7 +1132,7 @@ fn vision_tower(cfg: &crate::engine::EngineConfig, vs: Option<&crate::vision::Vi
     if cfg.vision_max_patches == 0 || cfg.vision_device != crate::verified::VisDevice::VisCard {
         return Ok(None);
     }
-    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches)).transpose()?)
+    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches, false)).transpose()?)
 }
 
 /// HBM of the encoder's weights and its scratch.

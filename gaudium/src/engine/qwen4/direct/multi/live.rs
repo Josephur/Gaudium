@@ -1460,11 +1460,7 @@ mod setup_tests {
         // positions: every prompt width up to 64 rows still fits beside them at 1M, and the wide
         // tile joins them at 262,144.
         let vs = crate::vision::VisionSpec::from_model_dir(&model).unwrap();
-        let tower = crate::engine::direct_vit::Tower {
-            routed: true,
-            ..crate::engine::direct_vit::qwen_vl::tower(&vs, 4096).unwrap()
-        };
-        let site = Site::Card(tower);
+        let site = Site::Card(crate::engine::direct_vit::qwen_vl::tower(&vs, 4096, true).unwrap());
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         for (ctx, slots) in [(262_144, 8), (1_048_576, 0)] {
             let taps =

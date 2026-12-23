@@ -52,91 +52,6 @@ pub(crate) fn cosines(got: &[u16], want: &[u16], width: usize) -> [f64; 2] {
     [all.iter().sum::<f64>() / all.len() as f64, all.iter().copied().fold(1.0, f64::min)]
 }
 
-/// `t` with its products cut into tiles, over slots for images of up to `patches`: the form every
-/// tower had before the row loops.
-pub(crate) fn tiled(t: &super::Tower, patches: u64) -> super::Tower {
-    Tower { loops: false, slots: Tower::slots_for(patches), ..t.clone() }
-}
-
-/// One image: its rows in front of the first layer, and the merge behind the last.
-pub(crate) struct Case<'a> {
-    pub(crate) name: String,
-    pub(crate) patches: Box<dyn Fn() -> Patches + 'a>,
-    pub(crate) merge: Box<dyn Fn(&[u16]) -> Vec<u16> + 'a>,
-}
-
-impl Case<'_> {
-    /// The adapter's rows, and the milliseconds of every part of the way there.
-    fn encode(&self, session: &mut DagSession, vit: &DirectVit) -> (Vec<u16>, [f64; 6]) {
-        let mut ms = [0.0; 6];
-        let mut at = std::time::Instant::now();
-        let mut lap = |i: usize| {
-            ms[i] = at.elapsed().as_secs_f64() * 1e3;
-            at = std::time::Instant::now();
-        };
-        let held = [(self.patches)()];
-        lap(0);
-        let counts = vit.enter(session, &held).unwrap();
-        lap(1);
-        vit.layers(session, counts[0]).unwrap();
-        lap(2);
-        let rows = vit.leave(session, &counts).unwrap();
-        lap(3);
-        let mut out = (self.merge)(&rows[0]);
-        lap(4);
-        if !vit.tower.adapter.is_empty() {
-            out = vit.adapt(session, &out).unwrap();
-        }
-        lap(5);
-        (out, ms)
-    }
-}
-
-/// Encodes every image with both encoders, alone and all in as few runs as they need, prints where
-/// the time goes and returns the names of the images whose rows differ in a bit.
-pub(crate) fn differing(session: &mut DagSession, live: &LiveReporter, vits: [(&str, &DirectVit); 2], cases: &[Case<'_>]) -> Vec<String> {
-    live.set_phase("prefill", "encoding images");
-    let mut bad = Vec::new();
-    let mut alone = Vec::new();
-    for case in cases {
-        let rows = vits.map(|(form, vit)| {
-            let mut runs: Vec<_> = (0..3).map(|_| case.encode(session, vit)).collect();
-            if runs.iter().any(|r| r.0 != runs[0].0) {
-                bad.push(format!("{}, {form}, twice", case.name));
-            }
-            let total = |r: &(Vec<u16>, [f64; 6])| r.1.iter().sum::<f64>();
-            let first = total(&runs[0]);
-            runs.sort_by(|a, b| total(a).total_cmp(&total(b)));
-            let [rows, upload, layers, download, merge, adapter] = runs[0].1;
-            eprintln!(
-                "TIME {} {form}: {:.1} ms (the first {first:.1}): host rows {rows:.1}, upload {upload:.1}, layers {layers:.1}, download {download:.1}, merge {merge:.1}, adapter {adapter:.1}",
-                case.name,
-                total(&runs[0]),
-            );
-            runs.swap_remove(0).0
-        });
-        let off = rows[0].iter().zip(&rows[1]).filter(|(a, b)| a != b).count();
-        eprintln!("SAME {}: {off} of {} values differ", case.name, rows[0].len());
-        if rows[0] != rows[1] {
-            bad.push(case.name.clone());
-        }
-        alone.push(rows);
-    }
-    // An image behind others in a run has its keys at another place, and its sums other partners: what
-    // counts is that both forms return the same bits.
-    let sizes: Vec<usize> = cases.iter().map(|c| (c.patches)().windows.iter().sum()).collect();
-    let shared = vits.map(|(_, vit)| vit.run(session, &sizes, |i| (cases[i].patches)(), |i, rows| (cases[i].merge)(rows), &|| false).unwrap().unwrap());
-    for (i, case) in cases.iter().enumerate() {
-        let off = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
-        let [tiles, loops] = shared.each_ref().map(|s| &s[i][..]);
-        eprintln!("SAME {} beside others: {} of {} values differ, {} from the image alone", case.name, off(tiles, loops), tiles.len(), off(tiles, &alone[i][0]));
-        if tiles != loops {
-            bad.push(format!("{}, beside others", case.name));
-        }
-    }
-    bad
-}
-
 /// Prints the time one more copy of a program sequence takes: `run(i)` gives `i` copies.
 fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run: &dyn Fn(usize) -> Vec<&'p PreparedDag>) {
     let us = [8, 40].map(|copies| {
@@ -155,16 +70,14 @@ fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run: &dyn Fn(u
     eprintln!("TIME {name}: {:.0} us", (us[1] - us[0]) / 32.0);
 }
 
-/// Where the time of a layer goes: its parts on their own, for a tower on tiles and one on row loops.
-/// Needs `GAUDIUM_VIT_MODEL` (for the dashboard's record alone), `GAUDIUM_KERNELS`, `GAUDIUM_H6` and
-/// the card. A part runs 8 and 40 times; the difference is free of the launch.
+/// Where the time of a layer goes: its parts on their own. Needs `GAUDIUM_VIT_MODEL` (for the
+/// dashboard's record alone), `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card. A part runs 8 and 40
+/// times; the difference is free of the launch.
 #[test]
 #[ignore = "needs the card"]
 fn card_times_of_the_parts_of_a_layer() {
     let (model, dir) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
-    let tiles = super::tests::sandwich();
-    let loops = Tower { loops: true, slots: Tower::loop_slots(2520, 1), ..tiles.clone() };
-    for t in [tiles, loops] {
+    for t in [1024, 2560, 4096].map(super::tests::with_slots) {
         on_card(&model, std::slice::from_ref(&t), |session, live| {
             live.set_phase("prefill", "timing the vision encoder");
             let vit = DirectVit::open(session, &dir, t.clone()).unwrap();

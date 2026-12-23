@@ -76,10 +76,9 @@ fn shared_bytes(a: Span, b: Span) -> u64 {
 }
 
 /// How a session takes the encoder's programs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Tiled windows: one program for a layer, which writes its score slots again and again.
-    #[default]
     Windows,
     /// Without tiled windows a program writes every byte once and completes within one group of
     /// credits, so a graph is cut into several.
@@ -114,7 +113,6 @@ impl Bind<'_, '_> {
 /// and again: a write waits for every earlier access to its bytes, a read for the last writes.
 #[derive(Default)]
 struct Graph {
-    mode: Mode,
     nodes: Vec<Node>,
     seen: Vec<(usize, Span, bool)>,
 }
@@ -185,14 +183,10 @@ impl Graph {
         for at in (0..m).step_by(step as usize) {
             let rows = step.min(m - at);
             let (a, c) = (rows_of(a, k, 2, at, rows)?, rows_of(c, n, 2, at, rows)?);
-            let op = if t.loops {
+            let op = if !t.routed {
                 direct_dense::bf16_nk(rows, k, n, [a, w, c])?
             } else if panel {
-                let g = Gemm::bf16_panel_nk(rows, k, n, bf(a, k), bf(w, k), bf(c, n))?;
-                match self.mode {
-                    Mode::Windows => g.with_panel_walk(512, n, false).unwrap_or(g),
-                    Mode::Cut => g,
-                }
+                Gemm::bf16_panel_nk(rows, k, n, bf(a, k), bf(w, k), bf(c, n))?
             } else {
                 Gemm::bf16(rows, k, n, bf(a, k), bf(w, n), bf(c, n))?
             };
@@ -541,7 +535,7 @@ impl DirectVit {
         let layers = self.fetch.iter().flat_map(|fetch| std::iter::once(fetch).chain(layer.iter().copied()));
         let programs: Vec<&PreparedDag> = size.start.iter().chain(layers).collect();
         // Row loops do without a wait on the host after every window of a program.
-        run_marked(session, &programs, size.tower.loops, "vision layers")
+        run_marked(session, &programs, !size.tower.routed, "vision layers")
     }
 
     /// The rows behind the last layer, for images of `counts` patches.
@@ -719,7 +713,7 @@ fn prepare(
     build: impl Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>,
 ) -> Result<Vec<PreparedDag>> {
     let graph = |b: &DagBinder<'_>| {
-        let mut g = Graph { mode, ..Graph::default() };
+        let mut g = Graph::default();
         build(&Bind::Card(b, kernels), &mut g).map(|()| g).map_err(|e| e.to_string())
     };
     if mode == Mode::Windows {
@@ -827,7 +821,7 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
 
 /// The kernel that turns a tower's scores into weights.
 fn softmax(t: &Tower) -> usize {
-    if t.loops && t.slots <= HELD_KEYS { HELD_SOFTMAX } else { SOFTMAX }
+    if !t.routed && t.slots <= HELD_KEYS { HELD_SOFTMAX } else { SOFTMAX }
 }
 
 /// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
@@ -850,7 +844,7 @@ fn attend(
         let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
         let (q, out) = (rows_of(q, LANES, 2, at, rows)?, rows_of(out, LANES, t.mixed_bytes(), at, rows)?);
         let range = rows_of(l.ranges, 2, 4, at, rows)?;
-        if t.loops {
+        if !t.routed {
             for op in direct_dense::f32_rows(rows, LANES, n, BLayout::Nk, [q, keys, scores])? {
                 g.push(op, &[q, keys], &[scores]);
             }

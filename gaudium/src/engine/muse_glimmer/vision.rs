@@ -692,13 +692,12 @@ pub(super) mod card {
             whole: (0..V_LAYERS).map(whole_frame).collect(),
             eps: EPS,
             gelu_tanh: false,
-            slots: Tower::loop_slots(max_patches, (MERGE * MERGE) as u32),
+            slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32, false),
             merge: (MERGE * MERGE) as u32,
             adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
             adapter_tanh: false,
             activations: 2,
             routed: false,
-            loops: true,
         })
     }
 
@@ -790,21 +789,6 @@ pub(super) mod card {
         pub(in super::super) fn release(self, session: &mut DagSession) {
             self.vit.release(session);
         }
-
-        #[cfg(test)]
-        pub(super) fn vit(&self) -> &DirectVit {
-            &self.vit
-        }
-
-        #[cfg(test)]
-        pub(super) fn case<'a>(&'a self, img: &'a PreparedImage) -> crate::engine::direct_vit::card_tests::Case<'a> {
-            let run = Run { threads: host_vision_threads(), stop: &|| false };
-            crate::engine::direct_vit::card_tests::Case {
-                name: format!("{} patches", img.n_patches()),
-                patches: Box::new(move || self.patches(img, run)),
-                merge: Box::new(move |rows| merged(img, rows)),
-            }
-        }
     }
 }
 
@@ -878,42 +862,14 @@ mod tests {
         tokens.iter().map(resize).collect()
     }
 
-    /// Both forms of the encoder return the same bits, for images of every slot count. Needs
-    /// `GAUDIUM_VIT_MODEL`, `GAUDIUM_VIT_IMAGE`, `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    #[ignore = "needs the card"]
-    fn card_loops_match_the_tiles() {
-        use crate::engine::direct_vit::card_tests::{differing, on_card, path, tiled};
-        let (model, kernels) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
-        let images = card_images(&[150, 256, 375, 512, 750, 1024]);
-        let looped = card::tower(4096).unwrap();
-        let towers = [tiled(&looped, 4096), looped];
-        on_card(&model, &towers, |session, live| {
-            let mut load = |t: &crate::engine::direct_vit::Tower| {
-                let before = session.command_footprint();
-                let v = card::CardVision::load(session, &kernels, &model, t.clone()).unwrap();
-                eprintln!("{before:?} -> {:?}", session.command_footprint());
-                v
-            };
-            let [tiles, loops] = [load(&towers[0]), load(&towers[1])];
-            let cases: Vec<_> = images.iter().map(|img| loops.case(img)).collect();
-            let bad = differing(session, live, [("tiles", tiles.vit()), ("loops", loops.vit())], &cases);
-            drop(cases);
-            tiles.release(session);
-            loops.release(session);
-            assert!(bad.is_empty(), "{bad:?}");
-        });
-    }
-
-    /// Both forms of the on-card encoder against the host encoder, for a growing number of layers:
-    /// the first count that differs names the layer kind at fault. Needs what
-    /// [`card_loops_match_the_tiles`] needs.
+    /// The on-card encoder against the host encoder, for a growing number of layers: the first
+    /// count that differs names the layer kind at fault. Needs `GAUDIUM_VIT_MODEL`,
+    /// `GAUDIUM_VIT_IMAGE`, `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     #[ignore = "needs the card"]
     fn card_encoder_matches_the_host() {
-        use crate::engine::direct_vit::card_tests::{cosines, on_card, path, tiled};
+        use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
         let (model, kernels) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
         let images = card_images(&[600, 1024]);
         let run = [&images[0], &images[1], &images[0]];
@@ -921,31 +877,26 @@ mod tests {
         let towers = [1, V_LAYERS].map(|n| {
             let mut t = card::tower(4096).unwrap();
             t.whole.truncate(n);
-            [tiled(&t, 4096), t]
+            t
         });
         let all_layers = std::mem::take(&mut host.layers);
         let mut layers = all_layers.into_iter();
         let mut worst = Vec::new();
-        on_card(&model, &towers.concat(), |session, live| {
+        on_card(&model, &towers, |session, live| {
             live.set_phase("prefill", "encoding images");
-            for towers in towers {
-                let n = towers[0].whole.len();
-                let got = towers.map(|t| {
-                    let vit = card::CardVision::load(session, &kernels, &model, t).unwrap();
-                    let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
-                    vit.release(session);
-                    got
-                });
+            for t in &towers {
+                let n = t.whole.len();
+                let vit = card::CardVision::load(session, &kernels, &model, t.clone()).unwrap();
+                let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
+                vit.release(session);
                 while host.layers.len() < n {
                     host.layers.push(layers.next().unwrap());
                 }
                 let want = [run[0], run[1]].map(|i| host.encode(i, &|| false).unwrap());
-                for (form, got) in ["tiles", "loops"].iter().zip(&got) {
-                    for (i, got) in got.iter().enumerate() {
-                        let c = cosines(got, &want[i % 2], TEXT_HIDDEN);
-                        eprintln!("{n} layers, {form}, image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
-                        worst.push(c[0]);
-                    }
+                for (i, got) in got.iter().enumerate() {
+                    let c = cosines(got, &want[i % 2], TEXT_HIDDEN);
+                    eprintln!("{n} layers, image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
+                    worst.push(c[0]);
                 }
             }
         });
