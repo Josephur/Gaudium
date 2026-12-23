@@ -15,6 +15,9 @@
 //!   `n = norm_post(x2)`; the optional per-layer input block; `x'' = x' * layer_scalar`.
 //! - embed `bf16(embed[id] * bf16(sqrt(hid)))`; final norm; readout through the tied embedding;
 //!   soft cap; the lowest index on ties.
+//!
+//! The matrix engine's packed full-K walk needs K in `4096..=32768` and N a multiple of 512, so
+//! hidden widths outside that (3,840 for 12B) run zero-padded: see [`plan::pad_k`].
 
 pub(crate) mod kernels;
 pub(crate) mod plan;
