@@ -31,6 +31,8 @@ pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
 pub const MAX_CTX: u64 = 1_048_576;
 // The selection kernel ranks every four-token block of the context in one row.
 const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
+/// Residual rows a DFlash2 drafter reads of a finished target step.
+const TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
 /// MME tiles of one launched product: a single descriptor list.
 pub(in super::super) const LIST_TILES: u32 = 64;
 /// Independent lanes in the two-slot speculative replay layout.
@@ -551,6 +553,12 @@ impl RowsPlan {
         }
         grouped_workspace(&mut kept, rows)?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+        // The drafter reads its residual taps after the whole step.
+        for b in &mut kept {
+            if b.members.iter().any(|(name, _, _)| TAPS.contains(name)) {
+                b.last = DRAINED_SECTIONS - 1;
+            }
+        }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {

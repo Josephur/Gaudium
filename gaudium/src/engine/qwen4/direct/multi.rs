@@ -81,7 +81,11 @@ pub(super) fn widen(
             if !super::planner::indexer_fits(t.min(16), ctx) {
                 continue;
             }
-            let p = RowsPlan::build_replay_ctx(spec, t, ctx)?;
+            let p = if super::wide_prompt::is_wide_rows(t) {
+                RowsPlan::build_wide_prompt_ctx(spec, t, ctx)?
+            } else {
+                RowsPlan::build_replay_ctx(spec, t, ctx)?
+            };
             if p.layout != layout || packed::catalog(&p)? != banks {
                 return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
             }
