@@ -445,11 +445,12 @@ impl Engine {
         // The kernel texts live as long as the process: the staged handles borrow them.
         let texts: &'static TableTexts = Box::leak(Box::new(TableTexts::load(&kernels::DEFS, &o.kernels_dir).map_err(s)?));
         let total = model.plan.total()?;
-        let config = crate::engine::direct_owner::stock_config(total)?;
         let (report, _) = model.plan.mem_report()?;
         let owner = Owner::open(&o.model_dir, 1, &report, o.parent)?;
         owner.live.set_phase("loading", "opening Direct Inkling 2");
         let lease = &owner.lease;
+        // (reads the card's free memory, so only once this process owns the card)
+        let config = crate::engine::direct_owner::stock_config(total)?;
         let mut session = DagSession::open_stock_sram(config).map_err(|e| format!("open Direct SCAL: {e}"))?;
         let loaded = (|| -> Result<(TableKernels<'static>, ResidentBuffer)> {
             lease.verify().map_err(s)?;

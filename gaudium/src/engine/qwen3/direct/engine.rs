@@ -67,10 +67,11 @@ impl Proposals {
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
+        let kv8 = kv8(model.kv_dtype);
         match self {
             Self::DSpine { dc, .. } => {
                 let gs = super::graphs_at(model, dc, super::program_context(ctx));
-                let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx)?;
+                let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
             Self::Seed { .. } => {
@@ -78,7 +79,7 @@ impl Proposals {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
                 let gs = super::seed_graphs(model, super::program_context(ctx));
-                let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx)?;
+                let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
         }
@@ -178,11 +179,12 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         ));
     }
     if cfg.lanes != 1
-        || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
+        || !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
         || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
+        || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
@@ -191,9 +193,14 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, extended positions, steering or patches".into());
     }
     Ok(())
+}
+
+/// Whether the target's K/V caches hold FP8.
+fn kv8(kv: KvDtype) -> bool {
+    matches!(kv, KvDtype::KvFp8)
 }
 
 /// Whether the configuration selects the target-only DFusion seed verifier.
@@ -240,9 +247,10 @@ pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
     seed(cfg).map(|(width, _)| width)
 }
 
-// The qualified dense target at the requested weight precision.
+// The qualified dense target at the requested weight and K/V precision.
 fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
-    qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)
+    let model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
+    Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
 }
 
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
@@ -464,7 +472,7 @@ fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
 /// `--prefix-cache` ask, or the default one given up when it does not fit beside the context.
 /// The worker is told this and plans it as told.
 pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
-    let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+    let usable = || crate::engine::direct_hbm::limit().ok();
     let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
     let slots = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", cfg.prefix_slots, cfg.prefix_cache_asked, usable, |n| {
         largest_plan(&with(n), nic)

@@ -550,7 +550,7 @@ impl super::Options {
         let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
         let taps = taps.as_ref();
-        let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+        let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
         let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), cfg.prefix_cache_asked, usable, |n| {
             match &cfg.spec {
@@ -741,6 +741,7 @@ impl Reader {
     // TODO(rusty-bends-overhaul): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {
+        crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
         Ok(match self {
             Self::Compact => DagSession::open_compact_mme(config)?,
             Self::G2r1Parallel | Self::G2r1Reports => DagSession::open_compact_mme_reports(config)?,
