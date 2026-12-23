@@ -704,6 +704,11 @@ fn contract_as(guid: &str, rows: u64, commit: bool, block: bool) -> Option<Progr
     Some(p)
 }
 
+/// The commit build that this process binds to its 32- and 64-row prompt tiles.
+pub(super) fn commit_file() -> &'static str {
+    if super::wide_prompt::block_gdn() == Some(true) { GDN_F32BC_FILE } else { GDN_F32RC_FILE }
+}
+
 /// Whether `file` is a build of the recurrence that stores the state after the last real row.
 pub(super) fn is_commit_build(file: &str) -> bool {
     matches!(file, GDN_F32RC_FILE | GDN_F32BC_FILE)

@@ -305,25 +305,40 @@ were zero. The check uses a short input in a larger allocation.
 ### Block recurrence
 
 The 128-row and 256-row numbers above were taken with the row form of the
-DeltaNet recurrence. The default is now the block form, `gdn_f32b_gaudi2.o`,
-and `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` goes back to the row form for a load. The
-block form reads and writes the state once per four rows and spreads the 32 heads over
-64 half-head points. On the TPC simulator the busiest core needs 435,000
-cycles for 256 rows instead of 878,000, about 0.24 ms instead of 0.49 ms
-per layer at 1.8 GHz. `sim_check direct_gdn_block` compares the two forms,
-also for partly filled tiles.
+DeltaNet recurrence. A load whose 32- and 64-row steps commit their state
+(`GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`) now runs the block form in every prompt
+step of 32 rows and more, and `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` goes back to the
+row form. The block form reads and writes the state once per four rows and
+spreads the 32 heads over 64 half-head points. On the TPC simulator the
+busiest core needs 580,000 cycles for 256 rows instead of 878,000
+(`sim_check direct_gdn_block`, also for partly filled tiles).
 
-One card load of each form with 256-row prompt steps in the server (BF16
-weights, one lane):
+**Its FP32 sums run in another order.** Wide steps lose the bit-exact match
+with the single-row reference, and a greedy reply can differ from the row
+form's. A reply must still not depend on what the prefix cache holds. So the
+same prompt rows go to steps of 32 and more in every pass, in the same groups
+of four: behind an image the prompt always returns to a multiple of 64 rows
+first. A host test covers lengths, step widths, image positions and resume
+points, and `sim_check direct_gdn_block_replay` the replay of earlier rows.
 
-| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
-|---:|---:|---:|---:|
-| 8,050 | 1,951 | 2,075 | 6.4% |
-| 29,538 | 1,938 | 2,094 | 8.0% |
-| 117,382 | 1,937 | 2,077 | 7.2% |
+One card load, 2026-12-23: BF16 weights, head and KV, DFlash2, one lane of
+262,144 positions, greedy, with the shorter wide steps below. The comparison
+is the row form of the same steps, from two other loads.
 
-Its FP32 sums run in another order, so wide steps lose the bit-exact match
-with the single-row reference, and a greedy reply can differ.
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) |
+|---:|---:|---:|
+| 8,050 | 2,105 to 2,165 | 2,251 / 2,252 |
+| 29,538 | 2,163 to 2,179 | 2,308 / 2,307 / 2,308 |
+
+Eight prompts, four of them with an image, were each read five ways: twice
+cold, at K=0, and twice on from kept rows. Each prompt gave one reply. Two
+follow-up turns had the same log-probabilities resumed and cold. The HBM plan
+is the same as the row form's, 87.49 GiB, and the host process peaked at
+2.6 GiB.
+
+On a 24,776-token prompt with three planted codes and an unplanned fourth
+line about a "secret code", the block form listed the fourth and left out one
+planted code. The row form named all three. K=0 agrees with drafting in both.
 
 #### Acceptance rule for a change of this kind
 

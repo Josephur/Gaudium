@@ -1004,7 +1004,7 @@ impl<'a, 'b> Resident<'a, 'b> {
         if s.pairs.iter().any(|p| p.commits) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
-                replay::GDN_F32RC_FILE
+                replay::commit_file()
             );
         }
         if s.pairs.iter().any(|p| p.commits && p.plan.rows == 64) {
