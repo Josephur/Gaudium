@@ -119,6 +119,12 @@ impl Prog {
         self.second = Some(self.ops.len());
     }
 
+    /// The bytes the last operation writes.
+    #[cfg(test)]
+    pub(crate) fn last_writes(&self) -> &[std::ops::Range<u64>] {
+        self.bytes.last().map_or(&[], |b| &b.writes)
+    }
+
     /// The operations as text: each product, a kernel's place, and the bytes each touches.
     #[cfg(test)]
     pub(crate) fn text(&self) -> String {

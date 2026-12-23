@@ -10,6 +10,7 @@ use super::program::{groups, units, Emit, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
 use crate::engine::qwen4::direct::device::Lease;
+use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::PreparedDag;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::ple_scales;
@@ -246,10 +247,18 @@ fn compare(card: &[Vec<f32>], want: &[Vec<f32>]) -> (f64, f64) {
     ((num / den.max(1e-30)).sqrt(), max)
 }
 
-/// Rows `0..n` of `x[0]`, the hidden channels only.
-fn rows_of_x(res: &mut Resident, n: usize) -> Reply<Vec<Vec<f32>>> {
+/// The residual stream behind `layer` in the check's program of a tile, or of a step: a step's layers
+/// each leave theirs in a buffer of their own.
+// TODO(rusty-bends-overhaul): it is what the last operation of that program (or of the tail behind
+// the tile's) writes.
+fn stream_behind(l: &Layout, layer: usize, step: bool) -> Span {
+    if step { l.step[layer].x[1] } else { l.tile[0].x[1] }
+}
+
+/// Rows `0..n` of a pass's residual stream `x`, the hidden channels only.
+fn rows_of(res: &mut Resident, x: Span, n: usize) -> Reply<Vec<Vec<f32>>> {
     let (hp, hid) = (res.layout.hp as usize, res.layout.d.hid as usize);
-    let raw = res.read(res.layout.tile[0].flow.x[0], (n * hp * 2) as u64).map_err(|e| e.to_string())?;
+    let raw = res.read(x, (n * hp * 2) as u64).map_err(|e| e.to_string())?;
     Ok(raw.chunks(hp * 2).map(|row| bf16s(&row[..hid * 2])).collect())
 }
 
@@ -457,13 +466,13 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
             }
             res.inputs(&ids[..rows], 0).map_err(|e| e.to_string())?;
             res.run_probe(&tile_seq, lease).map_err(|e| format!("tile of layer {layer}: {e}"))?;
-            let tile = rows_of_x(res, rows)?;
+            let tile = rows_of(res, stream_behind(&res.layout, layer, false), rows)?;
             let mut steps = Vec::new();
             for i in 0..STEPS {
                 let pos = rows + i;
                 res.inputs(&ids[pos..=pos], pos as u32).map_err(|e| e.to_string())?;
                 res.run_probe(&step_seq, lease).map_err(|e| format!("step {i} of layer {layer}: {e}"))?;
-                steps.extend(rows_of_x(res, 1)?);
+                steps.extend(rows_of(res, stream_behind(&res.layout, layer, true), 1)?);
             }
             out.push((layer, tile, steps));
         }
@@ -568,6 +577,31 @@ mod tests {
         let mut y = before.clone();
         rope(&mut y, 0, 4, 10_000.0);
         assert_eq!(y, before);
+    }
+
+    /// The check reads a layer's rows where the last operation of its program leaves them.
+    #[test]
+    fn the_check_reads_what_its_programs_write() {
+        use crate::engine::gemma4::tests::{b12, e2b, e4b};
+        for spec in [e2b(), e4b(), b12()] {
+            let d = super::super::plan::dims(&spec).unwrap();
+            let l = Layout::plan(&d, 8192, &super::super::plan::Extra::default()).unwrap();
+            let k = super::super::kernels::Kernels::dry();
+            let e = Emit::new(&k, &l);
+            let layers = checked(&d).unwrap();
+            for (i, (what, build)) in probes(&layers).into_iter().enumerate() {
+                let (layer, step) = (layers[i / 2], i % 2 == 1);
+                let mut p = Prog::default();
+                build(&e, &mut p, Bind::Host(&[])).unwrap();
+                if !step && d.is_global(layer) && layer < prompt_layers(&d) {
+                    // the load's own program ends this layer
+                    let a = &l.tile[0];
+                    e.post(&mut p, Bind::Host(&[]), layer, a, a.h, TILE).unwrap();
+                }
+                let x = stream_behind(&l, layer, step).address();
+                assert!(p.last_writes().iter().any(|w| w.start == x), "{what} of {} layers", d.n_layers);
+            }
+        }
     }
 
     #[test]
