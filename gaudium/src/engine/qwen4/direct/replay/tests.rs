@@ -73,7 +73,7 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
     let mut cases = BTreeMap::new();
     let mut count = 0;
     for node in graph.node_io_views() {
-        let Some(p) = contract_ctx(node.guid, plan.rows, plan.max_ctx) else {
+        let Some(p) = contract_ctx(node.guid, plan.rows, plan.max_ctx, false) else {
             assert!(!sequence(node.guid), "missing {}", node.guid);
             continue;
         };
@@ -230,7 +230,7 @@ fn the_score_grid_covers_each_chunk_and_row_once() {
         let pinned = contract("gaudium_qsa_score", rows.into()).unwrap();
         assert_eq!(score_space(1, rows), pinned.space);
         for chunks in 1..=MAX_CHUNKS {
-            let p = contract_ctx("gaudium_qsa_score", rows.into(), u64::from(chunks) * 4096);
+            let p = contract_ctx("gaudium_qsa_score", rows.into(), u64::from(chunks) * 4096, false);
             let space = p.unwrap().space;
             assert_eq!(space, score_space(chunks, rows));
             let mut seen = points(&space);
@@ -244,12 +244,12 @@ fn the_score_grid_covers_each_chunk_and_row_once() {
     assert!(RowsPlan::build_ctx(&spec_35b(), 16, 8192).is_err());
     for guid in ["gaudium_qsa_score", "gaudium_attn_prep", "gaudium_gdn_f32r"] {
         for ctx in [0, 1, 4095, 4097, 6144, 257 * 4096, u64::MAX] {
-            assert!(contract_ctx(guid, 8, ctx).is_none());
+            assert!(contract_ctx(guid, 8, ctx, false).is_none());
         }
-        assert!(contract_ctx(guid, 3, 8192).is_none());
-        assert!(contract_ctx(guid, 15, 8192).is_none());
-        assert!(contract_ctx(guid, 16, 8192).is_some());
-        assert!(contract_ctx(guid, 17, 8192).is_none());
+        assert!(contract_ctx(guid, 3, 8192, false).is_none());
+        assert!(contract_ctx(guid, 15, 8192, false).is_none());
+        assert!(contract_ctx(guid, 16, 8192, false).is_some());
+        assert!(contract_ctx(guid, 17, 8192, false).is_none());
     }
 }
 

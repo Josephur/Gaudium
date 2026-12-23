@@ -41,6 +41,8 @@ pub(super) struct Pair<'a> {
     pub(super) storage: ResidentBuffer,
     pub(super) published: Vec<u32>,
     pub(super) widths: rows::Rows,
+    /// The bound recurrence commits the state after the last real row (`Sequence::commits`).
+    pub(super) commits: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Buffers {
@@ -143,7 +145,7 @@ impl<'a> Pair<'a> {
                     prefill_commit,
                 };
                 let seq = b.lower(storage.span())?;
-                let curr = (seq.stock, seq.published.clone());
+                let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
                 }
@@ -220,10 +222,10 @@ impl<'a> Pair<'a> {
                     s.verify_program(dag)?;
                 }
             }
-            let (_, published) = counts.ok_or("no resident programs")?;
-            Ok((published, bind()?))
+            let (_, published, commits) = counts.ok_or("no resident programs")?;
+            Ok((published, commits, bind()?))
         })();
-        let (published, bindings) = match prepared {
+        let (published, commits, bindings) = match prepared {
             Ok(value) => value,
             Err(e) => {
                 let cleanup = super::cleanup::release_all(
@@ -241,6 +243,7 @@ impl<'a> Pair<'a> {
             storage,
             published,
             widths: width,
+            commits,
         })
     }
     /// Returns every program of the pair to the session (its route storage stays allocated).
@@ -270,7 +273,6 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
-    prefill_commit: bool,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -379,7 +381,7 @@ impl Session<'_, '_> {
         {
             return Err("invalid state cursor or token".into());
         }
-        let commit_capable = self.prefill_commit && replay::prefill_commit_width(t as u64);
+        let commit_capable = pair.commits;
         let effective_commit = match commit_rows {
             Some(n) => {
                 if n == 0 || n > t {
@@ -446,7 +448,7 @@ impl Session<'_, '_> {
         }
         let trimmed = group::t64_route_trim(
             t as u64,
-            self.prefill_commit,
+            pair.commits,
             pair.plan.batched,
             pair.plan.prompt_only,
         );
@@ -650,8 +652,6 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
-            // Set once the prompt widths are in.
-            prefill_commit: false,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -661,20 +661,6 @@ impl Setup {
                 reset::Reset::new(&mut session, [], [])
                     .map_err(|e| format!("Direct target reset setup: {e}"))?,
             ),
-        };
-        let kept = match self.kept {
-            [0, _] => kept::Kept::off(),
-            [slots, bytes] => {
-                let draft = match &draft {
-                    Proposer::Flash(device) => device.kept().to_vec(),
-                    Proposer::Seed(_) => Vec::new(),
-                };
-                let live = kept::live(session.buf.model.span(), session.buf.ids.span(), &self.plans[0].layout, &draft)?;
-                if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
-                    return Err("a Direct prefix slot differs from its plan".into());
-                }
-                kept::Kept::prepare(&mut session, slots, &live)?
-            }
         };
         session.verify()?;
         packed::upload(
@@ -701,7 +687,8 @@ impl Setup {
             vision,
             session,
             draft,
-            kept,
+            // (they take the command pages the prompt widths leave: `Resident::keep_positions`)
+            kept: kept::Kept::off(),
             spec,
         };
         Ok(model)
@@ -883,7 +870,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// grow with it keeps the widest tiles that fit instead of failing. The GDN prefill commit
     /// runs only with the 64-row width loaded. Returns the widths it loaded.
     // TODO(rusty-bends-overhaul): a prompt width is loaded only if its whole pair prepared; a
-    // failed pair leaves no program behind, and prefill_commit implies the 64-row pair loaded.
+    // failed pair leaves no program behind, and a pair commits only if its own kernels do.
     pub(in crate::engine::qwen4::direct) fn add_prompt_widths(&mut self, setup: &'b Setup) -> Result<Vec<u64>> {
         let vision = self.vision.is_some();
         let s = &mut self.session;
@@ -934,13 +921,11 @@ impl<'a, 'b> Resident<'a, 'b> {
                 commit = false;
             }
         }
-        s.prefill_commit = commit && loaded.contains(&64);
-        self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(
             "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
             s.s.free_command_pages()
         );
-        if s.prefill_commit {
+        if s.pairs.iter().any(|p| p.commits) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
                 replay::GDN_F32RC_FILE
@@ -951,7 +936,29 @@ impl<'a, 'b> Resident<'a, 'b> {
                 group::COMB_PAD
             );
         }
+        self.keep_positions(setup, loaded.iter().copied().max().unwrap_or(8))?;
         Ok(loaded)
+    }
+
+    /// Prepares the kept prompt positions, on multiples of `tile` rows, the widest prompt block of
+    /// the load. Last: a prompt width speeds up every request, so where the command space is short
+    /// it is a position that is left out.
+    fn keep_positions(&mut self, setup: &Setup, tile: u64) -> Result<()> {
+        let [slots, bytes] = setup.kept;
+        if slots == 0 {
+            return Ok(());
+        }
+        let draft = match &self.draft {
+            Proposer::Flash(device) => device.kept().to_vec(),
+            Proposer::Seed(_) => Vec::new(),
+        };
+        let s = &mut self.session;
+        let live = kept::live(s.buf.model.span(), s.buf.ids.span(), &setup.plans[0].layout, &draft)?;
+        if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
+            return Err("a Direct prefix slot differs from its plan".into());
+        }
+        self.kept = kept::Kept::prepare(s, slots, &live, tile)?;
+        Ok(())
     }
 }
 
@@ -983,7 +990,7 @@ impl Resident<'_, '_> {
         let rows = kept::rows(model, &plan.layout, plan.max_ctx)?;
         let mut key = Disk::identity("Qwen4 Direct 1", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
         key.extend([
-            ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, s.prefill_commit && replay::prefill_commit_width(p.plan.rows))))),
+            ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits)))),
             // (another weight format has other bytes)
             ("weights", format!("BF16, {} bytes", plan.layout.weights)),
             ("layout", Disk::layout(&live, &rows)?),
