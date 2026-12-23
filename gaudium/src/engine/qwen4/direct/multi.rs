@@ -3395,6 +3395,8 @@ mod tests {
 }
 
 pub mod batch;
+#[cfg(test)]
+mod audit;
 mod cleanup;
 mod drafter;
 mod pairs;

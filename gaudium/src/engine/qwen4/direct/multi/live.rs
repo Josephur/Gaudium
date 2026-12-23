@@ -505,6 +505,9 @@ impl Session<'_, '_> {
         };
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
+        // TODO(rusty-bends-overhaul): the embedding rows are the one part of its scratch a step reads
+        // before it writes it, and a step of another width writes over them (`super::audit`): no
+        // step of another width runs between this upload and the step.
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
         if !wide {
             self.buf.put(self.s, span("ids")?, &ids(input))?;
