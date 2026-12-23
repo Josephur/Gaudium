@@ -21,7 +21,7 @@ pub(super) const CALIBRATE: &str = "Gemma 4 Direct: `gaudium --fp8-calibrate --m
 
 /// What a load with FP8 matrices says about their measured quality (`docs/quality.md`).
 pub(super) fn quality_note(fp8: bool) -> Option<&'static str> {
-    fp8.then_some("FP8 weights: on Gemma 4 12B, perplexity is 9.9 % above BF16's on plain text and 0.7 % above it on replies in the chat template. BF16 is the default")
+    fp8.then_some("FP8 weights: on Gemma 4 12B, perplexity is 9.9 % above BF16's on plain text and 0.5 % above it on replies in the chat template. BF16 is the default")
 }
 
 /// The cast exponents of layer `l` (attention input and output, MLP input and output). A prompt's

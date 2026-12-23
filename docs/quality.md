@@ -44,6 +44,13 @@ and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct
 against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
 there.
 
+Gemma 4 12B with FP8 matrices on its Direct engine misses the bar on this suite's plain texts: its
+perplexity ratio there is 1.099, against at most 1.03. A second test, texts framed as replies in the
+chat template, was chosen after that result, because a chat model is used in that form and the plain
+texts are far from it. There the ratio is 1.005
+([measurements](measurements/gemma4-direct-fp8/README.md)). BF16 stays the default. The tool still
+reports the plain-text miss as a failure.
+
 Gemma 4 on its Direct-SCAL engine: pass `--config tools/quality/variants.gemma4-direct.json` and a
 wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` variant needs the
 activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-act` names it). The
