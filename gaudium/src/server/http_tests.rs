@@ -3218,7 +3218,7 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
     state.cfg.per_model = vec![(id.clone(), opts)];
     let route = |name| {
         let worker = direct::Route::Qwen4 {
-            dflash: true,
+            verifier: true,
             h6: "unused".into(),
             profile: Some("unused".into()),
             bytes: 1,

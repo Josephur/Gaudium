@@ -483,7 +483,7 @@ fn print_usage() {
          \x20                       for its user only) copies that part from disk and reads only\n\
          \x20                       the rest, in any later process. One lane of Direct Qwen3.8\n\
          \x20                       with a context above 4,096, of Direct Muse Glimmer, or of\n\
-         \x20                       Direct Qwen4 with a drafter or DFusion. A file is taken only\n\
+         \x20                       Direct Qwen4. A file is taken only\n\
          \x20                       by a load of the same build, checkpoint, drafter, kernels,\n\
          \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
          \x20                       when every checksum holds; otherwise the log says why and the\n\
@@ -586,9 +586,10 @@ fn print_usage() {
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it).\n\
          \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
-         \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
-         \x20                       recurrent state with its replay copies and the drafter's\n\
-         \x20                       context; the attention rows stay in place). On Qwen4,\n\
+         \x20                       a time, 881 MiB each on the block verifier, or 913 MiB with\n\
+         \x20                       DFlash2, at 4,096 positions (the recurrent state with its\n\
+         \x20                       replay copies and the drafter's context; the attention rows\n\
+         \x20                       stay in place). On Qwen4,\n\
          \x20                       Qwen3.8 and Muse Glimmer Direct the context comes first: the\n\
          \x20                       count, given or default, shrinks to what fits beside the\n\
          \x20                       context, down to 0 (logged with the numbers)\n\
@@ -1317,7 +1318,7 @@ fn print_usage() {
          \x20                       prompt tile with its own first score product. Default on:\n\
          \x20                       the previous program of the tile computes it while its last\n\
          \x20                       softmax runs (token-identical).\n\
-         \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
+         \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for one-lane Qwen4 Direct only.\n\
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. Long prompts then read in tiles of\n\
@@ -1325,8 +1326,9 @@ fn print_usage() {
          \x20                       pages are left, a second program reads the first quarter\n\
          \x20                       of the context without scoring the rest of it: same\n\
          \x20                       output, sooner. The default is 0.\n\
-         \x20                       On a routed server it applies to the one-lane aliases\n\
-         \x20                       with a drafter, at any context, and changes no other alias.\n\
+         \x20                       On a routed server it applies to the one-lane block\n\
+         \x20                       verifiers, with or without a drafter, at any context, and\n\
+         \x20                       changes no other alias.\n\
          \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct\n\
          \x20                       prompt steps of 32 rows and more one row at a time.\n\
          \x20                       1 = four rows at a time, which is faster and rounds\n\
@@ -1403,42 +1405,49 @@ fn print_usage() {
          \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
          \x20                       carries another MME image.\n\
          \x20 --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.\n\
-         \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.\n\
-         \x20                       Plain --generate uses text at context 4096 by default.\n\
-         \x20                       One-lane DFlash2 and DFusion runs take images (encoded on the\n\
-         \x20                       card, or on the host with --model-vision id=host) and\n\
-         \x20                       multiples of 4096 through 1048576, subject to HBM.\n\
+         \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B on Linux x86-64.\n\
+         \x20                       One lane takes text and images (encoded on the card, or on\n\
+         \x20                       the host with --model-vision id=host) at any multiple of\n\
+         \x20                       4096 through 1048576, subject to HBM, with DFlash2, a\n\
+         \x20                       DFusion seed or no drafter (K=0). These loads run the block\n\
+         \x20                       verifier. BF16 text at 4096 without a drafter runs an engine\n\
+         \x20                       that reads one row a step, whose K=0 step is faster. The load\n\
+         \x20                       log names the engine and its memory plan.\n\
          \x20                       With --dfusion-file, omit --draft-model to learn a seed.\n\
-         \x20                       The verifier uses --q4-direct-g2r1 reports and\n\
-         \x20                       --q4-direct-plan token (both default with DFusion).\n\
+         \x20                       It runs with --q4-direct-g2r1 reports and\n\
+         \x20                       --q4-direct-plan token, which are the defaults.\n\
          \x20                       Use --spec dflash2 --draft-model DIR to run the external\n\
          \x20                       drafter. It adapts K=1, 3 or 7. Pin one with --draft-k\n\
          \x20                       under --generate. Check token IDs with --compare-k0.\n\
          \x20                       Greedy uses the card argmax. Positive temperatures use\n\
          \x20                       the host sampler with --seed, --top-k, --top-p and --min-p.\n\
          \x20                       Requires a card grant, verified H6 and staged MME images.\n\
-         \x20                       Standalone block verification excludes prefix caching,\n\
-         \x20                       NIC taps, captures and --profile-steps.\n\
-         \x20                       Plain Direct prefix reuse is off by default. With\n\
-         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot\n\
-         \x20                       (913 MiB with a served DFlash2 alias at 4096).\n\
+         \x20                       Another plan or reader, --q4-save-readout,\n\
+         \x20                       --q4-save-prefill, --q4-resume-prefill, --profile-steps and\n\
+         \x20                       --q4-direct-nic under --generate are diagnostics. They run\n\
+         \x20                       the one-row engine: BF16 text at context 4096, no drafter.\n\
+         \x20                       --generate without a drafter keeps no prompt positions\n\
+         \x20                       unless --prefix-cache 1..16 is given (219 MiB each one row\n\
+         \x20                       at a time, 881 MiB each on the block verifier).\n\
          \x20                       Use cache_prompt=false for a fresh prefill. Run archive\n\
          \x20                       and readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\
          \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
-         \x20                       guarded reports. The original Compact image is the default.\n\
-         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
-         \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
+         \x20                       guarded reports. The default is reports with the token\n\
+         \x20                       plan. With another plan or a diagnostic option it is the\n\
+         \x20                       original Compact image.\n\
+         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane\n\
+         \x20                       also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
          \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
          \x20                       BF16's (experts only: 0.7 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\
          \x20                       external drafter the seed uses K=7 by default.\n\
-         \x20                       Constraints and logprobs use K=0. The block verifier\n\
-         \x20                       does not cache prompt prefixes.\n\
+         \x20                       Without either every request runs at K=0.\n\
+         \x20                       Logprobs use K=0.\n\
          \x20                       --q4-direct-worker is an internal socket entry point.\n\
          \x20                       --mg-direct-worker is an internal socket entry point.\n\
          \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
@@ -1450,7 +1459,8 @@ fn print_usage() {
          \x20                       reads asynchronously. No --nic-firmware or --no-comm-layer\n\
          \x20                       on a standalone Direct owner.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
-         \x20                       (default), fused, tpc-trains, independent or token. The\n\
+         \x20                       (the default of the diagnostic options), fused, tpc-trains,\n\
+         \x20                       independent or token (the default otherwise). The\n\
          \x20                       shared prediction head uses the grouped schedule, except\n\
          \x20                       that token runs both bodies and the head as one program\n\
          \x20                       per predicted token. It needs --q4-direct-g2r1 reports.\n\
@@ -2445,6 +2455,17 @@ fn check_direct_options(
     let direct = flags.contains(&"--q4-direct");
     let fusion = direct && flags.contains(&"--dfusion-file");
     let verify = direct && (fusion || flags.contains(&"--spec"));
+    // Without a drafter these keep the engine that reads one row a step (`Options::diagnostic`).
+    let diagnostic = flags.iter().find(|f| {
+        direct && !verify && matches!(**f, "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
+            | "--q4-save-readout" | "--profile-steps")
+    });
+    let images = ["--image", "--image-raw", "--vision-max-patches"];
+    let fp8 = matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8);
+    if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
+        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
+    }
+    let blocks = direct && diagnostic.is_none();
     if verify {
         if !fusion && !flags.contains(&"--draft-model") {
             return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
@@ -2478,9 +2499,9 @@ fn check_direct_options(
             "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
-            | "--vision-max-patches" if verify => {}
+            | "--vision-max-patches" if blocks => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--fp8-act" | "--fp8-cache" if verify => {}
+            "--fp8-act" | "--fp8-cache" if blocks => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -2521,11 +2542,11 @@ fn check_direct_options(
         || temperature < 0.0
         || (!direct && !resume && !steps && temperature != 0.0)
         || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
-            || (verify && matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8)))
-        || (ctx != KV_CHUNK && !(verify && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
+            || (blocks && fp8))
+        || (ctx != KV_CHUNK && !(blocks && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16 (FP8 with block verification), context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576 (4096 for a Wave comparison), a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())
@@ -3252,9 +3273,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if gaudium::engine::qwen4::direct::prefill_commit_env()?
-        && (direct_h6.is_none() || draft_model.is_none())
+        && direct_h6.is_none()
     {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires Qwen4 Direct DFlash2".into());
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
     }
     // Check the parsed selector too. A prompt or system message can itself
     // be spelled like a flag, so the pre-staging scan is insufficient here.
@@ -3344,9 +3365,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let direct_options = gaudium::engine::qwen4::direct::Options::parse(
+    let direct_options = gaudium::engine::qwen4::direct::Options::choose(
         direct_g2r1.as_deref(),
         direct_plan.as_deref(),
+        save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
+            || !profile_windows.is_empty() || direct_nic.is_some(),
     )?;
 
     // the model's text resources: a checkpoint directory or a GGUF file
@@ -6067,13 +6090,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             }
         }
     }
-    // Standalone Direct serving is K=0. A routed server checks each
-    // selected Qwen4 alias itself. The switch needs a Direct Qwen4 alias to act on.
+    // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if gaudium::engine::qwen4::direct::prefill_commit_env()?
-        && (direct_h6.is_none() || direct_models.is_empty())
+        && direct_h6.is_none()
     {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires routed Qwen4 Direct DFlash2".into());
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
     }
     if direct_h6.is_none() && (!direct_models.is_empty() || direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require --q4-direct".into());
@@ -6299,8 +6321,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         (None, None) => {}
     }
     // The standalone DFusion spelling selects the same isolated owner and
-    // request protocol as an explicitly routed alias, even without NIC taps.
-    if cfg.dfusion.is_some() && cfg.models.len() == 1
+    // request protocol as an explicitly routed alias, even without NIC taps. So does standalone
+    // Qwen4, except with a schedule or reader of the diagnostic one-row engine.
+    let q4_alias = direct_h6.is_some() && !step_prefill && !build_cache && matches!(
+        (direct_reader.as_deref(), direct_plan.as_deref()), (None, None) | (Some("reports"), Some("token")));
+    if (cfg.dfusion.is_some() || q4_alias) && cfg.models.len() == 1
         && q3_models.is_empty() && direct_models.is_empty() && mg_models.is_empty()
     {
         let id = &cfg.models[0].id;
@@ -6309,7 +6334,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             (false, true, false) => direct_models.push(id.clone()),
             (false, false, true) => mg_models.push(id.clone()),
             (false, false, false) => {}
-            _ => return Err("select one Direct backend per DFusion model".into()),
+            _ => return Err("select one Direct backend per model".into()),
         }
     }
     if mg_h6.is_some() && mg_models.is_empty() {
@@ -7260,14 +7285,14 @@ mod tests {
         let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
         assert!(check(&verify, 0., Bf16, 4096).is_ok());
         assert!(check(&verify, 0.25, Bf16, 4096).is_ok());
-        // Converted FP8 runs only on the block verifier.
+        // Converted FP8 runs on the block verifier, with or without a drafter.
         let mut fp8 = verify.to_vec();
         fp8.extend(["--fp8-act", "--fp8-cache"]);
         for p in [Fp8, WeightPrecision::HybridMoeFp8] {
             assert!(check(&fp8, 0., p, 8192).is_ok());
-            assert!(check(&[direct], 0., p, 4096).is_err());
+            assert!(check(&[direct, "--fp8-act", "--fp8-cache"], 0., p, 1048576).is_ok());
+            assert!(check(&[direct, "--profile-steps"], 0., p, 4096).unwrap_err().starts_with("--profile-steps"));
         }
-        assert!(check(&[direct, "--fp8-act"], 0., Bf16, 4096).is_err());
         for flag in ["--sampling", "--top-p", "--top-k", "--min-p"] {
             let mut sampled = verify.to_vec();
             sampled.push(flag);
@@ -7298,6 +7323,23 @@ mod tests {
         }
         for ctx in [0, 4097, 1_052_672, u64::MAX] {
             assert!(check(&[direct, "--dfusion-file"], 0., Bf16, ctx).is_err());
+            assert!(check(&[direct], 0., Bf16, ctx).is_err());
+        }
+        // no drafter: any context, images, kept prompts, forced tokens
+        for ctx in [4096, 8192, 262144, 1048576] {
+            for extra in [&[][..], &["--image", "--vision-host"], &["--vision-max-patches"], &["--prefix-cache"],
+                &["--force-tokens-file"], &["--sample-check"], &["--q4-direct-g2r1", "--q4-direct-plan"]]
+            {
+                let mut flags = vec![direct];
+                flags.extend_from_slice(extra);
+                assert!(check(&flags, 0.7, Bf16, ctx).is_ok(), "{extra:?} {ctx}");
+            }
+        }
+        // a diagnostic option keeps the one-row engine, and a refusal names it
+        for name in ["--q4-direct-nic", save, resume, "--q4-save-readout", "--profile-steps"] {
+            assert!(check(&[direct, name], 0., Bf16, 4096).is_ok(), "{name}");
+            assert!(check(&[direct, name], 0., Bf16, 8192).unwrap_err().starts_with(name));
+            assert!(check(&[direct, name, "--image"], 0., Bf16, 4096).unwrap_err().starts_with(name));
         }
         let steps = "--q4-step-prefill";
         assert!(check(&[steps, save, "--seed"], 0., Bf16, 4096).is_ok());

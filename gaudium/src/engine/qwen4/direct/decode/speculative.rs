@@ -1,10 +1,20 @@
-//! Optional DFlash2 or host seed owner for the BF16 Reports token schedule.
+//! The block verifier of the BF16 Reports token schedule: with DFlash2, with a host seed, or on
+//! its own at K=0.
 use super::super::multi::live::{Setup, Taps};
 use super::*;
 use crate::{core::budget::SequenceBudget, engine::qwen3::spec::SpecMethod};
 
+#[derive(Debug)]
+enum Source {
+    DFlash2(PathBuf),
+    Seed,
+    /// No drafter: every request runs at K=0.
+    Alone,
+}
+
+#[derive(Debug)]
 pub(super) struct Config {
-    root: Option<PathBuf>,
+    source: Source,
     max_ctx: u64,
     pinned: Option<usize>,
     /// Prompt positions kept for reuse (`--prefix-cache`).
@@ -12,12 +22,24 @@ pub(super) struct Config {
 }
 
 impl Config {
-    pub(super) fn info(&self) -> crate::engine::qwen3::spec::readout::SpecInfo {
-        crate::engine::qwen3::spec::readout::SpecInfo {
-            method: if self.root.is_some() { "dflash2" } else { "dfusion" },
+    /// `None` for a verifier without a drafter: the engine offers no speculation.
+    pub(super) fn info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        let method = match self.source {
+            Source::DFlash2(_) => "dflash2",
+            Source::Seed => "dfusion",
+            Source::Alone => return None,
+        };
+        Some(crate::engine::qwen3::spec::readout::SpecInfo {
+            method,
             draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
             samples: true, tree: None,
-            drafter_matrix: self.root.as_ref().map(|_| crate::synapse::ffi::SynDataType::Bf16),
+            drafter_matrix: self.root().map(|_| crate::synapse::ffi::SynDataType::Bf16),
+        })
+    }
+    fn root(&self) -> Option<&Path> {
+        match &self.source {
+            Source::DFlash2(root) => Some(root),
+            Source::Seed | Source::Alone => None,
         }
     }
     pub(super) fn max_k(&self) -> usize {
@@ -33,49 +55,49 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
     }
 }
 
-pub(super) fn validate(
-    cfg: &EngineConfig,
-    options: super::super::Options,
-    restricted: bool,
-) -> Reply<Option<Config>> {
-    let Some(s) = &cfg.spec else { return Ok(None) };
-    let (root, pinned) = match &s.method {
-        SpecMethod::DFlash2 { draft_model } => (Some(draft_model.clone()), pinned_width(&s.draft_k)?),
-        SpecMethod::DFusion => (None, Some(pinned_width(&s.draft_k)?.unwrap_or(7))),
-        _ => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
+/// The block verifier a load of `cfg` runs, or `None` for the one-row engine when `one_row`
+/// (`Options::one_row`) gives a reason for it. That one takes text at 4,096 positions only.
+pub(super) fn validate(cfg: &EngineConfig, one_row: Option<&str>) -> Reply<Option<Config>> {
+    let (source, pinned) = match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
+        None => (Source::Alone, Some(0)),
+        Some((SpecMethod::DFlash2 { draft_model }, k)) => (Source::DFlash2(draft_model.clone()), pinned_width(k)?),
+        Some((SpecMethod::DFusion, k)) => (Source::Seed, Some(pinned_width(k)?.unwrap_or(7))),
+        Some(_) => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
-    if restricted
-        || cfg.q4_save_prefill.is_some()
-        || !cfg.step.profile.is_empty()
-        || options.reader != Reader::G2r1Reports
-        || options.schedule != Schedule::Token
-    {
-        return Err("Direct block verification needs --q4-direct-plan token and --q4-direct-g2r1 reports without captures or profiling. Use a routed alias for NIC taps".into());
+    match (one_row, &source) {
+        (None, _) => {}
+        (Some(_), Source::Alone) if cfg.max_ctx == KV_CHUNK && cfg.vision_max_patches == 0 => return Ok(None),
+        (Some(name), Source::Alone) => {
+            return Err(format!("{name} runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave it out for a longer context or images"))
+        }
+        (Some(name), _) => {
+            return Err(format!("{name} needs a run without a drafter or DFusion seed. A served alias with one takes NIC taps"))
+        }
     }
     Ok(Some(Config {
-        root,
+        source,
         max_ctx: cfg.max_ctx,
         pinned,
         slots: prefix_slots(cfg),
     }))
 }
 
-/// The drafter, the memory plan and the bytes of one kept prompt position of a block verifier.
-pub(in crate::engine::qwen4::direct) fn dflash_plan(
+/// The drafter (if any), the memory plan and the bytes of one kept prompt position of a block verifier.
+pub(in crate::engine::qwen4::direct) fn verifier_plan(
     options: super::super::Options,
     cfg: &EngineConfig,
     spec: &ModelSpec,
     taps: Option<&DirectPlan>,
 ) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
-    let plan = validate(cfg, options, false)?.ok_or("missing DFlash2 model")?;
-    if plan.root.is_some() && plan.pinned.is_some() {
+    let plan = validate(cfg, options.one_row(cfg, options.diagnostic(cfg, false, false, false)))?.ok_or("a load at one row a step has no block verifier")?;
+    if plan.root().is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots).map_err(|e| e.to_string())?;
+        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots).map_err(|e| e.to_string())?;
     let kept = setup.kept_bytes();
-    Ok((plan.root, setup.report, kept))
+    Ok((plan.root().map(Path::to_owned), setup.report, kept))
 }
 
 #[cfg(test)]
@@ -90,16 +112,15 @@ pub(super) fn admit_for(
     remote: bool,
     max_ctx: u64,
 ) -> Reply<(usize, SequenceBudget)> {
-    if (remote && p.temperature != 0.0)
-        // (a worker's parent owns the picks; a local request with penalties, logit_bias or a
-        // grammar runs at K=0 with the host's pick below)
-        || (remote && (p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
-        || p.sample_check
+    // (a worker's parent owns the picks and what is read off a row; a local request picks and
+    // reads its rows itself: `Readout`)
+    let reads = p.force_tokens.is_some() || p.logprobs.is_some() || p.sample_check;
+    if (remote && (p.temperature != 0.0 || p.host_picked() || reads))
         || (!remote && p.insight.is_some())
         || p.ghost.is_some()
         || p.steer.is_some()
     {
-        return Err("Direct block verification needs a request without steering or diagnostics, and a worker one whose picks its parent makes".into());
+        return Err("Direct block verification needs a request without steering or ghost drafts, and NIC readouts on a served alias".into());
     }
     let mut base = p.clone();
     base.force_draft_k = None;
@@ -122,8 +143,8 @@ pub(super) fn admit_for(
         return Ok((pin as usize, budget));
     }
     // TODO(rusty-bends-overhaul): a host-picked local request keeps the drafter; its reader picks each verified row in order.
-    // (a reference stream is scored one row at a time)
-    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() {
+    // (a reference stream and the argmax check read one row a step)
+    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() || p.sample_check {
         0
     } else {
         if p.spec_k.is_some_and(|x| x != k as u64) || p.force_draft_k.is_some_and(|x| x != k as u64)
@@ -143,7 +164,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots)?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots)?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -187,6 +208,9 @@ pub(super) fn run(
         load.options.reader.configure(&mut session, load.verbose)?;
         configure_token(&mut session, load.verbose)?;
         setup.report.log_plan();
+        if load.remote.is_none() {
+            note_engine(None, &setup.report);
+        }
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
         let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels)?;
@@ -197,7 +221,7 @@ pub(super) fn run(
             .transpose()?;
         owner.add_prompt_widths(&setup)?;
         if let Some((store, weights)) = &load.store {
-            owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root.as_deref())?;
+            owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root())?;
         }
         owner.verify()?;
         lease.before_program()?;
@@ -326,9 +350,24 @@ mod tests {
         p.temperature = f32::NAN;
         assert!(admit(&[2], &p, 3).is_err());
         p = params.clone();
+        // what reads one row a step runs at K=0 locally, and is the parent's work for a worker
         p.force_tokens = Some(vec![7]);
-        assert_eq!(admit(&[2], &p, 3).unwrap().0, 0);
-        assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
+        let mut checked = params.clone();
+        checked.sample_check = true;
+        for r in [&p, &checked] {
+            for k in [0, 3] {
+                assert_eq!(admit(&[2], r, k).unwrap().0, 0);
+                assert!(admit_for(&[2], r, k, true, 4096).is_err());
+            }
+        }
+        // a verifier without a drafter runs at K=0 and refuses a width
+        assert_eq!(admit(&[2], &params, 0).unwrap().0, 0);
+        for k in [1, 3, 7] {
+            let mut pinned = params.clone();
+            pinned.spec_k = Some(k);
+            assert!(admit(&[2], &pinned, 0).is_err());
+            assert!(admit_for(&[2], &pinned, 0, true, 4096).is_err());
+        }
         p = params.clone();
         p.logprobs = Some(crate::logprobs::LogprobTap::new(0));
         assert_eq!(admit(&[2], &p, 3).unwrap().0, 3);
@@ -362,11 +401,12 @@ fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
         spec.moe_routed = true;
         spec.fp8_weights = dense;
         spec.fp8_moe_experts = experts;
-        for ctx in [4096, 8192, 262_144, 1_048_576] {
-            let setup = Setup::build(&spec, &kernels, Some(&drafter), ctx, None, None, 0)
-                .map_err(|e| format!("{label} {ctx}: {e}"))?;
+        for (ctx, draft) in [4096, 8192, 262_144, 1_048_576].into_iter().flat_map(|c| [(c, Some(&*drafter)), (c, None)]) {
+            let name = if draft.is_some() { "DFlash2" } else { "no drafter" };
+            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0)
+                .map_err(|e| format!("{label} {name} {ctx}: {e}"))?;
             let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
-            eprintln!("PLAN {label} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");
+            eprintln!("PLAN {label} {name} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");
         }
     }
     Ok(())

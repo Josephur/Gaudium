@@ -196,16 +196,18 @@ pub(crate) fn start(
     if plan.is_some() && profile.is_none() {
         return Err("Direct NIC observations require --q4-direct-nic".into());
     }
-    let options = Options::parse(Some("reports"), Some("token"))?;
+    let options = Options::TOKEN;
+    // (a served load has no diagnostic option)
+    let one_row = options.one_row(cfg, None);
     // (the kept positions are decided here, once, and the worker plans them as told)
     let cfg = &options.kept_config(&spec, cfg, profile.is_some())?;
     let park = options.park_plan(&spec, cfg, profile.is_some())?;
-    let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
-        Some(_) => {
-            let (draft, report, _) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
+    let (mem_report, client): (MemReport, Option<dspine::Client>) = match one_row {
+        None => {
+            let (draft, report, _) = decode::verifier_plan(options, cfg, &spec, plan.as_ref())?;
             (report, Some(dspine::Client::qwen4(cfg, draft)?))
         }
-        None => (options.serving_plan(&spec, decode::prefix_slots(cfg), park, plan.as_ref())?, None),
+        Some(_) => (options.serving_plan(&spec, decode::prefix_slots(cfg), park, plan.as_ref())?, None),
     };
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
     let told = park.map_or((0, 0), |p| (p.slots, p.slot_rows()));
@@ -215,6 +217,7 @@ pub(crate) fn start(
         return Err("Direct worker memory plan changed after preflight".into());
     }
     mem_report.log_plan();
+    decode::note_engine(one_row, &mem_report);
     mem_report.publish_live(&worker.live);
     Ok(Box::new(worker))
 }

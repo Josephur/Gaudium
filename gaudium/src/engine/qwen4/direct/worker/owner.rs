@@ -242,12 +242,15 @@ fn run(ds: bool) -> io::Result<()> {
             cfg.park_told = Some(park);
             cfg.park = None;
         }
-        let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
+        // TODO(rusty-bends-overhaul): the worker loads the engine whose protocol its parent chose.
+        if Options::TOKEN.one_row(&cfg, None).is_some() != kind.is_none() {
+            return Err(bad("the Direct worker was told another engine than its settings select"));
+        }
         decode::load_with_transport(
             &cfg,
             Path::new(H6),
             None,
-            options,
+            Options::TOKEN,
             None,
             profile.as_deref(),
             Some(remote.clone()),

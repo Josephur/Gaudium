@@ -40,24 +40,24 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
-    pub(super) fn dflash_worker(&self, id: &str) -> bool {
+    pub(super) fn q4_verifier(&self, id: &str) -> bool {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
-            Some(aliases::Route::Qwen4 { dflash: true, .. })))
+            Some(aliases::Route::Qwen4 { verifier: true, .. })))
     }
 
     // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id) || self.dflash_worker(id)
+        self.dspine_worker(id) || self.q4_verifier(id)
     }
 
-    // The DSpine owners and the Qwen4 DFlash2 owners (in process, or a worker whose parent
+    // The DSpine owners and the Qwen4 block verifiers (in process, or a worker whose parent
     // picks) compare each proposal with the actual target pick, including a grammar or
     // penalty applied on the host.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         matches!(self, Self::DSpine { .. } | Self::Direct(_))
             || self.dspine_worker(id)
-            || self.dflash_worker(id)
+            || self.q4_verifier(id)
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -248,7 +248,8 @@ pub fn run_step_server(mut cfg: ServerConfig, flags: &[&str]) -> Result<(), Stri
     super::run_server_with(cfg, Some(Comparison::WaveSteps))
 }
 
-/// Run a single Qwen4 text server inside an existing external card lease.
+/// Run a single Qwen4 text server on the diagnostic engine that reads one row a step, for a
+/// schedule or reader other than token with reports, inside an existing external card lease.
 pub fn run_direct_server(
     mut cfg: ServerConfig,
     flags: &[&str],
@@ -257,6 +258,9 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    if cfg.max_ctx != KV_CHUNK {
+        return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
+    }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     let model = &cfg.models[0];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -334,7 +338,7 @@ mod tests {
                 (
                     "dflash".into(),
                     Route::Qwen4 {
-                        dflash: true,
+                        verifier: true,
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
@@ -344,7 +348,7 @@ mod tests {
                 (
                     "token".into(),
                     Route::Qwen4 {
-                        dflash: false,
+                        verifier: false,
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
@@ -357,9 +361,9 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
-        assert!(routed.dflash_worker("dflash"));
+        assert!(routed.q4_verifier("dflash"));
         for id in ["draft", "token", "wave", "DFLASH"] {
-            assert!(!routed.dflash_worker(id));
+            assert!(!routed.q4_verifier(id));
         }
         assert!(routed.preview_worker("dflash"));
         assert!(routed.verifies_host_picks("dflash"));

@@ -159,7 +159,8 @@ prompt tiles) apart, so a resumed prompt runs the tile pairs a cold one runs.
 
 ## Qwen4 Direct
 
-Qwen4's Direct engine parks when it runs one row at a time (no drafter), on the same shared
+Qwen4's Direct engine parks when it runs one row at a time (BF16 text at 4,096 positions without a
+drafter), on the same shared
 code (`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen4/direct/decode/cache.rs`
 describes the family's state. That engine runs 4,096 positions only, and with `--prefix-cache
 1..16` each kept position already copies the whole prompt state: the K/V and indexer rows of the
@@ -194,8 +195,8 @@ the worker reports what parking did with each reply (`gaudium.prefix.park`).
 
 Not parked:
 
-- the block verifiers (DFlash2 or a DFusion seed, also with images; the only Qwen4 Direct path
-  past 4,096 positions). They keep `--prefix-cache` positions on the card (below), but park
+- the block verifiers (every load with DFlash2, a DFusion seed, images, FP8 weights, saved prompts
+  or more than 4,096 positions). They keep `--prefix-cache` positions on the card (below), but park
   nothing yet. A load that asks for parking logs `prefix park: off (the block verifiers keep
   their prompt positions on the card only)`;
 - `--prefix-cache 0`: nothing is kept, so nothing is parked (logged);

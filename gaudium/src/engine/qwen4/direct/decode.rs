@@ -3,7 +3,7 @@
 mod cache;
 mod profile;
 mod speculative;
-pub(super) use speculative::dflash_plan;
+pub(super) use speculative::verifier_plan;
 pub(super) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
@@ -146,6 +146,8 @@ struct Load {
     store: Option<(crate::prompt_store::Config, String)>,
     /// Prompts parked beside the held one (`--prefix-park-gb`).
     park: Option<ParkPlan>,
+    /// Why the load runs the one-row engine (`Options::one_row`).
+    one_row: Option<&'static str>,
     stats: cache::Stats,
     teardown: Teardown,
     model: PathBuf,
@@ -166,7 +168,7 @@ struct Load {
 // TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
 // never a native FP8 checkpoint, and FP8 never reaches the resident step. A format setting
 // this load would not use is refused, never dropped.
-fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::weights::packed::Fp8Source> {
+fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     if spec.fp8_quantized {
         return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
@@ -174,8 +176,8 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
     if matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
         return Ok(Default::default());
     }
-    if cfg.spec.is_none() {
-        return Err("Direct Qwen4 FP8 weights run on the block verifier; load a drafter".into());
+    if let Some(name) = diagnostic {
+        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights only. Leave it out for FP8").into());
     }
     let act = super::super::resolve_q4_precision(cfg, spec)?;
     if spec.fp8_weights && act.is_empty() {
@@ -207,9 +209,9 @@ fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
 }
 
 /// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
-/// what that load refuses.
+/// what that load refuses. (A served load has no diagnostic option.)
 pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
-    direct_precision(cfg, spec).map(|_| ()).map_err(|e| e.to_string())
+    direct_precision(cfg, spec, None).map(|_| ()).map_err(|e| e.to_string())
 }
 
 struct Engine {
@@ -219,6 +221,9 @@ struct Engine {
     last_vision: Option<VisionReport>,
     remote: bool,
     tapped: bool,
+    /// The widest draft of a block verifier (0 without a drafter or seed); `None`: the engine
+    /// that reads one row a step.
+    verify: Option<usize>,
     draft: Option<crate::engine::qwen3::spec::readout::SpecInfo>,
     max_ctx: u64,
     stats: cache::Stats,
@@ -303,23 +308,25 @@ pub(super) fn load_with_transport(
             return Err("a readout capture needs a new file and the Direct token schedule".into());
         }
     }
-    if (cfg.max_ctx != KV_CHUNK && cfg.spec.is_none())
-        || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
+    if !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
     {
-        return Err("--q4-direct needs one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
+        return Err("--q4-direct needs one lane and a context that is a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    let fp8 = direct_precision(cfg, &mut spec).map_err(|e| e.to_string())?;
+    let taps_here = remote.is_none() && nic.is_some();
+    let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
+    let one_row = options.one_row(cfg, diagnostic);
+    let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");
     }
     // (a worker is told what its parent decided)
     let stored;
-    let cfg = if cfg.prompt_store.is_some() && cfg.spec.is_some() && remote.is_none() {
+    let cfg = if (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && remote.is_none() {
         stored = options.kept_config(&spec, cfg, nic.is_some())?;
         &stored
     } else {
@@ -327,15 +334,12 @@ pub(super) fn load_with_transport(
     };
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
-    let draft = speculative::validate(
-        cfg,
-        options,
-        readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
-    )?;
+    let draft = speculative::validate(cfg, one_row)?;
     if draft.is_none() {
         crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
     }
-    let info = draft.as_ref().map(speculative::Config::info);
+    let info = draft.as_ref().and_then(speculative::Config::info);
+    let verify = draft.as_ref().map(speculative::Config::max_k);
     let site = vision_site(cfg)?;
     if site.is_some() {
         let mrope = site.as_ref().map_or(0, |(vs, _)| vs.mrope_section.iter().sum::<u64>());
@@ -344,7 +348,7 @@ pub(super) fn load_with_transport(
         }
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
-    let park = options.park_plan(&spec, cfg, nic.is_some())?;
+    let park = options.park_with(&spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, one_row.is_none(), cfg.probes_file.as_deref(), nic.is_some())?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -357,6 +361,7 @@ pub(super) fn load_with_transport(
         prefix_slots: cfg.prefix_slots,
         store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
         park,
+        one_row,
         stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
@@ -396,6 +401,7 @@ pub(super) fn load_with_transport(
         pending: Vec::new(),
         last_vision: None,
         tapped,
+        verify,
         draft: info,
         max_ctx: cfg.max_ctx,
         stats,
@@ -464,9 +470,8 @@ impl GenEngine for Engine {
     ) -> Reply<GenReport> {
         self.last_vision = None;
         let images = std::mem::take(&mut self.pending);
-        if let Some(info) = &self.draft {
-            let k = info.draft_k.first().copied().ok_or("empty Qwen4 verifier")?;
-            speculative::admit_for(prompt, params, k as usize, self.remote, self.max_ctx)?;
+        if let Some(k) = self.verify {
+            speculative::admit_for(prompt, params, k, self.remote, self.max_ctx)?;
         } else {
             step::admit(prompt, params)?;
         }
@@ -602,14 +607,60 @@ impl super::Options {
         DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)
     }
 
-    /// Validate the exact per-alias DFlash2 reservation before queue admission.
     /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
     /// (as many as [`Self::kept_config`] plans).
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
+    pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
         let cfg = &self.kept_config(spec, cfg, profile)?;
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
+        let (_, report, kept) = verifier_plan(self, cfg, spec, taps.as_ref())?;
         Ok((plan_total(&report)?, [prefix_slots(cfg), kept]))
+    }
+
+    /// What keeps a load of `cfg` without a drafter on the engine that reads one row a step: the
+    /// diagnostic option asked for. `None`: the load is a block verifier, as every load with a
+    /// drafter or a seed. `taps_here`: this process gets the NIC profile (a worker's parent asks
+    /// for the taps itself).
+    // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
+    // no context, image or prompt reuse is refused for want of a drafter.
+    fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+        [
+            (readout, "--q4-save-readout"),
+            (cfg.q4_save_prefill.is_some(), "--q4-save-prefill"),
+            (resume, "--q4-resume-prefill"),
+            (!cfg.step.profile.is_empty(), "--profile-steps"),
+            (taps_here, "--q4-direct-nic on the command line"),
+            (self != Self::TOKEN, "a --q4-direct-plan or --q4-direct-g2r1 other than token with reports"),
+        ]
+        .into_iter()
+        .find_map(|(asked, name)| asked.then_some(name))
+    }
+
+    /// Why a load of `cfg` runs the engine that reads one row a step: its `diagnostic` option
+    /// ([`Self::diagnostic`]), or because that is all it needs. `None`: a block verifier.
+    /// Every route (command line, server admission, worker) asks here.
+    // Plain text goes away from here, and the served one-row route with it, once the block
+    // verifier's K=0 step is as fast as the one-row step.
+    // TODO(rusty-bends-overhaul): a load that asks for anything the one-row engine lacks (a longer
+    // context, a drafter, images, FP8, saved prompts) is a block verifier unless it names a
+    // diagnostic option.
+    pub(crate) fn one_row(self, cfg: &EngineConfig, diagnostic: Option<&'static str>) -> Option<&'static str> {
+        let plain = self == Self::TOKEN
+            && cfg.spec.is_none()
+            && cfg.max_ctx == KV_CHUNK
+            && cfg.vision_max_patches == 0
+            && cfg.prompt_store.is_none()
+            && matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto);
+        diagnostic.or(plain.then_some(PLAIN))
+    }
+
+    /// The HBM bytes of a served one-lane load of `cfg`, on the engine it gets, and the prompt
+    /// positions a block verifier keeps with the bytes of each.
+    pub(crate) fn served_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
+        if self.one_row(cfg, None).is_none() {
+            return self.verifier_bytes(spec, cfg, profile);
+        }
+        let park = self.park_plan(spec, cfg, profile)?;
+        Ok((self.serving_bytes(spec, prefix_slots(cfg), park, cfg.probes_file.as_deref(), profile)?, [0; 2]))
     }
 
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
@@ -618,24 +669,22 @@ impl super::Options {
     /// `profile`: whether the load was given a staged NIC profile.
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
         let mut cfg = cfg.clone();
-        if let Some(store) = cfg.prompt_store.as_ref().filter(|_| cfg.spec.is_some()) {
+        if let Some(store) = cfg.prompt_store.as_ref() {
             // a prompt on disk is a kept position, so the load keeps one where it has room for it
             crate::prompt_store::Store::check_dir(store)?;
             cfg.prefix_slots = cfg.prefix_slots.max(1);
         }
         let cfg = &cfg;
         // (the taps each plan below runs, as its load plans them)
-        let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
-        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
         let taps = taps.as_ref();
         let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
         let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
-            match &cfg.spec {
-                Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
-                None => plan_total(&self.serving_plan(spec, n, None, taps)?),
+            if self.one_row(cfg, None).is_some() {
+                return plan_total(&self.serving_plan(spec, n, None, taps)?);
             }
-            .map_err(|e| e.to_string())
+            plan_total(&verifier_plan(self, &with(n), spec, taps)?.1)
         })?;
         Ok(with(slots))
     }
@@ -689,7 +738,7 @@ impl super::Options {
     /// nothing, with a log line, when not even one slot fits or the load keeps no prompt
     /// position.
     pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
-        let block = cfg.spec.is_some();
+        let block = self.one_row(cfg, None).is_none();
         self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)
     }
 
@@ -737,6 +786,22 @@ impl super::Options {
 /// The HBM bytes of a memory plan.
 fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
     Ok(report.totals().into_iter().try_fold(0u64, u64::checked_add).ok_or("Direct serving allocation overflow")?)
+}
+
+/// Why a text load runs the one-row engine.
+const PLAIN: &str = "BF16 text at 4096 positions without a drafter";
+
+/// Says in the load log which engine a load got, why, and what it plans.
+pub(super) fn note_engine(one_row: Option<&str>, report: &crate::engine::mem_report::MemReport) {
+    eprintln!("{}", engine_line(one_row, report.total_bytes()));
+}
+
+fn engine_line(one_row: Option<&str>, bytes: u64) -> String {
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    match one_row {
+        Some(why) => format!("[gaudium] Qwen4 Direct engine: one row a step ({why}), {gib:.2} GiB of HBM planned"),
+        None => format!("[gaudium] Qwen4 Direct engine: block verifier, {gib:.2} GiB of HBM planned"),
+    }
 }
 
 /// Prompt positions a load of `cfg` keeps (`--prefix-cache`), one row at a time or with a block
@@ -975,6 +1040,9 @@ fn run(
         }
         live.set_phase("loading", "preparing Direct-SCAL programs");
         mem_report.log_plan();
+        if load.remote.is_none() {
+            note_engine(load.one_row, &mem_report);
+        }
         mem_report.publish_live(&live);
         // TODO(rusty-bends-overhaul): The complete model fits in a single
         // checked user slab and all activation views lie in the owned SRAM.
@@ -1185,6 +1253,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        verify: None,
         draft: None,
         vision: None,
         image_limits: (0,0),
@@ -1242,6 +1311,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        verify: None,
         draft: None,
         vision: None,
         image_limits: (0,0),
@@ -1419,11 +1489,11 @@ fn fp8_formats_resolve_before_the_card() {
     let base = crate::engine::qwen4::tests::spec_35b();
     let run = |cfg: &EngineConfig, spec: &ModelSpec| {
         let mut spec = spec.clone();
-        direct_precision(cfg, &mut spec).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
+        direct_precision(cfg, &mut spec, None).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
     };
     let note = |cfg: &EngineConfig| {
         let mut spec = base.clone();
-        direct_precision(cfg, &mut spec).unwrap();
+        direct_precision(cfg, &mut spec, None).unwrap();
         quality_note(&spec)
     };
     // BF16 needs no table and changes nothing. It is what an alias without a format gets.
@@ -1442,12 +1512,16 @@ fn fp8_formats_resolve_before_the_card() {
         }
     }
     (cfg.fp8_act, cfg.fp8_cache) = (act.clone(), None);
-    // FP8 needs the block verifier.
+    // FP8 runs on the block verifier, with or without a drafter. A diagnostic option, which
+    // keeps the one-row engine, is refused by name.
     cfg.precision = WeightPrecision::Fp8;
-    assert!(run(&cfg, &base).is_err());
-    cfg.spec = drafter;
-    let (src, dense, experts) = run(&cfg, &base).unwrap();
-    assert!(dense && experts && src.act.len() == 200);
+    for spec in [None, drafter] {
+        cfg.spec = spec;
+        let (src, dense, experts) = run(&cfg, &base).unwrap();
+        assert!(dense && experts && src.act.len() == 200);
+    }
+    let refusal = direct_precision(&cfg, &mut base.clone(), Some("--profile-steps")).err().unwrap().to_string();
+    assert!(refusal.starts_with("--profile-steps"), "{refusal}");
     assert!(note(&cfg).unwrap().starts_with("FP8 weights: perplexity is 2.9 %"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
@@ -1458,7 +1532,7 @@ fn fp8_formats_resolve_before_the_card() {
         cfg.precision = precision;
         cfg.fp8_act = act.clone().filter(|_| precision != WeightPrecision::Bf16);
         let mut spec = base.clone();
-        direct_precision(&cfg, &mut spec).unwrap();
+        direct_precision(&cfg, &mut spec, None).unwrap();
         stored_weights(&cfg, &spec)
     };
     let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
@@ -1497,7 +1571,7 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
         cfg.precision = precision;
         let mut spec = crate::engine::model_spec(&model)?;
         spec.moe_routed = true;
-        let fp8 = direct_precision(&cfg, &mut spec)?;
+        let fp8 = direct_precision(&cfg, &mut spec, None)?;
         let plan = super::planner::RowsPlan::build_ctx_capped(&spec, 1, 8192, 8)?;
         // Globals, one recurrent layer and one attention layer.
         let keep = |n: &str| crate::engine::qwen4::split_layer(n).is_none_or(|(l, _)| l == 0 || l == 3);
@@ -1520,6 +1594,69 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Without a drafter, plain BF16 text at 4,096 positions runs the one-row engine, and a load that
+// asks for anything more is a block verifier. A diagnostic option keeps the one-row engine, and a
+// refusal names that option.
+#[cfg(test)]
+#[test]
+fn only_plain_text_and_diagnostics_run_one_row_a_step() {
+    use super::Options;
+    let cfg = |ctx: u64, patches: u64| {
+        let mut c = EngineConfig::new("model".into(), "kernels".into());
+        (c.max_ctx, c.vision_max_patches, c.prefix_slots) = (ctx, patches, 3);
+        c
+    };
+    let of = |c: &EngineConfig, o: Options, [readout, resume, taps]: [bool; 3]| {
+        let d = o.diagnostic(c, readout, resume, taps);
+        speculative::validate(c, o.one_row(c, d)).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
+    };
+    let verifier = Some((false, 0));
+    for (ctx, patches, want) in
+        [(4096, 0, None), (4096, 8192, verifier), (8192, 0, verifier), (262_144, 0, verifier), (1_048_576, 8192, verifier)]
+    {
+        assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), want);
+        // parking is a server-wide option and never picks the engine
+        let mut parked = cfg(ctx, patches);
+        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), want);
+    }
+    // FP8 weights, saved prompts or a drafter need the block verifier at 4,096 positions too
+    for set in [
+        (|c| c.precision = WeightPrecision::Fp8) as fn(&mut EngineConfig),
+        |c| c.precision = WeightPrecision::HybridMoeFp8,
+        |c| c.prompt_store = Some(crate::prompt_store::Config { dir: "store".into(), save: None, limit: 1 << 30, any_build: false }),
+        |c| c.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+            method: crate::engine::qwen3::spec::SpecMethod::DFusion, draft_k: vec![7] }),
+    ] {
+        let mut c = cfg(4096, 0);
+        set(&mut c);
+        assert_eq!(Options::TOKEN.one_row(&c, None), None);
+    }
+    let gib = 3 << 29;
+    assert_eq!(engine_line(None, gib), "[gaudium] Qwen4 Direct engine: block verifier, 1.50 GiB of HBM planned");
+    assert_eq!(
+        engine_line(Options::TOKEN.one_row(&cfg(4096, 0), None), gib),
+        "[gaudium] Qwen4 Direct engine: one row a step (BF16 text at 4096 positions without a drafter), 1.50 GiB of HBM planned"
+    );
+    let mut profile = cfg(4096, 0);
+    profile.q4_save_prefill = Some("state".into());
+    let windowed = Options::parse(Some("reports"), Some("windowed")).unwrap();
+    for (c, o, flags, name) in [
+        (&cfg(4096, 0), Options::TOKEN, [true, false, false], "--q4-save-readout"),
+        (&cfg(4096, 0), Options::TOKEN, [false, true, false], "--q4-resume-prefill"),
+        (&cfg(4096, 0), Options::TOKEN, [false, false, true], "--q4-direct-nic"),
+        (&cfg(4096, 0), windowed, [false; 3], "--q4-direct-plan"),
+        (&profile, Options::TOKEN, [false; 3], "--q4-save-prefill"),
+    ] {
+        assert_eq!(of(c, o, flags).unwrap(), None, "{name}");
+        for (ctx, patches) in [(8192, 0), (4096, 256)] {
+            let mut long = c.clone();
+            (long.max_ctx, long.vision_max_patches) = (ctx, patches);
+            assert!(of(&long, o, flags).unwrap_err().contains(name), "{name}");
+        }
+    }
 }
 
 // Parking bills its arena once, as K/V beside the kept positions, refuses a size that holds no
