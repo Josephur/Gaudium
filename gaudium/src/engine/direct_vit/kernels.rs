@@ -31,6 +31,8 @@ pub(super) const RESIDUAL: usize = 3;
 pub(super) const GELU: usize = 4;
 /// The softmax for up to [`HELD_KEYS`] keys, of the layer forms whose table has it.
 pub(super) const HELD_SOFTMAX: usize = 5;
+/// The join of f32 results.
+pub(super) const WIDE_JOIN: usize = 6;
 /// Keys of a row whose exponentials fit the local memory of `vit_softmax_held`.
 pub(super) const HELD_KEYS: u32 = 4096;
 
@@ -58,7 +60,22 @@ const JOIN_KERNEL: TableKernel = TableKernel {
     validate: join,
 };
 
-static SANDWICH: [TableKernel; 6] = [
+const HELD_SOFTMAX_KERNEL: TableKernel = TableKernel {
+    file: "vit_softmax_held_gaudi2.o",
+    pin: pin("4bab1f4838659683eb812d1a2139df719842ab81284074998e916f3dccfec28275e131ad044892f696943ec9d723082c"),
+    validate: held_softmax,
+    ..SOFTMAX_KERNEL
+};
+
+const WIDE_JOIN_KERNEL: TableKernel = TableKernel {
+    file: "vit_join_wide_gaudi2.o",
+    pin: pin("36239fbe3cc55d2cf7275284a4cc523ce8dfe72aa228a511fb73ac6006396307467c192c4a8c2b257e059236317d8b1b"),
+    operands: &[Input(F32), Output(Bf16)],
+    validate: join_wide,
+    ..JOIN_KERNEL
+};
+
+static SANDWICH: [TableKernel; 7] = [
     TableKernel {
         file: "vit_normheads_gaudi2.o",
         pin: pin("d871be9016be401046f7b50806d1be25c069805d653bbdfd136203a650689cd3fb648ec85bc5d36a68087bbed4d2d519"),
@@ -76,15 +93,11 @@ static SANDWICH: [TableKernel; 6] = [
         validate: sandwich,
     },
     GATED_GELU,
-    TableKernel {
-        file: "vit_softmax_held_gaudi2.o",
-        pin: pin("4bab1f4838659683eb812d1a2139df719842ab81284074998e916f3dccfec28275e131ad044892f696943ec9d723082c"),
-        validate: held_softmax,
-        ..SOFTMAX_KERNEL
-    },
+    HELD_SOFTMAX_KERNEL,
+    WIDE_JOIN_KERNEL,
 ];
 
-static KERNELS: [TableKernel; 5] = [
+static KERNELS: [TableKernel; 7] = [
     TableKernel {
         file: "vit_heads_gaudi2.o",
         pin: pin("b3d124c0e88b97c56e3e02037f850789b8d2a8ef47f35dd7a9e67450db00444b50a3eaea42cd1929e91fe4100585ef0b"),
@@ -116,6 +129,8 @@ static KERNELS: [TableKernel; 5] = [
         scalars: 1,
         validate: gelu,
     },
+    HELD_SOFTMAX_KERNEL,
+    WIDE_JOIN_KERNEL,
 ];
 
 /// An index space over `grid` from its origin, in boxes of `bx`.
@@ -210,9 +225,19 @@ fn held_softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketEr
 
 // TODO(rusty-bends-overhaul): vit_join copies every vector of a {128, N, H} once.
 fn join(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    join_of(Bf16, t, s, sp)
+}
+
+// TODO(rusty-bends-overhaul): vit_join_wide reads every pair of vectors of a {128, N, H} once and
+// writes one vector of o for it.
+fn join_wide(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    join_of(F32, t, s, sp)
+}
+
+fn join_of(from: Element, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [_, n, h, ..] = t.first().ok_or(PacketError::Job)?.size;
     check((1..=64).contains(&h) && s.is_empty())?;
-    exact(t, &[(Bf16, &[LANES, n, h]), (Bf16, &[LANES * h, n])], 1, [n, 1], sp)
+    exact(t, &[(from, &[LANES, n, h]), (Bf16, &[LANES * h, n])], 1, [n, 1], sp)
 }
 
 // TODO(rusty-bends-overhaul): vit_residual holds one row of C <= MAX_WIDTH channels in its local

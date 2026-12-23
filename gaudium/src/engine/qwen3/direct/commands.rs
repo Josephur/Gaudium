@@ -294,7 +294,7 @@ const ENCODER_PAGES: [usize; 2] = [2026, 8142];
 /// Command pages of one layer's weight copy.
 const ENCODER_LAYER_PAGES: usize = 11;
 /// Code windows of the encoder's kernels.
-const ENCODER_WINDOWS: usize = 5;
+const ENCODER_WINDOWS: usize = 7;
 
 /// Why the programs of `groups` groups of paged attention have no command memory.
 fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, paged: usize) -> Box<dyn std::error::Error> {

@@ -1,0 +1,68 @@
+//! The host's work on rows beside the encoder, on several threads.
+use super::load;
+use crate::vision::host_vit::host_vision_threads;
+
+/// Threads for a pass over rows; more gain nothing on loops this short.
+const THREADS: usize = 16;
+
+/// Calls `job(i, row i)` for every `per` elements of `out`.
+// TODO(rusty-bends-overhaul): every row of `out` goes to one call, with its own index.
+pub(crate) fn par_rows<T: Send>(out: &mut [T], per: usize, job: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = out.len().div_ceil(per);
+    let part = rows.div_ceil(host_vision_threads().min(THREADS)).max(1);
+    let run = |first: usize, part: &mut [T]| part.chunks_mut(per).enumerate().for_each(|(i, row)| job(first + i, row));
+    let mut parts = out.chunks_mut(part * per).enumerate();
+    let mine = parts.next();
+    std::thread::scope(|s| {
+        for (i, rows) in parts {
+            s.spawn(move || run(i * part, rows));
+        }
+        if let Some((_, rows)) = mine {
+            run(0, rows);
+        }
+    });
+}
+
+/// Rows of `width` values as the card reads them ([`load::lanes`]).
+pub(super) fn to_lanes(rows: &[f32], width: usize) -> Vec<u8> {
+    let mut out = vec![0u8; rows.len() * 4];
+    par_rows(&mut out, width * 4, |i, to| load::lanes(&rows[i * width..][..width], to));
+    out
+}
+
+/// F32 rows of `width` values as the card wrote them, in channel order and BF16.
+pub(super) fn from_lanes(raw: &[u16], width: usize) -> Vec<u16> {
+    let mut out = vec![0u16; raw.len() / 2];
+    par_rows(&mut out, width, |i, to| {
+        let row: Vec<f32> = raw[2 * i * width..][..2 * width].as_chunks::<2>().0.iter().map(|&[lo, hi]| f32::from_bits(u32::from(hi) << 16 | u32::from(lo))).collect();
+        load::channels(&row).zip(to).for_each(|(v, to)| *to = v);
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_row_gets_its_own_index() {
+        for (rows, per) in [(0, 3), (1, 3), (15, 1), (16, 2), (17, 5), (1000, 7)] {
+            let mut out = vec![usize::MAX; rows * per];
+            par_rows(&mut out, per, |i, row| row.iter_mut().enumerate().for_each(|(c, v)| *v = i * per + c));
+            assert!(out.iter().enumerate().all(|(i, &v)| v == i), "{rows} rows of {per}");
+        }
+        // a short last row is a row
+        let mut out = vec![0; 5];
+        par_rows(&mut out, 2, |i, row| row.fill(i + 1));
+        assert_eq!(out, [1, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn rows_survive_the_lanes() {
+        let rows: Vec<f32> = (0..3 * 256).map(|v| v as f32).collect();
+        let bytes = to_lanes(&rows, 256);
+        let raw: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+        let want: Vec<u16> = rows.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect();
+        assert_eq!(from_lanes(&raw, 256), want);
+    }
+}

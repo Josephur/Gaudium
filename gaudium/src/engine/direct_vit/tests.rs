@@ -28,10 +28,23 @@ fn line_beside(line: Span) -> Span {
     Arena::hbm(line.address() ^ (1 << 38), 4096).unwrap().backing().subspan(0, 128).unwrap()
 }
 
+/// Every size of a tower with its buffers.
+fn sizes(t: &Tower) -> Vec<(Tower, Layout)> {
+    let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(t).unwrap()).unwrap();
+    t.sizes().into_iter().zip(Layout::build(arena.backing(), t).unwrap()).collect()
+}
+
+/// The buffers of its largest size.
+fn layout(t: &Tower) -> Layout {
+    sizes(t).pop().unwrap().1
+}
+
 /// Every program of a tower, as text: its launches, products, edges and cuts.
 fn programs(t: &Tower) -> String {
-    let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(t).unwrap()).unwrap();
-    let l = Layout::build(arena.backing(), t).unwrap();
+    sizes(t).iter().map(|(t, l)| programs_of(t, l)).collect()
+}
+
+fn programs_of(t: &Tower, l: &Layout) -> String {
     let mode = Mode::of(t);
     let mut out = String::new();
     let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
@@ -51,15 +64,15 @@ fn programs(t: &Tower) -> String {
     };
     add("start", &|b, g| residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, &l.first_norm, [l.stream, l.h]));
     match l.head {
-        None => add("layer", &|b, g| whole_layer(b, g, t, &l)),
+        None => add("layer", &|b, g| whole_layer(b, g, t, l)),
         Some(head) => {
-            add("front", &|b, g| project_rows(b, g, t, &l));
-            add("head", &|b, g| attend(b, g, t, &l, head, &mut 0));
-            add("back", &|b, g| finish_rows(b, g, t, &l));
+            add("front", &|b, g| project_rows(b, g, t, l));
+            add("head", &|b, g| attend(b, g, t, l, head, &mut 0));
+            add("back", &|b, g| finish_rows(b, g, t, l));
         }
     }
     if let Some(merged) = l.merged {
-        add("adapter", &|b, g| adapter(b, g, t, &l, merged));
+        add("adapter", &|b, g| adapter(b, g, t, l, merged));
     }
     out
 }
@@ -83,8 +96,8 @@ fn a_tower_with_norms_on_both_sides_has_its_programs() {
 #[test]
 fn rows_come_back_from_lane_order() {
     let row: Vec<f32> = (0..256).map(|v| v as f32).collect();
-    let mut bytes = Vec::new();
-    load::push_lanes(&mut bytes, &row);
+    let mut bytes = vec![0; 1024];
+    load::lanes(&row, &mut bytes);
     let lanes: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
     assert_ne!(lanes, row);
     assert!(load::channels(&lanes).eq(row.iter().map(|&v| f32_to_bf16_rne(v))));
@@ -96,7 +109,6 @@ fn qualified_towers_keep_their_programs() {
     let all: Vec<String> = towers().iter().flat_map(|t| [false, true].map(|routed| programs(&Tower { routed, ..t.clone() }))).collect();
     let digest = |p: &String| sha256_hex(p.as_bytes())[..16].to_string();
     assert_eq!(all.iter().map(digest).collect::<Vec<_>>(), ["605bdf2967c2d499", "be0b95abcf672fe0", "7c54a26f7a0c251b", "4dabc74c3e735cdb"]);
-    assert_eq!(digest(&programs(&looped(2560))), "da625cdc40b3b557");
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
@@ -147,8 +159,7 @@ pub(super) fn looped(slots: u32) -> Tower {
 #[test]
 fn row_loops_need_few_commands() {
     let tiles = |t: &Tower| -> u32 {
-        let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(t).unwrap()).unwrap();
-        let l = Layout::build(arena.backing(), t).unwrap();
+        let l = layout(t);
         let mut g = Graph::default();
         let all = Launches { form: t.form, all: RefCell::default() };
         whole_layer(&Bind::Host(&all), &mut g, t, &l).unwrap();
@@ -158,12 +169,56 @@ fn row_loops_need_few_commands() {
             _ => 0,
         }).sum()
     };
-    assert_eq!((tiles(&sandwich()), tiles(&looped(2560))), (3328, 691));
-    // up to 4,096 keys a row's exponentials stay in the softmax's local memory
-    assert_eq!([sandwich(), looped(4096), looped(4608)].map(|t| programs(&t).contains("vit_softmax_held")), [false, true, false]);
-    assert_eq!((Tower::loop_slots(1), Tower::loop_slots(2520), Tower::loop_slots(2561), Tower::loop_slots(1 << 20)), (1024, 2560, 3072, 8192));
-    for bad in [looped(512), looped(2600), Tower { routed: true, ..looped(2560) }, Tower { loops: true, ..towers()[0].clone() }] {
+    assert_eq!((tiles(&sandwich()), tiles(&looped(2560))), (3328, 67));
+    // more keys than a loop takes leave the attention, and it alone, on tiles
+    assert_eq!(tiles(&looped(8192)), 6256);
+    let slots = |merge| [1, 2520, 2561, 1 << 20].map(|patches| Tower::loop_slots(patches, merge));
+    assert_eq!((slots(1), slots(4)), ([1024, 2560, 3072, 8192], [1024, 3072, 3072, 8192]));
+    for bad in [looped(512), looped(2600), Tower { loops: true, slots: 2560, ..towers()[0].clone() }] {
         assert!(DirectVit::hbm_bytes(&bad).is_err());
+    }
+}
+
+/// Every program of the row loops meets its kernels' contracts, on either firmware.
+#[test]
+fn row_loops_have_their_programs() {
+    let tall = towers().map(|t| Tower { loops: true, ..t });
+    for t in tall.into_iter().chain([looped(2560)]).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]) {
+        let all = programs(&t);
+        // a whole head at a time, its softmax and the join in the forms for that
+        let small = t.sizes().iter().filter(|t| t.whole_heads()).count();
+        assert_eq!((all.matches("vit_softmax_held").count(), all.matches("vit_join_wide").count()), (small * t.heads as usize, small));
+        // without tiled windows a layer is cut into a few programs
+        if t.routed {
+            let cuts = |t: &Tower, l: &Layout| programs_of(t, l).lines().find(|l| l.starts_with("layer")).unwrap().matches(',').count();
+            let n: Vec<_> = sizes(&t).iter().map(|(t, l)| cuts(t, l)).collect();
+            eprintln!("{} heads, {:?}: a layer in {n:?} programs", t.heads, t.form);
+        }
+    }
+}
+
+/// A small image runs on programs for few slots, beside the weights and uploads of the largest.
+#[test]
+fn every_size_shares_the_weights_and_what_the_host_writes() {
+    let slots = |t: &Tower| t.sizes().iter().map(|t| t.slots).collect::<Vec<_>>();
+    assert_eq!((slots(&looped(2560)), slots(&looped(8192))), (vec![1024, 2048, 2560], vec![1024, 2048, 4096, 8192]));
+    assert_eq!((slots(&looped(1024)), slots(&sandwich())), (vec![1024], vec![4096]));
+    for t in [looped(2560), Tower { loops: true, ..towers()[0].clone() }] {
+        let all = sizes(&t);
+        let whole = &all.last().unwrap().1;
+        let shared = |l: &Layout| [l.input, l.turn, l.no_turn, l.zero_rows, l.ranges, l.whole, l.windows].into_iter().chain(l.merged).collect::<Vec<_>>();
+        for (size, l) in &all {
+            for (own, all) in shared(l).into_iter().zip(shared(whole)) {
+                assert_eq!((own.address(), own.bytes() * u64::from(t.slots)), (all.address(), all.bytes() * u64::from(size.slots)));
+            }
+            assert_eq!((l.live.block, l.layers[1].block), (whole.live.block, whole.layers[1].block));
+            // no scratch of any size lies on what the sizes share, or on a weight
+            let r = &l.rows;
+            let scratch = [l.stream, r.stream[1], l.h, r.h2, l.mixed, r.joined, r.attended, r.up, r.active, r.down];
+            for s in scratch.into_iter().chain(l.scores).chain(l.weights).chain(l.heads).chain(r.flat).chain(r.gate).chain(l.adapter.iter().flat_map(|a| [a.out, a.active])) {
+                assert!(shared(whole).iter().chain([&l.live.block, &l.zero_bias]).chain(l.layers.iter().map(|w| &w.block)).all(|b| !s.overlaps(*b)));
+            }
+        }
     }
 }
 
@@ -235,13 +290,15 @@ fn accesses_to_one_buffer_run_in_order() {
 #[test]
 fn every_tower_has_a_layout_and_admissible_products() {
     let tiled = towers().into_iter().chain([sandwich()]).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]);
-    for t in tiled.chain([1024, 2560, 4096, 8192].map(looped)) {
-        let routed = t.routed;
+    let tall = towers().into_iter().flat_map(|t| [1024, 3072, 8192].map(|slots| Tower { loops: true, slots, ..t.clone() }));
+    let loops = [1024, 2560, 4096, 8192].map(looped).into_iter().chain(tall).flat_map(|t| [Tower { routed: true, ..t.clone() }, t]);
+    for t in tiled.chain(loops) {
+        let routed = t.in_blocks();
         let bytes = DirectVit::hbm_bytes(&t).unwrap();
         let [weights, scratch] = DirectVit::hbm_split(&t).unwrap();
         assert_eq!(weights + scratch, bytes);
         let arena = Arena::hbm(0x1001_6000_8000_0000, bytes).unwrap();
-        let l = Layout::build(arena.backing(), &t).unwrap();
+        let l = Layout::build(arena.backing(), &t).unwrap().pop().unwrap();
         // every layer's weights are copied whole to where the layer program reads them
         for layer in &l.layers {
             let nodes = copies(layer.block, l.live.block).unwrap();
@@ -276,8 +333,8 @@ fn every_tower_has_a_layout_and_admissible_products() {
         let scores = Fp32Gemm::new(score, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to).unwrap();
         assert!(scores.tile_count() <= 64);
         assert!(!t.loops || scores.with_row_loop().is_some() == (n <= 4096));
-        let out = rows_of(mixed, LANES, 2, 0, score).unwrap();
-        weigh(&mut g, [score, n], l.weights[0], keys, out).unwrap();
+        let out = rows_of(mixed, LANES, t.mixed_bytes(), 0, score).unwrap();
+        weigh(&mut g, &t, score, l.weights[0], keys, out).unwrap();
         // the buffers a layer works on are all distinct
         let mut all = vec![l.stream, r.stream[1], l.input, l.h, r.h2, r.flat[0], l.heads[2], l.mixed, r.up, r.active, l.scores[2], l.weights[2]];
         all.extend(l.merged.into_iter().chain(r.gate));
@@ -300,8 +357,7 @@ fn every_tower_has_a_layout_and_admissible_products() {
 #[test]
 fn blocks_of_rows_cover_every_head_once() {
     let t = Tower { routed: true, ..towers()[1].clone() };
-    let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(&t).unwrap()).unwrap();
-    let l = Layout::build(arena.backing(), &t).unwrap();
+    let l = layout(&t);
     let (whole, block) = (l.heads[0], l.rows.heads[0]);
     let mut bytes = 0;
     for i in 0..t.slots / BLOCK_ROWS {

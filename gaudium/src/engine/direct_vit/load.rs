@@ -57,12 +57,13 @@ impl Projection {
     }
 }
 
-/// Append a row of f32 values in the lane order of converted vectors: within every 128 channels
+/// A row of f32 values as bytes in the lane order of converted vectors: within every 128 channels
 /// the even ones, then the odd ones.
-pub(super) fn push_lanes(to: &mut Vec<u8>, row: &[f32]) {
-    for block in row.chunks(LANES as usize) {
-        for odd in 0..2 {
-            to.extend(block.iter().skip(odd).step_by(2).flat_map(|v| v.to_le_bytes()));
+pub(super) fn lanes(row: &[f32], to: &mut [u8]) {
+    for (block, to) in row.chunks(LANES as usize).zip(to.chunks_mut(LANES as usize * 4)) {
+        let half = block.len().div_ceil(2);
+        for (c, v) in block.iter().enumerate() {
+            to[4 * (c / 2 + c % 2 * half)..][..4].copy_from_slice(&v.to_le_bytes());
         }
     }
 }
@@ -81,8 +82,8 @@ pub(super) fn lane_bytes(v: &[f32], width: u32) -> Result<Vec<u8>> {
     }
     let mut padded = v.to_vec();
     padded.resize(width as usize, 0.0);
-    let mut out = Vec::with_capacity(padded.len() * 4);
-    push_lanes(&mut out, &padded);
+    let mut out = vec![0; padded.len() * 4];
+    lanes(&padded, &mut out);
     Ok(out)
 }
 
