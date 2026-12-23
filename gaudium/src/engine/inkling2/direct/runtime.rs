@@ -27,8 +27,8 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::Operation,
-    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
-    tpc::{Coefficients, H6_VERSION},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
+    tpc::{Coefficients, Tensor, H6_VERSION},
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -300,6 +300,19 @@ impl Step {
     }
 }
 
+/// Builds the kernel launches of [`program::nodes`].
+fn launcher<'a>(
+    kernels: &'a TableKernels<'static>,
+    b: &'a DagBinder<'_>,
+) -> impl FnMut(&lower::Op, &kernels::Call, &[Tensor]) -> Result<Operation> + 'a {
+    move |op, call, t| {
+        kernels
+            .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
+            .map(Operation::Tpc)
+            .map_err(|e| format!("{}: {e}", op.node))
+    }
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
 /// its intermediates in `scratch`; a program of a shared run comes from `shared` or goes there.
 /// On failure nothing but shared programs stays prepared.
@@ -326,12 +339,7 @@ fn prepare(
             continue;
         }
         let built = session.prepare_tiled_windows_reusing(&p.reuse, |b| {
-            let nodes = program::nodes(l, &spans, &edges, &p, &mut |op, call, t| {
-                kernels
-                    .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
-                    .map(Operation::Tpc)
-                    .map_err(|e| format!("{}: {e}", op.node))
-            })?;
+            let nodes = program::nodes(l, &spans, &edges, &p, &mut launcher(kernels, b))?;
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &p.reuse, &[], &what)?, direct_trace::skip()?))
         });
         let prog = match built {
@@ -421,6 +429,9 @@ fn summary(raw: &[u8]) -> String {
 
 /// A logit no pick can choose: the most negative finite BF16.
 const MASKED: u16 = 0xff7f;
+
+/// Command pages kept free for a trace: one plain program and its marked image.
+const PROFILE_PAGES: usize = 4096;
 
 /// Bytes of one transfer while zeroing (the SDK's SRAM zero tile).
 const ZERO_BYTES: u64 = ZERO_TILE;
@@ -520,31 +531,30 @@ impl Engine {
     pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let bucket = self.bucket(pos);
-        self.ensure(bucket)?;
+        // A trace needs the command pages; what the caches of programs hold is prepared again.
+        while !self.prompt.is_empty() && self.session().free_command_pages() < PROFILE_PAGES {
+            self.evict(&[], 0, 0)?;
+        }
         let max_ctx = self.model.plan.max_ctx;
         let step = lower::lower(&try_build_step_graph(&self.model.d, max_ctx, bucket, 1, &[])?)?;
-        let mut parts = vec![("step", format!("step at {bucket} chunks"), step, self.bufs.clone(), None)];
+        let mut parts = vec![("step", format!("step at {bucket} chunks"), step, self.bufs.clone())];
         for key in self.last_keys.clone() {
-            // A program released since is not prepared again for this.
-            if self.prompt.contains_key(&key) {
-                let (l, what) = prompt_graph(&self.model.d, max_ctx, key)?;
-                let names = prompt_names(&self.rows, &self.bufs, &self.model.d, key, &l)?;
-                parts.push(("prompt", what, l, names, Some(key)));
-            }
+            let (l, what) = prompt_graph(&self.model.d, max_ctx, key)?;
+            let names = prompt_names(&self.rows, &self.bufs, &self.model.d, key, &l)?;
+            parts.push(("prompt", what, l, names));
         }
         let mut out: BTreeMap<&str, String> = BTreeMap::new();
-        for (file, what, l, names, key) in parts {
+        for (file, what, l, names) in parts {
             let spans = bind::spans(&l, &names, self.scratch)?;
-            let run = match key {
-                None => &self.steps[&bucket],
-                Some(k) => &self.prompt[&k],
-            };
-            let programs = program::programs(&l, &spans)?;
-            for (i, (p, dag)) in programs.iter().zip(run.sequence(&self.shared)?).enumerate() {
+            let edges = bind::edges(&l, &spans)?;
+            for (i, p) in program::plain(&l, &spans)?.iter().enumerate() {
                 let labels = program::labels(&l, &spans, p)?;
                 let session = self.session.as_mut().expect("an open engine has a session");
-                let (split, steps) =
-                    direct_trace::capture(session, dag).map_err(|e| format!("profile {what} program {i}: {e}"))?;
+                let built = session.prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?));
+                let prog = built.map_err(|e| format!("profile {what} program {i}: {e}"))?;
+                let shot = direct_trace::capture(session, &prog).map_err(|e| format!("profile {what} program {i}: {e}"));
+                session.release(prog).map_err(s)?;
+                let (split, steps) = shot?;
                 let text = out.entry(file).or_default();
                 *text += &format!("# {what} program {i}: {split}\n");
                 for d in steps {

@@ -15,7 +15,6 @@ use g2cf_exec::{
     packets::dag::{Node, Operation},
     tpc::Tensor,
 };
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Nodes of one program (the tiled constructor's logical bound).
@@ -67,12 +66,12 @@ fn node_count(op: &Op, spans: &[Span]) -> Result<usize, String> {
 // TODO(rusty-bends-overhaul): the counts sum the node counts of the operations of each
 // application, and every operation named A{a}_ is counted once under a.
 #[cfg(test)]
-pub(crate) fn launches_per_application(l: &Lowered) -> Result<BTreeMap<usize, usize>, String> {
+pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::BTreeMap<usize, usize>, String> {
     let total: u64 = l.buffers.iter().map(|b| bind::up(b.bytes)).sum::<Result<u64, String>>()?;
     let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, total.next_multiple_of(1 << 21).max(1 << 21)).map_err(|e| e.to_string())?;
     let spans: Vec<Span> =
         l.buffers.iter().map(|b| arena.persistent(bind::up(b.bytes)?, bind::ALIGN).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
-    let mut out = BTreeMap::new();
+    let mut out = std::collections::BTreeMap::new();
     for op in &l.ops {
         let Some(a) = op.node.strip_prefix('A').and_then(|r| r.split('_').next()).and_then(|n| n.parse::<usize>().ok()) else {
             continue;
@@ -113,6 +112,30 @@ pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, Stri
         }
         out.push(Program { ops: start..end, nodes, reuse: reuse(l, spans, start..end)? });
         start = end;
+    }
+    Ok(out)
+}
+
+/// Nodes of one program of [`plain`].
+const PLAIN_NODES: usize = 256;
+
+/// The programs of `l` for a queue trace, which takes neither the windowed schedule nor its
+/// rewrites: at most [`PLAIN_NODES`] nodes each, cut before an operation that rewrites a buffer.
+// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order and no program has a
+// reuse list.
+pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
+    let mut out: Vec<Program> = Vec::new();
+    for (i, op) in l.ops.iter().enumerate() {
+        let n = node_count(op, spans)?;
+        if let Some(p) = out.last_mut() {
+            // A rewrite the ordered form refuses is a cut here, like one it admits.
+            let fresh = reuse(l, spans, p.ops.start..i + 1).is_ok_and(|r| r.is_empty());
+            if p.nodes + n <= PLAIN_NODES && fresh {
+                *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + n, reuse: Vec::new() };
+                continue;
+            }
+        }
+        out.push(Program { ops: i..i + 1, nodes: n, reuse: Vec::new() });
     }
     Ok(out)
 }
@@ -240,6 +263,8 @@ mod tests {
         let spans = bound(&l);
         let ps = programs(&l, &spans).unwrap();
         assert_eq!(ps[0].reuse, vec![spans[0]]);
+        let cut = plain(&l, &spans).unwrap();
+        assert_eq!(cut.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..1, 1..2]);
         l.ops[1] = product(2, 1, 0, 2);
         assert!(programs(&l, &spans).unwrap_err().contains("rewrites x"));
     }
