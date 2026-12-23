@@ -1,7 +1,7 @@
 //! Replay the actual gate/up → SwiGLU → down data path. Only the slot
 //! permutation is resolved by the capture. Both intermediate rows stay on chip.
 use super::{
-    device, read_capture, tensors, transpose_bf16, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
+    abi, device, read_capture, rows, tensors, transpose_bf16, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
     MATRIX, OUT, PAYLOAD, POISON, ROW,
 };
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
@@ -11,27 +11,18 @@ use g2cf_exec::tpc::{Authenticated, Cache, Element, IndexSpace, KernelSpec, Oper
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::{fs::File, io::Read, path::Path};
 
+pub(super) use crate::engine::direct_abi::ONE;
+
 type Result<T> = std::result::Result<T, String>;
 
 // Wave WAVE_SWIGLU, BF16. Each slot has exactly one live row. The kernel clamps the slot count to C and loads four vectors.
 // TODO(rusty-bends-overhaul): Enforce complete gate and up vectors and one bounded counter per slot.
-pub(super) const ONE: IndexSpace = IndexSpace {
-    base: [0; 5],
-    grid: [1; 5],
-    box_size: [1; 5],
-    first_tpc: 0,
-};
 pub(super) const ALL: IndexSpace = IndexSpace {
     grid: [EXPERTS as u32, 1, 1, 1, 1],
     ..ONE
 };
 pub(super) const SWIGLU: KernelSpec<'static> = KernelSpec {
-    text_sha384: [
-        0xf4, 0x90, 0x16, 0x30, 0x41, 0xf2, 0x67, 0xea, 0x3c, 0xd9, 0xbb, 0x68, 0x26, 0xa2, 0x8a,
-        0x72, 0xca, 0x68, 0x5c, 0x5a, 0x0f, 0x9c, 0x2d, 0x1a, 0x2a, 0x2c, 0xff, 0xf4, 0x7f, 0x06,
-        0xa1, 0xa1, 0x2c, 0xa0, 0xbb, 0xb0, 0x85, 0x7e, 0xfb, 0xd8, 0xc3, 0x6b, 0x23, 0xb7, 0x10,
-        0xee, 0x04, 0x86,
-    ],
+    text_sha384: abi::pin(rows::SWIGLU_TEXT),
     operands: &[
         Operand::Input(Element::Bf16),
         Operand::Input(Element::I32),
@@ -492,6 +483,45 @@ mod tests {
         ];
         assert!((SWIGLU.validate)(&args, &[], &wrong).is_err());
         assert!((SWIGLU.validate)(&args, &[0], &ONE).is_err());
+    }
+    /// The shared pass of one row binds views that the one-token path's own contracts admit.
+    #[test]
+    fn a_one_row_pass_satisfies_the_one_token_contracts() {
+        use crate::engine::direct_experts::{lower, Buffers, Layer, Pass, SlotShape, Step};
+        use super::super::{combine, point};
+        let pass = Pass { rows: 1, routes: 8, experts: 256, slots: SlotShape::SMALL };
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 4 << 30).unwrap();
+        let mut take = |bytes: u64| arena.persistent(bytes, CACHE_LINE).unwrap();
+        let storage = take(8192);
+        let layer = Layer {
+            rid: take(32),
+            rw: take(32),
+            x: take(4096),
+            add: take(4096),
+            out: take(4096),
+            w12: take(256 * (4 << 20)),
+            w3: take(256 * (2 << 20)),
+            scales: None,
+            real_rows: None,
+            own: Buffers::cut(pass, false, take(pass.scratch(false))).unwrap(),
+            lines: None,
+        };
+        let [plan, gather] = ["gaudium_moe_wave_plan", "gaudium_moe_mgather"].map(|g| point::contract(g).unwrap());
+        let mut seen = 0;
+        for step in lower(pass, &layer, storage, 4 * 19).unwrap() {
+            let Step::Kernel(p, args, scalars) = step else { continue };
+            let (spec, space) = match seen {
+                0 => (plan.spec, plan.space),
+                1 => (gather.spec, gather.space),
+                2 => (SWIGLU, ALL),
+                _ => (combine::KERNEL, ONE),
+            };
+            (spec.validate)(&args, &scalars, &space).unwrap();
+            // (the publisher of the rows has an object of its own)
+            assert_eq!(p.spec.text_sha384 == spec.text_sha384, seen > 0, "{}", p.file);
+            seen += 1;
+        }
+        assert_eq!(seen, 4);
     }
     #[test]
     fn stale_values_and_every_guard_are_rejected() {

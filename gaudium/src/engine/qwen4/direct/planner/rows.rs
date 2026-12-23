@@ -13,7 +13,7 @@ use super::{
     attention::Attention, connect, geometry, lifetimes, place, schedule, DecodePlan, Links,
     NodeIoView, Result, Shape, Span, Tile, CACHE_LINE,
 };
-use crate::engine::direct_experts::{self, Pass};
+use crate::engine::direct_experts::{self, Part, Pass};
 use crate::engine::qwen4::{
     classify, classify_step, graphs, is_q4_weight_or_table, split_layer, BufKind, ModelSpec,
     Q4Plan, KV_CHUNK,
@@ -325,12 +325,31 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
+/// The graph's name of a part of the expert pass, after `L<layer>_mw_`.
+pub(in super::super) fn expert_field(pass: Pass, fp8: bool, part: Part) -> String {
+    let small = pass.rows <= 8;
+    let of_list = |n: u64, s: &str| if small { s.to_owned() } else { format!("w{n}_{s}") };
+    match part {
+        Part::Places => "pos".into(),
+        Part::Counts => "scnt".into(),
+        Part::Input => if fp8 { "xg8" } else { "xg2" }.into(),
+        Part::InputScales => "xs2".into(),
+        Part::GateUp(n) => of_list(n, "GU"),
+        Part::Activation(n) => of_list(n, if fp8 { "ACT8" } else { "ACT" }),
+        Part::ActivationScales => if small { "AS3" } else { "as2" }.into(),
+        Part::Output => "yb2".into(),
+        Part::Words => "words".into(),
+    }
+}
+
 // A grouped Direct pass publishes its lists of slots (`pass`) independently of the (larger)
-// graph's per-expert capacity. Only the views consumed by multi::group::grouped reach the device.
+// graph's per-expert capacity. Only the views consumed by `direct_experts` reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
 fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers: usize, fp8: bool) -> Result<()> {
     let expert = |name: &'a str| split_layer(name).and_then(|(_, f)| f.strip_prefix("mw_"));
+    let views: BTreeMap<String, u64> =
+        pass.parts(fp8).into_iter().map(|(part, bytes)| (expert_field(pass, fp8, part), bytes)).collect();
     let mut reduced = Vec::new();
     let mut active = 0;
     for mut b in blocks.drain(..) {
@@ -340,7 +359,7 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers:
         }
         for (name, _, bytes) in b.members.drain(..) {
             let field = expert(name).ok_or("missing expert layer")?;
-            let Some(want) = pass.view_bytes(field, fp8) else { continue };
+            let Some(&want) = views.get(field) else { continue };
             if want > bytes {
                 return Err(format!("insufficient Direct grouped capacity for {name}"));
             }
@@ -354,7 +373,7 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers:
             active += 1;
         }
     }
-    if active != layers as u64 * pass.views(fp8) {
+    if active != layers * views.len() {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{}",
             pass.rows
@@ -1684,7 +1703,7 @@ impl RowsPlan {
         format!("{output}#raw")
     }
 
-    /// The private slot words of one FP8 expert layer (`rows::Fp8::words`).
+    /// The private slot words of one FP8 expert layer ([`Part::Words`]).
     pub(in super::super) fn fp8_words(layer: usize) -> String {
         format!("L{layer}_mw_words#raw")
     }
@@ -1709,8 +1728,8 @@ impl RowsPlan {
                 .bytes;
             staged.push((Self::fp8_raw(&output), bytes, sequence));
         }
-        if self.layout.fp8_experts() && self.rows <= 8 {
-            let bytes = super::super::rows::WORDS_BYTES;
+        let words = self.experts.parts(self.layout.fp8_experts()).into_iter().find(|p| p.0 == Part::Words);
+        if let Some((_, bytes)) = words {
             staged.extend((0..super::LAYERS).map(|l| (Self::fp8_words(l), bytes, false)));
         }
         for (name, bytes, sequence) in staged {

@@ -1,34 +1,33 @@
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
-use super::*;
-use super::super::replay::{row_box, split, CORES};
-use super::super::wide_prompt::{is_wide_rows, wide_build};
-use crate::engine::direct_experts::{Pass, SlotShape};
+use super::{rows, Layer, Part, Pass, SlotShape, Step, WIDE_BUILDS};
+use crate::engine::direct_abi::{dense, pin, row_box, split, Pinned as Program, CORES, ONE};
 use g2cf_exec::{
-    packets::PacketError,
+    arena::Span,
+    packets::{dag::CompactTrain, PacketError},
     tpc::{
         Element::{I32, U32},
         IndexSpace, KernelSpec,
         Operand::{Input, Output},
-        U32Slice,
+        Tensor, U32Slice,
     },
 };
 
-pub(super) const GROUP: &str = "direct_rows_group_gaudi2.o";
+pub(crate) const GROUP: &str = "direct_rows_group_gaudi2.o";
 /// The grouping program of every wide prompt tile: it reads the width from its tensors.
-pub(super) const GROUP_WIDE: &str = "direct_rows_group_wide_gaudi2.o";
-pub(super) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
-pub(super) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
-pub(super) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP_WIDE_TEXT_SHA384: [u8; 48] = abi::pin("4d06a5d5da65f52f4e9d71007e93723f086a6dc18675e40a3ad19b48fae8ad1394a4930fa9828aac70d982221035f4fd");
-const GROUP_TRIM_TEXT_SHA384: [u8; 48] = abi::pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
-const COMB_PAD_TEXT_SHA384: [u8; 48] = abi::pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
+pub(crate) const GROUP_WIDE: &str = "direct_rows_group_wide_gaudi2.o";
+pub(crate) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
+pub(crate) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
+pub(crate) const COPY: &str = "direct_rows_copy_gaudi2.o";
+const GROUP_WIDE_TEXT_SHA384: [u8; 48] = pin("4d06a5d5da65f52f4e9d71007e93723f086a6dc18675e40a3ad19b48fae8ad1394a4930fa9828aac70d982221035f4fd");
+const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
+const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
 /// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
 /// commit is active on a non-batched single-user replay plan.
 // TODO(rusty-bends-overhaul): T=64 route trimming never enables on batched, wide-prompt,
 // non-commit, or non-64-row steps.
-pub(super) const fn t64_route_trim(
+pub(crate) const fn t64_route_trim(
     rows: u64,
     prefill_commit: bool,
     batched: bool,
@@ -45,13 +44,23 @@ pub(super) const SLICE: U32Slice = U32Slice {
     offset_scalar: 0,
     words: 64,
 };
+/// The widths of a grouped pass above 64 rows.
+// TODO(rusty-bends-overhaul): a pass of any of these has at most the 1,024 slots of the wide
+// grouping program, with slots of 32 or 64 rows.
+pub(super) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
+
 // TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
-// every wide prompt width to the authenticated wide object.
+// every wide width to the authenticated wide object.
 fn width(t: u32) -> std::result::Result<(), PacketError> {
-    if !matches!(t, 16 | 32 | 64) && !is_wide_rows(u64::from(t)) {
+    if !matches!(t, 16 | 32 | 64) && !WIDE_ROWS.contains(&t) {
         return Err(PacketError::Job);
     }
     Ok(())
+}
+
+/// A pass of `t` rows of eight routes to 256 experts.
+const fn step_experts(t: u64, slots: SlotShape) -> Pass {
+    Pass { rows: t, routes: 8, experts: 256, slots }
 }
 
 fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -60,18 +69,19 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
     };
     let t = id.size[1];
     width(t)?;
-    if s.len() != usize::from(t > 64) || *g != experts::ONE {
+    if s.len() != usize::from(t > 64) || *g != ONE {
         return Err(PacketError::Job);
     }
-    rows::dense(id, &[8, t], 4)?;
-    rows::dense(pos, &[8, t], 4)?;
+    dense(id, &[8, t], 4)?;
+    dense(pos, &[8, t], 4)?;
     // (the wide program takes the rows of a slot as its scalar)
     let pass = pass_of(t, s.first().map_or(8, |&rows| rows)).ok_or(PacketError::Job)?;
     let slots = (pass.lists() * pass.slots.per_list()) as u32;
-    rows::dense(words, &[slots], 4)?;
-    rows::dense(count, &[slots], 4)
+    dense(words, &[slots], 4)?;
+    dense(count, &[slots], 4)
 }
-/// A pass of `t` rows with slots of `height`: eight up to 64 rows, a taller one above.
+/// A pass of `t` rows with slots of `height`, if a program groups it: the base one fills slots of
+/// eight up to 64 rows, the wide one taller slots above.
 fn pass_of(t: u32, height: u32) -> Option<Pass> {
     let shape = SlotShape::new(height.into(), SLICE.words.into())?;
     ((t > 64) == (shape != SlotShape::SMALL)).then_some(step_experts(t.into(), shape))
@@ -89,14 +99,14 @@ fn validate_group_trim(
     let [id, cur0, pos, words, count] = a else {
         return Err(PacketError::Job);
     };
-    if id.size[1] != 64 || !s.is_empty() || *g != experts::ONE {
+    if id.size[1] != 64 || !s.is_empty() || *g != ONE {
         return Err(PacketError::Job);
     }
-    rows::dense(id, &[8, 64], 4)?;
-    rows::dense(cur0, &[1], 4)?;
-    rows::dense(pos, &[8, 64], 4)?;
-    rows::dense(words, &[320], 4)?;
-    rows::dense(count, &[320], 4)
+    dense(id, &[8, 64], 4)?;
+    dense(cur0, &[1], 4)?;
+    dense(pos, &[8, 64], 4)?;
+    dense(words, &[320], 4)?;
+    dense(count, &[320], 4)
 }
 fn validate_comb_pad(
     a: &[Tensor],
@@ -112,11 +122,11 @@ fn validate_copy(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result
     let ([words, dst], [offset]) = (a, s) else {
         return Err(PacketError::Job);
     };
-    if *offset >= 32 || *g != experts::ONE {
+    if *offset >= 32 || *g != ONE {
         return Err(PacketError::Job);
     }
-    rows::dense(words, &[64], 4)?;
-    rows::dense(dst, &[64 + offset], 4)
+    dense(words, &[64], 4)?;
+    dense(dst, &[64 + offset], 4)
 }
 // TODO(rusty-bends-overhaul): complete gate, up and activation planes of one 64-slot list, and
 // one bounded count per slot. The kernel reads the slot height from its tensors.
@@ -127,9 +137,9 @@ fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resu
     if !matches!(gu.size[1], 8 | 32 | 64) || *g != slot_grid(gu.size[1]) {
         return Err(PacketError::Job);
     }
-    rows::dense(gu, &[1024, gu.size[1], 64], 2)?;
-    rows::dense(count, &[64], 4)?;
-    rows::dense(act, &[512, gu.size[1], 64], 2)
+    dense(gu, &[1024, gu.size[1], 64], 2)?;
+    dense(count, &[64], 4)?;
+    dense(act, &[512, gu.size[1], 64], 2)
 }
 fn row_grid(t: u32) -> IndexSpace {
     split([t, 1], [row_box(t), 1])
@@ -151,15 +161,15 @@ fn check(
     if s != [8] || *g != row_grid(t) {
         return Err(PacketError::Job);
     }
-    let row = |v: &Tensor| rows::dense(v, &[2048, t], 2);
+    let row = |v: &Tensor| dense(v, &[2048, t], 2);
     let pool = |v: &Tensor| {
         let pooled = v.size[1];
         if !is_pool(t, pooled) {
             return Err(PacketError::Job);
         }
-        rows::dense(v, &[2048, pooled], 2)
+        dense(v, &[2048, pooled], 2)
     };
-    let positions = |v: &Tensor| rows::dense(v, &[8, t], 4);
+    let positions = |v: &Tensor| dense(v, &[8, t], 4);
     match (a, combine) {
         ([x, pos, xg], false) => {
             row(x)?;
@@ -176,12 +186,12 @@ fn check(
         _ => Err(PacketError::Job),
     }
 }
-#[cfg_attr(not(test), allow(dead_code))]
-fn programs(t: u32) -> Result<[Program; 5]> {
+#[cfg(test)]
+fn programs(t: u32) -> super::Result<[Program; 5]> {
     programs_with_mode(step_experts(t.into(), SlotShape::of_rows(t.into())), false)
 }
 
-fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
+fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
     let (t, slots) = (u32::try_from(pass.rows)?, pass.slots);
     width(t)?;
     if pass_of(t, slots.rows() as u32) != Some(pass) {
@@ -190,8 +200,7 @@ fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
     if trim && t != 64 {
         return Err(format!("T64 route trim requested for T={t}").into());
     }
-    let w = rows::Rows::new(8)?;
-    let [mut gather, mut swiglu, mut reduce] = rows::programs(w)?;
+    let [mut gather, mut swiglu, mut reduce] = rows::programs(rows::Rows::new(8)?);
     gather.space = row_grid(t);
     reduce.space = gather.space;
     gather.spec.validate = |a, s, g| check(a, s, g, false);
@@ -208,7 +217,7 @@ fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
         Program {
             file: GROUP_TRIM,
             scalars: &[],
-            space: experts::ONE,
+            space: ONE,
             spec: KernelSpec {
                 text_sha384: GROUP_TRIM_TEXT_SHA384,
                 operands: &[Input(I32), Input(I32), Output(I32), Output(U32), Output(I32)],
@@ -222,14 +231,14 @@ fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
             (65.., _) => (GROUP_WIDE, GROUP_WIDE_TEXT_SHA384, &[32]),
             _ => (
                 GROUP,
-                abi::pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
+                pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
                 &[],
             ),
         };
         Program {
             file: group_file,
             scalars,
-            space: experts::ONE,
+            space: ONE,
             spec: KernelSpec {
                 text_sha384: group_sha,
                 operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
@@ -238,11 +247,11 @@ fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
             },
         }
     };
-    let swiglu = wide_build(swiglu, t.into());
+    let swiglu = if t > 64 { swiglu.rebuilt(WIDE_BUILDS) } else { swiglu };
     Ok([
         group_prog,
-        Program {file:COPY,scalars:&[0],space:experts::ONE,
-            spec:KernelSpec{text_sha384:abi::pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
+        Program {file:COPY,scalars:&[0],space:ONE,
+            spec:KernelSpec{text_sha384:pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
               operands:&[Input(U32),Output(U32)],scalar_words:1,validate:validate_copy}},
         gather,swiglu,reduce
     ])
@@ -270,10 +279,10 @@ fn validate_gather_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::
     if !is_pool(t, pooled) {
         return Err(PacketError::Job);
     }
-    rows::dense(x, &[2048, t], 2)?;
-    rows::dense(pos, &[8, t], 4)?;
-    rows::dense(xg, &[2048, pooled], 1)?;
-    rows::dense(xs, &[1, pooled], 4)
+    dense(x, &[2048, t], 2)?;
+    dense(pos, &[8, t], 4)?;
+    dense(xg, &[2048, pooled], 1)?;
+    dense(xs, &[1, pooled], 4)
 }
 
 fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -289,14 +298,14 @@ fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
     if !is_pool(t, pooled) {
         return Err(PacketError::Job);
     }
-    rows::dense(yb, &[2048, pooled], 2)?;
-    rows::dense(s3, &[2048, 256], 4)?;
-    rows::dense(scale, &[1, pooled], 4)?;
+    dense(yb, &[2048, pooled], 2)?;
+    dense(s3, &[2048, 256], 4)?;
+    dense(scale, &[1, pooled], 4)?;
     for v in [pos, rid, rw] {
-        rows::dense(v, &[8, t], 4)?;
+        dense(v, &[8, t], 4)?;
     }
-    rows::dense(add, &[2048, t], 2)?;
-    rows::dense(out, &[2048, t], 2)
+    dense(add, &[2048, t], 2)?;
+    dense(out, &[2048, t], 2)
 }
 
 // TODO(rusty-bends-overhaul): one list of 64 slots, each as high as its pass makes them; the
@@ -310,7 +319,7 @@ fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::
 }
 
 /// The FP8 gather, SwiGLU and combine of a grouped pass.
-fn fp8_programs(pass: Pass) -> Result<[Program; 3]> {
+fn fp8_programs(pass: Pass) -> super::Result<[Program; 3]> {
     let (t, slots) = (u32::try_from(pass.rows)?, pass.slots);
     width(t)?;
     let [mut gather, mut swiglu, mut comb] = rows::fp8_programs(rows::Rows::new(8)?);
@@ -320,246 +329,103 @@ fn fp8_programs(pass: Pass) -> Result<[Program; 3]> {
     gather.spec.validate = validate_gather_fp8;
     comb.space = comb_space(t);
     comb.spec.validate = validate_comb_fp8;
-    Ok([gather, swiglu, comb].map(|p| wide_build(p, t.into())))
+    Ok([gather, swiglu, comb].map(|p| if t > 64 { p.rebuilt(WIDE_BUILDS) } else { p }))
 }
 
-impl Bound<'_> {
-    /// The grouped pass over FP8 expert banks. The route plan and its words
-    /// are the BF16 ones; the padded-row trim has no FP8 combine yet.
-    // TODO(rusty-bends-overhaul): each batch's SwiGLU reads the same 64 words
-    // as its W12 and W3 trains, and every scale row it writes is its own.
-    fn grouped_fp8(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
-        let t = u32::try_from(self.p.rows)?;
-        let [plan, copy, ..] = programs_with_mode(self.p.experts, false)?;
-        let [gather, swiglu, combine] = fp8_programs(self.p.experts)?;
-        let batches = self.p.experts.lists();
-        // Rows of one slot, and of one list of 64 slots.
-        let height = self.p.experts.slots.rows() as u32;
-        let list = self.p.experts.slots.list_rows();
-        let pooled = list * batches;
-        let (dim, ids) = ([2048, t], [8, t]);
-        let slots = [64 * batches as u32];
-        let name = |s: &str| format!("L{l}_{s}");
-        let tensor = |s: &str| self.t(&name(s));
-        let bank = |s: &str| self.b.bank(&name(s));
-        let pos = tensor("mw_pos")?;
-        let cnt = tensor("mw_scnt")?.subspan(0, 256 * batches)?;
-        let xg = tensor("mw_xg8")?.subspan(0, 2048 * pooled)?;
-        let xs = tensor("mw_xs2")?.subspan(0, 4 * pooled)?;
-        let yb = tensor("mw_yb2")?.subspan(0, 4096 * pooled)?;
-        let scale = tensor("mw_as2")?.subspan(0, 4 * pooled)?;
-        let words = self.id_lines.subspan(
-            self.p.rows * CACHE_LINE + l as u64 * batches * 512,
-            256 * batches,
-        )?;
-        if storage.overlaps(words) || !self.b.disjoint(words) {
-            return Err("overlapping expert words".into());
-        }
-        let routes = storage.subspan(offset, 512 * batches)?;
-        let v = |s, d: &[u32]| Tensor::dense(s, d);
-        let pooled = u32::try_from(pooled)?;
-        let mut ops = vec![
-            Work::kernel(
-                plan,
-                vec![v(tensor("rid")?, &ids)?, v(pos, &ids)?, v(words, &slots)?, v(cnt, &slots)?],
-                None,
-            )?,
-            Work::kernel(
-                gather,
-                vec![
-                    v(tensor("h2")?, &dim)?,
-                    v(pos, &ids)?,
-                    v(xg, &[2048, pooled])?,
-                    v(xs, &[1, pooled])?,
-                ],
-                None,
-            )?,
-        ];
-        let input = g2cf_mme_desc::Input::Fp8_143 {
-            bias_a: crate::engine::direct_fp8::FP8_BIAS,
-            bias_b: crate::engine::direct_fp8::FP8_BIAS,
-        };
-        for batch in 0..batches {
-            let route = routes.subspan(batch * 512, 512)?;
-            let w = words.subspan(batch * 256, 256)?;
-            let at = |i| route.subspan(i * 256u64, 256);
-            for i in 0u64..2 {
-                let (out, off) = SLICE.descriptor(storage, at(i)?)?;
-                ops.push(Work::kernel(copy, vec![v(w, &[64])?, out], Some(off))?);
-            }
-            let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
-                Ok(Work::Routed(
-                    CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, k * n, c, at(i)?)?,
-                    64,
-                ))
-            };
-            let sub = |s: &str, n: u64| -> Result<Span> {
-                Ok(tensor(&format!("mw_w{batch}_{s}"))?.subspan(0, n)?)
-            };
-            let gu = sub("GU", list * 2048)?;
-            let act = sub("ACT8", list * 512)?;
-            let rows = |s: Span, n: u64| s.subspan(batch * list * n, list * n);
-            ops.push(train(2048, 1024, rows(xg, 2048)?, bank("EW12")?, gu, 0)?);
-            ops.push(Work::kernel(
-                swiglu,
-                vec![
-                    v(gu, &[1024, height, 64])?,
-                    v(bank("EW12_scale")?, &[1024, 256])?,
-                    v(rows(xs, 4)?, &[1, height, 64])?,
-                    v(cnt.subspan(batch * 256, 256)?, &[64])?,
-                    v(w, &[64])?,
-                    v(act, &[512, height, 64])?,
-                    v(rows(scale, 4)?, &[1, height, 64])?,
-                ],
-                Some(0),
-            )?);
-            ops.push(train(512, 2048, act, bank("EW3")?, rows(yb, 4096)?, 1)?);
-        }
-        ops.push(Work::kernel(
-            combine,
-            vec![
-                v(yb, &[2048, pooled])?,
-                v(bank("EW3_scale")?, &[2048, 256])?,
-                v(scale, &[1, pooled])?,
-                v(pos, &ids)?,
-                v(tensor("rid")?, &ids)?,
-                v(tensor("rw")?, &ids)?,
-                v(tensor("mo")?, &dim)?,
-                v(tensor("mlp_sr")?, &dim)?,
-            ],
-            None,
-        )?);
-        Ok(ops)
+/// The steps of a grouped pass. Both precisions share the route plan and its words.
+// TODO(rusty-bends-overhaul): each assignment owns one row of the group. W12, the FP8 activation
+// and W3 of a list see the same 64 words and use exactly the same slot rows.
+pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super::Result<Vec<Step>> {
+    let t = u32::try_from(pass.rows)?;
+    let [plan, copy, gather, swiglu, combine] = programs_with_mode(pass, l.real_rows.is_some())?;
+    let (gather, swiglu, combine) = match l.scales {
+        // (the padded-row trim has no FP8 combine yet)
+        Some(_) if l.real_rows.is_some() => return Err("no FP8 expert pass leaves out padded rows".into()),
+        Some(_) => fp8_programs(pass)?.into(),
+        None => (gather, swiglu, combine),
+    };
+    let lists = pass.lists();
+    // Rows of one slot, of one list of 64 slots, and of all lists.
+    let (height, list) = (pass.slots.rows() as u32, pass.slots.list_rows());
+    let pooled = u32::try_from(pass.pooled_rows())?;
+    let (dim, ids, slots) = ([2048, t], [8, t], [64 * lists as u32]);
+    let own = |part| l.own.get(part);
+    let v = |s, d: &[u32]| Tensor::dense(s, d);
+    let (pos, cnt) = (own(Part::Places)?, own(Part::Counts)?);
+    let (xg, yb) = (own(Part::Input)?, own(Part::Output)?);
+    let scales = match l.scales {
+        Some([s12, s3]) => Some((s12, s3, own(Part::InputScales)?, own(Part::ActivationScales)?)),
+        None => None,
+    };
+    let words = l.lines.ok_or("no lines for the expert words")?.subspan(0, 256 * lists)?;
+    if storage.overlaps(words) || l.own.0.iter().any(|p| p.1.overlaps(words)) {
+        return Err("overlapping expert words".into());
     }
+    let routes = storage.subspan(offset, 512 * lists)?;
 
-    // TODO(rusty-bends-overhaul): each assignment owns one row of the group.
-    // W12 and W3 see the same 64 words and use exactly the same position indices.
-    pub(super) fn grouped(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
-        if l >= LAYERS {
-            return Err("bad expert layer".into());
-        }
-        if self.p.layout.fp8_experts() {
-            return self.grouped_fp8(l, storage, offset);
-        }
-        let t = u32::try_from(self.p.rows)?;
-        let trim = t64_route_trim(
-            self.p.rows,
-            self.prefill_commit,
-            self.p.batched,
-            self.p.prompt_only,
-        );
-        let [plan, copy, gather, swiglu, combine] = programs_with_mode(self.p.experts, trim)?;
-        let batches = self.p.experts.lists();
-        // Rows of one slot, and of one list of 64 slots.
-        let height = self.p.experts.slots.rows();
-        let list = self.p.experts.slots.list_rows();
-        let dim = [2048, t];
-        let ids = [8, t];
-        let slots = [64 * batches as u32];
-        let all = [2048, height as u32 * slots[0]];
-        let name = |s: &str| format!("L{l}_{s}");
-        let tensor = |s: &str| self.t(&name(s));
-        let bank = |s: &str| self.b.bank(&name(s));
-        let pos = tensor("mw_pos")?;
-        let cnt = tensor("mw_scnt")?.subspan(0, 256 * batches)?;
-        let xg = tensor("mw_xg2")?.subspan(0, 4096 * list * batches)?;
-        let yb = tensor("mw_yb2")?.subspan(0, xg.bytes())?;
-        let ids_bytes = 256 * batches;
-        let words = self.id_lines.subspan(
-            self.p.rows * CACHE_LINE + l as u64 * batches * 512,
-            ids_bytes,
-        )?;
-        if storage.overlaps(words) || !self.b.disjoint(words) {
-            return Err("overlapping expert words".into());
-        }
-        let routes = storage.subspan(offset, 512 * batches)?;
-        let v = |s, d: &[u32]| Tensor::dense(s, d);
-        let plan_args = if trim {
-            vec![
-                v(tensor("rid")?, &ids)?,
-                v(self.t("sp_rp_first")?, &[1])?,
-                v(pos, &ids)?,
-                v(words, &slots)?,
-                v(cnt, &slots)?,
-            ]
-        } else {
-            vec![
-                v(tensor("rid")?, &ids)?,
-                v(pos, &ids)?,
-                v(words, &slots)?,
-                v(cnt, &slots)?,
-            ]
-        };
-        let mut ops = vec![
-            Work::kernel(plan, plan_args, None)?,
-            Work::kernel(
-                gather,
-                vec![v(tensor("h2")?, &dim)?, v(pos, &ids)?, v(xg, &all)?],
-                None,
-            )?,
-        ];
-        for batch in 0..batches {
-            let route = routes.subspan(batch * 512, 512)?;
-            let w = words.subspan(batch * 256, 256)?;
-            let at = |i| route.subspan(i * 256u64, 256);
-            for i in 0u64..2 {
-                let (out, off) = SLICE.descriptor(storage, at(i)?)?;
-                ops.push(Work::kernel(copy, vec![v(w, &[64])?, out], Some(off))?);
-            }
-            let slice = |s: Span| s.subspan(batch * list * 4096, list * 4096);
-            let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
-                Ok(Work::Routed(
-                    CompactTrain::new(
-                        k,
-                        n,
-                        height as u32,
-                        64,
-                        &[(64, g2cf_mme_desc::Input::Bf16)],
-                        a,
-                        b,
-                        256,
-                        2 * k * n,
-                        c,
-                        at(i)?,
-                    )?,
-                    64,
-                ))
-            };
-            let sub = |s: &str, n: u64| -> Result<Span> {
-                Ok(tensor(&format!("mw_w{batch}_{s}"))?.subspan(0, n)?)
-            };
-            let gu = sub("GU", list * 2048)?;
-            let act = sub("ACT", list * 1024)?;
-            ops.push(train(2048, 1024, slice(xg)?, bank("EW12")?, gu, 0)?);
-            ops.push(Work::kernel(
-                swiglu,
-                vec![
-                    v(gu, &[1024, height as u32, 64])?,
-                    v(cnt.subspan(batch * 256, 256)?, &[64])?,
-                    v(act, &[512, height as u32, 64])?,
-                ],
-                None,
-            )?);
-            ops.push(train(512, 2048, act, bank("EW3")?, slice(yb)?, 1)?);
-        }
-        ops.push(Work::kernel(
-            combine,
-            vec![
-                v(yb, &all)?,
-                v(pos, &ids)?,
-                v(tensor("rw")?, &ids)?,
-                v(tensor("mo")?, &dim)?,
-                v(tensor("mlp_sr")?, &dim)?,
-            ],
-            None,
-        )?);
-        Ok(ops)
+    let mut grouped = vec![v(l.rid, &ids)?];
+    if let Some(real) = l.real_rows {
+        grouped.push(v(real, &[1])?);
     }
+    grouped.extend([v(pos, &ids)?, v(words, &slots)?, v(cnt, &slots)?]);
+    let mut gathered = vec![v(l.x, &dim)?, v(pos, &ids)?, v(xg, &[2048, pooled])?];
+    if let Some((_, _, xs, _)) = scales {
+        gathered.push(v(xs, &[1, pooled])?);
+    }
+    let mut steps = vec![Step::kernel(plan, grouped, None)?, Step::kernel(gather, gathered, None)?];
+    // (bytes of one input value, which the banks share)
+    let (input, code) = match scales {
+        Some(_) => {
+            let bias = crate::engine::direct_fp8::FP8_BIAS;
+            (g2cf_mme_desc::Input::Fp8_143 { bias_a: bias, bias_b: bias }, 1)
+        }
+        None => (g2cf_mme_desc::Input::Bf16, 2),
+    };
+    for n in 0..lists {
+        let route = routes.subspan(n * 512, 512)?;
+        let w = words.subspan(n * 256, 256)?;
+        let at = |i| route.subspan(i * 256u64, 256);
+        for i in 0u64..2 {
+            let (out, word) = SLICE.descriptor(storage, at(i)?)?;
+            steps.push(Step::kernel(copy, vec![v(w, &[64])?, out], Some(word))?);
+        }
+        let rows = |s: Span, bytes: u64| s.subspan(n * list * bytes, list * bytes);
+        let train = |k: u32, n: u32, a, b, c, i| -> super::Result<Step> {
+            let train = CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, code * k * n, c, at(i)?)?;
+            Ok(Step::Routed(train, 64))
+        };
+        let (gu, act) = (own(Part::GateUp(n))?, own(Part::Activation(n))?);
+        steps.push(train(2048, 1024, rows(xg, 2048 * u64::from(code))?, l.w12, gu, 0)?);
+        let (gate_up, activation) = (v(gu, &[1024, height, 64])?, v(act, &[512, height, 64])?);
+        let count = v(cnt.subspan(n * 256, 256)?, &[64])?;
+        steps.push(match scales {
+            Some((s12, _, xs, scale)) => {
+                let row = |s| -> super::Result<Tensor> { Ok(v(rows(s, 4)?, &[1, height, 64])?) };
+                let args = vec![gate_up, v(s12, &[1024, 256])?, row(xs)?, count, v(w, &[64])?, activation, row(scale)?];
+                Step::kernel(swiglu, args, Some(0))?
+            }
+            None => Step::kernel(swiglu, vec![gate_up, count, activation], None)?,
+        });
+        steps.push(train(512, 2048, act, l.w3, rows(yb, 4096)?, 1)?);
+    }
+    let mut summed = vec![v(yb, &[2048, pooled])?];
+    if let Some((_, s3, _, scale)) = scales {
+        summed.extend([v(s3, &[2048, 256])?, v(scale, &[1, pooled])?]);
+    }
+    summed.push(v(pos, &ids)?);
+    if scales.is_some() {
+        summed.push(v(l.rid, &ids)?);
+    }
+    summed.extend([v(l.rw, &ids)?, v(l.add, &dim)?, v(l.out, &dim)?]);
+    steps.push(Step::kernel(combine, summed, None)?);
+    Ok(steps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_abi::grid;
+    use g2cf_exec::arena::Arena;
 
     #[test]
     fn grouped_publisher_is_bounded_to_the_measured_prompt_pass() {
@@ -571,23 +437,23 @@ mod tests {
             view(2048, &[256]),
             view(3072, &[256]),
         ];
-        validate_group(&inputs, &[], &experts::ONE).unwrap();
+        validate_group(&inputs, &[], &ONE).unwrap();
         for i in 0..4 {
             let mut wrong = inputs.clone();
             wrong[i] = view(4096, &[4, 64]);
-            assert!(validate_group(&wrong, &[], &experts::ONE).is_err());
+            assert!(validate_group(&wrong, &[], &ONE).is_err());
         }
-        assert!(validate_group(&inputs, &[0], &experts::ONE).is_err());
+        assert!(validate_group(&inputs, &[0], &ONE).is_err());
         assert!(validate_group(&inputs, &[], &row_grid(32)).is_err());
-        for t in [0, 1, 4, 8, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257, 1024] {
+        for t in [0, 1, 4, 8, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257, 768, 4096] {
             assert!(programs(t).is_err());
         }
         programs(16).unwrap();
         programs(32).unwrap();
         programs(64).unwrap();
-        programs(128).unwrap();
-        programs(256).unwrap();
-        programs(512).unwrap();
+        for t in WIDE_ROWS {
+            programs(t).unwrap();
+        }
     }
 
     #[test]
@@ -599,6 +465,10 @@ mod tests {
             (64, 128, 268, 5, 6),
             (64, 256, 284, 5, 11),
             (64, 512, 316, 5, 22),
+            (32, 1024, 504, 8, 43),
+            (32, 2048, 760, 12, 86),
+            (64, 1024, 380, 6, 43),
+            (64, 2048, 508, 8, 86),
         ] {
             let rows = u64::from(t);
             let pass = pass_of(t, height).unwrap();
@@ -614,23 +484,24 @@ mod tests {
                 assert_eq!(p[i].space.box_size, [points, 1, 1, 1, 1]);
             }
 
-            let a = Arena::hbm(0x1001_6000_0000_0000, 65536).unwrap().backing();
+            let a = Arena::hbm(0x1001_6000_0000_0000, 1 << 20).unwrap().backing();
             let view =
                 |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
+            let slot_words = |n: u32| view(128 << 10, 4 * u64::from(n), &[n]);
             let mut args = [
                 view(0, 32 * rows, &[8, t]),
-                view(16384, 32 * rows, &[8, t]),
-                view(32768, 4 * u64::from(words), &[words]),
-                view(36864, 4 * u64::from(words), &[words]),
+                view(64 << 10, 32 * rows, &[8, t]),
+                slot_words(words),
+                view(192 << 10, 4 * u64::from(words), &[words]),
             ];
-            validate_group(&args, &[height], &experts::ONE).unwrap();
-            for slots in [256u32, 280, 312, 319, 321, 448, 512] {
-                args[2] = view(32768, 4 * u64::from(slots), &[slots]);
-                assert!(validate_group(&args, &[height], &experts::ONE).is_err(), "{slots}");
+            validate_group(&args, &[height], &ONE).unwrap();
+            for slots in [256, peak as u32, words - 64, words - 1, words + 1, words + 64] {
+                args[2] = slot_words(slots);
+                assert!(validate_group(&args, &[height], &ONE).is_err(), "{slots}");
             }
-            args[2] = view(32768, 4 * u64::from(words), &[words]);
+            args[2] = slot_words(words);
             for scalars in [&[][..], &[0], &[8], &[48], &[128], &[height, 0]] {
-                assert!(validate_group(&args, scalars, &experts::ONE).is_err(), "{scalars:?}");
+                assert!(validate_group(&args, scalars, &ONE).is_err(), "{scalars:?}");
             }
             assert!(validate_group(&args, &[height], &row_grid(t)).is_err());
         }
@@ -657,7 +528,7 @@ mod tests {
             for wrong in [1, 7, 16, 33, 128] {
                 assert!((swiglu.spec.validate)(&lists(wrong), &[], &swiglu.space).is_err(), "{wrong}");
             }
-            assert!((swiglu.spec.validate)(&lists(height), &[], &experts::ONE).is_err());
+            assert!((swiglu.spec.validate)(&lists(height), &[], &ONE).is_err());
 
             let rows = u64::from(t);
             let line = |at| view(at, 4096 * rows, &[2048, t]);
@@ -720,6 +591,10 @@ mod tests {
             words[s] = w;
         }
         GroupSim { pos, words, scnt }
+    }
+
+    fn programs_of(t: u64) -> Pass {
+        step_experts(t, SlotShape::of_rows(t))
     }
 
     fn pass<const T: usize, const C: usize>() -> Pass {
@@ -806,10 +681,13 @@ mod tests {
             assert_eq!(slots, n / C);
             assert!(sim.scnt[..slots].iter().all(|&c| c == C as i32));
         }
-        // Exactly four full lists, then the first slot of the fifth when one expert gets a row more than a slot holds.
+        // Equal shares for all experts, which fill whole lists, then the first slot of the next
+        // list when one expert gets a row more than its slots hold.
+        let each = (n / 256).div_ceil(C);
+        let full = 256 * each;
         let mut ids: Vec<i32> = (0..n).map(|i| ((i * 73 + 19) % 256) as i32).collect();
-        assert_eq!(used(&ids).0, 256);
-        let mut spare = C + 1 - ids.iter().filter(|&&e| e == 0).count();
+        assert_eq!(used(&ids).0, full);
+        let mut spare = each * C + 1 - ids.iter().filter(|&&e| e == 0).count();
         let mut kept = [false; 256];
         for e in &mut ids {
             let first = !std::mem::replace(&mut kept[*e as usize], true);
@@ -819,8 +697,8 @@ mod tests {
             }
         }
         let (slots, sim) = used(&ids);
-        assert_eq!((slots, spare), (257, 0));
-        assert!(sim.words[256] != 0 && sim.scnt.contains(&(C as i32)));
+        assert_eq!((slots, spare), (full + 1, 0));
+        assert!(sim.words[full] != 0 && sim.scnt.contains(&(C as i32)));
         // Any ID outside the bank publishes nothing but one refused word.
         for bad in [-1i32, 256, i32::MIN, i32::MAX] {
             for at in [0, n / 2 - 1, n - 1] {
@@ -846,20 +724,24 @@ mod tests {
         wide_group_handles_skew_peaks_and_boundaries::<256, 64>();
         wide_group_handles_skew_peaks_and_boundaries::<512, 32>();
         wide_group_handles_skew_peaks_and_boundaries::<512, 64>();
+        wide_group_handles_skew_peaks_and_boundaries::<1024, 32>();
+        wide_group_handles_skew_peaks_and_boundaries::<1024, 64>();
+        wide_group_handles_skew_peaks_and_boundaries::<2048, 32>();
+        wide_group_handles_skew_peaks_and_boundaries::<2048, 64>();
     }
 
     #[test]
     fn two_lists_cover_sixteen_rows_and_preserve_counter_bounds() {
         // 16 rows x 8 routes = 128 assignments across D <= 128 experts need at most
         // D + (128 - D) / 8 <= 128 slots = 2 x 64-slot lists, and at least ceil(128 / 8) = 16 slots
-        // (32 patched descriptors across W12 + W3, matching route_batches(16) * 2 * 8).
+        // (32 patched descriptors across W12 + W3, matching lists() * 2 * 8).
         let most = (8u64..=128).map(|d| d + (128 - d) / 8).max().unwrap();
         assert_eq!(most, 128);
-        assert_eq!(route_batches(16), most.div_ceil(64));
-        assert_eq!(route_batches(16), 2);
+        assert_eq!(programs_of(16).lists(), most.div_ceil(64));
+        assert_eq!(programs_of(16).lists(), 2);
         let w8 = rows::Rows::new(8).unwrap();
         let min_patched = 2 * (8 * 16u64).div_ceil(8);
-        let max_patched = route_batches(16) * u64::from(w8.words());
+        let max_patched = programs_of(16).lists() * u64::from(w8.words());
         assert!(rows::counters(w8, 2, min_patched, max_patched - min_patched));
         assert!(!rows::counters(w8, 2, min_patched - 2, max_patched - min_patched + 2));
         assert!(rows::counters(w8, 2, max_patched, 0));
@@ -873,15 +755,15 @@ mod tests {
             view(1024, 512, &[128]),
             view(1536, 512, &[128]),
         ];
-        validate_group(&args, &[], &experts::ONE).unwrap();
+        validate_group(&args, &[], &ONE).unwrap();
         for slots in [64u32, 127, 129, 256, 320] {
             args[2] = view(1024, 4 * u64::from(slots), &[slots]);
-            assert!(validate_group(&args, &[], &experts::ONE).is_err());
+            assert!(validate_group(&args, &[], &ONE).is_err());
         }
         let [_, _, gather, swiglu, combine] = programs(16).unwrap();
-        assert_eq!(gather.space, abi::grid([16, 1], 1));
-        assert_eq!(combine.space, abi::grid([16, 1], 1));
-        assert_eq!(swiglu.space, abi::grid([64, 1], 4));
+        assert_eq!(gather.space, grid([16, 1], 1));
+        assert_eq!(combine.space, grid([16, 1], 1));
+        assert_eq!(swiglu.space, grid([64, 1], 4));
         let row = view(4096, 2 * 2048 * 16, &[2048, 16]);
         let pos = view(131072, 512, &[8, 16]);
         let rw = view(131584, 512, &[8, 16]);
@@ -899,7 +781,7 @@ mod tests {
     fn five_lists_cover_the_worst_case_and_reject_the_wrong_word_count() {
         let most = (1u64..=256).map(|d| d + (512 - d) / 8).max().unwrap();
         assert_eq!(most, 288);
-        assert_eq!(route_batches(64), most.div_ceil(64));
+        assert_eq!(programs_of(64).lists(), most.div_ceil(64));
         let a = Arena::hbm(0x1001_6000_0000_0000, 8192).unwrap().backing();
         let view =
             |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
@@ -909,10 +791,10 @@ mod tests {
             view(4096, 1280, &[320]),
             view(6144, 1280, &[320]),
         ];
-        validate_group(&args, &[], &experts::ONE).unwrap();
+        validate_group(&args, &[], &ONE).unwrap();
         for slots in [256u32, 288, 319, 321, 512] {
             args[2] = view(4096, 4 * u64::from(slots), &[slots]);
-            assert!(validate_group(&args, &[], &experts::ONE).is_err());
+            assert!(validate_group(&args, &[], &ONE).is_err());
         }
     }
 
@@ -932,9 +814,9 @@ mod tests {
                     assert_eq!(dst.buffer.address() + 4 * shift, requested.address());
                     assert_eq!(dst.buffer.bytes(), 4 * shift + 256);
                     let args = [src.clone(), dst];
-                    validate_copy(&args, &[offset], &experts::ONE).unwrap();
-                    assert!(validate_copy(&args, &[offset + 1], &experts::ONE).is_err());
-                    assert!(validate_copy(&args, &[32], &experts::ONE).is_err());
+                    validate_copy(&args, &[offset], &ONE).unwrap();
+                    assert!(validate_copy(&args, &[offset + 1], &ONE).is_err());
+                    assert!(validate_copy(&args, &[32], &ONE).is_err());
                     cursor += 256;
                 }
             }
@@ -1040,20 +922,20 @@ mod tests {
             view(8192, 1280, &[320]),
             view(12288, 1280, &[320]),
         ];
-        validate_group_trim(&good, &[], &experts::ONE).unwrap();
-        assert!(validate_group_trim(&good[..4], &[], &experts::ONE).is_err());
-        assert!(validate_group_trim(&good, &[0], &experts::ONE).is_err());
+        validate_group_trim(&good, &[], &ONE).unwrap();
+        assert!(validate_group_trim(&good[..4], &[], &ONE).is_err());
+        assert!(validate_group_trim(&good, &[0], &ONE).is_err());
         assert!(validate_group_trim(&good, &[], &row_grid(64)).is_err());
         // Reject wrong cur0 extent, wrong T=32, wrong slots=256.
         let mut bad_cur0 = good.clone();
         bad_cur0[1] = view(2048, 8, &[2]);
-        assert!(validate_group_trim(&bad_cur0, &[], &experts::ONE).is_err());
+        assert!(validate_group_trim(&bad_cur0, &[], &ONE).is_err());
         let mut bad_t = good.clone();
         bad_t[0] = view(0, 1024, &[8, 32]);
-        assert!(validate_group_trim(&bad_t, &[], &experts::ONE).is_err());
+        assert!(validate_group_trim(&bad_t, &[], &ONE).is_err());
         let mut bad_slots = good.clone();
         bad_slots[3] = view(8192, 1024, &[256]);
-        assert!(validate_group_trim(&bad_slots, &[], &experts::ONE).is_err());
+        assert!(validate_group_trim(&bad_slots, &[], &ONE).is_err());
 
         // Combine pad validator accepts T=64 exact views and rejects T=32.
         let yb = view(1 << 20, 2 * 2048 * 2560, &[2048, 2560]);
@@ -1171,7 +1053,7 @@ mod tests {
 
         // Verify warm target band 44..=54 plus edges 1, 8, 32, 41, 63, 64.
         for active_t in [1usize, 8, 32, 41, 44, 45, 48, 50, 52, 54, 63, 64] {
-            let cur0 = replay::encode_rp_control(0, active_t, 64, true).unwrap();
+            let cur0 = (active_t as i32) << 24;
             let (sim, got_t) = simulate_group_trim(&ids, cur0);
             assert_eq!(got_t, active_t);
             // Active prefix positions are bit-identical to the full 64-row grouping.
@@ -1221,7 +1103,7 @@ mod tests {
         }
 
         // Invalid expert ID inside valid prefix fails closed with REFUSED; invalid ID in skipped tail is ignored.
-        let cur48 = replay::encode_rp_control(0, 48, 64, true).unwrap();
+        let cur48 = 48 << 24;
         let mut bad_valid = ids.clone();
         bad_valid[8 * 47 + 3] = 256;
         let (sim_bad, _) = simulate_group_trim(&bad_valid, cur48);

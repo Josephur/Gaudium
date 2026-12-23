@@ -1,6 +1,5 @@
-//! Grouped multi-row routed experts for Qwen4 BF16 verification on
-//! Direct-SCAL. Offline contract only: the T-row route publisher has no
-//! built or pinned object yet, so no device path can reach this module.
+//! The expert pass of a step of up to eight rows: one list, whose slots are
+//! as high as the step has rows.
 //!
 //! One layer with T rows and eight routes per row:
 //!   publisher  rid {8, T} -> pos {8, T}, count {8T}, 2 x 8T route words
@@ -11,17 +10,23 @@
 //!   combine    yb {H, 8T * T}, pos, w {8, T}, add {H, T} -> out {H, T}
 //! Slot s holds one expert and owns positions s * T .. s * T + count[s].
 //! Nothing returns to the host between the publisher and the combine.
-use super::{abi::grid, combine, experts, point, replay::boxes, Program, EXPERTS};
+use crate::engine::direct_abi::{boxes, dense, grid, pin, Pinned as Program, ONE};
+use super::{Part, Pass};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{dag::CompactTrain, PacketError},
-    tpc::{IndexSpace, KernelSpec, Tensor, U32Slice},
+    tpc::{
+        Element::{Bf16, Fp8_143, F32, I32, U32},
+        IndexSpace, KernelSpec,
+        Operand::{Input as In, Output as Out},
+        Tensor, U32Slice,
+    },
 };
 use g2cf_mme_desc::Input;
 #[cfg(test)]
 use g2cf_proto::mme_indirect::{G2cfMmeCompactRun, G2cfMmeCompactSlot};
 
-const TOP: u32 = EXPERTS as u32;
+const TOP: u32 = 8;
 const BANK: u32 = 256;
 const H: u32 = 2048;
 const EF: u32 = 512;
@@ -32,15 +37,24 @@ pub(super) const MAX_ROWS: u32 = 8;
 /// fault and completes the slot as a null descriptor.
 #[cfg(test)]
 pub(super) const REFUSED: u32 = 0x0001_ffff;
-pub(super) const PLAN8: &str = "direct_rows_plan8_gaudi2.o";
-pub(super) const PLAN: &str = "direct_rows_plan_gaudi2.o";
+pub(crate) const PLAN8: &str = "direct_rows_plan8_gaudi2.o";
+pub(crate) const PLAN: &str = "direct_rows_plan_gaudi2.o";
+const PLAN8_TEXT: &str = "f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
+const PLAN_TEXT: &str = "a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
+// The objects of a one-row step, whose loops take every extent from their tensors and index space.
+pub(crate) const GATHER: &str = "moe_mgather_gaudi2.o";
+pub(crate) const GATHER_TEXT: &str = "f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45";
+pub(crate) const SWIGLU: &str = "moe_wave_swiglu_gaudi2.o";
+pub(crate) const SWIGLU_TEXT: &str = "f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486";
+pub(crate) const COMBINE: &str = "moe_mcomb_gaudi2.o";
+pub(crate) const COMBINE_TEXT: &str = "82720268f6f68894b58c7081af2c11ebfbf282be413f8ab9408ed7e20bd8d9b593ee2b08b0f8c4612844058f306fd465";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Rows(u32);
+pub(crate) struct Rows(u32);
 
 impl Rows {
     // TODO(rusty-bends-overhaul): At most two disjoint 64-word slices cover each layer.
-    pub(super) fn new(rows: u32) -> Result<Self, String> {
+    pub(crate) fn new(rows: u32) -> Result<Self, String> {
         if !matches!(rows, 1..=4 | MAX_ROWS) {
             return Err(format!(
                 "grouped Direct-SCAL experts take 1..=4 or {MAX_ROWS} rows, not {rows}: \
@@ -50,11 +64,11 @@ impl Rows {
         Ok(Self(rows))
     }
 
-    pub(super) const fn get(self) -> u32 {
+    pub(crate) const fn get(self) -> u32 {
         self.0
     }
 
-    pub(super) const fn slots(self) -> u32 {
+    pub(crate) const fn slots(self) -> u32 {
         TOP * self.0
     }
 
@@ -63,7 +77,7 @@ impl Rows {
     }
 
     /// W12 words, then the same W3 words.
-    pub(super) const fn words(self) -> u32 {
+    pub(crate) const fn words(self) -> u32 {
         2 * self.slots()
     }
 
@@ -83,11 +97,6 @@ impl Rows {
     #[cfg(test)]
     pub(super) const fn scratch_bytes(self) -> u64 {
         self.positions() as u64 * 2 * (H + 2 * EF + EF + H) as u64
-    }
-
-    /// Route words of one body. Every stock WD keeps its zero word.
-    pub(super) const fn body_words(self, stock: u32, layers: u32) -> u32 {
-        stock + layers * self.words()
     }
 
     fn row_space(self) -> IndexSpace {
@@ -250,7 +259,7 @@ pub(super) fn dispatch(run: &G2cfMmeCompactRun, word: u32) -> Dispatch {
 // TODO(rusty-bends-overhaul): Patched and skipped words cover every routed
 // WD once. A row has eight distinct experts, so each projection of a layer
 // patches at least eight slots, and both projections patch the same count.
-pub(super) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> bool {
+pub(crate) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> bool {
     let routed = u64::from(layers) * u64::from(rows.words());
     patched + skipped == routed
         && patched >= u64::from(layers) * u64::from(2 * TOP)
@@ -262,7 +271,7 @@ pub(super) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> b
 // TODO(rusty-bends-overhaul): Every routed WD is either patched or skipped, both W12 and W3
 // patch identically, and per-layer active slots lie in `[max(8, active_rows), d + (8*active_rows - d)/8]`
 // with `d = min(256, 8*active_rows)`.
-pub(super) fn trimmed_t64_counters(
+pub(crate) fn trimmed_t64_counters(
     section_layers: u32,
     active_rows: usize,
     patched: u64,
@@ -281,16 +290,6 @@ pub(super) fn trimmed_t64_counters(
         && patched.is_multiple_of(2)
         && patched >= layers * 2 * min_slots
         && patched <= layers * 2 * max_slots
-}
-
-pub(super) fn dense(tensor: &Tensor, dims: &[u32], bytes: u64) -> Result<(), PacketError> {
-    if !tensor.buffer.address().is_multiple_of(CACHE_LINE)
-        || *tensor != Tensor::dense(tensor.buffer, dims)?
-        || tensor.buffer.bytes() != bytes * dims.iter().copied().map(u64::from).product::<u64>()
-    {
-        return Err(PacketError::Job);
-    }
-    Ok(())
 }
 
 fn row_space(space: &IndexSpace) -> Result<Rows, PacketError> {
@@ -312,7 +311,7 @@ pub(super) fn validate_plan(
         return Err(PacketError::Job);
     };
     let rows = Rows::new(rid.size[1]).map_err(|_| PacketError::Job)?;
-    if *offset >= 32 || *space != experts::ONE {
+    if *offset >= 32 || *space != ONE {
         return Err(PacketError::Job);
     }
     dense(rid, &[TOP, rows.get()], 4)?;
@@ -368,38 +367,64 @@ fn validate_combine(
     dense(out, &[H, rows.get()], 2)
 }
 
-/// Gather, SwiGLU and combine keep their pinned one-row objects. Their
-/// loops take every extent from the tensors and the index space.
-pub(super) fn programs(rows: Rows) -> Result<[Program; 3], String> {
-    type Validate = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
-    fn with(spec: KernelSpec<'static>, validate: Validate) -> KernelSpec<'static> {
-        KernelSpec { validate, ..spec }
+/// The publisher of the slot words. Its word coordinate is bound per launch.
+fn publisher(rows: Rows) -> Program {
+    let (file, text) = if rows.get() == MAX_ROWS { (PLAN8, PLAN8_TEXT) } else { (PLAN, PLAN_TEXT) };
+    Program {
+        file,
+        spec: KernelSpec {
+            text_sha384: pin(text),
+            operands: &[In(I32), Out(I32), Out(U32), Out(I32)],
+            scalar_words: 1,
+            validate: validate_plan,
+        },
+        scalars: &[0],
+        space: ONE,
     }
-    let gather = point::contract("gaudium_moe_mgather").ok_or("missing gather contract")?;
-    Ok([
+}
+
+/// Gather, SwiGLU and combine keep their pinned one-row objects.
+pub(super) fn programs(rows: Rows) -> [Program; 3] {
+    [
         Program {
-            spec: with(gather.spec, validate_gather),
+            file: GATHER,
+            spec: KernelSpec {
+                text_sha384: const { pin(GATHER_TEXT) },
+                operands: &[In(Bf16), In(I32), Out(Bf16)],
+                scalar_words: 1,
+                validate: validate_gather,
+            },
+            scalars: &[TOP],
             space: rows.row_space(),
-            ..gather
         },
         Program {
-            file: "moe_wave_swiglu_gaudi2.o",
-            spec: with(experts::SWIGLU, validate_swiglu),
+            file: SWIGLU,
+            spec: KernelSpec {
+                text_sha384: const { pin(SWIGLU_TEXT) },
+                operands: &[In(Bf16), In(I32), Out(Bf16)],
+                scalar_words: 0,
+                validate: validate_swiglu,
+            },
             scalars: &[],
             space: rows.slot_space(),
         },
         Program {
-            file: combine::NAME,
-            spec: with(combine::KERNEL, validate_combine),
+            file: COMBINE,
+            spec: KernelSpec {
+                text_sha384: const { pin(COMBINE_TEXT) },
+                operands: &[In(Bf16), In(I32), In(F32), In(Bf16), Out(Bf16)],
+                scalar_words: 1,
+                validate: validate_combine,
+            },
             scalars: &[TOP],
             space: rows.row_space(),
         },
-    ])
+    ]
 }
 
-pub(super) const GATHER_FP8: &str = "moe_wave_gather_fp8_gaudi2.o";
-pub(super) const SWIGLU_FP8: &str = "direct_swiglu_fp8_gaudi2.o";
-pub(super) const COMB_FP8: &str = "moe_wave_comb_fp8_gaudi2.o";
+pub(crate) const GATHER_FP8: &str = "moe_wave_gather_fp8_gaudi2.o";
+pub(crate) const SWIGLU_FP8: &str = "direct_swiglu_fp8_gaudi2.o";
+pub(crate) const COMB_FP8: &str = "moe_wave_comb_fp8_gaudi2.o";
 
 impl Rows {
     // One point per 128 hidden values and row: sixteen boxes of every row.
@@ -494,10 +519,6 @@ fn validate_comb_fp8(
 /// its own amax. The SwiGLU dequantizes with the row and expert channel
 /// scales and requantizes per row. The combine applies both W3 scales.
 pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
-    use g2cf_exec::tpc::{
-        Element::{Bf16, Fp8_143, F32, I32, U32},
-        Operand::{Input as In, Output as Out},
-    };
     const GATHER: &[g2cf_exec::tpc::Operand] = &[In(Bf16), In(I32), Out(Fp8_143), Out(F32)];
     const SWIGLU: &[g2cf_exec::tpc::Operand] = &[
         In(Bf16),
@@ -528,7 +549,7 @@ pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
         Program {
             file: GATHER_FP8,
             spec: spec(
-                const { super::abi::pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915") },
+                const { pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915") },
                 GATHER,
                 1,
                 validate_gather_fp8,
@@ -539,7 +560,7 @@ pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
         Program {
             file: SWIGLU_FP8,
             spec: spec(
-                const { super::abi::pin("dd25607c0ac673e627f9937c557e85648e1a7858a79224c2289e6175d7c5988d31a157d1fe658cd221a1e1abcaa3ac0e") },
+                const { pin("dd25607c0ac673e627f9937c557e85648e1a7858a79224c2289e6175d7c5988d31a157d1fe658cd221a1e1abcaa3ac0e") },
                 SWIGLU,
                 1,
                 validate_swiglu_fp8,
@@ -551,7 +572,7 @@ pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
         Program {
             file: COMB_FP8,
             spec: spec(
-                const { super::abi::pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3") },
+                const { pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3") },
                 COMB,
                 1,
                 validate_comb_fp8,
@@ -565,7 +586,7 @@ pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
 /// The FP8 part of one layer: the row scales of the gathered input and of the
 /// activation, and the stacked per-channel FP32 scales of both expert banks.
 #[derive(Clone, Copy)]
-pub(super) struct Fp8 {
+struct Fp8 {
     pub xs: Span,
     pub scale: Span,
     pub s12: Span,
@@ -580,7 +601,7 @@ pub(super) const WORDS_BYTES: u64 = 3 * 256;
 /// Caller-owned storage of one layer. No two layers of a program share
 /// a scratch byte.
 #[derive(Clone, Copy)]
-pub(super) struct Layer {
+struct Layer {
     /// Router IDs and FP32 weights, {8, T}.
     pub rid: Span,
     pub rw: Span,
@@ -600,9 +621,9 @@ pub(super) struct Layer {
     pub fp8: Option<Fp8>,
 }
 
-pub(super) enum Step {
-    /// The publisher's views and its word coordinate.
-    Publish(Vec<Tensor>, u32),
+enum Step {
+    /// The publisher, its views and its word coordinate.
+    Publish(Program, Vec<Tensor>, u32),
     Tpc(Program, Vec<Tensor>),
     /// The FP8 SwiGLU and the coordinate of its first W12 route word.
     Words(Program, Vec<Tensor>, u32),
@@ -613,7 +634,7 @@ pub(super) enum Step {
 // published interval in slot order, and that interval starts at the
 // firmware cursor of the first W12 descriptor.
 #[cfg(test)]
-pub(super) fn lower(
+fn lower(
     rows: Rows,
     l: &Layer,
     storage: Span,
@@ -624,7 +645,7 @@ pub(super) fn lower(
 
 // TODO(rusty-bends-overhaul): the two publishers have identical inputs, disjoint
 // writes and the exact physical starts of the two Compact trains.
-pub(super) fn lower_with_mirror(
+fn lower_with_mirror(
     rows: Rows,
     l: &Layer,
     storage: Span,
@@ -653,7 +674,7 @@ pub(super) fn lower_with_mirror(
         words,
         view(l.count, &[slots])?,
     ];
-    validate_plan(&plan, &[offset], &experts::ONE)?;
+    validate_plan(&plan, &[offset], &ONE)?;
     let train = |k: u32, n: u32, a, b, c, at| {
         let routes = routes.subspan(at, half).map_err(address)?;
         // Both formats keep each expert as K rows of N, the only order the
@@ -666,12 +687,12 @@ pub(super) fn lower_with_mirror(
         };
         CompactTrain::new(k, n, t, slots, &[(slots, input)], a, b, BANK, code * k * n, c, routes)
     };
-    let [gather, swiglu, reduce] = programs(rows).map_err(|_| PacketError::Job)?;
+    let [gather, swiglu, reduce] = programs(rows);
     let tpc = |p: Program, args: Vec<Tensor>| {
         (p.spec.validate)(&args, p.scalars, &p.space)?;
         Ok::<_, PacketError>(Step::Tpc(p, args))
     };
-    let mut steps = vec![Step::Publish(plan, offset)];
+    let mut steps = vec![Step::Publish(publisher(rows), plan, offset)];
     if let Some(m) = mirror {
         if m.bytes() != 2 * half
             || !m.address().is_multiple_of(CACHE_LINE)
@@ -693,8 +714,8 @@ pub(super) fn lower_with_mirror(
             w2,
             view(m.subspan(half, half).map_err(address)?, &[slots])?,
         ];
-        validate_plan(&p2, &[off2], &experts::ONE)?;
-        steps.push(Step::Publish(p2, off2));
+        validate_plan(&p2, &[off2], &ONE)?;
+        steps.push(Step::Publish(publisher(rows), p2, off2));
     }
     if let Some(f) = l.fp8 {
         let [gather, swiglu, reduce] = fp8_programs(rows);
@@ -731,8 +752,8 @@ pub(super) fn lower_with_mirror(
             words,
             view(part(2, 4 * slots)?, &[slots])?,
         ];
-        validate_plan(&own, &[offset], &experts::ONE)?;
-        steps.push(Step::Publish(own, offset));
+        validate_plan(&own, &[offset], &ONE)?;
+        steps.push(Step::Publish(publisher(rows), own, offset));
         let gu = vec![
             view(l.gu, &[2 * EF, t, slots])?,
             view(f.s12, &[2 * EF, BANK])?,
@@ -803,6 +824,47 @@ pub(super) fn lower_with_mirror(
         )?,
     ]);
     Ok(steps)
+}
+
+/// The steps of a pass of up to eight rows.
+pub(super) fn steps(pass: Pass, l: &super::Layer, storage: Span, offset: u64) -> super::Result<Vec<super::Step>> {
+    let rows = Rows::new(pass.rows.try_into()?)?;
+    if l.real_rows.is_some() {
+        return Err("a small expert pass leaves out no rows".into());
+    }
+    let own = |part| l.own.get(part);
+    let layer = Layer {
+        rid: l.rid,
+        rw: l.rw,
+        x: l.x,
+        add: l.add,
+        out: l.out,
+        pos: own(Part::Places)?,
+        count: own(Part::Counts)?,
+        xg: own(Part::Input)?,
+        gu: own(Part::GateUp(0))?,
+        act: own(Part::Activation(0))?,
+        yb: own(Part::Output)?,
+        w12: l.w12,
+        w3: l.w3,
+        fp8: match l.scales {
+            Some([s12, s3]) => Some(Fp8 {
+                xs: own(Part::InputScales)?,
+                scale: own(Part::ActivationScales)?,
+                s12,
+                s3,
+                words: own(Part::Words)?,
+            }),
+            None => None,
+        },
+    };
+    let steps = lower_with_mirror(rows, &layer, storage, offset, l.lines)?;
+    let step = |step| match step {
+        Step::Publish(p, args, word) | Step::Words(p, args, word) => super::Step::kernel(p, args, Some(word)),
+        Step::Tpc(p, args) => super::Step::kernel(p, args, None),
+        Step::Compact(train) => Ok(super::Step::Routed(train, rows.slots())),
+    };
+    steps.into_iter().map(step).collect()
 }
 
 #[cfg(test)]
