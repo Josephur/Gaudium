@@ -1,6 +1,6 @@
 # Direct Qwen4 prompt state
 
-On one-lane Qwen4-35B-A3B Direct, with or without a drafter, set `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`
+On the one-lane block verifier of Qwen4-35B-A3B Direct, with or without a drafter, set `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`
 to commit the FP32 GDN state on the last real row of a 32- or 64-row prompt
 panel. Leave the variable unset for ordinary replay. The variant needs the
 separate `direct_gdn_f32rc_gaudi2.o` kernel built by the TPC makefile.

@@ -30,12 +30,15 @@ pub(in crate::server) enum Route {
         h6: PathBuf,
         bytes: u64,
     },
-    /// One Qwen4 lane: the block verifier, with DFlash2, a DFusion seed or no drafter.
+    /// One Qwen4 lane.
     Qwen4 {
+        /// The block verifier, else the engine that reads one row a step
+        /// (`qwen4::direct::Options::one_row`).
+        verifier: bool,
         h6: PathBuf,
         profile: Option<PathBuf>,
         bytes: u64,
-        /// Prompt positions it keeps, and the bytes of each (part of `bytes`).
+        /// Prompt positions a block verifier keeps, and the bytes of each (part of `bytes`).
         kept: [u64; 2],
     },
     Q4Batch {
@@ -104,7 +107,7 @@ impl Route {
     pub(in crate::server) fn configure(&self, cfg: &mut Qwen3Config) {
         if matches!(self, Self::DSpine { .. }) {
             configure_dspine(cfg);
-        } else if matches!(self, Self::Qwen4 { .. }) {
+        } else if matches!(self, Self::Qwen4 { verifier: true, .. }) {
             configure_verifier(cfg);
         }
     }
@@ -118,7 +121,7 @@ impl Route {
             validate_batch(cfg)?;
         }
         let one_lane = matches!(self, Self::Glimmer { .. }) && cfg.lanes == 1;
-        if !one_lane && !matches!(self, Self::DSpine { .. } | Self::Qwen4 { .. }) {
+        if !one_lane && !matches!(self, Self::DSpine { .. } | Self::Qwen4 { verifier: true, .. }) {
             crate::engine::option_support::check_direct(cfg, "this Direct engine")?;
         }
         match self {
@@ -148,17 +151,21 @@ impl Route {
             Self::Qwen4 {
                 h6,
                 profile,
+                verifier,
                 ..
             } => {
                 validate_options(cfg)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    if *verifier != crate::engine::qwen4::direct::Options::TOKEN.one_row(cfg, None).is_none() {
+                        return Err("the Direct engine of this alias changed after admission".into());
+                    }
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
                     crate::engine::qwen4::direct::worker::start(cfg, h6, profile.as_deref(), lease)
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = (grant, h6, profile);
+                    let _ = (grant, h6, profile, verifier);
                     Err("Direct workers require Linux x86-64".into())
                 }
             }
@@ -282,13 +289,7 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::verified::IkMoeForm;
     use crate::engine::qwen3::spec::SpecMethod;
-    // Converted FP8 weights run on the block verifier only.
-    let formats = if cfg.spec.is_some() {
-        crate::engine::fp8_graph::require_bf16_or_converted
-    } else {
-        crate::engine::fp8_graph::require_bf16
-    };
-    formats(cfg, "Direct Qwen4")?;
+    crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     if !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || cfg.lanes != 1
@@ -489,16 +490,12 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
     Ok(())
 }
 
-/// Whether the process-wide prompt commit applies to an alias: one lane, at any context. Its
-/// block verifier commits the 64-row prompt tiles where that width loads (#548). It is a speed
-/// option with the same tokens either way, so it never limits the context, lanes or drafter of an
-/// alias; the batch workers of the others run without it.
-// TODO(rusty-bends-overhaul): the switch applies exactly to one-lane aliases, which route to the block verifier.
-fn prefill_commits(lanes: u64) -> bool {
-    lanes == 1
-}
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Says which aliases the process-wide prompt commit applies to: the block verifiers, at any
+/// context, which commit the 64-row prompt tiles where that width loads (#548). It is a speed
+/// option with the same tokens either way, so it never limits the context, lanes or drafter of an
+/// alias; the one-row engine and the batch workers run without it.
+// TODO(rusty-bends-overhaul): the aliases named here are exactly those that route to a block verifier.
 fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
     use crate::engine::qwen4::direct;
     if !direct::prefill_commit_env()? {
@@ -506,10 +503,15 @@ fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
     }
     let on: Vec<_> = q4.iter().map(String::as_str).filter(|id| {
         let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-        prefill_commits(own.and_then(|o| o.parallel).unwrap_or(cfg.parallel))
+        let Some(entry) = cfg.models.iter().find(|m| m.id == **id) else { return false };
+        own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) == 1 && {
+            let ctx = served_max_ctx(cfg, id, &entry.dir);
+            let (plan, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+            direct::Options::TOKEN.one_row(&plan, None).is_none()
+        }
     }).collect();
     eprintln!("[server] {}=1 applies to: {}", direct::PREFILL_COMMIT_ENV,
-        if on.is_empty() { "no alias (it needs one lane)".into() } else { on.join(", ") });
+        if on.is_empty() { "no alias (none runs on the one-lane block verifier)".into() } else { on.join(", ") });
     Ok(())
 }
 
@@ -684,12 +686,16 @@ fn routes_of(
             if requested != qcfg.spec.is_some() {
                 return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
             }
-            configure_verifier(&mut qcfg);
+            let verifier = direct::Options::TOKEN.one_row(&qcfg, None).is_none();
+            if verifier {
+                configure_verifier(&mut qcfg);
+            }
             direct::resolve_formats(&qcfg, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let (bytes, kept) = direct::Options::TOKEN.verifier_bytes(&spec, &qcfg, profile.is_some())?;
+            let (bytes, kept) = direct::Options::TOKEN.served_bytes(&spec, &qcfg, profile.is_some())?;
             routes.insert(
                 id.clone(),
                 Route::Qwen4 {
+                    verifier,
                     h6: h6.clone(),
                     profile,
                     bytes,
@@ -835,14 +841,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefill_commit_applies_only_where_the_worker_can_honor_it() {
-        // Neither context nor drafter matters: a one-lane alias is the block verifier, and it
-        // plans its prompt tiles there.
-        assert!(prefill_commits(1));
-        assert!(!prefill_commits(2) && !prefill_commits(4));
-    }
-
-    #[test]
     fn aliases_select_exactly_one_owner_and_leave_wave_available() {
         let check = |ids: &[&str]| {
             selected(
@@ -865,6 +863,7 @@ mod tests {
         let routes = Comparison::Aliases(Routes::from([(
             "q4-direct".to_owned(),
             Route::Qwen4 {
+                verifier: false,
                 h6: "unused-h6".into(),
                 profile: Some("unused-profile".into()),
                 bytes: 1,
@@ -945,7 +944,13 @@ mod tests {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
         let mut c = Qwen3Config::new("model".into(), "kernels".into());
         c.prefix_slots = 3;
+        // the one-row engine keeps its own cache settings
+        let token = Route::Qwen4 { verifier: false, h6: "h".into(), profile: None, bytes: 16, kept: [0; 2] };
+        c.prefix_ram_reservation = Some(7);
+        token.configure(&mut c);
+        assert_eq!((c.prefix_slots, c.prefix_ram_reservation), (3, Some(7)));
         let q4 = Route::Qwen4 {
+            verifier: true,
             h6: "h".into(),
             profile: Some("nic".into()),
             bytes: 16,
@@ -970,8 +975,9 @@ mod tests {
             fp8.kv_dtype = crate::verified::KvDtype::KvFp8;
             assert!(validate_options(&fp8).is_err());
             fp8.kv_dtype = c.kv_dtype;
+            // with or without a drafter
             fp8.spec = None;
-            assert!(validate_options(&fp8).unwrap_err().contains("--precision"));
+            validate_options(&fp8).unwrap();
         }
         q4.configure(&mut c);
         assert_eq!(c.prefix_slots, 3, "a block verifier keeps --prefix-cache positions on the card");
@@ -1071,6 +1077,7 @@ mod tests {
     #[test]
     fn dspine_cache_settings_are_local_and_repeatable() {
         let q4 = Route::Qwen4 {
+            verifier: true,
             h6: "h6".into(),
             profile: Some("q4".into()),
             bytes: 9,
@@ -1086,7 +1093,7 @@ mod tests {
         assert!(q3.check_memory("bf", Some(11)).is_ok());
         // a block verifier that does not fit says what its kept positions take, and how many fit
         const G: u64 = 1 << 30;
-        let kept = |bytes| Route::Qwen4 { h6: "h6".into(), profile: None, bytes, kept: [8, 10 * G] };
+        let kept = |bytes| Route::Qwen4 { verifier: true, h6: "h6".into(), profile: None, bytes, kept: [8, 10 * G] };
         let e = kept(100 * G).check_memory("df", Some(75 * G)).unwrap_err();
         assert_eq!(e, "df needs 100.00 GiB of card memory with these settings, and the card has 75.00 GiB. Its 8 kept prompt positions take 10.00 GiB each: --prefix-cache 5 fits.");
         let e = kept(100 * G).check_memory("df", Some(15 * G)).unwrap_err();

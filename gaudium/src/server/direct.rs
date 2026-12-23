@@ -40,23 +40,24 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
-    pub(super) fn q4_worker(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::Qwen4 { .. })))
+    pub(super) fn q4_verifier(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
+            Some(aliases::Route::Qwen4 { verifier: true, .. })))
     }
 
     // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id) || self.q4_worker(id)
+        self.dspine_worker(id) || self.q4_verifier(id)
     }
 
-    // The DSpine owners and the one-lane Qwen4 owners (in process, or a worker whose parent
+    // The DSpine owners and the Qwen4 block verifiers (in process, or a worker whose parent
     // picks) compare each proposal with the actual target pick, including a grammar or
     // penalty applied on the host.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         matches!(self, Self::DSpine { .. } | Self::Direct(_))
             || self.dspine_worker(id)
-            || self.q4_worker(id)
+            || self.q4_verifier(id)
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -295,7 +296,9 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         resident_bytes: {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())?
+            let ask = crate::prefix_park::config_for(Some(&model.id));
+            let park = options.park_with(&spec, slots, ask.as_ref(), None, false, probes.as_deref(), nic.is_some())?;
+            options.serving_bytes(&spec, slots, park, probes.as_deref(), nic.is_some())?
         },
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -333,6 +336,17 @@ mod tests {
                 (
                     "dflash".into(),
                     Route::Qwen4 {
+                        verifier: true,
+                        h6: "coefficients".into(),
+                        profile: Some("reports".into()),
+                        bytes: 1,
+                        kept: [0; 2],
+                    },
+                ),
+                (
+                    "token".into(),
+                    Route::Qwen4 {
+                        verifier: false,
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
@@ -345,13 +359,15 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
-        assert!(routed.q4_worker("dflash"));
-        for id in ["draft", "wave", "DFLASH"] {
-            assert!(!routed.q4_worker(id));
+        assert!(routed.q4_verifier("dflash"));
+        for id in ["draft", "token", "wave", "DFLASH"] {
+            assert!(!routed.q4_verifier(id));
         }
         assert!(routed.preview_worker("dflash"));
         assert!(routed.verifies_host_picks("dflash"));
+        assert!(!routed.preview_worker("token"));
         assert!(!routed.preview_worker("wave"));
+        assert!(!routed.verifies_host_picks("token"));
         assert!(!routed.verifies_host_picks("wave"));
         assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
     }

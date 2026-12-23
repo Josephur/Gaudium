@@ -55,16 +55,16 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
     }
 }
 
-/// The block verifier a load of `cfg` runs, or `None` for the one-row engine, which `diagnostic`
-/// (`Options::diagnostic`) asks for by name. That one takes text at 4,096 positions only.
-pub(super) fn validate(cfg: &EngineConfig, diagnostic: Option<&str>) -> Reply<Option<Config>> {
+/// The block verifier a load of `cfg` runs, or `None` for the one-row engine when `one_row`
+/// (`Options::one_row`) gives a reason for it. That one takes text at 4,096 positions only.
+pub(super) fn validate(cfg: &EngineConfig, one_row: Option<&str>) -> Reply<Option<Config>> {
     let (source, pinned) = match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
         None => (Source::Alone, Some(0)),
         Some((SpecMethod::DFlash2 { draft_model }, k)) => (Source::DFlash2(draft_model.clone()), pinned_width(k)?),
         Some((SpecMethod::DFusion, k)) => (Source::Seed, Some(pinned_width(k)?.unwrap_or(7))),
         Some(_) => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
-    match (diagnostic, &source) {
+    match (one_row, &source) {
         (None, _) => {}
         (Some(_), Source::Alone) if cfg.max_ctx == KV_CHUNK && cfg.vision_max_patches == 0 => return Ok(None),
         (Some(name), Source::Alone) => {
@@ -89,7 +89,7 @@ pub(in crate::engine::qwen4::direct) fn verifier_plan(
     spec: &ModelSpec,
     taps: Option<&DirectPlan>,
 ) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
-    let plan = validate(cfg, options.diagnostic(cfg, false, false, false))?.ok_or("a diagnostic run has no block verifier")?;
+    let plan = validate(cfg, options.one_row(cfg, options.diagnostic(cfg, false, false, false)))?.ok_or("a load at one row a step has no block verifier")?;
     if plan.root().is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
@@ -208,6 +208,9 @@ pub(super) fn run(
         load.options.reader.configure(&mut session, load.verbose)?;
         configure_token(&mut session, load.verbose)?;
         setup.report.log_plan();
+        if load.remote.is_none() {
+            note_engine(None, &setup.report);
+        }
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
         let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels)?;

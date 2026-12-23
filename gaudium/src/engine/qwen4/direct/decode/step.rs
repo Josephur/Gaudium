@@ -255,11 +255,31 @@ impl Model<'_> {
         let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
         let trace = forced.is_some() && self.verbose;
         let sample = params.temperature > 0.0 || params.host_picked();
+        let remote = self.remote.filter(|host| host.needs_row());
         // Exact compact shortlist path: runs only when pinned objects are loaded and
         // the request belongs to the proven subset. Falls through to exact full-row
         // readback on any boundary tie, truncation, or uncertainty (`logits` stays live).
         if let Some(sl_dev) = self.shortlist.as_ref().filter(|_| !params.sample_check && capture.is_none()) {
-            if sample
+            if let Some(host) = remote.filter(|h| h.wants_shortlist()) {
+                let rows = sl_dev.extract(session, self.lease, 1)?;
+                let sl = &rows[0];
+                if sl.nonfinite {
+                    return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
+                }
+                match host.pick_shortlist(predicted, sl)? {
+                    super::super::worker::PickReply::Token(id) => {
+                        if !valid_id(id) {
+                            return Err("bad host pick".into());
+                        }
+                        return Ok(id);
+                    }
+                    super::super::worker::PickReply::Rejected => {
+                        return Err(PickRejected("host rejected the row".into()).into());
+                    }
+                    super::super::worker::PickReply::NeedRow => {}
+                }
+            } else if remote.is_none()
+                && sample
                 && forced.is_none()
                 && super::super::shortlist::eligible(params, VOCAB)
             {
@@ -292,7 +312,7 @@ impl Model<'_> {
                 }
             }
         }
-        let mut row = if sample
+        let mut row = if sample || remote.is_some()
             || params.logprobs.is_some()
             || params.sample_check
             || forced.is_some()
@@ -332,6 +352,12 @@ impl Model<'_> {
         } else {
             None
         };
+        // A routed service retains its grammar, sampling and logprob state
+        // in the HTTP process. Send the original row before any masking.
+        if let Some(host) = remote {
+            let row = row.as_deref().ok_or("missing Direct host row")?;
+            return host.pick(predicted, row)?.ok_or_else(|| PickRejected("host rejected the row".into()).into());
+        }
         // Check the device argmax against the original row before applying
         // any mask. The same input row keys the Wave and Direct samplers.
         let picked = if sample {
@@ -418,6 +444,11 @@ impl Model<'_> {
             self.verify_environment(session)?;
             ctx.advance(&r.prompt[..reuse.resume as usize]);
             self.live.set_cached(reuse.resume);
+            if let Some(host) = self.remote {
+                if host.cancelled(reuse.resume, reuse.resume)? {
+                    r.cancel.store(true, Ordering::Relaxed);
+                }
+            }
         }
         if let Some(archive) = &self.resume {
             // TODO(rusty-bends-overhaul): The next input state is chosen by
@@ -454,6 +485,12 @@ impl Model<'_> {
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
                 cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
+                if let Some(host) = self.remote {
+                    let completed = position as u64 + 1;
+                    if completed.is_multiple_of(32) && host.cancelled(completed, reuse.resume)? {
+                        r.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             if let Some(archive) = &self.save {
                 // Capture immediately after the body drains. Use the same

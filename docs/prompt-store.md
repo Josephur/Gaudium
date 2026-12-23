@@ -35,7 +35,8 @@ One lane and text prompts of:
 - **Direct Muse Glimmer** with BF16 or FP8 weights, with or without a drafter, at any context.
   Positions are 1,024 rows apart.
 - **Direct Qwen4** with or without a drafter, at any context. Positions are 64 rows apart, or 32
-  or 8 on a load whose widest prompt tile is that.
+  or 8 on a load whose widest prompt tile is that. Asking for saved prompts puts a load of 4,096
+  positions without a drafter on the block verifier.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
 room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
