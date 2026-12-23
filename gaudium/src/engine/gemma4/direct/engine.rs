@@ -31,7 +31,7 @@ pub(crate) struct Admitted {
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 weights, K/V and readout, no
-// drafter, vision tower, calibration, steering or patches, at a context the model and the card hold.
+// drafter, audio, vision tower, calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -54,6 +54,9 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     }
     if !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16) || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps K/V and the readout in BF16".into());
+    }
+    if cfg.audio_max_tokens != 0 {
+        return Err("Gemma 4 Direct does not take audio yet".into());
     }
     let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo).map(|z| (geo, z))).transpose()?;
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() {

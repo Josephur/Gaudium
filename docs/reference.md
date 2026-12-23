@@ -1424,8 +1424,9 @@ Generate options:
                         K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, drafters, FP8 and images are
-                        refused for now. In --serve, a follow-up turn resumes at the
+                        inputs and shared-key layers, drafters, FP8, audio and vision
+                        towers are refused for now; 12B, which has no tower, takes
+                        images. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
                         sliding-window K/V, 0.63 GiB on 12B).

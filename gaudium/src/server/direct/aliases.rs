@@ -448,12 +448,17 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
             let parallel = own.parallel.unwrap_or(cfg.parallel);
             let long_plain = family == ModelFamily::Qwen4Moe && !selected
                 && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
-            // Gemma 4 runs one text-only K=0 lane for now.
-            let text_k0 = family == ModelFamily::Gemma4;
-            if parallel > 1 || long_plain || text_k0 {
+            // Gemma 4 runs K=0 for now; its admission decides lanes and images.
+            if family == ModelFamily::Gemma4 {
+                if own.own_mtp || own.draft_model.is_some() || own.pooling.is_some() || own.embed_batch.is_some() || selected {
+                    return Err(format!("Direct alias {id} runs K=0, without a drafter or embedding options"));
+                }
+                continue;
+            }
+            if parallel > 1 || long_plain {
                 if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some()
                     || own.own_mtp || own.draft_model.is_some() || own.pooling.is_some()
-                    || own.embed_batch.is_some() || (text_k0 && selected)
+                    || own.embed_batch.is_some()
                 {
                     return Err(format!("Direct alias {id} uses a text-only K=0 batch worker"));
                 }
