@@ -109,7 +109,7 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
         if name.ends_with("cache") {
             caches += 1;
             if l.long() && name.starts_with('L') {
-                if f.bytes != l.kv_rows() * 2048 || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
+                if f.bytes != l.kv_rows() * l.kv_row() || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
                     return Err("invalid in-place prefix bank".into());
                 }
                 continue;
@@ -901,7 +901,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, prefix: true, images, encoder: None, park: 0 };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, prefix: true, images, encoder: None, park: 0 };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");

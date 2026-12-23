@@ -477,6 +477,8 @@ impl Lower<'_> {
         // the two target stores address the complete absolute KV extent.
         let mut id = n.guid;
         if self.v.layout.long() && n.guid == "gaudium_attn_prep" {
+            let kv8 = self.v.layout.kv8();
+            let row = self.v.layout.kv_row();
             let [.., q, k, v] = args.as_mut_slice() else {
                 return Err("missing target KV".into());
             };
@@ -490,17 +492,41 @@ impl Lower<'_> {
                 // (pages x 4 heads of the served context's whole groups)
                 let rows = self.v.layout.kv_rows();
                 a.dims[2] = u32::try_from(rows / 4096 * 4)?;
-                a.span = self.v.part(a.name, rows * 2048)?;
+                a.span = self.v.part(a.name, rows * row)?;
+                if kv8 {
+                    a.elem = Operand::Output(Element::Fp8_143);
+                }
             }
             // Paired 512-row tiles with attention glue: the prep stores the
             // scaled queries straight into the attention workspace.
-            if self.v.pair && self.v.t == 512 && pages::tall_glue() && pages::fused_query() {
+            if self.v.pair && self.v.t == 512 && pages::tall_glue() && (kv8 || pages::fused_query()) {
                 let query = pages::query(self.v.layout, self.v.slab)?;
                 if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
                     return Err("invalid paired attention query".into());
                 }
                 q.span = query;
                 id = "gaudium_attn_prepq";
+            }
+            // TODO(rusty-bends-overhaul): with FP8 K/V every prep of a layer reads that layer's
+            // own scale table, so all its keys and queries share one pair of multipliers.
+            // FP8 K/V: the scaled queries are FP8 for the decode widths, whose products read the
+            // cache itself, and BF16 for the prompt widths, whose products read widened keys.
+            if kv8 {
+                if self.v.t < 64 {
+                    q.elem = Operand::Output(Element::Fp8_143);
+                    q.span = q.span.subspan(0, q.span.bytes() / 2)?;
+                    id = "gaudium_attn_prepk8q";
+                } else {
+                    id = "gaudium_attn_prepk8";
+                }
+                let layer = super::layout::layer(n.name).ok_or("target attention prep without a layer")?;
+                let table = self.v.part(&format!("L{layer}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), super::layout::KV8_TABLE)?;
+                args.insert(8, Arg {
+                    elem: Operand::Input(Element::F32),
+                    dims: vec![32],
+                    span: table,
+                    name: "K/V scales",
+                });
             }
         }
         self.split.view(n, &mut args, self.v.t)?;
@@ -878,6 +904,10 @@ impl Section {
     pub(super) fn name(&self) -> &str {
         &self.name
     }
+    /// The layer whose attention this section is, if a paged load replaces it.
+    pub(super) fn page(&self) -> Option<usize> {
+        pages::layer(&self.name)
+    }
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
@@ -933,7 +963,7 @@ impl Section {
         Ok(Compiled {
             program: prog,
             physical: self.tiles(),
-            page: pages::layer(&self.name),
+            page: self.page(),
             name: self.name.clone(),
         })
     }
