@@ -63,6 +63,9 @@ pub(super) fn muse_glimmer_format() -> OutputFormat {
     }
 }
 
+/// The header of a message to the user: a reply that starts after it has no private reasoning.
+pub(super) const ANSWER_OPEN: &str = " to=user<|message|>";
+
 pub(super) fn is_marker(text: &str) -> bool {
     !text.is_empty() && MARKERS.iter().any(|m| m.contains(text))
 }
