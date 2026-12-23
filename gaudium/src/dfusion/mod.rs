@@ -19,11 +19,13 @@ pub use checkpoint::{export, inspect};
 
 /// The bounded identity of a target checkpoint directory (its configuration, tokenizer and
 /// weight shards), as a learning file binds it: for other files that belong to one checkpoint.
+/// `target`: with its tokenizer (a drafter has none).
 pub(crate) fn checkpoint_fingerprint(
     dir: &std::path::Path,
     h: &mut crate::synapse::recipe_cache::Sha256,
+    target: bool,
 ) -> std::io::Result<()> {
-    checkpoint::fingerprint(dir, h, true)
+    checkpoint::fingerprint(dir, h, target)
 }
 pub use config::{Arguments, Modes, Options};
 pub use model::Backend;

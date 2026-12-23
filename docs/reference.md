@@ -470,6 +470,31 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         read back right, else the load says why and copies by d2d;
                         Muse Glimmer Direct always copies by its own eDMA programs;
                         needs --prefix-park-gb
+  --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
+                        whose prompt starts like one saved in <dir> (absolute; made
+                        for its user only) copies that part from disk and reads only
+                        the rest, in any later process. Direct Qwen3.8 with one lane
+                        and a context above 4,096. A file is taken only by a load of
+                        the same build of this program, checkpoint, drafter, kernels,
+                        weight and K/V formats, positions and prompt tiles, and only
+                        when every checksum holds; otherwise the log says why and the
+                        prompt is read. A restored prompt skips the code that reads
+                        prompts: never use one to qualify a change of that code (see
+                        docs/prompt-store.md)
+  --prompt-save <last|N>
+                        Also save prompts there: at the last position before the end
+                        the engine can resume from, or at the last one up to row N.
+                        32 KiB a row with FP8 K/V, 64 with BF16. Without room the
+                        prompt is read and not saved. The files hold the prompt and
+                        are readable by their user only; needs --prompt-store
+  --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
+                        make room for a new one. A save also leaves 5 GiB of the disk
+                        free; needs --prompt-store
+  --prompt-store-any-build
+                        Also take files another build of this program wrote, for tests
+                        of what comes after the prompt (default: they are skipped). A
+                        fault in how that build read prompts stays in them; needs
+                        --prompt-store
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)

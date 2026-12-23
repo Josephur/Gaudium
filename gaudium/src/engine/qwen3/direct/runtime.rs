@@ -1567,6 +1567,8 @@ pub(super) fn run(
         let before_cache = s.free_command_pages();
         let cache = super::reuse::Reuse::build(&mut s, &layout, slab.span(), load.model.fp8_weights, park, &lease)
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
+        let disk = super::reuse::disk(&load, &layout, slab)?;
+        let cache = cache.map(|c| c.with_disk(disk));
         let actual = s.command_footprint();
         choice.verify(actual)?;
         if cfg.verbose {
@@ -1924,6 +1926,10 @@ impl Runner<'_> {
             if found.rows > 0 {
                 pos = found.rows.min(prompt - 1);
                 odd = found.odd;
+            }
+            if let Some(row) = cache.save_row() {
+                // a state saved below the prompt's end needs the drafter's rows before it
+                self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
             }
         }
         if let Some(t) = readouts.as_mut() {
