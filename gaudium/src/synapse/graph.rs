@@ -721,6 +721,63 @@ impl GraphBuilder {
             .collect()
     }
 
+    /// Drops every node that leads to nothing `wanted`. `wanted` takes a tensor's name and whether
+    /// it is persistent. A node stays when it writes a wanted tensor, or when a node that stays
+    /// reads one of its outputs or waits for it.
+    // TODO(rusty-bends-overhaul): every producer and every blocking predecessor of a kept node is
+    // kept, so a kept node computes what it computed in the full graph.
+    pub fn retain_leading_to(&mut self, wanted: impl Fn(&str, bool) -> bool) {
+        let mut writers: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (i, n) in self.nodes.iter().enumerate() {
+            for t in &n.outputs {
+                writers.entry(t.0).or_default().push(i);
+            }
+        }
+        let mut before = vec![Vec::new(); self.nodes.len()];
+        let groups = self.dep_groups.iter().flat_map(|(a, b)| a.iter().flat_map(move |&a| b.iter().map(move |&b| (a, b))));
+        for (a, b) in self.deps.iter().copied().chain(groups) {
+            before[b.0].push(a.0);
+        }
+        let mut keep = vec![false; self.nodes.len()];
+        let mut open: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| {
+                self.nodes[i].outputs.iter().any(|t| {
+                    let t = &self.tensors[t.0];
+                    wanted(&t.name, t.section.is_some_and(|(s, _)| self.sections[s.0].persistent))
+                })
+            })
+            .collect();
+        while let Some(i) = open.pop() {
+            if std::mem::replace(&mut keep[i], true) {
+                continue;
+            }
+            open.extend(before[i].iter().copied());
+            open.extend(self.nodes[i].inputs.iter().filter_map(|t| writers.get(&t.0)).flatten().copied());
+        }
+        let mut next = 0;
+        let moved: Vec<Option<NodeId>> = keep
+            .iter()
+            .map(|&k| {
+                next += usize::from(k);
+                k.then(|| NodeId(next - 1))
+            })
+            .collect();
+        let mut index = 0;
+        self.nodes.retain(|_| {
+            index += 1;
+            keep[index - 1]
+        });
+        let to = |n: &NodeId| moved[n.0];
+        self.deps = self.deps.iter().filter_map(|(a, b)| Some((to(a)?, to(b)?))).collect();
+        self.node_exec_orders = self.node_exec_orders.iter().filter_map(|&(n, g, i)| Some((to(&n)?, g, i))).collect();
+        self.dep_groups = self
+            .dep_groups
+            .iter()
+            .map(|(a, b)| (a.iter().filter_map(to).collect(), b.iter().filter_map(to).collect()))
+            .filter(|(a, b): &(Vec<_>, Vec<_>)| !a.is_empty() && !b.is_empty())
+            .collect();
+    }
+
     /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
     /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
     pub fn node_io_views(&self) -> Vec<NodeIoView<'_>> {
@@ -1696,6 +1753,29 @@ mod tests {
             Err(SynapseError::InvalidArg(e)) => assert_eq!(e, "broken: first"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn retained_nodes_keep_every_producer_and_predecessor() {
+        let mut g = GraphBuilder::new("dead");
+        let a = g.add_persistent_tensor("a", SynDataType::Bf16, &[128]);
+        let state = g.add_persistent_tensor("state", SynDataType::Bf16, &[128]);
+        let [x, y, z, tap, gate] = ["x", "y", "z", "tap", "gate"].map(|n| g.add_intermediate(n, SynDataType::Bf16, &[128]));
+        let mut node = |name: &str, i: TensorId, o: TensorId| g.add_node("abs", name, &[i], &[o], &[]);
+        node("dead_first", a, z);
+        node("feeds", a, x);
+        let barrier = node("barrier", a, gate);
+        let write = node("write", x, state);
+        node("dead_last", x, y);
+        node("tapped", x, tap);
+        g.add_dependency(barrier, write);
+        g.retain_leading_to(|name, persistent| persistent || name == "tap");
+        let names: Vec<&str> = g.node_io_views().iter().map(|n| n.name).collect();
+        assert_eq!(names, ["feeds", "barrier", "write", "tapped"]);
+        // The dependency follows its nodes to their new places.
+        assert_eq!(g.deps, [(NodeId(1), NodeId(2))]);
+        g.retain_leading_to(|_, _| false);
+        assert!(g.node_io_views().is_empty() && g.deps.is_empty());
     }
 
     #[test]

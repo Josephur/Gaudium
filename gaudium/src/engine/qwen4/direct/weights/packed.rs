@@ -35,6 +35,14 @@ pub(in crate::engine::qwen4) struct Fp8Source {
     pub cache: Option<std::path::PathBuf>,
 }
 
+/// Whether every matrix `p` multiplies by is one of `banks`, in the same form. A prompt tile uses
+/// fewer of them than a step that predicts tokens.
+// TODO(rusty-bends-overhaul): no width reads a matrix the load does not hold, or in another form.
+pub(in super::super) fn uses_only(p: &RowsPlan, banks: &BTreeMap<String, Matrix>) -> Result<bool> {
+    let own = catalog(p)?;
+    Ok(if p.prompt_only { own.iter().all(|(name, m)| banks.get(name) == Some(m)) } else { own == *banks })
+}
+
 // TODO(rusty-bends-overhaul): each logical projection consumes one complete
 // contiguous Kn bank with the same extent for every target width.
 pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>> {
@@ -65,7 +73,7 @@ pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>
         }
     }
     let code = if p.layout.fp8_experts() { 1 } else { 2 };
-    for l in 0..40 {
+    for l in 0..p.expert_layers() {
         add(&format!("L{l}_EW12"), 2048, 1024, 256, code)?;
         add(&format!("L{l}_EW3"), 512, 2048, 256, code)?;
     }

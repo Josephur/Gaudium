@@ -86,7 +86,7 @@ pub(super) fn widen(
             } else {
                 RowsPlan::build_replay_ctx(spec, t, ctx)?
             };
-            if p.layout != layout || packed::catalog(&p)? != banks {
+            if p.layout != layout || !packed::uses_only(&p, &banks)? {
                 return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
             }
             taken.push(p);
@@ -965,13 +965,14 @@ impl Bound<'_> {
             labels.push("df_taps".to_owned());
         }
         let stock = ops.iter().map(Work::stock).sum();
-        if published.len() != LAYERS
+        let expert_layers = self.p.expert_layers();
+        if published.len() != expert_layers
             || active.is_some()
             || !dense.is_empty()
             || !attn.is_empty()
             || expected_split.is_some()
             || (self.p.slot_spec.is_some() && !seen_ids_cat)
-            || cursor != width.body_words(stock, batches * LAYERS as u32)
+            || cursor != width.body_words(stock, batches * expert_layers as u32)
             || u64::from(cursor) * 4 > storage.bytes()
         {
             return Err("incomplete row lowering".into());
@@ -1079,7 +1080,7 @@ impl Sequence {
                 }
                 word = word.checked_add(op.wds()).ok_or("route overflow")?;
             }
-            let layers = end_l - prev_l;
+            let layers = end_l.min(plan.expert_layers()) - prev_l;
             if routed != layers as u64 * launches {
                 return Err(format!(
                     "incomplete target section: routed={routed} want {} (layers {prev_l}..{end_l})",
@@ -1979,8 +1980,8 @@ mod tests {
     fn every_wide_width_lowers_from_its_rows_alone() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         for &t in super::super::wide_prompt::WIDE_ROWS {
-            // 512 rows run out of route entries between 98,304 and 262,144 positions.
-            let contexts: &[u64] = if t > 256 { &[4096, 98_304] } else { &[4096, 262_144, 1_048_576] };
+            // 512 rows run out of route entries between 262,144 and 1,048,576 positions.
+            let contexts: &[u64] = if t > 256 { &[4096, 262_144] } else { &[4096, 262_144, 1_048_576] };
             for &ctx in contexts {
                 let one = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
                 let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
@@ -1995,11 +1996,11 @@ mod tests {
                 assert_eq!(even.published, odd.published);
                 assert_eq!(edges(&even.ops), edges(&odd.ops));
                 let trains = even.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count() as u64;
-                assert_eq!(trains, 2 * LAYERS as u64 * route_batches(t), "T{t}");
+                assert_eq!(trains, 2 * (LAYERS as u64 - 1) * route_batches(t), "T{t}");
                 assert_eq!(even.sections(&p).unwrap().len(), p.drained_sections().unwrap());
             }
         }
-        let p = RowsPlan::build_wide_prompt_ctx(&spec, 512, 262_144).unwrap();
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, 512, 1_048_576).unwrap();
         let [model, scratch, id_lines, storage] = storage(&p).unwrap();
         let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
         let e = bound.lower(storage).err().unwrap().to_string();
@@ -2101,10 +2102,15 @@ mod tests {
             assert_eq!(p.rows, 128);
             // Shared persistent Layout byte-identical to T=1 decode (RING=64 unchanged).
             assert_eq!(p.layout, reference.layout);
-            assert_eq!(
-                packed::catalog(&p).unwrap(),
-                packed::catalog(&reference).unwrap()
-            );
+            let banks = packed::catalog(&reference).unwrap();
+            assert!(packed::uses_only(&p, &banks).unwrap());
+            // Without the final mixer, the prediction head and the last layer's output matrices.
+            let own = packed::catalog(&p).unwrap();
+            let left: Vec<&str> = banks.keys().filter(|&k| !own.contains_key(k)).map(String::as_str).collect();
+            assert!(left.contains(&"L39_EW3") && left.iter().all(|k| k.starts_with("L39_") || k.starts_with("F_") || *k == "W_lm"), "{left:?}");
+            let mut other = banks.clone();
+            other.remove("L0_W_o").or_else(|| other.remove("L0_EW3")).unwrap();
+            assert!(!packed::uses_only(&p, &other).unwrap());
             let total_hbm = p.layout.bytes()
                 + p.scratch_bytes
                 + line_bytes(128)
@@ -2174,7 +2180,7 @@ mod tests {
                     _ => None,
                 })
                 .sum();
-            assert_eq!(routed_wds, 40 * 5 * 2 * 64);
+            assert_eq!(routed_wds, 39 * 5 * 2 * 64);
             assert!(
                 u64::from(total_wds) * 4 <= route_bytes(128),
                 "ctx={ctx}: total_wds={total_wds} exceeds route_bytes(128)"
@@ -2261,7 +2267,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!((gdn_f32v, gdn_postdp, groups, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
+            assert_eq!((gdn_f32v, gdn_postdp, groups, qsa_scores, hc_comb), (30, 30, 39, 9, 78));
 
             // Check 4 sections against every SDK DAG / Compact limit.
             let sections = first.sections(&p).unwrap();
@@ -2365,10 +2371,15 @@ mod tests {
             assert!(p.prompt_only);
             assert_eq!(p.rows, 256);
             assert_eq!(p.layout, reference.layout);
-            assert_eq!(
-                packed::catalog(&p).unwrap(),
-                packed::catalog(&reference).unwrap()
-            );
+            let banks = packed::catalog(&reference).unwrap();
+            assert!(packed::uses_only(&p, &banks).unwrap());
+            // Without the final mixer, the prediction head and the last layer's output matrices.
+            let own = packed::catalog(&p).unwrap();
+            let left: Vec<&str> = banks.keys().filter(|&k| !own.contains_key(k)).map(String::as_str).collect();
+            assert!(left.contains(&"L39_EW3") && left.iter().all(|k| k.starts_with("L39_") || k.starts_with("F_") || *k == "W_lm"), "{left:?}");
+            let mut other = banks.clone();
+            other.remove("L0_W_o").or_else(|| other.remove("L0_EW3")).unwrap();
+            assert!(!packed::uses_only(&p, &other).unwrap());
             let total_hbm = p.layout.bytes()
                 + p.scratch_bytes
                 + line_bytes(256)
@@ -2435,7 +2446,7 @@ mod tests {
                     _ => None,
                 })
                 .sum();
-            assert_eq!(routed_wds, 40 * 5 * 2 * 64);
+            assert_eq!(routed_wds, 39 * 5 * 2 * 64);
             assert!(u64::from(total_wds) * 4 <= route_bytes(256));
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
@@ -2518,7 +2529,7 @@ mod tests {
             }
             assert_eq!(
                 (embeds, gdn_f32v, gdn_postdp, groups, qsa_scores, hc_comb, lm_heads),
-                (256, 30, 30, 40, 10, 80, 8)
+                (256, 30, 30, 39, 9, 78, 0)
             );
 
             // Check all 10 four-layer sections against every SDK DAG / Compact limit.
@@ -3194,7 +3205,7 @@ mod tests {
         .unwrap();
         assert_eq!(count_file(&w_seq, group::GROUP_TRIM), 0);
         assert_eq!(count_file(&w_seq, group::COMB_PAD), 0);
-        assert_eq!(count_file(&w_seq, group::GROUP_WIDE), LAYERS);
+        assert_eq!(count_file(&w_seq, group::GROUP_WIDE), LAYERS - 1);
 
         // Batched T=64 plan stays on stock GROUP and combine even with prefill_commit=true.
         let mut batched_t64 = RowsPlan::build(&spec, 64).unwrap();

@@ -161,7 +161,7 @@ impl Plans {
                 let flag = wide_prompt.flag();
                 let p = RowsPlan::build_wide_prompt_ctx(spec, wide_rows, ctx)?;
                 if p.layout != plans.steps[0].layout
-                    || packed::catalog(&p).map_err(|e| e.to_string())? != banks
+                    || !packed::uses_only(&p, &banks).map_err(|e| e.to_string())?
                 {
                     return Err("incompatible Qwen4 Direct wide prompt and decode layouts".into());
                 }
@@ -293,7 +293,8 @@ pub(super) fn select(widths: impl Iterator<Item = u64>, remaining: usize) -> usi
 
 /// Select the widest eligible panel for `remaining` unconsumed prompt tokens.
 /// Committed `prompt_only` panels (e.g. `T = 128` or `T = 256`) are only eligible
-/// while `allow_prompt_only` is true (`pos == replay_first`, zero pending replay rows).
+/// while `allow_prompt_only` is true (`pos == replay_first`, zero pending replay rows), and never
+/// for the prompt's last row: they predict no token.
 // TODO(rusty-bends-overhaul): a committed prompt-only panel never runs after an
 // uncommitted replay step, and decode (`remaining == 0`) always picks panel 0 (`T = 1`).
 pub(super) fn select_panel(
@@ -306,7 +307,7 @@ pub(super) fn select_panel(
         .copied()
         .enumerate()
         .filter(|&(_, (t, prompt_only))| {
-            t <= remaining as u64 && (!prompt_only || allow_prompt_only)
+            t <= remaining as u64 && (!prompt_only || (allow_prompt_only && t < remaining as u64))
         })
         .max_by_key(|&(_, (t, _))| t)
         .map_or(0, |(i, _)| i)
@@ -670,10 +671,11 @@ mod tests {
                     replay_first = step.next_replay_first;
                 }
                 assert_eq!(pos, len);
-                assert_eq!(wide_steps, len / 256);
-                assert_eq!(replay_first, (len / 256) * 256);
+                // The prompt's last row, whose next token is asked for, is never in a wide tile.
+                assert_eq!(wide_steps, (len - 1) / 256);
+                assert_eq!(replay_first, (len - 1) / 256 * 256);
 
-                for d in 0..4 {
+                for _ in 0..4 {
                     let idx = select_panel(panels, 0, pos == replay_first && prev_slot == 0);
                     assert_eq!(idx, 0);
                     let (w, prompt_only) = panels[idx];
@@ -687,15 +689,8 @@ mod tests {
                         prompt_only,
                     )
                     .unwrap();
-                    if d == 0 && len % 256 == 0 {
-                        assert_eq!(step.cursor, len);
-                        assert_eq!(step.sp_rp_first, len);
-                        assert_eq!(step.a_in, 0);
-                        assert_eq!(step.gdn_replayed_rows, 0);
-                    } else {
-                        assert!(step.cursor > step.sp_rp_first);
-                        assert_eq!(step.gdn_replayed_rows, prev_slot + 1);
-                    }
+                    assert!(step.cursor > step.sp_rp_first);
+                    assert_eq!(step.gdn_replayed_rows, prev_slot + 1);
                     pos = step.next_pos;
                     prev_slot = step.next_previous_slot;
                     replay_first = step.next_replay_first;
@@ -800,11 +795,11 @@ mod tests {
                 replay_first = step.next_replay_first;
             }
             assert_eq!(pos, len);
-            assert_eq!(wide_steps, len / 128);
-            assert_eq!(replay_first, (len / 128) * 128);
+            assert_eq!(wide_steps, (len - 1) / 128);
+            assert_eq!(replay_first, (len - 1) / 128 * 128);
 
-            // Simulate 4 T=1 decode steps after prefill (critical when len % 128 == 0!).
-            for d in 0..4 {
+            // Simulate 4 T=1 decode steps after prefill.
+            for _ in 0..4 {
                 let idx = select_panel(&panels, 0, pos == replay_first && prev_slot == 0);
                 assert_eq!(idx, 0);
                 let (w, prompt_only) = panels[idx];
@@ -818,16 +813,8 @@ mod tests {
                     prompt_only,
                 )
                 .unwrap();
-                if d == 0 && len % 128 == 0 {
-                    // Exact multiple of 128: first decode step is the first replay step -> NR = 0!
-                    assert_eq!(step.cursor, len);
-                    assert_eq!(step.sp_rp_first, len);
-                    assert_eq!(step.a_in, 0);
-                    assert_eq!(step.gdn_replayed_rows, 0);
-                } else {
-                    assert!(step.cursor > step.sp_rp_first);
-                    assert_eq!(step.gdn_replayed_rows, prev_slot + 1);
-                }
+                assert!(step.cursor > step.sp_rp_first);
+                assert_eq!(step.gdn_replayed_rows, prev_slot + 1);
                 pos = step.next_pos;
                 prev_slot = step.next_previous_slot;
                 replay_first = step.next_replay_first;
