@@ -13,6 +13,7 @@ use super::{
 use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_load::check_stop;
+use crate::engine::direct_lanes::Stride;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
     Step, Taps, VerifiedArcs,
@@ -384,6 +385,16 @@ fn keeps(cfg: &crate::engine::EngineConfig) -> bool {
     cfg.prefix_slots != 0 && cfg.lanes <= 1
 }
 
+/// Whether 256 rows are read at a multiple of 512 in place of 512 (`asked`: shorter tiles are wanted
+/// here). With a recurrent `state`, whose bank changes with every tile (`odd`), 1,024 rows are read
+/// in one width: two tiles or four, so that the state behind them is in the first bank, where kept
+/// positions have it.
+// TODO(rusty-bends-overhaul): from row 0 and bank 0 on, the state behind every 1,024 rows is in
+// bank 0, whatever was asked for at each tile.
+fn halved(pos: usize, odd: bool, state: bool, asked: bool) -> bool {
+    if state && pos % 1024 == 512 { !odd } else { asked }
+}
+
 /// The tile a prompt goes on with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NextTile {
@@ -433,19 +444,24 @@ impl Runner<'_> {
     }
 
     /// Reads the next tile of a lane's prompt from row `pos` on, as a request without a drafter
-    /// reads it, up to its normed last layer. Two 512-row tiles run together only if `alone`.
-    // TODO(rusty-bends-overhaul): the tiles of a lane's prompt are those one lane reads it with,
-    // whatever other lanes do between them.
-    pub(super) fn read_tile(&mut self, prompt: &[u32], pos: usize, odd: bool, alone: bool) -> Result<ReadTile> {
+    /// reads it, up to its normed last layer. Two 512-row tiles run together only in a free stride,
+    /// and a halved one is two of 256 rows ([`halved`]).
+    // TODO(rusty-bends-overhaul): a lane's prompt is read by the arithmetic one lane reads it with,
+    // whatever other lanes do between its tiles.
+    pub(super) fn read_tile(&mut self, prompt: &[u32], pos: usize, odd: bool, stride: Stride) -> Result<ReadTile> {
         if pos >= prompt.len() {
             return Err("a tile past the prompt".into());
         }
-        let (end, w, late) = match self.next_tile(pos, prompt.len(), odd) {
+        let next = self.next_tile(pos, prompt.len(), odd);
+        let half = matches!(next, NextTile::Tall | NextTile::One(512))
+            && !self.layout.half_attention()
+            && halved(pos, odd, self.layout.geom.recurrent().next().is_some(), stride == Stride::Half);
+        let (end, w, late) = match if half { NextTile::One(ROWS) } else { next } {
             NextTile::Pair(rows) => {
                 self.paired_prompt(pos, &prompt[pos..pos + rows], false)?;
                 (pos + rows, ROWS, true)
             }
-            NextTile::Tall if alone => {
+            NextTile::Tall if stride == Stride::Free => {
                 self.paired_tall(pos, &prompt[pos..pos + 1024], false)?;
                 (pos + 1024, 512, true)
             }
@@ -3052,6 +3068,23 @@ mod prompt_tests {
                 assert_eq!(batched_prefix(n, fp8), end, "prompt {n}, fp8={fp8}");
             }
         }
+    }
+
+    #[test]
+    fn halved_tiles_leave_the_state_of_kept_positions_in_the_first_bank() {
+        // Whatever each turn asks for, of a prompt whose state changes banks with every tile.
+        for asks in 0u32..1 << 12 {
+            let (mut pos, mut odd, mut tile) = (0usize, false, 0);
+            while pos < 3072 {
+                let asked = asks >> tile & 1 == 1;
+                let w = if pos % 512 != 0 || halved(pos, odd, true, asked) { 256 } else { 512 };
+                (pos, odd, tile) = (pos + w, !odd, tile + 1);
+                assert!(pos % 1024 != 0 || !odd, "row {pos} of {asks:b}");
+            }
+            assert_eq!(pos, 3072);
+        }
+        // Without a state each 512 rows are read as asked.
+        assert!(halved(512, true, false, true) && !halved(512, false, false, false));
     }
 
     #[test]
