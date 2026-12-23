@@ -1,11 +1,9 @@
 //! Worker subprocess for routed multi-lane dense Qwen3 Direct-SCAL serving (`--parallel 2..=64`).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::batch::Q3BatchLaneServer;
+use super::engine;
 use crate::engine::{
-    direct_batch_worker::{
-        self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
-    },
+    direct_batch_worker::{self, Reply, WorkerProfile},
     direct_owner, EngineConfig, GenEngine,
 };
 use std::path::Path;
@@ -20,42 +18,6 @@ const PROFILE: WorkerProfile = WorkerProfile {
     stock_environment: true,
 };
 
-struct Q3ServerAdapter(Q3BatchLaneServer);
-
-impl BatchLaneServer for Q3ServerAdapter {
-    fn open_with_parent(
-        cfg: &EngineConfig,
-        h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
-    ) -> Reply<Self> {
-        Q3BatchLaneServer::open_with_parent(cfg, h6, lanes, parent).map(Self)
-    }
-
-    fn hbm_bytes(&self) -> [u64; 5] {
-        self.0.hbm_bytes()
-    }
-
-    fn clear_all(&mut self) {
-        self.0.clear_all();
-    }
-
-    fn step_lanes(
-        &mut self,
-        admits: Vec<BatchLaneAdmit>,
-        cancels: &[usize],
-        host: crate::engine::direct_batch_pick::HostRows<'_>,
-    ) -> Reply<BatchLaneStepResult> {
-        self.0
-            .step_with_host(admits, cancels, host)
-            .map_err(|e| e.to_string())
-    }
-
-    fn close(self) -> Reply<()> {
-        self.0.close().map_err(|e| e.to_string())
-    }
-}
-
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
     start_with_grant(cfg, h6, None)
 }
@@ -66,15 +28,15 @@ pub(crate) fn start_with_grant(
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, lanes| {
-        let spec = crate::engine::model_spec(&cfg.model_dir)?;
-        let (mem_report, planned_total) =
-            super::batch::plan_report_batch(&spec, lanes as u32, cfg.max_ctx as u32)?;
-        Ok((spec, mem_report, planned_total))
+        let cfg = engine::kept_config(&EngineConfig { lanes, ..cfg.clone() }, false)?;
+        let report = engine::serving_plans(&cfg, false, Some(false))?.pop().ok_or("missing Direct plan")?;
+        let total = report.total_bytes();
+        Ok((crate::engine::model_spec(&cfg.model_dir)?, report, total))
     })
 }
 
 pub fn serve_worker() -> Reply<()> {
-    direct_batch_worker::serve_worker::<Q3ServerAdapter>(PROFILE)
+    direct_batch_worker::serve_worker_in(PROFILE, |o, serve| engine::serve_lanes(o.cfg, o.h6, o.parent, serve))
 }
 
 #[test]

@@ -229,7 +229,8 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
     Ok((draft_model, widths))
 }
 
-// The single-owner options, common to DSpine and a DFusion seed.
+// The single-owner options, common to DSpine, a DFusion seed and a load without a drafter, which
+// alone takes several lanes.
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
@@ -238,8 +239,13 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
             cfg.max_ctx
         ));
     }
-    if cfg.lanes != 1
-        || !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
+    if !(1..=64).contains(&cfg.lanes) || cfg.lanes > 1 && cfg.spec.is_some() {
+        return Err(format!("Direct Qwen3 runs up to 64 lanes, and more than one without a drafter, not {}", cfg.lanes));
+    }
+    if cfg.lanes > 1 && kv8(cfg.kv_dtype) {
+        return Err("Direct Qwen3 runs several lanes with BF16 K/V only".into());
+    }
+    if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.kv_calibrate
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
@@ -251,7 +257,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table, steering or patches".into());
+        return Err("Direct Qwen3.8 needs BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table, steering or patches".into());
     }
     Ok(())
 }
@@ -342,6 +348,10 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         .dense_fp8(model.fp8_quantized)
         .ok_or_else(|| format!("Direct {what} supports BF16 and FP8 weights"))?;
     let embeds = embeds(&model, cfg);
+    let single = [(fp8, "FP8 weights"), (cfg.vision_max_patches > 0, "images")];
+    if let Some((_, with)) = single.iter().find(|(on, _)| *on && cfg.lanes > 1) {
+        return Err(format!("Direct {what} does not support {with} in several lanes yet"));
+    }
     if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() {
         return Err(format!("Direct {what} needs a dense Qwen3 or Qwen3.8 text model, not {:?}", model.family));
     }
@@ -632,6 +642,9 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
             ..cfg.clone()
         });
     }
+    if cfg.lanes > 1 {
+        return lanes_config(cfg, super::reuse::usable().unwrap_or(u64::MAX), |c| largest_plan(c, nic));
+    }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
         // a prompt on disk is a kept position, so the load keeps one where it has room for it
@@ -643,6 +656,43 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     // (parking is logged by the plan of the load itself, which follows)
     use crate::engine::direct_prefix::quietly;
     settle(cfg, fp8, super::reuse::usable, |c| quietly(|| largest_plan(c, nic)), |c| quietly(|| Ok(park_told(c, nic)?.0)))
+}
+
+/// `cfg` for several lanes, which keep no prompt between requests: the 512-row prompt tiles where
+/// they fit beside the context asked for. A context the card has no room for is refused with the
+/// largest one that fits. `card`: the HBM a load may plan.
+// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs
+// does not fit, and the one named instead fits.
+pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
+    let with = |max_ctx: u64, tall: bool| EngineConfig {
+        max_ctx,
+        direct_tall: Some(tall),
+        prefix_slots: 0,
+        park: None,
+        prompt_store: None,
+        probes_file: None,
+        ..cfg.clone()
+    };
+    let fits = |max_ctx, tall| plan(&with(max_ctx, tall)).is_ok_and(|n| n <= card);
+    if runtime::may_be_tall(cfg.max_ctx) && fits(cfg.max_ctx, true) {
+        return Ok(with(cfg.max_ctx, true));
+    }
+    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+    let why = match plan(&with(cfg.max_ctx, false)) {
+        Ok(n) if n <= card => return Ok(with(cfg.max_ctx, false)),
+        Ok(n) => format!("they need {:.2} GiB of HBM and a load may take {:.2}", gib(n), gib(card)),
+        Err(e) => e,
+    };
+    let (mut low, mut high) = (0, cfg.max_ctx / KV_CHUNK);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid * KV_CHUNK, false) { low = mid } else { high = mid }
+    }
+    let least = if low == 0 { "no context fits that many lanes".into() } else {
+        let ctx = low * KV_CHUNK;
+        format!("the largest context that fits is {ctx} positions a lane ({} in total)", ctx * cfg.lanes)
+    };
+    Err(format!("{} lanes of {} positions do not fit: {why}; {least}", cfg.lanes, cfg.max_ctx))
 }
 
 /// The context comes first, then the 512-row prompt tiles of BF16 weights, then the default kept
@@ -724,6 +774,9 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    if cfg.lanes != 1 {
+        return Err("this Direct Qwen3 owner runs one lane".into());
+    }
     let cfg = &kept_config(cfg, nic.is_some())?;
     let (source, widths, model) = proposals(cfg)?;
     let seed = source.seed().is_some();
@@ -754,7 +807,7 @@ pub(crate) fn load_with_transport(
     let (init, started) = mpsc::sync_channel(1);
     let owner = thread::Builder::new()
         .name("qwen3-direct".into())
-        .spawn(move || runtime::run(load, init, rx).map_err(|e| e.to_string()))
+        .spawn(move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()))
         .map_err(|e| e.to_string())?;
     let Ok(ready) = started.recv() else {
         drop(tx);
@@ -783,6 +836,35 @@ pub(crate) fn load_with_transport(
         teardown,
         calib,
     }))
+}
+
+/// Loads the target with `cfg.lanes` lanes, hands them to `serve` and closes the card. `parent`: the
+/// process that holds the card's queue for this one.
+pub(super) fn serve_lanes(
+    cfg: &EngineConfig,
+    h6: &Path,
+    parent: Option<u32>,
+    serve: crate::engine::direct_batch_worker::Serve<'_>,
+) -> Reply<()> {
+    if cfg.lanes < 2 {
+        return Err("the lanes of Direct Qwen3 are at least two; one lane runs with --q3-direct".into());
+    }
+    let cfg = kept_config(cfg, false)?;
+    let (proposals, _, model) = proposals(&cfg)?;
+    let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
+    let load = Load {
+        remote: None,
+        calib: None,
+        proposals,
+        model,
+        vision: None,
+        h6: h6.to_owned(),
+        nic: None,
+        teardown: cfg.teardown_err.clone().unwrap_or_default(),
+        rope,
+        cfg,
+    };
+    runtime::run(load, runtime::Work::Lanes { parent, serve }).map_err(|e| e.to_string())
 }
 
 impl Drop for Engine {

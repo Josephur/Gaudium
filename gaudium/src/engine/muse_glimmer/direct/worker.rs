@@ -26,11 +26,7 @@ const BATCH: WorkerProfile = WorkerProfile {
     dense_conversion: true,
 };
 
-impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
-    fn open_with_parent(cfg: &EngineConfig, h6: &Path, lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        BatchLaneServer::load_with_parent(cfg, h6, lanes, parent)
-    }
-
+impl direct_batch_worker::LaneServer for BatchLaneServer {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes()
     }
@@ -42,6 +38,12 @@ impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize],
         host: crate::engine::direct_batch_pick::HostRows<'_>) -> Reply<BatchLaneStepResult> {
         self.step_with_host(admits, cancels, host).map_err(|e| e.to_string())
+    }
+}
+
+impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
+    fn open_with_parent(cfg: &EngineConfig, h6: &Path, lanes: u32, parent: Option<u32>) -> Reply<Self> {
+        BatchLaneServer::load_with_parent(cfg, h6, lanes, parent)
     }
 
     fn close(self) -> Reply<()> {

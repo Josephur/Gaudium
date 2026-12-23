@@ -287,7 +287,7 @@ pub(super) fn pages(transfers: &[Transfer]) -> usize {
     2 * transfers.len()
 }
 
-fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
+pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
     let starts = program_starts(transfers);
     let ends = starts.iter().skip(1).copied().chain([transfers.len()]);
     each(

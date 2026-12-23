@@ -27,10 +27,9 @@ use super::{
 };
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
-    core::lanes::LaneTable,
     dfusion::BatchTeacher,
     engine::{
-        lane_slices::{Slice, SliceDriver, SlicedLanes, Turn},
+        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneLoop, LaneStage, StagePairs},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::check_stop,
         direct_trace,
@@ -43,11 +42,11 @@ use crate::{
 };
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
-    packets::dag::{EdmaTransfer, Node, Operation},
+    packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{
         Coefficients,
-        Element::{self, Bf16, Fp8_143, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         Operand::{Input, Output},
         H6_VERSION,
     },
@@ -1007,19 +1006,6 @@ impl BatchLayout {
     }
 }
 
-/// The command pool's state, for a refusal at load: a set of lanes whose programs do not fit
-/// beside one another says how far it got.
-fn pool_note(session: &DagSession) -> String {
-    let fp = session.command_footprint();
-    format!(
-        " (command pages: {} in use, {} free of {}; {} kernel windows)",
-        fp.command_pages,
-        session.free_command_pages(),
-        session.total_command_pages(),
-        fp.kernel_windows,
-    )
-}
-
 /// Programs of one layer: one program, or for a paged full-attention layer the pre-attention
 /// program, the chunk programs `chunks[c][group]` a step runs while lanes reach chunk `c`, and
 /// the program from the chunk fold's normalisation on.
@@ -1030,132 +1016,11 @@ enum LayerDags {
     Paged { pre: PreparedDag, chunks: Vec<Vec<PreparedDag>>, post: PreparedDag },
 }
 
-/// Largest single staging copy, and copies per program (as prefix parking runs them).
-const STAGE_COPY: u64 = 32 << 20;
-const STAGE_COPIES_PER_PROGRAM: usize = 32;
-
-/// Copy programs between the staging caches and one lane, one way: the rings, then one set per
-/// 16,384-key chunk. Rows `0..r` take the rings and chunks `0..ceil(r / 16384)`.
-struct StageCopies {
-    rings: Vec<PreparedDag>,
-    chunks: Vec<Vec<PreparedDag>>,
-}
-
-impl StageCopies {
-    fn programs(&self, rows: usize) -> Vec<&PreparedDag> {
-        let n = rows.div_ceil(KV_CHUNK as usize).min(self.chunks.len());
-        self.rings.iter().chain(self.chunks[..n].iter().flatten()).collect()
-    }
-
-    fn release(self, session: &mut DagSession) {
-        for d in self.rings.into_iter().chain(self.chunks.into_iter().flatten()) {
-            let _ = session.release(d);
-        }
-    }
-}
-
-/// `(src, dst)` pieces of at most [`STAGE_COPY`] bytes, `save`: staging to lane, else back.
-// TODO(rusty-bends-overhaul): the pieces of a pair tile it exactly, in order, src and dst alike.
-fn stage_pieces(pairs: &[(Span, Span)], save: bool) -> Result<Vec<(Span, Span)>> {
-    let mut out = Vec::new();
-    for &(staging, lane) in pairs {
-        let (from, to) = if save { (staging, lane) } else { (lane, staging) };
-        let mut off = 0;
-        while off < from.bytes() {
-            let n = (from.bytes() - off).min(STAGE_COPY);
-            out.push((from.subspan(off, n)?, to.subspan(off, n)?));
-            off += n;
-        }
-    }
-    Ok(out)
-}
-
-fn stage_programs(session: &mut DagSession, pairs: &[(Span, Span)], save: bool) -> Result<Vec<PreparedDag>> {
-    stage_pieces(pairs, save)?
-        .chunks(STAGE_COPIES_PER_PROGRAM)
-        .map(|batch| {
-            let nodes = batch
-                .iter()
-                .map(|&(a, b)| {
-                    let op = EdmaTransfer::linear(a, b, u32::try_from(a.bytes())?, Element::U32)?;
-                    Ok(Node { op: Operation::Edma(op), after: vec![] })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let program = session
-                .prepare(|_| Ok(nodes))
-                .map_err(|e| format!("staging copy prep: {e}{}", pool_note(session)))?;
-            session.verify_program(&program)?;
-            Ok(program)
-        })
-        .collect()
-}
-
 /// A paged engine's prompt reading: the one-lane 512-row prompt programs on the staging caches,
-/// and per lane the copies into (`save`) and out of (`load`) its own caches.
+/// and the copies between those and each lane's own caches.
 struct LanePrompts {
     dags: PrefillDags,
-    save: Vec<StageCopies>,
-    load: Vec<StageCopies>,
-    staging: Staging,
-}
-
-/// The lane whose prompt rows `0..rows` the staging caches hold.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Staging(Option<(usize, usize)>);
-
-/// The copies that stage a lane: lane `save.0`'s rows `0..save.1` out of the staging caches into
-/// that lane's own, then lane `load.0`'s rows `0..load.1` in.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct StageMoves {
-    save: Option<(usize, usize)>,
-    load: Option<(usize, usize)>,
-}
-
-impl Staging {
-    /// The staging caches are to hold lane `lane`'s rows `0..rows` for its next tile.
-    // TODO(rusty-bends-overhaul): after `stage(lane, rows)` the staging caches hold exactly lane
-    // `lane`'s rows 0..rows, and every lane whose held rows they lost has them in its own caches.
-    fn stage(&mut self, lane: usize, rows: usize) -> std::result::Result<StageMoves, String> {
-        match self.0 {
-            Some((held, r)) if held == lane => {
-                if r != rows {
-                    return Err(format!("lane {lane} resumes its prompt at row {rows}, staged at {r}"));
-                }
-                Ok(StageMoves::default())
-            }
-            held => {
-                self.0 = Some((lane, rows));
-                Ok(StageMoves { save: held, load: (rows > 0).then_some((lane, rows)) })
-            }
-        }
-    }
-
-    /// A tile of lane `lane` read its rows up to `rows`.
-    fn read(&mut self, lane: usize, rows: usize) -> std::result::Result<(), String> {
-        match self.0 {
-            Some((held, r)) if held == lane && r < rows => {
-                self.0 = Some((lane, rows));
-                Ok(())
-            }
-            other => Err(format!("lane {lane} read a tile to row {rows}, staged {other:?}")),
-        }
-    }
-
-    /// Lane `lane`'s prompt rows `0..rows` are all read: the copy into its own caches.
-    fn done(&mut self, lane: usize, rows: usize) -> std::result::Result<(usize, usize), String> {
-        if self.0 != Some((lane, rows)) {
-            return Err(format!("lane {lane} ends its prompt at row {rows}, staged {:?}", self.0));
-        }
-        self.0 = None;
-        Ok((lane, rows))
-    }
-
-    /// Lane `lane`'s prompt was cancelled: the staging caches hold nothing to keep.
-    fn dropped(&mut self, lane: usize) {
-        if self.0.is_some_and(|(held, _)| held == lane) {
-            self.0 = None;
-        }
-    }
+    stage: LaneStage,
 }
 
 pub struct BatchEngine {
@@ -1721,23 +1586,12 @@ impl BatchEngine {
                 let LaneAttn::Paged { chunks } = layout.attn else {
                     return Err("prompt programs on a single-shot layout".into());
                 };
-                let (mut save, mut load) = (Vec::new(), Vec::new());
-                for lane in 0..lanes {
-                    let rings = layout.stage_pairs(lane, None)?;
-                    let per_chunk = (0..chunks)
-                        .map(|c| layout.stage_pairs(lane, Some(c)))
-                        .collect::<Result<Vec<_>>>()?;
-                    for (way, is_save) in [(&mut save, true), (&mut load, false)] {
-                        way.push(StageCopies {
-                            rings: stage_programs(&mut session, &rings, is_save)?,
-                            chunks: per_chunk
-                                .iter()
-                                .map(|pairs| stage_programs(&mut session, pairs, is_save))
-                                .collect::<Result<Vec<_>>>()?,
-                        });
-                    }
-                }
-                Some(LanePrompts { dags, save, load, staging: Staging::default() })
+                let stage = LaneStage::prepare(&mut session, lanes as usize, KV_CHUNK as usize, |lane| {
+                    let rings = layout.stage_pairs(lane as u32, None)?;
+                    let chunks = (0..chunks).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
+                    Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, within: None })
+                })?;
+                Some(LanePrompts { dags, stage })
             }
             _ => None,
         };
@@ -1915,57 +1769,37 @@ impl BatchEngine {
         let _ = self.session.release(self.readout_dag);
         if let Some(p) = self.prompts.take() {
             p.dags.release(&mut self.session);
-            for c in p.save.into_iter().chain(p.load) {
-                c.release(&mut self.session);
-            }
+            p.stage.release(&mut self.session);
         }
         self.session.close()?;
         Ok(())
     }
 
-    /// Does this engine read prompts in tiles (a paged layout)?
-    fn tiles_prompts(&self) -> bool {
-        self.prompts.is_some()
-    }
-
     /// One 512-row tile of lane `lane`'s prompt at row `base`: `rows` are its prompt rows from
     /// `base` on (the first 512, the rest of the tile padded). The staging caches first take the
     /// lane's rows `0..base`, saving another lane's rows to that lane.
-    fn prompt_tile(&mut self, lane: usize, rows: &[u32], base: usize) -> Result<()> {
+    fn prompt_tile(&mut self, lane: usize, rows: &[u32], base: usize) -> Result<usize> {
         let p = self.prompts.as_mut().ok_or("a single-shot engine reads no tile")?;
-        let moves = p.staging.stage(lane, base)?;
-        let mut programs: Vec<&PreparedDag> = Vec::new();
-        if let Some((held, r)) = moves.save {
-            programs.extend(p.save[held].programs(r));
-        }
-        if let Some((l, r)) = moves.load {
-            programs.extend(p.load[l].programs(r));
-        }
-        if !programs.is_empty() {
-            self.session.run_sequence(&programs)?;
-        }
+        p.stage.stage(&mut self.session, lane, base, 0)?;
         let model = self.layout.model.as_ref().ok_or("a single-shot layout reads no tile")?;
         let mut tokens = [0u32; PREFILL_ROWS as usize];
         let n = rows.len().min(PREFILL_ROWS as usize);
         tokens[..n].copy_from_slice(&rows[..n]);
         run_prefill_tile(&mut self.session, self.hbm, model, &p.dags, &tokens, base as u32, &[])?;
-        p.staging.read(lane, base + n)?;
-        Ok(())
+        p.stage.read(lane, base + n, 0)?;
+        Ok(base + n)
     }
 
     /// Lane `lane`'s prompt rows `0..rows` are all read: copy them into its own caches.
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
         let p = self.prompts.as_mut().ok_or("a single-shot engine stages no lane")?;
-        let (lane, rows) = p.staging.done(lane, rows)?;
-        let programs = p.save[lane].programs(rows);
-        self.session.run_sequence(&programs)?;
-        Ok(())
+        p.stage.done(&mut self.session, lane, rows, 0)
     }
 
     /// Lane `lane`'s prompt was cancelled: the staging caches hold nothing to keep.
     fn prompt_dropped(&mut self, lane: usize) {
         if let Some(p) = self.prompts.as_mut() {
-            p.staging.dropped(lane);
+            p.stage.dropped(lane);
         }
     }
 }
@@ -2067,11 +1901,10 @@ impl BatchEngine {
     }
 }
 
+pub use crate::engine::direct_lanes::{BatchPrompt, BatchResult, BatchStats};
 pub use crate::engine::direct_batch_worker::{
     BatchLaneAdmit as DirectLaneAdmit, BatchLaneStepResult as DirectLaneStepResult,
 };
-
-type ServerLane = crate::engine::direct_batch_pick::Lane<u32>;
 
 /// Rows of a lane's prompt the tiled prompt programs read: all but the last, which the batched
 /// step reads (so its pick is an ordinary one). The tiles start at row 0, every 512 rows: they
@@ -2080,62 +1913,6 @@ type ServerLane = crate::engine::direct_batch_pick::Lane<u32>;
 // multiple of 512 with b + 512 <= the lane's context whenever len < that context (a multiple of 512).
 fn tiled_rows(prompt_len: usize) -> usize {
     prompt_len.saturating_sub(1)
-}
-
-/// Tiles left of a prompt with `rows` tiled rows of which `done` are read.
-fn tiles_left(rows: usize, done: usize) -> u64 {
-    rows.saturating_sub(done).div_ceil(PREFILL_ROWS as usize) as u64
-}
-
-/// A lane whose prompt the tiled prompt programs read: rows `0..done` of its `rows` are read.
-struct Prefilling {
-    lane: ServerLane,
-    rows: usize,
-    done: usize,
-}
-
-/// The lanes of a paged engine: whose prompts are read, and the shared slice schedule that gives
-/// the card to one prompt tile or one step of the decoding lanes at a time.
-struct Tiles {
-    drv: SliceDriver,
-    table: LaneTable,
-    pre: Vec<Option<Prefilling>>,
-}
-
-impl Tiles {
-    fn new(lanes: usize) -> Self {
-        Self { drv: SliceDriver::new(lanes), table: LaneTable::new(lanes), pre: (0..lanes).map(|_| None).collect() }
-    }
-
-    /// Where each lane's step row goes when it does not decode: a prompt's next row.
-    fn parked(&self) -> Vec<u32> {
-        self.pre.iter().map(|p| p.as_ref().map_or(0, |p| p.done as u32)).collect()
-    }
-}
-
-/// What the lane loop asks of a batched engine: the card's [`BatchEngine`], or a host model in
-/// tests.
-trait LaneEngine {
-    fn lanes(&self) -> usize;
-    fn max_ctx(&self) -> usize;
-    fn eos_ids(&self) -> &[u32];
-    fn fp8(&self) -> bool;
-    /// Does this engine read prompts in tiles (a paged layout)?
-    fn tiles_prompts(&self) -> bool;
-    fn prompt_tile(&mut self, lane: usize, rows: &[u32], base: usize) -> Result<()>;
-    fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()>;
-    fn prompt_dropped(&mut self, lane: usize);
-    /// One batched step: lane `b` reads `tok_ids[b]` at row `cursors[b]` (`-1`: the lane writes
-    /// its row at `parked[b]` and its output is ignored).
-    fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()>;
-    fn argmax_batch(&mut self) -> Result<Vec<u32>>;
-    fn logit_rows(&mut self) -> Result<Vec<u8>>;
-    /// Progress reports (the live record of each lane).
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize);
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: std::time::Duration);
-    fn lane_retired(&mut self, lane: usize);
-    fn lanes_stepped(&mut self);
-    fn lanes_cleared(&mut self);
 }
 
 impl LaneEngine for BatchEngine {
@@ -2148,14 +1925,20 @@ impl LaneEngine for BatchEngine {
     fn eos_ids(&self) -> &[u32] {
         &self.eos_ids
     }
-    fn fp8(&self) -> bool {
-        self.layout.fp8.is_some()
+    fn method(&self) -> &'static str {
+        if self.layout.fp8.is_some() { "direct-batch-fp8" } else { "direct-batch" }
     }
-    fn tiles_prompts(&self) -> bool {
-        BatchEngine::tiles_prompts(self)
+    fn vocab(&self) -> [usize; 2] {
+        [VOCAB_PAD as usize, VOCAB]
     }
-    fn prompt_tile(&mut self, lane: usize, rows: &[u32], base: usize) -> Result<()> {
-        BatchEngine::prompt_tile(self, lane, rows, base)
+    fn tile_rows(&self) -> Option<usize> {
+        self.prompts.is_some().then_some(PREFILL_ROWS as usize)
+    }
+    fn tiled_rows(&self, len: usize) -> usize {
+        tiled_rows(len)
+    }
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _alone: bool) -> Result<usize> {
+        BatchEngine::prompt_tile(self, lane, &prompt[base..], base)
     }
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
         BatchEngine::prompt_done(self, lane, rows)
@@ -2186,299 +1969,6 @@ impl LaneEngine for BatchEngine {
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();
-    }
-}
-
-/// The card side of the slice driver: the engine and the lane states.
-struct LaneCard<'a, E> {
-    engine: &'a mut E,
-    table: &'a mut LaneTable,
-}
-
-impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
-    type Pre = Prefilling;
-    type Ready = ();
-    type Run = ServerLane;
-
-    fn lane_table(&self) -> &LaneTable {
-        self.table
-    }
-
-    fn lane_table_mut(&mut self) -> &mut LaneTable {
-        self.table
-    }
-
-    fn tiles_left(pre: &Prefilling) -> u64 {
-        tiles_left(pre.rows, pre.done)
-    }
-
-    fn prefill_slice(&mut self, lane: usize, pre: &mut Prefilling) -> std::result::Result<Slice<()>, String> {
-        let base = pre.done;
-        let rows = &pre.lane.prompt[base..pre.rows];
-        self.engine.prompt_tile(lane, rows, base).map_err(|e| format!("lane {lane} prompt tile at {base}: {e}"))?;
-        pre.done = (base + PREFILL_ROWS as usize).min(pre.rows);
-        self.engine.lane_advanced(lane, pre.done, pre.lane.started.elapsed());
-        if pre.done < pre.rows {
-            return Ok(Slice::More);
-        }
-        self.engine.prompt_done(lane, pre.rows).map_err(|e| format!("lane {lane} prompt copy: {e}"))?;
-        Ok(Slice::Ready(()))
-    }
-
-    fn finish_prefill(&mut self, _lane: usize, pre: Prefilling, (): ()) -> std::result::Result<Option<ServerLane>, String> {
-        let mut run = pre.lane;
-        run.pos = pre.rows;
-        Ok(Some(run))
-    }
-
-    fn fail_prefill(&mut self, _lane: usize, _pre: Prefilling, err: String) -> std::result::Result<Option<ServerLane>, String> {
-        // (a failed prompt program leaves the card in no known state: the session ends)
-        Err(err)
-    }
-
-    fn drain_prefill(&mut self) -> std::result::Result<(), String> {
-        // (every tile runs to completion inside its slice)
-        Ok(())
-    }
-
-    fn run_done(_run: &ServerLane) -> bool {
-        false
-    }
-}
-
-/// The lane loop of one batched engine, shared by the server and `--mg-direct-batch`: requests
-/// enter free lanes; a single-shot engine feeds each prompt one row per step, a paged engine
-/// reads it in tiles between the decoding lanes' steps.
-struct LaneLoop {
-    slots: Vec<Option<ServerLane>>,
-    tiles: Option<Tiles>,
-    eos_ids: Vec<u32>,
-    method: &'static str,
-    /// Batched steps run and prompt tiles read.
-    steps: u64,
-    tiles_read: u64,
-}
-
-impl LaneLoop {
-    fn new(engine: &impl LaneEngine) -> Self {
-        let b = engine.lanes();
-        Self {
-            slots: (0..b).map(|_| None).collect(),
-            tiles: engine.tiles_prompts().then(|| Tiles::new(b)),
-            eos_ids: engine.eos_ids().to_vec(),
-            method: if engine.fp8() { "direct-batch-fp8" } else { "direct-batch" },
-            steps: 0,
-            tiles_read: 0,
-        }
-    }
-
-    fn clear(&mut self, engine: &mut impl LaneEngine) {
-        engine.lanes_cleared();
-        for s in &mut self.slots {
-            *s = None;
-        }
-        if let Some(t) = &mut self.tiles {
-            for lane in 0..t.pre.len() {
-                if t.pre[lane].take().is_some() {
-                    engine.prompt_dropped(lane);
-                }
-            }
-            *t = Tiles::new(self.slots.len());
-        }
-    }
-
-    /// Lanes that hold a request.
-    #[cfg(test)]
-    fn busy(&self) -> usize {
-        let pre = self.tiles.as_ref().map_or(0, |t| t.pre.iter().flatten().count());
-        self.slots.iter().flatten().count() + pre
-    }
-
-    // TODO(rusty-bends-overhaul): a lane holds at most one request, decoding (in `slots`) or
-    // having its prompt read (in `tiles.pre`), and the lane table agrees with which.
-    fn step<E: LaneEngine>(
-        &mut self,
-        engine: &mut E,
-        admits: Vec<DirectLaneAdmit>,
-        cancels: &[usize],
-        mut host: crate::engine::direct_batch_pick::HostRows<'_>,
-    ) -> Result<DirectLaneStepResult> {
-        let method = self.method;
-        let b = self.slots.len();
-        let max_ctx = engine.max_ctx();
-        let mut dones = Vec::new();
-        let lanes_err = |e: crate::core::lanes::LaneError| format!("lanes: {e}");
-
-        for &lane in cancels {
-            if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
-                engine.lane_retired(lane);
-                if let Some(t) = &mut self.tiles {
-                    t.table.finish(lane).map_err(lanes_err)?;
-                    t.table.release(lane).map_err(lanes_err)?;
-                }
-                dones.push((lane, st.finish(method, false, true)));
-            } else if let Some(t) = &mut self.tiles {
-                if let Some(p) = t.pre.get_mut(lane).and_then(Option::take) {
-                    // (every tile ran to completion: nothing of it is in flight)
-                    t.drv.settle(&mut LaneCard { engine, table: &mut t.table }, None, &t.pre)?;
-                    engine.prompt_dropped(lane);
-                    engine.lane_retired(lane);
-                    t.table.fail(lane).map_err(lanes_err)?;
-                    t.table.release(lane).map_err(lanes_err)?;
-                    dones.push((lane, p.lane.finish(method, false, true)));
-                }
-            }
-        }
-        for admit in admits {
-            if admit.lane >= b || self.slots[admit.lane].is_some()
-                || self.tiles.as_ref().is_some_and(|t| t.pre[admit.lane].is_some())
-            {
-                return Err(format!("batched admission to busy or missing lane {}", admit.lane).into());
-            }
-            engine.lane_admitted(admit.lane, admit.prompt.len());
-            let prompt: Vec<u32> = admit.prompt.into_iter().map(|t| t as u32).collect();
-            let st = ServerLane::new(prompt, admit.params, ());
-            match &mut self.tiles {
-                None => self.slots[admit.lane] = Some(st),
-                Some(t) => {
-                    t.drv.settle(&mut LaneCard { engine, table: &mut t.table }, None, &t.pre)?;
-                    t.table.admit(admit.lane, false).map_err(lanes_err)?;
-                    let rows = tiled_rows(st.prompt.len());
-                    if rows == 0 {
-                        t.table.prefilled(admit.lane).map_err(lanes_err)?;
-                        self.slots[admit.lane] = Some(st);
-                    } else {
-                        t.pre[admit.lane] = Some(Prefilling { lane: st, rows, done: 0 });
-                        t.drv.admitted(admit.lane);
-                    }
-                }
-            }
-        }
-
-        // A paged engine gives this call to one prompt tile or to one step of the decoding lanes.
-        let mut parked = Vec::new();
-        if let Some(t) = &mut self.tiles {
-            let decoding = self.slots.iter().any(Option::is_some);
-            let mut card = LaneCard { engine, table: &mut t.table };
-            match t.drv.turn(&mut card, &t.pre, decoding, false)? {
-                Turn::Idle => {
-                    engine.lanes_stepped();
-                    return Ok(DirectLaneStepResult { tokens: Vec::new(), dones });
-                }
-                Turn::Prefill(lane) => {
-                    t.drv.prefill(&mut card, &mut self.slots, &mut t.pre, lane)?;
-                    self.tiles_read += 1;
-                    engine.lanes_stepped();
-                    return Ok(DirectLaneStepResult { tokens: Vec::new(), dones });
-                }
-                Turn::Decode => parked = t.parked(),
-            }
-        }
-        let t_step = Instant::now();
-
-        let mut tok_ids = vec![0u32; b];
-        let mut cursors = vec![-1i32; b];
-        let mut picks = crate::engine::direct_batch_pick::Picks::default();
-        let mut producing_lanes = Vec::new();
-
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(st) = slot {
-                cursors[i] = st.pos as i32;
-                st.launches += 1;
-                if st.pos < st.prompt.len() {
-                    tok_ids[i] = st.prompt[st.pos];
-                    if st.pos + 1 == st.prompt.len() {
-                        producing_lanes.push(i);
-                    }
-                } else {
-                    tok_ids[i] = *st.generated.last().unwrap() as u32;
-                    producing_lanes.push(i);
-                }
-            }
-        }
-
-        if producing_lanes.is_empty() && cursors.iter().all(|&c| c < 0) {
-            engine.lanes_stepped();
-            return Ok(DirectLaneStepResult {
-                tokens: Vec::new(),
-                dones,
-            });
-        }
-
-        for i in producing_lanes {
-            let st = self.slots[i].as_ref().unwrap();
-            picks.add(i, st, st.pos, &host)?;
-        }
-
-        let need_logits = !picks.greedy.is_empty() || picks.needs_rows();
-        engine.step_parked(&tok_ids, &cursors, &parked, need_logits)?;
-        self.steps += 1;
-        let mut picked = vec![0i32; b];
-        if !picks.greedy.is_empty() {
-            let argmax = engine.argmax_batch()?;
-            for &i in &picks.greedy {
-                picked[i] = argmax[i] as i32;
-            }
-        }
-        let mut ended = Vec::new();
-        if picks.needs_rows() {
-            let raw = engine.logit_rows()?;
-            let stride = VOCAB_PAD as usize;
-            for lane in picks.resolve(&raw, stride, VOCAB, &mut host, &mut picked)? {
-                let st = self.slots[lane].take().ok_or("inactive host lane")?;
-                engine.lane_retired(lane);
-                ended.push(lane);
-                dones.push((lane, st.finish(method, false, true)));
-            }
-        }
-
-        let now = Instant::now();
-        let mut tokens = Vec::new();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let mut finished: Option<(bool, bool)> = None;
-            if let Some(st) = slot {
-                let produced = st.pos + 1 >= st.prompt.len();
-                st.pos += 1;
-                engine.lane_advanced(i, st.pos, now.duration_since(st.started));
-                if produced {
-                    let gen_idx = st.generated.len();
-                    let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gen_idx)) {
-                        *forced
-                    } else {
-                        picked[i]
-                    };
-                    if st.first_tok_at.is_none() {
-                        st.first_tok_at = Some(now);
-                    }
-                    st.generated.push(tok);
-                    tokens.push((i, tok));
-                    let is_eos = st.params.stop_on_eos
-                        && (self.eos_ids.contains(&(tok as u32))
-                            || st.params.extra_eos_ids.contains(&tok));
-                    if is_eos {
-                        finished = Some((true, false));
-                    } else if st.generated.len() as u64 >= st.params.max_new || st.pos >= max_ctx {
-                        finished = Some((false, false));
-                    }
-                }
-            }
-            if let Some((eos, cancelled)) = finished {
-                let st = slot.take().unwrap();
-                engine.lane_retired(i);
-                ended.push(i);
-                dones.push((i, st.finish(method, eos, cancelled)));
-            }
-        }
-        if let Some(t) = &mut self.tiles {
-            t.drv.step_ended(t_step);
-            for lane in ended {
-                t.table.finish(lane).map_err(lanes_err)?;
-                t.table.release(lane).map_err(lanes_err)?;
-            }
-        }
-
-        engine.lanes_stepped();
-        Ok(DirectLaneStepResult { tokens, dones })
     }
 }
 
@@ -2553,13 +2043,6 @@ impl BatchLaneServer {
     }
 }
 
-#[derive(Clone)]
-pub struct BatchPrompt {
-    pub id: String,
-    pub prompt_ids: Vec<u32>,
-    pub max_new: usize,
-}
-
 impl BatchPrompt {
     // TODO(rusty-bends-overhaul): every admitted ID names a real embedding,
     // and the prompt leaves room for the first generated token.
@@ -2573,24 +2056,6 @@ impl BatchPrompt {
         }
         Ok(())
     }
-}
-
-pub struct BatchResult {
-    pub id: String,
-    pub prompt_ids: Vec<u32>,
-    pub generated_ids: Vec<u32>,
-    pub stopped_by_eos: bool,
-}
-
-pub struct BatchStats {
-    pub completed: usize,
-    pub total_prompt_tokens: u64,
-    pub total_gen_tokens: u64,
-    /// Batched decode steps.
-    pub steps: u64,
-    /// Prompt tiles read between them (a paged engine).
-    pub prompt_tiles: u64,
-    pub wall_ms: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2609,77 +2074,6 @@ pub fn run_continuous_batch(
         ..Default::default()
     };
     run_with_params(engine, prompts, &params, on_done)
-}
-
-fn run_with_params<E: LaneEngine>(
-    engine: &mut E,
-    prompts: Vec<BatchPrompt>,
-    params: &crate::engine::GenParams,
-    mut on_done: impl FnMut(&BatchResult) -> Result<()>,
-) -> Result<BatchStats> {
-    let b = engine.lanes();
-    let max_ctx = engine.max_ctx();
-    let mut lanes = LaneLoop::new(engine);
-    let mut queue = prompts
-        .into_iter()
-        .enumerate()
-        .filter(|(_, p)| !p.prompt_ids.is_empty() && p.prompt_ids.len() < max_ctx);
-    // (the ID and prompt of the request each lane holds)
-    let mut held: Vec<Option<(String, Vec<u32>)>> = (0..b).map(|_| None).collect();
-    let mut completed = 0usize;
-    let mut total_prompt_tokens = 0u64;
-    let mut total_gen_tokens = 0u64;
-    let t0 = Instant::now();
-
-    loop {
-        if crate::signals::term_requested() {
-            lanes.clear(engine);
-            return Err("stop requested during Direct batch".into());
-        }
-        let mut admits = Vec::new();
-        for (lane, h) in held.iter_mut().enumerate() {
-            if h.is_none() {
-                if let Some((req_idx, prompt)) = queue.next() {
-                    admits.push(DirectLaneAdmit {
-                        lane,
-                        prompt: prompt.prompt_ids.iter().map(|&t| t as i32).collect(),
-                        // JSONL streams follow input order even when a lane is reused.
-                        params: crate::engine::GenParams {
-                            seed: params.seed ^ ((req_idx as u64) << 16),
-                            max_new: prompt.max_new as u64,
-                            ..params.clone()
-                        },
-                    });
-                    *h = Some((prompt.id, prompt.prompt_ids));
-                }
-            }
-        }
-        if held.iter().all(Option::is_none) {
-            break;
-        }
-        let step = lanes.step(engine, admits, &[], Default::default())?;
-        for (lane, report) in step.dones {
-            let (id, prompt_ids) = held[lane].take().ok_or("a finished lane held no request")?;
-            total_prompt_tokens += prompt_ids.len() as u64;
-            total_gen_tokens += report.generated_tokens.len() as u64;
-            completed += 1;
-            on_done(&BatchResult {
-                id,
-                prompt_ids,
-                generated_ids: report.generated_tokens.iter().map(|&t| t as u32).collect(),
-                stopped_by_eos: report.stopped_by_eos,
-            })?;
-        }
-    }
-
-    Ok(BatchStats {
-        completed,
-        total_prompt_tokens,
-        total_gen_tokens,
-        steps: lanes.steps,
-        prompt_tiles: lanes.tiles_read,
-        wall_ms: t0.elapsed().as_secs_f64() * 1e3,
-    })
 }
 
 fn parse_ids_file(path: &Path) -> Result<Vec<u32>> {
@@ -2893,6 +2287,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_lanes::{stage_pieces, tiles_left, STAGE_COPIES_PER_PROGRAM, STAGE_COPY};
 
     #[test]
     fn batch_prompts_exclude_padding_ids_and_leave_reply_room() {
@@ -3420,328 +2815,20 @@ mod tests {
     }
 
     #[test]
-    fn staging_holds_one_lane_and_saves_it_before_another() {
-        let mut st = Staging::default();
-        // A fresh lane loads nothing; a later tile of it moves nothing.
-        assert_eq!(st.stage(0, 0).unwrap(), StageMoves::default());
-        st.read(0, 512).unwrap();
-        assert_eq!(st.stage(0, 512).unwrap(), StageMoves::default());
-        assert!(st.stage(0, 1024).is_err(), "a lane resumes where its rows end");
-        st.read(0, 1024).unwrap();
-        // Another lane saves lane 0's rows first, then loads its own.
-        assert_eq!(st.stage(1, 512).unwrap(), StageMoves { save: Some((0, 1024)), load: Some((1, 512)) });
-        assert!(st.read(0, 1536).is_err(), "only the staged lane reads a tile");
-        assert!(st.read(1, 512).is_err(), "a tile moves its lane forward");
-        st.read(1, 1000).unwrap();
-        assert!(st.done(0, 1024).is_err());
-        assert_eq!(st.done(1, 1000).unwrap(), (1, 1000));
-        assert_eq!(st, Staging::default());
-        // Back to lane 0: nothing held to save, its rows to load.
-        assert_eq!(st.stage(0, 1024).unwrap(), StageMoves { save: None, load: Some((0, 1024)) });
-        // A cancelled lane drops what it held; another lane's drop changes nothing.
-        st.dropped(1);
-        assert_eq!(st, Staging(Some((0, 1024))));
-        st.dropped(0);
-        assert_eq!(st.stage(2, 0).unwrap(), StageMoves::default());
-    }
-
-    #[test]
     fn prompt_tiles_depend_on_the_prompt_length_only() {
         for len in [1usize, 2, 511, 512, 513, 1024, 1025, 32_767, 131_071] {
             let rows = tiled_rows(len);
             assert!(rows < len);
             let bases: Vec<usize> = (0..rows).step_by(PREFILL_ROWS as usize).collect();
-            assert_eq!(bases.len() as u64, tiles_left(rows, 0));
+            assert_eq!(bases.len() as u64, tiles_left(rows, 0, 512));
             for (i, &b) in bases.iter().enumerate() {
                 assert!(b.is_multiple_of(PREFILL_ROWS as usize));
-                assert_eq!(tiles_left(rows, b), (bases.len() - i) as u64);
+                assert_eq!(tiles_left(rows, b, 512), (bases.len() - i) as u64);
                 // A prompt that fits a 512-multiple context leaves each tile inside it.
                 let ctx = (len + 1).next_multiple_of(PREFILL_ROWS as usize);
                 assert!(b + PREFILL_ROWS as usize <= ctx);
             }
-            assert_eq!(tiles_left(rows, rows), 0);
+            assert_eq!(tiles_left(rows, rows, 512), 0);
         }
-    }
-
-    /// A host model of a batched card: each lane's cache rows hold the token written there; a
-    /// read of a row that was never written, or that a parked step overwrote, is caught. A
-    /// lane's pick hashes the rows it reads, so it depends on its own cache only.
-    struct MockCard {
-        lanes: usize,
-        max_ctx: usize,
-        tiles: bool,
-        caches: Vec<Vec<u32>>,
-        staging: Vec<u32>,
-        staged: Staging,
-        picks: Vec<u32>,
-        /// What ran, in order: `T(lane)` a prompt tile, `S` a step.
-        log: Vec<char>,
-        tiles_of: Vec<usize>,
-        moves: usize,
-        step_no: u32,
-        /// How long a step and a tile take (zero: as fast as the host runs them).
-        pace: std::time::Duration,
-    }
-
-    const UNWRITTEN: u32 = u32::MAX;
-    const PARKED: u32 = 0xDEAD_0000;
-    const PAD: u32 = 0xFFFF_0000;
-
-    impl MockCard {
-        fn new(lanes: usize, max_ctx: usize, tiles: bool) -> Self {
-            Self {
-                lanes,
-                max_ctx,
-                tiles,
-                caches: vec![vec![UNWRITTEN; max_ctx]; lanes],
-                staging: vec![UNWRITTEN; max_ctx],
-                staged: Staging::default(),
-                picks: vec![0; lanes],
-                log: Vec::new(),
-                tiles_of: vec![0; lanes],
-                moves: 0,
-                step_no: 0,
-                pace: std::time::Duration::ZERO,
-            }
-        }
-
-        /// Rows a copy of `rows` moves: whole 16,384-key chunks.
-        fn copied(&self, rows: usize) -> usize {
-            (rows.div_ceil(KV_CHUNK as usize) * KV_CHUNK as usize).min(self.max_ctx)
-        }
-
-        fn read(rows: &[u32]) -> u32 {
-            assert!(rows.iter().all(|&r| r != UNWRITTEN && r & 0xFFFF_0000 != PARKED), "a read met an unwritten or parked row");
-            let h = rows.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &r| (h ^ u64::from(r)).wrapping_mul(0x100_0000_01b3));
-            10 + (h % 1000) as u32
-        }
-    }
-
-    impl LaneEngine for MockCard {
-        fn lanes(&self) -> usize {
-            self.lanes
-        }
-        fn max_ctx(&self) -> usize {
-            self.max_ctx
-        }
-        fn eos_ids(&self) -> &[u32] {
-            &[1]
-        }
-        fn fp8(&self) -> bool {
-            false
-        }
-        fn tiles_prompts(&self) -> bool {
-            self.tiles
-        }
-        fn prompt_tile(&mut self, lane: usize, rows: &[u32], base: usize) -> Result<()> {
-            let moves = self.staged.stage(lane, base)?;
-            if let Some((held, r)) = moves.save {
-                let n = self.copied(r);
-                self.caches[held][..n].copy_from_slice(&self.staging[..n]);
-                self.moves += 1;
-            }
-            if let Some((l, r)) = moves.load {
-                let n = self.copied(r);
-                self.staging[..n].copy_from_slice(&self.caches[l][..n]);
-                self.moves += 1;
-            }
-            let tile = PREFILL_ROWS as usize;
-            assert!(base + tile <= self.max_ctx, "a tile past the context");
-            let n = rows.len().min(tile);
-            for i in 0..tile {
-                self.staging[base + i] = if i < n { rows[i] } else { PAD };
-            }
-            // (causal: the tile's rows read every row up to them, all written by now)
-            Self::read(&self.staging[..base + tile]);
-            std::thread::sleep(self.pace);
-            self.staged.read(lane, base + n)?;
-            self.log.push('T');
-            self.tiles_of[lane] += 1;
-            Ok(())
-        }
-        fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
-            let (l, r) = self.staged.done(lane, rows)?;
-            let n = self.copied(r);
-            self.caches[l][..n].copy_from_slice(&self.staging[..n]);
-            Ok(())
-        }
-        fn prompt_dropped(&mut self, lane: usize) {
-            self.staged.dropped(lane);
-        }
-        fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], _need_logits: bool) -> Result<()> {
-            self.step_no += 1;
-            for b in 0..self.lanes {
-                if cursors[b] >= 0 {
-                    let c = cursors[b] as usize;
-                    self.caches[b][c] = tok_ids[b];
-                    self.picks[b] = Self::read(&self.caches[b][..=c]);
-                } else {
-                    let p = parked.get(b).map_or(0, |&p| p as usize);
-                    self.caches[b][p] = PARKED | (self.step_no & 0xFFFF);
-                }
-            }
-            std::thread::sleep(self.pace);
-            self.log.push('S');
-            Ok(())
-        }
-        fn argmax_batch(&mut self) -> Result<Vec<u32>> {
-            Ok(self.picks.clone())
-        }
-        fn logit_rows(&mut self) -> Result<Vec<u8>> {
-            Err("the host card has no logits".into())
-        }
-        fn lane_admitted(&mut self, _lane: usize, _prompt_len: usize) {}
-        fn lane_advanced(&mut self, _lane: usize, _pos: usize, _elapsed: std::time::Duration) {}
-        fn lane_retired(&mut self, _lane: usize) {}
-        fn lanes_stepped(&mut self) {}
-        fn lanes_cleared(&mut self) {}
-    }
-
-    fn prompt_of(len: usize, salt: u32) -> Vec<u32> {
-        (0..len as u32).map(|i| 2 + (i * 7 + salt * 13) % 5000).collect()
-    }
-
-    fn batch_of(prompts: &[(usize, u32, usize)]) -> Vec<BatchPrompt> {
-        prompts
-            .iter()
-            .enumerate()
-            .map(|(i, &(len, salt, max_new))| BatchPrompt { id: format!("r{i}"), prompt_ids: prompt_of(len, salt), max_new })
-            .collect()
-    }
-
-    fn replies(card: &mut MockCard, prompts: Vec<BatchPrompt>) -> Vec<(String, Vec<u32>)> {
-        let params = crate::engine::GenParams { stop_on_eos: true, ..Default::default() };
-        let mut out = Vec::new();
-        let stats = run_with_params(card, prompts, &params, |r| {
-            out.push((r.id.clone(), r.generated_ids.clone()));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(stats.completed, out.len());
-        out.sort();
-        out
-    }
-
-    #[test]
-    fn a_tiled_lane_replies_as_the_same_request_alone() {
-        // Prompts of one row, one tile, a tile and a row, several tiles, two chunks; more requests
-        // than lanes, so lanes are reused, and two long prompts that take turns on the staging caches.
-        let reqs = [(1, 1, 6), (512, 2, 9), (513, 3, 4), (1500, 4, 12), (20_000, 5, 5), (18_000, 6, 7), (7, 7, 3), (2048, 8, 8)];
-        let ctx = 40_960;
-        let mut batched = MockCard::new(3, ctx, true);
-        let together = replies(&mut batched, batch_of(&reqs));
-        assert_eq!(together.len(), reqs.len());
-        assert!(batched.moves > 0, "two prompts took turns on the staging caches");
-        for (i, &r) in reqs.iter().enumerate() {
-            let mut alone = MockCard::new(1, ctx, true);
-            let mut one = batch_of(&[r]);
-            one[0].id = format!("r{i}");
-            assert_eq!(replies(&mut alone, one), vec![together[i].clone()], "request {i}");
-            assert_eq!(together[i].1.len(), r.2, "request {i} replies in full");
-        }
-        // A single-shot engine (prompts one row per step) gives the same replies.
-        let mut single = MockCard::new(3, ctx, false);
-        assert_eq!(replies(&mut single, batch_of(&reqs)), together);
-        assert!(single.log.iter().all(|&c| c == 'S'));
-    }
-
-    fn admit(lane: usize, len: usize, salt: u32, max_new: u64) -> DirectLaneAdmit {
-        DirectLaneAdmit {
-            lane,
-            prompt: prompt_of(len, salt).into_iter().map(|t| t as i32).collect(),
-            params: crate::engine::GenParams { max_new, stop_on_eos: true, ..Default::default() },
-        }
-    }
-
-    #[test]
-    fn decoding_lanes_wait_at_most_one_tile_and_a_cancelled_prompt_frees_its_lane() {
-        let mut card = MockCard::new(2, 16_384, true);
-        card.pace = std::time::Duration::from_millis(2);
-        let mut lanes = LaneLoop::new(&card);
-        // Lane 0 decodes; lane 1 is given an 8,000-row prompt (16 tiles).
-        let mut tokens0 = Vec::new();
-        let r = lanes.step(&mut card, vec![admit(0, 1, 1, 200)], &[], Default::default()).unwrap();
-        tokens0.extend(r.tokens);
-        let mut tiles_seen = 0;
-        let mut since_step = 0;
-        let mut worst = 0;
-        let r = lanes.step(&mut card, vec![admit(1, 8000, 2, 50)], &[], Default::default()).unwrap();
-        tokens0.extend(r.tokens);
-        for _ in 0..200 {
-            if tiles_seen == 4 {
-                break;
-            }
-            let before = card.log.len();
-            let r = lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
-            assert!(r.dones.is_empty());
-            tokens0.extend(r.tokens);
-            match card.log[before..] {
-                ['T'] => {
-                    tiles_seen += 1;
-                    since_step += 1;
-                    worst = worst.max(since_step);
-                }
-                ['S'] => since_step = 0,
-                ref other => panic!("one turn ran {other:?}"),
-            }
-        }
-        // (a tile always leaves the decoding lanes owed a step: never two tiles in a row)
-        assert!(tiles_seen == 4 && worst == 1, "{tiles_seen} tiles, {worst} in a row");
-        card.pace = std::time::Duration::ZERO;
-        assert_eq!(lanes.busy(), 2);
-        // Cancel lane 1 mid-prompt: it ends cancelled with no reply, the staging caches drop it.
-        assert!(card.staged.0.is_some_and(|(l, _)| l == 1));
-        let r = lanes.step(&mut card, vec![], &[1], Default::default()).unwrap();
-        tokens0.extend(r.tokens);
-        let (lane, report) = r.dones.into_iter().next().unwrap();
-        assert!(lane == 1 && report.stopped_by_cancel && report.generated_tokens.is_empty());
-        assert_eq!(card.staged, Staging::default());
-        assert_eq!(lanes.busy(), 1);
-        assert!(lanes.tiles.as_ref().unwrap().pre.iter().all(Option::is_none));
-        // The lane takes a new request, which replies as it would alone.
-        let r = lanes.step(&mut card, vec![admit(1, 1200, 3, 6)], &[], Default::default()).unwrap();
-        tokens0.extend(r.tokens);
-        let mut reply = Vec::new();
-        while reply.len() < 6 {
-            let r = lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
-            reply.extend(r.tokens.iter().filter(|t| t.0 == 1).map(|t| t.1));
-            tokens0.extend(r.tokens.into_iter().filter(|t| t.0 == 0));
-            if let Some((_, d)) = r.dones.iter().find(|d| d.0 == 1) {
-                assert_eq!(d.generated_tokens, reply);
-            }
-        }
-        let mut alone = MockCard::new(1, 16_384, true);
-        let want = replies(&mut alone, vec![BatchPrompt { id: "x".into(), prompt_ids: prompt_of(1200, 3), max_new: 6 }]);
-        assert_eq!(reply.iter().map(|&t| t as u32).collect::<Vec<_>>(), want[0].1);
-        // Lane 0 kept decoding throughout, as it would alone.
-        let mut alone = MockCard::new(1, 16_384, true);
-        let want0 = replies(&mut alone, vec![BatchPrompt { id: "x".into(), prompt_ids: prompt_of(1, 1), max_new: tokens0.len() }]);
-        assert_eq!(tokens0.iter().map(|t| t.1 as u32).collect::<Vec<_>>(), want0[0].1);
-        // Cancelling a prompt that does not hold the staging caches leaves them to their lane.
-        lanes.step(&mut card, vec![], &[0], Default::default()).unwrap();
-        lanes.step(&mut card, vec![admit(0, 3000, 4, 5), admit(1, 2000, 5, 5)], &[], Default::default()).unwrap();
-        while card.staged.0.is_none() {
-            lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
-        }
-        let (held, _) = card.staged.0.unwrap();
-        let other = 1 - held;
-        let r = lanes.step(&mut card, vec![], &[other], Default::default()).unwrap();
-        assert!(r.dones.iter().any(|d| d.0 == other && d.1.stopped_by_cancel));
-        assert!(card.staged.0.is_some_and(|(l, _)| l == held));
-        // Clearing every lane leaves nothing staged or held.
-        lanes.clear(&mut card);
-        assert_eq!((lanes.busy(), card.staged), (0, Staging::default()));
-        lanes.step(&mut card, vec![admit(0, 600, 6, 2), admit(1, 600, 6, 2)], &[], Default::default()).unwrap();
-    }
-
-    #[test]
-    fn a_lane_admitted_while_busy_is_refused() {
-        let mut card = MockCard::new(2, 4096, true);
-        let mut lanes = LaneLoop::new(&card);
-        lanes.step(&mut card, vec![admit(0, 900, 1, 5)], &[], Default::default()).unwrap();
-        assert!(lanes.step(&mut card, vec![admit(0, 10, 2, 5)], &[], Default::default()).is_err());
-        let mut card = MockCard::new(2, 4096, true);
-        let mut lanes = LaneLoop::new(&card);
-        assert!(lanes.step(&mut card, vec![admit(2, 10, 2, 5)], &[], Default::default()).is_err());
     }
 }

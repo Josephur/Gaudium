@@ -14,7 +14,7 @@ use super::reuse::snapshots;
 use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
-    self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Features, Reply, WorkerProfile,
+    self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Features, LaneServer, Reply, WorkerProfile,
 };
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
@@ -264,54 +264,7 @@ impl Server {
     }
 }
 
-impl BatchLaneServer for Server {
-    fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let profile = direct_owner::staged_profile();
-        let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
-        let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
-        let plan = adm.taps.take();
-        let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
-        let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
-        let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
-        let mut resident = opened.map_err(|e| {
-            owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-            format!("Gemma 4 Direct load: {e}")
-        })?;
-        // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout, &adm.kept, adm.tap_bytes) {
-            Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
-                r.log_plan();
-                r.publish_live(&owner.live);
-            }
-            _ => {
-                let _ = resident.close();
-                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err("Gemma 4 Direct memory plan changed during loading".into());
-            }
-        }
-        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
-            Ok(kept) => kept,
-            Err(e) => {
-                let why = direct_owner::load_failed(format!("Gemma 4 Direct prompt reuse: {e}"), resident.close());
-                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err(why);
-            }
-        };
-        owner.live.set_phase("idle", "ready");
-        let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
-        let vision = adm.images.map(|(geo, _)| Vision {
-            limits: ImageLimits::new(PROFILE.short_name, cfg, Some(&geo.spec)),
-            spec: geo.spec,
-            encoded: KeptImages::default(),
-            next: Vec::new(),
-            report: None,
-        });
-        let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
-    }
-
+impl LaneServer for Server {
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
         self.vision.as_ref().map(|v| (&v.spec, v.limits))
     }
@@ -490,6 +443,55 @@ impl BatchLaneServer for Server {
         }
         self.owner.completed();
         Ok(BatchLaneStepResult { tokens, dones })
+    }
+}
+
+impl BatchLaneServer for Server {
+    fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
+        let profile = direct_owner::staged_profile();
+        let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
+        let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
+        let plan = adm.taps.take();
+        let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
+        let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
+        let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
+        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
+        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
+        let mut resident = opened.map_err(|e| {
+            owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+            format!("Gemma 4 Direct load: {e}")
+        })?;
+        // The layout the session built is the one the parent admitted, byte for byte.
+        match report(&resident.layout, &adm.kept, adm.tap_bytes) {
+            Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
+                r.log_plan();
+                r.publish_live(&owner.live);
+            }
+            _ => {
+                let _ = resident.close();
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err("Gemma 4 Direct memory plan changed during loading".into());
+            }
+        }
+        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
+            Ok(kept) => kept,
+            Err(e) => {
+                let why = direct_owner::load_failed(format!("Gemma 4 Direct prompt reuse: {e}"), resident.close());
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err(why);
+            }
+        };
+        owner.live.set_phase("idle", "ready");
+        let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
+        let vision = adm.images.map(|(geo, _)| Vision {
+            limits: ImageLimits::new(PROFILE.short_name, cfg, Some(&geo.spec)),
+            spec: geo.spec,
+            encoded: KeptImages::default(),
+            next: Vec::new(),
+            report: None,
+        });
+        let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
     }
 
     fn close(self) -> Reply<()> {

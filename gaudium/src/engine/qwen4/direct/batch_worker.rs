@@ -4,7 +4,7 @@
 use super::multi::batch::Q4BatchLaneServer;
 use crate::engine::{
     direct_batch_worker::{
-        self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
+        self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply, WorkerProfile,
     },
     direct_owner, EngineConfig, GenEngine,
 };
@@ -22,16 +22,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
 
 struct Q4ServerAdapter(Q4BatchLaneServer);
 
-impl BatchLaneServer for Q4ServerAdapter {
-    fn open_with_parent(
-        cfg: &EngineConfig,
-        h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
-    ) -> Reply<Self> {
-        Q4BatchLaneServer::open_with_parent(cfg, h6, lanes, parent).map(Self)
-    }
-
+impl LaneServer for Q4ServerAdapter {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.0.hbm_bytes()
     }
@@ -49,6 +40,17 @@ impl BatchLaneServer for Q4ServerAdapter {
         self.0
             .step_with_host(admits, cancels, host)
             .map_err(|e| e.to_string())
+    }
+}
+
+impl BatchLaneServer for Q4ServerAdapter {
+    fn open_with_parent(
+        cfg: &EngineConfig,
+        h6: &Path,
+        lanes: u32,
+        parent: Option<u32>,
+    ) -> Reply<Self> {
+        Q4BatchLaneServer::open_with_parent(cfg, h6, lanes, parent).map(Self)
     }
 
     fn close(self) -> Reply<()> {

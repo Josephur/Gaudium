@@ -171,7 +171,7 @@ mod tests {
             let gs = graphs(&s, &d);
             let l = Layout::plan(&gs, true)?;
             let b = bill(&gs, &l, |_| true)?;
-            let p = Profile { fp8, kv8: false, tall: false, prefix: false, images: false, encoder: None, park: 0, counted: None };
+            let p = Profile { fp8, kv8: false, tall: false, prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: None };
             eprintln!("27B fp8={fp8}: {b:?} for {:?}", p.required_pages());
             let [required, groups @ ..] = p.required_pages();
             for (count, measured) in [b.required].iter().chain(&b.groups).zip([required].iter().chain(&groups)) {
@@ -237,7 +237,7 @@ mod tests {
                 assert_eq!((l.long(), l.tall(), l.context()), (true, tall, ctx));
                 let b = bill(&gs, &l, |_| !seed)?;
                 let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
-                let p = Profile { fp8, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
+                let p = Profile { fp8, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, prefix)) };
                 let sets = p.for_context(l.paged_groups())?;
                 let last = sets.last().ok_or("no set")?;
                 eprintln!("8B {ctx} {form} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
@@ -325,7 +325,7 @@ mod tests {
             }
         }
         let b = count(&gs, &l, |_| false, lib, dir)?;
-        let p = Profile { fp8: false, kv8: false, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, counted: Some((b, 0)) };
+        let p = Profile { fp8: false, kv8: false, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, 0)) };
         let sets = p.for_context(l.paged_groups())?;
         let last = sets.last().ok_or("no set")?;
         eprintln!("embeddings {ctx}: {b:?}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
@@ -387,7 +387,7 @@ mod tests {
             assert_eq!(l.recurrence_bytes(), 0);
             let b = bill(&gs, &l, |_| !seed)?;
             eprintln!("8B {form} seed={seed}: {b:?}, {} HBM", l.bytes);
-            let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, 200)) };
+            let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, 200)) };
             assert_eq!(p.choices()?.last().ok_or("no set")?.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
         }
         Ok(())
@@ -421,7 +421,7 @@ mod tests {
             "35B fp8={fp8} {ctx}: {:.2} GiB, weights {:.2}, K/V {:.2}, state {:.2}, prefix {:.2}; {b:?}, prefix pages {prefix}",
             gib(l.bytes), gib(l.weight_bytes), gib(l.kv_bytes), gib(l.state_end - l.weight_bytes - l.kv_bytes), gib(crate::engine::qwen3::direct::reuse::size(&l)?),
         );
-        let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
+        let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, prefix)) };
         let sets = if l.long() { p.for_context(l.paged_groups())? } else { p.choices()? };
         let last = sets.last().ok_or("no set")?;
         assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));

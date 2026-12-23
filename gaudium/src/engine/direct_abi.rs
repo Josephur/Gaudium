@@ -299,7 +299,7 @@ pub(crate) struct Texts {
 pub(crate) struct Bound<'k> {
     code: Vec<Authenticated<'k>>,
     handles: Vec<StagedKernel>,
-    programs: &'k [Program],
+    pub(crate) programs: &'k [Program],
 }
 
 impl Texts {

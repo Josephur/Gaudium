@@ -560,10 +560,14 @@ The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
 An FP8 Qwen3-8B runs its drafter in FP8 when the drafter has an activation
 table, else in BF16. The load log says so. The layers its own table marks
 `bf16` keep their feed-forward block in BF16. With `--parallel` Qwen3-8B runs
-its lanes in BF16 without a drafter, each up to the 40,960 positions its
-rotary table states.
-The lanes of either Qwen3 model read a prompt one token per step, no faster
-than they write a reply. One lane reads it in tiles of up to 512 tokens.
+its lanes in BF16 without a drafter, each up to 131,072 positions as one
+lane does.
+The lanes of either Qwen3 model read a prompt in the tiles one lane reads it
+in, up to 512 tokens each, with a decode step of the other lanes after every
+tile. The tiles run on caches of their own, one lane's K/V beside those of
+the lanes, and a prompt read to its end is copied into its lane. A lane keeps
+no prompt for the next request yet. A context that does not fit is refused at
+load with the bytes it needs and the largest one that fits.
 Choose `--max-ctx 262144` for the full checkpoint or `--max-ctx 4096`
 for a smaller allocation. The server reserves 128 positions for verification.
 The prompt and reply together can use 262,016 or 3,968 tokens respectively.

@@ -61,10 +61,6 @@ pub(in crate::server) enum Route {
 }
 
 impl Route {
-    pub(super) fn batch_only(&self) -> bool {
-        matches!(self, Self::Q3Batch { .. } | Self::Q4Batch { .. })
-    }
-
     /// The device memory this owner allocates, refused when the card has less.
     fn fits(&self, id: &str, capacity: Option<u64>) -> Result<u64, String> {
         let bytes = match self {
@@ -117,8 +113,10 @@ impl Route {
         cfg: &Qwen3Config,
         grant: Option<&CardQueueConfig>,
     ) -> Result<Box<dyn GenEngine>, String> {
-        if self.batch_only() {
-            validate_batch(cfg)?;
+        match self {
+            Self::Q3Batch { .. } => validate_batch(cfg)?,
+            Self::Q4Batch { .. } => validate_q4_batch(cfg)?,
+            _ => (),
         }
         let one_lane = matches!(self, Self::Glimmer { .. }) && cfg.lanes == 1;
         if !one_lane && !matches!(self, Self::DSpine { .. } | Self::Qwen4 { verifier: true, .. }) {
@@ -278,10 +276,18 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0
         || cfg.ple_tier.is_some()
-        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.moe_form, crate::verified::IkMoeForm::IkMoeAuto | crate::verified::IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout, YaRN for every request or PLE tiering".into());
+        return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering".into());
+    }
+    Ok(())
+}
+
+/// The lanes of Qwen4 have one form of positions.
+fn validate_q4_batch(cfg: &Qwen3Config) -> Result<(), String> {
+    validate_batch(cfg)?;
+    if matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_)) {
+        return Err("the Qwen4 Direct batch has no YaRN for every request".into());
     }
     Ok(())
 }
@@ -611,21 +617,16 @@ fn routes_of(
             let budget = super::super::ctx_budget::CtxBudget::of(cfg, id);
             let req_ctx = budget.per_slot().map_err(|e| format!("Direct alias {id}: {e}"))?;
             if par > 1 {
-                if par > 64 || !(4096..=262_144).contains(&req_ctx) || req_ctx % 4096 != 0 {
+                if par > 64 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
                     return Err(format!(
-                        "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context of 4096..=262144 (mult 4096) per lane, got {req_ctx} per lane ({} in total)",
-                        budget.total
+                        "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context that is a multiple of 4096 up to {} per lane, got {req_ctx} per lane ({} in total)",
+                        crate::engine::qwen3::DIRECT_REACH, budget.total
                     ));
                 }
                 let ctx = served_max_ctx(cfg, id, &entry.dir);
                 let (plan, _) = engine_config_of(cfg, id, &entry.dir, ctx);
                 validate_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let model = crate::engine::model_spec(&entry.dir)?;
-                if model.fp8_quantized {
-                    return Err(format!("Direct alias {id} batch needs a BF16 checkpoint"));
-                }
-                let model = crate::engine::qwen3::direct::qualify_target(model, &plan, "batch")?;
-                let bytes = crate::engine::qwen3::direct::batch::serving_bytes_batch(&model, par as u32, ctx as u32)
+                let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, false)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 routes.insert(id.clone(), Route::Q3Batch { h6: h6.clone(), bytes });
                 continue;
@@ -703,7 +704,7 @@ fn routes_of(
                     ));
                 }
                 let (plan, _) = engine_config_of(cfg, id, &entry.dir, req_ctx);
-                validate_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
+                validate_q4_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let mut spec = crate::engine::model_spec(&entry.dir)?;
                 if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
                     return Err(format!("Direct alias {id} requires Qwen4-35B-A3B BF16"));
