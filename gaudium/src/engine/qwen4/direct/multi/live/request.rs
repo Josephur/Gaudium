@@ -118,6 +118,13 @@ fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize]) -> Res
     Ok((block, n))
 }
 
+/// Whether the state behind a prompt block of `n` rows may be kept: a full text block of the
+/// widest loaded width (`largest`), not the prompt's `last`, that a loaded drafter reads as
+/// context (`drafted`; a request at K=0 leaves the drafter's state behind).
+fn keeps_position(image: bool, n: usize, largest: usize, last: bool, drafted: bool) -> bool {
+    !image && n == largest && !last && drafted
+}
+
 // The one-row replay form consumes the previous verify checkpoint even at
 // the final positions of a full context. Do not transition to the plain kernel.
 fn width_for_ctx(k: usize, pos: usize, limit: usize) -> usize {
@@ -480,9 +487,22 @@ impl Resident<'_, '_> {
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
+            // TODO(rusty-bends-overhaul): a position is kept only behind a full text block that is
+            // not the prompt's last and that the loaded drafter reads too: every block before it is
+            // the one a cold read runs.
+            let eligible = keeps_position(image, n, largest, last, flash.is_none() || k > 0);
             if cancelled() || progress(committed)? {
-                // the target has run this block, the drafter has not read it
-                kept.stopped(s, prompt, &ids, &lane, false)?;
+                // The target has run this block. The drafter reads it too before the stop, so the
+                // request that asks again goes on behind it. (A stopping server launches no more.)
+                let whole = eligible && !crate::signals::term_requested();
+                if whole {
+                    if let Some(draft) = flash {
+                        draft.propose(s, &lane, &r, n, true, true)?;
+                    }
+                    lane.advance(&input, n, committed_gdn)?;
+                    kept.drained(s, &plan, from, &lane, true)?;
+                }
+                kept.stopped(s, prompt, &ids, &lane, whole)?;
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
@@ -511,9 +531,6 @@ impl Resident<'_, '_> {
                 }
             }
             lane.advance(&input, n, committed_gdn)?;
-            // TODO(rusty-bends-overhaul): a position is kept only behind a full text block that is
-            // not the prompt's last: every block before it is the one a cold read runs.
-            let eligible = !image && n == largest && !last;
             kept.drained(s, &plan, from, &lane, eligible)?;
             consistent = eligible;
             if last {
@@ -787,6 +804,15 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_position_is_kept_only_behind_a_full_text_block_the_drafter_reads() {
+        assert!(keeps_position(false, 64, 64, false, true));
+        assert!(!keeps_position(true, 64, 64, false, true), "an image block");
+        assert!(!keeps_position(false, 32, 64, false, true), "a narrower block");
+        assert!(!keeps_position(false, 64, 64, true, true), "the prompt's last block");
+        assert!(!keeps_position(false, 64, 64, false, false), "a K=0 request on a DFlash2 load");
+    }
+
     #[test]
     fn standalone_draws_use_the_same_input_cursor_as_plain_decode() -> Result<()> {
         let p = GenParams { temperature: 0.8, seed: 317, ..Default::default() };

@@ -211,7 +211,9 @@ the ones a request with `cache_prompt: false` gets.
   any longer prompt runs, every indexer block entry below it is complete, and the drafter has
   read it as context. A position the plan keeps that a block goes past is dropped, for example
   after an image that leaves the blocks off those boundaries. A
-  cancelled prompt pass keeps its stop position only between two such blocks.
+  cancelled prompt pass keeps its stop position behind the last such block it ran. A request at
+  K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
+  drafter does not read its prompt.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
   positions`). The context comes first: without `--prefix-cache` the default count shrinks
   to as many as fit beside the rest of the plan, down to none, and the load logs how many it
