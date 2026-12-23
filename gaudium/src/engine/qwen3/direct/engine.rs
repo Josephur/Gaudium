@@ -473,7 +473,7 @@ fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
 /// `--prefix-cache` ask, or the default one given up when it does not fit beside the context.
 /// The worker is told this and plans it as told.
 pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
-    let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+    let usable = || crate::engine::direct_hbm::limit().ok();
     let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
     let slots = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", cfg.prefix_slots, cfg.prefix_cache_asked, usable, |n| {
         largest_plan(&with(n), nic)

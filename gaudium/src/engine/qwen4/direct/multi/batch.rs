@@ -219,6 +219,7 @@ fn open_compact_session(
         }
     };
     lease.before_program().map_err(|e| e.to_string())?;
+    crate::engine::direct_hbm::check_free(dcfg.hbm_bytes.saturating_add(dcfg.shared_bytes))?;
     let mut session = if let Some(root) = staged {
         super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
             &crate::engine::insight::direct::VerifiedArcs::default())

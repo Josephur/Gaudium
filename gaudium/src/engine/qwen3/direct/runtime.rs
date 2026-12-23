@@ -1128,6 +1128,7 @@ pub(super) fn run(
     // This worker owns the grant. The HTTP parent keeps its UI profile.
     let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", format!("opening Direct {source}"));
+    crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
         Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,

@@ -102,8 +102,8 @@ fn two_slot_plans_share_layout_weights_and_fail_closed_on_bad_inputs() {
     assert_eq!(TwoSlotStep::from_slot_rows(1), Some(TwoSlotStep::Single1));
     assert_eq!(TwoSlotStep::from_slot_rows(4), Some(TwoSlotStep::Verify4));
     assert_eq!(TwoSlotStep::from_slot_rows(2), None);
-    assert!(plain.reserved_bytes().unwrap() <= HBM_LIMIT_BYTES);
-    assert!(with_taps.reserved_bytes().unwrap() <= HBM_LIMIT_BYTES);
+    assert!(plain.reserved_bytes().unwrap() <= super::super::hbm_limit().unwrap());
+    assert!(with_taps.reserved_bytes().unwrap() <= super::super::hbm_limit().unwrap());
 
     // Exact KV footprint: 2 slots * 10 QSA layers * (kcache + vcache + ikcache + ibcache).
     let one_qsa_kv = 256 * 4096 * 2 * 2 * 2 + 128 * 4096 * 2 + 128 * 1024 * 2;
