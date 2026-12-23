@@ -13,6 +13,7 @@ use super::{
     attention::Attention, connect, geometry, lifetimes, place, schedule, DecodePlan, Links,
     NodeIoView, Result, Shape, Span, Tile, CACHE_LINE,
 };
+use crate::engine::direct_experts::{self, Pass};
 use crate::engine::qwen4::{
     classify, classify_step, graphs, is_q4_weight_or_table, split_layer, BufKind, ModelSpec,
     Q4Plan, KV_CHUNK,
@@ -214,6 +215,8 @@ pub struct RowsPlan {
     /// exceed one completion window. Its products bind as row panels, and its
     /// scratch is reused only across drained layer sections.
     pub(in super::super) striped_indexer: bool,
+    /// The expert pass of a grouped step (`multi::group`).
+    pub(in super::super) experts: Pass,
     pub(in super::super) slot_spec: Option<SlotSpecConfig>,
     pub(in super::super) graph: GraphBuilder,
     pub(in super::super) views: BTreeSet<usize>,
@@ -322,49 +325,22 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
-// A grouped Direct pass publishes 64 slots of `grouped_slot_rows` rows per list,
-// independently of the (larger) graph's per-expert capacity. Only the
-// views consumed by multi::group::grouped reach the device.
+// A grouped Direct pass publishes its lists of slots (`pass`) independently of the (larger)
+// graph's per-expert capacity. Only the views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: usize, fp8: bool) -> Result<()> {
-    let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
-    let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers: usize, fp8: bool) -> Result<()> {
+    let expert = |name: &'a str| split_layer(name).and_then(|(_, f)| f.strip_prefix("mw_"));
     let mut reduced = Vec::new();
     let mut active = 0;
     for mut b in blocks.drain(..) {
-        let routed = |name: &str| split_layer(name).is_some_and(|(_, f)| f.starts_with("mw_"));
-        if !b.members.iter().all(|(name, _, _)| routed(name)) {
+        if !b.members.iter().all(|&(name, _, _)| expert(name).is_some()) {
             reduced.push(b);
             continue;
         }
         for (name, _, bytes) in b.members.drain(..) {
-            let (_, field) = split_layer(name).ok_or("missing expert layer")?;
-            let want = match field {
-                "mw_pos" => 32 * rows,
-                "mw_scnt" => 256 * lists,
-                "mw_yb2" => 4096 * list * lists,
-                "mw_xg2" if !fp8 => 4096 * list * lists,
-                // (FP8 experts: one byte an entry, and one scale a slot row on each side)
-                "mw_xg8" if fp8 => 2048 * list * lists,
-                "mw_xs2" | "mw_as2" if fp8 => 4 * list * lists,
-                _ => {
-                    let Some((n, field)) =
-                        field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
-                    else {
-                        continue;
-                    };
-                    if n.parse::<u64>().map_or(true, |i| i >= lists) {
-                        continue;
-                    }
-                    match field {
-                        "GU" => list * 2048,
-                        "ACT" if !fp8 => list * 1024,
-                        "ACT8" if fp8 => list * 512,
-                        _ => continue,
-                    }
-                }
-            };
+            let field = expert(name).ok_or("missing expert layer")?;
+            let Some(want) = pass.view_bytes(field, fp8) else { continue };
             if want > bytes {
                 return Err(format!("insufficient Direct grouped capacity for {name}"));
             }
@@ -378,10 +354,10 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: 
             active += 1;
         }
     }
-    let shared = if fp8 { 6 } else { 4 };
-    if active != layers as u64 * (shared + 2 * lists) {
+    if active != layers as u64 * pass.views(fp8) {
         return Err(format!(
-            "unexpected Direct grouped tensor count {active} at T{rows}"
+            "unexpected Direct grouped tensor count {active} at T{}",
+            pass.rows
         ));
     }
     *blocks = reduced;
@@ -639,7 +615,7 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, rows, expert_layers(true), spec.fp8_moe_experts)?;
+        grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(true), spec.fp8_moe_experts)?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         let raws = raw_products(&g, &nodes)?;
         sequence_bytes += stage_raw(&mut kept, &raws)?;
@@ -669,6 +645,7 @@ impl RowsPlan {
             batched: false,
             prompt_only: true,
             striped_indexer: false,
+            experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
             activations,
@@ -862,7 +839,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
+            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec.fp8_moe_experts)?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -911,6 +888,7 @@ impl RowsPlan {
             batched: false,
             prompt_only: false,
             striped_indexer,
+            experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
             activations,
@@ -1090,7 +1068,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
+            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec.fp8_moe_experts)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -1126,6 +1104,7 @@ impl RowsPlan {
             batched: true,
             prompt_only: false,
             striped_indexer: false,
+            experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
             activations,
@@ -1374,6 +1353,7 @@ impl RowsPlan {
             batched: true,
             prompt_only: false,
             striped_indexer: false,
+            experts: direct_experts::pass(spec, rows),
             slot_spec: Some(cfg),
             views,
             activations,

@@ -1,12 +1,11 @@
 // One point groups the query rows of a step by expert, keeping up to SLOT_ROWS rows per output
 // slot. A second program publishes one 64-word projection at a time so the two projections can
 // use the same grouping and counts. The base object takes 16, 32 or 64 rows, eight to a slot.
-// -DDIRECT_GROUP_WIDE takes any prompt tile, 32 rows to a slot: its width and its number of
-// slots are the sizes of its tensors, up to MAX_SLOTS.
+// -DDIRECT_GROUP_WIDE takes any prompt tile: its width and its number of slots are the sizes of
+// its tensors, up to MAX_SLOTS, and the rows of a slot (a power of two up to 64) its scalar.
 // -DDIRECT_GROUP_TRIM builds a T=64-only variant that reads packed `sp_rp_first`
 // (`cur0`) to skip routing padded tail rows [active_T..64) (writing pos = -1).
 #if defined(DIRECT_GROUP_WIDE)
-#define SLOT_ROWS 32
 #define MAX_SLOTS 1024
 #else
 #define SLOT_ROWS 8
@@ -17,6 +16,8 @@ __local__ int WORD[MAX_SLOTS];
 
 #if defined(DIRECT_GROUP_TRIM)
 void main(tensor rid, tensor cur0, tensor pos, tensor compact_words, tensor scnt)
+#elif defined(DIRECT_GROUP_WIDE)
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, int slot_rows)
 #else
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #endif
@@ -24,10 +25,13 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     const int T = get_dim_size(rid, 1);
 #if defined(DIRECT_GROUP_WIDE)
     // TODO(rusty-bends-overhaul): the first slot for each of D <= 256 experts costs one
-    // assignment, each further slot SLOT_ROWS more: 256 + floor((8T - 256) / SLOT_ROWS) slots
+    // assignment, each further slot slot_rows more: 256 + floor((8T - 256) / slot_rows) slots
     // for T >= 32. A slot list that does not hold them all groups nothing.
     const int S = get_dim_size(compact_words, 0);
-    if (T < 64 || (S & 63) != 0 || S > MAX_SLOTS || S < 256 + (8 * T - 256) / SLOT_ROWS) return;
+    if (slot_rows != 32 && slot_rows != 64) return;
+    const int shift = slot_rows == 64 ? 6 : 5;
+    const int full = slot_rows - 1;
+    if (T < 64 || (S & 63) != 0 || S > MAX_SLOTS || S < 256 + ((8 * T - 256) >> shift)) return;
 #elif defined(DIRECT_GROUP_TRIM)
     if (T != 64) return;
     // TODO(rusty-bends-overhaul): fail-safe decode of packed sp_rp_first (`cur0`),
@@ -45,15 +49,15 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     const int S = T == 64 ? 320 : 8 * T;
 #endif
 
-#if SLOT_ROWS == 32
+#if defined(DIRECT_GROUP_WIDE)
     // One core groups all 8 T assignments before any expert product can start, so the loop is short:
-    // OPEN[e] is the position after the expert's last row. A multiple of SLOT_ROWS means that it has no
+    // OPEN[e] is the position after the expert's last row. A multiple of slot_rows means that it has no
     // slot yet or a full one, and the row opens the next. Loads and stores run eight at a time.
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
     // ID publishes no position, no count and one refused word in the first list.
     for (int e = 0; e < 256; ++e) OPEN[e] = 0;
     unsigned any = 0;
-    int next = 0;   // SLOT_ROWS * slots in use
+    int next = 0;   // slot_rows * slots in use
     int slot = (unsigned)&WORD[0];
     for (int t = 0; t < T; ++t) {
         __global__ int* in = (__global__ int*)gen_addr(((int5){0, t, 0, 0, 0}), rid);
@@ -67,21 +71,21 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             int p = s_i32_ld_l(at[k]);
-            const _Bool open = (p & (SLOT_ROWS - 1)) != 0;
+            const _Bool open = (p & full) != 0;
             p = s_i32_mov(next, 0, p, open, 1);
-            s_i32_st_l(slot, id[k] | SLOT_ROWS << 16, 0, open, 1);   // full, until the loop below corrects the open slots
+            s_i32_st_l(slot, id[k] | slot_rows << 16, 0, open, 1);   // full, until the loop below corrects the open slots
             slot = s_i32_add(slot, 4, 0, slot, open, 1);
-            next = s_i32_add(next, SLOT_ROWS, 0, next, open, 1);
+            next = s_i32_add(next, slot_rows, 0, next, open, 1);
             s_i32_st_l(at[k], p + 1);
             s_i32_st_g_inc(&out, p);
         }
     }
     const int bad = any > 255;   // the union of IDs 0..255 is at most 255, and any other ID has a higher bit
-    for (int s = bad ? 0 : next >> 5; s < S; ++s) WORD[s] = 0;
+    for (int s = bad ? 0 : next >> shift; s < S; ++s) WORD[s] = 0;
     if (!bad) {
         for (int e = 0; e < 256; ++e) {
             const int last = OPEN[e] - 1;
-            if (last >= 0) WORD[last >> 5] = e | ((last & (SLOT_ROWS - 1)) + 1) << 16;
+            if (last >= 0) WORD[last >> shift] = e | ((last & full) + 1) << 16;
         }
     } else {
         for (int t = 0; t < T; ++t) {
@@ -133,7 +137,7 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
         }
     }
 #endif
-#if SLOT_ROWS == 32
+#if defined(DIRECT_GROUP_WIDE)
     __global__ int* cnt = (__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), scnt);
     __global__ int* word = (__global__ int*)gen_addr(((int5){0, 0, 0, 0, 0}), compact_words);
     for (int s = 0; s < S; s += 8) {

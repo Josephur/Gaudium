@@ -11,6 +11,7 @@ use super::{
     weights::packed,
     Program,
 };
+use crate::engine::direct_experts::{Pass, SlotShape};
 use crate::engine::qwen4::split_layer;
 use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
@@ -78,12 +79,16 @@ pub(super) fn routes_fit(plans: &[RowsPlan]) -> Result<bool> {
     Ok(true)
 }
 
+/// The expert pass of a step of `t` rows, packed into lists of `slots`.
+pub(super) const fn step_experts(t: u64, slots: SlotShape) -> Pass {
+    Pass { rows: t, routes: 8, experts: 256, slots }
+}
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
 pub(super) const fn route_batches(t: u64) -> u64 {
     // TODO(rusty-bends-overhaul): 8*T assignments across D <= 256 experts
-    // need at most D + floor((8*T - D) / C) slots, C = 8 up to 64 rows and 32 above:
-    // 288 slots at T = 64, 280 at 128 and 312 at 256 (5 lists of 64), 376 at 512 (6 lists).
-    crate::engine::mme_moe::grouped_lists(t)
+    // need at most D + floor((8*T - D) / C) slots, C = 8 up to 64 rows and 64 above:
+    // 288 slots at T = 64, 268 at 128, 284 at 256 and 316 at 512, all in 5 lists of 64.
+    step_experts(t, SlotShape::of_rows(t)).lists()
 }
 
 /// HBM a single-card Direct load may plan, SDK reservations included: the card's own HBM less
@@ -2440,7 +2445,7 @@ mod tests {
                         assert_eq!(r.dimensions(), [16, 4096, 2048]);
                     }
                     Work::Routed(t, n) => {
-                        assert_eq!((*n, t.rows(), t.slots()), (64, 32, 64));
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 64, 64));
                     }
                     Work::Kernel(k, args, scalars) => {
                         // Every kernel launch grid fits <= 24 TPC boxes.
@@ -2702,7 +2707,7 @@ mod tests {
                         assert_eq!(r.dimensions(), [16, 4096, 2048]);
                     }
                     Work::Routed(t, n) => {
-                        assert_eq!((*n, t.rows(), t.slots()), (64, 32, 64));
+                        assert_eq!((*n, t.rows(), t.slots()), (64, 64, 64));
                     }
                     Work::Kernel(k, args, scalars) => {
                         let boxes: u32 = k

@@ -23,6 +23,7 @@ mod buckets;
 
 use std::collections::HashMap;
 
+use crate::engine::direct_experts::Pass;
 use crate::mme::cores::IndirectConfig;
 use crate::mme::layout::{self as fw, MmeEntryV1};
 use crate::mme::recipe_map::{
@@ -615,38 +616,12 @@ pub fn append_wave_moe_bf16(
     )
 }
 
-/// Rows one expert slot of a grouped Direct pass of `t` rows may hold.
-///
-/// Every slot reads its expert's whole matrix pair, so a pass costs by the slot and not by the
-/// row. A wide prompt tile gives a popular expert far more than eight rows. A product of 32 rows
-/// is still one MME tile (`MAX_COMPACT_ROWS = 64`), and firmware clips it to the slot's own count.
-// TODO(rusty-bends-overhaul): grouped_slot_rows(t) <= MAX_COMPACT_ROWS, and equals the
-// SLOT_ROWS of the grouping program authenticated for t.
-pub(crate) const fn grouped_slot_rows(t: u64) -> u64 {
-    if t > 64 { 32 } else { 8 }
-}
-
-/// Most slots a grouped Direct pass of `t` rows with eight routes each can open. The first slot
-/// of each of `D <= 256` experts costs one assignment, each further slot a full slot of them.
-// TODO(rusty-bends-overhaul): D + floor((8t - D)/c) never falls as D grows, so its maximum over
-// 1 <= D <= min(256, 8t) is at the upper end.
-pub(crate) const fn grouped_slots(t: u64) -> u64 {
-    let n = 8 * t;
-    let d = if n < 256 { n } else { 256 };
-    d + (n - d) / grouped_slot_rows(t)
-}
-
-/// Lists of 64 slots that hold [`grouped_slots`].
-pub(crate) const fn grouped_lists(t: u64) -> u64 {
-    grouped_slots(t).div_ceil(64)
-}
-
 /// Most slots the grouping program holds (`MAX_SLOTS` of `direct_rows_group_gaudi2.c`).
 const GROUP_MAX_SLOTS: u64 = 1024;
 
-/// The checked geometry of a Direct-SCAL wide prompt grouped routed MoE (`C = 32`), the same
-/// for BF16 and FP8 experts:
-/// 280 slots at `T = 128`, 312 at 256 and 376 at 512, in whole lists of 64.
+/// The checked geometry of a Direct-SCAL wide prompt grouped routed MoE, the same for BF16 and
+/// FP8 experts: with slots of 64 rows at most 268 slots at `T = 128`, 284 at 256 and 316 at 512, in
+/// whole lists of 64.
 ///
 /// Only [`DirectGrouped::new`] makes one, so a graph builder that holds it has already
 /// refused any other width or expert layout with an error.
@@ -657,27 +632,28 @@ pub(crate) struct DirectGrouped {
 }
 
 impl DirectGrouped {
-    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 32 the lists hold
-    //   max_{1 <= D <= 256} (D + floor((8T - D)/32)) slots, within the grouping program's own
+    // TODO(rusty-bends-overhaul): with K = 8, NE = 256 and C rows a slot the lists hold
+    //   max_{1 <= D <= 256} (D + floor((8T - D)/C)) slots, within the grouping program's own
     //   limit; any other (T, K, NE) is refused before a graph or the card is touched.
-    pub(crate) fn new(t: u64, experts_per_tok: u64, n_experts: u64) -> Result<Self, String> {
+    pub(crate) fn new(pass: Pass) -> Result<Self, String> {
+        let Pass { rows: t, routes, experts, slots } = pass;
         let wide = t > 64 && t.is_power_of_two() && t <= 4 * GROUP_MAX_SLOTS;
-        if !wide || (experts_per_tok, n_experts) != (8, 256) || 64 * grouped_lists(t) > GROUP_MAX_SLOTS {
+        if !wide || (routes, experts) != (8, 256) || slots.per_list() * pass.lists() > GROUP_MAX_SLOTS {
             return Err(format!(
                 "direct grouped MoE requires a power of two above 64 rows whose slots fit \
                  {GROUP_MAX_SLOTS}, K=8, NE=256 \
-                 (got T={t}, K={experts_per_tok}, NE={n_experts})"
+                 (got T={t}, K={routes}, NE={experts})"
             ));
         }
-        let n_waves = grouped_lists(t);
+        let n_waves = pass.lists();
         Ok(Self {
             t,
             geom: WaveGeometry {
-                c: grouped_slot_rows(t),
-                req_slots: grouped_slots(t),
-                wave_slots: 64,
+                c: slots.rows(),
+                req_slots: pass.slots(),
+                wave_slots: slots.per_list(),
                 n_waves,
-                total_slots: 64 * n_waves,
+                total_slots: slots.per_list() * n_waves,
             },
         })
     }
@@ -2234,6 +2210,7 @@ impl MmeWaveRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_experts::SlotShape;
 
     #[test]
     fn expert_span_checks_the_last_weight_and_its_alignment() {
@@ -2311,17 +2288,19 @@ mod tests {
 
     #[test]
     fn direct_grouped_geometry_follows_from_the_rows_and_refuses_what_does_not_fit() {
-        for (t, lists) in [(128, 5), (256, 5), (512, 6), (1024, 8), (2048, 12)] {
-            let g = DirectGrouped::new(t, 8, 256).unwrap();
-            assert_eq!(g.rows(), t);
-            let w = g.geometry();
-            assert_eq!((w.c, w.wave_slots, w.n_waves, w.total_slots), (32, 64, lists, 64 * lists));
-            // every expert's rows fit: D + floor((8T - D)/32) <= req_slots <= total_slots
-            assert!((1..=256u64).all(|d| d + (8 * t - d) / 32 <= w.req_slots));
-            assert!(w.req_slots <= w.total_slots);
+        for (c, lists) in [(32, [5, 5, 6, 8, 12]), (64, [5, 5, 5, 6, 8])] {
+            for (t, lists) in [128, 256, 512, 1024, 2048].into_iter().zip(lists) {
+                let g = DirectGrouped::new(Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::new(c, 64).unwrap() }).unwrap();
+                assert_eq!(g.rows(), t);
+                let w = g.geometry();
+                assert_eq!((w.c, w.wave_slots, w.n_waves, w.total_slots), (c, 64, lists, 64 * lists));
+                // every expert's rows fit: D + floor((8T - D)/C) <= req_slots <= total_slots
+                assert!((1..=256u64).all(|d| d + (8 * t - d) / c <= w.req_slots));
+                assert!(w.req_slots <= w.total_slots);
+            }
         }
-        for (t, k, ne) in [(64, 8, 256), (192, 8, 256), (4096, 8, 256), (128, 4, 256), (256, 8, 128), (128, 10, 512)] {
-            let err = DirectGrouped::new(t, k, ne).unwrap_err();
+        for (t, k, ne) in [(64, 8, 256), (192, 8, 256), (8192, 8, 256), (128, 4, 256), (256, 8, 128), (128, 10, 512)] {
+            let err = DirectGrouped::new(Pass { rows: t, routes: k, experts: ne, slots: SlotShape::TALL }).unwrap_err();
             assert!(err.contains(&format!("T={t}, K={k}, NE={ne}")), "{err}");
         }
     }
