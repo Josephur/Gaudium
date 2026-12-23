@@ -105,6 +105,8 @@ pub(super) struct Programs<P = PreparedDag> {
     /// The readout of a tile's row, for either tile. On a model whose tiles leave layers out, the
     /// row's way into the step programs of those layers.
     readout: [P; 2],
+    /// Text tiles of fewer rows, the shortest first, for what is left of a prompt.
+    short: Vec<Short<P>>,
     /// The first of a step's programs that ends a prompt: past the last one where the tiles run
     /// every layer.
     tail: usize,
@@ -133,6 +135,18 @@ impl std::fmt::Display for LeftOut {
         }
         Ok(())
     }
+}
+
+/// The rows of the shorter tiles. A tile takes the time of all its rows, however few hold a prompt's.
+const SHORT: [u32; 2] = [TILE / 4, TILE / 2];
+
+/// A text tile of `rows` rows, alone on the first tile's buffers, for the prompts whose tile reaches
+/// into no chunk behind the ones it has a merge for.
+struct Short<P> {
+    rows: u32,
+    units: Vec<P>,
+    between: Between<P>,
+    readout: P,
 }
 
 /// What a load that takes images runs beside the text programs.
@@ -182,7 +196,8 @@ impl<P> Programs<P> {
             let v: Vec<String> = d.ks.iter().zip(&d.verify).map(|(k, v)| format!("k {k} {:?}", v.widths())).collect();
             format!(", drafting {} passes {:?}", v.join(" "), d.draft.widths())
         });
-        format!("step chunks {:?}{drafting}, {runs} longer prompt runs; {}", self.step.widths(), self.left)
+        let short: Vec<String> = self.short.iter().map(|s| format!("{} rows over {}", s.rows, s.between.merge.len())).collect();
+        format!("step chunks {:?}{drafting}, {runs} longer prompt runs, shorter tiles {short:?}; {}", self.step.widths(), self.left)
     }
 
     fn all(self) -> Vec<P> {
@@ -193,6 +208,11 @@ impl<P> Programs<P> {
         v.push(self.last);
         v.extend(self.between.into_iter().flat_map(Between::all));
         v.extend(self.readout);
+        for s in self.short {
+            v.extend(s.units);
+            v.extend(s.between.all());
+            v.push(s.readout);
+        }
         if let Some(i) = self.images {
             v.extend(i.gather);
             v.extend([i.first, i.pair, i.project]);
@@ -205,10 +225,32 @@ impl<P> Programs<P> {
         Ok(self.images.as_ref().ok_or("this load takes no images")?)
     }
 
-    /// What ends a prompt whose last row, at `pos`, is in the buffers of tile `slot`: its readout.
-    fn finish(&self, slot: usize, pos: u32) -> Result<Vec<&P>> {
+    /// What ends a prompt whose last row, at `pos`, is in the buffers of tile `slot`, or in those of
+    /// the tile `short`: its readout.
+    fn finish<'p>(&'p self, slot: usize, short: Option<&'p Short<P>>, pos: u32) -> Result<Vec<&'p P>> {
         let step = self.step.holding(pos).ok_or("a prompt past the widest programs")?;
-        Ok(std::iter::once(&self.readout[slot]).chain(step.get(self.tail..).unwrap_or_default()).collect())
+        let readout = short.map_or(&self.readout[slot], |s| &s.readout);
+        Ok(std::iter::once(readout).chain(step.get(self.tail..).unwrap_or_default()).collect())
+    }
+
+    /// The shortest tile that holds `rows` rows of text and reaches over `nch` chunks; `None`: a whole
+    /// one does.
+    // TODO(rusty-bends-overhaul): the tile returned has a row for each of `rows` and a merge of `nch`
+    // chunks.
+    fn short(&self, rows: u32, nch: usize) -> Option<&Short<P>> {
+        self.short.iter().find(|s| rows <= s.rows && nch <= s.between.merge.len())
+    }
+
+    /// The programs of the tile `short` over the first `nch` chunks.
+    fn short_prompt<'p>(&self, units: &[Unit], short: &'p Short<P>, nch: usize) -> Result<Vec<&'p P>> {
+        let mut seq = Vec::new();
+        for (u, p) in units.iter().zip(&short.units) {
+            seq.push(p);
+            if let Unit::Front { global, .. } = *u {
+                seq.extend(short.between.seq(global, nch)?);
+            }
+        }
+        Ok(seq)
     }
 
     /// The programs of one tile, or of two consecutive ones, over the first `nch` chunks each.
@@ -401,18 +443,18 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
     let units = units(d);
     let mut tile = Vec::with_capacity(units.len());
     for &u in &units {
-        tile.push(m.make(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0, false))?);
+        tile.push(m.make(&format!("tile {u:?}"), &mut |p, b| e.unit(p, b, u, a0, false, t))?);
     }
     let mut pairs = Vec::with_capacity(units.len());
     for w in units.windows(2) {
         pairs.push(m.make(&format!("tiles {:?} and {:?}", w[1], w[0]), &mut |p, b| {
-            e.unit(p, b, w[1], a0, false)?;
+            e.unit(p, b, w[1], a0, false, t)?;
             p.beside();
-            e.unit(p, b, w[0], a1, false)
+            e.unit(p, b, w[0], a1, false, t)
         })?);
     }
     let end = *units.last().ok_or("a model without layers")?;
-    let last = m.make(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false))?;
+    let last = m.make(&format!("second tile {end:?}"), &mut |p, b| e.unit(p, b, end, a1, false, t))?;
     let globals: Vec<usize> = (0..plan::prompt_layers(d)).filter(|&x| d.is_global(x)).collect();
     let run = |m: &mut M, a: &Acts, g: usize, first: u32, len: u32, spare: bool| {
         set(m, spare, 1, |_| format!("tile layer {g} chunks {first}+{len}"), |_, p, b| e.chunk_run(p, b, g, a, t, first, len))
@@ -434,27 +476,25 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         Ok(Between { runs, merge })
     };
     let mut between = [between(a0)?, between(a1)?];
-    let mut readout = |a: &Acts| {
-        m.make("readout", &mut |p, b| {
-            if l.tail.is_some() {
-                return e.resume(p, b, a);
-            }
-            e.select(p, b, a)?;
-            e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
-        })
+    let read = |p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32| {
+        if l.tail.is_some() {
+            return e.resume(p, b, a, n);
+        }
+        e.select(p, b, a, n)?;
+        e.readout(p, b, STEP_ROWS, l.tile[0].flow.ids)
     };
-    let readout = [readout(a0)?, readout(a1)?];
+    let readout = [m.make("readout", &mut |p, b| read(p, b, a0, t))?, m.make("readout", &mut |p, b| read(p, b, a1, t))?];
     let images = match (&l.soft, units.as_slice()) {
         (Some(z), &[u0, u1, ..]) => {
             let mut gather = |a: &Acts| m.make("image tile rows", &mut |p, b| e.gather_rows(p, b, a, t));
             let gather = [gather(a0)?, gather(a1)?];
             Some(ImagePrograms {
                 gather,
-                first: m.make("image tile start", &mut |p, b| e.unit(p, b, u0, a0, true))?,
+                first: m.make("image tile start", &mut |p, b| e.unit(p, b, u0, a0, true, t))?,
                 pair: m.make("second image tile start", &mut |p, b| {
-                    e.unit(p, b, u1, a0, false)?;
+                    e.unit(p, b, u1, a0, false, t)?;
                     p.beside();
-                    e.unit(p, b, u0, a1, true)
+                    e.unit(p, b, u0, a1, true, t)
                 })?,
                 dense: z.dense.map(|x| m.make("image dense", &mut |p, _| e.soft_dense(p, &x, z.size.rows()))).transpose()?,
                 project: m.make("image projection", &mut |p, b| e.soft_project(p, b, z))?,
@@ -463,9 +503,28 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         }
         _ => None,
     };
-    // Spare programs, the ones that save most first: whole runs of chunks, which keep both engines
-    // busy; steps that read fewer empty keys, from the longest caches down; the rest of the runs.
+    // Spare programs, the ones that save most first: shorter tiles inside the first chunk, where most
+    // chats begin; whole runs of chunks, which keep both engines busy; steps that read fewer empty
+    // keys, from the longest caches down; the rest of the runs; the shorter tiles' later chunks.
     begin(m, "spare programs");
+    let g0 = globals.first().copied().unwrap_or(0);
+    let mut short = Vec::with_capacity(SHORT.len());
+    for n in SHORT {
+        let name = |i: usize| units.get(i).map_or_else(|| format!("tile of {n} rows, end {}", i - units.len()), |u| format!("tile of {n} rows {u:?}"));
+        let made = set(m, true, units.len() + 2, name, |i, p, b| match i.checked_sub(units.len()) {
+            None => e.unit(p, b, units[i], a0, false, n),
+            Some(0) => e.merge(p, b, g0, a0, n, 1),
+            Some(_) => read(p, b, a0, n),
+        })?;
+        match made {
+            Some(mut v) => {
+                let (Some(readout), Some(merge)) = (v.pop(), v.pop()) else { return Err("a tile without its end".into()) };
+                let runs = globals.iter().map(|_| Vec::new()).collect();
+                short.push(Short { rows: n, units: v, between: Between { runs, merge: vec![merge] }, readout });
+            }
+            None => left.add("tiles of rows".into(), n.to_string()),
+        }
+    }
     let mut runs = |m: &mut M, left: &mut LeftOut, lens: std::ops::RangeInclusive<u32>| -> Result<()> {
         for (i, &g) in globals.iter().enumerate() {
             for (slot, (at, a)) in between.iter_mut().zip(&l.tile).enumerate() {
@@ -486,8 +545,32 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         steps(m, &mut left, nch, true)?;
     }
     runs(m, &mut left, 2..=RUN - 1)?;
+    for nch in 2..=chunks {
+        for s in &mut short {
+            // (a tile that lacks a chunk has none behind it either)
+            if s.between.merge.len() + 1 < nch as usize {
+                continue;
+            }
+            let n = s.rows;
+            let made = set(m, true, globals.len() + 1, |i| format!("tile of {n} rows, chunk {nch}, {i}"), |i, p, b| match globals.get(i) {
+                Some(&g) => e.chunk_run(p, b, g, a0, n, nch - 1, 1),
+                None => e.merge(p, b, g0, a0, n, nch),
+            })?;
+            match made {
+                Some(mut v) => {
+                    s.between.merge.extend(v.pop());
+                    for (runs, p) in s.between.runs.iter_mut().zip(v) {
+                        let mut one = ByWidth::default();
+                        one.insert(1, p);
+                        runs.push(one);
+                    }
+                }
+                None => left.add(format!("tiles of {n} rows over chunks"), nch.to_string()),
+            }
+        }
+    }
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
-    Ok(Programs { step, draft, tile, pairs, last, between, readout, tail, images, left })
+    Ok(Programs { step, draft, tile, pairs, last, between, readout, short, tail, images, left })
 }
 
 /// Copies a matrix `[n][k]`, in the format of `m`, into its padded device matrix, zero beyond the
@@ -640,6 +723,8 @@ pub(crate) struct Resident {
     pub(super) vit: Option<DirectVit>,
     /// Whether a tile's `ext` table holds anything but zeros.
     ext_set: [bool; 2],
+    /// Whether the rest of a prompt may run on a tile of fewer rows.
+    pub(super) short_tiles: bool,
     /// Command pages after preparation, and those left free.
     pub(crate) pages: (usize, usize),
 }
@@ -773,7 +858,7 @@ impl Resident {
             Ok((hbm, layout, progs, pages, taps, vit))
         })();
         match opened {
-            Ok((hbm, layout, progs, pages, taps, vit)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, encoder, vit, ext_set: [false; 2], pages }),
+            Ok((hbm, layout, progs, pages, taps, vit)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, encoder, vit, ext_set: [false; 2], short_tiles: true, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -865,9 +950,11 @@ impl Resident {
             done = c.end;
         }
         let last = done - 1;
+        let text = nch.len() == 1 && rows[0].is_empty() && !self.ext_set[0] && self.short_tiles;
+        let short = self.progs.as_ref().filter(|_| text).and_then(|p| p.short(row + 1, nch[0])).map(|s| s.rows);
         if let Some(tail) = self.layout.tail.filter(|_| done == n) {
             // The last row's step reads its own cursor, and its per-layer inputs out of the tile's.
-            let sel: Vec<u32> = (0..self.layout.d.n_layers as u32).map(|l| l * TILE + row).collect();
+            let sel: Vec<u32> = (0..self.layout.d.n_layers as u32).map(|l| l * short.unwrap_or(TILE) + row).collect();
             self.put_words(tail.sel, &sel)?;
             self.put_words(self.layout.step[0].flow.cursor, &[last as u32])?;
             if let Some(taps) = &self.taps {
@@ -880,9 +967,13 @@ impl Resident {
         let units = units(&self.layout.d);
         let Self { session, progs, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let mut seq = pr.prompt(&units, &nch, placed)?;
+        let short = short.and_then(|_| pr.short(row + 1, nch[0]));
+        let mut seq = match short {
+            Some(s) => pr.short_prompt(&units, s, nch[0])?,
+            None => pr.prompt(&units, &nch, placed)?,
+        };
         if done == n {
-            seq.extend(pr.finish(nch.len() - 1, last as u32)?);
+            seq.extend(pr.finish(nch.len() - 1, short, last as u32)?);
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         Ok(done)
@@ -1186,7 +1277,17 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
     for nch in 1..=layout.chunks() {
         progs.prompt(&units, &[nch as usize, nch as usize], [false; 2])?;
         let pos = nch * CHUNK - 1;
-        progs.finish(1, pos)?;
+        progs.finish(1, None, pos)?;
+        for s in &progs.short {
+            let reaches = nch as usize <= s.between.merge.len();
+            if reaches != progs.short(s.rows, nch as usize).is_some_and(|x| x.rows == s.rows) || progs.short(SHORT[1] + 1, nch as usize).is_some() {
+                return Err(format!("the tile of {} rows at {nch} chunks", s.rows).into());
+            }
+            if reaches {
+                progs.short_prompt(&units, s, nch as usize)?;
+                progs.finish(0, Some(s), pos)?;
+            }
+        }
         progs.step.holding(pos).ok_or("a step without programs")?;
         if let Some(dr) = &progs.draft {
             dr.draft.holding(pos).ok_or("a draft pass without programs")?;
@@ -1201,13 +1302,13 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
     Ok(ops)
 }
 
-/// Every program of a load as text, its launches, products and the bytes each touches, built
+/// Every program of a load by name, with its launches, products and the bytes each touches, built
 /// without kernel files: what a change to one size must leave alone in the others.
 #[cfg(test)]
-pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<String> {
+pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<Vec<(String, String)>> {
     struct Text<'a> {
         k: &'a Kernels<'a>,
-        out: String,
+        out: Vec<(String, String)>,
     }
     impl Prepare for Text<'_> {
         type P = ();
@@ -1215,7 +1316,7 @@ pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<Stri
         fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<()> {
             let mut p = Prog::default();
             f(&mut p, Bind::Host(&[]))?;
-            self.out += &format!("{what}\n{}\n{}\n", p.text(), self.k.launches().join("\n"));
+            self.out.push((what.into(), format!("{}\n{}\n", p.text(), self.k.launches().join("\n"))));
             Ok(())
         }
 
@@ -1230,7 +1331,7 @@ pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<Stri
     let layout = Layout::plan(d, ctx, beside)?;
     let k = Kernels::dry();
     let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
-    let mut m = Text { k: &k, out: String::new() };
+    let mut m = Text { k: &k, out: Vec::new() };
     build_programs(&Emit::new(&k, &layout), &ks, &|_| {}, &mut m)?;
     Ok(m.out)
 }
@@ -1311,10 +1412,15 @@ mod tests {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
             let all = programs_text(&d, 12_288, &Extra { soft, draft, suppress: vec![[258_882, 2]] }).unwrap();
-            crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string()
+            // the shorter tiles, and everything else
+            [true, false].map(|short| {
+                let some: String = all.iter().filter(|(what, _)| what.starts_with("tile of ") == short).map(|(what, text)| format!("{what}\n{text}")).collect();
+                crate::synapse::recipe_cache::sha256_hex(some.as_bytes())[..16].to_string()
+            })
         };
         let got = [digest(b12(), soft, false), digest(b12(), soft, true), digest(b31(), towered, false), digest(b31(), towered, true)];
-        assert_eq!(got, ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
+        assert_eq!(got.each_ref().map(|x| x[1].as_str()), ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
+        assert_eq!(got.each_ref().map(|x| x[0].as_str()), ["fd61d2132e244f09", "49e718b54629babc", "a8333c430e198be2", "f314ef979388c2e7"]);
     }
 
     /// The tiles of a size with shared-key layers stop in front of them, and a step's programs run
@@ -1326,13 +1432,16 @@ mod tests {
             assert_eq!((d.n_layers, plan::prompt_layers(&d)), (layers, own));
             let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
             let all = programs_text(&d, 12_288, &Extra { draft, ..Default::default() }).unwrap();
-            let programs = |of: &str| all.lines().filter(|l| l.starts_with(of)).count();
+            let programs = |of: &str| all.iter().filter(|(what, _)| what.starts_with(of)).count();
             // tiles: one program a sliding layer, two a global one, and none of a shared layer
             let globals = (0..own).filter(|&l| d.is_global(l)).count();
             assert_eq!(programs("tile Sliding") + programs("tile Front") + programs("tile Tail"), own + globals);
             assert!((own..layers).all(|l| programs(&format!("tile Sliding {{ layer: {l} }}")) == 0));
             // each tile makes its per-layer inputs once, with either tile on its own buffers
-            assert_eq!(all.matches("ga_ple").count(), 2 + 3 * 3);
+            let makes = |short: bool| all.iter().filter(|(what, _)| what.starts_with("tile of ") == short).map(|(_, text)| text.matches("ga_ple").count()).sum::<usize>();
+            assert_eq!((makes(false), makes(true)), (2 + 3 * 3, SHORT.len()));
+            // a shorter tile is one set of the same units, their end, and what each more chunk needs
+            assert_eq!(programs("tile of "), SHORT.len() * (own + globals + 2 + 2 * (globals + 1)));
             // the step's programs behind the tiles begin with the first layer the tiles leave out
             let tail = groups(&d)[groups(&d).iter().take_while(|g| g.start < own).count()].clone();
             assert_eq!(tail.start, own);

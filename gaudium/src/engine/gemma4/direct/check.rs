@@ -356,7 +356,7 @@ pub(super) fn whole_tail(d: &G4Dims, chunks: u32) -> Vec<(String, Builder<'stati
             out.push((format!("check whole tile layer {layer} over {nch} chunks"), Box::new(move |e, p: &mut Prog, b| whole_layer(e, p, b, layer, nch))));
         }
         out.push(("check whole tile readout".into(), Box::new(move |e, p: &mut Prog, b| {
-            e.select(p, b, &e.l.tile[0])?;
+            e.select(p, b, &e.l.tile[0], TILE)?;
             e.readout(p, b, 1, e.l.tile[0].flow.ids)
         })));
     }
@@ -412,6 +412,59 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
         let _ = res.release(p);
     }
     ran.map(|()| failed)
+}
+
+/// The logits behind a prompt whose rest runs on a tile of fewer rows, and those of the step after it,
+/// are bit for bit those behind whole tiles. The rests begin at the start, behind the first chunk,
+/// in the middle and in the last chunk of the load; each is timed alone, the best of three, with
+/// whole tiles and with the shorter ones, two tiles in turn and side by side.
+fn check_short(res: &mut Resident, prompt: &[u32], lease: &Lease) -> Reply<Vec<String>> {
+    let e = |e: Box<dyn std::error::Error>| e.to_string();
+    let mut failed = Vec::new();
+    let (tile, chunks) = (TILE as usize, res.layout.chunks() as usize);
+    let mut before: Vec<usize> = [0, 1, chunks / 2, chunks - 1].map(|c| c * CHUNK as usize).into();
+    before.dedup();
+    for past in before {
+        let ids: Vec<u32> = prompt.iter().copied().cycle().take(past + 2 * tile).collect();
+        if past > 0 {
+            res.prefill(&ids[..past], true, lease).map_err(e)?;
+        }
+        for rest in [38, 128, 129, 256, 257, tile + 38, tile + 128, tile + 256] {
+            let ids = &ids[..past + rest];
+            let mut runs = Vec::new();
+            for (short, paired) in [(false, false), (true, false), (false, true), (true, true)] {
+                if paired && rest <= tile {
+                    continue;
+                }
+                res.short_tiles = short;
+                // (the step behind the prompt reads every key and value the tiles left)
+                let mut read = || -> Result<_, Box<dyn std::error::Error>> {
+                    let (t0, mut at) = (Instant::now(), past);
+                    while at < ids.len() {
+                        at = res.prompt_tiles(ids, &Default::default(), at, paired, lease)?;
+                    }
+                    let token = res.token()?;
+                    let (ms, end) = (t0.elapsed().as_secs_f64() * 1e3, res.logits(0)?);
+                    res.step(ids.len() as u32, lease)?;
+                    Ok((ms, (end, res.logits(0)?, token)))
+                };
+                let all = (0..3).map(|_| read()).collect::<Result<Vec<_>, _>>();
+                res.short_tiles = true;
+                runs.extend(all.map_err(e)?);
+            }
+            let same = runs.iter().all(|r| r.1 == runs[0].1) && !bf16s(&runs[0].1 .0).iter().any(|v| v.is_nan());
+            let best: Vec<String> = runs.chunks(3).map(|r| format!("{:.2}", r.iter().map(|r| r.0).fold(f64::MAX, f64::min))).collect();
+            println!(
+                "[g4-direct-check] {rest} rows behind {past}: whole tiles, shorter last tile, and both with pairs: {} ms; logits {}",
+                best.join(", "),
+                if same { "identical PASS" } else { "differ FAIL" }
+            );
+            if !same {
+                failed.push(format!("a shorter tile, {rest} rows behind {past}"));
+            }
+        }
+    }
+    Ok(failed)
 }
 
 /// Times the check's programs, a tile's chunk and a step's outer programs once each with queue
@@ -510,6 +563,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
     }
     let prompt: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
     failed.extend(check_tail(res, cfg, d, &prompt, lease)?);
+    failed.extend(check_short(res, &prompt, lease)?);
     // Two tiles at once only reorder the work of each alone: the logits agree in every bit. The
     // lengths end in the second tile of a pair and in a tile of its own, past the first chunk
     // where the load has more.
