@@ -1288,8 +1288,14 @@ fn admission_refusals_of_a_streamed_request_stay_statuses() {
 
 #[test]
 fn a_client_gone_while_the_tools_are_listed_stops_the_discovery() {
-    // the client leaves while the first page of the tool list is slow: a heartbeat finds it
-    // gone, and no further page, call or round follows
+    for stream in [true, false] {
+        a_client_gone_while_listing(stream);
+    }
+}
+
+/// The client leaves while the first page of the tool list is slow: a heartbeat (or the watch of
+/// a reply that is not streamed) finds it gone, and no further page, call or round follows.
+fn a_client_gone_while_listing(stream: bool) {
     let mcp = McpServer::start();
     let h = harness_with_proxy("127.0.0.1");
     h.state.stream_heartbeat_ms.store(10, Ordering::Relaxed);
@@ -1297,7 +1303,7 @@ fn a_client_gone_while_the_tools_are_listed_stops_the_discovery() {
     let before = h.prompts.lock().unwrap().len();
     let slow = mcp.url().replace("/mcp", "/slow-list");
     let body = format!(
-        r#"{{"stream":true,"max_tokens":256,{},"messages":[{{"role":"user","content":"Time?"}}]}}"#,
+        r#"{{"stream":{stream},"max_tokens":256,{},"messages":[{{"role":"user","content":"Time?"}}]}}"#,
         servers(&slow)
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1317,9 +1323,11 @@ fn a_client_gone_while_the_tools_are_listed_stops_the_discovery() {
     )
     .unwrap();
     // the stream began (its head and a first ping) while the first page is still being listed
-    let mut raw = Vec::new();
-    read_until_count(&mut c, &mut raw, "event: ping", 1);
-    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
+    if stream {
+        let mut raw = Vec::new();
+        read_until_count(&mut c, &mut raw, "event: ping", 1);
+        assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
+    }
     let t0 = std::time::Instant::now();
     while tools_lists(&mcp) < 1 {
         assert!(t0.elapsed().as_secs() < 10, "the tool list was never asked for");

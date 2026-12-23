@@ -3901,6 +3901,8 @@ fn read_http_request(
     if parts.len() < 2 {
         return Err("malformed HTTP request line".into());
     }
+    let interim = parts.get(2).is_some_and(|v| *v == "HTTP/1.1");
+    reader.get_mut().accepts_interim(interim);
     let method = parts[0].to_uppercase();
     let raw_target = parts[1];
     let (raw_path, raw_query) = raw_target
@@ -7334,6 +7336,7 @@ fn run_prompt(
     }
     let heartbeat = Duration::from_millis(state.stream_heartbeat_ms.load(Ordering::Relaxed));
     let mut _keep_alive = None;
+    let mut _client_watch = None;
     match (rounds.as_deref_mut(), &sink) {
         // the reply's own: it outlives this round (a keep-alive that stops ends its stream), and
         // a heartbeat that finds the client gone cancels the reply and the round it runs then
@@ -7346,7 +7349,11 @@ fn run_prompt(
         (None, Some(s)) => {
             _keep_alive = s.keep_alive(api.keep_alive_line(), heartbeat, Arc::clone(&cancel));
         }
-        (None, None) => {}
+        // a reply in one piece writes nothing until it is whole, so its client is watched (the
+        // loop watches the client of a reply with server-side tools, over all its rounds)
+        (None, None) => {
+            _client_watch = stream.watch_client(heartbeat.min(conn::CLIENT_CHECK), Arc::clone(&cancel));
+        }
     }
     // An error after the stream began: an error event, then the end of the stream.
     let stream_fail = |resp: &mut Option<responses::Builder>, status: u16, msg: &str| {

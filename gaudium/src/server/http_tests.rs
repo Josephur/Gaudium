@@ -1016,7 +1016,9 @@ fn half_closed_http_clients_can_read_the_reply_in_every_recipe_mode() {
             drop(op);
             let mut raw = String::new();
             c.read_to_string(&mut raw).unwrap();
-            assert!(raw.starts_with("HTTP/1.1 200"), "{mode:?} stream={stream} {raw}");
+            // (a reply that takes longer than the client check follows one interim response)
+            let reply = raw.strip_prefix("HTTP/1.1 100 Continue\r\n\r\n").unwrap_or(&raw);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{mode:?} stream={stream} {raw}");
             if stream {
                 assert!(raw.contains("[DONE]") && !raw.contains("was cancelled"), "{raw}");
             } else {
@@ -8522,6 +8524,61 @@ fn the_mock_engine_serves_without_the_card() {
     let (status, r) = h.chat(",\"max_tokens\":5");
     assert_eq!(status, 200, "{}", r.dump());
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client that leaves while its reply is generated stops the generation, streamed or not, on
+/// every endpoint that generates; one that closed only its sending side gets its reply.
+#[test]
+fn a_generation_ends_when_its_client_leaves() {
+    let dir = std::env::temp_dir().join(format!("gaudium-leave-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS),
+    )
+    .unwrap();
+    // 20 tokens a second: a whole reply takes longer than this test waits for its end
+    let h = harness_with(None, Some((dir.clone(), 20.0)));
+    h.state.stream_heartbeat_ms.store(100, Ordering::Relaxed);
+    let running = || !h.state.cancels.lock().unwrap().is_empty();
+    let turn = r#""messages":[{"role":"user","content":"hi"}]"#;
+    let asks = [
+        ("/v1/chat/completions", turn),
+        ("/v1/completions", r#""prompt":"hi""#),
+        ("/completion", r#""prompt":"hi""#),
+        ("/v1/responses", r#""input":"hi""#),
+        ("/v1/messages", turn),
+    ];
+    for (path, ask) in asks {
+        let limit = if path == "/v1/responses" { "max_output_tokens" } else { "max_tokens" };
+        for stream in [false, true] {
+            let body = format!(r#"{{{ask},"{limit}":400,"stream":{stream}}}"#);
+            let c = send_raw(&h.state, path, &body);
+            await_recipe_case("the request runs", running);
+            thread::sleep(Duration::from_millis(300));
+            assert!(running(), "{path} stream={stream}: its client waits");
+            drop(c);
+            await_recipe_case(&format!("{path} stream={stream} ends"), || !running());
+        }
+        let body = format!(r#"{{{ask},"{limit}":20}}"#);
+        let mut c = send_raw(&h.state, path, &body);
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), "{path} {raw}");
+        assert_eq!(raw.matches("100 Continue").count(), 1, "{path} {raw}");
+    }
+    // an HTTP/1.0 client gets no interim response
+    let mut c = TcpStream::connect(serve(&h.state, 1)).unwrap();
+    let body = format!(r#"{{{turn},"max_tokens":20}}"#);
+    let n = body.len();
+    write!(c, "POST /v1/chat/completions HTTP/1.0\r\nHost: test\r\nContent-Length: {n}\r\n\r\n{body}").unwrap();
+    c.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

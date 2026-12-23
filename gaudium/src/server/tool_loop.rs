@@ -341,15 +341,18 @@ pub(super) fn run_messages(
         builder: None,
         end: None,
     };
+    let heartbeat = Duration::from_millis(state.stream_heartbeat_ms.load(Ordering::Relaxed));
+    let mut _client_watch = None;
     if t.chat.get("stream").and_then(JsonValue::as_bool) == Some(true) {
         let sink = match stream.try_clone() {
             Ok(c) if super::write_sse_headers(stream).is_ok() => SseSink::new(c),
             _ => return, // the client went away
         };
-        let heartbeat = Duration::from_millis(state.stream_heartbeat_ms.load(Ordering::Relaxed));
         // a heartbeat that finds the client gone cancels the reply, which stops the discovery
         rounds.keep_alive = sink.keep_alive(api.keep_alive_line(), heartbeat, cancel.clone());
         rounds.sink = Some(sink);
+    } else {
+        _client_watch = stream.watch_client(heartbeat.min(super::conn::CLIENT_CHECK), cancel.clone());
     }
     let stopped = || cancel.cancelled();
     let mut tools = match discover_server_tools(state, caller, body, &mut t, &stopped) {

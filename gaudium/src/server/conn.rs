@@ -8,14 +8,28 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
+use super::stream_out::Cancel;
 use crate::core::listener::{conn_protocol, sends_hsts, ConnProtocol};
 use crate::tls::{TlsServer, TlsStream};
 
 /// How long a client has to send its first byte and to finish the TLS handshake.
 const OPENING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a request whose reply is written in one piece looks whether its client is there.
+pub(super) const CLIENT_CHECK: Duration = Duration::from_millis(250);
+
+/// What was written on a connection so far.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Written {
+    Nothing,
+    /// The interim response that asks a client that closed its sending side whether it still reads.
+    Probe,
+    Reply,
+}
 
 pub(super) struct Conn {
     pub(super) peer: Option<std::net::IpAddr>,
@@ -24,6 +38,10 @@ pub(super) struct Conn {
     /// The `Strict-Transport-Security` header line responses on this connection carry, with its
     /// CRLF, or empty.
     hsts: Arc<str>,
+    /// Shared by every handle, so a probe never lands inside a reply.
+    written: Arc<Mutex<Written>>,
+    /// The client speaks HTTP/1.1, so it accepts an interim response.
+    interim: bool,
 }
 
 enum Io {
@@ -48,6 +66,8 @@ impl From<TcpStream> for Conn {
             io: Io::Plain(s),
             proto: ConnProtocol::Plain,
             hsts: Arc::from(""),
+            written: Arc::new(Mutex::new(Written::Nothing)),
+            interim: false,
         }
     }
 }
@@ -61,6 +81,8 @@ impl Conn {
             io: Io::Memory(out),
             proto: ConnProtocol::Plain,
             hsts: Arc::from(""),
+            written: Arc::new(Mutex::new(Written::Nothing)),
+            interim: false,
         }
     }
 
@@ -92,7 +114,14 @@ impl Conn {
         } else {
             Arc::from("")
         };
-        Some(Conn { peer, io, proto, hsts })
+        Some(Conn {
+            peer,
+            io,
+            proto,
+            hsts,
+            written: Arc::new(Mutex::new(Written::Nothing)),
+            interim: false,
+        })
     }
 
     /// The protocol the connection speaks.
@@ -118,6 +147,8 @@ impl Conn {
             peer: self.peer,
             proto: self.proto,
             hsts: Arc::clone(&self.hsts),
+            written: Arc::clone(&self.written),
+            interim: self.interim,
         })
     }
 
@@ -139,16 +170,76 @@ impl Conn {
     }
 
     /// The client closed its side of the connection (also seen while unread bytes wait, so a TLS
-    /// client's goodbye counts). Asked only while a request waits in the card queue. A client
-    /// that closes only its sending side looks the same as one that went away, and is taken for
+    /// client's goodbye counts). Asked while a request waits in the card queue. A client that
+    /// closes only its sending side looks the same as one that went away, and is taken for
     /// one (as common HTTP servers do): the card is not taken from a job for a reply that nobody
     /// may read.
     pub fn peer_closed(&self) -> bool {
         match &self.io {
-            Io::Plain(s) => hung_up(s),
-            Io::Tls(s) => hung_up(lock(s).tcp()),
+            Io::Plain(s) => poll_now(s) & (POLLRDHUP | POLLHUP | POLLERR) != 0,
+            Io::Tls(s) => poll_now(lock(s).tcp()) & (POLLRDHUP | POLLHUP | POLLERR) != 0,
             Io::Memory(_) => false,
         }
+    }
+
+    /// The connection is dead in both directions: nobody can read a reply.
+    fn dead(&self) -> bool {
+        match &self.io {
+            Io::Plain(s) => poll_now(s) & (POLLHUP | POLLERR) != 0,
+            Io::Tls(s) => poll_now(lock(s).tcp()) & (POLLHUP | POLLERR) != 0,
+            Io::Memory(_) => false,
+        }
+    }
+
+    /// The client speaks HTTP/1.1 (RFC 9110 15.2: it accepts interim responses, an HTTP/1.0
+    /// client must not get one).
+    pub fn accepts_interim(&mut self, yes: bool) {
+        self.interim = yes;
+    }
+
+    /// The client went away and nobody will read the reply, as far as can be told before the
+    /// reply begins. Ask again after a while: a client that closed only its sending side and one
+    /// that left look the same until something is written, so the first call that finds the side
+    /// closed sends one `100 Continue`, which a client that still reads skips and the host of one
+    /// that left answers with a reset, which a later call sees.
+    pub fn client_left(&self) -> bool {
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        // TODO(rusty-bends-overhaul): at most one probe is written, and none after the reply began
+        if *written == Written::Nothing && self.interim && self.peer_closed() && !self.dead() {
+            *written = Written::Probe;
+            let line = b"HTTP/1.1 100 Continue\r\n\r\n";
+            return match &self.io {
+                Io::Plain(s) => (&*s).write_all(line).is_err(),
+                Io::Tls(s) => lock(s).write_all(line).is_err(),
+                Io::Memory(_) => false,
+            };
+        }
+        *written != Written::Reply && self.dead()
+    }
+
+    /// Calls `cancel` when the client leaves before its reply begins, until the returned guard is
+    /// dropped. For a reply written in one piece; a streamed one learns it from its keep-alive
+    /// (`SseSink::keep_alive`). `None`: the watch could not start (the request still runs).
+    pub fn watch_client(&self, every: Duration, cancel: Arc<dyn Cancel>) -> Option<ClientWatch> {
+        if matches!(self.io, Io::Memory(_)) {
+            return None;
+        }
+        let conn = self.try_clone().ok()?;
+        let (guard, ended) = mpsc::channel::<()>();
+        let every = every.max(Duration::from_millis(1));
+        let watch = move || {
+            while ended.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if conn.client_left() {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        };
+        thread::Builder::new()
+            .name("gaudium-client-watch".into())
+            .spawn(watch)
+            .ok()
+            .map(|_| ClientWatch(guard))
     }
 
     /// Tells a plain-HTTP client that nothing more will be written (a TCP half close), so it can
@@ -172,6 +263,9 @@ impl Conn {
     }
 }
 
+/// The watch over the client of a reply that is not streamed; dropping it ends the watch.
+pub(super) struct ClientWatch(#[allow(dead_code)] mpsc::Sender<()>);
+
 #[repr(C)]
 struct PollFd {
     fd: i32,
@@ -187,8 +281,9 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
 
+/// The state of the socket now (`POLLRDHUP`, `POLLHUP`, `POLLERR`).
 #[allow(unsafe_code)]
-fn hung_up(tcp: &TcpStream) -> bool {
+fn poll_now(tcp: &TcpStream) -> i16 {
     let mut p = PollFd {
         fd: std::os::fd::AsRawFd::as_raw_fd(tcp),
         events: POLLRDHUP,
@@ -196,7 +291,11 @@ fn hung_up(tcp: &TcpStream) -> bool {
     };
     // SAFETY: `p` is one valid entry for the length of the call, which does not block.
     let n = unsafe { poll(&mut p, 1, 0) };
-    n > 0 && p.revents & (POLLRDHUP | POLLHUP | POLLERR) != 0
+    if n > 0 {
+        p.revents
+    } else {
+        0
+    }
 }
 
 fn lock(s: &Mutex<TlsStream>) -> std::sync::MutexGuard<'_, TlsStream> {
@@ -215,6 +314,7 @@ impl Read for Conn {
 
 impl Write for Conn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        *self.written.lock().unwrap_or_else(|e| e.into_inner()) = Written::Reply;
         match &mut self.io {
             Io::Plain(s) => s.write(buf),
             Io::Tls(s) => lock(s).write(buf),
