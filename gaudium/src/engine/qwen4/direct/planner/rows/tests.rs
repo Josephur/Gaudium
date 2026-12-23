@@ -615,3 +615,17 @@ fn a_wide_prompt_plan_refuses_an_unknown_expert_layout_with_an_error() {
     assert!(graphs::build_q4_direct_prompt_step_graph(&fp8, 4096, 1, 128).is_err());
     assert!(graphs::build_q4_direct_prompt_step_graph(&spec_35b(), 4096, 1, 64).is_err());
 }
+
+/// A 64-row prompt tile takes no memory at the longest context: its scratch stays below that of
+/// the 8-row step every load holds, because only one attention layer's is live at a time.
+#[test]
+fn a_wide_replay_step_at_the_longest_context_needs_no_scratch_of_its_own() {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let scratch = |rows| {
+        let p = RowsPlan::build_replay_ctx(&spec, rows, 1_048_576).unwrap();
+        assert_eq!(p.striped_indexer, rows > 8);
+        p.scratch_bytes
+    };
+    let verify = scratch(8);
+    assert!(scratch(32) <= verify && scratch(64) <= verify);
+}
