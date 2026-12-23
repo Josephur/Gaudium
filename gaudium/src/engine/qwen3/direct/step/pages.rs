@@ -8,7 +8,7 @@ use super::*;
 use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
 use crate::engine::qwen3::direct::{
     layout::{Layout, Views},
-    KV_CHUNK, LONG,
+    KV_CHUNK,
 };
 use crate::engine::qwen4::direct::device::Lease;
 use g2cf_exec::packets::dag::EdmaTransfer;
@@ -18,28 +18,38 @@ use std::sync::OnceLock;
 mod half;
 const N: u64 = 4;
 const HEADS: u64 = 4;
-const GRID: PageGrid = PageGrid {
-    page_keys: KV_CHUNK,
-    pages_per_group: N,
-    max_context: LONG,
-};
-const ROWS: u64 = GRID.group_keys();
-const GROUPS: u64 = GRID.groups();
+/// Rows of one group of paged attention: `N` pages of 4,096 keys.
+pub(in super::super) const GROUP_ROWS: u64 = KV_CHUNK * N;
+const ROWS: u64 = GROUP_ROWS;
 const BANK: u64 = ROWS * 2048;
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
+/// The page grid of K/V caches of `kv_rows` rows, whole groups of the served context.
+const fn grid(kv_rows: u64) -> PageGrid {
+    PageGrid {
+        page_keys: KV_CHUNK,
+        pages_per_group: N,
+        max_context: kv_rows,
+    }
+}
+/// The groups of a long layout.
+fn groups_of(l: &Layout) -> u64 {
+    l.kv_rows() / ROWS
+}
 // Per group: Q, O, scores, probabilities, partial values, max/sum.
 // Per active group retain only partial values and statistics.
-const fn required(t: u64) -> u64 {
+// TODO(rusty-bends-overhaul): the workspace of `groups` groups holds every group's cursor line and
+// fold slot once, and the 262,144-position layout keeps its 16-group extent.
+const fn required(t: u64, groups: u64) -> u64 {
     let out = 256 * 6 * t * HEADS * 4;
     let score = KV_CHUNK * 6 * t * HEADS * N * 4;
-    (GROUPS + 1) * LINE
+    (groups + 1) * LINE
         + BANK * 2
         + out
         + out / 2
         + score
         + score / 2
-        + (GROUPS + 1) * N * (out + out / 2)
+        + (groups + 1) * N * (out + out / 2)
 }
 /// One FP8 probability unit of the 512-row prompt tile: six query heads of
 /// 512 rows by one 4096-key page.
@@ -68,9 +78,11 @@ pub(in super::super) fn sram_scores() -> bool {
 }
 /// Command pages the score halves add to the long attention programs.
 pub(in super::super) const SPLIT_PAGES: usize = 512;
-/// Retained FP8 copy of one attention layer's V cache (V / 2, in the
-/// PV row order) for the 512-row pipeline.
-const VALUES8: u64 = (LONG / KV_CHUNK) * HEADS * KV_CHUNK * 256;
+/// Retained FP8 copy of one attention layer's V cache of `kv_rows` rows (V / 2, in the PV row
+/// order) for the 512-row pipeline.
+const fn values8_layer(kv_rows: u64) -> u64 {
+    kv_rows * HEADS * 256
+}
 /// Keep an FP8 copy of every attention layer's V cache for 512-row prompt
 /// tiles (GAUDIUM_DIRECT_FP8_VALUES=0 opts out). Each tile converts only
 /// the pages it changed, instead of every program converting its pages.
@@ -92,7 +104,7 @@ pub(in super::super) fn qk_ahead() -> bool {
 /// HBM for the retained FP8 values of a layout (zero without 512-row tiles).
 pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
     if l.long() && l.prompt_rows > 256 && fp8_values() {
-        16 * VALUES8
+        16 * values8_layer(l.kv_rows())
     } else {
         0
     }
@@ -100,7 +112,7 @@ pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
 /// The page that holds a 512-row tile starting at `pos`.
 #[allow(dead_code)]
 pub(in super::super) fn page_of(pos: u32) -> u32 {
-    GRID.page_of(pos)
+    pos / KV_CHUNK as u32
 }
 /// Each 512-row tile converts only its own rows of the retained FP8 values,
 /// and a page's other rows once, when the first tile reaches the page,
@@ -202,7 +214,7 @@ pub(in super::super) fn query(l: &Layout, slab: Span) -> Result<Span> {
         .fields
         .get("#attention")
         .ok_or("no long attention scratch")?;
-    Ok(Scratch::new(slab.subspan(field.offset, field.bytes)?, 512, None)?.query)
+    Ok(Scratch::new(slab.subspan(field.offset, field.bytes)?, 512, None, groups_of(l))?.query)
 }
 /// The calls one paired 512-row tile adds around an attention layer's
 /// pages, each with its list estimate in tenths of a microsecond.
@@ -239,7 +251,8 @@ pub(in super::super) fn glue(
         .fields
         .get("#attention")
         .ok_or("no long attention scratch")?;
-    let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram)?;
+    let groups = groups_of(l);
+    let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram, groups)?;
     // The later tile folds from its own cursor into its own output, and
     // both tiles share every key and value page.
     let first = Views { odd: false, local: None, ..v };
@@ -268,8 +281,8 @@ pub(in super::super) fn glue(
         let mut staged = None;
         if let Some(all) = values8 {
             let v8 = part(all, 16, (layer as u64 - 3) / 4)?;
-            let value = v.part(&name("vcache"), BANK * GROUPS)?;
-            if value != first.part(&name("vcache"), BANK * GROUPS)? {
+            let value = v.part(&name("vcache"), BANK * groups)?;
+            if value != first.part(&name("vcache"), BANK * groups)? {
                 return Err("paired tiles need one value cache".into());
             }
             // Each tile converts the range in its own slot.
@@ -289,8 +302,8 @@ pub(in super::super) fn glue(
         let diagonal = diagonal_pages() && compact(sram, values8);
         if diagonal {
             let v8 = staged.ok_or("diagonal pages need the retained FP8 values")?;
-            let key = v.part(&name("kcache"), BANK * GROUPS)?;
-            if key != first.part(&name("kcache"), BANK * GROUPS)? {
+            let key = v.part(&name("kcache"), BANK * groups)?;
+            if key != first.part(&name("kcache"), BANK * groups)? {
                 return Err("paired tiles need one key cache".into());
             }
             let (keys, values, line) = x.staged()?;
@@ -325,11 +338,12 @@ pub(in super::super) fn glue(
     }
     Ok(out)
 }
-/// Workspace of a long layout whose widest prompt tile has `rows` rows.
+/// Workspace of a long layout whose widest prompt tile has `rows` rows, with K/V caches of
+/// `kv_rows` rows.
 // TODO(rusty-bends-overhaul): only a layout with a 512-row prompt tile
 // reserves its workspace. Every narrower layout keeps the 256-row extent.
-pub(in super::super) const fn bytes(rows: u32) -> u64 {
-    required(if rows > 256 { 512 } else { 256 })
+pub(in super::super) const fn bytes(rows: u32, kv_rows: u64) -> u64 {
+    required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS)
 }
 
 // FP8 prompt widths whose last group runs only the pages it reaches. A page
@@ -378,6 +392,8 @@ pub(super) fn check_boundaries(parts: &[Section]) -> Result<()> {
 }
 
 struct Scratch {
+    // Groups of the K/V caches this workspace serves.
+    groups: u64,
     cursors: Span,
     cursor: Span,
     k: Span,
@@ -407,11 +423,13 @@ struct Scratch {
 impl Scratch {
     // TODO(rusty-bends-overhaul): all concurrently used spans are disjoint.
     // Different widths share one slab only across synchronous drains.
-    fn new(area: Span, t: u32, sram: Option<Span>) -> Result<Self> {
+    fn new(area: Span, t: u32, sram: Option<Span>, groups: u64) -> Result<Self> {
+        let kv_rows = groups * ROWS;
         if !WIDTHS.contains(&t)
+            || groups == 0
             || sram.is_some_and(|x| x.bytes() != PROB_SRAM || !x.address().is_multiple_of(LINE))
-            || ![bytes(256), bytes(512)].contains(&area.bytes())
-            || required(t.into()) > area.bytes()
+            || ![bytes(256, kv_rows), bytes(512, kv_rows)].contains(&area.bytes())
+            || required(t.into(), groups) > area.bytes()
             || !area.address().is_multiple_of(LINE)
         {
             return Err("bad Direct paged workspace".into());
@@ -425,7 +443,8 @@ impl Scratch {
         let out = 256 * 6 * u64::from(t) * HEADS * 4;
         let score = KV_CHUNK * 6 * u64::from(t) * HEADS * N * 4;
         let view = Self {
-            cursors: take(GROUPS * LINE)?,
+            groups,
+            cursors: take(groups * LINE)?,
             cursor: take(LINE)?,
             k: take(BANK)?,
             v: take(BANK)?,
@@ -435,8 +454,8 @@ impl Scratch {
             prob: take(score / 2)?,
             partial: take(N * out)?,
             stats: take(N * out / 2)?,
-            values: take(GROUPS * N * out)?,
-            sums: take(GROUPS * N * out / 2)?,
+            values: take(groups * N * out)?,
+            sums: take(groups * N * out / 2)?,
             sram: sram.filter(|_| shrinks(t)),
             values8: None,
             next_k: None,
@@ -444,7 +463,7 @@ impl Scratch {
             split: false,
             compact: false,
         };
-        if end != required(t.into()) {
+        if end != required(t.into(), groups) {
             return Err("bad attention high water".into());
         }
         Ok(view)
@@ -578,7 +597,7 @@ impl Scratch {
 
     // Fold the first `chunks` pages, in chronological order.
     fn reduce(&self, t: u32, chunks: u64, lib: &mut Library, dir: &Path) -> Result<Job> {
-        if chunks == 0 || chunks > GROUPS * N {
+        if chunks == 0 || chunks > self.groups * N {
             return Err("invalid attention fold".into());
         }
         // Prompt tiles fold two rows at a time (bit-identical build).
@@ -704,6 +723,8 @@ impl Job {
 pub(in super::super) struct Bank<T> {
     jobs: BTreeMap<Key, T>,
     offset: u64,
+    // The page grid of the K/V caches the programs read.
+    grid: PageGrid,
 }
 pub(in super::super) struct Plan(Bank<Job>);
 
@@ -745,17 +766,18 @@ impl Plan {
         let area = slab.subspan(field.offset, field.bytes)?;
         if !l.long()
             || field.offset < l.state_end
-            || field.bytes != bytes(l.prompt_rows)
+            || field.bytes != bytes(l.prompt_rows, l.kv_rows())
             || (l.prompt_rows > 256 && !fp8)
         {
             return Err("invalid long context slab".into());
         }
+        let groups = groups_of(l);
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
             if t > l.prompt_rows.max(256) {
                 continue;
             }
-            let mut x = Scratch::new(area, t, sram)?;
+            let mut x = Scratch::new(area, t, sram, groups)?;
             let half = fp8 && t >= 64;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
@@ -771,19 +793,19 @@ impl Plan {
                     },
                 );
             }
-            for g in 0..GROUPS {
+            for g in 0..groups {
                 if !resident {
                     jobs.insert(
                         Key::Append(t, g),
                         Job::copy(&[
-                            (x.partial, part(x.values, GROUPS, g)?),
-                            (x.stats, part(x.sums, GROUPS, g)?),
+                            (x.partial, part(x.values, groups, g)?),
+                            (x.stats, part(x.sums, groups, g)?),
                         ])?,
                     );
                 }
             }
             let partial = half && resident && shrinks(t);
-            for chunks in 1..=GROUPS * N {
+            for chunks in 1..=groups * N {
                 if partial || chunks % N == 0 {
                     jobs.insert(Key::Reduce(t, chunks), x.reduce(t, chunks, lib, dir)?);
                 }
@@ -793,7 +815,7 @@ impl Plan {
             // last group is only ever a diagonal page.
             if x.compact && diagonal_pages() && crate::engine::qwen3::direct::layout::pair512() {
                 let area = x.sram.ok_or("diagonal pages need the SRAM slots")?;
-                let last = |all: Span| part(part(all, GROUPS, GROUPS - 1)?, N, N - 1);
+                let last = |all: Span| part(part(all, groups, groups - 1)?, N, N - 1);
                 let (partial, stats) = (last(x.values)?, last(x.sums)?);
                 let prob = x.prob.subspan(0, x.prob.bytes() / 2)?;
                 for n in 0..u64::from(DIAGONAL_LIMIT) / 512 {
@@ -822,7 +844,7 @@ impl Plan {
                     None => None,
                 };
                 let convert = |lib: &mut Library| -> Result<Option<Call>> {
-                    v8.map(|v8| convert(lib, dir, span("vcache", BANK * GROUPS)?, x.cursor, 0, v8))
+                    v8.map(|v8| convert(lib, dir, span("vcache", BANK * groups)?, x.cursor, 0, v8))
                         .transpose()
                 };
                 let q = if scale {
@@ -859,22 +881,22 @@ impl Plan {
                     jobs.insert(Key::LateAnswer(layer), Job::copy(&[(x.answer, ao)])?);
                 }
                 if resident {
-                    let key = span("kcache", BANK * GROUPS)?;
-                    let value = span("vcache", BANK * GROUPS)?;
+                    let key = span("kcache", BANK * groups)?;
+                    let value = span("vcache", BANK * groups)?;
                     let ahead = half && shrinks(t) && qk_ahead();
-                    for g in 0..GROUPS {
+                    for g in 0..groups {
                         // TODO(rusty-bends-overhaul): each in-place job reads
                         // the current layer, group and relative cursor only.
                         // Its writes occupy one disjoint slot of the fold.
                         let group = Scratch {
-                            cursor: part(x.cursors, GROUPS, g)?,
-                            k: part(key, GROUPS, g)?,
-                            v: part(value, GROUPS, g)?,
-                            partial: part(x.values, GROUPS, g)?,
-                            stats: part(x.sums, GROUPS, g)?,
-                            values8: v8.map(|v| part(v, GROUPS, g)).transpose()?,
-                            next_k: (ahead && g + 1 < GROUPS)
-                                .then(|| part(key, GROUPS, g + 1))
+                            cursor: part(x.cursors, groups, g)?,
+                            k: part(key, groups, g)?,
+                            v: part(value, groups, g)?,
+                            partial: part(x.values, groups, g)?,
+                            stats: part(x.sums, groups, g)?,
+                            values8: v8.map(|v| part(v, groups, g)).transpose()?,
+                            next_k: (ahead && g + 1 < groups)
+                                .then(|| part(key, groups, g + 1))
                                 .transpose()?,
                             ahead: ahead && g > 0,
                             split: sram_scores(),
@@ -899,15 +921,15 @@ impl Plan {
                     }
                 } else if t == 64 {
                     // Cursors and KV slots have a width-independent base.
-                    let key = span("kcache", BANK * GROUPS)?;
-                    let value = span("vcache", BANK * GROUPS)?;
-                    for g in 0..GROUPS {
+                    let key = span("kcache", BANK * groups)?;
+                    let value = span("vcache", BANK * groups)?;
+                    for g in 0..groups {
                         jobs.insert(
                             Key::Load(layer, g),
                             Job::copy(&[
-                                (part(key, GROUPS, g)?, x.k),
-                                (part(value, GROUPS, g)?, x.v),
-                                (part(x.cursors, GROUPS, g)?, x.cursor),
+                                (part(key, groups, g)?, x.k),
+                                (part(value, groups, g)?, x.v),
+                                (part(x.cursors, groups, g)?, x.cursor),
                             ])?,
                         );
                     }
@@ -917,6 +939,7 @@ impl Plan {
         Ok(Self(Bank {
             jobs,
             offset: field.offset,
+            grid: grid(l.kv_rows()),
         }))
     }
 
@@ -938,6 +961,7 @@ impl Plan {
         Ok(Bank {
             jobs,
             offset: self.0.offset,
+            grid: self.0.grid,
         })
     }
 }
@@ -945,19 +969,19 @@ impl Plan {
 // TODO(rusty-bends-overhaul): the last group may include future pages.
 // Its signed relative cursor masks them, including a boundary inside a
 // verify step. No program can read a group beyond the last cache page.
-fn count(pos: u32, t: u32) -> Result<u64> {
+fn count(grid: PageGrid, pos: u32, t: u32) -> Result<u64> {
     if !WIDTHS.contains(&t) {
         return Err("invalid paged attention cursor".into());
     }
-    GRID.active_groups(pos, t)
+    grid.active_groups(pos, t)
 }
 
 // Pages that hold at least one key visible to some row of the tile.
-fn reach(pos: u32, t: u32) -> Result<u64> {
+fn reach(grid: PageGrid, pos: u32, t: u32) -> Result<u64> {
     if !WIDTHS.contains(&t) {
         return Err("invalid paged attention cursor".into());
     }
-    GRID.reach(pos, t)
+    grid.reach(pos, t)
 }
 
 impl Bank<Compiled> {
@@ -973,28 +997,30 @@ impl Bank<Compiled> {
         t: u32,
         values8: &[(u32, u32)],
     ) -> Result<()> {
-        let groups = count(pos, t)?;
-        let mut data = [0u8; (GROUPS * LINE + 16) as usize];
-        GRID.write_group_cursors(pos, groups, LINE as usize, &mut data);
+        let grid = self.grid;
+        let all = grid.groups();
+        let groups = count(grid, pos, t)?;
+        let mut data = vec![0u8; (all * LINE + 16) as usize];
+        grid.write_group_cursors(pos, groups, LINE as usize, &mut data);
         if values8.len() > 2 {
             return Err("too many FP8 value ranges".into());
         }
         for (i, &(first, last)) in values8.iter().enumerate() {
             let valid = if value_rows() {
-                first < last && u64::from(last) <= LONG
+                first < last && u64::from(last) <= grid.max_context
             } else {
-                first <= last && u64::from(last) < LONG / KV_CHUNK
+                first <= last && u64::from(last) < grid.max_context / KV_CHUNK
             };
             if !valid {
                 return Err("invalid FP8 value range".into());
             }
-            let j = (GROUPS * LINE) as usize + 8 * i;
+            let j = (all * LINE) as usize + 8 * i;
             data[j..j + 4].copy_from_slice(&first.to_le_bytes());
             data[j + 4..j + 8].copy_from_slice(&last.to_le_bytes());
         }
         let n = match values8.len() {
             0 => (groups * LINE) as usize,
-            k => (GROUPS * LINE) as usize + 8 * k,
+            k => (all * LINE) as usize + 8 * k,
         };
         s.upload_range(slab, self.offset, &data[..n])?;
         Ok(())
@@ -1014,10 +1040,10 @@ impl Bank<Compiled> {
         if (late || glue) && t != 512 {
             return Err("late attention needs a 512-row tile".into());
         }
-        let groups = count(pos, t)?;
+        let groups = count(self.grid, pos, t)?;
         // The last group's pages before the first one no row reaches. Keep
         // all four, masked, if that width has no shorter program.
-        let reached = reach(pos, t)? - (groups - 1) * N;
+        let reached = reach(self.grid, pos, t)? - (groups - 1) * N;
         let last = if self
             .jobs
             .contains_key(&Key::Resident(layer, t, groups - 1, reached))
@@ -1086,6 +1112,16 @@ impl Bank<Compiled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The 262,144-position grid: 16 groups.
+    const LONG: u64 = crate::engine::qwen3::direct::LONG;
+    const GROUPS: u64 = LONG / ROWS;
+    const GRID: PageGrid = grid(LONG);
+    fn count(pos: u32, t: u32) -> Result<u64> {
+        super::count(GRID, pos, t)
+    }
+    fn reach(pos: u32, t: u32) -> Result<u64> {
+        super::reach(GRID, pos, t)
+    }
     #[test]
     fn covers_every_page_boundary_without_overlap() -> Result<()> {
         for t in WIDTHS {
@@ -1098,11 +1134,38 @@ mod tests {
                     assert_eq!(count(end - t + 1, t)?, group + 1);
                 }
             }
-            assert!(required(t.into()) <= bytes(512));
-            assert_eq!(required(t.into()) <= bytes(256), t <= 256);
+            assert!(required(t.into(), GROUPS) <= bytes(512, LONG));
+            assert_eq!(required(t.into(), GROUPS) <= bytes(256, LONG), t <= 256);
         }
         assert!(count(0, 2).is_err());
         assert!(count(u32::MAX, 1).is_err());
+        // a smaller grid ends at its own last group, and its workspace shrinks with it
+        let small = grid(2 * ROWS);
+        assert_eq!(super::count(small, (2 * ROWS - 1) as u32, 1)?, 2);
+        assert!(super::count(small, (2 * ROWS) as u32, 1).is_err());
+        assert!(bytes(512, 2 * ROWS) < bytes(512, LONG));
+        assert_eq!(bytes(512, LONG) - bytes(512, 2 * ROWS), required(512, 16) - required(512, 2));
+        Ok(())
+    }
+
+    // A workspace of fewer groups holds one cursor line and one fold slot per group, ends exactly
+    // at its size, and refuses an area of another grid.
+    #[test]
+    fn a_smaller_grid_has_a_workspace_of_its_own_groups() -> Result<()> {
+        use g2cf_exec::arena::Arena;
+        for groups in [1, 2, 8, 16] {
+            let rows = groups * ROWS;
+            let area = Arena::hbm(0x1001_6000_8000_0000, bytes(512, rows))?.backing();
+            for t in WIDTHS {
+                let x = Scratch::new(area, t, None, groups)?;
+                assert_eq!(x.cursors.bytes(), groups * LINE);
+                assert_eq!(x.cursor.address(), x.cursors.address() + groups * LINE, "the line after the cursors");
+                assert_eq!(x.values.bytes(), groups * x.partial.bytes(), "one fold slot per group");
+                assert_eq!(x.sums.bytes(), groups * x.stats.bytes());
+                assert!(Scratch::new(area, t, None, groups + 1).is_err());
+            }
+            assert!(Scratch::new(area, 1, None, 0).is_err());
+        }
         Ok(())
     }
 

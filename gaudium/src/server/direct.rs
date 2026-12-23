@@ -438,7 +438,7 @@ pub fn run_dspine_server(
         cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
             key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
         }){
-        return Err("--serve --q3-direct requires an external lease, context 4096 or 262144 and one lane".into())
+        return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
     }
     cfg.audio_max_tokens=0;
     cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
