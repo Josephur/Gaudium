@@ -49,13 +49,13 @@ const HIDDEN: u64 = 5120 * 2;
 /// Rows of one full pair of 256-row tiles.
 pub(super) const INTERVAL: usize = 2 * stagger::ROWS;
 
-/// Rows between two kept positions: a full pair of 256-row tiles, or, at 262,144 positions with
-/// FP8 weights, where a prompt part is two 512-row tiles run one layer apart (`tall_pairs`), a
-/// pair of those: every kept position is then the end of a part, and so is a resume position.
+/// Rows between two kept positions: a full pair of 256-row tiles, or two 512-row tiles, whether
+/// they run one layer apart (`tall_pairs`) or one after the other: every kept position is then
+/// the end of a part that wrote the odd bank, and so is a resume position.
 // TODO(rusty-bends-overhaul): every multiple of this below the last full pair of a prompt is
 // the end of a prompt part, in the odd bank, for a pass that starts at another multiple.
-pub(super) fn kept_rows(long: bool, fp8: bool) -> usize {
-    if super::runtime::tall_pairs(long, fp8) {
+pub(super) fn kept_rows(tall: bool) -> usize {
+    if tall {
         2 * INTERVAL
     } else {
         INTERVAL
@@ -229,11 +229,16 @@ fn plan_slab(l: &Layout) -> Result<Span> {
     Ok(Arena::hbm(PLAN_BASE, l.bytes)?.backing())
 }
 
+/// The HBM a load may plan (`direct_hbm::limit`), where the card can be read.
+pub(super) fn usable() -> Option<u64> {
+    crate::engine::direct_hbm::limit().ok()
+}
+
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or
 /// what was asked beside `base` bytes of the rest of the plan in the card's HBM. It refuses the
 /// load, with the numbers, when not even one slot fits, and parks nothing, with a log line,
 /// where it does not apply.
-pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, fp8: bool, base: u64) -> Result<Option<ParkPlan>> {
+pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64) -> Result<Option<ParkPlan>> {
     let ask = cfg.park.as_ref();
     if cfg.park_told.is_none() && ask.is_none() {
         return Ok(None);
@@ -248,9 +253,9 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, fp8: bool,
     };
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0),
+        None => usable(),
     };
-    park_from(cfg.park_told, ask, &rows, kept_rows(l.long(), fp8) as u64, state_bytes(l)?, slots(l.long()), base, usable)
+    park_from(cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())
 }
 
@@ -344,9 +349,9 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn new(long: bool, fp8: bool) -> Self {
+    pub(super) fn new(long: bool, tall: bool, fp8: bool) -> Self {
         let limit = if long { LONG } else { KV_CHUNK } as usize;
-        Self { long, limit, fp8, tile: kept_rows(long, fp8), end: None, held_full: true, restored: None, run: None }
+        Self { long, limit, fp8, tile: kept_rows(tall), end: None, held_full: true, restored: None, run: None }
     }
 
     /// The same, serving a context of `limit` positions.
@@ -612,7 +617,7 @@ impl Reuse {
         let odd = live(l, slab, true)?;
         let compact = Compact { live: &odd, within: slab };
         let n = slots(l.long());
-        let table = PrefixCache::new(kept_rows(l.long(), fp8) as u64, n, sb, true, 0);
+        let table = PrefixCache::new(kept_rows(l.tall()) as u64, n, sb, true, 0);
         let mut kept = Snapshots::prepare_in(s, table, &compact, area.subspan(0, n * sb)?, &g)?;
         let place = area.subspan(n * sb, sb + HIDDEN)?;
         let mut end: [[Vec<PreparedDag>; 2]; 2] = Default::default();
@@ -625,7 +630,7 @@ impl Reuse {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8).serving(l.context()), counts: Counts::default() }))
+        Ok(Some(Self { kept, end, book: Book::new(l.long(), l.tall(), fp8).serving(l.context()), counts: Counts::default() }))
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -901,7 +906,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, kv8: false, prefix: true, images, encoder: None, park: 0 };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0 };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");
@@ -912,8 +917,8 @@ mod tests {
     // ---- the end rule (unchanged from the per-family copy) ----
 
     fn book_with(long: bool, ids: Vec<u32>, odd: bool, full: bool) -> (Book, PrefixCache) {
-        let mut b = Book::new(long, true);
-        let mut table = PrefixCache::new(kept_rows(long, true) as u64, slots(long), 1, true, 0);
+        let mut b = Book::new(long, long, true);
+        let mut table = PrefixCache::new(kept_rows(long) as u64, slots(long), 1, true, 0);
         if long {
             // the card holds the end's rows
             let p: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
@@ -1012,15 +1017,15 @@ mod tests {
 
     /// The prompt parts of an `n`-row prompt from `pos`: `(from, to, pair)`. A long FP8 load
     /// runs two 512-row tiles as one part (`tall_pairs`): its parts end on every other
-    /// boundary, and a lone 512-row tile left over writes the even bank.
+    /// boundary, and a lone 512-row tile left over writes the even bank. A long BF16 load runs
+    /// every 512-row tile alone, into each bank in turn.
     fn tiles(n: usize, mut pos: usize, fp8: bool, long: bool) -> Vec<(usize, usize, bool)> {
         let (full, bp) = (n / INTERVAL * INTERVAL, super::super::runtime::batched_prefix(n, fp8));
-        let tall = long && fp8 && super::super::runtime::tall_pairs(long, fp8);
         let mut out = Vec::new();
         while pos < n {
-            if tall && pos < full {
+            if long && pos < full {
                 assert!(pos.is_multiple_of(INTERVAL), "a resume inside a full pair at {pos} of {n}");
-                let pair = full - pos >= 2 * INTERVAL;
+                let pair = fp8 && full - pos >= 2 * INTERVAL;
                 let to = pos + if pair { 2 * INTERVAL } else { INTERVAL };
                 out.push((pos, to, pair));
                 pos = to;
@@ -1197,9 +1202,9 @@ mod tests {
                 let l = layouts().into_iter().find(|x| x.1 == LONG && !x.2).unwrap().3;
                 let rows = rows(&l, plan_slab(&l).unwrap()).unwrap().unwrap();
                 let one = crate::prefix_park::Config { bytes: u64::MAX, rows: park_rows, copy: Default::default() };
-                let p = direct_prefix::park_plan(&one, &rows, kept_rows(true, fp8) as u64, 4096, slots(true), 0, None).unwrap();
+                let p = direct_prefix::park_plan(&one, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();
                 let ask = crate::prefix_park::Config { bytes: park_slots * p.slot_bytes, ..one };
-                let plan = direct_prefix::park_plan(&ask, &rows, kept_rows(true, fp8) as u64, 4096, slots(true), 0, None).unwrap();
+                let plan = direct_prefix::park_plan(&ask, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();
                 assert_eq!(plan.slots, park_slots);
                 crate::engine::qwen3::park_tier::ParkTier::new(1 << 40, plan, true, 0, false)
             });
@@ -1208,7 +1213,7 @@ mod tests {
                 fp8,
                 card: Card {
                     long,
-                    tile: kept_rows(long, fp8),
+                    tile: kept_rows(long),
                     rows: vec![0; if long { LONG } else { KV_CHUNK } as usize],
                     bank: [0; 2],
                     ring: 0,
@@ -1221,8 +1226,8 @@ mod tests {
                     noise: 0x2545_f491_4f6c_dd1d,
                     unparks: 0,
                 },
-                book: Book::new(long, fp8),
-                table: PrefixCache::new(kept_rows(long, fp8) as u64, slots(long), 1, true, 0),
+                book: Book::new(long, long, fp8),
+                table: PrefixCache::new(kept_rows(long) as u64, slots(long), 1, true, 0),
                 tier,
                 from: [0; 3],
             }
@@ -1463,7 +1468,7 @@ mod tests {
     fn a_long_conversation_survives_a_side_request() {
         for fp8 in [false, true] {
             let mut e = Engine::new(true, fp8, 1, 7 * PARK_CHUNK);
-            let tile = kept_rows(true, fp8);
+            let tile = kept_rows(true);
             let mut rng = Rng(9);
             let talk = rng.tokens(100_000);
             let ask = |prompt: Vec<u32>| Ask { prompt, wanted: true, spine: true, cancel: None, gen: 200 };
@@ -1493,7 +1498,7 @@ mod tests {
     fn a_next_turn_that_rewrites_rows_below_the_last_kept_position_resumes_from_one_before() {
         for fp8 in [false, true] {
             let mut e = Engine::new(true, fp8, 0, 0);
-            let tile = kept_rows(true, fp8);
+            let tile = kept_rows(true);
             let mut rng = Rng(21);
             let ask = |prompt: Vec<u32>| Ask { prompt, wanted: true, spine: true, cancel: None, gen: 100 };
             // a prompt 20 rows past a boundary: that boundary is its last kept position
@@ -1521,7 +1526,7 @@ mod tests {
     #[test]
     fn a_missed_position_drops_only_itself() {
         let tile = INTERVAL;
-        let mut b = Book::new(true, false);
+        let mut b = Book::new(true, false, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
         let p: Vec<u32> = (0..20 * tile as u32 + 100).map(|t| t % 900 + 1).collect();
         b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
@@ -1546,7 +1551,7 @@ mod tests {
         let held: Vec<u64> = table.held_slots().iter().map(|&(t, _)| t).collect();
         assert!(held.contains(&17) && held.contains(&20) && !held.contains(&19), "{held:?}");
         // one pair, then parts of two pairs: the last one ends past 20, which alone is dropped
-        let mut b = Book::new(true, false);
+        let mut b = Book::new(true, false, false);
         let mut table = PrefixCache::new(tile as u64, slots(true), 1, true, 0);
         b.begin(&mut table, &p, true, true, false, Positions::Native).unwrap();
         let wide: Vec<usize> = (0..10).map(|k| (2 * k + 1) * tile).chain([p.len()]).collect();
@@ -1565,12 +1570,12 @@ mod tests {
     #[test]
     fn rows_of_one_form_of_positions_never_resume_the_other() {
         for long in [false, true] {
-            let tile = kept_rows(long, false);
+            let tile = kept_rows(long);
             let n = if long { 3 * tile + 100 } else { tile + 100 };
             let p: Vec<u32> = (0..n as u32).map(|t| t % 900 + 1).collect();
             // one whole pass of `p` with positions of `form`, keeping its positions and its end
             let saved_by = |form: Positions| {
-                let mut b = Book::new(long, false);
+                let mut b = Book::new(long, long, false);
                 let mut table = PrefixCache::new(tile as u64, slots(long), 1, true, 0);
                 b.begin(&mut table, &p, true, true, false, form).unwrap();
                 let mut to = 0;
@@ -1606,7 +1611,7 @@ mod tests {
     fn a_long_end_goes_when_its_rows_are_rewritten() {
         for fp8 in [false, true] {
             let mut e = Engine::new(true, fp8, 0, 0);
-            let tile = kept_rows(true, fp8);
+            let tile = kept_rows(true);
             let mut rng = Rng(11);
             let p = rng.tokens(3000);
             let ask = |prompt: Vec<u32>| Ask { prompt, wanted: true, spine: true, cancel: None, gen: 50 };
@@ -1631,7 +1636,7 @@ mod tests {
     fn parking_copies_the_deepest_kept_position_a_slot_holds() {
         for fp8 in [false, true] {
             let mut e = Engine::new(true, fp8, 1, PARK_CHUNK);
-            let tile = kept_rows(true, fp8);
+            let tile = kept_rows(true);
             let mut rng = Rng(5);
             let ask = |prompt: Vec<u32>| Ask { prompt, wanted: true, spine: true, cancel: None, gen: 20 };
             let p = rng.tokens(PARK_CHUNK as usize + 1100);
