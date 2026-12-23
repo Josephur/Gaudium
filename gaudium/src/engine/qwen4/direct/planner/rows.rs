@@ -82,6 +82,22 @@ impl Layout {
         self.pairs.len()
     }
 
+    /// `(offset, bytes)` of every cache whose rows are only appended: K, V and the indexer's key
+    /// rows and block entries of each attention layer. Each is one piece per 4,096-row chunk of
+    /// the context, in order.
+    // TODO(rusty-bends-overhaul): the caches are the regions between the weights and the state
+    // pairs, all of them.
+    pub(in super::super) fn row_caches(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<_> = self
+            .fixed
+            .values()
+            .filter(|r| r.offset >= self.weights && r.offset < self.weights + self.kv)
+            .map(|r| (r.offset, r.bytes))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     // TODO(rusty-bends-overhaul): Every region is nonempty, cache-line aligned and disjoint from all earlier ones.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {

@@ -14,7 +14,7 @@
 //!
 //! The block verifiers (Qwen4 DFlash2 and DFusion) read their prompt in blocks and keep a position
 //! only at the end of a full text block ([`block_captures`]), so every row and indexer block below
-//! it is what a cold read writes; they keep positions on the card and park nothing.
+//! it is what a cold read writes; they park nothing.
 //!
 //! - **On disk** ([`Disk`], `--prompt-store`): the live state of a kept position and the rows below
 //!   it go to a file, and a later process copies them back and holds them like a prompt it read.
@@ -30,8 +30,8 @@ use g2cf_exec::{
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::Element,
 };
-use crate::prompt_store::{Card, Fault, SaveAt, Store};
-use std::time::Instant;
+use crate::prompt_store::{kernels_id, switches, Card, Fault, SaveAt, Store, FLAG_DIR};
+use std::{path::Path, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Asked before every use of the card.
@@ -828,17 +828,22 @@ pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligibl
 pub(super) struct Disk {
     /// One for each form of positions.
     stores: Vec<Store>,
-    slab: ResidentBuffer,
+    /// The allocations the state lies in.
+    areas: Vec<ResidentBuffer>,
     live: Vec<Span>,
     rows: Rows,
     /// Where this request saves: its form of positions, the rows, and the token ids of the file.
     due: Option<(usize, u64, Vec<i32>)>,
 }
 
-/// The state on its way to or from a file: the next bytes of `spans`, in order.
+/// The state on its way to or from a file: the engine's own `host` bytes, then the next bytes of
+/// `spans`, in order.
 struct Walk<'a, 'g> {
     session: &'a mut DagSession,
-    slab: ResidentBuffer,
+    areas: &'a [ResidentBuffer],
+    host: &'a mut [u8],
+    /// The bytes of `host` that have moved.
+    done: usize,
     spans: std::collections::VecDeque<Span>,
     guard: Guard<'g>,
 }
@@ -859,19 +864,30 @@ fn take(spans: &mut std::collections::VecDeque<Span>, mut bytes: u64) -> std::re
     Ok(out)
 }
 
-impl Walk<'_, '_> {
-    fn offset(&self, s: Span) -> std::result::Result<u64, String> {
-        s.address().checked_sub(self.slab.span().address()).ok_or_else(|| "saved state outside its allocation".into())
-    }
+/// The one of `areas` that holds `s`, and where in it.
+// TODO(rusty-bends-overhaul): a part of the state is only moved inside the allocation that holds
+// all of it.
+fn area(areas: &[ResidentBuffer], s: Span) -> std::result::Result<(ResidentBuffer, u64), String> {
+    let a = areas.iter().find(|a| a.span().contains(s)).ok_or("saved state outside its allocations")?;
+    Ok((*a, s.address() - a.span().address()))
+}
+
+/// The part of the next `bytes` that lies in `host`, of which `done` bytes have moved.
+// TODO(rusty-bends-overhaul): successive calls cover every byte of `host` once, in order.
+fn own<'a>(host: &'a mut [u8], done: &mut usize, bytes: usize) -> &'a mut [u8] {
+    let at = *done;
+    *done += bytes.min(host.len() - at);
+    &mut host[at..*done]
 }
 
 impl Card for Walk<'_, '_> {
     fn read(&mut self, bytes: usize) -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(bytes);
-        for s in take(&mut self.spans, bytes as u64)? {
+        out.extend_from_slice(own(self.host, &mut self.done, bytes));
+        for s in take(&mut self.spans, (bytes - out.len()) as u64)? {
             (self.guard)()?;
-            let at = self.offset(s)?;
-            let part = self.session.download_range(self.slab, at, s.bytes()).map_err(|e| e.to_string())?;
+            let (area, at) = area(self.areas, s)?;
+            let part = self.session.download_range(area, at, s.bytes()).map_err(|e| e.to_string())?;
             if part.len() == bytes {
                 return Ok(part);
             }
@@ -880,12 +896,15 @@ impl Card for Walk<'_, '_> {
         Ok(out)
     }
 
-    fn write(&mut self, mut data: &[u8]) -> std::result::Result<(), String> {
+    fn write(&mut self, data: &[u8]) -> std::result::Result<(), String> {
+        let own = own(self.host, &mut self.done, data.len());
+        let (host, mut data) = data.split_at(own.len());
+        own.copy_from_slice(host);
         for s in take(&mut self.spans, data.len() as u64)? {
             (self.guard)()?;
             let (now, rest) = data.split_at(s.bytes() as usize);
-            let at = self.offset(s)?;
-            self.session.upload_range(self.slab, at, now).map_err(|e| e.to_string())?;
+            let (area, at) = area(self.areas, s)?;
+            self.session.upload_range(area, at, now).map_err(|e| e.to_string())?;
             data = rest;
         }
         Ok(())
@@ -897,16 +916,30 @@ impl Card for Walk<'_, '_> {
 // TODO(rusty-bends-overhaul): the spans hold the live state and every row below `upto`, and
 // loads of any context with the same chunks name the same bytes.
 fn saved_spans(live: &[Span], rows: &Rows, upto: u64) -> Result<Vec<Span>> {
-    let (chunk, _) = rows.chunk_bytes()?;
+    let sizes = chunk_sizes(rows)?;
     let chunks = upto.div_ceil(rows.chunk_rows);
     if chunks == 0 || chunks > rows.chunks {
         return Err(format!("{upto} rows are no part of {} chunks of {}", rows.chunks, rows.chunk_rows).into());
     }
     let mut out = live.to_vec();
-    for c in &rows.caches {
+    for (c, chunk) in rows.caches.iter().zip(sizes) {
         out.push(c.subspan(0, chunks * chunk)?);
     }
     Ok(out)
+}
+
+/// Bytes of one chunk of each cache of `rows`. Unlike parked rows, the caches of a saved prompt
+/// may differ in size.
+// TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size.
+fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
+    if rows.caches.is_empty() || rows.chunk_rows == 0 {
+        return Err("no K/V rows".into());
+    }
+    let size = |c: &Span| {
+        let n = c.bytes().checked_div(rows.chunks)?;
+        (n > 0 && n * rows.chunks == c.bytes() && n.is_multiple_of(CACHE_LINE) && c.address().is_multiple_of(CACHE_LINE)).then_some(n)
+    };
+    rows.caches.iter().map(|c| size(c).ok_or_else(|| "a K/V cache is not whole chunks".into())).collect()
 }
 
 /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows (`None`: it has none).
@@ -922,23 +955,47 @@ fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
 }
 
 impl Disk {
-    pub(super) fn new(stores: Vec<Store>, slab: ResidentBuffer, live: Vec<Span>, rows: Rows) -> Result<Self> {
-        rows.chunk_bytes()?;
-        Ok(Self { stores, slab, live, rows, due: None })
+    /// `live` and the caches of `rows` lie in `areas`.
+    pub(super) fn new(stores: Vec<Store>, areas: Vec<ResidentBuffer>, live: Vec<Span>, rows: Rows) -> Result<Self> {
+        chunk_sizes(&rows)?;
+        for &s in live.iter().chain(&rows.caches) {
+            area(&areas, s)?;
+        }
+        Ok(Self { stores, areas, live, rows, due: None })
+    }
+
+    /// The part of a store's key every engine states: the format of its state (`engine`: raise its
+    /// number when the order or meaning of the bytes changes), this version, the kernel files, the
+    /// switches that start with one of `prefixes`, and the checkpoints.
+    pub(super) fn identity(engine: &str, kernels: &Path, prefixes: &[&str], target: &Path, draft: Option<&Path>) -> Result<Vec<(&'static str, String)>> {
+        let checkpoint = |dir: &Path, target: bool| -> Result<String> {
+            let mut h = crate::synapse::recipe_cache::Sha256::new();
+            crate::dfusion::checkpoint_fingerprint(dir, &mut h, target).map_err(|e| format!("{FLAG_DIR}: {}: {e}", dir.display()))?;
+            Ok(h.finalize_hex())
+        };
+        Ok(vec![
+            ("engine", engine.into()),
+            ("gaudium", env!("CARGO_PKG_VERSION").into()),
+            ("kernels", kernels_id(kernels).map_err(|e| format!("{FLAG_DIR}: {e}"))?),
+            ("switches", switches(prefixes)),
+            ("target", checkpoint(target, true)?),
+            ("drafter", draft.map_or(Ok("none".into()), |d| checkpoint(d, false))?),
+        ])
     }
 
     /// The layout of the files, for the key of a store.
     pub(super) fn layout(live: &[Span], rows: &Rows) -> Result<String> {
         let mut h = crate::synapse::recipe_cache::Sha256::new();
-        live.iter().for_each(|s| h.update_u64(s.bytes()));
+        let chunks = chunk_sizes(rows)?;
+        live.iter().map(|s| s.bytes()).chain(chunks.iter().copied()).for_each(|n| h.update_u64(n));
         Ok(format!(
-            "{} state parts of {} bytes ({}), {} caches in chunks of {} rows and {} bytes",
+            "{} state parts of {} bytes ({}), {} caches in chunks of {} rows and {} bytes together",
             live.len(),
             slot_bytes(live),
             &h.finalize_hex()[..8],
             rows.caches.len(),
             rows.chunk_rows,
-            rows.chunk_bytes()?.0
+            chunks.iter().sum::<u64>()
         ))
     }
 
@@ -982,20 +1039,22 @@ impl Disk {
         self.due.as_ref().map(|d| d.1)
     }
 
-    /// The live state is the one after `end` rows: save it when it is due there. A file that
-    /// cannot be written is logged, and the request goes on.
-    pub(super) fn save(&mut self, session: &mut DagSession, end: u64, guard: Guard) -> Result<()> {
+    /// The live state is the one after `end` rows: save it when it is due there, behind the
+    /// engine's own `host` bytes, whole cache lines of the same number for every prompt (`None`:
+    /// no later request can go on from this state). A file that cannot be written is logged, and
+    /// the request goes on.
+    pub(super) fn save(&mut self, session: &mut DagSession, end: u64, host: Option<Vec<u8>>, guard: Guard) -> Result<()> {
         let Some((form, row, ids)) = self.due.take_if(|d| d.1 <= end) else {
             return Ok(());
         };
-        if row != end {
+        let Some(mut host) = host.filter(|_| row == end) else {
             eprintln!("[gaudium] saved prompts: not saved: the prompt went past row {row} without a state to keep there");
             return Ok(());
-        }
+        };
         let t0 = Instant::now();
         let spans = saved_spans(&self.live, &self.rows, row)?;
-        let body = slot_bytes(&spans);
-        let mut card = Walk { session, slab: self.slab, spans: spans.into(), guard };
+        let body = host.len() as u64 + slot_bytes(&spans);
+        let mut card = Walk { session, areas: &self.areas, host: &mut host, done: 0, spans: spans.into(), guard };
         match self.stores[form].write(&ids, body, &mut card) {
             Ok(path) => eprintln!("[gaudium] saved prompts: {}", moved("saved", row, body, t0, &path)),
             Err(Fault::File(why)) => eprintln!("[gaudium] saved prompts: not saved: {why}"),
@@ -1008,6 +1067,16 @@ impl Disk {
 fn moved(what: &str, rows: u64, bytes: u64, t0: Instant, path: &std::path::Path) -> String {
     let (gib, s) = (bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64());
     format!("{what} {rows} rows ({gib:.2} GiB in {s:.1} s, {:.2} GiB/s) {} {}", gib / s, if what == "saved" { "to" } else { "from" }, path.display())
+}
+
+/// A prompt back from the disk.
+pub(super) struct Restored {
+    /// What [`PrefixCache::plan_from`] takes after a restore.
+    pub plan: (u64, u64),
+    /// The kept position its state went into (`None`: the table held one there already).
+    pub slot: Option<usize>,
+    /// The engine's own bytes ([`Disk::save`]).
+    pub host: Vec<u8>,
 }
 
 impl Snapshots {
@@ -1159,9 +1228,9 @@ impl Snapshots {
     }
 
     /// Before the plan: a saved prompt this one starts like comes back from the disk when it covers
-    /// more than the `own` rows the card holds of it. Returns what [`PrefixCache::plan_from`]
-    /// takes after a restore. The live state is scratch here. After a file that turned out to be
-    /// damaged the table is empty and the prompt is read as a whole.
+    /// more than the `own` rows the card holds of it. `host`: the engine's own bytes in a file.
+    /// The live state is scratch here. After a file that turned out to be damaged the table is
+    /// empty and the prompt is read as a whole.
     // TODO(rusty-bends-overhaul): the table holds a restored position only behind the last
     // block's checksum and the copy into its slot.
     pub(super) fn restore_saved(
@@ -1172,8 +1241,9 @@ impl Snapshots {
         prompt: &[i32],
         images: &[ImageId],
         own: u64,
+        host: usize,
         guard: Guard,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<Option<Restored>> {
         let tile = self.table.tile();
         let store = disk.stores.get(form).ok_or("no store for this form of positions")?;
         let Some(file) = store.find(prompt, own, tile) else {
@@ -1184,10 +1254,11 @@ impl Snapshots {
             return Ok(None);
         };
         let t0 = Instant::now();
-        let body = slot_bytes(&spans);
+        let mut host = vec![0; host];
+        let body = host.len() as u64 + slot_bytes(&spans);
         let slot = self.table.adopt_restored(&prompt[..rows as usize], images, rows / tile, 0);
         let copied = (|| {
-            let mut card = Walk { session: &mut *session, slab: disk.slab, spans: spans.into(), guard };
+            let mut card = Walk { session: &mut *session, areas: &disk.areas, host: &mut host, done: 0, spans: spans.into(), guard };
             let path = file.read(body, &mut card)?;
             if let Some(slot) = slot {
                 self.run(session, slot, true, guard).map_err(|e| Fault::Card(e.to_string()))?;
@@ -1201,7 +1272,7 @@ impl Snapshots {
                 if other_build {
                     eprintln!("[gaudium] saved prompts: ANOTHER BUILD of this program read that prompt: this run says nothing about how this build reads prompts");
                 }
-                Ok(Some((rows + 1, rows + 1)))
+                Ok(Some(Restored { plan: (rows + 1, rows + 1), slot, host }))
             }
             Err(e) => {
                 self.table.restore_done(0);
@@ -1232,6 +1303,19 @@ impl Snapshots {
             return Ok(Plan::default());
         }
         let restored = self.unpark(session, prompt, images, wanted, true, guard)?;
+        self.begin_from(session, prompt, images, wanted, restored, guard)
+    }
+
+    /// [`Self::begin`] after what came back from a parking slot or the disk (`restored`).
+    pub(super) fn begin_from(
+        &mut self,
+        session: &mut DagSession,
+        prompt: &[i32],
+        images: &[ImageId],
+        wanted: bool,
+        restored: Option<(u64, u64)>,
+        guard: Guard,
+    ) -> Result<Plan> {
         let plan = self.table.plan_from(prompt, images, wanted, false, restored);
         if plan.resume >= prompt.len() as u64
             || (plan.resume > 0) != plan.resume_slot.is_some()
@@ -1349,6 +1433,23 @@ mod tests {
             assert!(q.is_empty() && take(&mut q, 1).is_err());
             assert!(seen.iter().copied().eq(spans.iter().flat_map(|s| s.address()..s.address() + s.bytes())));
         }
+        // the engine's own bytes come first, whatever the block size
+        for block in [128, 256, 1000] {
+            let (mut host, mut done, mut seen) = ((0..=255).collect::<Vec<u8>>(), 0, Vec::new());
+            for _ in 0..4 {
+                let part = own(&mut host, &mut done, block);
+                assert!(part.len() <= block);
+                seen.extend_from_slice(part);
+            }
+            assert!(seen.iter().copied().eq(0..=255), "{block}");
+        }
+        // caches of different sizes, as the indexer's beside K and V
+        let mixed = Rows { caches: vec![at(8192, 4096), at(16384, 1024)], ..rows.clone() };
+        assert_eq!(saved_spans(&live, &mixed, 9).unwrap()[2..], [at(8192, 2048), at(16384, 512)]);
+        assert!(mixed.chunk_bytes().is_err());
+        let bad = Rows { caches: vec![at(8192, 4096), at(16384, 4 * 192)], ..rows.clone() };
+        assert!(saved_spans(&live, &bad, 9).is_err() && Disk::layout(&live, &bad).is_err());
+        assert_ne!(Disk::layout(&live, &rows).unwrap(), Disk::layout(&live, &mixed).unwrap());
         // the same prompt saved with a longer context has the same layout
         let long = Rows { caches: vec![at(8192, 8192), at(32768, 8192)], chunks: 8, ..rows.clone() };
         assert_eq!(Disk::layout(&live, &rows).unwrap(), Disk::layout(&live, &long).unwrap());

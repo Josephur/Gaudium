@@ -956,6 +956,43 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
+    /// Keeps prompts on disk too (`--prompt-store`), keyed by all that decides the bytes behind a
+    /// prompt block but the tokens. After [`Resident::add_prompt_widths`]: the widths that found
+    /// room, and whether they commit the recurrent state, are part of the key.
+    // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for
+    // the same prompt.
+    pub(in crate::engine::qwen4::direct) fn keep_on_disk(
+        &mut self,
+        cfg: &crate::prompt_store::Config,
+        kernels: &Path,
+        target: &Path,
+        draft: Option<&Path>,
+    ) -> Result<()> {
+        use crate::{engine::direct_prefix::Disk, prompt_store::{Key, Store, FLAG_DIR}};
+        if !self.kept.enabled() {
+            eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
+            return Ok(());
+        }
+        let s = &self.session;
+        let (plan, model) = (s.pairs[0].plan, s.buf.model.span());
+        let (spans, areas) = match &self.draft {
+            Proposer::Flash(device) => (device.kept().to_vec(), device.areas().to_vec()),
+            Proposer::Seed(_) => Default::default(),
+        };
+        let live = kept::live(model, s.buf.ids.span(), &plan.layout, &spans)?;
+        let rows = kept::rows(model, &plan.layout, plan.max_ctx)?;
+        let mut key = Disk::identity("Qwen4 Direct 1", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
+        key.extend([
+            ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, s.prefill_commit && replay::prefill_commit_width(p.plan.rows))))),
+            // (another weight format has other bytes)
+            ("weights", format!("BF16, {} bytes", plan.layout.weights)),
+            ("layout", Disk::layout(&live, &rows)?),
+        ]);
+        let areas = [&[s.buf.model, s.buf.ids][..], &areas].concat();
+        self.kept.set_disk(Disk::new(vec![Store::new(cfg, Key(key))], areas, live, rows)?);
+        Ok(())
+    }
+
     /// The prefix cache's counters (`None`: this load keeps no prompt position).
     pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
         self.kept.stats()
