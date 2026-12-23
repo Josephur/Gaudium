@@ -1377,7 +1377,11 @@ fn print_usage() {
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
          \x20                       Qwen3-8B so far runs on one lane, in BF16 or, with\n\
          \x20                       --precision fp8 and a table from --fp8-calibrate, with\n\
-         \x20                       FP8 weights over BF16 KV.\n\
+         \x20                       FP8 weights over BF16 KV. With --serve or --embed it also\n\
+         \x20                       embeds texts, on one lane in BF16: an embedding checkpoint\n\
+         \x20                       of this size, or --embeddings. Texts are packed into tiles\n\
+         \x20                       of up to 512 tokens and a longer text is read alone, at\n\
+         \x20                       every --embed-batch; NIC taps do not apply.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
@@ -2104,6 +2108,11 @@ fn print_usage() {
          \x20                       (repeatable to batch multiple inputs in one invocation)\n\
          \x20 --max-ctx <N>         Maximum sequence context capacity (default: 4096)\n\
          \x20 --embed-batch <N>     Packed sequence batch budget in tokens (default: 512; 64..=4096)\n\
+         \x20                       With --q3-direct texts are packed into tiles of up to 512\n\
+         \x20                       tokens, and a longer text is read alone.\n\
+         \x20 --q3-direct <H6>      Embed on Direct-SCAL: a Qwen3-8B embedding checkpoint (or a\n\
+         \x20                       Qwen3-8B one, used for its last hidden state) in BF16, with\n\
+         \x20                       --max-ctx a multiple of 4096 up to 262144.\n\
          \x20 --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
@@ -6417,6 +6426,7 @@ fn run_embed(args: &[String]) -> Result<(), String> {
     let mut mock_engine = false;
     let mut verbose = false;
     let mut texts: Vec<String> = Vec::new();
+    let mut q3_h6: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -6462,6 +6472,11 @@ fn run_embed(args: &[String]) -> Result<(), String> {
                     format!("invalid --pooling '{s}' (last, mean, cls)")
                 })?);
             }
+            "--q3-direct" => {
+                if q3_h6.replace(PathBuf::from(next_val(&mut i, "--q3-direct")?)).is_some() {
+                    return Err("duplicate --q3-direct".into());
+                }
+            }
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--no-cache" => no_cache = true,
             "--build-cache" => build_cache = true,
@@ -6492,6 +6507,9 @@ fn run_embed(args: &[String]) -> Result<(), String> {
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
 
+    if q3_h6.is_some() && (build_cache || mock_engine) {
+        return Err("--q3-direct has no recipes to build and no mock engine".into());
+    }
     if build_cache {
         return gaudium::engine::build_cache(&cfg, &[]);
     }
@@ -6515,6 +6533,11 @@ fn run_embed(args: &[String]) -> Result<(), String> {
     gaudium::signals::install();
     let mut engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
+    } else if let Some(h6) = q3_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
     } else {
         load_engine(&cfg)?
     };
@@ -6833,14 +6856,14 @@ fn main() {
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
         && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model"));
-    if !routed && matches!(mode, Some("--serve" | "--generate"))
+    if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
         && args.windows(2).any(|pair| {
             matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
-                && !(mode == Some("--generate") && matches!(pair[0].as_str(), "--prompt" | "--system"))
+                && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps and --prompt-store");
+            eprintln!("FAIL: Direct-SCAL requires --generate, --embed or --serve without global runtime options except Direct NIC taps and --prompt-store");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {

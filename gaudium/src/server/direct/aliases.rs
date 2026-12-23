@@ -358,6 +358,29 @@ fn resolve_tower(
     Ok(())
 }
 
+/// Whether alias `id` answers embedding requests: its checkpoint is an embedding model, or
+/// `--embeddings` says so.
+pub(super) fn embeds(cfg: &ServerConfig, id: &str) -> bool {
+    let Some(entry) = cfg.models.iter().find(|m| m.id == id) else { return false };
+    crate::engine::model_spec(&entry.dir)
+        .is_ok_and(|spec| super::super::embed_settings_of(cfg, id, &spec).is_ok_and(|(on, ..)| on))
+}
+
+/// An alias that embeds runs its prompt programs alone, on one lane.
+// TODO(rusty-bends-overhaul): an embedding alias has one lane, no drafter and no images.
+fn resolve_embedding(own: &mut super::super::ModelRunOptions, parallel: u64, seeded: bool) -> Result<(), String> {
+    if parallel != 1 {
+        return Err("embeds texts on one lane: requests that wait are joined into one batch (--parallel <id>=1)".into());
+    }
+    if seeded || own.draft_model.is_some() || own.own_mtp || own.ple_tier.is_some()
+        || own.vision_device.is_some() || own.vision_patches.is_some_and(|n| n > 0)
+    {
+        return Err("embeds texts, so it takes no drafter, DFusion seed, MTP, PLE or image options".into());
+    }
+    own.vision_patches = Some(0);
+    Ok(())
+}
+
 // No Wave cache state or precision override crosses into a fresh DSpine owner.
 // The worker derives drafter precision from this alias's own target and the drafter's table.
 fn configure_dspine(cfg: &mut Qwen3Config) {
@@ -370,7 +393,6 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx)
         || cfg.lanes != 1
-        || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || cfg.moe_cache_mb != 0
@@ -453,6 +475,7 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
         }
         for id in aliases.ids {
             let selected = super::super::fusion::selected(cfg, id);
+            let embeds = family == ModelFamily::Qwen35Dense && embeds(cfg, id);
             let i = cfg.per_model.iter().position(|(key, _)| key == id).unwrap_or_else(|| {
                 cfg.per_model.push((id.clone(), Default::default()));
                 cfg.per_model.len() - 1
@@ -460,6 +483,10 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
             let own = &mut cfg.per_model[i].1;
             own.direct_family = Some(family);
             let parallel = own.parallel.unwrap_or(cfg.parallel);
+            if embeds {
+                resolve_embedding(own, parallel, selected).map_err(|e| format!("Direct alias {id} {e}"))?;
+                continue;
+            }
             // Gemma 4's admission decides lanes, images and the drafter.
             if family == ModelFamily::Gemma4 {
                 if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
@@ -557,6 +584,10 @@ fn routes_of(
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
     for id in [&q3, &q4, &mg, &g4].into_iter().flatten().flat_map(|a| a.ids) {
+        // (an embedding model has no taps, so no probes)
+        if embeds(cfg, id) {
+            continue;
+        }
         choose_probes(cfg, id).map_err(|e| format!("Direct alias {id}: {e}"))?;
     }
     if let Some(DirectAliases { ids, h6, profile }) = q3 {
@@ -600,7 +631,8 @@ fn routes_of(
                 continue;
             }
             need_dspine_preflight = true;
-            let profile = profile.clone();
+            let embeds = embeds(cfg, id);
+            let profile = profile.clone().filter(|_| !embeds);
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
             if !crate::engine::qwen3::direct_context_supported(own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx))
                 || own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) != 1
@@ -1071,6 +1103,26 @@ mod tests {
         resolve_tower(&mut own, Some(VisCard), false).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
+    }
+
+    #[test]
+    fn an_embedding_alias_runs_alone_on_one_lane() {
+        use super::super::super::ModelRunOptions;
+        let mut own = ModelRunOptions { embed_batch: Some(1024), pooling: Some(crate::model_spec::PoolingType::Mean), ..Default::default() };
+        resolve_embedding(&mut own, 1, false).unwrap();
+        assert_eq!((own.vision_patches, own.embed_batch), (Some(0), Some(1024)));
+        assert!(resolve_embedding(&mut own, 2, false).unwrap_err().contains("one lane"));
+        assert!(resolve_embedding(&mut own, 1, true).is_err());
+        for refused in [
+            (|o: &mut ModelRunOptions| o.draft_model = Some("draft".into())) as fn(&mut ModelRunOptions),
+            |o| o.own_mtp = true,
+            |o| o.vision_patches = Some(256),
+            |o| o.vision_device = Some(crate::verified::VisDevice::VisHost),
+        ] {
+            let mut own = ModelRunOptions::default();
+            refused(&mut own);
+            assert!(resolve_embedding(&mut own, 1, false).is_err());
+        }
     }
 
     /// A Direct Qwen3 or Qwen4 alias on one lane needs no drafter. The others keep their rules.

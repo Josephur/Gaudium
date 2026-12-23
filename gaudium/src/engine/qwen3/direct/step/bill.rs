@@ -93,6 +93,10 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
             if t == 512 && group.is_some() {
                 continue;
             }
+            // (one page of positions runs 512 rows of packed texts only)
+            if t == 512 && !l.long() {
+                continue;
+            }
             for odd in [false, true] {
                 let v = Views { attention: view, ..l.bind(slab, t, odd)? };
                 let mut parts = lower(g, v, lib, dir, false)?;
@@ -109,6 +113,9 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
                     out.required += fresh(lower(g, Views { native, ..v }, lib, dir, false)?);
                 }
             }
+        }
+        if l.packs() {
+            out.required += fresh(lower(g, Views { attention: Attention::Early, packed: true, ..l.bind(slab, t, false)? }, lib, dir, false)?);
         }
         if t as usize == stagger::ROWS {
             // a pair whose recurrences run in one batch, and the tail pair of a recurrence
@@ -285,6 +292,68 @@ mod tests {
             assert!(e.to_string().contains("no programs for routed experts"), "{e}");
         }
         Ok(())
+    }
+
+    /// A load that embeds the texts of an 8B has prompt programs alone, in every width at every
+    /// context, and they fit the command arena with every optional set.
+    fn embedding(ctx: u64, lib: &mut Library, dir: &Path) -> Result<()> {
+        use crate::engine::qwen3::direct::{engine::Proposals, layout::{Layout, PACK_BOUNDS, PACK_POS}, runtime};
+        let s = tests::model_8b().0;
+        let (gs, l) = Proposals::Embed.layout(&s, ctx, false, true)?;
+        assert_eq!(gs.iter().map(|g| g.0).collect::<Vec<_>>(), [64, 128, 256, 512]);
+        assert_eq!((l.packs(), l.seed, l.tall(), l.context()), (true, true, ctx > KV_CHUNK, ctx));
+        for absent in ["W_lm", "logits", "tokens", "samp_f"] {
+            assert!(!l.fields.contains_key(absent), "{absent}");
+        }
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        for (t, g) in &gs {
+            let v = Views { attention: Attention::Early, packed: true, ..l.bind(slab, *t, false)? };
+            let parts = lower(g, v, lib, dir, false).map_err(|e| format!("T{t}: {e}"))?;
+            let [pos, bounds, cursor] = [PACK_POS, PACK_BOUNDS, "cursor"].map(|n| v.resolve(n).map(|s| s.address()));
+            let (pos, bounds, cursor) = (pos?, bounds?, cursor?);
+            let mut reads = [0; 3];
+            for (_, io) in parts.iter().flat_map(|p| &p.calls).filter_map(|c| match c { Call::Kernel(k, io) => Some((k, io)), _ => None }) {
+                for x in io {
+                    for (n, at) in reads.iter_mut().zip([pos, bounds, cursor]) {
+                        *n += usize::from(x.buffer.address() == at);
+                    }
+                }
+            }
+            assert_eq!(reads, [l.geom.layers, l.geom.layers, 0], "T{t}");
+            for bad in [Views { attention: Attention::Full, ..v }, Views { pair: true, ..v }] {
+                assert!(lower(g, bad, lib, dir, false).is_err());
+            }
+        }
+        let b = count(&gs, &l, |_| false, lib, dir)?;
+        let p = Profile { fp8: false, kv8: false, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, counted: Some((b, 0)) };
+        let sets = p.for_context(l.paged_groups())?;
+        let last = sets.last().ok_or("no set")?;
+        eprintln!("embeddings {ctx}: {b:?}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
+        // no width below 64 rows is billed or planned
+        assert_eq!(b.paged[1..=2], [0, 0]);
+        assert_eq!(last.forms.short, l.long());
+        let (_, ledger) = runtime::memory(&l, 0, last.plan)?;
+        crate::engine::qwen3::direct::engine::report(&l, 0, ledger, last.plan)?;
+        // a generating load has no such inputs, so no packed program
+        let gs = seed_graphs(&s, program_context(ctx));
+        let l = Layout::plan_seed_ctx(&gs, false, ctx, false)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        assert!(!l.packs());
+        let v = Views { attention: Attention::Early, packed: true, ..l.bind(slab, 64, false)? };
+        assert!(lower(&gs[3].1, v, lib, dir, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_load_that_embeds_has_prompt_programs_alone() -> Result<()> {
+        [KV_CHUNK, 2 * KV_CHUNK, 40_960, 262_144].into_iter().try_for_each(|ctx| embedding(ctx, &mut Library::unread(), "".as_ref()).map_err(|e| format!("{ctx}: {e}").into()))
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn the_embedding_programs_lower_with_the_built_kernels() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        [KV_CHUNK, 262_144].into_iter().try_for_each(|ctx| embedding(ctx, &mut Library::new(), dir.as_ref()))
     }
 
     /// A prompt tile keeps the inputs of its products in SRAM, as a load runs it, in each form.

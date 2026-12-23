@@ -87,6 +87,8 @@ pub(super) struct Client {
     pub(super) prefix: Option<PrefixStats>,
     /// The prefix parking the parent planned and admitted: `(slots, rows per slot)`.
     park: (u64, u64),
+    /// The worker embeds texts and generates nothing.
+    pub(super) embeds: bool,
 }
 
 // Search all valid pool sizes before diagnosing an accounting failure.
@@ -155,6 +157,7 @@ pub(crate) fn start_dspine(
         last: None,
         prefix: None,
         park,
+        embeds: model.is_embedding,
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
@@ -195,6 +198,7 @@ impl Client {
             last: None,
             prefix: None,
             park: (0, 0),
+            embeds: false,
         })
     }
     pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
@@ -222,6 +226,7 @@ impl Client {
         w.tag(self.seed as u8)?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
+        embed::open(w, self.embeds, cfg)?;
         fusion::send_store(w, cfg)
     }
     pub(super) fn spec_info(&self) -> Option<SpecInfo> {
@@ -318,6 +323,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     }
     cfg.park_told = Some(park);
     cfg.park = None;
+    embed::configure(w, cfg)?;
     // ... and the prompts on disk are the ones it was asked for
     fusion::recv_store(w, cfg)?;
     Ok(images)
@@ -582,6 +588,17 @@ impl Remote {
                 CLOSE => return Ok(()),
                 GENERATE => false,
                 GENERATE_DFUSION => true,
+                embed::EMBED => {
+                    let job = embed::recv(&mut w, engine.max_ctx() as usize)?;
+                    // (the SCAL thread reports its tiles on this link)
+                    drop(w);
+                    let poisoned = self.embed(engine, job)?;
+                    if poisoned {
+                        return Ok(());
+                    }
+                    w = self.link()?;
+                    continue;
+                }
                 _ => return Err(bad("unknown Direct block command")),
             };
             let prompt = w.recv_ids(engine.max_ctx() as usize)?;
@@ -1458,6 +1475,7 @@ mod tests {
             widths: vec![15, 7],
             draft: PathBuf::new(),
             seed: false,
+            embeds: false,
             vision: None,
             max_patches: 0,
             pending: Vec::new(),
@@ -1572,6 +1590,7 @@ mod tests {
             widths: vec![7],
             draft: PathBuf::new(),
             seed: true,
+            embeds: false,
             vision: None,
             max_patches: 0,
             pending: Vec::new(),

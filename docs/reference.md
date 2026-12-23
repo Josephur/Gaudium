@@ -1372,7 +1372,11 @@ Generate options:
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
                         Qwen3-8B so far runs on one lane, in BF16 or, with
                         --precision fp8 and a table from --fp8-calibrate, with
-                        FP8 weights over BF16 KV.
+                        FP8 weights over BF16 KV. With --serve or --embed it also
+                        embeds texts, on one lane in BF16: an embedding checkpoint
+                        of this size, or --embeddings. Texts are packed into tiles
+                        of up to 512 tokens and a longer text is read alone, at
+                        every --embed-batch; NIC taps do not apply.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -2099,6 +2103,11 @@ Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout
                         (repeatable to batch multiple inputs in one invocation)
   --max-ctx <N>         Maximum sequence context capacity (default: 4096)
   --embed-batch <N>     Packed sequence batch budget in tokens (default: 512; 64..=4096)
+                        With --q3-direct texts are packed into tiles of up to 512
+                        tokens, and a longer text is read alone.
+  --q3-direct <H6>      Embed on Direct-SCAL: a Qwen3-8B embedding checkpoint (or a
+                        Qwen3-8B one, used for its last hidden state) in BF16, with
+                        --max-ctx a multiple of 4096 up to 262144.
   --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache

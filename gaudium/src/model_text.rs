@@ -406,6 +406,15 @@ impl ModelText {
                 .and_then(valid_id);
             return EmbedSpecialTokens { bos, eos };
         }
+        // The template the tokenizer itself applies to one text wins over the two switches: the
+        // Qwen3 embedding checkpoints leave `add_eos_token` out and end every text by it.
+        if let Some(sp) = self
+            .read_dir_file("tokenizer.json")
+            .and_then(|s| parse_json(&s).ok())
+            .and_then(|t| single_text_tokens(t.get("post_processor")?, tok))
+        {
+            return sp;
+        }
         let Some(cfg) = self
             .read_dir_file("tokenizer_config.json")
             .and_then(|s| parse_json(&s).ok())
@@ -449,6 +458,27 @@ impl ModelText {
             ids.push(eos);
         }
         ids
+    }
+}
+
+/// The tokens a `tokenizer.json` post-processor puts around one text: those of its
+/// `TemplateProcessing`, alone or in a `Sequence`. `None` without such a template, or with one of
+/// another form than `[token] text [token]`.
+fn single_text_tokens(processor: &JsonValue, tok: &Tokenizer) -> Option<EmbedSpecialTokens> {
+    match processor.get("type")?.as_str()? {
+        "Sequence" => processor.get("processors")?.as_array()?.iter().find_map(|p| single_text_tokens(p, tok)),
+        "TemplateProcessing" => {
+            let single = processor.get("single")?.as_array()?;
+            let text = single.iter().position(|p| p.get("Sequence").is_some())?;
+            let token = |p: &JsonValue| tok.token_id(p.get("SpecialToken")?.get("id")?.as_str()?);
+            let side = |pieces: &[JsonValue]| match pieces {
+                [] => Some(None),
+                [one] => token(one).map(Some),
+                _ => None,
+            };
+            Some(EmbedSpecialTokens { bos: side(&single[..text])?, eos: side(&single[text + 1..])? })
+        }
+        _ => None,
     }
 }
 
@@ -834,6 +864,42 @@ mod tests {
         assert_eq!(mt.encode_embedding_text(&tok, ""), vec![eos_id]);
         let with_eos = mt.encode_embedding_text(&tok, "<|endoftext|>");
         assert_eq!(with_eos, vec![eos_id, eos_id]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The Qwen3 embedding checkpoints say in `tokenizer.json` alone that a text ends by a token,
+    /// and name another end token in `tokenizer_config.json`.
+    #[test]
+    fn an_embedding_text_gets_the_tokens_of_the_tokenizers_own_template() {
+        let d = scratch("embed_template");
+        let vocab = crate::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true), ("<|im_end|>", true)]);
+        let read = |processor: &str, config: &str| {
+            let body = vocab.trim_end().strip_suffix('}').unwrap();
+            assert!(!body.contains("post_processor"));
+            std::fs::write(d.join("tokenizer.json"), format!("{body}, \"post_processor\": {processor}}}")).unwrap();
+            std::fs::write(d.join("tokenizer_config.json"), config).unwrap();
+            let mt = ModelText::open(&d).unwrap();
+            let tok = mt.tokenizer().unwrap();
+            let ids = ["<|endoftext|>", "<|im_end|>"].map(|t| tok.token_id(t).unwrap());
+            (mt.embedding_special_tokens(&tok), ids)
+        };
+        let text = r#"{"Sequence": {"id": "A", "type_id": 0}}"#;
+        let end = r#"{"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}}"#;
+        let template = |single: &str| format!(r#"{{"type": "TemplateProcessing", "single": [{single}], "pair": []}}"#);
+        let qwen = format!(r#"{{"type": "Sequence", "processors": [{{"type": "ByteLevel"}}, {}]}}"#, template(&format!("{text}, {end}")));
+        let config = r#"{"add_bos_token": false, "eos_token": "<|im_end|>"}"#;
+        let (got, [eos, _]) = read(&qwen, config);
+        assert_eq!(got, EmbedSpecialTokens { bos: None, eos: Some(eos) });
+        let (got, [bos, _]) = read(&template(&format!("{end}, {text}")), config);
+        assert_eq!(got, EmbedSpecialTokens { bos: Some(bos), eos: None });
+        // a template that adds nothing says so
+        let asks = r#"{"add_eos_token": true, "eos_token": "<|im_end|>"}"#;
+        assert_eq!(read(&template(text), asks).0, EmbedSpecialTokens::default());
+        // without a template the two switches decide
+        for none in ["null", r#"{"type": "ByteLevel"}"#] {
+            let (got, [_, eos]) = read(none, asks);
+            assert_eq!(got, EmbedSpecialTokens { bos: None, eos: Some(eos) });
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

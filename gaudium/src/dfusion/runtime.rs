@@ -2164,6 +2164,20 @@ mod tests {
         assert!(rt.shared.may_train());
         assert!(rt.ready());
     }
+    /// Waits until the worker has trained on `steps` labels and lost none. The limit only ends a
+    /// test whose worker never gets there: a loaded host may take seconds to run it.
+    fn wait_for_steps(sh: &Shared, steps: u64) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let now = sh.progress.lock().unwrap().state.steps;
+            if now == steps {
+                return;
+            }
+            assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
+            assert!(now < steps && Instant::now() < deadline, "the worker is at {now} of {steps} steps");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
     #[test]
     fn waking_the_worker_does_not_split_or_lose_a_verified_group() {
         let lab = Lab::new();
@@ -2182,14 +2196,7 @@ mod tests {
             assert_eq!(sh.ring.len(), 8);
             assert_eq!(sh.train().unwrap(), 0);
             rt.control("modes", Some("passive")).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while sh.progress.lock().unwrap().state.steps != cycle * 8 {
-                assert!(
-                    Instant::now() < deadline,
-                    "worker did not wake on cycle {cycle}"
-                );
-                thread::park_timeout(Duration::from_millis(1));
-            }
+            wait_for_steps(sh, cycle * 8);
             assert_eq!(sh.ring.len(), 0);
             rt.control("modes", Some("paused")).unwrap();
         }
@@ -2214,12 +2221,7 @@ mod tests {
             );
             tap.seed_labels(&[17; 192][..n]);
             expected += (n - 1) as u64;
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while sh.progress.lock().unwrap().state.steps != expected {
-                assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
-                assert!(Instant::now() < deadline, "worker did not reach {expected}");
-                thread::park_timeout(Duration::from_millis(1));
-            }
+            wait_for_steps(sh, expected);
             assert_eq!(sh.ring.len(), 0);
         }
         assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);

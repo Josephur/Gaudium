@@ -9,7 +9,7 @@ use super::{
     stream::Weights,
     Result,
 };
-use super::{Event, Load, Prepared, Request};
+use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_load::check_stop;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
@@ -39,6 +39,9 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+
+mod embed;
+pub(super) use embed::Embedding;
 
 const MAX: u32 = 4096;
 const ROWS: usize = stagger::ROWS;
@@ -213,6 +216,16 @@ struct PairStage {
     middle: Option<Compiled>,
 }
 
+/// What a prepared program of one width, parity and view is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Serial,
+    /// A first prompt tile whose recurrences run in one batch.
+    Batched,
+    /// A tile of several whole texts.
+    Packed,
+}
+
 /// One section of a prepared program.
 #[derive(Clone)]
 enum Part {
@@ -230,12 +243,15 @@ struct DraftHeads {
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
     live: &'a crate::live_report::LiveReporter,
+    remote: Option<&'a crate::engine::qwen4::direct::worker::Remote>,
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
     // Only paired stages with attention need alternative views.
     paired: BTreeMap<Pair, Vec<PairStage>>,
     batched: BTreeMap<u32, Vec<Part>>,
+    /// The tiles of packed texts of a load that embeds, by width.
+    packed: BTreeMap<u32, Vec<Part>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
     pages: Option<step::pages::Bank<Compiled>>,
     // Two 512-row prompt tiles, one layer apart (step/tall.rs).
@@ -770,6 +786,11 @@ impl Runner<'_> {
         last: bool,
         spine: bool,
     ) -> Result<Vec<u32>> {
+        self.tile(ids, pos, odd, rows, last, spine)?;
+        self.prompt_votes(u32::try_from(ids.len())?, odd, rows, last, false)
+    }
+    /// Runs one prompt tile, up to the normed last layer of its rows.
+    fn tile(&mut self, ids: &[u32], pos: u32, odd: bool, rows: usize, last: bool, spine: bool) -> Result<()> {
         let w = u32::try_from(ids.len())?;
         if !matches!(w, 64 | 128 | 256 | 512)
             || !(1..=ids.len()).contains(&rows)
@@ -784,8 +805,7 @@ impl Runner<'_> {
         self.put("cursor", &[pos])?;
         self.recur(TILE_ROWS, &[0, rows as u32])?;
         let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
-        self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
-        self.prompt_votes(w, odd, rows, last, false)
+        self.part(w, odd, RunPart::Prompt { spine, batched }, pos)
     }
     /// Reads one tile of a calibration prompt with the ordinary programs. The tiles are narrow
     /// enough that every layer keeps its inputs in HBM.
@@ -953,7 +973,7 @@ impl Runner<'_> {
                 self.s.verify_program(&head.program)?;
             }
         }
-        for parts in self.code.values().chain(self.batched.values()) {
+        for parts in self.code.values().chain(self.batched.values()).chain(self.packed.values()) {
             for p in parts {
                 let Part::Run(p) = p else { continue };
                 self.lease.verify()?;
@@ -1126,7 +1146,7 @@ pub(super) fn memory(
 pub(super) fn run(
     load: Load,
     started: SyncSender<Prepared>,
-    requests: Receiver<Request>,
+    requests: Receiver<Ask>,
 ) -> Result<()> {
     use crate::engine::{fp8_pack, insight::direct::DirectPlan};
     let cfg = &load.cfg;
@@ -1365,6 +1385,13 @@ pub(super) fn run(
                 }
                 tall_stages = Some(step::tall::plan_for(first, second, layout.seed)?);
             }
+            if layout.packs() {
+                let views = super::layout::Views { attention: Attention::Early, packed: true, ..layout.bind(slab.span(), w, false)? };
+                programs.push(((w, false, Attention::Early), Use::Packed, step::lower(&g, views, &mut lib, &cfg.kernels_dir, false)?));
+                if w == 512 && !layout.tall() {
+                    continue;
+                }
+            }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
                     &super::sampler::graph(w, layout.geom.vocab),
@@ -1443,13 +1470,13 @@ pub(super) fn run(
                         sites.insert((w, odd, view), step::sites::sites(&g, views, &parts, &load.model)?);
                     }
                     if keep {
-                        programs.push(((w, odd, view), false, parts));
+                        programs.push(((w, odd, view), Use::Serial, parts));
                     }
                     if scratch.is_some() && matches!(w, 128 | 256) && view == Attention::Early && !odd {
                         views.native = scratch;
                         let fast =
                             step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
-                        programs.push(((w, odd, view), true, fast));
+                        programs.push(((w, odd, view), Use::Batched, fast));
                     }
                 }
             }
@@ -1500,10 +1527,11 @@ pub(super) fn run(
             sampled.insert(w, part.build(&mut s, &kernels)?);
         }
         let mut batched = BTreeMap::new();
+        let mut packed = BTreeMap::new();
         // Only this synchronous owner may run the shared programs. All
         // sections here refer to the same staged kernels and data arena.
         let mut bank: Vec<(&step::Section, Rc<Compiled>)> = Vec::new();
-        for &((w, odd, view), native, ref parts) in &programs {
+        for &((w, odd, view), form, ref parts) in &programs {
             let before = s.free_command_pages();
             let mut list = vec![];
             for p in parts {
@@ -1534,13 +1562,13 @@ pub(super) fn run(
                 list.push(Part::Run(prepared));
             }
             if cfg.verbose {
-                eprintln!("[gaudium] Direct program T{w}, odd={odd}, attention={view:?}, batched={native}, pages={}", before-s.free_command_pages());
+                eprintln!("[gaudium] Direct program T{w}, odd={odd}, attention={view:?}, batched={}, packed={}, pages={}", form == Use::Batched, form == Use::Packed,  before-s.free_command_pages());
             }
-            if native {
-                batched.insert(w, list);
-            } else {
-                code.insert((w, odd, view), list);
-            }
+            match form {
+                Use::Batched => batched.insert(w, list),
+                Use::Packed => packed.insert(w, list),
+                Use::Serial => code.insert((w, odd, view), list),
+            };
         }
         let mut paired = BTreeMap::new();
         drop(bank);
@@ -1669,6 +1697,7 @@ pub(super) fn run(
         };
         let mut runner = Runner {
             live: &live,
+            remote: load.remote.as_deref(),
             s: &mut s,
             lease: &lease,
             slab,
@@ -1679,6 +1708,7 @@ pub(super) fn run(
             code,
             paired,
             batched,
+            packed,
             cost: Default::default(),
             sampled,
             readouts,
@@ -1729,7 +1759,14 @@ pub(super) fn run(
                 tapped: taps.is_some(),
             })
             .map_err(|_| "Direct load cancelled")?;
-        for request in requests {
+        for ask in requests {
+            let request = match ask {
+                Ask::Generate(request) => *request,
+                Ask::Embed(texts) => {
+                    runner.answer(&load, texts)?;
+                    continue;
+                }
+            };
             let reply = request.reply.clone();
             live.begin_request(
                 request.prompt.len() as u64,

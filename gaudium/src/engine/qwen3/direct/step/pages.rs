@@ -959,7 +959,8 @@ impl Plan {
         let (kv8, bank) = (l.kv8(), bank(l));
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
-            if t > l.prompt_rows.max(256) {
+            // (a load that embeds texts decodes nothing)
+            if t > l.prompt_rows.max(256) || (t < 64 && l.packs()) {
                 continue;
             }
             let host = forms.host(t);

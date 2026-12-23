@@ -14,7 +14,7 @@ mod windows;
 mod z_split;
 use super::{
     abi::{self, Bound, Program, Slot, Texts},
-    layout::Views,
+    layout::{Views, PACK_BOUNDS, PACK_POS},
     product::{Dense, Format, Input},
     Result,
 };
@@ -458,6 +458,25 @@ impl Lower<'_> {
         self.calls.push(Call::Kernel(slot, tensors));
         Ok(())
     }
+    /// An input of the packed programs: `words` of every row of the tile.
+    fn pack_input(&self, name: &'static str, words: u32) -> Result<Arg<'static>> {
+        let t = self.v.t;
+        let dims = if words == 1 { vec![t] } else { vec![words, t] };
+        let span = self.v.part(name, u64::from(words * t) * 4)?;
+        Ok(Arg { elem: Operand::Input(Element::I32), dims, span, name })
+    }
+    /// The attention prep of a tile of packed texts: a row's position comes from its own text, its
+    /// key and value go to the tile's row of the first page, and the rest of the view is zeroed.
+    // TODO(rusty-bends-overhaul): the page is private to the tile while it runs: it writes every
+    // key the tile's scores read, so no key of an earlier text is ever read.
+    fn packed_prep(&mut self, guid: &str, mut args: Vec<Arg<'_>>) -> Result<()> {
+        let keys = self.v.attention.width();
+        if guid != "gaudium_attn128_prep" || self.v.layout.kv8() || self.v.t > keys || args.len() != 11 || args[7].name != "cursor" {
+            return Err(format!("no packed form of {guid} for {} rows", self.v.t).into());
+        }
+        args[7] = self.pack_input(PACK_POS, 1)?;
+        self.kernel("gaudium_attn128_prep_pack", &[keys], &args)
+    }
     fn ordinary(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let mut args = vec![];
         let flat = matches!(n.guid, "mult_fwd_bf16" | "silu_fwd_bf16" | "add_fwd_bf16");
@@ -499,6 +518,10 @@ impl Lower<'_> {
         // TODO(rusty-bends-overhaul): the query stays a single page. Only
         // the two target stores address the complete absolute KV extent.
         let mut id = n.guid;
+        let packed = self.v.packed;
+        if packed && matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") {
+            return self.packed_prep(n.guid, args);
+        }
         if self.v.layout.long() && matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") {
             let heads = self.v.layout.geom.heads();
             let kv8 = self.v.layout.kv8();
@@ -591,6 +614,11 @@ impl Lower<'_> {
                 a.span = a
                     .span
                     .subspan(0, a.span.bytes() / 4096 * u64::from(width))?;
+            }
+            if packed {
+                // the rows each row attends to, in place of the cursor all of them count from
+                args[1] = self.pack_input(PACK_BOUNDS, 2)?;
+                return self.kernel("gaudium_attn_softmax_pack", params, &args);
             }
         }
         if let Some(slab) = self.v.native {
@@ -1010,6 +1038,9 @@ pub(super) fn lower(
     visual: bool,
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
+    if v.packed && (v.t < 64 || v.pair || v.local.is_some() || v.native.is_some() || v.attention != super::commands::Attention::Early || !v.layout.packs()) {
+        return Err("invalid program of packed texts".into());
+    }
     if let Some(bank) = v.local {
         if (v.pair && v.t != 512)
             || !matches!(v.t,256|512)

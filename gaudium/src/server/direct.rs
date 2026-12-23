@@ -438,6 +438,7 @@ pub fn run_dspine_server(
         "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
+        | "--embeddings" | "--embed-batch" | "--pooling"
     )){
         return Err(format!("--serve --q3-direct does not support {flag}"))
     }
@@ -445,7 +446,7 @@ pub fn run_dspine_server(
         return Err("--serve --q3-direct needs one Qwen3 or Qwen3.8 model".into())
     };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
-        cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
+        cfg.turn_prefill||cfg.ghost_drafts||cfg.per_model.iter().any(|(key,o)|{
             key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
         }){
         return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
@@ -457,8 +458,12 @@ pub fn run_dspine_server(
     cfg.cache_ram_bytes=Some(0);
     cfg.recipe_preparation=super::RecipePreparation::OnDemand;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
-    aliases::choose_probes(&cfg, &model.id)?;
+    if !aliases::embeds(&cfg, &model.id) {
+        aliases::choose_probes(&cfg, &model.id)?;
+    }
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
+    // an embedding model has no taps for a NIC profile
+    let nic=nic.filter(|_|!qcfg.embed_mode);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;
