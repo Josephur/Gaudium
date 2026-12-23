@@ -12,12 +12,12 @@ use gaudium::core::hbm::{check_hbm_fit, usable_hbm_bytes, HbmLedgerGuard};
 use gaudium::core::kv_pool::{BlockPoolTracker, BLOCKS_PER_SLAB, BLOCK_BYTES};
 use gaudium::core::lifecycle::{DeviceGuard, ExpertSlotGuard, RecipeGuard, RequestGuard};
 use gaudium::core::shapes::{validate_gdn, validate_gqa, validate_hidden};
-use gaudium::engine::fp8_graph::WeightPrecision;
+use gaudium::engine::fp8_graph::{MeasuresScales, WeightPrecision};
 use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
 use gaudium::engine::{load_engine, GenEngine};
-use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, store_act_scales};
+use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_scales, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
 use gaudium::server::{
@@ -457,7 +457,7 @@ fn print_usage() {
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
          \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
-         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -491,7 +491,8 @@ fn print_usage() {
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
+         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16\n\
+         \x20                       (Qwen3-8B: 144).\n\
          \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
@@ -1141,8 +1142,9 @@ fn print_usage() {
          \x20                       Overrides the inherited SCAL patch and clears the private\n\
          \x20                       image path in those children only.\n\
          \x20 GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels\n\
-         \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
-         \x20                       lookup beside the binary.\n\
+         \x20                       (mg_*_gaudi2.o). Without it they come from --kernels\n\
+         \x20                       where it holds them, else from mg-kernels beside the\n\
+         \x20                       binary or build/mg-kernels.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/target token comparisons to stderr.\n\
          \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
@@ -1316,7 +1318,11 @@ fn print_usage() {
          \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
-         \x20                       steps keep replay. The default is 0.\n\
+         \x20                       steps keep replay. Long prompts then read in tiles of\n\
+         \x20                       512 rows (256 or 128 where 512 do not fit). Where command\n\
+         \x20                       pages are left, a second program reads the first quarter\n\
+         \x20                       of the context without scoring the rest of it: same\n\
+         \x20                       output, sooner. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\
@@ -1358,7 +1364,9 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
-         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
+         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
+         \x20                       Qwen3-8B so far runs in BF16 on one lane.\n\
+         \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
          \x20                       262144; above 4096 it runs the 262144-position programs,\n\
@@ -1366,12 +1374,13 @@ fn print_usage() {
          \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
-         \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
+         \x20                       to run the target alone (K=0), or with\n\
+         \x20                       --dfusion-file to learn a seed (K=7 or 15).\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
-         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
-         \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
-         \x20                       DSpine and --model-vision id=<N>, host or off. A staged\n\
+         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by\n\
+         \x20                       ID. Repeat for BF16 and FP8. Use --draft-model id=path\n\
+         \x20                       for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged\n\
          \x20                       --direct-nic profile is needed for NIC taps only.\n\
          \x20 --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --direct-nic-profile preflight <dir>    Verify a staged profile offline.\n\
@@ -1411,7 +1420,10 @@ fn print_usage() {
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
-         \x20 --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.\n\
+         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
+         \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
+         \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
+         \x20                       BF16's (experts only: 0.7 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\
@@ -1448,7 +1460,8 @@ fn print_usage() {
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
-         \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
+         \x20                       GAUDIUM_MG_KERNELS, else --kernels, else mg-kernels beside\n\
+         \x20                       the binary.\n\
          \x20                       In --serve, one lane keeps the last prompt in HBM: --prefix-cache\n\
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
@@ -1969,6 +1982,8 @@ fn print_usage() {
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
+         \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
+         \x20                       after it generate freely.\n\
          \x20                       Given several times: the n-th belongs to the n-th request, which\n\
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
          \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
@@ -1980,8 +1995,9 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
-         \x20                       message in the model's chat template\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a\n\
+         \x20                       conversation in the model's chat template: a user message,\n\
+         \x20                       the model's answer and another user message\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
@@ -1990,6 +2006,12 @@ fn print_usage() {
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
          \x20 --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine\n\
          \x20                       (no recipes; the table serves both engines)\n\
+         \x20 --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the\n\
+         \x20                       ordinary BF16 prompt programs, the same operands read back\n\
+         \x20 --check <table>       Measure only: how many values of the prompts each scale of this\n\
+         \x20                       table would clip. Fails when one clips or a site has no scale.\n\
+         \x20                       (Without it the table at --out, where there is one, is held\n\
+         \x20                       against the prompts before it is replaced.)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-site diagnostics\n\
          \n\
          K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`\n\
@@ -1997,8 +2019,9 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
-         \x20                       message in the model's chat template\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a\n\
+         \x20                       conversation in the model's chat template: a user message,\n\
+         \x20                       the model's answer and another user message\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
@@ -2420,7 +2443,7 @@ fn check_direct_options(
                 *f,
                 "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
                     | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--force-tokens-file" | "--sample-check"
+                    | "--sample-check"
             )
         });
         if incompatible {
@@ -2446,6 +2469,7 @@ fn check_direct_options(
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if verify => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--fp8-act" | "--fp8-cache" if verify => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -2485,11 +2509,12 @@ fn check_direct_options(
     if !temperature.is_finite()
         || temperature < 0.0
         || (!direct && !resume && !steps && temperature != 0.0)
-        || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+        || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+            || (verify && matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8)))
         || (ctx != KV_CHUNK && !(verify && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16, context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (FP8 with block verification), context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())
@@ -3948,7 +3973,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         .flat_map(|(p, s)| forced.iter().map(move |&f| (p, s, f)))
         .collect();
     for (prompt_idx, set_idx, force_k) in runs {
-        let mut run_params = settings[set_idx].clone();
+        let mut run_params = prompt_params(&settings[set_idx], prompt_idx);
         run_params.force_draft_k = force_k;
         if let Some(ids) = force_list.get(prompt_idx).and_then(|f| f.ids(&replies)) {
             run_params.max_new = ids.len() as u64;
@@ -3995,9 +4020,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             .iter()
             .find(|(k, _)| *k == k0_key)
             .map(|(_, v)| v.clone());
-        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| compare_k0) {
+        // (a forced run is a K=0 run itself)
+        let wants_k0 = compare_k0 && params.force_tokens.is_none();
+        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| wants_k0) {
             Some(known)
-        } else if compare_k0 {
+        } else if wants_k0 {
             let mut p0 = params.clone();
             p0.non_speculative = true;
             // the reference is the plain K=0 loop, also for a non-speculative engine (whose
@@ -4369,6 +4396,18 @@ fn check_forced(list: &[Forced], requests: usize, runs: usize) -> Result<(), Str
     }
 }
 
+/// The parameters prompt `idx` of a command runs under. A `--force-tokens-file` is the reference
+/// stream of the first prompt, read to its end; the prompts after it generate freely.
+fn prompt_params(base: &Qwen3GenParams, idx: usize) -> Qwen3GenParams {
+    let mut p = base.clone();
+    if idx > 0 {
+        p.force_tokens = None;
+    } else if p.force_tokens.is_some() {
+        p.stop_on_eos = false;
+    }
+    p
+}
+
 /// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
 /// too large for a token id, refuses the file; the engine refuses an id past the model's
 /// vocabulary before it generates anything.
@@ -4470,8 +4509,9 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut verbose = false;
-    let mut g4_h6: Option<PathBuf> = None;
-    let mut mg_h6: Option<PathBuf> = None;
+    // the Direct engine that measures, and its coefficients
+    let mut direct: Option<(String, PathBuf)> = None;
+    let mut check: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -4484,8 +4524,12 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
-            "--g4-direct" => g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?)),
-            "--mg-direct" => mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?)),
+            "--mg-direct" | "--q3-direct" | "--g4-direct" => {
+                if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
+                    return Err("name one Direct engine, once".into());
+                }
+            }
+            "--check" => check = Some(next_val(&mut i, "--check")?.into()),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
             "--prompt-ids-file" => id_files.push(next_val(&mut i, "--prompt-ids-file")?),
@@ -4505,18 +4549,26 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    // Direct-SCAL loads take their kernels from the engine's own directory.
-    if mg_h6.is_some() && g4_h6.is_some() {
-        return Err("--mg-direct and --g4-direct name one engine each: give one".into());
-    }
-    let kernels_dir = match (kernels_dir, mg_h6.as_ref().or(g4_h6.as_ref())) {
+    // Direct Muse Glimmer has a place of its own to look when no directory is named.
+    let kernels_dir = match (kernels_dir, &direct) {
         (Some(d), _) => d,
-        (None, Some(_)) => PathBuf::new(),
-        (None, None) => {
+        (None, Some((f, _))) if f == "--mg-direct" => PathBuf::new(),
+        (None, _) => {
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
+    if check.is_some() && out.is_some() {
+        return Err("--check measures a table and writes none: leave --out away".into());
+    }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
+    // the table the new measurement is held against: read before any card time
+    let known = match &check {
+        Some(path) => Some((path.clone(), load_act_scales(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
+        None => load_act_scales(&out).ok().map(|t| (out.clone(), t)),
+    };
+    if check.is_some() && known.as_ref().is_some_and(|(_, t)| t.is_empty()) {
+        return Err("the --check table has no scales".into());
+    }
 
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
@@ -4532,53 +4584,50 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let rows: usize = prompts.iter().map(|(_, ids)| ids.len()).sum();
-    let table = if let Some(h6) = g4_h6.as_deref() {
+    let mut engine: Box<dyn MeasuresScales> = match &direct {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            let ids: Vec<Vec<i32>> = prompts.iter().map(|(_, ids)| ids.clone()).collect();
-            gaudium::engine::gemma4::direct::calibrate(&cfg, h6, &ids)?
-        }
+        Some((flag, h6)) => match flag.as_str() {
+            "--mg-direct" => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
+            "--g4-direct" => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
+            _ => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
+        },
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
-    } else {
-        let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
-            None => load_engine(&cfg)?,
-        };
-        let params = Qwen3GenParams {
-            max_new: 1,
-            stop_on_eos: false,
-            ..Qwen3GenParams::default()
-        };
-        for (name, ids) in &prompts {
-            if gaudium::signals::term_requested() {
-                return Err("cancelled before every prompt was measured: no table written".into());
-            }
-            let report = engine.generate_cancellable(
-                ids,
-                &params,
-                Some(gaudium::signals::term_flag()),
-                &mut |_| {},
-            )?;
-            if report.stopped_by_cancel {
-                return Err("cancelled before every prompt was measured: no table written".into());
-            }
-            eprintln!(
-                "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-                ids.len(),
-                report.ttft_ms
-            );
-        }
-        engine
-            .fp8_calibration()
-            .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?
+        Some(_) => return Err("the Direct engines require Linux x86-64".into()),
+        None => Box::new(load_engine(&cfg)?),
     };
+    let mut rows = 0usize;
+    for (name, ids) in &prompts {
+        if gaudium::signals::term_requested() {
+            return Err("cancelled before every prompt was measured: no table written".into());
+        }
+        let report = engine.measure(ids, gaudium::signals::term_flag())?;
+        if report.stopped_by_cancel {
+            return Err("cancelled before every prompt was measured: no table written".into());
+        }
+        rows += ids.len();
+        eprintln!(
+            "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
+            ids.len(),
+            report.ttft_ms
+        );
+    }
+    let measured = engine
+        .measured()
+        .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
+    let table = measured.table();
     if table.is_empty() {
         return Err("calibration measured no site (prompts of one token run no prefill)".into());
+    }
+    if let Some((path, known)) = &known {
+        let (clips, missing) = measured.against(known);
+        let lost = clips.iter().filter(|c| c.any()).count();
+        for c in clips.iter().filter(|c| verbose || c.any()) {
+            println!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+        }
+        println!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale", path.display(), clips.len(), missing.len());
+        if check.is_some() {
+            return if lost == 0 && missing.is_empty() { Ok(()) } else { Err("the table does not fit these texts: calibrate again with texts like them".into()) };
+        }
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -7162,7 +7211,7 @@ mod tests {
     fn q4_direct_requires_the_qualified_text_path() {
         use super::{
             check_direct_options as check,
-            WeightPrecision::{Bf16, Fp8},
+            WeightPrecision::{self, Bf16, Fp8},
         };
         assert!(check(
             &[
@@ -7194,6 +7243,14 @@ mod tests {
         let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
         assert!(check(&verify, 0., Bf16, 4096).is_ok());
         assert!(check(&verify, 0.25, Bf16, 4096).is_ok());
+        // Converted FP8 runs only on the block verifier.
+        let mut fp8 = verify.to_vec();
+        fp8.extend(["--fp8-act", "--fp8-cache"]);
+        for p in [Fp8, WeightPrecision::HybridMoeFp8] {
+            assert!(check(&fp8, 0., p, 8192).is_ok());
+            assert!(check(&[direct], 0., p, 4096).is_err());
+        }
+        assert!(check(&[direct, "--fp8-act"], 0., Bf16, 4096).is_err());
         for flag in ["--sampling", "--top-p", "--top-k", "--min-p"] {
             let mut sampled = verify.to_vec();
             sampled.push(flag);
@@ -7203,8 +7260,12 @@ mod tests {
         for flag in ["--draft-model", "--draft-k", "--compare-k0"] {
             assert!(check(&[direct, flag], 0., Bf16, 4096).is_err());
         }
+        // A reference stream is scored on the verifier at K=0.
+        let mut scored = fp8.clone();
+        scored.extend(["--force-tokens-file", "--prompt-ids-file", "--no-eos"]);
+        assert!(check(&scored, 0., Fp8, 4096).is_ok());
         for flag in ["--prefix-cache", "--q4-direct-nic", "--q4-save-readout",
-            "--profile-steps", "--force-tokens-file"]
+            "--profile-steps", "--sample-check"]
         {
             let mut disallowed = verify.to_vec();
             disallowed.push(flag);
@@ -7344,6 +7405,16 @@ mod tests {
         assert!(Forced::parse("@x").is_err() && Forced::parse("/nonexistent/ids").is_err());
         let replies = [vec![7, 8]];
         assert_eq!(list.iter().map(|f| f.ids(&replies)).collect::<Vec<_>>(), [None, Some(&[7, 8][..]), Some(&[4][..])]);
+    }
+
+    #[test]
+    fn a_forced_stream_belongs_to_the_first_prompt() {
+        let base = Qwen3GenParams { stop_on_eos: true, force_tokens: Some(vec![1, 2]), ..Default::default() };
+        let (first, next) = (super::prompt_params(&base, 0), super::prompt_params(&base, 1));
+        assert!(first.force_tokens.is_some() && !first.stop_on_eos);
+        assert!(next.force_tokens.is_none() && next.stop_on_eos);
+        let free = Qwen3GenParams { force_tokens: None, ..base };
+        assert!(super::prompt_params(&free, 0).stop_on_eos);
     }
 
     #[test]

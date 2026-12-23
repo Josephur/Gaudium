@@ -22,11 +22,18 @@ use g2cf_exec::{
     arena::Span,
     packets::PacketError,
     tpc::{
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         Operand::{Input, Output},
         Tensor,
     },
 };
+
+/// Whether prompts of `spec` can be read in committed prompt-only tiles: every checkpoint with
+/// routed experts, in each weight format a Direct load runs.
+// TODO(rusty-bends-overhaul): a load asks for a wide tile only where its plan builder has one.
+pub(super) fn reads_wide(spec: &crate::engine::ModelSpec) -> bool {
+    spec.moe_routed
+}
 
 /// Whether `rows` is a committed prompt-only width: one of [`WIDE_ROWS`].
 // TODO(rusty-bends-overhaul): every geometry of a wide tile (expert slots, lists, scratch, grids)
@@ -140,13 +147,30 @@ macro_rules! base_contracts {
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
-                "argmax_fwd_bf16" => {
-                    let one = point::contract("argmax_fwd_bf16")?;
+                // The FP8 form folds the weight scales in and casts for the W_down product.
+                "gaudium_moe_act_fp8" => {
+                    let one = point::contract("gaudium_moe_act_fp8")?;
                     const ABI: Signature = Signature::new(
-                        &[Input(Bf16), Output(I32)],
-                        &[&[248320, $rows], &[1, $rows]],
-                        &[],
-                        boxes([$rows, 1], [$rows / 16, 1]),
+                        &[
+                            Input(Bf16),
+                            Input(Bf16),
+                            Input(F32),
+                            Input(F32),
+                            Input(F32),
+                            Input(F32),
+                            Output(Fp8_143),
+                        ],
+                        &[
+                            &[512, $rows],
+                            &[512, $rows],
+                            &[192, 2, $rows],
+                            &[512],
+                            &[512],
+                            &[1],
+                            &[512, $rows],
+                        ],
+                        &[512, 256],
+                        boxes([1, $rows], [1, $rows / 16]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -176,6 +200,33 @@ macro_rules! base_contracts {
                             &[2048, $rows],
                             &[4, $rows],
                             &[2048, 4],
+                            &[8192, $rows],
+                            &[8192, $rows],
+                        ],
+                        &[2048, 4],
+                        boxes([4, $rows], [4, $rows / 16]),
+                    );
+                    ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
+                }
+                // The FP8 form scales the raw W_o product by its channel table.
+                "gaudium_hc_comb_norm_fp8" => {
+                    let one = point::contract("gaudium_hc_comb_norm_fp8")?;
+                    const ABI: Signature = Signature::new(
+                        &[
+                            Input(Bf16),
+                            Input(Bf16),
+                            Input(Bf16),
+                            Input(Bf16),
+                            Input(F32),
+                            Output(Bf16),
+                            Output(Bf16),
+                        ],
+                        &[
+                            &[8192, $rows],
+                            &[2048, $rows],
+                            &[4, $rows],
+                            &[2048, 4],
+                            &[2048],
                             &[8192, $rows],
                             &[8192, $rows],
                         ],
@@ -282,7 +333,10 @@ mod tests {
                 "gaudium_moe_route",
                 "silu_fwd_bf16",
                 "gaudium_moe_act",
-                "argmax_fwd_bf16",
+                "gaudium_gdn_post_fp8",
+                "gaudium_attn_post_f32_fp8",
+                "gaudium_hc_comb_norm_fp8",
+                "gaudium_moe_act_fp8",
             ] {
                 let prog = contract(guid, rows, 36_864).expect(guid);
                 let boxes: u32 = prog

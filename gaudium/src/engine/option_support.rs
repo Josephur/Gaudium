@@ -264,13 +264,14 @@ pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
 }
 
 /// The `options_off` member of `/props` (led by a comma) for a model whose load left `off`:
-/// each load option asked for that the model is served without, with the reason; nothing when
-/// there is none or the model has not been loaded yet.
+/// each load option asked for, and the observatory, that the model is served without, with the
+/// reason; nothing when there is none or the model has not been loaded yet. (`insight` has the
+/// other taps.)
 pub fn props_member(off: Option<&[crate::nic::options::Unavailable]>) -> String {
     let items: Vec<String> = off
         .unwrap_or(&[])
         .iter()
-        .filter(|u| LoadOption::ALL.iter().any(|o| o.flag() == u.flag))
+        .filter(|u| u.flag == crate::nic::options::OBSERVATORY_FLAG || LoadOption::ALL.iter().any(|o| o.flag() == u.flag))
         .map(|u| {
             format!(
                 "{{\"flag\":{},\"why\":{}}}",
@@ -429,9 +430,10 @@ mod tests {
         let off = [
             Unavailable { flag: "--context-radar", why: "x".into() },
             Unavailable { flag: "--cache-ram", why: "no \"tier\"".into() },
+            Unavailable { flag: "--observatory", why: "no taps".into() },
         ];
         let j = props_member(Some(&off));
-        assert_eq!(j, ",\"options_off\":[{\"flag\":\"--cache-ram\",\"why\":\"no \\\"tier\\\"\"}]");
+        assert_eq!(j, ",\"options_off\":[{\"flag\":\"--cache-ram\",\"why\":\"no \\\"tier\\\"\"},{\"flag\":\"--observatory\",\"why\":\"no taps\"}]");
     }
 
     #[test]

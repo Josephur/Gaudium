@@ -2424,7 +2424,7 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
 /// Resolves Qwen4-MoE trunk weight precision through the verified `q4_decide_fp8` policy (or the
 /// hybrid BF16-dense + FP8-routed-MoE policy for `WeightPrecision::HybridMoeFp8`) and
 /// loads/validates the activation-scale table when needed. Runs before the card is opened.
-fn resolve_q4_precision(
+pub(in crate::engine::qwen4) fn resolve_q4_precision(
     cfg: &EngineConfig,
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
@@ -4392,8 +4392,8 @@ impl Qwen4Engine {
     }
 
     /// Activation-scale table gathered by an FP8 calibration load (`EngineConfig::fp8_calibrate`).
-    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
-        self.calib.as_ref().map(ActCalibrator::table)
+    pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.calib.clone()
     }
 
     pub fn lanes(&self) -> usize {
@@ -6247,7 +6247,7 @@ impl GenEngine for Qwen4Engine {
     fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
         Qwen4Engine::teardown_status(self)
     }
-    fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
         Qwen4Engine::fp8_calibration(self)
     }
     fn generate_cancellable(

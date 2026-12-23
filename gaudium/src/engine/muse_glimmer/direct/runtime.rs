@@ -26,7 +26,8 @@ use crate::nic::insight::InsightTap;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
 use crate::engine::{
     direct_trace,
-    fp8_graph::{site_widths, ActCalibrator},
+    direct_calibrate::{Calibration, Site},
+    fp8_graph::site_widths,
     fp8_onescale::{self, Fp8Files}, fp8_pack,
 };
 use g2cf_exec::{
@@ -3302,7 +3303,7 @@ impl ResidentModel {
         valid: usize,
         embeds: &[(u32, &[u16])],
         spec: &ModelSpec,
-        cal: &mut ActCalibrator,
+        cal: &Calibration,
     ) -> Result<()> {
         if self.layout.fp8.is_some() {
             return Err("FP8 calibration measures the BF16 weights".into());
@@ -3342,22 +3343,14 @@ impl ResidentModel {
             }
             self.session.run_sequence(&seq)?;
             self.session.audit_sobs()?;
-            for ((site, width), span) in site_widths(spec, l).into_iter().zip(sites) {
+            let sites = site_widths(spec, l).into_iter().zip(sites).map(|((site, width), span)| {
                 if span.bytes() != width * u64::from(ROWS) * 2 {
-                    return Err(format!("calibration site {site} is not {width} features wide").into());
+                    return Err(format!("calibration site {site} is not {width} features wide"));
                 }
-                let bytes = self.session.download_range(
-                    self.hbm,
-                    self.layout.offset(span),
-                    width * valid as u64 * 2,
-                )?;
-                cal.observe_bytes(&format!("L{l}_{site}"), &bytes);
-            }
+                Ok(Site { name: format!("L{l}_{site}"), width, span })
+            });
+            cal.fold(&mut self.session, self.hbm, &sites.collect::<std::result::Result<Vec<_>, _>>()?, valid)?;
         }
-        if let Some(site) = cal.non_finite_site() {
-            return Err(format!("the BF16 pass left a NaN or infinite activation at site {site}").into());
-        }
-        cal.add_rows(valid as u64);
         Ok(())
     }
 

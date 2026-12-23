@@ -644,7 +644,8 @@ pub(crate) const fn grouped_lists(t: u64) -> u64 {
 /// Most slots the grouping program holds (`MAX_SLOTS` of `direct_rows_group_gaudi2.c`).
 const GROUP_MAX_SLOTS: u64 = 1024;
 
-/// The checked geometry of a Direct-SCAL wide prompt grouped BF16 routed MoE (`C = 32`):
+/// The checked geometry of a Direct-SCAL wide prompt grouped routed MoE (`C = 32`), the same
+/// for BF16 and FP8 experts:
 /// 280 slots at `T = 128`, 312 at 256 and 376 at 512, in whole lists of 64.
 ///
 /// Only [`DirectGrouped::new`] makes one, so a graph builder that holds it has already
@@ -663,7 +664,7 @@ impl DirectGrouped {
         let wide = t > 64 && t.is_power_of_two() && t <= 4 * GROUP_MAX_SLOTS;
         if !wide || (experts_per_tok, n_experts) != (8, 256) || 64 * grouped_lists(t) > GROUP_MAX_SLOTS {
             return Err(format!(
-                "direct grouped BF16 MoE requires a power of two above 64 rows whose slots fit \
+                "direct grouped MoE requires a power of two above 64 rows whose slots fit \
                  {GROUP_MAX_SLOTS}, K=8, NE=256 \
                  (got T={t}, K={experts_per_tok}, NE={n_experts})"
             ));
@@ -955,6 +956,8 @@ fn append_single_wave_bf16(
 /// to a single pure MME activation with zero post-GEMM TPC scale nodes; per-row activation scales
 /// (`x_scale`, `a_scale`) and per-channel weight scales (`EW12_scale`, `EW3_scale`) are fused into
 /// `gaudium_moe_wave_swiglu_fp8` and `gaudium_moe_wave_comb_fp8`.
+///
+/// `geom` is [`wave_geometry`] of the step, or that of a [`DirectGrouped`] prompt step.
 #[allow(clippy::too_many_arguments)]
 pub fn append_wave_moe_fp8(
     gb: &mut GraphBuilder,
@@ -967,6 +970,7 @@ pub fn append_wave_moe_fp8(
     wpfx: &str,
     lpfx: &str,
     t: u64,
+    geom: WaveGeometry,
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
 ) -> NodeId {
@@ -980,6 +984,7 @@ pub fn append_wave_moe_fp8(
         wpfx,
         lpfx,
         t,
+        geom,
         meta_layer_idx,
         dense_mme_before,
         |_, _| mo,
@@ -1003,6 +1008,7 @@ pub fn append_wave_moe_fp8_deferred(
     wpfx: &str,
     lpfx: &str,
     t: u64,
+    geom: WaveGeometry,
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
     emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
@@ -1017,6 +1023,7 @@ pub fn append_wave_moe_fp8_deferred(
         wpfx,
         lpfx,
         t,
+        geom,
         meta_layer_idx,
         dense_mme_before,
         emit_mo,
@@ -1034,6 +1041,7 @@ fn append_wave_moe_fp8_with_mo(
     wpfx: &str,
     lpfx: &str,
     t: u64,
+    geom: WaveGeometry,
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
     emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
@@ -1042,7 +1050,6 @@ fn append_wave_moe_fp8_with_mo(
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
-    let geom = wave_geometry(ek, t, ne).expect("append_wave_moe_fp8 requires eligible WaveGeometry");
     let (c, b, w, s) = (geom.c, geom.wave_slots, geom.n_waves, geom.total_slots);
 
     for &(k, val) in MME_WAVE_GC_SETTINGS {

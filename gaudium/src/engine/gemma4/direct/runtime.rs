@@ -11,6 +11,7 @@ use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS,
 use super::reuse::Kept;
 use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
@@ -812,47 +813,42 @@ impl Resident {
         Ok(done)
     }
 
-    /// Reads a prompt from position 0, one tile at a time, and hands `see` what each layer's
-    /// matrices multiply: its input `h`, attention output `core`, MLP input `h2` and product `m`,
-    /// the prompt's rows of each in bf16. `embed` is a program of the first layer's input alone:
-    /// that layer's own program writes the next layer's input over it.
+    /// Reads the tile of prompt tokens `ids` at position `at` and folds what each layer's matrices
+    /// multiply into `cal`: its input `h`, attention output `core`, MLP input `h2` and product `m`.
+    /// `embed` is a program of the first layer's input alone: that layer's own program writes the
+    /// next layer's input over it.
     // TODO(rusty-bends-overhaul): each site is read between the program that writes it and the
     // next one that does, and only the rows that hold prompt tokens.
-    pub(super) fn observe(&mut self, ids: &[u32], embed: &PreparedDag, lease: &Lease, see: &mut dyn FnMut(usize, &str, &[u8])) -> Result<()> {
+    pub(super) fn observe(&mut self, ids: &[u32], at: usize, embed: &PreparedDag, lease: &Lease, cal: &Calibration) -> Result<()> {
         if self.layout.d.fp8 {
             return Err("activation scales are measured with BF16 matrices".into());
         }
-        if ids.len() > self.layout.ctx as usize {
-            return Err(format!("a {}-token prompt in a {}-position load", ids.len(), self.layout.ctx).into());
+        if ids.is_empty() || ids.len() > TILE as usize || at % TILE as usize != 0 || at + ids.len() > self.layout.ctx as usize {
+            return Err(format!("a tile of {} tokens at {at} in a {}-position load", ids.len(), self.layout.ctx).into());
         }
         let d = self.layout.d.clone();
-        let units = units(&d);
         let a = self.layout.tile[0];
-        for (tile, chunk) in ids.chunks(TILE as usize).enumerate() {
-            let at = tile * TILE as usize;
-            self.inputs(chunk, at as u32)?;
-            let rows = chunk.len() as u64;
-            let nch = (at + chunk.len() - 1) / CHUNK as usize + 1;
+        let site = |layer: usize, what: &str, width: u64, span: Span| Site { name: format!("L{layer}_{what}"), width, span };
+        self.inputs(ids, at as u32)?;
+        let nch = (at + ids.len() - 1) / CHUNK as usize + 1;
+        lease.before_program()?;
+        self.session.run_sequence(&[embed])?;
+        cal.fold(&mut self.session, self.hbm, &[site(0, "h", d.hid, a.h)], ids.len())?;
+        for (i, u) in units(&d).iter().enumerate() {
             lease.before_program()?;
-            self.session.run_sequence(&[embed])?;
-            see(0, "h", &self.read(a.h, rows * d.hid * 2)?);
-            for (i, u) in units.iter().enumerate() {
-                lease.before_program()?;
-                let pr = self.progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-                let mut seq = vec![pr.tile.get(i).ok_or("a tile without its programs")?];
-                if let Unit::Front { global, .. } = *u {
-                    seq.extend(pr.between[0].seq(global, nch)?);
-                }
-                self.session.run_sequence(&seq)?;
-                let (Unit::Sliding { layer } | Unit::Tail { layer }) = *u else { continue };
-                let (_, dh) = d.heads(d.is_global(layer));
-                for (site, span, width) in [("core", a.core, d.nh * dh), ("h2", a.h2, d.hid), ("m", a.m, d.layer_inter(layer))] {
-                    see(layer, site, &self.read(span, rows * width * 2)?);
-                }
-                if layer + 1 < d.n_layers {
-                    see(layer + 1, "h", &self.read(a.h, rows * d.hid * 2)?);
-                }
+            let pr = self.progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
+            let mut seq = vec![pr.tile.get(i).ok_or("a tile without its programs")?];
+            if let Unit::Front { global, .. } = *u {
+                seq.extend(pr.between[0].seq(global, nch)?);
             }
+            self.session.run_sequence(&seq)?;
+            let (Unit::Sliding { layer } | Unit::Tail { layer }) = *u else { continue };
+            let (_, dh) = d.heads(d.is_global(layer));
+            let mut sites = vec![site(layer, "core", d.nh * dh, a.core), site(layer, "h2", d.hid, a.h2), site(layer, "m", d.layer_inter(layer), a.m)];
+            if layer + 1 < d.n_layers {
+                sites.push(site(layer + 1, "h", d.hid, a.h));
+            }
+            cal.fold(&mut self.session, self.hbm, &sites, ids.len())?;
         }
         Ok(())
     }

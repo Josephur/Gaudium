@@ -13,7 +13,7 @@ use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
     tpc::{
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         IndexSpace, Operand,
         Operand::{Input, Output},
         Tensor,
@@ -225,6 +225,18 @@ macro_rules! width {
                     Input(F32) => [128],
                     Output(Bf16) => [4096, $rows],
                 ),
+                // FP8 cast of the gated output for the W_o product. One point
+                // owns a pair of value heads, one 256-lane FP8 store.
+                "gaudium_gdn_post_fp8" => program!(
+                    "gdn_postd_fp8_k16r2s_gaudi2.o",
+                    "2fe01932c9249a8f578cc662f2445ca33b3a105594376d07fe2090f985e3b6eb671d09581572d264a0371b2db4aa4a8f",
+                    boxes([16, 1], [1, 1]), [$rows, 1 << 10], // sigmoid gate
+                    Input(F32) => [128, 32, $rows],
+                    Input(Bf16) => [12288, $rows],
+                    Input(F32) => [128],
+                    Input(F32) => [1],
+                    Output(Fp8_143) => [4096, $rows],
+                ),
                 // One stream of one row per point.
                 "gaudium_gdn_post" => program!(
                     "gdn_postd_k16r2s_gaudi2.o",
@@ -354,6 +366,16 @@ macro_rules! width {
                     Input(Bf16) => [8192, $rows],
                     Output(Bf16) => [4096, $rows],
                 ),
+                // The same gate with the FP8 cast of the W_o input.
+                "gaudium_attn_post_f32_fp8" => program!(
+                    "attn_post_f32_fp8_g2q8_gaudi2.o",
+                    "7c22b739c0d5bbe52d206467f2f8931bd85ccc4834862a6b083433cbe1c2ceb6a0486f0c1cf1b093d1cf1bdcc3829dbd",
+                    boxes([16, 1], [1, 1]), [$rows],
+                    Input(F32) => [256, 8 * $rows, 2],
+                    Input(Bf16) => [8192, $rows],
+                    Input(F32) => [1],
+                    Output(Fp8_143) => [4096, $rows],
+                ),
                 // Chain acceptance: the row of the last accepted token, the
                 // next cursor, the emitted ids and the unused leaf fix-up.
                 "gaudium_accept_t" => program!(
@@ -384,6 +406,7 @@ macro_rules! wide_kernels {
             match guid {
                 "gaudium_gdn_gate"
                 | "gaudium_gdn_post"
+                | "gaudium_gdn_post_fp8"
                 | "gaudium_ple_gate"
                 | "gaudium_attn_prep"
                 | "gaudium_qsa_prep"
@@ -392,7 +415,8 @@ macro_rules! wide_kernels {
                 | "gaudium_qsa_gather"
                 | "gaudium_qsa_sp_softmax"
                 | "gaudium_qsa_sp_out"
-                | "gaudium_attn_post_f32" => match rows {
+                | "gaudium_attn_post_f32"
+                | "gaudium_attn_post_f32_fp8" => match rows {
                     $($rows => width!($rows, 64)(guid),)+
                     _ => None,
                 },
@@ -516,6 +540,7 @@ fn views(args: &[Tensor], operands: &[Operand], dims: &[&[u32]]) -> Result<(), P
     }
     for ((arg, op), dims) in args.iter().zip(operands).zip(dims) {
         let bytes = match op {
+            Input(Fp8_143) | Output(Fp8_143) => 1,
             Input(Bf16) | Output(Bf16) => 2,
             Input(I32 | F32) | Output(I32 | F32) => 4,
             _ => return Err(PacketError::Job),

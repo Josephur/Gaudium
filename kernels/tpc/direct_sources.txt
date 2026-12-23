@@ -2,9 +2,13 @@ object accept_t_gaudi2.o accept_t_gaudi2.c
 object add_norm_fp8_gaudi2.o add_norm_fp8_gaudi2.c
 object add_norm_fp8y_gaudi2.o add_norm_fp8_gaudi2.c
 object add_norm_gaudi2.o add_norm_gaudi2.c
+object add_normp_gaudi2.o add_norm_gaudi2.c
+object attn128_combine_pair_gaudi2.o attn_combine_gaudi2.c
 object attn128_combine_vp_acc_gaudi2.o attn_combine_gaudi2.c
 object attn128_combine_vp_gaudi2.o attn_combine_gaudi2.c
 object attn128_combinex_gaudi2.o attn_combine_gaudi2.c
+object attn128_post_g8q4_gaudi2.o attn_post_f32_gaudi2.c
+object attn128_prep_g8q4_gaudi2.o attn_prep_gaudi2.c
 object attn_cols_exp_gaudi2.o attn_cols_exp_gaudi2.c
 object attn_cols_exp_out_gaudi2.o attn_cols_exp_gaudi2.c
 object attn_cols_finish_gaudi2.o attn_cols_finish_gaudi2.c
@@ -18,6 +22,7 @@ object attn_combine_pairc_gaudi2.o attn_combine_gaudi2.c
 object attn_combinex_gaudi2.o attn_combine_gaudi2.c
 object attn_cursors_gaudi2.o attn_cursors_gaudi2.c
 object attn_kexp8_gaudi2.o attn_kexp8_gaudi2.c
+object attn_post_f32_fp8_g2q8_gaudi2.o attn_post_f32_gaudi2.c
 object attn_post_f32_fp8_gaudi2.o attn_post_f32_gaudi2.c
 object attn_post_f32_g2q8_gaudi2.o attn_post_f32_gaudi2.c
 object attn_post_f32_gaudi2.o attn_post_f32_gaudi2.c
@@ -66,6 +71,7 @@ object direct_df_dvmap_gaudi2.o direct_df_dvmap_gaudi2.c
 object direct_df_embed_gaudi2.o direct_df_embed_gaudi2.c
 object direct_df_fold_sum_gaudi2.o direct_df_fold_sum_gaudi2.c
 object direct_df_mul_gaudi2.o direct_df_mul_gaudi2.c
+object direct_ds_taps4096_gaudi2.o direct_ds_taps_gaudi2.c
 object direct_ds_taps_gaudi2.o direct_ds_taps_gaudi2.c
 object direct_embed_gaudi2.o direct_embed_gaudi2.c
 object direct_f32_add_gaudi2.o direct_f32_add_gaudi2.c
@@ -86,6 +92,7 @@ object direct_rows_plan_gaudi2.o direct_rows_plan_gaudi2.c
 object direct_shortlist1_gaudi2.o direct_shortlist_gaudi2.c
 object direct_shortlist2_gaudi2.o direct_shortlist_gaudi2.c
 object direct_silu_gaudi2.o direct_silu_gaudi2.c
+object direct_swiglu_fp8_gaudi2.o moe_wave_gaudi2.c
 object direct_swiglu_gaudi2.o direct_swiglu_gaudi2.c
 object direct_wave_plan_gaudi2.o direct_wave_plan_gaudi2.c
 object ds_base_gaudi2.o ds_tail_gaudi2.c
@@ -131,6 +138,7 @@ object gdn_gate_gaudi2.o gdn_gate_gaudi2.c
 object gdn_posta_gaudi2.o gdn_posta_gaudi2.c
 object gdn_postb_gaudi2.o gdn_postb_gaudi2.c
 object gdn_postd_fp8_gaudi2.o gdn_post_gaudi2.c
+object gdn_postd_fp8_k16r2s_gaudi2.o gdn_post_gaudi2.c
 object gdn_postd_gaudi2.o gdn_post_gaudi2.c
 object gdn_postd_k16r2s_gaudi2.o gdn_post_gaudi2.c
 object gdn_postdp_k16r2s_gaudi2.o gdn_post_gaudi2.c
@@ -143,6 +151,7 @@ object gdn_prepsd_k16r2_gaudi2.o gdn_prep_dec_gaudi2.c
 object gdn_relayout_gaudi2.o gdn_relayout_gaudi2.c
 object gdn_solve_gaudi2.o gdn_solve_gaudi2.c
 object gdn_unit_gaudi2.o gdn_unit_gaudi2.c
+object hc_comb_norm_fp8_gaudi2.o hc_comb_norm_gaudi2.c
 object hc_comb_norm_gaudi2.o hc_comb_norm_gaudi2.c
 object hc_mix_gaudi2.o hc_mix_gaudi2.c
 object hc_norm_gaudi2.o hc_norm_gaudi2.c
@@ -204,10 +213,13 @@ object mg_softmax_gaudi2.o mg_softmax_gaudi2.c
 object mg_swa_stage_gaudi2.o mg_swa_stage_gaudi2.c
 object mg_swiglu_bf16_gaudi2.o mg_swiglu_bf16_gaudi2.c
 object mg_swiglu_fp8_gaudi2.o mg_swiglu_fp8_gaudi2.c
+object moe_act_fp8_gaudi2.o moe_act_gaudi2.c
 object moe_act_gaudi2.o moe_act_gaudi2.c
 object moe_mcomb_gaudi2.o moe_mme_gc_gaudi2.c
 object moe_mgather_gaudi2.o moe_mme_gc_gaudi2.c
 object moe_routesg_gaudi2.o moe_route_gaudi2.c
+object moe_wave_comb_fp8_gaudi2.o moe_wave_gaudi2.c
+object moe_wave_gather_fp8_gaudi2.o moe_wave_gaudi2.c
 object moe_wave_swiglu_gaudi2.o moe_wave_gaudi2.c
 object ple_conv_gaudi2.o ple_conv_gaudi2.c
 object ple_gate_gaudi2.o ple_gate_gaudi2.c
@@ -240,6 +252,7 @@ source 07cfb261ba33cdf8de277c966036c6e3921368885c74c7901fafca34231320c3 attn_col
 source 0a0109b361a8f0b5b73ebe5dc16040705e7189c13387eebb5e8eec83bd6cd6ec qsa_sp_out_gaudi2.c
 source 0a54528797c22f17cb295989dfc4e36a88029e0cfd5eb061f6576dba9a6a7f5b ik_argmax_gaudi2.c
 source 0abc6b38b3796866a61d68659d32372e5742bc8180c71c207e300f6087d5f5f4 samp_noise.h
+source 0c257d7f13936e0797f3fcb1bcf96535937f646eea5e513b97c5999fb6b0593a direct_ds_taps_gaudi2.c
 source 0d3564933902f3b98e6d7eecf651f8347e100cccf48aa0e37ab54be3b17cadbb add_norm_fp8_gaudi2.c
 source 0e87d4dae6b337720f801679c0bf4f31467eaeb39a5c30049dd679fe933bdf9b attn_qs16_gaudi2.c
 source 0f3be5ba5a2f330ba6b8f7c8898db299a3d9cf61cfd8e87f3b54110d8f0487bb direct_df_lanes.h
@@ -302,7 +315,6 @@ source 74efcf9aba0b4c72b8195a1c3d8ab152c6aa7d0cf9b9c4985d03b12fd14915a5 direct_w
 source 75392add66abc12a52fa95dac053ec39827099884ecea8f90242a5143c4a3b26 hc_norm_gaudi2.c
 source 76fd20832001986ff5a3fbfd8b60b8553fb7e37b821c19226c7794d47de7a0d5 attn_cols_finish_gaudi2.c
 source 790b0d12f8bbaab922622ea83292a7256e18a23d1e5b1669b4ee32cf6d357987 accept_t_gaudi2.c
-source 7a1adbe470fb899405de96cda1b1633c32ed94d12f456f7268cdc95b25b6d870 direct_ds_taps_gaudi2.c
 source 7b21e7c539ce739429ea68a4d8c02c3f6bfd78a9373ca47e80dd42ebce9e8c49 ik_softmax_gaudi2.c
 source 7c35ad4f7479c09f246488770ebf739c111eeca37b2e6d095c5cd090ca60e0a9 attn_kexp8_gaudi2.c
 source 7edf2f84366512b652602c94d60c123d5d0fefb64ecb5274eaaf3fd61d0c880d ik_w4_plan_gaudi2.c
@@ -336,6 +348,7 @@ source aae695e707f3ccd17ff7a5fca935cc2f2b47239946fa7f39528c001f0add9af6 gdn_f32v
 source aae9000a785cf6dd683ee7c8b3d227840716e771d3487ea739cc51be4f0d5e46 df_ctx_gaudi2.c
 source ac8600e5d52fe6774805d01bbd4ca9b979f2faf97f3b8fbdf9df3d9c18df569b attn_softmax16_ring_gaudi2.c
 source b03293790a7b1a65a4b7b9385d3ac268a881d1c07cf2c01cd0ba1cf89e789bf8 attn_shape.h
+source b1c35360a03d2d80445163579eb15c6302362e0dd00e48742caedafa4185ab61 moe_wave_gaudi2.c
 source b28243d06c7b222eba7a1a1dfd5fc62dfd54374978ae9f2f022c3937193e93bd ik_route_r_gaudi2.c
 source b39ca8353627502f443253e8826a58bd7f203a0ecebb4f7c9dce1d4442a4ce6e ga_qprep_gaudi2.c
 source b465b3ad2e71dd810be1bccc91fdb63b03df59008bfb673987ddc3867e891789 ga_argmax_gaudi2.c

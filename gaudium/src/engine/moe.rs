@@ -1279,9 +1279,9 @@ pub(crate) fn append_moe_sublayer_with(
     )
 }
 
-/// Direct-SCAL opt-in wide prompt (`T = 128` or `256`) BF16 routed MoE sublayer using `C = 8`
-/// (`6` lists / `S = 384` for `T = 128`, `8` lists / `S = 512` for `T = 256`) without altering
-/// Synapse `WAVE_BF16_MAX_T = 64` eligibility. `grouped` is the checked geometry and width.
+/// Direct-SCAL wide prompt routed MoE sublayer, with the experts in the format `moe_mode` names.
+/// `grouped` is the checked geometry and width; Synapse's own eligibility
+/// (`WAVE_BF16_MAX_T = 64`) stays as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_direct_grouped(
     gb: &mut GraphBuilder,
@@ -1291,6 +1291,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
     lpfx: &str,
     grouped: crate::engine::mme_moe::DirectGrouped,
     routed_group: u64,
+    moe_mode: crate::verified::Q4MoeMode,
     layer_node_start: Option<usize>,
 ) -> TensorId {
     append_moe_sublayer_inner(
@@ -1303,7 +1304,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
         true,
         routed_group,
         true,
-        crate::verified::Q4MoeMode::Q4MoeBf16,
+        moe_mode,
         false,
         layer_node_start,
         Some(grouped),
@@ -1499,7 +1500,16 @@ fn append_moe_sublayer_inner(
             && fp8_routed
             && wpfx.starts_with('L')
             && crate::engine::mme_moe::mme_wave_fp8_eligible(spec, true, keep_cal, t);
-        if use_mme_wave_fp8 && gb.fp8_weights() {
+        assert!(
+            direct_grouped.is_none() || (!keep_cal && wpfx.starts_with('L')),
+            "a direct grouped MoE requires a plain trunk layer"
+        );
+        let fp8_wave = match direct_grouped {
+            Some(grouped) => fp8_routed.then(|| grouped.geometry()),
+            None if use_mme_wave_fp8 => crate::engine::mme_moe::wave_geometry(ek, t, ne),
+            None => None,
+        };
+        if let Some(geom) = fp8_wave.filter(|_| gb.fp8_weights()) {
             // Silicon A/B proved deferring FP8 `W_down` (`fp8_gemm_bf16`) after `last_w3` saves
             // 0.21-0.36 ms/step across K=0..7 by unblocking Wave 0 `W12` behind `moe_act_fp8`,
             // whereas BF16 `W_down` in `hybrid-moe-fp8` / BF16 already overlaps `mw_plan` +
@@ -1527,6 +1537,7 @@ fn append_moe_sublayer_inner(
                 wpfx,
                 lpfx,
                 t,
+                geom,
                 meta_idx,
                 &dense_mme_before,
                 emit_w_down,
@@ -1534,11 +1545,7 @@ fn append_moe_sublayer_inner(
             return sr;
         }
         let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
-        if let Some(grouped) = direct_grouped {
-            assert!(
-                !fp8_routed && !keep_cal && wpfx.starts_with('L'),
-                "direct grouped BF16 MoE requires plain BF16 trunk layer"
-            );
+        if let Some(grouped) = direct_grouped.filter(|_| !fp8_routed) {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
@@ -1560,13 +1567,13 @@ fn append_moe_sublayer_inner(
             );
             return sr;
         }
-        if use_mme_wave_bf16 || use_mme_wave_fp8 {
+        if use_mme_wave_bf16 || fp8_wave.is_some() {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
-            if use_mme_wave_fp8 {
+            if let Some(geom) = fp8_wave {
                 crate::engine::mme_moe::append_wave_moe_fp8(
                     gb,
                     spec,
@@ -1578,6 +1585,7 @@ fn append_moe_sublayer_inner(
                     wpfx,
                     lpfx,
                     t,
+                    geom,
                     meta_idx,
                     &dense_mme_before,
                 );

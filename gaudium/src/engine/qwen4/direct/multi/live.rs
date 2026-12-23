@@ -14,7 +14,7 @@ use crate::{
     engine::{
         mem_report::MemReport,
         qwen4::HostPle,
-        qwen4_ple::PleContext,
+        qwen4_ple::{PleAhead, PleContext},
         ModelSpec,
     },
     live_report::LiveReporter,
@@ -35,6 +35,8 @@ pub(super) struct Part {
 pub(super) struct Pair<'a> {
     pub(super) plan: &'a RowsPlan,
     pub(super) bindings: RowsBindings<'a>,
+    /// The programs serve a step that ends at or before this position ([`super::front`]).
+    until: u64,
     pub(super) programs: [Vec<Part>; 2],
     // When vision is enabled, projected rows replace just the token
     // gathers. Both paths share one target program per state parity.
@@ -86,7 +88,7 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true])
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true], p.max_ctx)
     }
 
     fn with_vision(
@@ -100,11 +102,12 @@ impl<'a> Pair<'a> {
         // The state parities to prepare programs for ([`settle`]: a prompt width that commits
         // its state needs only the even one).
         parities: &[bool],
+        until: u64,
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
-        let storage = s.alloc_compact_routes(route_bytes(t))?;
+        let storage = s.alloc_compact_routes(if until == p.max_ctx { route_bytes(p)? } else { front_route_bytes(p, until)? })?;
         let bind = || p.bind(buf.model.span(), buf.scratch.span());
         let seq = Bound {
             p,
@@ -113,7 +116,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower(storage.span())?;
+        .lower_front(storage.span(), until)?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut slots = BTreeMap::new();
@@ -148,7 +151,7 @@ impl<'a> Pair<'a> {
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower(storage.span())?;
+                let seq = b.lower_front(storage.span(), until)?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -242,6 +245,7 @@ impl<'a> Pair<'a> {
         Ok(Self {
             plan: p,
             bindings,
+            until,
             programs: pairs,
             lookup,
             storage,
@@ -279,6 +283,8 @@ struct Session<'s, 'p> {
     counters: Option<(Reports, Reports)>,
     /// Set when the prompt widths hold only their even programs.
     settle: Option<settle::Settle>,
+    /// Embedding rows of the next prompt tile, read during the last one.
+    ahead: Option<PleAhead>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -358,6 +364,48 @@ impl Lane {
         Ok(())
     }
 }
+/// Whether a program for the first `until` positions may run `t` rows from `pos`: it reads no key
+/// and writes no score past `until`.
+// TODO(rusty-bends-overhaul): no program runs a step that ends past its limit, and the program of
+// the whole context serves every step inside the context.
+fn serves(until: u64, pos: usize, t: usize) -> bool {
+    pos.checked_add(t).is_some_and(|end| end as u64 <= until)
+}
+
+impl<'p> Session<'_, 'p> {
+    /// A second program of the loaded wide prompt tile `p` for the [`front`] of the context, on the
+    /// same buffers, state and kernels. It loads last and only into command pages and route words
+    /// nothing else took: without it every wide tile runs the program for the whole context.
+    // TODO(rusty-bends-overhaul): the two programs of a width differ only in index activations past
+    // `until`, so a tile that ends at or before it leaves the same state, K/V and logits by either.
+    fn add_front(&mut self, p: &'p RowsPlan, lib: &Library) -> Result<()> {
+        let Some(until) = front(p.max_ctx) else { return Ok(()) };
+        self.lease.verify()?;
+        let t = p.rows;
+        let taken: u64 = self.pairs.iter().map(|pair| pair.storage.bytes()).sum();
+        let routes = front_route_bytes(p, until)?;
+        if taken + routes > ROUTE_ARENA {
+            eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions: no room for its {routes} bytes of route words beside {taken}, left out");
+            return Ok(());
+        }
+        let before = self.s.free_command_pages();
+        let auth = lib.authenticate(rows::Rows::new(t.min(8).try_into()?)?)?;
+        match Pair::with_vision(self.s, self.lease, self.buf, p, &auth, false, false, &[false], until) {
+            Ok(pair) => {
+                pair.verify(self.s)?;
+                self.pairs.push(pair);
+                let pages = before.saturating_sub(self.s.free_command_pages());
+                eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions takes {pages} command pages");
+                Ok(())
+            }
+            Err(e) if short_of_pages(&e.to_string()) => {
+                eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions: no room in the command pages ({before} free), left out");
+                Ok(())
+            }
+            Err(e) => Err(format!("Direct prompt width T{t}, first {until} positions: {e}").into()),
+        }
+    }
+}
 impl Session<'_, '_> {
     fn verify(&mut self) -> Result<()> {
         self.lease.verify()?;
@@ -384,9 +432,11 @@ impl Session<'_, '_> {
         }
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
-        self.step_with(l, input, None, None).map(|(r, _)| r)
+        self.step_with(l, input, None, None, None).map(|(r, _)| r)
     }
-    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, commit_rows: Option<usize>) -> Result<(Reply, bool)> {
+    /// One step of `input`. A prompt tile commits `commit_rows` of its rows, and `next` is the
+    /// tile expected after it: its embedding rows are read while the card works.
+    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, commit_rows: Option<usize>, next: Option<Vec<i32>>) -> Result<(Reply, bool)> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
@@ -398,7 +448,8 @@ impl Session<'_, '_> {
         let pair = self
             .pairs
             .iter()
-            .find(|p| p.plan.rows == t as u64)
+            .filter(|p| p.plan.rows == t as u64 && serves(p.until, l.pos, t))
+            .min_by_key(|p| p.until)
             .ok_or("width unavailable")?;
         if input.iter().any(|&i| !(0..248320).contains(&i))
             || l.slot >= l.prev
@@ -430,14 +481,21 @@ impl Session<'_, '_> {
         let rp_word = replay::encode_rp_control(l.rp_first, effective_commit, t, commit_capable)?;
         let span = |n: &str| pair.bindings.tensor(n, l.odd);
         let start = self.counters.map(|_| Instant::now());
-        let mut ple = vec![0; 4096 * t];
         let table = &self.ple.tables[0].1;
-        if cfg!(feature = "q4-direct-single") && commit_rows.is_some() && t <= 64 {
-            // Avoid spawning a worker per group of 16 embedding rows on short prompts.
-            table.lookup_with_worker_limit(&l.ctx, input, &mut ple, 8)?;
-        } else {
-            table.lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
-        }
+        let ahead = self.ahead.take().and_then(|a| a.matching(&l.ctx, input));
+        let ple = match ahead {
+            Some(rows) => rows,
+            None => {
+                let mut rows = vec![0; 4096 * t];
+                if cfg!(feature = "q4-direct-single") && commit_rows.is_some() && t <= 64 {
+                    // Avoid spawning a worker per group of 16 embedding rows on short prompts.
+                    table.lookup_with_worker_limit(&l.ctx, input, &mut rows, 8)?;
+                } else {
+                    table.lookup_bf16_bytes(&l.ctx, input, &mut rows)?;
+                }
+                rows
+            }
+        };
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
@@ -491,43 +549,59 @@ impl Session<'_, '_> {
         } else {
             t
         };
-        for part in &pair.programs[parity] {
-            let r = self.s.run(&part.program)?;
-            let routed_ok = if trimmed {
-                let batches_per_layer = route_batches(t as u64) as u32;
-                let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
-                    part.batches / batches_per_layer
-                } else {
-                    0
-                };
-                rows::trimmed_t64_counters(
-                    section_layers,
-                    active_rows,
-                    r.mme_patched.into(),
-                    r.mme_skipped.into(),
-                )
-            } else {
-                rows::counters(
-                    pair.widths,
-                    part.batches,
-                    r.mme_patched.into(),
-                    r.mme_skipped.into(),
-                )
-            };
-            if r.mme_passthrough != part.stock || !routed_ok {
-                return Err(format!(
-                    "T{t} step routing {}/{}/{} expected stock={}",
-                    r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
-                )
-                .into());
-            }
-            if let Some((stats, _)) = &mut self.counters {
-                stats.add(&r);
-            }
-            self.lease.verify()?;
-        }
+        // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
+        let (done, ahead) = std::thread::scope(|scope| {
+            let reader = next.map(|tokens| {
+                let mut ctx = l.ctx.clone();
+                ctx.advance(&input[..commit_rows.unwrap_or(t)]);
+                scope.spawn(move || PleAhead::read(table, ctx, tokens))
+            });
+            let done = (|| -> Result<()> {
+                for part in &pair.programs[parity] {
+                    let r = self.s.run(&part.program)?;
+                    let routed_ok = if trimmed {
+                        let batches_per_layer = route_batches(t as u64) as u32;
+                        let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
+                            part.batches / batches_per_layer
+                        } else {
+                            0
+                        };
+                        rows::trimmed_t64_counters(
+                            section_layers,
+                            active_rows,
+                            r.mme_patched.into(),
+                            r.mme_skipped.into(),
+                        )
+                    } else {
+                        rows::counters(
+                            pair.widths,
+                            part.batches,
+                            r.mme_patched.into(),
+                            r.mme_skipped.into(),
+                        )
+                    };
+                    if r.mme_passthrough != part.stock || !routed_ok {
+                        return Err(format!(
+                            "T{t} step routing {}/{}/{} expected stock={}",
+                            r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
+                        )
+                        .into());
+                    }
+                    if let Some((stats, _)) = &mut self.counters {
+                        stats.add(&r);
+                    }
+                    self.lease.verify()?;
+                }
+                Ok(())
+            })();
+            (done, reader.and_then(|r| r.join().ok()).flatten())
+        });
+        done?;
+        self.ahead = ahead;
         let readback = uploaded.map(|_| Instant::now());
-        let tokens = words(&self.buf.read(self.s, span("tokens")?)?)?;
+        // TODO(rusty-bends-overhaul): a tile without a vocabulary product never holds the prompt's
+        // last row, so no caller uses its tokens.
+        let tokens = if wide { vec![0; t] } else { words(&self.buf.read(self.s, span("tokens")?)?)? };
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
             return Err(format!("invalid row readout {tokens:?}").into());
         }
@@ -594,10 +668,10 @@ impl Setup {
         widen(spec, max_ctx, &mut plans, &[&[32], &[64]], fits(ARENAS[1]))?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
         let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest) && dir.is_some();
-        if prefill_commit && widest == 64 {
+        if prefill_commit && widest == 64 && super::super::wide_prompt::reads_wide(spec) {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
-            widen(spec, max_ctx, &mut plans, &[&[256, 128]], fits(ARENAS[0]))?;
+            widen(spec, max_ctx, &mut plans, &[&[512, 256, 128]], fits(ARENAS[0]))?;
         }
         // (the whole load with one kept position, as the widths: more positions give way to it)
         let arena = command_arena(prompt_only(widest), limit, |arena| Ok(memory(&plans, slots.min(1), arena)?.planned()))?;
@@ -633,6 +707,7 @@ impl Setup {
         ple: &'a HostPle,
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
+        fp8: &packed::Fp8Source,
         vision: Option<(crate::vision::VisionSpec, Site)>,
         kernels: &Path,
     ) -> Result<Resident<'a, 'b>> {
@@ -652,7 +727,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true])
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true], p.max_ctx)
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -693,6 +768,7 @@ impl Setup {
             counters: None,
             // Set once the prompt widths are in.
             settle: None,
+            ahead: None,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -704,11 +780,12 @@ impl Setup {
             ),
         };
         session.verify()?;
-        packed::upload(
+        packed::upload_with(
             &self.plans[0],
             &session.pairs[0].bindings,
             store,
             spec,
+            fp8,
             session.s,
             buf.model,
             lease,
@@ -785,7 +862,7 @@ impl Memory {
         let layout = &plans.first().ok_or("missing target widths")?.layout;
         let banks = packed::catalog(&plans[0])?;
         for p in &plans[1..] {
-            if p.layout != *layout || p.max_ctx != plans[0].max_ctx || packed::catalog(p)? != banks {
+            if p.layout != *layout || p.max_ctx != plans[0].max_ctx || !packed::uses_only(p, &banks)? {
                 return Err("incompatible target layouts".into());
             }
         }
@@ -962,7 +1039,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             // The target pair, then the drafter's programs for the same width: both or neither.
             let (vision, prefill) = (vision && !p.prompt_only, commit && !p.prompt_only);
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities) {
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities, p.max_ctx) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -994,6 +1071,9 @@ impl<'a, 'b> Resident<'a, 'b> {
                 Err(e) => return Err(format!("Direct prompt width T{}: {e}", p.rows).into()),
             }
         }
+        if let Some((p, lib)) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.prompt_only && loaded.contains(&p.rows)) {
+            s.add_front(p, lib)?;
+        }
         if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
             s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
         }
@@ -1014,14 +1094,14 @@ impl<'a, 'b> Resident<'a, 'b> {
                 group::COMB_PAD
             );
         }
-        self.keep_positions(setup, kept::grid(loaded.iter().copied()))?;
+        self.keep_positions(setup, &loaded)?;
         Ok(loaded)
     }
 
-    /// Prepares the kept prompt positions, on multiples of `tile` rows ([`kept::grid`]).
+    /// Prepares the kept prompt positions for the prompt `widths` that loaded ([`kept::table`]).
     /// Last: a prompt width speeds up every request, so where the command space is short
     /// it is a position that is left out.
-    fn keep_positions(&mut self, setup: &Setup, tile: u64) -> Result<()> {
+    fn keep_positions(&mut self, setup: &Setup, widths: &[u64]) -> Result<()> {
         let [slots, bytes] = setup.kept;
         if slots == 0 {
             return Ok(());
@@ -1035,7 +1115,7 @@ impl<'a, 'b> Resident<'a, 'b> {
         if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
             return Err("a Direct prefix slot differs from its plan".into());
         }
-        self.kept = kept::Kept::prepare(s, slots, &live, tile)?;
+        self.kept = kept::Kept::prepare(s, slots, &live, widths)?;
         Ok(())
     }
 }
@@ -1049,6 +1129,7 @@ impl Resident<'_, '_> {
     pub(in crate::engine::qwen4::direct) fn keep_on_disk(
         &mut self,
         cfg: &crate::prompt_store::Config,
+        weights: &str,
         kernels: &Path,
         target: &Path,
         draft: Option<&Path>,
@@ -1069,8 +1150,7 @@ impl Resident<'_, '_> {
         let mut key = Disk::identity("Qwen4 Direct 1", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
         key.extend([
             ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))),
-            // (another weight format has other bytes)
-            ("weights", format!("BF16, {} bytes", plan.layout.weights)),
+            ("weights", format!("{weights}, {} bytes", plan.layout.weights)),
             ("layout", Disk::layout(&live, &rows)?),
         ]);
         let areas = [&[s.buf.model, s.buf.ids][..], &areas].concat();
@@ -1103,6 +1183,22 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    /// The program for the front of the context takes a tile up to its limit, not one row past it,
+    /// and the whole one takes what is left.
+    #[test]
+    fn the_front_program_serves_only_tiles_that_end_inside_its_limit() {
+        for ctx in [65_536u64, 262_144, 1_048_576] {
+            let until = front(ctx).unwrap();
+            for t in [128usize, 256, 512] {
+                let edge = until as usize - t;
+                assert!(serves(until, 0, t) && serves(until, edge, t));
+                assert!(!serves(until, edge + 8, t) && !serves(until, edge + 64, t) && !serves(until, until as usize, t));
+                assert!(serves(ctx, edge + 8, t) && serves(ctx, ctx as usize - t, t) && !serves(ctx, ctx as usize - t + 8, t));
+                assert!(!serves(ctx, usize::MAX, t));
+            }
+        }
+    }
 
     #[test]
     fn only_a_shortage_of_command_pages_leaves_a_prompt_width_out() {

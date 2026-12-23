@@ -358,16 +358,24 @@ impl ModelText {
         tok.token_id(name.as_str().or_else(|| name.get("content")?.as_str())?)
     }
 
-    /// The tokens a model reads when it is sent `text`: one user message in its chat template, or
-    /// the begin token and the text where it has no template. The begin token and the turn markers
-    /// carry a model's largest activations, so a calibration has to see them. The second value names
-    /// the framing for the table the calibration writes.
+    /// The tokens a model reads when `text` is a conversation: its first third a user message, its
+    /// second the model's answer, its last another user message, in the chat template; one user
+    /// message where the text is too short, and the begin token and the text where the model has no
+    /// template. The begin token and the turn markers carry a model's largest activations, so a
+    /// calibration has to see them. The second value names the framing for the table the calibration
+    /// writes.
     // TODO(rusty-bends-overhaul): the ids hold the text's own tokens and every marker a request adds.
     pub fn request_ids(&self, tok: &Tokenizer, text: &str) -> Result<(Vec<i32>, &'static str), String> {
         if self.chat_template_source().is_some() {
-            let turn = [("role", "user"), ("content", text)].map(|(k, v)| (k.to_string(), JsonValue::Str(v.into())));
-            let asked = crate::server::render_messages(&self.path, vec![JsonValue::Object(turn.into())])?;
-            return Ok((tok.encode(&asked, true), "chat template"));
+            let turn = |(role, content): (&str, &str)| {
+                JsonValue::Object([("role", role), ("content", content)].map(|(k, v)| (k.to_string(), JsonValue::Str(v.into()))).into())
+            };
+            let (turns, framing) = match thirds(text) {
+                Some([ask, answer, next]) => (vec![("user", ask), ("assistant", answer), ("user", next)], "chat template, user and assistant turns"),
+                None => (vec![("user", text)], "chat template"),
+            };
+            let asked = crate::server::render_messages(&self.path, turns.into_iter().map(turn).collect())?;
+            return Ok((tok.encode(&asked, true), framing));
         }
         let begin = self.begin_id(tok);
         let framing = if begin.is_some() { "begin token" } else { "raw" };
@@ -490,6 +498,15 @@ fn gguf_vocab_len(g: &Gguf) -> u64 {
     g.kv("tokenizer.ggml.tokens")
         .and_then(|x| x.as_array())
         .map_or(0, |a| a.len())
+}
+
+/// `text` in three parts of about one length, cut before white space (`None`: it has none there).
+// TODO(rusty-bends-overhaul): the parts are the text, in order, and none is blank.
+fn thirds(text: &str) -> Option<[&str; 3]> {
+    let cut = |from: usize| text.char_indices().find(|&(i, c)| i >= from && c.is_whitespace()).map(|(i, _)| i);
+    let (a, b) = (cut(text.len() / 3)?, cut(text.len() * 2 / 3)?);
+    let parts = [&text[..a], text.get(a..b)?, &text[b..]];
+    parts.iter().all(|p| !p.trim().is_empty()).then_some(parts)
 }
 
 /// The text of token `id` of a GGUF vocabulary, when the id names one.
@@ -844,6 +861,14 @@ mod tests {
         // a template says where the markers go, and nothing is added to it
         let (got, [bos, turn]) = ids(r#"{"bos_token":"<bos>","chat_template":"{{ bos_token }}<turn>{{ messages[0].content }}<turn>"}"#);
         assert_eq!(got, (vec![bos, turn, turn, turn], "chat template"));
+        // a text of some length is a conversation, with the markers of the model's own turn
+        assert_eq!(thirds("one two three four five six"), Some(["one two three", " four", " five six"]));
+        assert_eq!(thirds("oneword"), None);
+        let config = r#"{"bos_token":"<bos>","chat_template":"{% for m in messages %}{% if m.role == 'assistant' %}<bos>{% else %}<turn>{% endif %}{% endfor %}"}"#;
+        std::fs::write(d.join("tokenizer_config.json"), config).unwrap();
+        let mt = ModelText::open(&d).unwrap();
+        let got = mt.request_ids(&mt.tokenizer().unwrap(), "one two three four five six").unwrap();
+        assert_eq!(got, (vec![turn, bos, turn], "chat template, user and assistant turns"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

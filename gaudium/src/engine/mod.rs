@@ -19,6 +19,8 @@ mod direct_batch_pick;
 pub(crate) mod direct_abi;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_batch_worker;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_calibrate;
 mod graph_shared;
 mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -40,6 +42,8 @@ mod direct_sampling;
 mod direct_select;
 pub(crate) mod direct_hbm;
 mod direct_trace;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_fp8;
 pub mod embed;
 pub mod fp8_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -502,7 +506,7 @@ pub trait GenEngine: Send {
     }
     /// FP8 activation-scale table gathered by a calibration load (`EngineConfig::fp8_calibrate`):
     /// the running maxima over every prefill run so far. `None`: not a calibration load.
-    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
         None
     }
     /// K/V calibration load (`EngineConfig::kv_calibrate`): reads the trunk's caches back after a
@@ -620,7 +624,7 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn release_vision_embeddings(&mut self) {
         qwen3::Qwen3Engine::release_vision_embeddings(self);
     }
-    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
         qwen3::Qwen3Engine::fp8_calibration(self)
     }
     fn kv_measure(&mut self, rows: u64) -> Result<(), String> {
@@ -700,7 +704,7 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
         gemma4::Gemma4Engine::spec_info(self)
     }
-    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
         gemma4::Gemma4Engine::fp8_calibration(self)
     }
     fn set_speculative(&mut self, on: bool) -> Result<(), String> {
@@ -795,7 +799,7 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
         inkling2::Inkling2Engine::spec_info(self)
     }
-    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
         inkling2::Inkling2Engine::fp8_calibration(self)
     }
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {

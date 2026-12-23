@@ -22,6 +22,7 @@ use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Rows of every single-lane replay ring and checkpoint pair, shared by all widths.
 pub const RING: u64 = 64;
@@ -31,8 +32,6 @@ pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
 pub const MAX_CTX: u64 = 1_048_576;
 // The selection kernel ranks every four-token block of the context in one row.
 const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
-/// Residual rows a DFlash2 drafter reads of a finished target step.
-const TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
 /// MME tiles of one launched product: a single descriptor list.
 pub(in super::super) const LIST_TILES: u32 = 64;
 /// Independent lanes in the two-slot speculative replay layout.
@@ -235,6 +234,8 @@ pub struct RowsPlan {
     pub dense: Vec<Dense>,
     /// Products left to the routed expert path.
     pub routed: usize,
+    /// Route table bytes of the step, counted once (`multi::route_bytes`).
+    pub(in super::super) routes: OnceLock<u64>,
 }
 
 fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
@@ -271,6 +272,21 @@ fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
+// TODO(rusty-bends-overhaul): every FP8 cast site owns one BF16 vector of its
+// scale and every scaled FP8 product one BF16 table of its output channels;
+// a name shared by two nodes keeps one size.
+/// The derived Direct constants of an FP8 graph, added to its model weights.
+fn fp8_constants(g: &GraphBuilder, weights: &mut BTreeMap<String, u64>) -> Result<()> {
+    for n in g.node_io_views() {
+        if let Some((name, bytes, _)) = crate::engine::direct_fp8::Derived::of_node(&n)? {
+            if *weights.entry(name.clone()).or_insert(bytes) != bytes {
+                return Err(format!("inconsistent FP8 constant {name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gather(name: &str) -> bool {
     let rest = crate::core::lanes::slot_bound(name).map_or(name, |(_, r)| r);
     split_layer(rest).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
@@ -302,7 +318,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
     ];
     let rest = crate::core::lanes::slot_bound(node.name).map_or(node.name, |(_, r)| r);
     kernel.iter().any(|p| node.guid.starts_with(p))
-        || matches!(node.guid, "gemm" | "batch_gemm")
+        || super::is_product(node.guid)
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
@@ -311,7 +327,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: usize, fp8: bool) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
     let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
     let mut reduced = Vec::new();
@@ -327,7 +343,11 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             let want = match field {
                 "mw_pos" => 32 * rows,
                 "mw_scnt" => 256 * lists,
-                "mw_xg2" | "mw_yb2" => 4096 * list * lists,
+                "mw_yb2" => 4096 * list * lists,
+                "mw_xg2" if !fp8 => 4096 * list * lists,
+                // (FP8 experts: one byte an entry, and one scale a slot row on each side)
+                "mw_xg8" if fp8 => 2048 * list * lists,
+                "mw_xs2" | "mw_as2" if fp8 => 4 * list * lists,
                 _ => {
                     let Some((n, field)) =
                         field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
@@ -339,7 +359,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
                     }
                     match field {
                         "GU" => list * 2048,
-                        "ACT" => list * 1024,
+                        "ACT" if !fp8 => list * 1024,
+                        "ACT8" if fp8 => list * 512,
                         _ => continue,
                     }
                 }
@@ -357,13 +378,20 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             active += 1;
         }
     }
-    if active != 40 * (4 + 2 * lists) {
+    let shared = if fp8 { 6 } else { 4 };
+    if active != layers as u64 * (shared + 2 * lists) {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{rows}"
         ));
     }
     *blocks = reduced;
     Ok(())
+}
+
+/// Layers of a step that run their experts. A `prompt_only` tile leaves out the last layer's:
+/// their output leads only to the vocabulary product, which it does not have.
+const fn expert_layers(prompt_only: bool) -> usize {
+    super::LAYERS - prompt_only as usize
 }
 
 /// Sections of a step that reuses scratch between its layers, drained one after the other: every
@@ -373,6 +401,45 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
 // TODO(rusty-bends-overhaul): every section covers whole layers, exactly one of them attention,
 // and keeps logical nodes <= 4096.
 pub(in crate::engine::qwen4::direct) const DRAINED_SECTIONS: usize = 10;
+
+/// A per-channel-scaled FP8 product of a step: its output, the scratch tensor its raw sums go to
+/// ([`RowsPlan::fp8_raw`]), the bytes of each, and whether it is a sequence product.
+type RawProduct<'a> = (&'a str, String, u64, bool);
+
+fn raw_products<'a>(g: &GraphBuilder, nodes: &[NodeIoView<'a>]) -> Result<Vec<RawProduct<'a>>> {
+    let mut raws = vec![];
+    for (i, node) in nodes.iter().enumerate() {
+        if !super::is_product(node.guid) {
+            continue;
+        }
+        let shape = geometry(g, i, node)?;
+        if shape.operands == "fp8_scaled" {
+            let output = node.outputs[0].name;
+            raws.push((output, RowsPlan::fp8_raw(output), 2 * shape.m * shape.n, sequence(node)));
+        }
+    }
+    Ok(raws)
+}
+
+/// Gives the raw sums of each scaled product a block of their own that lives as long as the
+/// product's output, so drained sections reuse it. Returns the bytes of the sequence products.
+// TODO(rusty-bends-overhaul): the raw sums and the scaled output of a product are live together
+// and therefore disjoint, and both have the same extent.
+fn stage_raw<'a>(blocks: &mut Vec<super::Block<'a>>, raws: &'a [RawProduct<'_>]) -> Result<u64> {
+    let mut sequence_bytes = 0;
+    for (output, raw, bytes, sequence) in raws {
+        let (first, last) = blocks
+            .iter()
+            .find(|b| b.members.iter().any(|(name, _, len)| name == output && len == bytes))
+            .map(|b| (b.first, b.last))
+            .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?;
+        blocks.push(super::Block { first, last, bytes: *bytes, members: vec![(raw, 0, *bytes)], offset: 0 });
+        if *sequence {
+            sequence_bytes += bytes.next_multiple_of(CACHE_LINE);
+        }
+    }
+    Ok(sequence_bytes)
+}
 
 // TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
 // section accessing any of its views. Every use outside a named layer, and
@@ -477,6 +544,11 @@ impl RowsPlan {
         (self.prompt_only || self.striped_indexer).then_some(DRAINED_SECTIONS)
     }
 
+    /// Layers whose experts this step runs, the first ones of the model.
+    pub(in crate::engine::qwen4::direct) fn expert_layers(&self) -> usize {
+        expert_layers(self.prompt_only)
+    }
+
     /// Plan the target rows of one step. The widths share every model region.
     // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
@@ -515,9 +587,9 @@ impl RowsPlan {
         if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
             return Err(format!("unsupported Direct wide prompt context {max_ctx}"));
         }
-        if !spec.moe_routed || spec.fp8_weights || spec.fp8_moe_experts {
+        if !super::super::wide_prompt::reads_wide(spec) {
             return Err(
-                "wide Direct prompt panel requires BF16 routed Qwen4-35B-A3B".into(),
+                "wide Direct prompt panel requires routed Qwen4-35B-A3B experts".into(),
             );
         }
         // Inherit the exact T=1..64 persistent Layout (RING=64 unchanged).
@@ -567,11 +639,13 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, rows)?;
+        grouped_workspace(&mut kept, rows, expert_layers(true), spec.fp8_moe_experts)?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+        let raws = raw_products(&g, &nodes)?;
+        sequence_bytes += stage_raw(&mut kept, &raws)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
-            if b.members.iter().any(|(name, _, _)| TAPS.contains(name)) {
+            if b.members.iter().any(|(name, _, _)| graphs::Q4_DRAFT_TAPS.contains(name)) {
                 b.last = DRAINED_SECTIONS - 1;
             }
         }
@@ -609,6 +683,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -641,7 +716,7 @@ impl RowsPlan {
             }
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -712,6 +787,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let mut own = None;
         for width in WIDTHS {
             let g = step(spec, width, max_ctx);
@@ -786,7 +862,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -849,6 +925,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -858,7 +935,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -884,6 +961,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -914,6 +992,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let g = graphs::build_q4_batched_decode_step_graph_mode(
             spec,
             max_ctx,
@@ -1011,7 +1090,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -1061,6 +1140,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1070,7 +1150,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -1101,6 +1181,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -1145,6 +1226,7 @@ impl RowsPlan {
             ..Default::default()
         };
         plain_plan.add_model_graph(&plain);
+        fp8_constants(&plain, &mut plain_plan.weights)?;
         // Retain only model weights from the single-lane reference graph so no
         // unused unprefixed third lane is allocated in KV, pairs, or step I/O.
         let mut src = Q4Plan {
@@ -1306,6 +1388,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1315,7 +1398,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -1346,6 +1429,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
         let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
         let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
@@ -1597,9 +1681,80 @@ impl RowsPlan {
         self.slot_spec
     }
 
+    /// The weight format of the products this plan runs, for reports.
+    pub(in super::super) fn weight_format(&self) -> &'static str {
+        if self.dense.iter().any(|d| d.shape.operands != "bf16") {
+            "FP8"
+        } else if self.layout.fp8_experts() {
+            "HYBRID-MOE-FP8"
+        } else {
+            "BF16"
+        }
+    }
+
     /// Whether the whole-step slab alone fits the on-chip memory.
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
+    }
+
+    /// The scratch tensor a per-channel-scaled FP8 product writes. Its
+    /// channel scale then writes the graph output: a step writes each byte
+    /// once, and the device dependency inference refuses an in-place rewrite.
+    pub(in super::super) fn fp8_raw(output: &str) -> String {
+        format!("{output}#raw")
+    }
+
+    /// The private slot words of one FP8 expert layer (`rows::Fp8::words`).
+    pub(in super::super) fn fp8_words(layer: usize) -> String {
+        format!("L{layer}_mw_words#raw")
+    }
+
+    // TODO(rusty-bends-overhaul): every scaled FP8 product stages into its own
+    // cache-line-aligned region of its output's extent, after every other
+    // activation and inside scratch_bytes, so the regions stay disjoint. The
+    // slot words of each routed layer up to eight rows follow the same rule.
+    fn stage_fp8(&mut self) -> Result<()> {
+        let scaled: Vec<(String, bool)> = self
+            .dense
+            .iter()
+            .filter(|d| d.shape.operands == "fp8_scaled")
+            .map(|d| (d.operands[2].clone(), d.sequence))
+            .collect();
+        let mut staged = vec![];
+        for (output, sequence) in scaled {
+            let bytes = self
+                .activations
+                .get(&output)
+                .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?
+                .bytes;
+            staged.push((Self::fp8_raw(&output), bytes, sequence));
+        }
+        if self.layout.fp8_experts() && self.rows <= 8 {
+            let bytes = super::super::rows::WORDS_BYTES;
+            staged.extend((0..super::LAYERS).map(|l| (Self::fp8_words(l), bytes, false)));
+        }
+        for (name, bytes, sequence) in staged {
+            let size = bytes
+                .checked_next_multiple_of(CACHE_LINE)
+                .ok_or("FP8 staging alignment overflow")?;
+            let r = Region {
+                offset: self.scratch_bytes,
+                bytes,
+            };
+            if !r.offset.is_multiple_of(CACHE_LINE)
+                || self.activations.insert(name.clone(), r).is_some()
+            {
+                return Err(format!("invalid FP8 staging {name}"));
+            }
+            self.scratch_bytes = self
+                .scratch_bytes
+                .checked_add(size)
+                .ok_or("FP8 staging overflow")?;
+            if sequence {
+                self.sequence_bytes += size;
+            }
+        }
+        Ok(())
     }
 
     // TODO(rusty-bends-overhaul): The model and the slab are aligned, disjoint and large enough for every region.
@@ -1741,6 +1896,12 @@ impl RowsBindings<'_> {
 impl RowsBindings<'_> {
     /// The indexer product of all rows, or one gathered plane per row and KV head.
     pub fn attention(&self, name: &str) -> Result<Vec<Fp32Gemm>> {
+        self.attention_front(name, u64::MAX)
+    }
+
+    /// [`Self::attention`] with the index product of a wide prompt step over the first `positions`
+    /// positions alone.
+    pub(in super::super) fn attention_front(&self, name: &str, positions: u64) -> Result<Vec<Fp32Gemm>> {
         let op = self
             .plan
             .attention
@@ -1752,7 +1913,7 @@ impl RowsBindings<'_> {
             self.tensor(b, false)?,
             self.tensor(c, false)?,
         ];
-        let products = op.bind(spans)?;
+        let products = op.bind_front(spans, positions / 4)?;
         match products.as_slice() {
             [whole] if whole.tile_count() > LIST_TILES => panels(op, spans, whole),
             _ => Ok(products),
@@ -1879,6 +2040,10 @@ impl Tile {
 mod tests;
 
 impl Layout {
+    /// Whether the routed banks hold FP8 codes with stacked channel scales.
+    pub(in super::super) fn fp8_experts(&self) -> bool {
+        self.fixed.contains_key("L0_EW12_scale")
+    }
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed
             .iter()

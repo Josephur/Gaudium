@@ -3705,8 +3705,8 @@ impl Gemma4Engine {
 
     /// The activation-scale table of a calibration load (`EngineConfig::fp8_calibrate`): the
     /// running maxima over every prefill so far. `None`: not a calibration load.
-    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
-        self.calib.as_ref().map(ActCalibrator::table)
+    pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.calib.clone()
     }
 
     /// Turns the loaded drafter off or on for the requests that follow (a self-check runs a

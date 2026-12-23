@@ -117,6 +117,10 @@ fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resu
     rows::dense(count, &[64], 4)?;
     rows::dense(act, &[512, gu.size[1], 64], 2)
 }
+/// Slot rows of all lists of a grouped pass of `t` rows.
+fn pooled_rows(t: u32) -> u32 {
+    (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32
+}
 fn row_grid(t: u32) -> IndexSpace {
     abi::grid([t, 1], t.div_ceil(16))
 }
@@ -132,7 +136,7 @@ fn check(
         return Err(PacketError::Job);
     }
     let row = |v: &Tensor| rows::dense(v, &[2048, t], 2);
-    let pooled = (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32;
+    let pooled = pooled_rows(t);
     let pool = |v: &Tensor| rows::dense(v, &[2048, pooled], 2);
     let positions = |v: &Tensor| rows::dense(v, &[8, t], 4);
     match (a, combine) {
@@ -215,12 +219,189 @@ fn programs_with_mode(t: u32, trim: bool) -> Result<[Program; 5]> {
     ])
 }
 
+// One point per four 128-value hidden chunks and a quarter of the rows.
+fn comb_space(t: u32) -> IndexSpace {
+    super::super::replay::boxes([16, t], [4, t / 4])
+}
+
+// TODO(rusty-bends-overhaul): every grouped FP8 position owns one code row
+// and one FP32 row scale inside the pooled batches.
+fn validate_gather_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let t = g.grid[0];
+    width(t)?;
+    let ([x, pos, xg, xs], [8]) = (a, s) else {
+        return Err(PacketError::Job);
+    };
+    if *g != row_grid(t) {
+        return Err(PacketError::Job);
+    }
+    let pooled = pooled_rows(t);
+    rows::dense(x, &[2048, t], 2)?;
+    rows::dense(pos, &[8, t], 4)?;
+    rows::dense(xg, &[2048, pooled], 1)?;
+    rows::dense(xs, &[1, pooled], 4)
+}
+
+fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([yb, s3, scale, pos, rid, rw, add, out], [8]) = (a, s) else {
+        return Err(PacketError::Job);
+    };
+    let t = pos.size[1];
+    width(t)?;
+    if *g != comb_space(t) {
+        return Err(PacketError::Job);
+    }
+    let pooled = pooled_rows(t);
+    rows::dense(yb, &[2048, pooled], 2)?;
+    rows::dense(s3, &[2048, 256], 4)?;
+    rows::dense(scale, &[1, pooled], 4)?;
+    for v in [pos, rid, rw] {
+        rows::dense(v, &[8, t], 4)?;
+    }
+    rows::dense(add, &[2048, t], 2)?;
+    rows::dense(out, &[2048, t], 2)
+}
+
+// TODO(rusty-bends-overhaul): one list of 64 slots, each as high as its pass makes them; the
+// kernel reads the height from its tensors. The words start at coordinate 0.
+fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let height = a.first().ok_or(PacketError::Job)?.size[1];
+    if !matches!(height, 8 | 32) || s != [0] || *g != abi::grid([64, 1], 4) {
+        return Err(PacketError::Job);
+    }
+    rows::swiglu_fp8_views(a, height, 64, 64, 0)
+}
+
+/// The FP8 gather, SwiGLU and combine of a grouped pass, in lists of 64 slots of
+/// [`grouped_slot_rows`] rows.
+fn fp8_programs(t: u32) -> Result<[Program; 3]> {
+    width(t)?;
+    let [mut gather, mut swiglu, mut comb] = rows::fp8_programs(rows::Rows::new(8)?);
+    swiglu.spec.validate = validate_swiglu_fp8;
+    gather.space = row_grid(t);
+    gather.spec.validate = validate_gather_fp8;
+    comb.space = comb_space(t);
+    comb.spec.validate = validate_comb_fp8;
+    Ok([gather, swiglu, comb])
+}
+
 impl Bound<'_> {
+    /// The grouped pass over FP8 expert banks. The route plan and its words
+    /// are the BF16 ones; the padded-row trim has no FP8 combine yet.
+    // TODO(rusty-bends-overhaul): each batch's SwiGLU reads the same 64 words
+    // as its W12 and W3 trains, and every scale row it writes is its own.
+    fn grouped_fp8(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
+        let t = u32::try_from(self.p.rows)?;
+        let [plan, copy, ..] = programs_with_mode(t, false)?;
+        let [gather, swiglu, combine] = fp8_programs(t)?;
+        let batches = route_batches(self.p.rows);
+        // Rows of one slot, and of one list of 64 slots.
+        let height = grouped_slot_rows(self.p.rows) as u32;
+        let list = 64 * u64::from(height);
+        let pooled = list * batches;
+        let (dim, ids) = ([2048, t], [8, t]);
+        let slots = [64 * batches as u32];
+        let name = |s: &str| format!("L{l}_{s}");
+        let tensor = |s: &str| self.t(&name(s));
+        let bank = |s: &str| self.b.bank(&name(s));
+        let pos = tensor("mw_pos")?;
+        let cnt = tensor("mw_scnt")?.subspan(0, 256 * batches)?;
+        let xg = tensor("mw_xg8")?.subspan(0, 2048 * pooled)?;
+        let xs = tensor("mw_xs2")?.subspan(0, 4 * pooled)?;
+        let yb = tensor("mw_yb2")?.subspan(0, 4096 * pooled)?;
+        let scale = tensor("mw_as2")?.subspan(0, 4 * pooled)?;
+        let words = self.id_lines.subspan(
+            self.p.rows * CACHE_LINE + l as u64 * batches * 512,
+            256 * batches,
+        )?;
+        if storage.overlaps(words) || !self.b.disjoint(words) {
+            return Err("overlapping expert words".into());
+        }
+        let routes = storage.subspan(offset, 512 * batches)?;
+        let v = |s, d: &[u32]| Tensor::dense(s, d);
+        let pooled = u32::try_from(pooled)?;
+        let mut ops = vec![
+            Work::kernel(
+                plan,
+                vec![v(tensor("rid")?, &ids)?, v(pos, &ids)?, v(words, &slots)?, v(cnt, &slots)?],
+                None,
+            )?,
+            Work::kernel(
+                gather,
+                vec![
+                    v(tensor("h2")?, &dim)?,
+                    v(pos, &ids)?,
+                    v(xg, &[2048, pooled])?,
+                    v(xs, &[1, pooled])?,
+                ],
+                None,
+            )?,
+        ];
+        let input = g2cf_mme_desc::Input::Fp8_143 {
+            bias_a: crate::engine::direct_fp8::FP8_BIAS,
+            bias_b: crate::engine::direct_fp8::FP8_BIAS,
+        };
+        for batch in 0..batches {
+            let route = routes.subspan(batch * 512, 512)?;
+            let w = words.subspan(batch * 256, 256)?;
+            let at = |i| route.subspan(i * 256u64, 256);
+            for i in 0u64..2 {
+                let (out, off) = SLICE.descriptor(storage, at(i)?)?;
+                ops.push(Work::kernel(copy, vec![v(w, &[64])?, out], Some(off))?);
+            }
+            let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
+                Ok(Work::Routed(
+                    CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, k * n, c, at(i)?)?,
+                    64,
+                ))
+            };
+            let sub = |s: &str, n: u64| -> Result<Span> {
+                Ok(tensor(&format!("mw_w{batch}_{s}"))?.subspan(0, n)?)
+            };
+            let gu = sub("GU", list * 2048)?;
+            let act = sub("ACT8", list * 512)?;
+            let rows = |s: Span, n: u64| s.subspan(batch * list * n, list * n);
+            ops.push(train(2048, 1024, rows(xg, 2048)?, bank("EW12")?, gu, 0)?);
+            ops.push(Work::kernel(
+                swiglu,
+                vec![
+                    v(gu, &[1024, height, 64])?,
+                    v(bank("EW12_scale")?, &[1024, 256])?,
+                    v(rows(xs, 4)?, &[1, height, 64])?,
+                    v(cnt.subspan(batch * 256, 256)?, &[64])?,
+                    v(w, &[64])?,
+                    v(act, &[512, height, 64])?,
+                    v(rows(scale, 4)?, &[1, height, 64])?,
+                ],
+                Some(0),
+            )?);
+            ops.push(train(512, 2048, act, bank("EW3")?, rows(yb, 4096)?, 1)?);
+        }
+        ops.push(Work::kernel(
+            combine,
+            vec![
+                v(yb, &[2048, pooled])?,
+                v(bank("EW3_scale")?, &[2048, 256])?,
+                v(scale, &[1, pooled])?,
+                v(pos, &ids)?,
+                v(tensor("rid")?, &ids)?,
+                v(tensor("rw")?, &ids)?,
+                v(tensor("mo")?, &dim)?,
+                v(tensor("mlp_sr")?, &dim)?,
+            ],
+            None,
+        )?);
+        Ok(ops)
+    }
+
     // TODO(rusty-bends-overhaul): each assignment owns one row of the group.
     // W12 and W3 see the same 64 words and use exactly the same position indices.
     pub(super) fn grouped(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
         if l >= LAYERS {
             return Err("bad expert layer".into());
+        }
+        if self.p.layout.fp8_experts() {
+            return self.grouped_fp8(l, storage, offset);
         }
         let t = u32::try_from(self.p.rows)?;
         let trim = t64_route_trim(

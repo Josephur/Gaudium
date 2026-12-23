@@ -91,17 +91,15 @@ pub(super) fn admit_for(
     max_ctx: u64,
 ) -> Reply<(usize, SequenceBudget)> {
     if (remote && p.temperature != 0.0)
-        || p.force_tokens.is_some()
         // (a worker's parent owns the picks; a local request with penalties, logit_bias or a
         // grammar runs at K=0 with the host's pick below)
-        || (remote && p.host_picked())
-        || p.logprobs.is_some()
+        || (remote && (p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
         || p.sample_check
         || (!remote && p.insight.is_some())
         || p.ghost.is_some()
         || p.steer.is_some()
     {
-        return Err("Direct block verification needs an unforced request without steering, penalties or diagnostics".into());
+        return Err("Direct block verification needs a request without steering or diagnostics, and a worker one whose picks its parent makes".into());
     }
     let mut base = p.clone();
     base.force_draft_k = None;
@@ -124,7 +122,8 @@ pub(super) fn admit_for(
         return Ok((pin as usize, budget));
     }
     // TODO(rusty-bends-overhaul): a host-picked local request keeps the drafter; its reader picks each verified row in order.
-    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) {
+    // (a reference stream is scored one row at a time)
+    let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() {
         0
     } else {
         if p.spec_k.is_some_and(|x| x != k as u64) || p.force_draft_k.is_some_and(|x| x != k as u64)
@@ -190,15 +189,15 @@ pub(super) fn run(
         setup.report.log_plan();
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, load.vision, &load.kernels)?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels)?;
         owner.verify()?;
         taps = load
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
             .transpose()?;
         owner.add_prompt_widths(&setup)?;
-        if let Some(store) = &load.store {
-            owner.keep_on_disk(store, &load.kernels, &load.model, cfg.root.as_deref())?;
+        if let Some((store, weights)) = &load.store {
+            owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root.as_deref())?;
         }
         owner.verify()?;
         lease.verify()?;
@@ -328,7 +327,12 @@ mod tests {
         assert!(admit(&[2], &p, 3).is_err());
         p = params.clone();
         p.force_tokens = Some(vec![7]);
-        assert!(admit(&[2], &p, 3).is_err());
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 0);
+        assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
+        p = params.clone();
+        p.logprobs = Some(crate::logprobs::LogprobTap::new(0));
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 3);
+        assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
         // penalties, logit_bias, a grammar: the drafter with host picks locally, refused by a
         // worker (its parent picks)
         p = params.clone();
@@ -342,4 +346,28 @@ mod tests {
         assert!(admit(&[], &params, 3).is_err());
         assert!(admit(&[248320], &params, 3).is_err());
     }
+}
+
+/// Off-card: the block verifier of every target format plans, proves and
+/// authenticates its libraries on the real checkpoint, drafter and objects.
+#[cfg(test)]
+#[test]
+#[ignore = "needs GAUDIUM_QWEN4_DIR, GAUDIUM_DFLASH2_DIR and GAUDIUM_KERNELS"]
+fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
+    let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
+    let (model, drafter, kernels) = (var("GAUDIUM_QWEN4_DIR")?, var("GAUDIUM_DFLASH2_DIR")?, var("GAUDIUM_KERNELS")?);
+    let base = crate::engine::model_spec(&model)?;
+    for (label, dense, experts) in [("bf16", false, false), ("fp8", true, true), ("hybrid", false, true)] {
+        let mut spec = base.clone();
+        spec.moe_routed = true;
+        spec.fp8_weights = dense;
+        spec.fp8_moe_experts = experts;
+        for ctx in [4096, 8192, 262_144, 1_048_576] {
+            let setup = Setup::build(&spec, &kernels, Some(&drafter), ctx, None, None, 0)
+                .map_err(|e| format!("{label} {ctx}: {e}"))?;
+            let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
+            eprintln!("PLAN {label} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");
+        }
+    }
+    Ok(())
 }

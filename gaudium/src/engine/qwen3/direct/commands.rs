@@ -239,7 +239,19 @@ pub(super) struct Profile {
     pub encoder: Option<[usize; 2]>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
+    /// The pages counted for a model the sets were not measured with, and those of its prefix
+    /// copies.
+    pub counted: Option<(super::step::Bill, usize)>,
 }
+
+/// Whether the pages and windows in this file were measured with a model of these sizes.
+// TODO(rusty-bends-overhaul): a model of any other sizes is billed for a count of its own programs.
+pub(super) fn measured(m: &crate::model_spec::ModelSpec) -> bool {
+    (m.hidden, m.intermediate, m.vocab, m.head_dim, m.n_kv_heads) == (5120, 17_408, 248_320, 256, 4)
+        && (m.n_layers, m.n_full_attention_layers()) == (64, LAYERS)
+}
+/// Pages kept beside a count for the reset and the probes, which take about 950 in a measured load.
+const COUNTED_SPARE: usize = 1024;
 
 /// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
 /// At 262,144: three kept positions and the exact end of both banks, what the copies take
@@ -256,6 +268,18 @@ const ENCODER_PAGES: [usize; 2] = [2026, 8142];
 const ENCODER_LAYER_PAGES: usize = 11;
 /// Code windows of the encoder's kernels.
 const ENCODER_WINDOWS: usize = 5;
+
+/// Why the programs of `groups` groups of paged attention have no command memory.
+fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, paged: usize) -> Box<dyn std::error::Error> {
+    format!(
+        "{e}: a long context of {groups} groups of paged attention needs {} command pages before \
+         any optional program ({paged} of them its paged attention), and the command arena \
+         holds {}",
+        required.command_pages,
+        MAX_STOCK_SHARED_BYTES / 4096
+    )
+    .into()
+}
 
 impl Profile {
     // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slot count or a
@@ -277,6 +301,12 @@ impl Profile {
     // Partial BF16 pairs use two serial tiles. The full, early and
     // middle views cost 1694, 1549 and 1662 pages respectively.
     fn required(self) -> CommandFootprint {
+        if let Some((bill, prefix)) = self.counted {
+            return CommandFootprint {
+                command_pages: bill.required + COUNTED_SPARE + if self.prefix { prefix + self.park } else { 0 },
+                kernel_windows: bill.windows,
+            };
+        }
         let commands = match (self.fp8, self.images) {
             (true, true) => 12988,
             (true, false) => 13000,
@@ -305,19 +335,51 @@ impl Profile {
         let order = [
             Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K, Tail2K,
         ];
-        std::array::from_fn(|i| (order[i], pages[i]))
+        std::array::from_fn(|i| (order[i], self.counted.map_or(pages[i], |(bill, _)| bill.groups[order[i] as usize])))
+    }
+
+    /// The measured pages of the required set and of each group, by `Group as usize`.
+    #[cfg(test)]
+    pub(super) fn required_pages(self) -> [usize; 9] {
+        let mut out = [self.required().command_pages; 9];
+        for (g, n) in self.groups() {
+            out[1 + g as usize] = n;
+        }
+        out
     }
 
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
+        if self.counted.is_some() && (self.kv8 || self.fp8) {
+            return Err("only BF16 weights with BF16 K/V are counted".into());
+        }
         if self.kv8 && groups == 0 {
             return Err("FP8 K/V has no programs for a single page".into());
         }
         if groups == 0 {
             return self.choices();
         }
-        self.long_choices(u64::MAX, groups)
+        match self.counted {
+            Some((bill, _)) => self.counted_choices(bill, groups),
+            None => self.long_choices(u64::MAX, groups),
+        }
+    }
+
+    /// The command sets of a long context whose pages were counted, in the order `long_choices`
+    /// gives BF16 weights with 512-row tiles.
+    // TODO(rusty-bends-overhaul): every counted page is in the required set or in one item.
+    fn counted_choices(self, bill: super::step::Bill, groups: u64) -> Result<Vec<Choice>> {
+        use Group::*;
+        let [paged, one, eight, short] = bill.paged;
+        let mut required = self.required();
+        required.command_pages += paged;
+        let set = |g: Group| (Extra::Set(g), bill.groups[g as usize]);
+        let items = [
+            (Extra::One, one), (Extra::Eight, eight), (Extra::Short, short),
+            set(Prompt), set(Decode), set(Decode1K), set(Decode2K), set(Pairs), set(Paired2K), set(Decode3K), set(Tail2K),
+        ];
+        Self::select(required, Forms::NONE, &items, u64::MAX).map_err(|e| no_room(&e, groups, required, paged))
     }
 
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
@@ -450,17 +512,7 @@ impl Profile {
             (Decode3K, three),
             (Tail2K, tail),
         ] }.into_iter().map(|(g, n)| (Extra::Set(g), n)));
-        Self::select(required, first, &items, budget).map_err(|e| {
-            format!(
-                "{e}: a long context of {} groups of paged attention needs {} command pages before \
-                 any optional program ({paged} of them its paged attention), and the command arena \
-                 holds {}",
-                groups,
-                required.command_pages,
-                MAX_STOCK_SHARED_BYTES / 4096
-            )
-            .into()
-        })
+        Self::select(required, first, &items, budget).map_err(|e| no_room(&e, groups, required, paged))
     }
 
     pub(super) fn choices(self) -> Result<Vec<Choice>> {
@@ -540,6 +592,7 @@ mod tests {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         })
     }
 

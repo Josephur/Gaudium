@@ -24,9 +24,11 @@
 //! BF16 / f32.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
 use g2cf_proto::mme_indirect::{fp8_143_bias, G2cfMmeSlotV2};
 
+use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
 use crate::synapse::device::HpuDevice;
@@ -59,11 +61,21 @@ pub enum WeightPrecision {
 /// plan. A BF16 checkpoint may still have an explicit FP8 conversion request.
 /// TODO(rusty-bends-overhaul): no requested precision is lost at a worker boundary.
 pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
+    require_formats(cfg, route, false)
+}
+
+/// [`require_bf16`] for a loader that also converts weights to FP8. The KV and the
+/// prediction head stay BF16, and calibration stays with the graphs.
+pub(crate) fn require_bf16_or_converted(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
+    require_formats(cfg, route, matches!(cfg.precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8))
+}
+
+fn require_formats(cfg: &super::EngineConfig, route: &str, converted: bool) -> Result<(), String> {
     use crate::verified::KvDtype;
     use super::lm_head::LmHeadPrecision;
-    let setting = if !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+    let setting = if !converted && !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
         "--precision"
-    } else if cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.fp8_calibrate {
+    } else if cfg.fp8_calibrate || (!converted && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some())) {
         "FP8 activation scales, cache or calibration"
     } else if cfg.kv_dtype != KvDtype::KvBf16 || cfg.kv_calibrate || cfg.kv_scales.is_some() {
         "compressed KV or KV calibration"
@@ -72,7 +84,8 @@ pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(),
     } else {
         return Ok(());
     };
-    Err(format!("{route} only implements BF16 and cannot honor {setting}"))
+    let formats = if converted { "FP8 weights beside a BF16 KV and head" } else { "BF16" };
+    Err(format!("{route} only implements {formats} and cannot honor {setting}"))
 }
 
 #[test]
@@ -102,7 +115,42 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
     }
 }
 
+#[test]
+fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
+    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+        let cfg = || {
+            let mut c = super::EngineConfig::new("model".into(), "kernels".into());
+            c.precision = precision;
+            c.fp8_act = Some("table".into());
+            c.fp8_cache = Some("cache".into());
+            c
+        };
+        require_bf16_or_converted(&cfg(), "direct").unwrap();
+        for change in [
+            (|c: &mut super::EngineConfig| c.fp8_calibrate = true) as fn(&mut super::EngineConfig),
+            |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
+            |c| c.kv_scales = Some("scales".into()),
+            |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
+            // a table without FP8 weights to use it
+            |c| c.precision = WeightPrecision::Bf16,
+        ] {
+            let mut c = cfg();
+            change(&mut c);
+            assert!(require_bf16_or_converted(&c, "direct").is_err());
+        }
+    }
+}
+
 impl WeightPrecision {
+    /// The weight format `spec` was resolved to.
+    pub fn resolved(spec: &super::ModelSpec) -> Self {
+        match (spec.fp8_weights, spec.fp8_moe_experts) {
+            (true, _) => Self::Fp8,
+            (false, true) => Self::HybridMoeFp8,
+            (false, false) => Self::Bf16,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
@@ -440,13 +488,70 @@ pub(crate) fn fp8_gemm(
     y
 }
 
+/// How many values of a site need which scale at most: slot `i` counts those with
+/// `240 * 2^(i-135) < |x| <= 240 * 2^(i-134)`.
+#[derive(Clone, Debug)]
+struct Sizes([u64; 257]);
+
+impl Sizes {
+    // TODO(rusty-bends-overhaul): a value clips at scale 2^k exactly when |x| * 2^k > 240.
+    fn slot(x: u16) -> usize {
+        // 240 = 1.875 * 2^7: its BF16 fraction is 0x70
+        usize::from(x >> 7 & 0xff) + usize::from(x & 0x7f > 0x70)
+    }
+    fn clipped(&self, k: i32) -> u64 {
+        self.0.iter().enumerate().filter(|&(i, _)| i as i32 - 134 > -k).map(|(_, n)| n).sum()
+    }
+}
+
+/// What a table's scale does to the values a calibration saw at one site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clips {
+    pub site: String,
+    pub scale: ActScale,
+    /// The largest magnitude seen.
+    pub amax: f32,
+    /// Values past the FP8 range at that scale, of all seen (none counted where only the largest
+    /// is known: an expert's site).
+    pub clipped: u64,
+    pub values: u64,
+}
+
+impl Clips {
+    /// The site loses values with this table.
+    pub fn any(&self) -> bool {
+        self.clipped > 0 || self.amax * self.scale.cs() > crate::fp8::FP8_MAX
+    }
+}
+
+/// A load that measures activation scales: an engine of a calibration load, or a Direct session
+/// that measures and does nothing else.
+pub trait MeasuresScales {
+    /// Reads `prompt` and folds what the quantised products would multiply into the statistics.
+    fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String>;
+    /// What was measured so far (`None`: this load measures nothing).
+    fn measured(&self) -> Option<ActCalibrator>;
+}
+
+impl MeasuresScales for Box<dyn GenEngine> {
+    fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String> {
+        let params = GenParams { max_new: 1, stop_on_eos: false, ..GenParams::default() };
+        self.generate_cancellable(prompt, &params, Some(cancel), &mut |_| {})
+    }
+
+    fn measured(&self) -> Option<ActCalibrator> {
+        self.fp8_calibration()
+    }
+}
+
 /// Running maxima of the GEMM input sites of a calibration pass (BF16 graphs, prefill only).
 ///
 /// After each prefill layer launch the engine hands the layer's site buffers to
 /// [`ActCalibrator::observe`]; a site's scale is `k = floor(log2(240 / (amax * ACT_MARGIN)))`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ActCalibrator {
     sites: BTreeMap<String, ActScale>,
+    sizes: BTreeMap<String, Sizes>,
     rows_seen: u64,
     host: Vec<u8>,
     non_finite: Option<String>,
@@ -462,8 +567,11 @@ impl ActCalibrator {
         let mut amax = 0.0f32;
         let mut ss = 0.0f64;
         let mut n = 0u64;
+        let sizes = self.sizes.entry(site.to_owned()).or_insert(Sizes([0; 257]));
         for &ch in bf16_le.as_chunks::<2>().0 {
-            let v = bf16_to_f32(u16::from_le_bytes(ch));
+            let x = u16::from_le_bytes(ch);
+            sizes.0[Sizes::slot(x)] += 1;
+            let v = bf16_to_f32(x);
             amax = amax.max(v.abs());
             ss += f64::from(v) * f64::from(v);
             n += 1;
@@ -577,6 +685,27 @@ impl ActCalibrator {
     /// The first site that held a NaN or infinite activation: its scale means nothing.
     pub fn non_finite_site(&self) -> Option<&str> {
         self.non_finite.as_deref()
+    }
+
+    /// What `table` does to the values seen: one entry a measured site it has a scale for, and the
+    /// measured sites it has none for.
+    pub fn against(&self, table: &BTreeMap<String, ActScale>) -> (Vec<Clips>, Vec<String>) {
+        let (mut clips, mut missing) = (vec![], vec![]);
+        for (site, seen) in &self.sites {
+            let Some(&scale) = table.get(site) else {
+                missing.push(site.clone());
+                continue;
+            };
+            let sizes = self.sizes.get(site);
+            clips.push(Clips {
+                site: site.clone(),
+                scale,
+                amax: seen.amax,
+                clipped: sizes.map_or(0, |s| s.clipped(scale.k)),
+                values: sizes.map_or(0, |s| s.0.iter().sum()),
+            });
+        }
+        (clips, missing)
     }
 
     /// The calibration table gathered so far.
@@ -809,6 +938,33 @@ mod tests {
         assert_eq!(a.k, 2);
         assert_eq!(a.cs(), 4.0);
         assert_eq!(a.sa(), 0.25);
+    }
+
+    /// Every finite BF16 value counts as clipped at a scale exactly when it leaves the FP8 range.
+    #[test]
+    fn clips_are_the_values_past_the_fp8_range() {
+        for k in [-20, -3, 0, 2, 9] {
+            for x in 0..=u16::MAX {
+                let v = bf16_to_f32(x);
+                if v.is_finite() {
+                    let mut s = Sizes([0; 257]);
+                    s.0[Sizes::slot(x)] += 1;
+                    let past = f64::from(v.abs()) * 2f64.powi(k) > 240.0;
+                    assert_eq!(s.clipped(k) == 1, past, "{v} at 2^{k}");
+                }
+            }
+        }
+        let mut c = ActCalibrator::new();
+        let bytes: Vec<u8> = [1.0f32, -30.0, 130.0, 0.0].iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
+        c.observe_bytes("L0_h", &bytes);
+        c.observe_bytes("L1_h", &bytes);
+        let scale = |k| ActScale { k, amax: 0.0, rms: 0.0 };
+        let (clips, missing) = c.against(&[("L0_h".to_string(), scale(3)), ("L9_h".to_string(), scale(9))].into());
+        assert_eq!(missing, ["L1_h"]);
+        assert_eq!((clips.len(), clips[0].clipped, clips[0].values, clips[0].amax), (1, 1, 4, 130.0));
+        assert!(clips[0].any());
+        // the table a calibration writes never clips what it saw
+        assert!(c.against(&c.table()).0.iter().all(|c| !c.any()));
     }
 
     #[test]
