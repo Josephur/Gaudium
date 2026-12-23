@@ -12,7 +12,7 @@ use crate::json::JsonValue;
 use crate::model_spec::PoolingType;
 use crate::verified::SessionMove;
 
-use super::conn::Conn;
+use super::conn::{Conn, CLIENT_CHECK};
 use super::readout::jq;
 use super::{write_error, write_json, AppState, HttpRequest, TurnLimits};
 
@@ -560,6 +560,7 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
 
     let prompt_tokens: usize = items.iter().map(Vec::len).sum();
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
     let job = EmbedJob {
         items,
         opts: EmbedOpts {
@@ -567,7 +568,7 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
             dimensions,
             normalize,
         },
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel: Arc::clone(&cancel),
         done: tx,
     };
 
@@ -591,7 +592,18 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
         }
     }
 
-    match rx.recv() {
+    // A client that left gives up its place, or the rest of a long text, for the next request.
+    let answer = loop {
+        match rx.recv_timeout(CLIENT_CHECK) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.client_left() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            answer => break answer,
+        }
+    };
+    match answer {
         Ok(Ok(embeddings)) => {
             let body = encode_response(&m.id, &embeddings, prompt_tokens, encoding_format);
             write_json(stream, 200, &body);

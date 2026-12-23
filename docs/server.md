@@ -212,6 +212,10 @@ With `"stream": true` the reply is server-sent events: `data: {chunk}` lines, en
 - The last chunk carries `finish_reason`, `usage`, `timings` and `gaudium`; then `[DONE]`.
 - A comment line `: keep-alive` keeps a quiet stream open. A client that goes away cancels the request at
   the next write or keep-alive: the engine stops at its next launch.
+- A reply that is not streamed, and an embedding request, stop within about half a second of their client
+  going away. A client that closed only its sending side still gets its answer: since the two look alike, the
+  server sends it one `100 Continue` first (HTTP/1.1 only), which HTTP clients skip. An HTTP/1.0 client that
+  closed its side is answered as if it were there.
 - An error after the stream began comes as a chunk `{"error": {"message", "type": "server_error"}}` before `[DONE]`.
 
 ## 5. The Messages API

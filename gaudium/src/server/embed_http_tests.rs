@@ -567,6 +567,33 @@ fn concurrent_requests_coalesce_in_embed_hub_with_identical_outputs() {
     assert_eq!(outputs, reference);
 }
 
+/// A request whose client left is dropped before the card runs it; one whose client closed only
+/// its sending side is answered.
+#[test]
+fn an_embedding_request_ends_when_its_client_leaves() {
+    let eh = build_embed_harness(&[("emb", true, Some("last"))], 1024, 512, 1, Vec::new(), None);
+    let queued = || eh.h.state.embeds.oldest(0).is_some();
+    let send = || send_raw(&eh.h.state, "/v1/embeddings", r#"{"model":"emb","input":"hello"}"#);
+
+    let op = eh.h.state.card_op.lock().unwrap();
+    let mut c = send();
+    await_recipe_case("request is queued", queued);
+    c.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(super::super::conn::CLIENT_CHECK * 4);
+    drop(op);
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), "{raw}");
+    assert_eq!(raw.matches("100 Continue").count(), 1, "{raw}");
+
+    let _op = eh.h.state.card_op.lock().unwrap();
+    let c = send();
+    await_recipe_case("request is queued", queued);
+    assert!(eh.h.state.embeds.drop_cancelled(0), "its client waits");
+    drop(c);
+    await_recipe_case("the request is cancelled", || !eh.h.state.embeds.drop_cancelled(0));
+}
+
 #[test]
 fn mixed_server_isolates_chat_and_embedding_endpoints() {
     let eh = build_embed_harness(
