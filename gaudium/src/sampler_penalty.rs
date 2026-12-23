@@ -134,6 +134,20 @@ impl Penalties {
         }
     }
 
+    /// Bans `ids` whatever the request's own bias says of them: tokens the model must never emit.
+    /// Ids past the vocabulary have no logit.
+    // TODO(rusty-bends-overhaul): afterwards every one of `ids` inside the vocabulary is banned,
+    // every other entry is as before, and a token is left to pick.
+    pub fn ban(&mut self, ids: &[u32]) -> Result<(), String> {
+        let bans = ids.iter().filter(|&&id| verified::pen_token_in_vocab(u64::from(id), self.vocab)).map(|&id| (id, Bias::Ban));
+        let mask = TokenMask::new(self.bias.entries().iter().copied().chain(bans).collect());
+        if !verified::pen_bans_leave_tokens(mask.banned(), self.vocab) {
+            return Err("every token of the vocabulary is banned".into());
+        }
+        self.bias = mask;
+        Ok(())
+    }
+
     /// The request carries something that changes its logits.
     pub fn active(&self) -> bool {
         self.presence != 0.0
@@ -549,6 +563,18 @@ mod tests {
         let st = PenaltyState::begin(1);
         let mut l = row(&[0.0; 256]);
         assert!(pick(&p, &st, &mut l, &greedy(), 1).is_err());
+    }
+
+    #[test]
+    fn suppressed_tokens_are_banned_over_the_requests_own_bias() {
+        let mut p = Penalties { bias: TokenMask::new(vec![(1, Bias::Add(2.0)), (2, Bias::Add(9.0))]), ..Penalties::for_vocab(4) };
+        p.ban(&[2, 3, 40]).unwrap();
+        assert_eq!(p.bias.entries(), &[(1, Bias::Add(2.0)), (2, Bias::Ban), (3, Bias::Ban)]);
+        let mut none = Penalties::for_vocab(4);
+        none.ban(&[]).unwrap();
+        assert!(!none.active(), "a model without a list keeps its fast path");
+        assert!(none.ban(&[0, 1, 2, 3]).is_err());
+        assert!(!none.active());
     }
 
     #[test]

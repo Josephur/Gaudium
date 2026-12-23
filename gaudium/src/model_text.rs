@@ -313,6 +313,23 @@ impl ModelText {
         }
     }
 
+    /// The tokens the generation defaults say the model must never emit (`suppress_tokens`), in
+    /// order, each once. A multimodal checkpoint lists its media markers there.
+    // TODO(rusty-bends-overhaul): every listed id is returned or the list is refused.
+    pub fn suppressed_ids(&self) -> Result<Vec<u32>, String> {
+        let cfg = self.generation_config().and_then(|t| parse_json(&t).ok());
+        let list = match cfg.as_ref().and_then(|c| c.get("suppress_tokens")) {
+            None | Some(JsonValue::Null) => return Ok(Vec::new()),
+            Some(v) => v.as_array().ok_or("generation_config.json: suppress_tokens is not a list")?,
+        };
+        let id = |v: &JsonValue| v.as_i64().and_then(|n| u32::try_from(n).ok());
+        let mut ids: Vec<u32> =
+            list.iter().map(id).collect::<Option<_>>().ok_or("generation_config.json: suppress_tokens holds something other than token ids")?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// The end tokens the generation defaults name (`eos_token_id`: one id or a list). Some
     /// checkpoints list their end-of-turn token only there, not in `config.json`.
     pub fn generation_eos_ids(&self) -> Vec<i32> {
@@ -608,6 +625,23 @@ mod tests {
         );
         // the family has no description yet: the error says so
         assert!(t.config_json().unwrap_err().contains("'tiny'"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn generation_defaults_name_the_suppressed_tokens() {
+        let d = scratch("gen-suppress");
+        let of = |text: &str| {
+            std::fs::write(d.join("generation_config.json"), text).unwrap();
+            ModelText::synthetic(d.clone()).suppressed_ids()
+        };
+        assert_eq!(of(r#"{"suppress_tokens":[258883,258882,258883]}"#), Ok(vec![258_882, 258_883]));
+        for none in ["{}", r#"{"suppress_tokens":null}"#, r#"{"suppress_tokens":[]}"#] {
+            assert_eq!(of(none), Ok(vec![]), "{none}");
+        }
+        for bad in [r#"{"suppress_tokens":7}"#, r#"{"suppress_tokens":[-1]}"#, r#"{"suppress_tokens":["a"]}"#] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -4,6 +4,8 @@
 // ties, and the reference's argmax then takes the lowest id among them. The readout (argmax, top-k, the sampler) therefore reads the
 // capped logits. x / cap is the f32 quotient (one Newton correction of x * (1 / cap), as s_div_fast_f32), so it rounds like the division.
 //  in0 x bf16 {V, T}   out0 y bf16 {V, T}.   V a multiple of 256.   scalar: cap_bits (the f32 bits of cap).   index space {V / 256, T}
+// -DBAN: four more pairs of scalars (first, count): the capped logits of those token ids become the lowest finite bf16 value, so no pick
+// (arg-max, sampler, host) takes them, and a reader that refuses a row with an infinity accepts it. count 0: none; count <= 32768.
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 #define QUOT(x_) ({ float64 _x = (x_); float64 _q = _x * rc; float64 _e = v_f32_mac_b(_q, ncap, _x, 0, 1, 0); v_f32_mac_b(_e, rc, _q, 0, 1, 0); })
 // e^d for d <= 0: the Cody-Waite + degree-6 polynomial of gaudium_attn_softmax_chunk (max 1 ulp on [-87, 0])
@@ -26,8 +28,23 @@
     float64 _m = v_f32_sel_less_f32_b(_a, 0.015625f, _small, _big, 0, 0, 1, 0); \
     v_f32_sel_less_f32_b(_d, 0.0f, _m * -1.0f, _m, 0, 0, 1, 0); })
 
+#ifdef BAN
+// lane - rel modulo 2^16 is below n exactly for the banned ids of the vector at c0
+#define MASK(v_, c0_) ({ bfloat128 _v = (v_); const int _c = (c0_); \
+    for (int _r = 0; _r < 4; ++_r) if (n[_r] > 0 && first[_r] < _c + 128 && first[_r] + n[_r] > _c) \
+        _v = v_bf16_sel_less_u16_b(lane - (ushort128)(unsigned short)(first[_r] - _c), (unsigned short)n[_r], low, _v); \
+    _v; })
+void main(tensor x, tensor y, int cap_bits, int f0, int n0, int f1, int n1, int f2, int n2, int f3, int n3)
+{
+    const ushort128 lane = read_lane_id_2b_b();
+    const short128 bits = (short)0xFF7F;
+    const bfloat128 low = *(bfloat128*)&bits;
+    const int first[4] = {f0, f1, f2, f3}, n[4] = {n0, n1, n2, n3};
+#else
+#define MASK(v_, c0_) (v_)
 void main(tensor x, tensor y, int cap_bits)
 {
+#endif
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const float cap = *(float*)&cap_bits;
@@ -43,7 +60,7 @@ void main(tensor x, tensor y, int cap_bits)
         float128 o0; o0.v1 = h0.v1 * cap; o0.v2 = h0.v2 * cap;
         float128 o1; o1.v1 = h1.v1 * cap; o1.v2 = h1.v2 * cap;
         int5 oc = {b * 256, t, 0, 0, 0};
-        v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o0)); oc[0] += 128;
-        v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o1));
+        v_bf16_st_tnsr(oc, y, MASK(v_convert_f32_to_bf16_all_b(o0), oc[0])); oc[0] += 128;
+        v_bf16_st_tnsr(oc, y, MASK(v_convert_f32_to_bf16_all_b(o1), oc[0]));
     }
 }
