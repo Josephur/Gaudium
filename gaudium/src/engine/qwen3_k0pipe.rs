@@ -199,7 +199,7 @@ pub(super) fn decode(
                     break;
                 }
                 let cursor_val = (prompt_len + launched) as u64;
-                let nch = (cursor_val + 1).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+                let nch = chunks_for(cursor_val + 1, eng.max_chunks);
                 if samp_on {
                     tryd!(samp_rt::ensure_step(eng, nch));
                 } else {

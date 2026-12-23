@@ -2,13 +2,15 @@
 //!
 //! A request with images does three extra things, all before the first prefill tile:
 //! 1. lays the prompt out (image-pad spans, M-RoPE positions),
-//! 2. rewrites the decoder's slot-indexed RoPE rows from the first image slot on,
+//! 2. rewrites the decoder's slot-indexed RoPE rows from the first image slot on
+//!    (`engine/rope.rs`),
 //! 3. runs the vision tower per image, leaving the merged embeddings in HBM (an image whose rows
 //!    all lie inside a prefix reused from the previous request is skipped: `engine/prefix_cache.rs`).
 //!
 //! During prefill, each tile's image-pad rows are overwritten on the device with those
 //! embeddings right after the tile's embedding gather. Decode needs nothing: it reads the RoPE
-//! table by KV slot. A text-only request only restores rows a previous image request changed.
+//! table by KV slot. A text-only request only restores the rows it reads that an earlier
+//! request changed.
 //!
 //! For speculative methods: `last_prompt_layout()` gives the per-row position table and the
 //! image span list (lookup must not match inside a span; positions past the prompt are
@@ -18,10 +20,11 @@
 use std::time::Instant;
 
 use super::{Qwen3Config, Qwen3Engine};
+use crate::engine::rope;
 use crate::model_spec::ModelSpec;
 use crate::verified::vis_plan_raise;
 use crate::vision::mrope::layout_prompt;
-use crate::vision::vit::{VisionTower, ROPE_ROW_MARGIN};
+use crate::vision::vit::VisionTower;
 use crate::vision::{PreparedImage, PromptLayout, VisionReport, VisionSpec};
 
 pub(super) use crate::engine::graph_shared::VisionRequestState;
@@ -126,8 +129,22 @@ impl Qwen3Engine {
         Ok(Some((images, layout)))
     }
 
+    /// What the rows of a request hold besides its tokens, without touching device state: the
+    /// form of its positions, then its pictures (what `Self::prefix_images` will be).
+    pub(super) fn prompt_marks(
+        &self,
+        prompt_ids: &[i32],
+        images: &[PreparedImage],
+        max_new: u64,
+    ) -> Vec<super::prefix_cache::ImageId> {
+        let (form, _) = self.rope.plan.choose(prompt_ids.len() as u64, max_new, self.max_ctx);
+        let mut marks: Vec<_> = rope::positions_id(form).into_iter().collect();
+        marks.extend(self.prompt_image_ids(prompt_ids, images));
+        marks
+    }
+
     /// Computes image prefix-cache keys for `(prompt_ids, images)` without touching device state.
-    pub(super) fn prompt_image_ids(
+    fn prompt_image_ids(
         &self,
         prompt_ids: &[i32],
         images: &[PreparedImage],
@@ -147,9 +164,9 @@ impl Qwen3Engine {
         }
     }
 
-    /// Start of a request, after its prefix plan: installs the request's RoPE rows and runs the
-    /// tower when the request has images, otherwise restores rows left by an earlier image
-    /// request. `resume`: the prefill starts at this row; an image whose rows all lie before it
+    /// Start of a request, after its prefix plan: gives the rows of the position tables this
+    /// request reads its positions (`engine/rope.rs`) and runs the tower when the request has
+    /// images. `resume`: the prefill starts at this row; an image whose rows all lie before it
     /// is not encoded again (no tile of this request reads its embeddings: its rows are among
     /// the reused ones, which the verified rule only allows for the same picture at the same
     /// place). Everything is synchronized on return (success or error).
@@ -162,29 +179,34 @@ impl Qwen3Engine {
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Option<PromptLayout>, bool), String> {
         let _media = prepared.as_ref().map(|_| crate::live_report::busy("encoding images"));
+        let tables = (self.weights_addr["rope_c"], self.weights_addr["rope_s"]);
+        let sections = self.vision.as_ref().map_or([0; 3], |t| t.spec().mrope_section);
+        let t_rope = Instant::now();
+        let rope_rows = self.rope.begin(
+            &self.dev,
+            tables,
+            prepared.as_ref().map(|(_, l)| (l, sections)),
+            prompt_len.saturating_add(max_new as usize).saturating_add(rope::ROW_MARGIN),
+        )?;
+        let rope_ms = t_rope.elapsed().as_secs_f64() * 1000.0;
+        if self.verbose && rope_rows > 0 {
+            eprintln!(
+                "[gaudium] positions: {:?}{}; {rope_rows} table rows written in {rope_ms:.1} ms",
+                self.rope.form,
+                if prepared.is_some() { " with pictures" } else { "" },
+            );
+        }
         let Some(tower) = self.vision.as_mut() else {
             return Ok((None, false));
         };
-        let rope_c = self.weights_addr["rope_c"];
-        let rope_s = self.weights_addr["rope_s"];
-        let theta = self.spec.rope_theta;
-        let rot = self.spec.rotary_dim as usize;
         let Some((images, layout)) = prepared else {
             tower.release_host_embeddings();
-            tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
             return Ok((None, false));
         };
 
         let dev = &self.dev;
         let (cache, drv) = (&self.cache, self.driver_version.as_str());
-        let max_ctx = self.max_ctx as usize;
         let run = |tower: &mut VisionTower| -> Result<Option<VisionReport>, String> {
-            let t_rope = Instant::now();
-            let row_hi = (prompt_len + max_new as usize + ROPE_ROW_MARGIN).min(max_ctx);
-            let rope_rows =
-                tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, Some(&layout), row_hi)?;
-            let rope_ms = t_rope.elapsed().as_secs_f64() * 1000.0;
-
             let compile0 = tower.compile_ms();
             let t_enc = Instant::now();
             let reusable: Vec<(usize, usize, [u64; 2])> = images
@@ -216,7 +238,6 @@ impl Qwen3Engine {
                 if cancelled {
                     tower.sync(dev)?;
                     tower.release_host_embeddings();
-                    tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, None, 0)?;
                     return Ok(None);
                 }
             }

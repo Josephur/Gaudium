@@ -263,6 +263,10 @@ pub struct ModelSpec {
     pub rms_eps: f64,
     pub rope_theta: f64,
     pub rotary_dim: u64,
+    /// The configuration itself asks for YaRN positions (`rope_type: yarn`).
+    pub rope_yarn: Option<crate::engine::rope::Yarn>,
+    /// The context the configuration states (`max_position_embeddings`, else `model_max_length`).
+    pub stated_ctx: Option<u64>,
     pub tie_word_embeddings: bool,
     pub text_prefix: String,
     pub attn_gate: bool,
@@ -420,6 +424,47 @@ fn str_field<'a>(v: &'a JsonValue, key: &str) -> &'a str {
     v.get(key).and_then(JsonValue::as_str).unwrap_or("")
 }
 
+/// The YaRN settings of a text configuration (`rope_parameters`, in older files `rope_scaling`).
+/// A form of scaling this build has no positions for is refused: run without it, the model would
+/// answer with the wrong positions.
+fn own_yarn(tc: &JsonValue, stated_ctx: Option<u64>) -> Result<Option<crate::engine::rope::Yarn>, SpecError> {
+    for key in ["rope_parameters", "rope_scaling"] {
+        let Some(r) = tc.get(key).filter(|r| r.as_object().is_some()) else { continue };
+        let kind = match str_field(r, "rope_type") {
+            "" => str_field(r, "type"),
+            t => t,
+        };
+        match kind {
+            "" | "default" | "mrope" => {}
+            "yarn" => {
+                let factor = r
+                    .get("factor")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|f| f.is_finite() && *f >= 1.0)
+                    .ok_or_else(|| SpecError::Unsupported(format!("{key}: yarn without a factor of at least 1")))?;
+                let original = match u64_field(r, "original_max_position_embeddings") {
+                    // the files that name none state the extended context
+                    0 => stated_ctx.map(|n| (n as f64 / factor).round() as u64).ok_or_else(|| {
+                        SpecError::Unsupported(format!("{key}: yarn without original_max_position_embeddings"))
+                    })?,
+                    n => n,
+                };
+                let mut y = crate::engine::rope::Yarn::new(factor, original);
+                y.beta_fast = f64_field(r, "beta_fast", y.beta_fast);
+                y.beta_slow = f64_field(r, "beta_slow", y.beta_slow);
+                y.magnitude = r.get("attention_factor").and_then(JsonValue::as_f64);
+                return Ok(Some(y));
+            }
+            other => {
+                return Err(SpecError::Unsupported(format!(
+                    "{key}: rope_type '{other}' (default and yarn positions are supported)"
+                )))
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl ModelSpec {
     pub fn from_config_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
         let path = path.as_ref();
@@ -544,6 +589,18 @@ impl ModelSpec {
             .and_then(JsonValue::as_f64)
             .unwrap_or_else(|| f64_field(tc, "partial_rotary_factor", 1.0));
         let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as u64;
+        let stated_ctx = ["max_position_embeddings", "model_max_length"]
+            .iter()
+            .find_map(|k| tc.get(k).and_then(JsonValue::as_u64).filter(|&n| n > 0));
+        let rope_yarn = match family {
+            ModelFamily::Qwen3
+            | ModelFamily::Qwen3Moe
+            | ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Qwen4Moe => own_yarn(tc, stated_ctx)?,
+            // their engines read their own rotary fields
+            _ => None,
+        };
         let tie_word_embeddings = bool_field(
             &root,
             "tie_word_embeddings",
@@ -941,6 +998,8 @@ impl ModelSpec {
             rms_eps,
             rope_theta,
             rotary_dim,
+            rope_yarn,
+            stated_ctx,
             tie_word_embeddings,
             text_prefix,
             attn_gate,
@@ -1196,6 +1255,26 @@ impl ModelSpec {
             .iter()
             .filter(|t| t.as_str() == "linear_attention")
             .count()
+    }
+
+    /// What this checkpoint and its model's card say about positions (`engine/rope.rs`).
+    pub fn rope_facts(&self) -> crate::engine::rope::RopeFacts {
+        crate::engine::rope::RopeFacts {
+            theta: self.rope_theta,
+            dim: self.rotary_dim as usize,
+            own_yarn: self.rope_yarn,
+            card: crate::engine::rope::card_extension(self.family, self.stated_ctx),
+            stated: self.stated_ctx,
+        }
+    }
+
+    /// The frequencies every position of the checkpoint takes unless a load extends it.
+    pub fn own_rope(&self) -> crate::engine::rope::Rope {
+        use crate::engine::rope::Rope;
+        match &self.rope_yarn {
+            Some(y) => Rope::yarn(self.rope_theta, self.rotary_dim as usize, y),
+            None => Rope::native(self.rope_theta, self.rotary_dim as usize),
+        }
     }
 
     pub fn is_moe(&self) -> bool {

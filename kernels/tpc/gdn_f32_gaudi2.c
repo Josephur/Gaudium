@@ -227,6 +227,17 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta,
             oc[0] = 64;
             v_f32_st_tnsr(oc, o, out1);
         }
+#if defined(SLOT) && !defined(TREE)
+        // gated rows: the skipped rows' outputs are zero, not whatever the buffer held, so the layer
+        // rows after them (a prefill tile padded past the prompt's end) stay finite
+        for (int t = Te; t < T && !no_compute; ++t) {
+            const float64 z = 0.f;
+            int5 oc = {0, h, t, 0, 0};
+            v_f32_st_tnsr(oc, o, z);
+            oc[0] = 64;
+            v_f32_st_tnsr(oc, o, z);
+        }
+#endif
 
         sc[3] = 0;
         for (int n = 0; n < 256 && !no_state_io && !no_out; n += 8) {

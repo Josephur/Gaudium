@@ -95,7 +95,8 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         };
         // the compile phase of `Qwen3Engine::load`, in its order
         one(build_head_t1_graph(&spec))?;
-        for nch in 1..=max_chunks {
+        let chunk_counts = crate::core::chunks::recipe_chunk_counts(max_chunks);
+        for &nch in &chunk_counts {
             one(build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes))?;
         }
         if prefill_tile > 1 {
@@ -117,7 +118,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         }
         // the attention prefill recipe of every later chunk count (first use is inside a request)
         if prefill_tile > 1 {
-            for nch in 2..=max_chunks {
+            for &nch in &chunk_counts[1..] {
                 one(build_prefill_attn_layer_graph(
                     &spec,
                     prefill_tile,
@@ -129,9 +130,27 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         }
         moe_rt::RoutedPrefill::prepare(&spec, prefill_tile, &elf_hashes, &api, &cache, &driver_version, true)?;
         {
-            // a prompt's last tile runs its own width: its recipes are left to their first use
-            let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks);
-            let later = keys.iter().filter(|k| k.0 < prefill_tile).count();
+            // a prompt's last tile runs a ladder width (`q3_tile_at`; the MoE family keeps the
+            // plain DeltaNet form, whose kernels stop at the tile's valid rows): every width's
+            // embed, layer and routed-expert recipes, the attention layer at each chunk count
+            let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
+            let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pads);
+            let mut later = 0usize;
+            if prefill_tile > 1 && pads {
+                let widths: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+                for &t in widths.iter().filter(|&&t| t < prefill_tile) {
+                    one(build_embed_graph(&spec, t))?;
+                    if has_gdn {
+                        one(build_prefill_linear_layer_graph(&spec, t, &elf_hashes))?;
+                    }
+                }
+                for &(t, nch) in keys.iter().filter(|k| k.0 < prefill_tile) {
+                    one(build_prefill_attn_layer_graph(&spec, t, max_ctx, nch, &elf_hashes))?;
+                }
+                moe_rt::build_widths(&spec, prefill_tile, &widths, &api, &cache, &driver_version, cfg.verbose)?;
+            } else {
+                later = keys.iter().filter(|k| k.0 < prefill_tile).count();
+            }
             crate::engine::prefill_shapes::report(
                 "qwen3.5 moe",
                 max_ctx,
@@ -139,7 +158,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 &[(
                     later,
                     format!(
-                        "last tiles of 1..{prefill_tile} rows at each chunk count (a prompt's last rows run unpadded; embed, layer and routed-expert recipes per width)"
+                        "last tiles of 1..{prefill_tile} rows at each chunk count (a calibration load runs a prompt's last rows unpadded; embed, layer and routed-expert recipes per width)"
                     ),
                 )],
             );
@@ -163,9 +182,18 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             true,
         )?;
         for &nch in spec_chunks {
-            if nch == 0 || nch > max_chunks {
+            if !chunk_counts.contains(&nch) {
                 return Err(format!(
-                    "--build-cache-chunks {nch}: this context has 1..={max_chunks} chunks"
+                    "--build-cache-chunks {nch}: this context has recipes for 1..={max_chunks} chunks{}",
+                    if chunk_counts.len() as u64 == max_chunks {
+                        String::new()
+                    } else {
+                        format!(
+                            " (every count up to {}, then {:?})",
+                            crate::core::chunks::FINE_CHUNKS,
+                            &chunk_counts[crate::core::chunks::FINE_CHUNKS as usize..]
+                        )
+                    }
                 ));
             }
         }
@@ -214,9 +242,20 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
                 // with the image forms when the load plans a vision tower
                 let image = cfg.vision_plan_patches() > 0;
-                for nch in 1..=max_chunks {
+                for &nch in &chunk_counts {
                     for gb in rt.lazy_drafter_graphs(&spec, prefill_tile, nch, image) {
                         one(gb)?;
+                    }
+                }
+                // and those of the narrower tiles a prompt's last rows run
+                let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
+                if pads {
+                    for (t, nch) in q3_tile_keys(max_ctx, prefill_tile, max_chunks, true) {
+                        if t < prefill_tile {
+                            for gb in rt.prefill_ctx_graphs(&spec, prefill_tile, t, nch, image) {
+                                one(gb)?;
+                            }
+                        }
                     }
                 }
                 // later chunk counts of the speculative steps (a load compiles them on first use)
@@ -253,8 +292,9 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             let has_rope = build_decode_step_graph(&spec, max_ctx, 1, &elf_hashes)
                 .find_persistent_tensor("rope_c")
                 .is_some();
+            let two_forms = crate::engine::rope::RopePlan::new(&spec.rope_facts(), cfg.rope_scaling)?.two_forms(max_ctx);
             let per_lane_rope =
-                crate::engine::qwen3::use_per_lane_rope(n_lanes, has_vision, has_rope);
+                crate::engine::qwen3::use_per_lane_rope(n_lanes, has_vision || two_forms, has_rope);
             let (family, lane_sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),

@@ -26,8 +26,19 @@ use crate::synapse::recipe_cache::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TensorId(pub usize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SectionId(pub usize);
+
+/// A persistent tensor of a graph and its place ([`GraphBuilder::persistent_places`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentPlace {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub bytes: u64,
+    /// The section it lies in and its offset there. Tensors of one section may share bytes.
+    pub section: SectionId,
+    pub offset: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
@@ -557,6 +568,25 @@ impl GraphBuilder {
                     t.dims.clone(),
                     elems.saturating_mul(t.dtype.byte_size()),
                 )
+            })
+            .collect()
+    }
+
+    /// Every persistent tensor declared in this graph with its section and offset: what a plan
+    /// needs to give the tensors of a shared section one region.
+    pub fn persistent_places(&self) -> Vec<PersistentPlace> {
+        self.tensors
+            .iter()
+            .filter_map(|t| {
+                let (section, offset) = t.section?;
+                let elems: u64 = t.dims.iter().copied().fold(1u64, u64::saturating_mul);
+                Some(PersistentPlace {
+                    name: t.name.clone(),
+                    dims: t.dims.clone(),
+                    bytes: elems.saturating_mul(t.dtype.byte_size()),
+                    section,
+                    offset,
+                })
             })
             .collect()
     }

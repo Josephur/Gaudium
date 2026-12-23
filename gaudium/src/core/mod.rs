@@ -5,6 +5,7 @@ pub mod batch;
 pub mod budget;
 pub mod card_share;
 pub mod cert;
+pub mod chunks;
 pub mod effort;
 pub mod gemma4;
 pub mod hbm;

@@ -417,6 +417,7 @@ fn harness_with(
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train: None,
+            n_ctx_max: None,
             audio: None,
             lanes: 1,
             text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -1256,6 +1257,7 @@ fn model_harness_edit(
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -1413,6 +1415,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             VisionServe::new(vs, max_patches, max_tokens, MediaLimits::default()).unwrap(),
         ),
         n_ctx_train: None,
+        n_ctx_max: None,
         audio,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -3836,7 +3839,7 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         let budget = super::ctx_budget::CtxBudget::of(&cfg, id);
         assert_eq!((budget.total, budget.slots), (524_288, lanes), "{id}");
         let served = served_max_ctx(&cfg, id, mdir);
-        assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir), "{id}: admission and the advertised context");
+        assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir, crate::engine::rope::RopeScaling::Auto), "{id}: admission and the advertised context");
         let (engine, _) = engine_config_of(&cfg, id, mdir, served);
         assert_eq!(engine.max_ctx, served, "{id}: the memory plan");
         if !id.starts_with("direct") {
@@ -4409,6 +4412,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: n,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -4803,6 +4807,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -4932,6 +4937,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -5611,6 +5617,7 @@ fn two_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -6534,6 +6541,7 @@ fn three_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -8637,6 +8645,7 @@ fn qwen4_model() -> RegisteredModel {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        n_ctx_max: None,
         audio: None,
         lanes: 1,
         text: ModelText::synthetic(PathBuf::from("/nonexistent")),
@@ -9298,4 +9307,40 @@ fn detokenize_refuses_ids_outside_the_vocabulary_with_400() {
         assert_eq!(status, 400, "{ids}: {body}");
         assert!(body.contains(&needle), "{ids}: {body}");
     }
+}
+
+/// A Qwen3.8 checkpoint offers on the model screen the 1,048,576 positions its card gives with
+/// YaRN, and its stated 262,144 without; a Direct alias of it is held to its owner's limit per lane.
+#[test]
+fn the_context_picker_offers_the_cards_yarn_context_and_a_direct_owners_limit() {
+    use crate::engine::rope::RopeScaling;
+    let dir = std::env::temp_dir().join(format!("gaudium-ctx-offered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = crate::vision::test_util::QWEN38_27B_CONFIG
+        .replacen("\"vocab_size\": 248320,", "\"vocab_size\": 248320, \"max_position_embeddings\": 262144,", 1);
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut cfg = harness().state.cfg.clone();
+    cfg.parallel = 1;
+    cfg.max_ctx = KV_CHUNK;
+    cfg.models = ["auto", "native", "q38-direct", "q4-direct"]
+        .map(|id| ModelSpecEntry { id: id.into(), dir: dir.clone() })
+        .to_vec();
+    let own = |f: &dyn Fn(&mut ModelRunOptions)| {
+        let mut o = ModelRunOptions::default();
+        f(&mut o);
+        o
+    };
+    cfg.per_model = vec![
+        ("native".into(), own(&|o| o.rope_scaling = RopeScaling::Off)),
+        ("q38-direct".into(), own(&|o| o.direct_family = Some(ModelFamily::Qwen35Dense))),
+        ("q4-direct".into(), own(&|o| o.direct_family = Some(ModelFamily::Qwen4Moe))),
+    ];
+    let cap = |id: &str| super::context::cap_of(&cfg, id, super::context::offered(&cfg, id, &dir));
+    assert_eq!(cap("auto"), 1_048_576, "the card's YaRN context");
+    assert_eq!(cap("native"), 262_144, "the stated positions without YaRN");
+    assert_eq!(cap("q38-direct"), 262_144, "the Direct Qwen3.8 owner's limit, not the Synapse one");
+    assert_eq!(cap("q4-direct"), 1_048_576);
+    assert_eq!(super::context::with(&cfg, "auto", 1_048_576).map(|(_, n)| n), Ok(1_048_576));
+    assert!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

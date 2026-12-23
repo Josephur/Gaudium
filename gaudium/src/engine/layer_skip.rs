@@ -886,7 +886,7 @@ impl LayerSkipRt {
 
         for &sampled in families {
             let hashes = if sampled { samp_elf_hashes } else { elf_hashes };
-            for nch in 1..=max_chunks {
+            for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
                 if !crate::verified::step_chunk_eager(nch, max_chunks, compile_all, true) {
                     continue;
                 }
