@@ -87,6 +87,28 @@ pub(crate) struct Extra {
     /// The image embedder's sizes, on a load that takes images.
     pub(crate) soft: Option<Soft>,
     pub(crate) draft: Option<Draft>,
+    /// The tokens no readout may pick: first id and count of each run ([`runs`]).
+    pub(crate) suppress: Vec<[u32; 2]>,
+}
+
+/// The most runs of suppressed ids a readout masks, one operation each.
+const MAX_RUNS: usize = 16;
+
+/// Sorted token ids as runs of neighbours `[first, count]`; ids past the vocabulary have no logit.
+// TODO(rusty-bends-overhaul): the runs hold each id below `vocab` once and nothing else.
+pub(crate) fn runs(ids: &[u32], vocab: u64) -> Result<Vec<[u32; 2]>, String> {
+    let mut out: Vec<[u32; 2]> = Vec::new();
+    for &id in ids.iter().filter(|&&id| u64::from(id) < vocab) {
+        match out.last_mut() {
+            Some([first, n]) if *first + *n == id && *n < super::kernels::BAN_MAX => *n += 1,
+            Some([first, n]) if id < *first + *n => return Err("suppressed token ids out of order".into()),
+            _ => out.push([id, 1]),
+        }
+    }
+    if out.len() > MAX_RUNS {
+        return Err(format!("Gemma 4 Direct masks up to {MAX_RUNS} runs of suppressed tokens, not {}", out.len()));
+    }
+    Ok(out)
 }
 
 /// The drafter of a load: a small decoder that attends the target's keys, one token a pass.
@@ -329,6 +351,8 @@ pub(crate) struct Layout {
     pub(crate) fin: Span,
     pub(crate) logits: Span,
     pub(crate) capped: Span,
+    /// [`Extra::suppress`].
+    pub(crate) suppress: Vec<[u32; 2]>,
     pub(crate) bytes: Bytes,
     pub(crate) base: u64,
     pub(crate) end: u64,
@@ -434,7 +458,7 @@ impl Layout {
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
     pub(crate) fn build(d: &G4Dims, ctx: u32, extra: &Extra, base: u64, room: u64) -> Result<Self, String> {
-        let Extra { soft, draft } = extra;
+        let Extra { soft, draft, suppress } = extra;
         let soft = *soft;
         let rows = draft.as_ref().map_or(0, |x| x.k) + STEP_ROWS;
         if rows > MAX_ROWS {
@@ -683,6 +707,7 @@ impl Layout {
             fin,
             logits,
             capped,
+            suppress: suppress.clone(),
             bytes,
             base: a.base,
             end: a.base + used,
@@ -731,6 +756,17 @@ pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppressed_ids_become_runs_below_the_vocabulary() {
+        assert_eq!(runs(&[258_882, 258_883], 262_144), Ok(vec![[258_882, 2]]));
+        assert_eq!(runs(&[1, 3, 4, 5, 9, 700], 9), Ok(vec![[1, 1], [3, 3]]));
+        assert_eq!(runs(&[], 9), Ok(vec![]));
+        assert!(runs(&[4, 3], 9).is_err());
+        assert!(runs(&(0..40).step_by(2).collect::<Vec<_>>(), 100).is_err(), "too many runs");
+        let long: Vec<u32> = (0..super::super::kernels::BAN_MAX + 5).collect();
+        assert_eq!(runs(&long, 262_144), Ok(vec![[0, super::super::kernels::BAN_MAX], [super::super::kernels::BAN_MAX, 5]]));
+    }
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
     const GIB: u64 = 1 << 30;
@@ -786,7 +822,7 @@ mod tests {
     fn every_context_of_every_size_is_laid_out_without_overlap() {
         let own = Draft { d: super::super::draft::tests::assist12().decoder_dims(&dims(&b12()).unwrap()), k: 4 };
         let plain = sizes().into_iter().map(|(name, d, limit)| (name, d, limit, Extra::default()));
-        let drafting = ("12B drafting", dims(&b12()).unwrap(), 262_144, Extra { draft: Some(own), soft: None });
+        let drafting = ("12B drafting", dims(&b12()).unwrap(), 262_144, Extra { draft: Some(own), ..Default::default() });
         for (name, d, limit, extra) in plain.chain([drafting]) {
             let mut last = 0;
             let n = contexts(limit).count() as u64;

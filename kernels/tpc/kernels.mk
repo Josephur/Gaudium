@@ -916,6 +916,11 @@ $(KDIR)/direct_shortlist2_gaudi2.o: $(TPC_SRC)/direct_shortlist_gaudi2.c | $(KDI
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -DSTAGE2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_shortlist1_gaudi2.o $(KDIR)/direct_shortlist2_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_shortlist1_gaudi2.asm $(KDIR)/direct_shortlist2_gaudi2.asm
+# the logits of token ids a model never emits (every Direct engine that masks on the card)
+$(KDIR)/direct_ban_gaudi2.o: $(TPC_SRC)/direct_ban_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_ban_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_ban_gaudi2.asm
 
 # Direct Qwen3.8 FP32 prompt chunks. The solve and relayout objects are shared.
 $(KDIR)/gdn_batch_prep_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)

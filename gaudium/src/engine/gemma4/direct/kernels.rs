@@ -51,9 +51,13 @@ pub(crate) enum K {
     ResNormS,
     /// [`K::SoftRing`] with the rest of a row's image in its window.
     SoftRingX,
+    Ban,
 }
 
-pub(crate) static KERNELS: [TableKernel; 16] = [
+/// The most neighbouring ids one [`K::Ban`] masks.
+pub(crate) const BAN_MAX: u32 = 1 << 15;
+
+pub(crate) static KERNELS: [TableKernel; 17] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -188,6 +192,13 @@ pub(crate) static KERNELS: [TableKernel; 16] = [
         operands: &[Input(F32), Input(I32), Input(I32), Output(Bf16), Output(F32)],
         scalars: 4,
         validate: soft_ringx,
+    },
+    TableKernel {
+        file: "direct_ban_gaudi2.o",
+        pin: pin("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        operands: &[Output(Bf16)],
+        scalars: 2,
+        validate: ban,
     },
 ];
 
@@ -525,6 +536,23 @@ fn softcap(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), 
         && grid(sp, [v / 256, n]))
 }
 
+/// The 128-id vectors that hold the ids `first..first + count`.
+fn ban_blocks(first: u32, count: u32) -> u32 {
+    (first + count - 1) / 128 - first / 128 + 1
+}
+
+// TODO(rusty-bends-overhaul): direct_ban loads and stores the whole vectors of rows t < T of
+// y {V, T} that hold an id of first..first + count <= V, in place.
+fn ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([y], &[first, count]) = (t, s) else { return Err(PacketError::Job) };
+    let [v, n, ..] = y.size;
+    ok(v.is_multiple_of(128)
+        && shaped(y, &[v, n], false)
+        && (1..=BAN_MAX).contains(&count)
+        && first.checked_add(count).is_some_and(|end| end <= v)
+        && grid(sp, [ban_blocks(first, count), n]))
+}
+
 // TODO(rusty-bends-overhaul): ga_argmax scans column t < T of x {V, T}, V < 2^24, and writes
 // idx[t].
 fn argmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -784,6 +812,15 @@ impl<'k> Kernels<'k> {
         self.go(b, K::SoftCap, &t, &[cap.to_bits()], [v / 256, n])
     }
 
+    /// The logits of ids `first..first + count` of `n` rows become the lowest finite value.
+    pub(crate) fn ban(&self, b: Bind<'_, '_>, x: Span, v: u32, n: u32, [first, count]: [u32; 2]) -> Result<Operation> {
+        if count == 0 || first.checked_add(count).is_none_or(|end| end > v) {
+            return Err("suppressed tokens outside the vocabulary".into());
+        }
+        let t = dense(x, Bf16, &[v, n])?;
+        self.go(b, K::Ban, &[t], &[first, count], [ban_blocks(first, count), n])
+    }
+
     pub(crate) fn argmax(&self, b: Bind<'_, '_>, x: Span, idx: Span, v: u32, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[v, n])?, dense(idx, I32, &[1, n])?];
         self.go(b, K::Argmax, &t, &[], [n, 1])
@@ -840,6 +877,21 @@ mod tests {
         assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_pad_gaudi2.o");
         assert_eq!(KERNELS[K::Core8 as usize].file, "ga_core8_gaudi2.o");
         assert_eq!(KERNELS[K::ResNormS as usize].file, "ga_resnorms_gaudi2.o");
+        assert_eq!(KERNELS[K::Ban as usize].file, "direct_ban_gaudi2.o");
+    }
+
+    #[test]
+    fn a_ban_covers_the_vectors_of_its_ids_in_place_and_stays_inside_the_vocabulary() {
+        let mut m = Slab::new();
+        let v = 262_144;
+        let x = dense(m.take(2 * u64::from(v) * 2), Bf16, &[v, 2]).unwrap();
+        // 12B: the ends of an image and of an audio clip
+        assert_eq!(check(K::Ban, &[x], &[258_882, 2], [1, 2]), Ok(()));
+        assert_eq!(check(K::Ban, &[x], &[127, 2], [2, 2]), Ok(()), "two vectors");
+        assert_eq!(check(K::Ban, &[x], &[v - 1, 1], [1, 2]), Ok(()));
+        for (s, g) in [([127, 2], [1, 2]), ([v - 1, 2], [2, 2]), ([5, 0], [1, 2]), ([u32::MAX, 2], [1, 2]), ([0, BAN_MAX + 1], [257, 2])] {
+            assert!(check(K::Ban, &[x], &s, g).is_err(), "{s:?}");
+        }
     }
 
     #[test]
