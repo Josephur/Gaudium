@@ -3,9 +3,10 @@ mod image;
 mod kept;
 mod request;
 pub(super) mod reset;
+mod settle;
 mod speculate;
 mod taps;
-use super::super::planner::WIDTHS;
+use super::super::planner::{Commit, WIDTHS};
 use super::*;
 use crate::engine::direct_vit::qwen_vl::Site;
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
@@ -85,7 +86,7 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit)
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true])
     }
 
     fn with_vision(
@@ -96,6 +97,9 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         vision: bool,
         prefill_commit: bool,
+        // The state parities to prepare programs for ([`settle`]: a prompt width that commits
+        // its state needs only the even one).
+        parities: &[bool],
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
@@ -135,7 +139,7 @@ impl<'a> Pair<'a> {
         let mut pairs = [Vec::new(), Vec::new()];
         let prepared = (|| -> Result<_> {
             let mut counts = None;
-            for odd in [false, true] {
+            for &odd in parities {
                 lease.verify()?;
                 let b = Bound {
                     p,
@@ -273,6 +277,8 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
+    /// Set when the prompt widths hold only their even programs.
+    settle: Option<settle::Settle>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -321,6 +327,12 @@ impl Lane {
         }
     }
 
+    /// Whether the lane is where a reset lane is, apart from its cursor: the start of a
+    /// committed prompt tile.
+    fn settled(&self) -> bool {
+        !self.odd && self.slot == 0 && self.rp_first == self.pos
+    }
+
     // TODO(rusty-bends-overhaul): only committed inputs advance PLE and
     // cursor. The previous step's row, never the proposal width, selects conv/PLE state.
     // `rp_first` advances to `self.pos` iff the completed step committed exact post-prefix
@@ -358,7 +370,18 @@ impl Session<'_, '_> {
         if let Some(sl) = &self.shortlist {
             sl.verify(self.s)?;
         }
+        if let Some(settle) = &self.settle {
+            settle.verify(self.s)?;
+        }
         Ok(())
+    }
+    /// After a full prompt tile of `t` rows: the lane goes on even at slot 0, when the prompt
+    /// widths hold only their even programs. A tile that committed nothing stays as it is.
+    fn settle(&mut self, l: &mut Lane, t: usize, committed: bool) -> Result<()> {
+        match &self.settle {
+            Some(settle) if committed => settle.tile(self.s, l, t),
+            _ => Ok(()),
+        }
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
         self.step_with(l, input, None, None).map(|(r, _)| r)
@@ -369,6 +392,9 @@ impl Session<'_, '_> {
             return Err("stop requested between steps".into());
         }
         let t = input.len();
+        if l.odd && self.pairs.iter().any(|p| p.plan.rows == t as u64 && p.programs[1].is_empty()) {
+            self.settle.as_ref().ok_or("an odd lane on an even-only width")?.turn(self.s, l)?;
+        }
         let pair = self
             .pairs
             .iter()
@@ -380,6 +406,12 @@ impl Session<'_, '_> {
             || l.pos.checked_add(t).is_none_or(|v| v > l.limit)
         {
             return Err("invalid state cursor or token".into());
+        }
+        let wide = pair.plan.prompt_only;
+        // TODO(rusty-bends-overhaul): a committed prompt-only tile starts at slot 0 with nothing
+        // to replay, and all of its rows are prompt rows.
+        if wide && (l.odd || l.slot != 0 || l.rp_first != l.pos || commit_rows != Some(t) || residual.is_some()) {
+            return Err("a wide prompt tile starts from a committed even state".into());
         }
         let commit_capable = pair.commits;
         let effective_commit = match commit_rows {
@@ -409,7 +441,9 @@ impl Session<'_, '_> {
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
-        self.buf.put(self.s, span("ids")?, &ids(input))?;
+        if !wide {
+            self.buf.put(self.s, span("ids")?, &ids(input))?;
+        }
         if t > 1 {
             let mut id_lines = vec![0; t * CACHE_LINE as usize];
             for (line, id) in id_lines.chunks_exact_mut(CACHE_LINE as usize).zip(input) {
@@ -418,8 +452,8 @@ impl Session<'_, '_> {
             self.s.upload_range(self.buf.ids, 0, &id_lines)?;
         }
         self.buf.put(self.s, span("cursor")?, &control(l.pos)?)?;
-        self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
-        if l.device_rp_first != Some(rp_word) {
+        self.buf.put(self.s, span(if wide { "zero_slot" } else { "a_in" })?, &control(l.slot)?)?;
+        if !wide && l.device_rp_first != Some(rp_word) {
             self.buf
                 .put(self.s, span("sp_rp_first")?, &rp_word.to_le_bytes())?;
             l.device_rp_first = Some(rp_word);
@@ -515,7 +549,7 @@ impl Session<'_, '_> {
                 count,
                 repicked: false,
             },
-            effective_commit > 0,
+            wide || effective_commit > 0,
         ))
     }
 }
@@ -529,7 +563,6 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     shortlist: Option<super::super::shortlist::Objects>,
     scratch: u64,
     prefill_commit: bool,
-    pins: std::path::PathBuf,
     /// Kept prompt positions and their bytes each.
     kept: [u64; 2],
     pub(in crate::engine::qwen4::direct) config: DagConfig,
@@ -556,15 +589,22 @@ impl Setup {
         let limit = hbm_limit()?;
         // One kept prompt position counts here: further ones never cost a prompt width, the
         // default count shrinks to what is left (`direct_prefix::fit_kept`).
-        widen(spec, max_ctx, &mut plans, &[&[32], &[64]], |plans| {
-            Ok(Memory::of(spec, pins, dir, plans, taps, site, slots.min(1))?.planned() <= limit)
-        })?;
-        let Memory { draft, scratch, slot, config, report } = Memory::of(spec, pins, dir, &plans, taps, site, slots)?;
+        let memory = |plans: &[RowsPlan], slots, arena| Memory::of(spec, pins, dir, plans, taps, site, slots, arena);
+        let fits = |arena| move |plans: &[RowsPlan]| Ok(memory(plans, slots.min(1), arena)?.planned() <= limit);
+        widen(spec, max_ctx, &mut plans, &[&[32], &[64]], fits(ARENAS[1]))?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
-        let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
+        let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest) && dir.is_some();
+        if prefill_commit && widest == 64 {
+            // A wider committed tile, where its workspace fits beside everything else and the
+            // command arena its programs need.
+            widen(spec, max_ctx, &mut plans, &[&[256, 128]], fits(ARENAS[0]))?;
+        }
+        // (the whole load with one kept position, as the widths: more positions give way to it)
+        let arena = command_arena(prompt_only(widest), limit, |arena| Ok(memory(&plans, slots.min(1), arena)?.planned()))?;
+        let Memory { draft, scratch, slot, config, report } = memory(&plans, slots, arena)?;
         let libraries = plans
             .iter()
-            .map(|p| proof(p, pins, prefill_commit))
+            .map(|p| proof(p, pins, prefill_commit && !p.prompt_only))
             .collect::<Result<Vec<_>>>()?;
         let shortlist = super::super::shortlist::Objects::load_if_present(pins)?;
         Ok(Self {
@@ -574,7 +614,6 @@ impl Setup {
             shortlist,
             scratch,
             prefill_commit,
-            pins: pins.to_path_buf(),
             kept: [slots, slot],
             config,
             report,
@@ -605,7 +644,7 @@ impl Setup {
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
-            ids: s.alloc_hbm(line_bytes(super::super::planner::RING))?,
+            ids: s.alloc_hbm(staging(&self.plans))?,
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
@@ -613,7 +652,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit)
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true])
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -652,6 +691,8 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
+            // Set once the prompt widths are in.
+            settle: None,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -707,6 +748,30 @@ impl Setup {
         Ok(model)
     }
 }
+/// Bytes of the token lines and route offsets of the widest step of `plans`, at least a full
+/// replay ring's.
+fn staging(plans: &[RowsPlan]) -> u64 {
+    line_bytes(plans.iter().map(|p| p.rows).fold(super::super::planner::RING, u64::max))
+}
+
+/// The shared-HBM arenas for commands and kernels, the larger one first: the most a Compact
+/// session takes, and the size every load fits. A prompt tile's command pages grow with its rows
+/// and the context (a page per 64 rows, attention layer and 4,096 positions), so a long context
+/// or a wide tile needs the larger one.
+const ARENAS: [u64; 2] = [
+    g2cf_exec::runtime::dag::MAX_COMPACT_SHARED_BYTES,
+    g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
+];
+
+/// The command arena of a load: the larger one when prompt widths need it (`wide`) and the whole
+/// plan (`planned`, by arena) still fits `limit`.
+// TODO(rusty-bends-overhaul): the larger arena is chosen only when the plan with it fits the
+// limit, so a plan that fits with the smaller one is never refused for its arena.
+fn command_arena(wide: bool, limit: u64, planned: impl Fn(u64) -> Result<u64>) -> Result<u64> {
+    let [large, small] = ARENAS;
+    Ok(if wide && planned(large)? <= limit { large } else { small })
+}
+
 /// What a verifier with given target plans takes of the card.
 struct Memory {
     draft: Option<speculate::Plans>,
@@ -726,6 +791,7 @@ impl Memory {
         taps: Option<&DirectPlan>,
         site: Option<&Site>,
         slots: u64,
+        arena: u64,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -744,7 +810,7 @@ impl Memory {
             .map(|p| p.scratch_bytes)
             .max()
             .ok_or("missing target widths")?;
-        let ids = line_bytes(super::super::planner::RING);
+        let ids = staging(plans);
         let slot = match slots {
             0 => 0,
             _ => kept::slot_bytes(layout, ids, draft.as_ref().map_or(0, speculate::Plans::kept_bytes))?,
@@ -784,7 +850,7 @@ impl Memory {
             .ok_or("Direct alignment overflow")?;
         let config = DagConfig {
             hbm_bytes,
-            shared_bytes: g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
+            shared_bytes: arena,
         }
         .validate_compact()?;
         let mut report = MemReport::new();
@@ -878,32 +944,38 @@ fn short_of_pages(e: &str) -> bool {
 }
 
 impl<'a, 'b> Resident<'a, 'b> {
-    /// Adds the planned prompt widths after every other program of the load: widest first, each
-    /// kept only if both its parities find shared command pages, so a context whose programs
-    /// grow with it keeps the widest tiles that fit instead of failing. The GDN prefill commit
-    /// runs only with the 64-row width loaded. Returns the widths it loaded.
-    // TODO(rusty-bends-overhaul): a prompt width is loaded only if its whole pair prepared; a
-    // failed pair leaves no program behind, and a pair commits only if its own kernels do.
+    /// Adds the planned prompt widths after every other program of the load: 64 rows, the wider tile, 32 rows, each
+    /// kept only if its programs find shared command pages, so a context whose programs grow
+    /// with it keeps the widest tiles that fit instead of failing. With the GDN prefill commit a
+    /// width needs its even program only ([`settle`]). Returns the widths it loaded.
+    // TODO(rusty-bends-overhaul): a prompt width is loaded only if every program of it prepared;
+    // a failed width leaves no program behind, and every loaded width commits its state or none.
     pub(in crate::engine::qwen4::direct) fn add_prompt_widths(&mut self, setup: &'b Setup) -> Result<Vec<u64>> {
         let vision = self.vision.is_some();
         let s = &mut self.session;
         let mut wide: Vec<(&'b RowsPlan, &'b Library)> =
             setup.plans.iter().zip(&setup.libraries).filter(|(p, _)| prompt_only(p.rows)).collect();
-        wide.sort_by_key(|(p, _)| std::cmp::Reverse(p.rows));
-        let mut commit = setup.prefill_commit;
+        // The 64-row width first: every longer prompt ends on it, and the wider tile needs its
+        // drafter. Then the wider tile, then the 32-row width with what pages are left.
+        wide.sort_by_key(|(p, _)| match p.rows {
+            64 => 0,
+            32 => 2,
+            _ => 1,
+        });
+        let commit = setup.prefill_commit;
+        let parities: &[bool] = if commit { &[false] } else { &[false, true] };
         let mut loaded = Vec::new();
-        for (p, planned) in wide {
+        for (p, lib) in wide {
             s.lease.verify()?;
-            let fresh;
-            let lib = if commit == setup.prefill_commit {
-                planned
-            } else {
-                fresh = proof(p, &setup.pins, commit)?;
-                &fresh
-            };
+            // A wider tile speaks through the 64-row drafter.
+            if p.prompt_only && !loaded.contains(&64) {
+                continue;
+            }
+            let before = s.s.free_command_pages();
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             // The target pair, then the drafter's programs for the same width: both or neither.
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit) {
+            let (vision, prefill) = (vision && !p.prompt_only, commit && !p.prompt_only);
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -922,7 +994,11 @@ impl<'a, 'b> Resident<'a, 'b> {
                 Err(e) => Err(e),
             };
             match added {
-                Ok(()) => loaded.push(p.rows),
+                Ok(()) => {
+                    loaded.push(p.rows);
+                    let pages = before.saturating_sub(s.s.free_command_pages());
+                    eprintln!("[gaudium] Qwen4 Direct T{} prompt tiles take {pages} command pages", p.rows);
+                }
                 Err(e) if short_of_pages(&e.to_string()) => eprintln!(
                     "[gaudium] Qwen4 Direct T{} prompt tiles: no room in the command pages ({} free), left out",
                     p.rows,
@@ -930,9 +1006,9 @@ impl<'a, 'b> Resident<'a, 'b> {
                 ),
                 Err(e) => return Err(format!("Direct prompt width T{}: {e}", p.rows).into()),
             }
-            if p.rows == 64 && !loaded.contains(&64) {
-                commit = false;
-            }
+        }
+        if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
+            s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
         }
         self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(
@@ -944,6 +1020,8 @@ impl<'a, 'b> Resident<'a, 'b> {
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
                 replay::GDN_F32RC_FILE
             );
+        }
+        if s.pairs.iter().any(|p| p.commits && p.plan.rows == 64) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
                 group::GROUP_TRIM,
@@ -992,6 +1070,23 @@ mod setup_tests {
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
     }
 
+    #[test]
+    fn the_command_arena_never_costs_a_load_its_context() {
+        let [large, small] = ARENAS;
+        assert!(large > small && large % 4096 == 0);
+        for rest in [0u64, 1 << 30, 90 << 30] {
+            let plan = |arena| Ok(rest + arena);
+            // The larger arena at an exact fit, the smaller one from a byte less, and also when
+            // neither fits: the caller refuses that plan with its numbers.
+            assert_eq!(command_arena(true, rest + large, plan).unwrap(), large);
+            assert_eq!(command_arena(true, rest + large - 1, plan).unwrap(), small);
+            assert_eq!(command_arena(true, rest + small, plan).unwrap(), small);
+            assert_eq!(command_arena(true, rest, plan).unwrap(), small);
+            assert_eq!(command_arena(false, u64::MAX, plan).unwrap(), small, "no prompt width");
+        }
+        assert!(command_arena(true, 0, |_| Err("no plan".into())).is_err());
+    }
+
     /// A DFlash2 verifier reads prompts in 64-row tiles wherever they fit beside the verify
     /// widths, on the release objects (`GAUDIUM_KERNELS`) and the checkpoints
     /// (`GAUDIUM_QWEN4_DIR`, `GAUDIUM_DFLASH2_DIR`).
@@ -1009,11 +1104,12 @@ mod setup_tests {
                 Ok(s) => {
                     let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
                     assert_eq!(&widths[..4], &[1, 2, 4, 8]);
-                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None, 1).unwrap().planned() <= hbm_limit().unwrap() || widths.len() == 4);
+                    assert!(s.report.total_bytes() <= hbm_limit().unwrap() || widths.len() == 4);
                     eprintln!(
-                    "ctx={ctx} widths={:?} planned={:.2}GiB scratch={:.2}GiB commit={} ({:.1}s)",
+                    "ctx={ctx} widths={:?} planned={:.2}GiB arena={}MiB scratch={:.2}GiB commit={} ({:.1}s)",
                     s.plans.iter().map(|p| p.rows).collect::<Vec<_>>(),
                     s.report.total_bytes() as f64 / (1u64 << 30) as f64,
+                    s.config.shared_bytes.div_ceil(1 << 20),
                     s.scratch as f64 / (1u64 << 30) as f64,
                     s.prefill_commit,
                     t.elapsed().as_secs_f64()
@@ -1021,20 +1117,44 @@ mod setup_tests {
                 Err(e) => panic!("ctx={ctx}: {e}"),
             }
         }
-        // A served load also holds a card vision tower and the NIC observatory buffers: at 1M
-        // its prompt tile narrows to what fits beside them instead of the load failing.
+        // A served load also holds a card vision tower, the NIC observatory buffers and kept prompt
+        // positions: every prompt width up to 64 rows still fits beside them at 1M, and the wide
+        // tile joins them at 262,144.
         let vs = crate::vision::VisionSpec::from_model_dir(&model).unwrap();
         let tower = crate::engine::direct_vit::Tower {
             routed: true,
             ..crate::engine::direct_vit::qwen_vl::tower(&vs, 4096).unwrap()
         };
         let site = Site::Card(tower);
-        let ctx = 1_048_576;
-        let taps = DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
-        let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 0).unwrap();
-        let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
-        let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site), 0).unwrap().planned();
-        eprintln!("served ctx={ctx} widths={widths:?} planned={:.2}GiB", planned as f64 / (1u64 << 30) as f64);
-        assert!(planned <= hbm_limit().unwrap() && widths.len() < 6);
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        for (ctx, slots) in [(262_144, 8), (1_048_576, 0)] {
+            let taps =
+                DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
+            let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots).unwrap();
+            let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
+            let planned = s.report.total_bytes();
+            let narrow = Memory::of(
+                &spec, &pins, Some(&drafter), &s.plans[..WIDTHS.len()], Some(&taps), Some(&site), slots, ARENAS[1],
+            )
+            .unwrap();
+            eprintln!(
+                "served ctx={ctx} widths={widths:?} planned={:.2}GiB arena={}MiB, up to 64 rows {:.2}GiB",
+                gib(planned),
+                s.config.shared_bytes.div_ceil(1 << 20),
+                gib(narrow.report.total_bytes())
+            );
+            assert!(planned <= hbm_limit().unwrap() && widths.starts_with(&WIDTHS));
+            assert_eq!(widths.len() > WIDTHS.len(), s.prefill_commit && ctx == 262_144);
+            // The wide tile leaves the later loads their command pages only in the larger arena.
+            assert!(widths.len() == WIDTHS.len() || s.config.shared_bytes == ARENAS[0]);
+            // More positions than the card holds take neither a width nor the arena: their count
+            // gives way (`direct_prefix::fit_kept`).
+            if slots > 0 {
+                let many = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 64).unwrap();
+                assert!(many.report.total_bytes() > hbm_limit().unwrap());
+                assert_eq!(many.plans.iter().map(|p| p.rows).collect::<Vec<_>>(), widths);
+                assert_eq!(many.config.shared_bytes, s.config.shared_bytes);
+            }
+        }
     }
 }

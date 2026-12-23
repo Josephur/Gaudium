@@ -615,9 +615,37 @@ pub fn append_wave_moe_bf16(
     )
 }
 
-/// The checked geometry of a Direct-SCAL wide prompt grouped BF16 routed MoE (`C = 8`):
-/// - `T = 128`: `6` lists of `64` slots (`S = 384`) covering `D + floor((1024 - D)/8) <= 352`;
-/// - `T = 256`: `8` lists of `64` slots (`S = 512`) covering `D + floor((2048 - D)/8) <= 480`.
+/// Rows one expert slot of a grouped Direct pass of `t` rows may hold.
+///
+/// Every slot reads its expert's whole matrix pair, so a pass costs by the slot and not by the
+/// row. A wide prompt tile gives a popular expert far more than eight rows. A product of 32 rows
+/// is still one MME tile (`MAX_COMPACT_ROWS = 64`), and firmware clips it to the slot's own count.
+// TODO(rusty-bends-overhaul): grouped_slot_rows(t) <= MAX_COMPACT_ROWS, and equals the
+// SLOT_ROWS of the grouping program authenticated for t.
+pub(crate) const fn grouped_slot_rows(t: u64) -> u64 {
+    if t > 64 { 32 } else { 8 }
+}
+
+/// Most slots a grouped Direct pass of `t` rows with eight routes each can open. The first slot
+/// of each of `D <= 256` experts costs one assignment, each further slot a full slot of them.
+// TODO(rusty-bends-overhaul): D + floor((8t - D)/c) never falls as D grows, so its maximum over
+// 1 <= D <= min(256, 8t) is at the upper end.
+pub(crate) const fn grouped_slots(t: u64) -> u64 {
+    let n = 8 * t;
+    let d = if n < 256 { n } else { 256 };
+    d + (n - d) / grouped_slot_rows(t)
+}
+
+/// Lists of 64 slots that hold [`grouped_slots`].
+pub(crate) const fn grouped_lists(t: u64) -> u64 {
+    grouped_slots(t).div_ceil(64)
+}
+
+/// Most slots the grouping program holds (`MAX_SLOTS` of `direct_rows_group_gaudi2.c`).
+const GROUP_MAX_SLOTS: u64 = 1024;
+
+/// The checked geometry of a Direct-SCAL wide prompt grouped BF16 routed MoE (`C = 32`):
+/// 280 slots at `T = 128`, 312 at 256 and 376 at 512, in whole lists of 64.
 ///
 /// Only [`DirectGrouped::new`] makes one, so a graph builder that holds it has already
 /// refused any other width or expert layout with an error.
@@ -628,26 +656,24 @@ pub(crate) struct DirectGrouped {
 }
 
 impl DirectGrouped {
-    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 8:
-    //   T = 128 -> max_{1 <= D <= 256} (D + floor((1024 - D)/8)) = 352 <= 6 * 64 = 384;
-    //   T = 256 -> max_{1 <= D <= 256} (D + floor((2048 - D)/8)) = 480 <= 8 * 64 = 512;
-    //   any other (T, K, NE) is refused before a graph or the card is touched.
+    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 32 the lists hold
+    //   max_{1 <= D <= 256} (D + floor((8T - D)/32)) slots, within the grouping program's own
+    //   limit; any other (T, K, NE) is refused before a graph or the card is touched.
     pub(crate) fn new(t: u64, experts_per_tok: u64, n_experts: u64) -> Result<Self, String> {
-        let (req_slots, n_waves) = match (t, experts_per_tok, n_experts) {
-            (128, 8, 256) => (352, 6),
-            (256, 8, 256) => (480, 8),
-            _ => {
-                return Err(format!(
-                    "direct grouped BF16 MoE requires T in {{128, 256}}, K=8, NE=256 \
-                     (got T={t}, K={experts_per_tok}, NE={n_experts})"
-                ));
-            }
-        };
+        let wide = t > 64 && t.is_power_of_two() && t <= 4 * GROUP_MAX_SLOTS;
+        if !wide || (experts_per_tok, n_experts) != (8, 256) || 64 * grouped_lists(t) > GROUP_MAX_SLOTS {
+            return Err(format!(
+                "direct grouped BF16 MoE requires a power of two above 64 rows whose slots fit \
+                 {GROUP_MAX_SLOTS}, K=8, NE=256 \
+                 (got T={t}, K={experts_per_tok}, NE={n_experts})"
+            ));
+        }
+        let n_waves = grouped_lists(t);
         Ok(Self {
             t,
             geom: WaveGeometry {
-                c: 8,
-                req_slots,
+                c: grouped_slot_rows(t),
+                req_slots: grouped_slots(t),
                 wave_slots: 64,
                 n_waves,
                 total_slots: 64 * n_waves,
@@ -2277,17 +2303,17 @@ mod tests {
     }
 
     #[test]
-    fn direct_grouped_geometry_is_an_error_outside_k8_ne256_at_t128_or_t256() {
-        for (t, lists) in [(128, 6), (256, 8)] {
+    fn direct_grouped_geometry_follows_from_the_rows_and_refuses_what_does_not_fit() {
+        for (t, lists) in [(128, 5), (256, 5), (512, 6), (1024, 8), (2048, 12)] {
             let g = DirectGrouped::new(t, 8, 256).unwrap();
             assert_eq!(g.rows(), t);
             let w = g.geometry();
-            assert_eq!((w.c, w.wave_slots, w.n_waves, w.total_slots), (8, 64, lists, 64 * lists));
-            // every expert's rows fit: D + floor((8T - D)/8) <= req_slots <= total_slots
-            assert!((1..=256u64).all(|d| d + (8 * t - d) / 8 <= w.req_slots));
+            assert_eq!((w.c, w.wave_slots, w.n_waves, w.total_slots), (32, 64, lists, 64 * lists));
+            // every expert's rows fit: D + floor((8T - D)/32) <= req_slots <= total_slots
+            assert!((1..=256u64).all(|d| d + (8 * t - d) / 32 <= w.req_slots));
             assert!(w.req_slots <= w.total_slots);
         }
-        for (t, k, ne) in [(64, 8, 256), (512, 8, 256), (128, 4, 256), (256, 8, 128), (128, 10, 512)] {
+        for (t, k, ne) in [(64, 8, 256), (192, 8, 256), (4096, 8, 256), (128, 4, 256), (256, 8, 128), (128, 10, 512)] {
             let err = DirectGrouped::new(t, k, ne).unwrap_err();
             assert!(err.contains(&format!("T={t}, K={k}, NE={ne}")), "{err}");
         }

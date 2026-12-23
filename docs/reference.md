@@ -578,10 +578,10 @@ Serve options:
                         Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
                         a time, 913 MiB each with DFlash2 at 4,096 positions (the
                         recurrent state with its replay copies and the drafter's
-                        context; the attention rows stay in place). On Qwen4 and
-                        Qwen3.8 Direct the context comes first: the count, given or
-                        default, shrinks to what fits beside the context, down to 0
-                        (logged with the numbers)
+                        context; the attention rows stay in place). On Qwen4,
+                        Qwen3.8 and Muse Glimmer Direct the context comes first: the
+                        count, given or default, shrinks to what fits beside the
+                        context, down to 0 (logged with the numbers)
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -1492,8 +1492,8 @@ Generate options:
                         On Qwen4 with --lanes 1, add --q4-prompt-128 to process
                         128 real prompt rows at a time, or --q4-prompt-256 for
                         256 real prompt rows at a time (up to 49,152 context).
-                        Requires the matching pinned direct_rows_group128_gaudi2.o or
-                        direct_rows_group256_gaudi2.o kernel and a larger workspace.
+                        Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a
+                        larger workspace.
                         Short tails use the regular panels. Off by default.
                         For paired Qwen4 greedy DFlash2, add --draft-model <dir>
                         --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.
@@ -1961,11 +1961,13 @@ Generate options:
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax)
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
-FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):
+FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
+and a `# texts:` line that says how the prompts were framed):
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
@@ -1979,7 +1981,8 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable)
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
+                        message in the model's chat template
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)

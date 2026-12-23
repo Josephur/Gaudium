@@ -3030,7 +3030,7 @@ impl DSpine {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        crate::fp8::store_act_scales(path, &cal.table())
+        crate::fp8::store_act_scales(path, &cal.table(), crate::fp8::LIVE_REQUESTS)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         if verbose {
             eprintln!(

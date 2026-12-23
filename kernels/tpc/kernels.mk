@@ -896,14 +896,10 @@ $(KDIR)/direct_ds_taps4096_gaudi2.o: $(TPC_SRC)/direct_ds_taps_gaudi2.c | $(KDIR
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTAP_W=4096 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_ds_taps4096_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_ds_taps4096_gaudi2.asm
-$(KDIR)/direct_rows_group128_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP128 -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/direct_rows_group128_gaudi2.o
-KERNEL_ASMS += $(KDIR)/direct_rows_group128_gaudi2.asm
-$(KDIR)/direct_rows_group256_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP256 -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/direct_rows_group256_gaudi2.o
-KERNEL_ASMS += $(KDIR)/direct_rows_group256_gaudi2.asm
+$(KDIR)/direct_rows_group_wide_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_WIDE -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_group_wide_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_group_wide_gaudi2.asm
 $(KDIR)/direct_rows_group_trim_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_TRIM -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_group_trim_gaudi2.o
@@ -920,6 +916,11 @@ $(KDIR)/direct_shortlist2_gaudi2.o: $(TPC_SRC)/direct_shortlist_gaudi2.c | $(KDI
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -DSTAGE2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_shortlist1_gaudi2.o $(KDIR)/direct_shortlist2_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_shortlist1_gaudi2.asm $(KDIR)/direct_shortlist2_gaudi2.asm
+# the soft cap of a Direct load whose checkpoint names tokens it never emits
+$(KDIR)/ga_softcap_ban_gaudi2.o: $(TPC_SRC)/ga_softcap_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBAN -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/ga_softcap_ban_gaudi2.o
+KERNEL_ASMS += $(KDIR)/ga_softcap_ban_gaudi2.asm
 
 # Direct Qwen3.8 FP32 prompt chunks. The solve and relayout objects are shared.
 $(KDIR)/gdn_batch_prep_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
