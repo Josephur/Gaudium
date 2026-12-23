@@ -127,6 +127,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         } else {
             next = e.prefill(&ids)?;
+            if verbose {
+                for line in e.prompt_stats()? {
+                    eprintln!("[ik2-direct] {id} {line}");
+                }
+            }
         }
         let first = t.elapsed().as_secs_f64();
         e.owner.live.first_token(Some(first * 1e3), 1);

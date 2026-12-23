@@ -107,9 +107,14 @@ fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder
 /// A named tensor of a prompt graph that no other graph reads: the application's attention
 /// scores, dequantised experts and the like, recomputed by every application. Direct packs them
 /// with the graph's intermediates.
+// TODO(rusty-bends-overhaul): the readout ("tokens") and every tensor another graph reads stay
+// persistent.
 pub(crate) fn prompt_scratch(name: &str) -> bool {
-    !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name))
+    !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name) || name == READOUT)
 }
+
+/// The head's arg-max, which the host reads after the prompt's last tile.
+pub(crate) const READOUT: &str = "tokens";
 
 /// The plan of `d` (routed experts as loaded) at `max_ctx` positions (a positive multiple of
 /// [`IK_CHUNK`]) with prompt tiles of `tile` rows.
@@ -231,6 +236,16 @@ mod tests {
         let p = fit(&d, 256 * IK_CHUNK, 94 << 30).unwrap();
         eprintln!("1M fit: tile {} serving {}", p.tile, p.serving_bytes().unwrap());
         assert!(p.tile >= MIN_TILE);
+    }
+
+    /// The head's arg-max lands in the buffer the host reads, not in the graph's scratch.
+    #[test]
+    fn the_prompt_head_writes_the_readout() {
+        let d = mini_routed(MAX_TILE);
+        let l = lower::lower_with(&build_head_graph(&d, &[]), &prompt_scratch).unwrap();
+        let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
+        assert!(b.persistent);
+        assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
     }
 
     #[test]

@@ -338,10 +338,29 @@ pub(crate) struct Engine {
     max_chunks: u64,
     /// The logits the last step or prompt tile's head left.
     last_logits: Option<Span>,
+    /// The last prompt tile's last valid row.
+    last_row: u64,
     /// The card lease, the live record and the lanes' progress; declared after the session so
     /// the grant outlives the last drain.
     pub(in crate::engine) owner: Owner,
     verbose: bool,
+}
+
+/// NaNs, infinities, zeros and the largest finite magnitude of little-endian BF16 values.
+fn summary(raw: &[u8]) -> String {
+    let (mut nan, mut inf, mut zero, mut max) = (0, 0, 0, 0f32);
+    for b in raw.as_chunks::<2>().0 {
+        let x = crate::fp8::bf16_to_f32(u16::from_le_bytes(*b));
+        if x.is_nan() {
+            nan += 1
+        } else if x.is_infinite() {
+            inf += 1
+        } else {
+            zero += usize::from(x == 0.0);
+            max = max.max(x.abs());
+        }
+    }
+    format!("{} values, {nan} NaN, {inf} inf, {zero} zero, max |x| {max}", raw.len() / 2)
 }
 
 /// A logit no pick can choose: the most negative finite BF16.
@@ -406,6 +425,7 @@ impl Engine {
                 hid: 0,
             },
             last_logits: None,
+            last_row: 0,
             owner,
             verbose: o.verbose,
         };
@@ -608,7 +628,8 @@ impl Engine {
             return Ok((pos + tv, None));
         }
         self.last_logits = keys.last().and_then(|k| self.prompt[k].logits);
-        let out = self.download("tokens", 4)?;
+        self.last_row = ik_tile_last_row(tv);
+        let out = self.download(plan::READOUT, 4)?;
         Ok((len, Some(i32::from_le_bytes(out[..4].try_into().map_err(s)?))))
     }
 
@@ -664,8 +685,32 @@ impl Engine {
         self.last_logits = None;
         direct_trace::run_marked(session, &seq, false, "ik2 step").map_err(|e| format!("step at {pos}: {e}"))?;
         self.last_logits = step.logits;
-        let out = self.download("tokens", 4)?;
+        let out = self.download(plan::READOUT, 4)?;
         Ok(i32::from_le_bytes(out[..4].try_into().map_err(s)?))
+    }
+
+    /// After a prompt, row `row` of every prompt row buffer and the head's logits, summarised
+    /// (NaNs, infinities, zeros, largest magnitude): which buffer first goes wrong.
+    pub(crate) fn prompt_stats(&mut self) -> Result<Vec<String>> {
+        let row = self.last_row;
+        let hid = self.model.d.hid;
+        let mut spans: Vec<(String, Span)> =
+            self.rows.src.iter().enumerate().map(|(i, &sp)| (format!("source row buffer {i}"), sp)).collect();
+        spans.push(("final rows".into(), self.rows.fin));
+        let mut out = Vec::new();
+        for (name, sp) in spans {
+            let at = sp.subspan(row * 2 * hid, 2 * hid).map_err(s)?;
+            let (hbm, off) = (self.hbm, at.address() - self.hbm.address());
+            let raw = self.session().download_range(hbm, off, 2 * hid).map_err(s)?;
+            out.push(format!("{name} row {row}: {}", summary(&raw)));
+        }
+        if let Some(sp) = self.last_logits {
+            let (hbm, off) = (self.hbm, sp.address() - self.hbm.address());
+            let n = 2 * self.model.d.vocab_out;
+            let raw = self.session().download_range(hbm, off, n).map_err(s)?;
+            out.push(format!("head logits: {}", summary(&raw)));
+        }
+        Ok(out)
     }
 
     /// Writes every non-weight buffer of the step (the head of a K/V cache, ring or history) to
