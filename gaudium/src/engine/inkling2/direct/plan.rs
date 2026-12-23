@@ -113,6 +113,13 @@ pub(crate) fn prompt_scratch(name: &str) -> bool {
     !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name) || name == READOUT)
 }
 
+/// A prompt graph as Direct runs it: its private tensors in scratch, its shared runs marked.
+pub(crate) fn prompt_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
+    let mut l = lower::lower_with(g, &prompt_scratch)?;
+    super::share::mark(&mut l)?;
+    Ok(l)
+}
+
 /// The head's arg-max, which the host reads after the prompt's last tile.
 pub(crate) const READOUT: &str = "tokens";
 
@@ -155,7 +162,7 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
         *cat = add(*cat, b)?;
     }
     for g in prompt_graphs(d, tile, max_ctx)? {
-        let l = lower::lower_with(&g, &prompt_scratch)?;
+        let l = prompt_lower(&g)?;
         note(&l);
         p.scratch = p.scratch.max(bind::scratch(&l)?.1);
     }

@@ -175,13 +175,13 @@ mod tests {
             }
         };
         for t in [plan::MAX_TILE, 32, 8] {
-            check(&lower::lower_with(&build_embed_graph(&d, t, &[]), &plan::prompt_scratch).unwrap(), &embed_slot);
-            check(&lower::lower_with(&build_final_graph(&d, t, &[]), &plan::prompt_scratch).unwrap(), &|n| final_slot(&d, n));
+            check(&plan::prompt_lower(&build_embed_graph(&d, t, &[])).unwrap(), &embed_slot);
+            check(&plan::prompt_lower(&build_final_graph(&d, t, &[])).unwrap(), &|n| final_slot(&d, n));
             for a in 0..d.n_apps {
                 let g = try_build_app_graph(&d, kind(&d, a), t, max_ctx, 4, &[]).unwrap();
-                check(&lower::lower_with(&g, &plan::prompt_scratch).unwrap(), &|n| slot(&d, a, n).unwrap());
+                check(&plan::prompt_lower(&g).unwrap(), &|n| slot(&d, a, n).unwrap());
             }
         }
-        check(&lower::lower_with(&build_head_graph(&d, &[]), &plan::prompt_scratch).unwrap(), &|n| head_slot(n, 0));
+        check(&plan::prompt_lower(&build_head_graph(&d, &[])).unwrap(), &|n| head_slot(n, 0));
     }
 }

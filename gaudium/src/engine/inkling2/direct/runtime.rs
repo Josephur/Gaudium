@@ -11,7 +11,7 @@ use super::{
     bind, kernels,
     lower::{self, Lowered},
     plan::{self, Plan},
-    program,
+    program, share,
 };
 use crate::engine::direct_abi::{TableKernels, TableTexts};
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
@@ -32,6 +32,7 @@ use g2cf_exec::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
@@ -158,9 +159,19 @@ pub(crate) fn weights(model_dir: &Path, m: &Model, put: &mut dyn FnMut(&str, &[u
     Ok(w)
 }
 
+/// One program of a [`Step`].
+enum Prog {
+    Own(PreparedDag),
+    /// One of the engine's shared programs, by its content.
+    Shared(Rc<str>),
+}
+
+/// Prepared programs several prompt graph uses run, by content ([`share::content`]).
+type Shared = BTreeMap<Rc<str>, PreparedDag>;
+
 /// The step at one context bucket: its lowered graph, bound, and its programs.
 struct Step {
-    programs: Vec<PreparedDag>,
+    programs: Vec<Prog>,
     nodes: usize,
     /// Where the graph leaves its logits (an intermediate keeps its own bytes until the next run).
     logits: Option<Span>,
@@ -252,7 +263,7 @@ pub(super) fn prompt_graph(d: &IkDims, max_ctx: u64, key: PromptKey) -> Result<(
         PromptKey::Final(t) => (build_final_graph(d, t, &[]), format!("final mix T={t}")),
         PromptKey::Head(_) => (build_head_graph(d, &[]), "head".to_string()),
     };
-    Ok((lower::lower_with(&g, &plan::prompt_scratch)?, what))
+    Ok((plan::prompt_lower(&g)?, what))
 }
 
 /// Where a prompt graph use's persistent tensors live.
@@ -271,27 +282,60 @@ pub(super) fn prompt_names(
     }
 }
 
+impl Step {
+    /// The step's programs in order.
+    fn sequence<'a>(&'a self, shared: &'a Shared) -> Result<Vec<&'a PreparedDag>> {
+        self.programs
+            .iter()
+            .map(|p| match p {
+                Prog::Own(p) => Ok(p),
+                Prog::Shared(k) => shared.get(k).ok_or_else(|| "a shared program is not prepared".to_string()),
+            })
+            .collect()
+    }
+
+    /// Command pages of the programs only this step runs.
+    fn own_pages(&self) -> usize {
+        self.programs.iter().map(|p| if let Prog::Own(p) = p { p.command_pages() } else { 0 }).sum()
+    }
+
+    /// Releases the programs only this step runs.
+    fn release(self, session: &mut DagSession) -> Result<()> {
+        let mut done = Ok(());
+        for p in self.programs {
+            if let Prog::Own(p) = p {
+                done = done.and(session.release(p).map_err(s));
+            }
+        }
+        done
+    }
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
-/// its intermediates in `scratch`. On failure nothing stays prepared.
+/// its intermediates in `scratch`; a program of a shared run comes from `shared` or goes there.
+/// On failure nothing but shared programs stays prepared.
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     session: &mut DagSession,
     kernels: &TableKernels<'static>,
     l: &Lowered,
     names: &BTreeMap<String, Span>,
     scratch: Span,
+    shared: &mut Shared,
     what: &str,
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
     let logits = l.buffers.iter().position(|b| b.name == "logits").map(|i| spans[i]);
     let mut step = Step { programs: Vec::new(), nodes: 0, logits };
-    let release = |session: &mut DagSession, step: &mut Step| {
-        for prog in step.programs.drain(..) {
-            let _ = session.release(prog);
-        }
-    };
     for (i, p) in program::programs(l, &spans)?.into_iter().enumerate() {
         let what = format!("{what} program {i}");
+        let key = share::is_shared(l, &p.ops).then(|| Rc::<str>::from(share::content(l, &spans, &edges, &p)));
+        step.nodes += p.nodes;
+        if let Some(key) = key.as_ref().filter(|&k| shared.contains_key(k)) {
+            step.programs.push(Prog::Shared(key.clone()));
+            continue;
+        }
         let built = session.prepare_tiled_windows_reusing(&p.reuse, |b| {
             let nodes = program::nodes(l, &spans, &edges, &p, &mut |op, call, t| {
                 kernels
@@ -304,24 +348,32 @@ fn prepare(
         let prog = match built {
             Ok(prog) => prog,
             Err(e) => {
-                release(session, &mut step);
+                let _ = step.release(session);
                 return Err(format!("{what}: {e}"));
             }
         };
         if let Err(e) = session.verify_program(&prog) {
             let _ = session.release(prog);
-            release(session, &mut step);
+            let _ = step.release(session);
             return Err(format!("{what}: {e}"));
         }
-        step.nodes += p.nodes;
-        step.programs.push(prog);
+        step.programs.push(match key {
+            Some(key) => {
+                shared.insert(key.clone(), prog);
+                Prog::Shared(key)
+            }
+            None => Prog::Own(prog),
+        });
     }
     Ok(step)
 }
 
-/// Whether a preparation failed only because the command arena is full.
+/// Whether a preparation failed for want of command pages. The session offers a fused graph its
+/// largest free run even when that is too short, and the encoder then calls the length invalid.
+/// A graph that is itself refused for its length reads the same, so the caller keeps the text and
+/// reports it once nothing is left to release.
 fn no_room(e: &str) -> bool {
-    e.contains("insufficient free shared HBM command pages")
+    e.contains("insufficient free shared HBM command pages") || e.contains("invalid packet length or count")
 }
 
 /// A loaded Direct Inkling 2 model on the card.
@@ -339,7 +391,9 @@ pub(crate) struct Engine {
     steps: BTreeMap<u64, Step>,
     /// Prepared prompt graph uses.
     prompt: BTreeMap<PromptKey, Step>,
-    /// Command pages of every prompt graph use prepared so far, and how many preparations ran.
+    /// The programs prompt graph uses share.
+    shared: Shared,
+    /// Own command pages of every prompt graph use prepared so far, and how many preparations ran.
     pages: BTreeMap<PromptKey, usize>,
     pub prepares: usize,
     rows: Rows,
@@ -425,6 +479,7 @@ impl Engine {
             prompt: BTreeMap::new(),
             pages: BTreeMap::new(),
             prepares: 0,
+            shared: Shared::new(),
             rows: Rows {
                 src: Vec::new(),
                 buf_of_src: Vec::new(),
@@ -536,7 +591,7 @@ impl Engine {
         let what = format!("Inkling 2 step ({bucket} chunks)");
         let step = loop {
             let session = self.session.as_mut().expect("an open engine has a session");
-            match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &what) {
+            match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &mut self.shared, &what) {
                 Ok(step) => break step,
                 // Prompt programs make room for a step: the prompt is over when one is needed.
                 Err(e) if no_room(&e) && self.evict(&[], 0, 0)? => {}
@@ -559,27 +614,29 @@ impl Engine {
     }
 
     /// Prepares the programs of one prompt graph use (once; a key names the graph and its
-    /// binding). `false`: the command arena has no room for them now.
-    fn ensure_prompt(&mut self, key: PromptKey) -> Result<bool> {
+    /// binding). Some: the command arena has no room for them now, and why.
+    fn ensure_prompt(&mut self, key: PromptKey) -> Result<Option<String>> {
         if self.prompt.contains_key(&key) {
-            return Ok(true);
+            return Ok(None);
         }
         let session = self.session.as_mut().expect("an open engine has a session");
         // A key prepared before tells its size: no attempt that must fail.
-        if self.pages.get(&key).is_some_and(|&n| n > session.free_command_pages()) {
-            return Ok(false);
+        let free = session.free_command_pages();
+        if let Some(n) = self.pages.get(&key).filter(|&&n| n > free) {
+            return Ok(Some(format!("it takes {n} command pages, {free} are free")));
         }
         let d = &self.model.d;
         let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
         let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
-        match prepare(session, &self.kernels, &l, &names, self.scratch, &format!("Inkling 2 prompt {what}")) {
+        let what = format!("Inkling 2 prompt {what}");
+        match prepare(session, &self.kernels, &l, &names, self.scratch, &mut self.shared, &what) {
             Ok(step) => {
                 self.prepares += 1;
-                self.pages.insert(key, step.programs.iter().map(PreparedDag::command_pages).sum());
+                self.pages.insert(key, step.own_pages());
                 self.prompt.insert(key, step);
-                Ok(true)
+                Ok(None)
             }
-            Err(e) if no_room(&e) => Ok(false),
+            Err(e) if no_room(&e) => Ok(Some(e)),
             Err(e) => Err(e),
         }
     }
@@ -592,8 +649,19 @@ impl Engine {
         };
         let old = self.prompt.remove(&key).expect("a victim is prepared");
         let session = self.session.as_mut().expect("an open engine has a session");
-        for prog in old.programs {
-            session.release(prog).map_err(s)?;
+        old.release(session)?;
+        // A shared program goes with its last user.
+        let used: Vec<&Rc<str>> = self
+            .prompt
+            .values()
+            .flat_map(|p| &p.programs)
+            .filter_map(|p| if let Prog::Shared(k) = p { Some(k) } else { None })
+            .collect();
+        let idle: Vec<Rc<str>> = self.shared.keys().filter(|k| !used.contains(k)).cloned().collect();
+        for k in idle {
+            if let Some(prog) = self.shared.remove(&k) {
+                session.release(prog).map_err(s)?;
+            }
         }
         Ok(true)
     }
@@ -605,12 +673,12 @@ impl Engine {
     fn run_prompt(&mut self, keys: &[PromptKey], what: &str) -> Result<()> {
         let mut ran = 0;
         for i in 0..keys.len() {
-            while !self.ensure_prompt(keys[i])? {
+            while let Some(why) = self.ensure_prompt(keys[i])? {
                 if self.evict(keys, ran, i)? {
                     continue;
                 }
                 if ran == i {
-                    return Err(format!("{what}: {:?} alone does not fit the command arena", keys[i]));
+                    return Err(format!("{what}: {:?} alone does not fit the command arena: {why}", keys[i]));
                 }
                 self.run_part(&keys[ran..i], what)?;
                 ran = i;
@@ -624,7 +692,7 @@ impl Engine {
         let session = self.session.as_mut().expect("an open engine has a session");
         let mut seq: Vec<&PreparedDag> = Vec::new();
         for k in keys {
-            seq.extend(&self.prompt.get(k).ok_or_else(|| format!("{what}: {k:?} is not prepared"))?.programs);
+            seq.extend(&self.prompt.get(k).ok_or_else(|| format!("{what}: {k:?} is not prepared"))?.sequence(&self.shared)?);
         }
         direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("{what}: {e}"))
     }
@@ -737,7 +805,7 @@ impl Engine {
         self.owner.lease.before_program().map_err(s)?;
         let session = self.session.as_mut().expect("an open engine has a session");
         let step = &self.steps[&bucket];
-        let seq: Vec<&PreparedDag> = step.programs.iter().collect();
+        let seq = step.sequence(&self.shared)?;
         self.last_logits = None;
         direct_trace::run_marked(session, &seq, false, "ik2 step").map_err(|e| format!("step at {pos}: {e}"))?;
         self.last_logits = step.logits;
@@ -756,10 +824,12 @@ impl Engine {
         let session = self.session();
         let (free, total) = (session.free_command_pages(), session.total_command_pages());
         let mut out = vec![format!(
-            "prompt programs: {} prepared {} times, {} command pages for all of them, {free} of {total} free",
+            "prompt programs: {} prepared {} times, {} command pages of their own and {} in {} shared programs, {free} of {total} free",
             self.pages.len(),
             self.prepares,
-            self.pages.values().sum::<usize>()
+            self.pages.values().sum::<usize>(),
+            self.shared.values().map(PreparedDag::command_pages).sum::<usize>(),
+            self.shared.len()
         )];
         for (name, sp) in spans {
             let at = sp.subspan(row * 2 * hid, 2 * hid).map_err(s)?;
@@ -807,10 +877,13 @@ impl Engine {
         let Some(mut session) = self.session.take() else { return Ok(()) };
         let mut first = None;
         for (_, step) in std::mem::take(&mut self.steps).into_iter().chain(std::mem::take(&mut self.prompt).into_iter().map(|(_, v)| (0, v))) {
-            for prog in step.programs {
-                if let Err(e) = session.release(prog) {
-                    first.get_or_insert(e.to_string());
-                }
+            if let Err(e) = step.release(&mut session) {
+                first.get_or_insert(e);
+            }
+        }
+        for (_, prog) in std::mem::take(&mut self.shared) {
+            if let Err(e) = session.release(prog) {
+                first.get_or_insert(e.to_string());
             }
         }
         if let Err(e) = session.close() {

@@ -14,12 +14,13 @@ pub(crate) mod plan;
 pub(crate) mod program;
 pub(crate) mod prompt;
 pub(crate) mod runtime;
+pub(crate) mod share;
 pub mod worker;
 
 #[cfg(test)]
 mod tests {
     use super::runtime::{self, PromptKey};
-    use super::{bind, kernels, lower, plan, program};
+    use super::{bind, kernels, lower, plan, program, share};
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
         try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK, IK_MAX_PREFILL_TILE,
@@ -231,6 +232,7 @@ mod tests {
             }
         }
         let mut most = 0;
+        let mut shared = std::collections::BTreeSet::new();
         for key in keys {
             let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
             let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
@@ -248,10 +250,15 @@ mod tests {
                 })
                 .unwrap();
                 most = most.max(nodes.len());
+                if share::is_shared(&l, &prog.ops) {
+                    shared.insert(share::content(&l, &spans, &edges, &prog));
+                }
                 Dag::with_tiled_reuse(nodes, &buffers, &prog.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             }
         }
-        eprintln!("prompt graphs: at most {most} nodes in a program");
+        // The expert products of every application of a tile are one program.
+        eprintln!("prompt graphs: at most {most} nodes in a program, {} shared programs", shared.len());
+        assert_eq!(shared.len(), 1);
     }
 }
 

@@ -42,7 +42,13 @@ pub(crate) fn scratch_with(l: &Lowered, share: bool) -> Result<(Vec<Option<u64>>
         }
     }
     let mut order: Vec<usize> = life.keys().copied().collect();
-    order.sort_by_key(|&b| (std::cmp::Reverse(l.buffers[b].bytes), b));
+    // What a shared run touches comes first, in the run's own order: its addresses depend on
+    // nothing else of the graph.
+    let first = super::share::placement(l);
+    order.sort_by_key(|&b| {
+        let run = first.iter().position(|&x| x == b);
+        (run.is_none(), run, std::cmp::Reverse(l.buffers[b].bytes), b)
+    });
     let mut placed: Vec<(u64, u64, usize, usize)> = Vec::new();
     let mut offsets = vec![None; l.buffers.len()];
     let mut total = 0u64;

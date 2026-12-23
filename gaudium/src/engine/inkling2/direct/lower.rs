@@ -114,6 +114,9 @@ pub(crate) struct Lowered {
     /// Weights a product reads as `[K, N]`, by name with their `(N, K)`: uploaded transposed
     /// from the packed `[N, K]` layout.
     pub transposed: BTreeMap<String, (u64, u64)>,
+    /// Runs of operations that are programs of their own, shared between graph uses
+    /// ([`super::share::mark`]); empty as lowered.
+    pub shared: Vec<std::ops::Range<usize>>,
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {

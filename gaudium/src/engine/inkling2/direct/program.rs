@@ -87,7 +87,7 @@ pub(crate) fn launches_per_application(l: &Lowered) -> Result<BTreeMap<usize, us
 }
 
 /// The programs of `l` bound at `spans`: as few as hold every operation in order with at most
-/// [`MAX_NODES`] nodes each.
+/// [`MAX_NODES`] nodes each and none across the edge of a shared run.
 // TODO(rusty-bends-overhaul): the programs' op ranges partition 0..l.ops.len() in order, each
 // program has at most MAX_NODES nodes, and every buffer a program writes after an earlier touch in
 // the same program is in its reuse list, with every earlier view of it inside the write.
@@ -97,7 +97,9 @@ pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, Stri
     let mut start = 0;
     while start < l.ops.len() {
         let (mut end, mut nodes) = (start, 0);
-        while end < l.ops.len() && nodes + counts[end] <= MAX_NODES {
+        // A shared run starts and ends a program.
+        let cut = |i: usize| i > start && l.shared.iter().any(|r| r.start == i || r.end == i);
+        while end < l.ops.len() && nodes + counts[end] <= MAX_NODES && !cut(end) {
             nodes += counts[end];
             end += 1;
         }
