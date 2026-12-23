@@ -75,7 +75,7 @@ pub(super) const STOCK_RESERVE: u64 = STOCK_HEADROOM + MAX_STOCK_SHARED_BYTES + 
 
 // TODO(rusty-bends-overhaul): the offline total and the live allocation
 // include exactly the same page-rounded layout, data reserve and SDK pools.
-pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
+fn stock_dag(bytes: u64) -> Result<DagConfig, String> {
     DagConfig {
         hbm_bytes: bytes
             .checked_add(STOCK_HEADROOM)
@@ -86,8 +86,18 @@ pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
     .map_err(|e| e.to_string())
 }
 
+/// The configuration of a stock session of `bytes`, for the open that follows it. Every stock
+/// owner gets its configuration here, so none opens before the last owner's memory is back.
+// TODO(rusty-bends-overhaul): a configuration is returned only after check_free passed for
+// everything stock_total charges.
+pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
+    let config = stock_dag(bytes)?;
+    super::direct_hbm::check_free(stock_total(bytes)?)?;
+    Ok(config)
+}
+
 pub(super) fn stock_total(bytes: u64) -> Result<u64, String> {
-    stock_config(bytes)?;
+    stock_dag(bytes)?;
     bytes
         .checked_add(STOCK_RESERVE)
         .ok_or_else(|| "Direct HBM reservation overflow".into())
@@ -393,11 +403,11 @@ mod tests {
     #[test]
     fn stock_reservations_match_the_pinned_sdk() {
         let bytes = 51 << 30;
-        let cfg = stock_config(bytes).unwrap();
+        let cfg = stock_dag(bytes).unwrap();
         let total = stock_total(bytes).unwrap();
         assert_eq!(total, cfg.hbm_bytes + H6_BYTES + cfg.shared_bytes + 8192);
         assert_eq!(total, bytes + (192 << 20) + H6_BYTES);
-        assert!(stock_config(bytes + 1).is_err());
+        assert!(stock_dag(bytes + 1).is_err());
         assert!(stock_total(u64::MAX).is_err());
     }
 
