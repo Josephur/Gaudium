@@ -2594,35 +2594,6 @@ pub(super) fn may_be_tall(ctx: u64) -> bool {
     ctx > super::KV_CHUNK && step::row_split()
 }
 
-/// What a load of `cfg` has beside its context in `usable` bytes of HBM and in the command
-/// arena: the context comes first, then the 512-row prompt tiles, then the kept prompt
-/// positions. FP8 weights have those tiles always. With an unknown card (`None`) the tiles stay
-/// out and the positions stay as asked. A context that does not fit alone is left without either,
-/// so that its refusal gives the least it needs.
-// TODO(rusty-bends-overhaul): a context that loads without the 512-row tiles and the kept
-// positions is never refused with them, and a tile is never left out for kept positions.
-pub(super) fn settle(
-    cfg: &crate::engine::EngineConfig,
-    model: &super::ModelSpec,
-    source: &super::engine::Proposals,
-    profile: bool,
-    usable: Option<u64>,
-) -> crate::engine::EngineConfig {
-    let with = |tall: bool, prefix_slots: u64| crate::engine::EngineConfig {
-        direct_tall: Some(tall),
-        prefix_slots,
-        ..cfg.clone()
-    };
-    let fits = |tall: bool, slots: u64| {
-        let bare = crate::engine::EngineConfig { park: None, ..with(tall, slots) };
-        let need = plans(&bare, model, source, profile, None).ok()?.iter().map(|r| r.total_bytes()).max()?;
-        usable.map(|n| need <= n)
-    };
-    let tall = model.fp8_weights || may_be_tall(cfg.max_ctx) && fits(true, 0) == Some(true);
-    let kept = usable.is_none() || fits(tall, cfg.prefix_slots) == Some(true);
-    with(tall, if kept { cfg.prefix_slots } else { 0 })
-}
-
 /// The load asks for prefix parking, or was told what to park.
 fn parks(cfg: &crate::engine::EngineConfig) -> bool {
     cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)

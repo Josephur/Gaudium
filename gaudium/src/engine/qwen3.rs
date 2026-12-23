@@ -306,7 +306,7 @@ pub struct Qwen3Config {
     /// the process that plans the HBM decides it from `--prefix-park-gb` (`None` there).
     pub park_told: Option<(u64, u64)>,
     /// [Direct Qwen3.8] Whether a long BF16 load runs 512-row prompt tiles, once the process that
-    /// plans the HBM has settled it (`direct::settle`); its worker is told. `None`: not settled.
+    /// plans the HBM has settled it (`direct::kept_config`); its worker is told. `None`: not settled.
     pub direct_tall: Option<bool>,
     /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
     /// park): its own values, else the plain ones (`prefix_park::config_for`).

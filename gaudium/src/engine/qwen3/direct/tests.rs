@@ -1478,10 +1478,11 @@ fn seed_lowering_has_target_sections_only() -> Result<()> {
     Ok(())
 }
 
-// A long BF16 load takes the 512-row prompt tiles and the kept positions only from what its
-// context leaves, in that order, and one whose context fits alone is never refused.
+// A long BF16 load takes the 512-row prompt tiles and the default kept positions only from what
+// its context leaves, in that order. Positions that were asked for come before the tiles.
 #[test]
-fn a_context_comes_before_its_512_row_tiles_and_those_before_kept_positions() -> Result<()> {
+fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positions() -> Result<()> {
+    use crate::engine::EngineConfig;
     for (fp8, kv8, ctx) in [
         (false, false, 131_072),
         (false, false, LONG),
@@ -1495,25 +1496,43 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_kept_positions() ->
         }
         plan_context(&mut dc, ctx)?;
         let source = engine::Proposals::DSpine { draft: "draft".into(), dc };
-        let mut cfg = crate::engine::EngineConfig::new("model".into(), "kernels".into());
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
         (cfg.max_ctx, cfg.prefix_slots, cfg.vision_max_patches) = (ctx, 1, 0);
-        let need = |tall: bool, slots: u64| -> Result<u64> {
-            let c = crate::engine::EngineConfig { direct_tall: Some(tall), prefix_slots: slots, ..cfg.clone() };
-            Ok(runtime::plans(&c, &s, &source, false, None)?.iter().map(|r| r.total_bytes()).max().unwrap())
+        let made = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let plan = |c: &EngineConfig| {
+            let key = (c.direct_tall, c.prefix_slots);
+            if let Some(&n) = made.borrow().get(&key) {
+                return Ok(n);
+            }
+            let plans = runtime::plans(c, &s, &source, false, None).map_err(|e| e.to_string())?;
+            let n = plans.iter().map(|r| r.total_bytes()).max().unwrap();
+            made.borrow_mut().insert(key, n);
+            Ok(n)
         };
-        let least = need(fp8, 0)?;
-        let marks = [least, need(fp8, 1)?, need(true, 0)?, need(true, 1)?];
+        let need = |tall: bool, slots: u64| {
+            plan(&EngineConfig { direct_tall: Some(tall), prefix_slots: slots, ..cfg.clone() }).unwrap()
+        };
+        let settle = |asked: bool, card: Option<u64>| {
+            let c = EngineConfig { prefix_cache_asked: asked, ..cfg.clone() };
+            let c = engine::settle(&c, fp8, || card, plan).unwrap();
+            (c.direct_tall.unwrap(), c.prefix_slots)
+        };
+        let marks = [need(fp8, 0), need(fp8, 1), need(true, 0), need(true, 1)];
         assert!(fp8 || marks.windows(2).all(|w| w[0] < w[1]), "{marks:?}");
-        for usable in marks.into_iter().flat_map(|m| [m - 1, m]) {
-            let c = runtime::settle(&cfg, &s, &source, false, Some(usable));
-            let tall = fp8 || usable >= marks[2];
-            let kept = usable >= if tall { marks[3] } else { marks[1] };
-            assert_eq!((c.direct_tall, c.prefix_slots), (Some(tall), u64::from(kept)), "{fp8} {kv8} {ctx} {usable} of {marks:?}");
-            assert!(usable < least || need(tall, c.prefix_slots)? <= usable);
+        for card in marks.into_iter().flat_map(|m| [m - 1, m]).filter(|&c| c >= marks[0]) {
+            let at = format!("fp8 {fp8} kv8 {kv8} {ctx}: {card} of {marks:?}");
+            let tall = fp8 || card >= marks[2];
+            let kept = card >= if tall { marks[3] } else { marks[1] };
+            assert_eq!(settle(false, Some(card)), (tall, u64::from(kept)), "{at}");
+            assert!(need(tall, u64::from(kept)) <= card, "{at}");
+            assert_eq!(settle(true, Some(card)), (fp8 || card >= marks[3], 1), "{at}");
         }
-        // an unknown card: what was asked, without the tiles
-        let c = runtime::settle(&cfg, &s, &source, false, None);
-        assert_eq!((c.direct_tall, c.prefix_slots), (Some(fp8), 1));
+        assert_eq!(settle(false, None), (fp8, 1), "an unknown card");
+        // programs that do not fit the command arena leave the tiles out, whatever the memory
+        let full = engine::settle(&cfg, fp8, || Some(u64::MAX), |c| {
+            if c.direct_tall == Some(true) && !fp8 { Err("no command pages".into()) } else { plan(c) }
+        })?;
+        assert_eq!((full.direct_tall, full.prefix_slots), (Some(fp8), 1));
     }
     Ok(())
 }

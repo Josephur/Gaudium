@@ -112,7 +112,6 @@ pub(crate) fn start_dspine(
         None => drop(coefficients(h6)?),
     }
     // A DFusion seed names no drafter: the child loads the target alone.
-    let cfg = &ds::settle(cfg, profile.is_some())?;
     let seed = matches!(
         cfg.spec.as_ref().map(|s| &s.method),
         Some(SpecMethod::DFusion)
@@ -137,6 +136,8 @@ pub(crate) fn start_dspine(
     // while a tap option is set.
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
+    // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
+    let cfg = &ds::kept_config(cfg, profile.is_some())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
     let client = Client {
