@@ -50,34 +50,41 @@ pub(super) const fn is_wide_rows(rows: u64) -> bool {
 /// row form gives some of them two heads.
 // TODO(rusty-bends-overhaul): the 64 points write disjoint columns of the state and
 // of the rows, and every admitted width is a multiple of the four rows of a block.
-const GDN_F32B_SPACE: IndexSpace = IndexSpace {
+pub(super) const GDN_F32B_SPACE: IndexSpace = IndexSpace {
     grid: [64, 1, 1, 1, 1],
     box_size: [3, 1, 1, 1, 1],
     ..super::experts::ONE
 };
 
-/// `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` binds the row form of the recurrence in place of the block form.
+/// Picks between the block form of the recurrence and its row form. The block form rounds
+/// differently, so every prompt tile of 32 rows and more runs it or none does: where a prompt is
+/// cut into tiles depends on the positions kept from earlier requests, and must not show in the
+/// reply. The 32- and 64-row tiles can run it only when they commit their state, which is
+/// therefore what the default asks for.
 pub(crate) const BLOCK_GDN_ENV: &str = "GAUDIUM_Q4_DIRECT_BLOCK_GDN";
 
-// TODO(rusty-bends-overhaul): one process binds one form of the recurrence in
-// every wide step, and a value other than 0 or 1 stops the load.
-fn parse_block_gdn(raw: Option<&str>) -> Option<bool> {
+// TODO(rusty-bends-overhaul): one process binds one form of the recurrence in every prompt tile
+// of 32 rows and more. The block form needs tiles that commit (`commit`), and a value other than
+// 0 or 1 stops the load.
+fn parse_block_gdn(raw: Option<&str>, commit: bool) -> Option<bool> {
     match raw.map(str::trim) {
-        None | Some("1") => Some(true),
+        None => Some(commit),
+        Some("1") if commit => Some(true),
         Some("0") => Some(false),
         Some(_) => None,
     }
 }
 
-fn block_gdn() -> Option<bool> {
+pub(super) fn block_gdn() -> Option<bool> {
     static FORM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| {
         let raw = std::env::var_os(BLOCK_GDN_ENV);
-        let form = parse_block_gdn(raw.as_ref().map(|v| v.to_str().unwrap_or("?")));
+        let commit = super::replay::prefill_commit_env().unwrap_or(false);
+        let form = parse_block_gdn(raw.as_ref().map(|v| v.to_str().unwrap_or("?")), commit);
         match form {
-            None => eprintln!("[gaudium] {BLOCK_GDN_ENV} expects 0 or 1, got {raw:?}"),
+            None => eprintln!("[gaudium] {BLOCK_GDN_ENV} expects 0, or 1 with {}=1, got {raw:?}", super::replay::PREFILL_COMMIT_ENV),
             Some(block) => eprintln!(
-                "[gaudium] Qwen4 Direct wide prompt steps: {} DeltaNet recurrence",
+                "[gaudium] Qwen4 Direct prompt tiles of 32 rows and more: {} DeltaNet recurrence",
                 if block { "block" } else { "row" }
             ),
         }
@@ -432,14 +439,17 @@ mod tests {
 
     #[test]
     fn the_recurrence_switch_takes_zero_or_one() {
-        for (raw, form) in [
-            (None, Some(true)),
-            (Some("1"), Some(true)),
-            (Some(" 0 "), Some(false)),
-            (Some(""), None),
-            (Some("row"), None),
+        for (raw, commit, form) in [
+            (None, true, Some(true)),
+            (None, false, Some(false)),
+            (Some("1"), true, Some(true)),
+            (Some("1"), false, None),
+            (Some(" 0 "), true, Some(false)),
+            (Some("0"), false, Some(false)),
+            (Some(""), true, None),
+            (Some("row"), true, None),
         ] {
-            assert_eq!(parse_block_gdn(raw), form, "{raw:?}");
+            assert_eq!(parse_block_gdn(raw, commit), form, "{raw:?} {commit}");
         }
     }
 

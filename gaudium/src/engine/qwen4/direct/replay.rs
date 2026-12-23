@@ -29,6 +29,11 @@ pub(super) const GDN_F32R_FILE: &str = "gdn_f32r_gaudi2.o";
 pub(super) const GDN_F32RC_FILE: &str = "direct_gdn_f32rc_gaudi2.o";
 pub(super) const GDN_F32RC_PIN: &str = "a67a658dfbf2f42a4bf41935f84b9dff740e0ab295a099c9b973c712610c6e7970a14ed1a7b65010ba1b2bca7c55aa9e";
 
+/// The commit build of the block recurrence (`wide_prompt::block_gdn`), for the same tiles.
+pub(super) const GDN_F32BC_FILE: &str = "direct_gdn_f32bc_gaudi2.o";
+/// Its contract. No graph names it: [`contract_as`] binds it to a `gaudium_gdn_f32r` node.
+const GDN_F32BC: &str = "gaudium_gdn_f32bc";
+
 /// Bit mask of the 24-bit `first_cursor` field in `sp_rp_first` (`cur0`).
 pub(super) const RP_FIRST_MASK: u32 = 0x00FF_FFFF;
 /// Bit shift of the 7-bit `commit_rows` field (`0..=127`) in `sp_rp_first` (`cur0`).
@@ -58,7 +63,7 @@ pub fn prefill_commit_env() -> Result<bool, String> {
     }
 }
 
-/// Only the wide prompt panels (`T=32` and `T=64`) use `direct_gdn_f32rc_gaudi2.o`.
+/// Only the wide prompt panels (`T=32` and `T=64`) use a commit build of the recurrence.
 /// `T=1, 2, 4, 8` stay on unmodified `gdn_f32r_gaudi2.o` to preserve decode/speculative pins.
 pub(super) const fn prefill_commit_width(rows: u64) -> bool {
     matches!(rows, 32 | 64)
@@ -198,6 +203,27 @@ macro_rules! width {
                     "gdn_f32r_gaudi2.o",
                     "8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b",
                     boxes([32, 1], [2, 1]), [$rows, 0],
+                    Input(F32) => [64, 256, 32],
+                    Input(F32) => [128, 32, $rows],
+                    Input(F32) => [128, 32, $rows],
+                    Input(F32) => [128, 32, $rows],
+                    Input(F32) => [64, $rows],
+                    Input(F32) => [64, $rows],
+                    Input(F32) => [128, 32, $ring],
+                    Input(F32) => [64, 8, 32, $ring],
+                    Input(F32) => [64, $ring],
+                    Input(I32) => [1],
+                    Input(I32) => [1],
+                    Input(I32) => [1],
+                    Output(F32) => [128, 32, $rows],
+                    Output(F32) => [64, 256, 32],
+                    Output(F32) => [64, 8, 32, $rows],
+                ),
+                // The commit build of the block recurrence: the operands of gaudium_gdn_f32r.
+                GDN_F32BC => program!(
+                    "direct_gdn_f32bc_gaudi2.o",
+                    "2941101913cfedc5eef84e04b6c6f20cbd266245883ff5309d52611fcf9d533fb380bb4021701268d020f1871defb627",
+                    super::wide_prompt::GDN_F32B_SPACE, [$rows, 0],
                     Input(F32) => [64, 256, 32],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
@@ -656,16 +682,31 @@ pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64, prefill_commit: 
     })
 }
 
-// Both builds have the same operands, grid and scalar arguments. The
-// second pin authorizes interpretation of the packed cursor on wide tiles.
+// All builds have the same operands and scalar arguments. The pins of the
+// commit builds authorize interpretation of the packed cursor on wide tiles.
 // TODO(rusty-bends-overhaul): no other program receives a packed cursor.
 pub(super) fn contract_with_mode(guid: &str, rows: u64, prefill_commit: bool) -> Option<Program> {
+    let commit = prefill_commit && prefill_commit_width(rows) && guid == "gaudium_gdn_f32r";
+    let block = commit && super::wide_prompt::block_gdn()?;
+    contract_as(guid, rows, commit, block)
+}
+
+// TODO(rusty-bends-overhaul): the block form is bound only to a tile that commits its state.
+fn contract_as(guid: &str, rows: u64, commit: bool, block: bool) -> Option<Program> {
+    if block {
+        return commit.then(|| contract(GDN_F32BC, rows))?;
+    }
     let mut p = contract(guid, rows)?;
-    if prefill_commit && prefill_commit_width(rows) && guid == "gaudium_gdn_f32r" {
+    if commit {
         p.file = GDN_F32RC_FILE;
         p.spec.text_sha384 = const { super::abi::pin(GDN_F32RC_PIN) };
     }
     Some(p)
+}
+
+/// Whether `file` is a build of the recurrence that stores the state after the last real row.
+pub(super) fn is_commit_build(file: &str) -> bool {
+    matches!(file, GDN_F32RC_FILE | GDN_F32BC_FILE)
 }
 
 #[cfg(test)]

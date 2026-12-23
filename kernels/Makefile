@@ -65,7 +65,7 @@ sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_post
          $(KDIR)/attn128_combine_vp_gaudi2.o $(KDIR)/attn128_combine_vp_acc_gaudi2.o \
          $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o \
          $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o \
-         $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o $(KDIR)/gdn_f32v_gaudi2.o $(KDIR)/gdn_f32b_gaudi2.o \
+         $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o $(KDIR)/gdn_f32v_gaudi2.o $(KDIR)/gdn_f32b_gaudi2.o $(KDIR)/direct_gdn_f32bc_gaudi2.o \
          $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/ga_softcap_gaudi2.o $(KDIR)/ga_softcap_ban_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o \
   $(KDIR)/ple_gather_gaudi2.o $(KDIR)/libgaudium_mme.so $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_plan_fp8_gaudi2.o \
   $(KDIR)/gdn_relayout_gaudi2.o $(KDIR)/gdn_relayouts_gaudi2.o \

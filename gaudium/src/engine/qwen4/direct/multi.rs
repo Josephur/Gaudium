@@ -531,8 +531,8 @@ impl Bound<'_> {
 // TODO(rusty-bends-overhaul): true iff every recurrence of the step is the commit build; a step
 // that mixes both builds is refused.
 fn commits(ops: &[Work]) -> Result<bool> {
-    let bound = |file: &str| ops.iter().any(|w| matches!(w, Work::Kernel(p, _, _) if p.file == file));
-    match (bound(replay::GDN_F32RC_FILE), bound(replay::GDN_F32R_FILE)) {
+    let bound = |is: fn(&str) -> bool| ops.iter().any(|w| matches!(w, Work::Kernel(p, _, _) if is(p.file)));
+    match (bound(replay::is_commit_build), bound(|f| f == replay::GDN_F32R_FILE)) {
         (true, true) => Err("a step mixes both builds of the recurrence".into()),
         (commit, _) => Ok(commit),
     }

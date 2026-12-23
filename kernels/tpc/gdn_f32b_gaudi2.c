@@ -17,6 +17,12 @@
 // slot {2} = [slot, valid rows]: a row past the valid ones is taken with g = 1 and beta = 0, which leaves the state as it is, so a
 // padded tile stores the state after its last valid row. The o of such a row is not the prompt's.
 // Index space {2 HV}: point 2 h + x.
+//
+// -DREPLAY builds direct_gdn_f32bc, the same for a prompt tile that may follow rows whose updates are not in the state yet. Its
+// inputs and outputs are those of gdn_f32r_gaudi2.c: it first applies the updates of the previous step's rows (pk, pd, peg), row by
+// row and to the bit as that kernel does, then runs this tile's rows as above. cur0 carries the first cursor and, in its high seven
+// bits, the tile's valid rows, never 0: the state it stores is the one after them, so it leaves no update to replay (dr is not
+// written).
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define BLEND2(a, s0, s1, s2, s3, w0, w1, w2, w3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, MkWrA(w0, w1, w2, w3), (inc))
@@ -87,16 +93,28 @@ static inline float64 fold(float64 a, float64 b, uint64 bit, uchar256 pat)
 }
 #define TAKE(e) v_f32_shuffle_b(gram, (uchar256)PAT(e), 0, gram)
 
+#ifdef REPLAY
+void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, tensor pk, tensor pd, tensor peg, tensor slot,
+          tensor cursor, tensor cur0, tensor o, tensor S_out, tensor dr, int T, int flags)
+#else
 void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, tensor slot,
           tensor o, tensor S_out, tensor S_ckpt, int T, int flags)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const uchar256 P0 = PAT(0);
     const int5 zc = {0, 0, 0, 0, 0};
+#ifdef REPLAY
+    const int slot_in = 0, control = s_i32_ld_g(gen_addr(zc, cur0));
+    const int NR = s_i32_ld_g(gen_addr(zc, cursor)) == (control & 0x00FFFFFF) ? 0 : s_i32_ld_g(gen_addr(zc, slot)) + 1;
+    int Te = control >> 24;
+    if (Te > T) Te = T;
+#else
     const int slot_in = s_i32_ld_g(gen_addr(zc, slot));
     int Te = T;
     if (get_dim_size(slot, 0) >= 2) { const int5 c1 = {1, 0, 0, 0, 0}; const int nv = s_i32_ld_g(gen_addr(c1, slot)); if (nv < Te) Te = nv; }
+#endif
     const uint64 lane = read_lane_id_4b_b();
     const uint64 b3 = lane & 8, b2 = lane & 4, b1 = lane & 2, b0 = lane & 1;
     const uchar256 l16 = (uchar256)(lane & 15 | (lane & 15) << 8 | (lane & 15) << 16 | (lane & 15) << 24);
@@ -112,6 +130,28 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, ten
 #pragma unroll
             for (int j = 0; j < 8; ++j) { sc[1] = (p * 8 + 4 * vh + (j & 3)) * 2 + (j >> 2); S[p * 8 + j] = v_f32_ld_tnsr_b(sc, S_in); }
         }
+#ifdef REPLAY
+        // S = g S + k (x) d of each row the state does not hold yet: gdn_f32r_gaudi2.c's expression on this half's columns
+        for (int t = 0; t < NR; ++t) {
+            int5 kc = {0, h, t, 0, 0}, dc = {0, 4 * vh, h, t, 0};
+            const int5 gc = {h, t, 0, 0, 0};
+            const float64 g = BC0(v_f32_ld_tnsr_b(gc, peg)), k0 = v_f32_ld_tnsr_b(kc, pk);
+            kc[0] = 64;
+            const float64 k1 = v_f32_ld_tnsr_b(kc, pk);
+            float64 d[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { dc[1] = 4 * vh + j; d[j] = v_f32_ld_tnsr_b(dc, pd); }
+            for (int p = 0; p < 16; ++p) {
+                const uchar256 pat = (uchar256)PATS[p];
+                const float64 b0 = v_f32_shuffle_b(k0, pat, 0, k0), b1 = v_f32_shuffle_b(k1, pat, 0, k1);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    S[p * 8 + j] = v_f32_mac_b(b0, d[j], S[p * 8 + j] * g, 0, 1, 0);
+                    S[p * 8 + 4 + j] = v_f32_mac_b(b1, d[j], S[p * 8 + 4 + j] * g, 0, 1, 0);
+                }
+            }
+        }
+#endif
         for (int t0 = 0; t0 < Te; t0 += 4) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {

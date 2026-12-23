@@ -331,6 +331,44 @@ static std::string case_direct_gdn_block(Glue& g) {
     return "";
 }
 
+// The block form behind rows the state does not hold yet: the bits of a replay by gdn_f32r and then of gdn_f32b, for any number of
+// valid rows. A tile's rows are then the same whether they are read in 32, 64 or more at a time.
+static std::string case_direct_gdn_block_replay(Glue& g) {
+    constexpr unsigned heads = 2;
+    std::mt19937 rng(570);
+    for (const auto& [t, prior, valid] : {std::array<unsigned, 3>{32, 0, 32}, {32, 8, 32}, {32, 3, 9}, {64, 8, 64}, {64, 1, 38}}) {
+        Buf s(DATA_F32, {64, 256, heads}), q(DATA_F32, {128, heads, t}), eg(DATA_F32, {64, t}), dr(DATA_F32, {64, 8, heads, t});
+        Buf k = q, v = q, pk = q, beta = eg, peg = eg, pd = dr, slot(DATA_I32, {1}), cur = slot, first = slot, pair(DATA_I32, {2});
+        for (auto b : {&s, &q, &k, &v, &pk, &pd, &eg, &beta, &peg})
+            for (size_t i = 0; i < b->count(); ++i) {
+                const float x = (int(rng() % 20001) - 10000) * 0.00001f;
+                b->f32()[i] = (b == &eg || b == &peg) ? 0.89f + x : b == &beta ? 0.47f + x : x;
+            }
+        auto put = [](Buf& dst, uint32_t value) { memcpy(dst.bytes.data(), &value, sizeof(value)); };
+        put(slot, prior - 1); put(cur, 640 + prior); put(first, 640);
+        Buf base = s, o = q, got = q, state = s, left = s, none = dr, ckpt(DATA_F32, {64, 256, heads, 1});
+        auto err = simulate(g, "gdn_f32r", {&s, &q, &k, &v, &eg, &beta, &pk, &pd, &peg, &slot, &cur, &first}, {&o, &base, &none},
+                            {t, 8}, nullptr, false, heads);
+        if (!err.empty()) return err;
+        const uint32_t words[2] = {0, valid};
+        memcpy(pair.bytes.data(), words, sizeof(words));
+        Buf in(DATA_F32, {64, 256, heads, 1});
+        in.bytes = base.bytes;
+        err = simulate(g, "gdn_f32b", {&in, &q, &k, &v, &eg, &beta, &pair}, {&o, &state, &ckpt}, {t, 0}, nullptr, false, 2 * heads);
+        if (!err.empty()) return err;
+        put(first, 640 | valid << 24);
+        none = pd;
+        err = simulate(g, "direct_gdn_f32bc", {&s, &q, &k, &v, &eg, &beta, &pk, &pd, &peg, &slot, &cur, &first}, {&got, &left, &none},
+                       {t, 0}, nullptr, false, 2 * heads);
+        if (!err.empty()) return err;
+        const auto where = " at T=" + std::to_string(t) + " behind " + std::to_string(prior) + ", valid " + std::to_string(valid);
+        if (memcmp(got.bytes.data(), o.bytes.data(), size_t(512) * heads * valid)) return "other rows" + where;
+        if (left.bytes != state.bytes) return "another state" + where;
+        if (none.bytes != pd.bytes) return "unexpected replay store" + where;
+    }
+    return "";
+}
+
 // A prompt's last prefill tile runs padded up the width ladder: W rows of which the first Te are the prompt's. The chunked DeltaNet
 // form's prep (gdn_prepa + gdn_prepb, the row-parallel gdn_prep2s, the slotted gdn_prep) and its gate (gdn_gatecv) read the valid
 // count from the slot pair [slot, Te] and must leave exactly what an unpadded Te-row tile leaves: the same bits in every row of its
@@ -2082,6 +2120,7 @@ static const Case CASES[] = {
     {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},
+    {"direct_gdn_block_replay", case_direct_gdn_block_replay},
     {"direct_silu", case_direct_silu},
     {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},
