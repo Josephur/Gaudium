@@ -2,6 +2,7 @@
 //! owns the checkpoint and any training samples. Only token IDs cross here.
 use super::*;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::prompt_store;
 use crate::verified::VisDevice;
 
 pub(super) const REFINE: u8 = 31;
@@ -17,6 +18,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(cfg.max_ctx)?;
     w.send(decode::prefix_slots(cfg))?;
     send_vision(w, cfg)?;
+    send_store(w, cfg)?;
     match &spec.method {
         SpecMethod::DFlash2 { draft_model } => {
             w.send(0)?;
@@ -44,6 +46,19 @@ pub(super) fn recv_vision(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()
     Ok(())
 }
 
+pub(super) fn send_store(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+    let (dir, save, limit, any_build) = prompt_store::to_frame(cfg.prompt_store.as_ref());
+    w.path(&dir)?;
+    w.send(save)?;
+    w.send(limit)?;
+    w.tag(any_build as u8)
+}
+
+pub(super) fn recv_store(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    cfg.prompt_store = prompt_store::from_frame((w.recv_path()?, w.recv()?, w.recv()?, w.flag()?));
+    Ok(())
+}
+
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     let limit = w.recv()?;
     if !(4096..=1_048_576).contains(&limit) || !limit.is_multiple_of(4096) {
@@ -55,6 +70,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
         return Err(bad("invalid Direct prefix positions"));
     }
     recv_vision(w, cfg)?;
+    recv_store(w, cfg)?;
     cfg.spec = Some(match w.recv()? {
         0 => SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -135,6 +151,7 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt_store::SaveAt;
 
     fn socket() -> (Link, Link) {
         let (a, b) = UnixStream::pair().unwrap();
@@ -149,6 +166,8 @@ mod tests {
             cfg.max_ctx = 1_048_576;
             // the kept prompt positions the parent planned, clamped as it plans them
             cfg.prefix_slots = [0, 1, 8, 400][k as usize % 4];
+            let save = [None, Some(SaveAt::Last), Some(SaveAt::Row(9)), None][k as usize % 4];
+            cfg.prompt_store = (k != 0).then(|| prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: k == 1 });
             cfg.vision_max_patches = 8192;
             cfg.vision_max_tokens = 1024;
             cfg.vision_host_budget_bytes = 1 << 30;
@@ -173,6 +192,7 @@ mod tests {
             assert_eq!(worker.max_ctx, cfg.max_ctx);
             assert_eq!(worker.prefix_slots, decode::prefix_slots(&cfg));
             assert_eq!(decode::prefix_slots(&worker), decode::prefix_slots(&cfg));
+            assert_eq!(worker.prompt_store, cfg.prompt_store);
             assert_eq!(worker.vision_max_patches, 8192);
             assert_eq!(worker.vision_max_tokens, 1024);
             assert_eq!(worker.vision_host_budget_bytes, 1 << 30);

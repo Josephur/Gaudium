@@ -479,9 +479,10 @@ fn print_usage() {
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
-         \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
-         \x20                       and a context above 4,096. A file is taken only by a load of\n\
-         \x20                       the same build of this program, checkpoint, drafter, kernels,\n\
+         \x20                       the rest, in any later process. One lane of Direct Qwen3.8\n\
+         \x20                       with a context above 4,096, of Direct Muse Glimmer, or of\n\
+         \x20                       Direct Qwen4 with a drafter or DFusion. A file is taken only\n\
+         \x20                       by a load of the same build, checkpoint, drafter, kernels,\n\
          \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
          \x20                       when every checksum holds; otherwise the log says why and the\n\
          \x20                       prompt is read. A restored prompt skips the code that reads\n\
@@ -490,7 +491,8 @@ fn print_usage() {
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       32 KiB a row with FP8 K/V, 64 with BF16. Without room the\n\
+         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
+         \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
          \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
@@ -1465,11 +1467,12 @@ fn print_usage() {
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
          \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
-         \x20                       towers are refused for now; 12B, which has no tower, takes\n\
+         \x20                       towers are refused for now: 31B serves text with\n\
+         \x20                       --no-vision; 12B, which has no tower, takes\n\
          \x20                       images. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
          \x20                       at most 16, as many as fit behind the context; each holds the\n\
-         \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
+         \x20                       sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).\n\
          \x20                       With a staged --direct-nic profile it runs the NIC taps\n\
          \x20                       (the radar where a global layer has at most 1,024 key\n\
          \x20                       elements a position: 12B, not 31B).\n\
@@ -3834,7 +3837,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
-    if mg_h6.is_some() || g4_h6.is_some() || direct_h6.is_some() {
+    if g4_h6.is_some() {
         gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
     }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.

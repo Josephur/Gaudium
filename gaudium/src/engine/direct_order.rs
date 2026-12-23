@@ -31,6 +31,16 @@ fn hull(r: &[Range<u64>]) -> Range<u64> {
     lo..hi
 }
 
+/// The predecessors one operation of a program can name (the bound of its packet).
+pub(crate) const MAX_WAITS: usize = 64;
+
+/// Control edges that run the independent operations `group` as [`MAX_WAITS`] chains, so that an
+/// operation reading all their results waits for the chains' ends. None for a smaller group.
+// TODO(rusty-bends-overhaul): every operation of the group reaches one of its last MAX_WAITS.
+pub(crate) fn chains(group: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
+    (group.start + MAX_WAITS..group.end).map(|i| (i - MAX_WAITS, i))
+}
+
 /// For each operation, its direct predecessors in ascending order. `control` adds edges
 /// `(before, after)` the bytes do not show (both indices into `ops`, `before < after`).
 // TODO(rusty-bends-overhaul): i reaches j through the result iff i < j and i conflicts with j
@@ -95,6 +105,18 @@ mod tests {
 
     fn acc(r: &[Range<u64>], w: &[Range<u64>]) -> Access {
         Access { reads: r.to_vec(), writes: w.to_vec() }
+    }
+
+    #[test]
+    fn a_reader_of_many_independent_writers_waits_for_the_chains_ends() {
+        for n in [1, MAX_WAITS, MAX_WAITS + 1, 256] {
+            let at = |i: usize| i as u64 * 8..i as u64 * 8 + 8;
+            let mut ops: Vec<Access> = (0..n).map(|i| Access { reads: vec![], writes: vec![at(i)] }).collect();
+            ops.push(Access { reads: vec![0..n as u64 * 8], writes: vec![1 << 20..(1 << 20) + 8] });
+            let after = predecessors(&ops, &chains(0..n).collect::<Vec<_>>()).unwrap();
+            assert_eq!(after[n], (n.saturating_sub(MAX_WAITS)..n).collect::<Vec<_>>());
+            assert!(after[..n].iter().enumerate().all(|(i, a)| *a == i.checked_sub(MAX_WAITS).into_iter().collect::<Vec<_>>()));
+        }
     }
 
     #[test]

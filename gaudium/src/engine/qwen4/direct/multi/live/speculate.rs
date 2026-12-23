@@ -329,6 +329,10 @@ impl Device {
     pub(super) fn kept(&self) -> [Span; 3] {
         [self.clear, self.mem.whole, self.mem.taps]
     }
+    /// The allocations [`Self::kept`] lies in.
+    pub(super) fn areas(&self) -> [ResidentBuffer; 3] {
+        self.areas
+    }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.run(s)?;
         Ok(Lane::new(s))

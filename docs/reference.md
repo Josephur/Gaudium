@@ -474,9 +474,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
-                        the rest, in any later process. Direct Qwen3.8 with one lane
-                        and a context above 4,096. A file is taken only by a load of
-                        the same build of this program, checkpoint, drafter, kernels,
+                        the rest, in any later process. One lane of Direct Qwen3.8
+                        with a context above 4,096, of Direct Muse Glimmer, or of
+                        Direct Qwen4 with a drafter or DFusion. A file is taken only
+                        by a load of the same build, checkpoint, drafter, kernels,
                         weight and K/V formats, positions and prompt tiles, and only
                         when every checksum holds; otherwise the log says why and the
                         prompt is read. A restored prompt skips the code that reads
@@ -485,7 +486,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-save <last|N>
                         Also save prompts there: at the last position before the end
                         the engine can resume from, or at the last one up to row N.
-                        32 KiB a row with FP8 K/V, 64 with BF16. Without room the
+                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.
+                        Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the
                         prompt is read and not saved. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
   --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
@@ -1460,11 +1462,12 @@ Generate options:
                         not hold is refused with the plan's byte counts. Per-layer
                         inputs and shared-key layers, block drafters, drafters with
                         ordered embeddings (the E sizes), FP8, audio and vision
-                        towers are refused for now; 12B, which has no tower, takes
+                        towers are refused for now: 31B serves text with
+                        --no-vision; 12B, which has no tower, takes
                         images. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
-                        sliding-window K/V, 0.63 GiB on 12B).
+                        sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).
                         With a staged --direct-nic profile it runs the NIC taps
                         (the radar where a global layer has at most 1,024 key
                         elements a position: 12B, not 31B).
