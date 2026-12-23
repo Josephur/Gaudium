@@ -1256,3 +1256,46 @@ fn fp8_formats_resolve_before_the_card() {
     assert!(run(&cfg, &base).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Off-card: every weight of an FP8 verifier step, produced from the real
+/// checkpoint and the shared converter cache, has its planned bytes.
+#[cfg(test)]
+#[test]
+#[ignore = "needs GAUDIUM_Q4_MODEL, GAUDIUM_Q4_DRAFTER and the model's FP8 table and cache"]
+fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
+    let model = var("GAUDIUM_Q4_MODEL")?;
+    let mut cfg = EngineConfig::new(model.clone(), PathBuf::new());
+    cfg.spec = Some(SpecConfig { method: SpecMethod::DFlash2 { draft_model: var("GAUDIUM_Q4_DRAFTER")? }, draft_k: vec![] });
+    cfg.fp8_act = std::env::var("GAUDIUM_FP8_ACT").ok().map(PathBuf::from);
+    cfg.fp8_cache = std::env::var("GAUDIUM_FP8_CACHE").ok().map(PathBuf::from);
+    let store = SafetensorsStore::open(&model)?;
+    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+        cfg.precision = precision;
+        let mut spec = crate::engine::model_spec(&model)?;
+        spec.moe_routed = true;
+        let fp8 = direct_precision(&cfg, &mut spec)?;
+        let plan = super::planner::RowsPlan::build_ctx_capped(&spec, 1, 8192, 8)?;
+        // Globals, one recurrent layer and one attention layer.
+        let keep = |n: &str| crate::engine::qwen4::split_layer(n).is_none_or(|(l, _)| l == 0 || l == 3);
+        let (mut codes, mut bf16) = (0u64, 0u64);
+        let total = super::weights::packed::each_weight(&plan, &store, &spec, &fp8, keep, |name, m, data, _| {
+            match m {
+                Some(m) if m.fp8() => {
+                    codes += data.len() as u64;
+                    if data.iter().all(|&b| b == 0) {
+                        return Err(format!("{name}: all-zero FP8 codes").into());
+                    }
+                }
+                _ => bf16 += data.len() as u64,
+            }
+            Ok(())
+        })?;
+        eprintln!("PACK {precision:?}: {total} bytes, {codes} FP8 code bytes, {bf16} other");
+        if codes == 0 {
+            return Err("no FP8 codes packed".into());
+        }
+    }
+    Ok(())
+}

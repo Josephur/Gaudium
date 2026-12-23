@@ -21,7 +21,7 @@ impl Matrix {
             .checked_mul(self.code)?
             .checked_mul(self.count)
     }
-    const fn fp8(self) -> bool {
+    pub(in super::super) const fn fp8(self) -> bool {
         self.code == 1
     }
 }
@@ -177,82 +177,13 @@ pub(in super::super) fn upload_with(
     live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
     lease.verify()?;
-    check_store(store, spec)?;
-    let converted = spec.fp8_weights || spec.fp8_moe_experts;
-    if converted && fp8.act.is_empty() && spec.fp8_weights {
-        return Err("FP8 Direct weights need the activation scale table".into());
-    }
     let mut progress = live.weight_upload();
-    let mut matrices = catalog(plan)?;
-    let constants = derived(plan)?;
-    let mut experts = BTreeMap::new();
-    for (name, m) in &matrices {
-        if m.count == 256 && !m.fp8() {
-            experts.insert(name.clone(), expert_bank(store, spec, name)?);
-        }
-    }
-    let ext = ExtPacker::new(store, spec, fp8.act.clone(), fp8.cache.clone());
-    let mut packer = Qwen4Packer::new(store, spec);
-    packer.base.ext = Some(&ext);
-    let mut scales = BTreeMap::new();
-    for d in constants.values() {
-        for src in d.sources() {
-            if !scales.contains_key(src) {
-                let data = packer.pack_weight(src)?;
-                scales.insert(src.to_owned(), direct_fp8::scales(&data).map_err(|e| format!("{src}: {e}"))?);
-            }
-        }
-    }
-    let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
     let mut tmp = vec![0u8; CHUNK];
-    let mut names: Vec<_> = plan.layout.weights_iter().map(|p| p.0).collect();
-    names.sort_unstable_by_key(|name| split_layer(name).map(|(l, _)| l));
-    let mut previous = None;
     let mut visited = BTreeSet::new();
-    let mut total = 0u64;
-    for name in names {
-        let layer = split_layer(name).map(|(l, _)| l);
-        if layer != previous {
-            for s in 0..store.shard_count() {
-                store.drop_shard_cache(s);
-            }
-            previous = layer;
-            if layer.is_some_and(|l| l % 8 == 0) {
-                eprintln!("ROWPACK layer={layer:?} loaded={total}");
-            }
-        }
+    let total = each_weight(plan, store, spec, fp8, |_| true, |name, m, data, mapped| {
         let bank = b.bank(name)?;
-        if !visited.insert(bank.address()) || !hbm.span().contains(bank) {
+        if !visited.insert(bank.address()) || !hbm.span().contains(bank) || bank.bytes() != data.len() as u64 {
             return Err("invalid weight owner".into());
-        }
-        let m = matrices.remove(name);
-        let data: Cow<'_, [u8]> = match name {
-            "sp_parent" | "sp_depth" => {
-                Cow::Owned(crate::engine::qwen4::chain_table(name, bank.bytes()))
-            }
-            "rope_c" => Cow::Borrowed(&cos),
-            "rope_s" => Cow::Borrowed(&sin),
-            _ if m.is_some_and(|m| m.count == 256 && !m.fp8()) => {
-                Cow::Borrowed(experts.remove(name).ok_or("missing expert bank")?)
-            }
-            _ => match constants.get(name) {
-                Some(d) => Cow::Owned(d.bytes(|k| {
-                    scales.get(k).map(Vec::as_slice).ok_or_else(|| format!("missing scale {k}"))
-                })?),
-                None => packer.pack_weight(name)?,
-            },
-        };
-        if data.len() as u64 != bank.bytes() {
-            return Err(
-                format!("incorrect {name} length {} vs {}", data.len(), bank.bytes()).into(),
-            );
-        }
-        let mapped = matches!(name, "W_lm" | "embed_table") || m.is_some_and(|m| m.count == 256 && !m.fp8());
-        if mapped {
-            if !matches!(data, Cow::Borrowed(_)) {
-                return Err(format!("expected mapped {name}").into());
-            }
-            advise_sequential(&data);
         }
         let mut cursor = 0;
         let mut write = |start: usize, piece: &[u8]| -> Result<()> {
@@ -303,14 +234,110 @@ pub(in super::super) fn upload_with(
         if cursor != data.len() {
             return Err("incomplete weight upload".into());
         }
-        total += cursor as u64;
+        Ok(())
+    })?;
+    eprintln!("ROWPACK complete bytes={total} banks={}", visited.len());
+    Ok(())
+}
+/// Produce every model weight of a plan in its device byte order, layer by
+/// layer: `f(name, matrix, bytes, mapped)`. `keep` selects the names (all of
+/// them for an upload). Returns the bytes produced.
+// TODO(rusty-bends-overhaul): every weight of the layout is produced once,
+// with exactly its planned bytes, and no planned matrix is left unbound.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn each_weight(
+    plan: &RowsPlan,
+    store: &SafetensorsStore,
+    spec: &ModelSpec,
+    fp8: &Fp8Source,
+    keep: impl Fn(&str) -> bool,
+    mut f: impl FnMut(&str, Option<Matrix>, &[u8], bool) -> Result<()>,
+) -> Result<u64> {
+    check_store(store, spec)?;
+    if spec.fp8_weights && fp8.act.is_empty() {
+        return Err("FP8 Direct weights need the activation scale table".into());
+    }
+    let sizes: BTreeMap<&str, u64> = plan.layout.weights_iter().collect();
+    let mut matrices = catalog(plan)?;
+    let constants = derived(plan)?;
+    let mut experts = BTreeMap::new();
+    for (name, m) in &matrices {
+        if m.count == 256 && !m.fp8() && keep(name) {
+            experts.insert(name.clone(), expert_bank(store, spec, name)?);
+        }
+    }
+    let ext = ExtPacker::new(store, spec, fp8.act.clone(), fp8.cache.clone());
+    let mut packer = Qwen4Packer::new(store, spec);
+    packer.base.ext = Some(&ext);
+    let mut scales = BTreeMap::new();
+    for (name, d) in &constants {
+        if !keep(name) {
+            continue;
+        }
+        for src in d.sources() {
+            if !scales.contains_key(src) {
+                let data = packer.pack_weight(src)?;
+                scales.insert(src.to_owned(), direct_fp8::scales(&data).map_err(|e| format!("{src}: {e}"))?);
+            }
+        }
+    }
+    let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
+    let mut names: Vec<_> = sizes.keys().copied().collect();
+    names.sort_unstable_by_key(|name| split_layer(name).map(|(l, _)| l));
+    let mut previous = None;
+    let mut total = 0u64;
+    for name in names {
+        let m = matrices.remove(name);
+        if !keep(name) {
+            continue;
+        }
+        let layer = split_layer(name).map(|(l, _)| l);
+        if layer != previous {
+            for s in 0..store.shard_count() {
+                store.drop_shard_cache(s);
+            }
+            previous = layer;
+            if layer.is_some_and(|l| l % 8 == 0) {
+                eprintln!("ROWPACK layer={layer:?} loaded={total}");
+            }
+        }
+        let data: Cow<'_, [u8]> = match name {
+            "sp_parent" | "sp_depth" => {
+                Cow::Owned(crate::engine::qwen4::chain_table(name, sizes[name]))
+            }
+            "rope_c" => Cow::Borrowed(&cos),
+            "rope_s" => Cow::Borrowed(&sin),
+            _ if m.is_some_and(|m| m.count == 256 && !m.fp8()) => {
+                Cow::Borrowed(experts.remove(name).ok_or("missing expert bank")?)
+            }
+            _ => match constants.get(name) {
+                Some(d) => Cow::Owned(d.bytes(|k| {
+                    scales.get(k).map(Vec::as_slice).ok_or_else(|| format!("missing scale {k}"))
+                })?),
+                None => packer.pack_weight(name)?,
+            },
+        };
+        if data.len() as u64 != sizes[name] {
+            return Err(
+                format!("incorrect {name} length {} vs {}", data.len(), sizes[name]).into(),
+            );
+        }
+        let mapped = matches!(name, "W_lm" | "embed_table") || m.is_some_and(|m| m.count == 256 && !m.fp8());
+        if mapped {
+            if !matches!(data, Cow::Borrowed(_)) {
+                return Err(format!("expected mapped {name}").into());
+            }
+            advise_sequential(&data);
+        }
+        f(name, m, &data, mapped)?;
+        total += data.len() as u64;
     }
     if !matrices.is_empty() || !experts.is_empty() {
         return Err("unbound matrix".into());
     }
-    eprintln!("ROWPACK complete bytes={total} banks={}", visited.len());
-    Ok(())
+    Ok(total)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
