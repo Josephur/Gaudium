@@ -1378,6 +1378,9 @@ Generate options:
                         guarded reports. The original Compact image is the default.
   --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a
                         drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.
+                        BF16 is the default: fp8 misses the quality bar (81.6 %
+                        of BF16's greedy tokens match, bar 90 %), hybrid-moe-fp8
+                        has not been through the quality suite.
                         Use reports and token. Supply a staged --q4-direct-nic
                         profile for NIC taps. On one lane, --draft-model id=dir
                         selects adaptive DFlash2. With --dfusion-file and no

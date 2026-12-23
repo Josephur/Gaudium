@@ -62,6 +62,31 @@ perplexity increased, and its 2.5% gain including prefill fell below
 the performance threshold. Neither candidate advanced to full-length
 qualification.
 
+## Full FP8 on the block verifier
+
+One load per engine scored the same forced stream of 1,980 tokens at
+K=0: 256 greedy BF16 tokens, 16 joining tokens, then the 1,708 text
+tokens. The texts have the first part in front of them here, so their
+numbers are not comparable with the table above row by row.
+
+| | Direct BF16 | Direct FP8 | Wave FP8 |
+|---|---:|---:|---:|
+| NLL, whole stream | 1.245120 | 1.273426 | 1.273426 |
+| Perplexity ratio to BF16 (bar 1.03) | 1 | 1.0287 | 1.0287 |
+| Match with the 256 BF16 tokens (bar 90 %) | 100 % | 81.6 % | 81.6 % |
+| Same top token as BF16, 1,708 text positions | — | 91.2 % | 91.2 % |
+
+Both FP8 engines reported the same 603 disagreements, with the same
+logits at each. The loss is the FP8 conversion's, not Direct's. FP8 misses the
+agreement bar on both engines.
+
+Sampled rows of every expert and dense matrix in all 40 layers show
+where the weight error is: everywhere alike. It is 2.66 % (RMS) per
+matrix type, 3.09 % in the worst expert matrix and 4.85 % in the worst
+row. No weight saturates and at most 0.07 % are subnormal. That is the
+rounding error of a format with three mantissa bits, so finer weight
+scales would not lower it. The error of the activations was not measured.
+
 ## Which answers changed
 
 The [task screen](../../../tools/quality/sixlet/README.md) uses two

@@ -182,6 +182,17 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
     Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
 }
 
+/// What a load says about the measured quality of its converted weights.
+fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
+    match (spec.fp8_weights, spec.fp8_moe_experts) {
+        (true, _) => Some(
+            "FP8 weights miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %). BF16 is the default",
+        ),
+        (false, true) => Some("FP8 experts: the quality suite has not run on this format. BF16 is the default"),
+        (false, false) => None,
+    }
+}
+
 /// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
 /// what that load refuses.
 pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
@@ -291,6 +302,9 @@ pub(super) fn load_with_transport(
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
     let fp8 = direct_precision(cfg, &mut spec).map_err(|e| e.to_string())?;
+    if let Some(note) = quality_note(&spec) {
+        eprintln!("[gaudium] Qwen4 Direct: {note}");
+    }
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
     let draft = speculative::validate(
@@ -1345,7 +1359,16 @@ fn fp8_formats_resolve_before_the_card() {
         let mut spec = spec.clone();
         direct_precision(cfg, &mut spec).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
     };
-    // BF16 needs no table and changes nothing.
+    let note = |cfg: &EngineConfig| {
+        let mut spec = base.clone();
+        direct_precision(cfg, &mut spec).unwrap();
+        quality_note(&spec)
+    };
+    // BF16 needs no table and changes nothing. It is what an alias without a format gets.
+    for precision in [WeightPrecision::Auto, WeightPrecision::Bf16] {
+        cfg.precision = precision;
+        assert!(note(&cfg).is_none());
+    }
     let (src, dense, experts) = run(&cfg, &base).unwrap();
     assert!(src.act.is_empty() && !dense && !experts);
     // FP8 needs the block verifier.
@@ -1357,9 +1380,11 @@ fn fp8_formats_resolve_before_the_card() {
     });
     let (src, dense, experts) = run(&cfg, &base).unwrap();
     assert!(dense && experts && src.act.len() == 200);
+    assert!(note(&cfg).unwrap().contains("miss the quality bar"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
+    assert!(note(&cfg).unwrap().contains("has not run"));
     // Native FP8 checkpoints and an FP8 head fail.
     let mut native = base.clone();
     native.fp8_quantized = true;

@@ -484,6 +484,10 @@ form the experts only. K/V, recurrent state, the prediction head and the
 drafter stay BF16. Several lanes, plain K=0 loads and FP8 checkpoints are
 refused before the card opens.
 
+BF16 is the default. Full FP8 misses the quality bar: it matches 81.6 % of
+BF16's greedy tokens, and the bar is 90 %. Wave FP8 scores the same. See the
+[measurements](measurements/qwen4-direct-token/precision.md#full-fp8-on-the-block-verifier).
+
 With DFlash2 or a DFusion seed, this ID also takes images and larger
 contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes
 images of up to 4096 patches on the card and `q4-direct=host` on the host.
