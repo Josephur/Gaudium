@@ -886,9 +886,9 @@ mod tests {
             return;
         }
         let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
-        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0)] {
+        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0), (b31(), 262_144, None, 4)] {
             let d = plan::dims(&spec).unwrap();
-            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist12().decoder_dims(&d), k });
+            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
             let ops = host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));

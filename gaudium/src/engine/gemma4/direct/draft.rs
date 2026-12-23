@@ -195,19 +195,28 @@ pub(super) mod tests {
     use super::*;
     use crate::engine::gemma4::tests::b12;
 
-    /// The 12B's own drafter.
-    pub(in super::super) fn assist12() -> G4Assist {
-        let text = r#"{
-            "model_type": "gemma4_unified_assistant", "backbone_hidden_size": 3840, "use_ordered_embeddings": false,
-            "text_config": {
-                "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": 16, "vocab_size": 262144,
+    /// The own drafter of a size without per-layer inputs: four layers with the target's heads.
+    pub(in super::super) fn assist(target: &G4Dims) -> G4Assist {
+        let ((skv, sdh), (gkv, gdh)) = (target.heads(false), target.heads(true));
+        let text = format!(
+            r#"{{
+            "model_type": "gemma4_assistant", "backbone_hidden_size": {hid}, "use_ordered_embeddings": false,
+            "text_config": {{
+                "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": {nh}, "vocab_size": 262144,
                 "num_hidden_layers": 4, "num_kv_shared_layers": 4, "hidden_size_per_layer_input": 0,
                 "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
-                "num_key_value_heads": 8, "head_dim": 256, "num_global_key_value_heads": 1, "global_head_dim": 512,
+                "num_key_value_heads": {skv}, "head_dim": {sdh}, "num_global_key_value_heads": {gkv}, "global_head_dim": {gdh},
                 "sliding_window": 1024, "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": null
-            }
-        }"#;
-        G4Assist::from_config_json(std::path::Path::new("/assist"), text).unwrap()
+            }}
+        }}"#,
+            hid = target.hid,
+            nh = target.nh
+        );
+        G4Assist::from_config_json(std::path::Path::new("/assist"), &text).unwrap()
+    }
+
+    pub(in super::super) fn assist12() -> G4Assist {
+        assist(&dims(&b12()).unwrap())
     }
 
     fn load(ks: &[u64]) -> std::result::Result<(G4Dims, Draft), String> {

@@ -21,7 +21,7 @@ use super::kernels::{rows, Bind, Front, Kernels, Query, Sight};
 use super::plan::{Acts, Decoder, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
 use crate::engine::direct_list::merge_pair_by;
-use crate::engine::direct_order::{predecessors, Access};
+use crate::engine::direct_order::{chains, predecessors, Access};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Dag, Node, Operation},
@@ -52,6 +52,8 @@ pub(crate) struct Prog {
     time: Vec<u32>,
     /// The first operation of the second of two tiles that share the program.
     second: Option<usize>,
+    /// Edges `(before, after)` the bytes do not show.
+    control: Vec<(usize, usize)>,
 }
 
 /// Estimated duration of an operation, in tenths of a microsecond, from the bytes it touches. The
@@ -98,6 +100,12 @@ impl Prog {
         }
     }
 
+    /// The operations from `first` on are independent products of one group, more than one reader
+    /// can wait for: they run in chains.
+    fn chain(&mut self, first: usize) {
+        self.control.extend(chains(first..self.ops.len()));
+    }
+
     /// The operations from here on belong to a second tile: it shares no byte that either writes
     /// with the first, and the two are interleaved to keep both engines busy.
     pub(crate) fn beside(&mut self) {
@@ -133,8 +141,8 @@ impl Prog {
             Bind::Card(b) => b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()),
             Bind::Host(data) => Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()),
         };
-        let Self { ops, bytes, marks, mut time, second } = self;
-        let after = predecessors(&bytes, &[]).map_err(|e| format!("{what}: {e}"))?;
+        let Self { ops, bytes, marks, mut time, second, control } = self;
+        let after = predecessors(&bytes, &control).map_err(|e| format!("{what}: {e}"))?;
         let mut nodes: Vec<Node> = ops.into_iter().zip(after).map(|(op, after)| Node { op, after }).collect();
         let Some(at) = second else {
             return Ok(thin(edges_by(infer, nodes, &marks, what)?, skip()?));
@@ -348,13 +356,14 @@ impl<'a> Emit<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
         self.score(p, layer, a.gqb, n, first, nch, 0)?;
-        self.weigh(p, b, a, n, first, nch, 0)?;
+        self.weigh(p, b, a, n, [first, nch], [0, self.chunk_shape(n).1[0]], 0)?;
         self.gather(p, layer, n, first, nch, 0)
     }
 
     /// A tile's chunks `first..first + count` of a global layer, one after the other: the matrix
     /// engine scores a chunk in one buffer pair while the kernels weigh the chunk before it in the
-    /// other.
+    /// other. Each kv head's weights are a launch of their own: a chunk may rewrite a buffer only
+    /// where its write covers all that the chunk before it there read at once.
     // TODO(rusty-bends-overhaul): chunk i uses pair i % 2, and is scored only after chunk i - 2's
     // weights are gathered.
     #[allow(clippy::too_many_arguments)]
@@ -364,7 +373,9 @@ impl<'a> Emit<'a> {
             if c == first {
                 self.score(p, layer, a.gqb, n, c, 1, slot(c))?;
             }
-            self.weigh(p, b, a, n, c, 1, slot(c))?;
+            for head in 0..self.chunk_shape(n).1[0] {
+                self.weigh(p, b, a, n, [c, 1], [head, 1], slot(c))?;
+            }
             if c + 1 < first + count {
                 self.score(p, layer, a.gqb, n, c + 1, 1, slot(c + 1))?;
             }
@@ -390,25 +401,32 @@ impl<'a> Emit<'a> {
         let kv = self.m.seen[layer];
         let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
         let gl = self.m.glob;
-        let at = u64::from(first * nkv);
+        let (at, group) = (u64::from(first * nkv), p.ops.len());
         for i in 0..u64::from(nkv * nch) {
             let g = i % u64::from(nkv);
             let (q, k, s) = (part(qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
             p.extend(f32_rows(r, dh, CHUNK, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
         }
+        p.chain(group);
         Ok(())
     }
 
+    /// The weights of `heads` kv heads from `head` on, for `nch` chunks from `first`: every head
+    /// when the launch takes several chunks.
     #[allow(clippy::too_many_arguments)]
-    fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+    fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, [first, nch]: [u32; 2], [head, heads]: [u32; 2], slot: usize) -> Result<()> {
         p.mark(format!("chunks {first}..{} weights", first + nch));
         let ([_, _, rs], [nkv, _, r]) = self.chunk_shape(n);
+        if head + heads > nkv || nch > 1 && heads != nkv {
+            return Err(format!("weights of kv heads {head}+{heads} of {nkv} over {nch} chunks").into());
+        }
         let gl = self.m.glob;
-        let batches = u64::from(nkv * nch);
-        let (sc, pr) = (lead(gl.scores[slot], rs * batches * 4)?, lead(gl.probs[slot], rs * batches * 2)?);
-        let st = part(gl.stats, u64::from(first * nkv) * u64::from(r) * 512, batches * u64::from(r) * 512)?;
+        let (at, batches) = (u64::from(head), u64::from(heads * nch));
+        let (sc, pr) = (part(gl.scores[slot], at * rs * 4, rs * batches * 4)?, part(gl.probs[slot], at * rs * 2, rs * batches * 2)?);
+        let stats = u64::from(r) * 512;
+        let st = part(gl.stats, (u64::from(first * nkv) + at) * stats, batches * stats)?;
         let cur = lead(a.flow.cursor, 4)?;
-        let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, nkv, n, first * CHUNK, nch, self.sight)?;
+        let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, heads, n, first * CHUNK, nch, self.sight)?;
         p.push(op, &[sc, cur], &[pr, st]);
         Ok(())
     }
@@ -418,11 +436,12 @@ impl<'a> Emit<'a> {
         let kv = self.m.seen[layer];
         let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
         let gl = self.m.glob;
-        let at = u64::from(first * nkv);
+        let (at, group) = (u64::from(first * nkv), p.ops.len());
         for i in 0..u64::from(nkv * nch) {
             let (pg, v, o) = (part(gl.probs[slot], i * rs * 2, rs * 2)?, part(kv.v, (at + i) * rk, rk)?, part(gl.part, (at + i) * rq * 2, rq * 2)?);
             p.extend(f32_rows(r, CHUNK, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
         }
+        p.chain(group);
         Ok(())
     }
 
