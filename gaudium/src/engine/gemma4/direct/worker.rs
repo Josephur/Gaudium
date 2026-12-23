@@ -222,7 +222,7 @@ impl BatchLaneServer for Server {
         let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
         let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
         let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft };
+        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, suppress: adm.suppress.clone() };
         let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
         let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");

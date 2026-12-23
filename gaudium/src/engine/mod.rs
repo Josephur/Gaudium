@@ -1002,6 +1002,13 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
     }
 }
 
+/// Whether the Direct engine of `family` masks a checkpoint's `suppress_tokens` in its logits on
+/// the card. The others take them as bans of every request (`Penalties::ban`), which every Direct
+/// engine applies on the host, the same way at `K = 0` and with a drafter.
+pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
+    matches!(family, ModelFamily::Gemma4)
+}
+
 /// The model description of a checkpoint directory (`config.json`) or a GGUF model (built from
 /// its metadata: `model_text::ModelText::spec`).
 pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {

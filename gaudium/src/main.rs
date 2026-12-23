@@ -3305,6 +3305,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         Ok(spec) => text.tokenizer_for(&spec)?,
         Err(_) => text.tokenizer()?,
     });
+    // tokens the checkpoint must never emit, where the Direct engine does not mask them itself
+    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some() || g4_h6.is_some();
+    if let Some(spec) = text.spec().ok().filter(|s| direct_generation && !gaudium::engine::direct_masks_suppressed(s.family)) {
+        let ids = text.suppressed_ids()?;
+        if !ids.is_empty() {
+            params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
+            params.penalties.ban(&ids)?;
+        }
+    }
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
