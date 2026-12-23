@@ -7,6 +7,7 @@ use super::{
     DSpineCfg, ModelSpec,
 };
 use crate::{
+    engine::direct_calibrate::Calibration,
     engine::mem_report::MemReport,
     engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
     engine::rope::{Positions, RopePlan},
@@ -124,6 +125,8 @@ pub(super) struct Load {
     /// The forms of the load's positions (`--rope-scaling`): the model's own, and past them the
     /// extension its card gives when the context reaches beyond the model's own.
     pub rope: RopePlan,
+    /// An FP8 calibration load reads its prompts and generates nothing.
+    pub calib: Option<Calibration>,
 }
 
 pub(super) struct Prepared {
@@ -165,6 +168,7 @@ struct Engine {
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
+    calib: Option<Calibration>,
 }
 
 pub(super) fn record_failure(teardown: &Teardown, why: &str) {
@@ -204,7 +208,6 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.fp8_calibrate
         || cfg.kv_calibrate
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || cfg.prefix_slots > 1
@@ -215,7 +218,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table, steering or patches".into());
     }
     Ok(())
 }
@@ -639,8 +642,10 @@ pub(crate) fn load_with_transport(
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
+    let calib = Calibration::of(cfg, model.fp8_weights)?;
     let load = Load {
         remote,
+        calib: calib.clone(),
         cfg: cfg.clone(),
         proposals: source,
         model: model.clone(),
@@ -682,6 +687,7 @@ pub(crate) fn load_with_transport(
         tx: Some(tx),
         owner: Some(owner),
         teardown,
+        calib,
     }))
 }
 
@@ -793,6 +799,9 @@ impl GenEngine for Engine {
     }
     fn max_ctx(&self) -> u64 {
         self.max_ctx
+    }
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.calib.as_ref().map(Calibration::measured)
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ready.ledger

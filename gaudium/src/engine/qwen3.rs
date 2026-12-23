@@ -4548,8 +4548,8 @@ impl Qwen3Engine {
     }
 
     /// [fp8 hook] The activation-scale table of a calibration load (`Qwen3Config::fp8_calibrate`).
-    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
-        self.calib.as_ref().map(|c| c.table())
+    pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.calib.clone()
     }
 
     /// Wall time of the reset that preceded the last request, in ms (it runs before the prefill

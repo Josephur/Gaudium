@@ -13,7 +13,7 @@ use super::{
         MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN, MG_RMSNORM_PIN,
         MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN,
     },
-    default_kernels_dir, is_full_layer,
+    is_full_layer, kernels_dir,
     layout::{Drafter, ModelLayout, PF_PAGE, PF_PAGES},
     product::Dense,
     runtime::{
@@ -2504,7 +2504,7 @@ impl BatchLaneServer {
         check_cfg.lanes = u64::from(lanes);
         let spec = super::descriptor(&check_cfg)?;
         let fp8 = load_fp8_files(&check_cfg, &spec)?;
-        let kernels_dir = default_kernels_dir();
+        let kernels_dir = kernels_dir(&cfg.kernels_dir);
         let engine = BatchEngine::open_with_parent(
             &cfg.model_dir,
             &kernels_dir,
@@ -2696,7 +2696,7 @@ fn parse_ids_file(path: &Path) -> Result<Vec<u32>> {
 pub fn run_cli(args: &[String]) -> Result<()> {
     let mut df_args = crate::dfusion::Arguments::default();
     let mut model_dir: Option<PathBuf> = None;
-    let mut kernels_dir: PathBuf = default_kernels_dir();
+    let mut kernels_dir: PathBuf = kernels_dir("".as_ref());
     let mut h6_path: Option<PathBuf> = None;
     let mut lanes: u32 = 32;
     let mut max_ctx: u32 = 4096;
