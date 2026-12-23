@@ -151,7 +151,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
             if t >= 256 && l.long() {
                 let mut memory = Arena::sram(SRAM_BYTES)?;
                 let bank = memory.persistent(Local::bytes(fp8, l.half_attention()), 128)?;
-                let local = Some(Local::new(bank, fp8, l.half_attention())?.rows(t)?);
+                let local = Some(Local::new(bank, fp8, l.half_attention(), &l.geom)?.rows(t)?);
                 views.push(Views { native: Some(native), local, ..v });
                 if t == 512 && l.paired() {
                     views.push(Views { native: Some(native), local: local.filter(|_| !odd), pair: true, ..v });

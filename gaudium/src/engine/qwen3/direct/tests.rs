@@ -787,7 +787,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
         let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
         let local = long
-            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention()))
+            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom))
             .transpose()?;
         let tall = l.tall();
         let prob = (tall && l.half_attention() && step::pages::sram_prob())
@@ -1006,6 +1006,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?,
                         fp8,
                         l.half_attention(),
+                        &l.geom,
                     )?.rows(t)?);
                     v.native =
                         Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
@@ -1025,7 +1026,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                 let mut a = l.bind(slab, t, false)?;
                 a.pair = true;
                 a.local = Some(
-                    layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention())?
+                    layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom)?
                         .rows(t)?,
                 );
                 a.native =
@@ -1127,34 +1128,42 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     });
     assert!(engine::seed_shape(&cfg).is_err());
     assert!(engine::descriptor(&seed_config(KV_CHUNK, &[7])).is_err());
-    // The measured target takes either precision, a model of other sizes BF16 at one page only.
+    // The measured target takes either precision, the other sizes with kernels BF16 only, and the
+    // rest are refused by their sizes.
     let target = spec::dspine::tests::target_27b;
     for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
         let mut cfg = seed_config(KV_CHUNK, &[15]);
         cfg.precision = precision;
         assert_eq!(engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights, fp8);
     }
+    let other = spec::dspine::tests::target_8b;
+    let asked = |change: &dyn Fn(&mut EngineConfig)| {
+        let mut cfg = seed_config(KV_CHUNK, &[7]);
+        cfg.precision = WeightPrecision::Bf16;
+        change(&mut cfg);
+        engine::qualify(other(), &cfg, "seed").map(|m| m.fp8_weights)
+    };
+    assert_eq!(asked(&|_| ()), Ok(false));
+    assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 4] = [
+        (&|c| c.precision = WeightPrecision::Fp8, "FP8 weights"),
+        (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+        (&|c| c.lanes = 2, "several lanes"),
+        (&|c| c.vision_max_patches = 4096, "images"),
+    ];
+    for (change, why) in refused {
+        let e = asked(change).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
     let mut shorter = target();
     shorter.vocab -= 1;
-    for other in [shorter, spec::dspine::tests::target_8b()] {
-        let asked = |change: &dyn Fn(&mut EngineConfig)| {
-            let mut cfg = seed_config(KV_CHUNK, &[7]);
-            cfg.precision = WeightPrecision::Bf16;
-            change(&mut cfg);
-            engine::qualify(other.clone(), &cfg, "seed").map(|m| m.fp8_weights)
-        };
-        assert_eq!(asked(&|_| ()), Ok(false));
-        let refused: [(&dyn Fn(&mut EngineConfig), &str); 5] = [
-            (&|c| c.precision = WeightPrecision::Fp8, "FP8 weights"),
-            (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
-            (&|c| c.lanes = 2, "several lanes"),
-            (&|c| c.max_ctx = 2 * KV_CHUNK, "context"),
-            (&|c| c.vision_max_patches = 4096, "images"),
-        ];
-        for (change, why) in refused {
-            let e = asked(change).unwrap_err();
-            assert!(e.contains(why), "{e}");
-        }
+    // (4B, 14B and 32B of the family)
+    let sized = |hidden, n_heads| ModelSpec { hidden, n_heads, ..other() };
+    for m in [shorter, sized(2560, 20), sized(5120, 40), sized(5120, 64)] {
+        let mut cfg = seed_config(KV_CHUNK, &[7]);
+        cfg.precision = WeightPrecision::Bf16;
+        let e = engine::qualify(m, &cfg, "seed").unwrap_err();
+        assert!(e.contains("has no kernels for a model of"), "{e}");
     }
     let mut moe = target();
     moe.n_experts = 8;
@@ -1550,6 +1559,39 @@ fn the_8b_plans_with_and_without_prompt_reuse() -> Result<()> {
         cfg.prefix_slots = 1;
         let kept = engine::settle(&cfg, false, || Some(room), total, |_| Ok(0))?;
         assert_eq!((kept.prefix_slots, total(&kept)?), (0, room));
+    }
+    Ok(())
+}
+
+/// At its largest context the 8B keeps and parks conversations, and fits the card with room for
+/// them. Without a drafter all it has is in the pinned caches, and a kept
+/// position still holds a state (its hidden row).
+#[test]
+fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
+    let ctx = 131_072;
+    let (s, mut dc) = model_8b();
+    plan_context(&mut dc, ctx)?;
+    let card = crate::engine::direct_hbm::limit()?;
+    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+        let plain = matches!(source, engine::Proposals::Plain);
+        let (_, l) = source.layout(&s, ctx, true, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let live = reuse::live(&l, slab, true)?;
+        assert_eq!(live.iter().map(|x| x.bytes()).sum::<u64>(), reuse::state_bytes(&l)?);
+        assert_eq!(reuse::state_bytes(&l)? == l.hidden_row(), plain);
+        let rows = reuse::rows(&l, slab)?.ok_or("no pinned caches")?;
+        assert_eq!((rows.caches.len(), rows.chunks), (2 * s.n_layers as usize, 8));
+        assert!(live.iter().all(|a| rows.caches.iter().all(|b| !a.overlaps(*b))));
+
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        (cfg.max_ctx, cfg.vision_max_patches, cfg.direct_tall) = (ctx, 0, Some(true));
+        cfg.prefix_slots = 1;
+        cfg.park = Some(crate::prefix_park::Config { bytes: 40 << 30, rows: ctx, copy: Default::default() });
+        let park = runtime::park_plan(&cfg, &s, &source, false)?.ok_or("nothing parked")?;
+        assert!(park.slots > 0);
+        (cfg.park, cfg.park_told) = (None, Some((park.slots, park.slot_rows())));
+        let total = runtime::plans(&cfg, &s, &source, false, Some(false))?.iter().map(|r| r.total_bytes()).max().unwrap();
+        assert!(l.bytes + park.bytes() < total && total <= card, "{total}");
     }
     Ok(())
 }

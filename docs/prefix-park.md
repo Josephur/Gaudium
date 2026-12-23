@@ -149,6 +149,7 @@ restores.
 | Gemma 4 Direct (12B) | 16,384 (global K/V, whole 4,096-row chunks) | sliding rings (640 MiB) | yes |
 | Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
 | Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+| Qwen3-8B Direct (above 4,096) | 147,456 | the drafter's rings (none without a drafter) | yes |
 
 ## Gemma 4 Direct
 
@@ -246,7 +247,8 @@ the ones a request with `cache_prompt: false` gets.
 At 262,144 positions Qwen3.8's Direct engine parks on the same shared code as Muse Glimmer
 (`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen3/direct/reuse.rs` only
 describes the family's state. At 4,096 positions it does not park: every request clears all
-K/V there, and the kept positions already copy it all.
+K/V there, and the kept positions already copy it all. Qwen3-8B runs on the same engine: its rows
+are those of all 36 layers, and it has no recurrent state.
 
 A parked conversation is:
 

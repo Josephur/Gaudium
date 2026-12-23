@@ -1546,7 +1546,7 @@ mod seeded_tests {
                 if matches!(t, 256 | 512) {
                     let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
                     v.local = Some(
-                        layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention())?
+                        layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom)?
                             .rows(t)?,
                     );
                 }
