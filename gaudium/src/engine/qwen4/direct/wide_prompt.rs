@@ -17,7 +17,7 @@
 use super::{
     abi::{program, Signature},
     hc, point,
-    replay::boxes,
+    replay::{boxes, row_box, split},
     Program,
 };
 use g2cf_exec::{
@@ -127,7 +127,7 @@ macro_rules! base_contracts {
                 "gaudium_gdn_prep" => program!(
                     "gdn_prepsd_k16r2_gaudi2.o",
                     "07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4",
-                    boxes([64, 1], [4, 1]), [$rows, 0],
+                    split([64, 1], [3, 1]), [$rows, 0],
                     Input(Bf16) => [12288, $rows],
                     Input(F32) => [8192, 4],
                     Input(F32) => [8192, 3, 1],
@@ -171,6 +171,7 @@ macro_rules! base_contracts {
                     Output(F32) => [8192, 9, 1],
                     Output(F32) => [8192, 9],
                 ),
+                // Eight rows share a cache line of the BF16 weights, so a box holds whole eights.
                 "gaudium_moe_route" => {
                     let one = point::contract("gaudium_moe_route")?;
                     const ABI: Signature = Signature::new(
@@ -193,7 +194,7 @@ macro_rules! base_contracts {
                             &[8, $rows],
                         ],
                         &[8, 1],
-                        boxes([$rows, 1], [$rows / 16, 1]),
+                        split([$rows, 1], [row_box($rows).next_multiple_of(8), 1]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -213,7 +214,7 @@ macro_rules! base_contracts {
                         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)],
                         &[&[512, $rows], &[512, $rows], &[192, 2, $rows], &[512, $rows]],
                         &[512, 256],
-                        boxes([1, $rows], [1, $rows / 16]),
+                        split([1, $rows], [1, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -240,7 +241,7 @@ macro_rules! base_contracts {
                             &[512, $rows],
                         ],
                         &[512, 256],
-                        boxes([1, $rows], [1, $rows / 16]),
+                        split([1, $rows], [1, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -250,7 +251,7 @@ macro_rules! base_contracts {
                         &[Input(Bf16), Input(Bf16), Output(Bf16)],
                         &[&[8192, $rows], &[2048, 4], &[8192, $rows]],
                         &[2048],
-                        boxes([4, $rows], [4, $rows / 16]),
+                        split([4, $rows], [4, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -274,7 +275,7 @@ macro_rules! base_contracts {
                             &[8192, $rows],
                         ],
                         &[2048, 4],
-                        boxes([4, $rows], [4, $rows / 16]),
+                        split([4, $rows], [4, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -301,7 +302,7 @@ macro_rules! base_contracts {
                             &[8192, $rows],
                         ],
                         &[2048, 4],
-                        boxes([4, $rows], [4, $rows / 16]),
+                        split([4, $rows], [4, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -311,7 +312,7 @@ macro_rules! base_contracts {
                         &[Input(Bf16), Input(Bf16), Output(Bf16)],
                         &[&[8192, $rows], &[8192, $rows], &[2048, $rows]],
                         &[2048, 4],
-                        boxes([8, $rows], [8, $rows / 16]),
+                        split([8, $rows], [8, row_box($rows)]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -374,6 +375,40 @@ mod tests {
     use g2cf_exec::arena::{Arena, CACHE_LINE};
 
     const HBM: u64 = 0x1001_6000_0000_0000;
+
+    #[test]
+    fn row_kernels_of_a_wide_prompt_use_every_core_and_share_no_cache_line() {
+        let cut = |s: &IndexSpace| s.grid.iter().zip(s.box_size).map(|(n, b)| n.div_ceil(b)).product::<u32>();
+        for (guid, cores, per_box) in [
+            ("gaudium_hc_comb_norm", 24, [4, 22]),
+            ("gaudium_hc_comb_norm_fp8", 24, [4, 22]),
+            ("gaudium_hc_norm", 24, [4, 22]),
+            ("gaudium_hc_mix", 24, [8, 22]),
+            ("gaudium_moe_act", 24, [1, 22]),
+            ("gaudium_moe_act_fp8", 24, [1, 22]),
+            ("gaudium_moe_route", 22, [24, 1]),
+            ("gaudium_gdn_prep", 22, [3, 1]),
+            ("gaudium_qsa_score", 24, [9, 22]),
+            ("gaudium_qsa_select", 24, [22, 1]),
+            ("gaudium_qsa_sp_softmax", 24, [342, 1]),
+            ("gaudium_qsa_sp_out", 24, [342, 1]),
+        ] {
+            let p = contract(guid, 512, 36_864).expect(guid);
+            assert_eq!(cut(&p.space), cores, "{guid}");
+            assert_eq!(p.space.box_size[..2], per_box, "{guid}");
+        }
+        for &rows in WIDE_ROWS {
+            let route = contract("gaudium_moe_route", rows, 4096).unwrap();
+            // The narrowest output holds eight BF16 values a row.
+            assert_eq!(route.space.box_size[0] * 8 * 2 % 128, 0);
+        }
+        // Steps of up to 64 rows keep their 16 boxes.
+        for rows in [16, 32, 64] {
+            assert_eq!(super::super::replay::row_box(rows), rows / 16);
+            let p = super::super::replay::contract("gaudium_qsa_sp_softmax", rows.into()).unwrap();
+            assert_eq!((cut(&p.space), p.space.box_size[0]), (16, rows));
+        }
+    }
 
     #[test]
     fn wide_prompt_contracts_reject_wrong_widths_contexts_and_views() {

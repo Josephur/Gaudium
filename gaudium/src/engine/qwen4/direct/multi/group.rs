@@ -1,6 +1,7 @@
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
 use super::*;
+use super::super::replay::{row_box, split, CORES};
 use crate::engine::mme_moe::grouped_slot_rows;
 use g2cf_exec::{
     packets::PacketError,
@@ -110,7 +111,7 @@ fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resu
     let ([gu, count, act], []) = (a, s) else {
         return Err(PacketError::Job);
     };
-    if !matches!(gu.size[1], 8 | 32) || *g != abi::grid([64, 1], 4) {
+    if !matches!(gu.size[1], 8 | 32) || *g != slot_grid(gu.size[1]) {
         return Err(PacketError::Job);
     }
     rows::dense(gu, &[1024, gu.size[1], 64], 2)?;
@@ -122,7 +123,13 @@ fn pooled_rows(t: u32) -> u32 {
     (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32
 }
 fn row_grid(t: u32) -> IndexSpace {
-    abi::grid([t, 1], t.div_ceil(16))
+    split([t, 1], [row_box(t), 1])
+}
+/// The slots of one list over every core where a slot is taller than in the steps of up to 64
+/// rows, else over 16.
+fn slot_grid(height: u32) -> IndexSpace {
+    let tall = u64::from(height) > grouped_slot_rows(64);
+    split([64, 1], [64u32.div_ceil(if tall { CORES } else { 16 }), 1])
 }
 fn check(
     a: &[Tensor],
@@ -170,6 +177,7 @@ fn programs_with_mode(t: u32, trim: bool) -> Result<[Program; 5]> {
     gather.space = row_grid(t);
     reduce.space = gather.space;
     gather.spec.validate = |a, s, g| check(a, s, g, false);
+    swiglu.space = slot_grid(grouped_slot_rows(u64::from(t)) as u32);
     swiglu.spec.validate = validate_swiglu;
     if trim {
         reduce.file = COMB_PAD;
@@ -219,9 +227,11 @@ fn programs_with_mode(t: u32, trim: bool) -> Result<[Program; 5]> {
     ])
 }
 
-// One point per four 128-value hidden chunks and a quarter of the rows.
+// One point per 128 hidden values and row. The kernel reads the eight positions, experts and
+// weights of a row one value at a time, once per box that holds any of the row. So the
+// prompt-only widths cut by rows alone.
 fn comb_space(t: u32) -> IndexSpace {
-    super::super::replay::boxes([16, t], [4, t / 4])
+    split([16, t], if t > 64 { [16, row_box(t)] } else { [4, t / 4] })
 }
 
 // TODO(rusty-bends-overhaul): every grouped FP8 position owns one code row
@@ -266,7 +276,7 @@ fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
 // kernel reads the height from its tensors. The words start at coordinate 0.
 fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let height = a.first().ok_or(PacketError::Job)?.size[1];
-    if !matches!(height, 8 | 32) || s != [0] || *g != abi::grid([64, 1], 4) {
+    if !matches!(height, 8 | 32) || s != [0] || *g != slot_grid(height) {
         return Err(PacketError::Job);
     }
     rows::swiglu_fp8_views(a, height, 64, 64, 0)
@@ -277,6 +287,7 @@ fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::
 fn fp8_programs(t: u32) -> Result<[Program; 3]> {
     width(t)?;
     let [mut gather, mut swiglu, mut comb] = rows::fp8_programs(rows::Rows::new(8)?);
+    swiglu.space = slot_grid(grouped_slot_rows(u64::from(t)) as u32);
     swiglu.spec.validate = validate_swiglu_fp8;
     gather.space = row_grid(t);
     gather.spec.validate = validate_gather_fp8;
@@ -554,7 +565,7 @@ mod tests {
 
     #[test]
     fn the_lists_cover_every_wide_prompt_and_reject_wrong_word_counts() {
-        for (t, peak, lists, points) in [(128u32, 280, 5u32, 8), (256, 312, 5, 16), (512, 376, 6, 32)] {
+        for (t, peak, lists, points) in [(128u32, 280, 5u32, 6), (256, 312, 5, 11), (512, 376, 6, 22)] {
             let rows = u64::from(t);
             assert_eq!(grouped_slot_rows(rows), 32);
             let most = (1u64..=256).map(|d| d + (8 * rows - d) / 32).max().unwrap();
@@ -604,7 +615,7 @@ mod tests {
                     view(16 << 20, bytes(512), &[512, h, 64]),
                 ]
             };
-            assert_eq!((swiglu.space.grid[0], swiglu.space.box_size[0]), (64, 4));
+            assert_eq!((swiglu.space.grid[0], swiglu.space.box_size[0]), (64, if height == 32 { 3 } else { 4 }));
             (swiglu.spec.validate)(&lists(height), &[], &swiglu.space).unwrap();
             for wrong in [1, 7, 16, 33, 64] {
                 assert!((swiglu.spec.validate)(&lists(wrong), &[], &swiglu.space).is_err(), "{wrong}");

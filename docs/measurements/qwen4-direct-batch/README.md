@@ -480,6 +480,67 @@ where the model rounds, for a CPU reference. A mean over 512 positions still
 moves by about 0.03, so score several thousand positions before applying the
 1.01 bound.
 
+### Row kernels on all 24 cores
+
+A kernel runs on as many TPC cores as its launch has boxes, and it is done when
+the busiest core is. The row kernels of the wide prompt steps were cut into
+powers of two, so 512 rows went to 16 cores and eight had nothing to do. They
+are now cut into up to 24 boxes, the last one smaller: 22 rows a core instead
+of 32. This covers the hyper-connection, indexer and softmax kernels, the
+router and shared-expert activation, the preparation of the recurrence and the
+expert gather, activation and combine. The kernels are the same and so are the
+values. Steps of 64 rows and fewer keep their split. So does the indexer's K/V
+gather, which HBM limits.
+
+One card load of each form, 2026-12-23: DFlash2, one lane of 262,144 positions,
+greedy, block recurrence, prompt steps of 512, 64 and 32 rows. The host had a
+load of 30 in the FP8 load and of 65 to 94 in the others. The numbers before are
+the ones of the section above, and for FP8 experts only the ones in
+[precision.md](../qwen4-direct-token/precision.md) with the row form of the
+recurrence, so that gain includes both changes.
+
+| Weights | Prompt tokens | Before (tok/s) | 24 cores (tok/s) | Gain |
+|---|---:|---:|---:|---:|
+| FP8 | 8,050 | 2,771 / 2,735 / 2,773 | 3,083 / 3,095 | 11.5 % |
+| FP8 | 29,538 | 2,846 / 2,858 / 2,858 | 3,195 / 3,217 | 12.2 % |
+| BF16 | 8,050 | 2,669 / 2,675 / 2,675 | 2,796 | 4.5 % |
+| BF16 | 29,538 | 2,770 / 2,770 / 2,772 | 2,920 / 2,920 | 5.4 % |
+| FP8 experts only | 8,050 | 2,443 / 2,448 / 2,450 | 2,926 / 2,932 | 19.6 %, both changes |
+| FP8 experts only | 29,538 | 2,511 / 2,512 / 2,513 | 3,036 / 3,042 | 21.0 %, both changes |
+
+FP8 gains more because its expert combine was also cut across the hidden values,
+so four boxes read the same positions and weights of every row. Now it is cut by
+rows only, as in BF16. On the TPC simulator its busiest core needs 83 instead of
+185 us a layer.
+
+An FP8 step of 512 rows takes 147 to 158 ms below position 65,536, 173 ms behind
+it and 185 ms at 128,512. In a trace of the step at position 6,144 the device
+programs took 153.5 ms. Before both changes it was 189.2 ms. The time that groups of
+kernels add to the step, in ms:
+
+| Kernels | Row form, 16 cores | Block form, 24 cores |
+|---|---:|---:|
+| Recurrence and hyper-connections around it | 53.1 | 37.1 |
+| Last expert product, combine, hyper-connection norm | 23.3 | 10.1 |
+| First expert products and their activation | 23.3 | 21.1 |
+| Router, shared expert, grouping, expert gather | 14.8 | 13.7 |
+| Indexer score, choice, K/V gather | 21.7 | 21.3 |
+| Attention products, softmax, output | 21.2 | 20.0 |
+
+**Replies did not change.** Every greedy reply above has the token hash it had
+before, in FP8 and in BF16. FP8 experts only had no earlier reply with the block
+recurrence to compare with. For the 8,050-token prompt, steps of 512 rows and
+steps of 64 rows, which keep the old split, gave the same reply and the same 24
+log-probabilities in both FP8 forms. In BF16 that comparison and a second
+8,050-token run are not measured, the job ran out of its time. Three keys at
+depths of 1, 50 and 99 % of a 129,372-token log were all found in FP8, read at
+3,026 tok/s.
+
+The HBM plans did not change: 56.13 GiB in FP8, 57.37 with FP8 experts only and
+87.49 in BF16, with 95.25 GiB free before each load. The largest context loaded was
+262,144 positions. Loading peaked at 33.0 GB of host memory in FP8 and 2.7 GB in
+BF16. HBM traffic was not measured.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the

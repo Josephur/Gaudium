@@ -150,6 +150,38 @@ pub(super) const fn boxes([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
     }
 }
 
+/// The cores a kernel launch can use at once.
+pub(super) const CORES: u32 = 24;
+
+/// Boxes whose last one per axis may be smaller, so a count that 24 does not divide still uses
+/// (nearly) every core.
+// TODO(rusty-bends-overhaul): the boxes cover every point once, at most one box per core. Only
+// for kernels whose points depend on no other point of their box and whose boxes write no
+// cache line in common.
+pub(super) const fn split([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
+    assert!(w > 0 && h > 0 && w <= x && h <= y);
+    assert!(x.div_ceil(w) * y.div_ceil(h) <= CORES);
+    IndexSpace {
+        grid: [x, y, 1, 1, 1],
+        box_size: [w, h, 1, 1, 1],
+        ..ONE
+    }
+}
+
+/// The boxes a row kernel is cut into: the prompt-only widths use every core, other steps 16.
+pub(super) const fn row_boxes(rows: u32) -> u32 {
+    if rows > 64 {
+        CORES
+    } else {
+        16
+    }
+}
+
+/// Rows in one box of a kernel that works row by row.
+pub(super) const fn row_box(rows: u32) -> u32 {
+    rows.div_ceil(row_boxes(rows))
+}
+
 // Rank slices of the gather: 48 index points per pass, at most 24 per row.
 const fn slices(rows: u32) -> u32 {
     if rows < 2 {
@@ -335,7 +367,7 @@ macro_rules! width {
                 "gaudium_qsa_score" => program!(
                     "qsa_score_gaudi2.o",
                     "1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165",
-                    boxes([1, $rows], [1, ($rows as u32).div_ceil(16)]), [0, 0, 512],
+                    split([1, $rows], [1, row_box($rows)]), [0, 0, 512],
                     Input(F32) => [1024, 4 * $rows],
                     Input(I32) => [1],
                     Input(I32) => [1],
@@ -344,7 +376,7 @@ macro_rules! width {
                 "gaudium_qsa_select" => program!(
                     "qsa_selectb_gaudi2.o",
                     "10f92e20150c98c988c8752c6e6197846af6f52683fda81cd1442825e4f09af3c38ac7aacc83936aa735bfc6c6ed6b4d",
-                    boxes([$rows, 1], [($rows as u32).div_ceil(16), 1]), [0, 0, 512],
+                    split([$rows, 1], [row_box($rows), 1]), [0, 0, 512],
                     Input(F32) => [1024, $rows],
                     Input(I32) => [1],
                     Input(I32) => [1],
@@ -369,7 +401,7 @@ macro_rules! width {
                 "gaudium_qsa_sp_softmax" => program!(
                     "qsa_sp_softmax_gaudi2.o",
                     "3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0",
-                    boxes([16 * $rows, 1], [$rows, 1]), [$rows, 0, 512],
+                    split([16 * $rows, 1], [(16 * $rows as u32).div_ceil(row_boxes($rows)), 1]), [$rows, 0, 512],
                     Input(F32) => [2176, 8, 2 * $rows],
                     Input(I32) => [1],
                     Output(Bf16) => [2176, 8, 2 * $rows],
@@ -378,7 +410,7 @@ macro_rules! width {
                 "gaudium_qsa_sp_out" => program!(
                     "qsa_sp_out_gaudi2.o",
                     "961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d",
-                    boxes([8 * $rows, 2], [$rows, 1]), [$rows, 0, 0],
+                    split([8 * $rows, 2], [(8 * $rows as u32).div_ceil(row_boxes($rows) / 2), 1]), [$rows, 0, 0],
                     Input(F32) => [256, 8, 2 * $rows],
                     Input(F32) => [64, 2, 8, 2 * $rows],
                     Input(I32) => [1],
@@ -492,7 +524,7 @@ const MAX_CHUNKS: u32 = 256;
 // TODO(rusty-bends-overhaul): The boxes cover every (chunk, row) point once
 // in a single round of at most 24. Only the last box of the chunk axis is short.
 pub(super) fn score_space(chunks: u32, rows: u32) -> IndexSpace {
-    let height = rows.div_ceil(16);
+    let height = row_box(rows);
     let columns = 24 / rows.div_ceil(height);
     IndexSpace {
         grid: [chunks, rows, 1, 1, 1],
