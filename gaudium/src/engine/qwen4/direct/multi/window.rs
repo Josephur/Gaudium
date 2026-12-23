@@ -79,6 +79,7 @@ fn standalone(name: &str) -> bool {
             | "gdn_f32v_gaudi2.o"
             | "gdn_f32b_gaudi2.o"
     ) || super::super::fp8::cast_lanes(name).is_some()
+        || super::super::wide_prompt::is_wide_build(name)
 }
 
 pub(super) struct Placement {

@@ -276,7 +276,7 @@ macro_rules! width {
                 // Only the prompt build splits a full head into two such panels.
                 "gaudium_gdn_post" if $rows >= 64 => program!(
                     "gdn_postdp_k16r2s_gaudi2.o",
-                    "d97bb140807e126f0216296389550e8299ec1b4e4a15046e50a042dd97f38f94236c5415f73086c28b4e44ec2b35f6a3",
+                    "566784880c70c90f28ad5903c7d6aec886548da7e8adb46ad8da4ad6c7f689a91ae4b33db677f3e1f564c5941a3d3385",
                     boxes([32, 1], [2, 1]), [$rows, 1 << 10], // sigmoid gate
                     Input(F32) => [128, 32, $rows],
                     Input(Bf16) => [12288, $rows],

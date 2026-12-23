@@ -50,6 +50,9 @@ void main(tensor R, tensor blk, tensor inj, tensor w, tensor Ro, tensor y, int H
 
         const int base = s * HID;
         float64 sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
+#ifdef WIDE_ROWS   // Direct prompt steps above 64 rows: four chunks in flight; bit-identical
+        #pragma unroll 4
+#endif
         for (int b = 0; b < NB; ++b) {
             int5 bc = {b * 256, t, 0, 0, 0};
             bfloat128 bb0 = v_bf16_ld_tnsr_b(bc, blk); bc[0] += 128; bfloat128 bb1 = v_bf16_ld_tnsr_b(bc, blk);
@@ -77,6 +80,9 @@ void main(tensor R, tensor blk, tensor inj, tensor w, tensor Ro, tensor y, int H
         }
         const float64 ss = REDUCE64((sq0 + sq1) + (sq2 + sq3), P8, P4, P2, P1);
         const float64 inv = v_rsqrt_f32(ss * inv_n + eps);
+#ifdef WIDE_ROWS   // Direct prompt steps above 64 rows: four chunks in flight; bit-identical
+        #pragma unroll 4
+#endif
         for (int b = 0; b < NB; ++b) {
             float128 f0 = v_convert_bf16_to_f32_all_b(sv0[b]), f1 = v_convert_bf16_to_f32_all_b(sv1[b]);
             int5 wc = {b * 256, s, 0, 0, 0};

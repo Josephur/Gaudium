@@ -11,6 +11,7 @@ use super::{
     weights::packed,
     Program,
 };
+use super::wide_prompt::SWIGLU_FP8 as WIDE_SWIGLU_FP8;
 use crate::engine::direct_experts::{Pass, SlotShape};
 use crate::engine::qwen4::split_layer;
 use crate::synapse::graph::{NodeIoView, TensorView};
@@ -229,8 +230,8 @@ enum Work {
 impl Work {
     fn kernel(p: Program, args: Vec<Tensor>, offset: Option<u32>) -> Result<Self> {
         let scalars = match (p.file, offset) {
-            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8, Some(v)) => vec![v],
-            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8, None) | (_, Some(_)) => {
+            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8, Some(v)) => vec![v],
+            (rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8, None) | (_, Some(_)) => {
                 return Err("invalid route publication".into())
             }
             _ => p.scalars.to_vec(),
@@ -1482,10 +1483,10 @@ mod tests {
                     }
                     .lower(routes)
                     .map_err(|e| format!("T{t} dense={dense}: {e}"))?;
-                    let files = |f: &str| {
+                    let files = |f: &'static str| {
                         seq.ops
                             .iter()
-                            .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == f))
+                            .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == super::super::wide_prompt::wide_file(f, t)))
                             .count()
                     };
                     assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 - left_out } else { 0 });
@@ -2468,7 +2469,7 @@ mod tests {
                                     | "qsa_score_gaudi2.o"
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
-                                    | "hc_comb_norm_gaudi2.o"
+                                    | "hc_comb_normp_gaudi2.o"
                             )
                         {
                             (k.spec.validate)(args, scalars, &k.space).unwrap();
@@ -2491,7 +2492,7 @@ mod tests {
                             }
                             "direct_rows_group_wide_gaudi2.o" => groups += 1,
                             "qsa_score_gaudi2.o" => qsa_scores += 1,
-                            "hc_comb_norm_gaudi2.o" => hc_comb += 1,
+                            "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
                         }
                     }
@@ -2728,7 +2729,7 @@ mod tests {
                                     | "qsa_score_gaudi2.o"
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
-                                    | "hc_comb_norm_gaudi2.o"
+                                    | "hc_comb_normp_gaudi2.o"
                             )
                         {
                             (k.spec.validate)(args, scalars, &k.space).unwrap();
@@ -2752,7 +2753,7 @@ mod tests {
                             }
                             "direct_rows_group_wide_gaudi2.o" => groups += 1,
                             "qsa_score_gaudi2.o" => qsa_scores += 1,
-                            "hc_comb_norm_gaudi2.o" => hc_comb += 1,
+                            "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
                         }
                     }

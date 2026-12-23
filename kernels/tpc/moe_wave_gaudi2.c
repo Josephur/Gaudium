@@ -547,6 +547,9 @@ void main(tensor gu, tensor slot_cnt, tensor act)
         if (cnt <= 0) continue;
         if (cnt > C) cnt = C;
         for (int c = 0; c < cnt; ++c) {
+#ifdef WIDE_ROWS   // all vectors of a row interleaved; bit-identical
+            #pragma unroll 4
+#endif
             for (int v = 0; v < NV; ++v) {
                 const bfloat128 gv = v_bf16_ld_tnsr_b(((int5){128 * v, c, b, 0, 0}), gu);
                 const bfloat128 uv = v_bf16_ld_tnsr_b(((int5){EF + 128 * v, c, b, 0, 0}), gu);
@@ -637,7 +640,51 @@ void main(tensor x, tensor pos, tensor xg8, tensor x_scale, int K)
 
 __local__ float64 S12G[32];
 __local__ float64 S12U[32];
+#ifndef WIDE_ROWS
 __local__ float64 HV[32];
+#endif
+
+#ifdef WIDE_ROWS
+// `R` whole rows from row `c` of slot `b` (EF = 512), all their vectors in registers and in flight at once. Same operations
+// per element as the plain loop below, bit-identical.
+template <int R>
+static inline void swiglu_rows(tensor gu, tensor x_scale, tensor act8, tensor a_scale, int c, int b,
+                               uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+{
+    float64 h[R][8], vmax[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float64 xsv = s_f32_ld_g(gen_addr(((int5){0, c + r, b, 0, 0}), x_scale));
+        vmax[r] = 0.0f;
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const float128 gf = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(((int5){128 * v, c + r, b, 0, 0}), gu), SW_LINEAR);
+            const float128 uf = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(((int5){512 + 128 * v, c + r, b, 0, 0}), gu), SW_LINEAR);
+            const float64 h0 = SWIGLU(gf.v1 * (xsv * S12G[2 * v]), uf.v1 * (xsv * S12U[2 * v]));
+            const float64 h1 = SWIGLU(gf.v2 * (xsv * S12G[2 * v + 1]), uf.v2 * (xsv * S12U[2 * v + 1]));
+            h[r][2 * v] = h0;
+            h[r][2 * v + 1] = h1;
+            vmax[r] = v_f32_max_b(vmax[r], v_f32_max_b(v_f32_abs_b(h0), v_f32_abs_b(h1)));
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float64 amax = MAX64(vmax[r], P8, P4, P2, P1);
+        const float64 inv_v = v_f32_sel_grt_f32_b(amax, W4_AMIN, RECIP(amax) * FP8_MAX_VAL, 0.0f);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            float256 q;
+            q.v1 = h[r][4 * p] * inv_v;
+            q.v2 = h[r][4 * p + 1] * inv_v;
+            q.v3 = h[r][4 * p + 2] * inv_v;
+            q.v4 = h[r][4 * p + 3] * inv_v;
+            v_f8_st_tnsr(((int5){256 * p, c + r, b, 0, 0}), act8,
+                         convert_float256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+        }
+        v_f32_st_tnsr(((int5){0, c + r, b, 0, 0}), a_scale, v_f32_sel_grt_f32_b(amax, W4_AMIN, amax * FP8_INV_MAX, 1.0f));
+    }
+}
+#endif
 
 // Fused FP8 dequant + SwiGLU + dynamic per-row FP8 requant for Wave 1 output:
 //   gu bf16 {2*EF, C, B}, s12 f32 {2*EF, NE}, x_scale f32 {1, C, B}, slot_cnt i32 {B}, slot_exp i32 {B}
@@ -660,7 +707,11 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
     const int C  = get_dim_size(act8, 1);
     const int NE = get_dim_size(s12, 1);
     const int NV = EF >> 7; // 128-element chunks (<= 16 for EF <= 2048)
+#ifndef WIDE_ROWS
     const int NB = EF >> 8; // 256-element FP8 chunks
+#else
+    if (EF != 512) return;
+#endif
     const uchar256 P8 = xor_pat16(8), P4 = xor_pat16(4), P2 = xor_pat16(2), P1 = xor_pat16(1);
 
     for (int b = off[0]; b < off[0] + sz[0]; ++b) {
@@ -681,6 +732,11 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
             S12U[2 * v + 1] = v_f32_ld_tnsr_b(((int5){EF + 128 * v + 64, e, 0, 0, 0}), s12);
         }
 
+#ifdef WIDE_ROWS
+        int c = 0;
+        for (; c + 2 <= cnt; c += 2) swiglu_rows<2>(gu, x_scale, act8, a_scale, c, b, P8, P4, P2, P1);
+        if (c < cnt) swiglu_rows<1>(gu, x_scale, act8, a_scale, c, b, P8, P4, P2, P1);
+#else
         for (int c = 0; c < cnt; ++c) {
             const float xs = s_f32_ld_g(gen_addr(((int5){0, c, b, 0, 0}), x_scale));
             const float64 xsv = xs;
@@ -715,6 +771,7 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
             }
             v_f32_st_tnsr(((int5){0, c, b, 0, 0}), a_scale, rs_v);
         }
+#endif
     }
 }
 
@@ -745,6 +802,35 @@ void main(tensor yb, tensor s3, tensor a_scale, tensor pos, tensor rid, tensor r
             const float as = s_f32_ld_g(gen_addr(((int5){0, PK[k], 0, 0, 0}), a_scale));
             WK[k] = (w == 0.0f) ? 0.0f : (w * as);
         }
+#ifdef WIDE_ROWS
+        // No weight is zero in almost every row, so nothing has to be skipped: all eight experts of two chunks in
+        // flight, summed in the same order.
+        int all = K == 8 && (sz[0] & 1) == 0;
+        for (int k = 0; k < K; ++k) all &= WK[k] != 0.0f;
+        if (all) {
+            for (int v = off[0]; v < off[0] + sz[0]; v += 2) {
+                float128 acc[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    acc[i] = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(((int5){128 * (v + i), t, 0, 0, 0}), mo), SW_LINEAR);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float64 wv = WK[k];
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const float128 y = convert_bfloat128_to_float128(
+                            v_bf16_ld_tnsr_b(((int5){128 * (v + i), PK[k], 0, 0, 0}), yb), SW_LINEAR);
+                        acc[i].v1 = acc[i].v1 + (wv * v_f32_ld_tnsr_b(((int5){128 * (v + i), EK[k], 0, 0, 0}), s3)) * y.v1;
+                        acc[i].v2 = acc[i].v2 + (wv * v_f32_ld_tnsr_b(((int5){128 * (v + i) + 64, EK[k], 0, 0, 0}), s3)) * y.v2;
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    v_bf16_st_tnsr(((int5){128 * (v + i), t, 0, 0, 0}), sr, convert_float128_to_bfloat128(acc[i], SW_LINEAR | SW_RHNE));
+            }
+            continue;
+        }
+#endif
         for (int v = off[0]; v < off[0] + sz[0]; ++v) {
             float128 acc = convert_bfloat128_to_float128(
                 v_bf16_ld_tnsr_b(((int5){128 * v, t, 0, 0, 0}), mo), SW_LINEAR);

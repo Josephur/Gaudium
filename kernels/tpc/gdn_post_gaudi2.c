@@ -78,7 +78,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             const int te = tb + 16 < T ? tb + 16 : T;
             for (int p = 0; p < 2; ++p) {
                 const int h = h0 + p;
-#pragma nounroll
+ROW_LOOP
                 for (int t = tb; t < te; ++t) {
                     int5 oc = POST_COORD(h, t);
                     float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
@@ -86,7 +86,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
                     RV[p * 16 + (t - tb)] = v_rsqrt_f32(ss * inv_n + eps);
                 }
             }
-#pragma nounroll
+ROW_LOOP
             for (int t = tb; t < te; ++t) {
                 int5 oc0 = POST_COORD(h0, t);
                 float64 oa0 = v_f32_ld_tnsr_b(oc0, o); oc0[0] = 64; float64 ob0 = v_f32_ld_tnsr_b(oc0, o);
@@ -98,7 +98,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
                 res0.v2 = (ob0 * r0) * wb * GATE(z0.v2);
                 B0[t - tb] = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(res0), cs_v);
             }
-#pragma nounroll
+ROW_LOOP
             for (int t = tb; t < te; ++t) {
                 int5 oc1 = POST_COORD(h1, t);
                 float64 oa1 = v_f32_ld_tnsr_b(oc1, o); oc1[0] = 64; float64 ob1 = v_f32_ld_tnsr_b(oc1, o);
@@ -126,14 +126,14 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
     // before switching from rsqrt to sigmoid for this group.
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
         for (int tb = 0; tb < T; tb += 32) {
-#pragma nounroll
+ROW_LOOP
             for (int t = tb; t < tb + 32; ++t) {
                 int5 oc = POST_COORD(h, t);
                 float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
                 float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
                 RV[t - tb] = v_rsqrt_f32(ss * inv_n + eps);
             }
-#pragma nounroll
+ROW_LOOP
             for (int t = tb; t < tb + 32; ++t) {
                 int5 oc = POST_COORD(h, t);
                 float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
@@ -153,7 +153,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
     for (int hb = idx[0]; hb < idx[0] + isz[0]; hb += HG) {
         const int he = hb + HG < idx[0] + isz[0] ? hb + HG : idx[0] + isz[0];
         for (int h = hb; h < he; ++h)
-#pragma nounroll
+ROW_LOOP
         for (int t = 0; t < T; ++t) {
             int5 oc = POST_COORD(h, t);
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
@@ -161,7 +161,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             RV[(h - hb) * T + t] = v_rsqrt_f32(ss * inv_n + eps);
         }
         for (int h = hb; h < he; ++h)
-#pragma nounroll
+ROW_LOOP
         for (int t = 0; t < T; ++t) {
             int5 oc = POST_COORD(h, t);
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);

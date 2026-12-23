@@ -2,6 +2,7 @@
 //! descriptor lists. Slot counts and assignment order are shared by both products.
 use super::*;
 use super::super::replay::{row_box, split, CORES};
+use super::super::wide_prompt::{is_wide_rows, wide_build};
 use crate::engine::direct_experts::{Pass, SlotShape};
 use g2cf_exec::{
     packets::PacketError,
@@ -47,7 +48,7 @@ pub(super) const SLICE: U32Slice = U32Slice {
 // TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
 // every wide prompt width to the authenticated wide object.
 fn width(t: u32) -> std::result::Result<(), PacketError> {
-    if !matches!(t, 16 | 32 | 64) && !super::super::wide_prompt::is_wide_rows(u64::from(t)) {
+    if !matches!(t, 16 | 32 | 64) && !is_wide_rows(u64::from(t)) {
         return Err(PacketError::Job);
     }
     Ok(())
@@ -237,6 +238,7 @@ fn programs_with_mode(pass: Pass, trim: bool) -> Result<[Program; 5]> {
             },
         }
     };
+    let swiglu = wide_build(swiglu, t.into());
     Ok([
         group_prog,
         Program {file:COPY,scalars:&[0],space:experts::ONE,
@@ -318,7 +320,7 @@ fn fp8_programs(pass: Pass) -> Result<[Program; 3]> {
     gather.spec.validate = validate_gather_fp8;
     comb.space = comb_space(t);
     comb.spec.validate = validate_comb_fp8;
-    Ok([gather, swiglu, comb])
+    Ok([gather, swiglu, comb].map(|p| wide_build(p, t.into())))
 }
 
 impl Bound<'_> {
