@@ -2,7 +2,7 @@
 //! owns the checkpoint and any training samples. Only token IDs cross here.
 use super::*;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-use crate::engine::{direct_owner, fp8_graph::WeightPrecision};
+use crate::engine::direct_owner;
 use crate::prompt_store;
 use crate::verified::VisDevice;
 
@@ -155,6 +155,7 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fp8_graph::WeightPrecision;
     use crate::prompt_store::SaveAt;
 
     fn socket() -> (Link, Link) {

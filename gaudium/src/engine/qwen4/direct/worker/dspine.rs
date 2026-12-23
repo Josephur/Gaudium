@@ -159,7 +159,7 @@ pub(crate) fn start_dspine(
         park,
         embeds: model.is_embedding,
     };
-    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
+    let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;

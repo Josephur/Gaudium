@@ -24,7 +24,6 @@ use crate::{
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::qwen_vl::{self, Site};
-use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
@@ -144,10 +143,8 @@ struct Load {
     /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
     /// the weights.
     store: Option<(crate::prompt_store::Config, String)>,
-    /// Prompts parked beside the held one (`--prefix-park-gb`).
-    park: Option<ParkPlan>,
-    /// Why the load runs the one-row engine (`Options::one_row`).
-    one_row: Option<&'static str>,
+    /// The option that asks for the one-row engine (`Options::diagnostic`).
+    diagnostic: Option<&'static str>,
     stats: cache::Stats,
     teardown: Teardown,
     model: PathBuf,
@@ -319,7 +316,6 @@ pub(super) fn load_with_transport(
     spec.moe_routed = true;
     let taps_here = remote.is_none() && nic.is_some();
     let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
-    let one_row = options.one_row(cfg, diagnostic);
     let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");
@@ -332,9 +328,12 @@ pub(super) fn load_with_transport(
     } else {
         cfg
     };
+    if remote.is_none() {
+        note_park(cfg);
+    }
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
-    let draft = speculative::validate(cfg, one_row)?;
+    let draft = speculative::validate(cfg, diagnostic)?;
     if draft.is_none() {
         crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
     }
@@ -348,7 +347,6 @@ pub(super) fn load_with_transport(
         }
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
-    let park = options.park_with(&spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, one_row.is_none(), cfg.probes_file.as_deref(), nic.is_some())?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -360,8 +358,7 @@ pub(super) fn load_with_transport(
         taps,
         prefix_slots: cfg.prefix_slots,
         store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
-        park,
-        one_row,
+        diagnostic,
         stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
@@ -553,7 +550,6 @@ impl Drop for Engine {
 }
 
 struct Model<'a> {
-    remote: Option<&'a super::worker::Remote>,
     plan: &'a DecodePlan,
     readout: Option<&'a Path>,
     live: &'a crate::live_report::LiveReporter,
@@ -635,34 +631,6 @@ impl super::Options {
         .find_map(|(asked, name)| asked.then_some(name))
     }
 
-    /// Why a load of `cfg` runs the engine that reads one row a step: its `diagnostic` option
-    /// ([`Self::diagnostic`]), or because that is all it needs. `None`: a block verifier.
-    /// Every route (command line, server admission, worker) asks here.
-    // Plain text goes away from here, and the served one-row route with it, once the block
-    // verifier's K=0 step is as fast as the one-row step.
-    // TODO(rusty-bends-overhaul): a load that asks for anything the one-row engine lacks (a longer
-    // context, a drafter, images, FP8, saved prompts) is a block verifier unless it names a
-    // diagnostic option.
-    pub(crate) fn one_row(self, cfg: &EngineConfig, diagnostic: Option<&'static str>) -> Option<&'static str> {
-        let plain = self == Self::TOKEN
-            && cfg.spec.is_none()
-            && cfg.max_ctx == KV_CHUNK
-            && cfg.vision_max_patches == 0
-            && cfg.prompt_store.is_none()
-            && matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto);
-        diagnostic.or(plain.then_some(PLAIN))
-    }
-
-    /// The HBM bytes of a served one-lane load of `cfg`, on the engine it gets, and the prompt
-    /// positions a block verifier keeps with the bytes of each.
-    pub(crate) fn served_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
-        if self.one_row(cfg, None).is_none() {
-            return self.verifier_bytes(spec, cfg, profile);
-        }
-        let park = self.park_plan(spec, cfg, profile)?;
-        Ok((self.serving_bytes(spec, prefix_slots(cfg), park, cfg.probes_file.as_deref(), profile)?, [0; 2]))
-    }
-
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
     /// `--prefix-cache` count, or the default, shrunk to what fits beside the
     /// context in the card's HBM. The worker is told this count and plans it as told.
@@ -681,9 +649,6 @@ impl super::Options {
         let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
         let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
-            if self.one_row(cfg, None).is_some() {
-                return plan_total(&self.serving_plan(spec, n, None, taps)?);
-            }
             plan_total(&verifier_plan(self, &with(n), spec, taps)?.1)
         })?;
         Ok(with(slots))
@@ -694,12 +659,11 @@ impl super::Options {
         self,
         spec: &ModelSpec,
         slots: u64,
-        park: Option<ParkPlan>,
         probes: Option<&Path>,
         profile: bool,
     ) -> Reply<u64> {
         let taps = self.tap_plan(spec, probes, profile, KV_CHUNK)?;
-        let report = self.serving_plan(spec, slots, park, taps.as_ref())?;
+        let report = self.serving_plan(spec, slots, taps.as_ref())?;
         // TODO(rusty-bends-overhaul): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
         report
@@ -709,15 +673,13 @@ impl super::Options {
             .ok_or_else(|| "Direct-SCAL serving allocation overflow".into())
     }
 
-    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, park:Option<ParkPlan>, taps:Option<&DirectPlan>)
+    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, taps:Option<&DirectPlan>)
         -> Reply<crate::engine::mem_report::MemReport>
     {
         let nic_bytes = taps.map_or(0, DirectPlan::hbm_bytes);
         let shortlist_bytes = super::shortlist::reserved_bytes(1);
         let plan = self.decode_plan(spec)?;
-        let cache = cache::Layout::new(&plan, slots)
-            .and_then(|c| c.with_park(park))
-            .map_err(|e| e.to_string())?;
+        let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
         allocation(&plan, cache, nic_bytes, shortlist_bytes)
             .and_then(|config| memory_plan(&plan, config, cache, nic_bytes, shortlist_bytes))
             .map_err(|e| e.to_string())
@@ -731,56 +693,6 @@ impl super::Options {
         }
         .0)
     }
-
-    /// Prefix parking of a T=1 load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`): what
-    /// its parent told a worker, or what is asked beside the rest of the plan in the card's HBM
-    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Parks
-    /// nothing, with a log line, when not even one slot fits or the load keeps no prompt
-    /// position.
-    pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
-        let block = self.one_row(cfg, None).is_none();
-        self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)
-    }
-
-    /// [`Self::park_plan`] of a load that keeps `slots` positions, asked `ask`, told `told`;
-    /// `block`: a block verifier.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn park_with(
-        self,
-        spec: &ModelSpec,
-        slots: u64,
-        ask: Option<&crate::prefix_park::Config>,
-        told: Option<(u64, u64)>,
-        block: bool,
-        probes: Option<&Path>,
-        profile: bool,
-    ) -> Reply<Option<ParkPlan>> {
-        // (a worker told no slot parks nothing, as one told nothing)
-        let told = told.filter(|&(n, _)| n > 0);
-        if told.is_none() && ask.is_none() {
-            return Ok(None);
-        }
-        if block || slots == 0 {
-            eprintln!(
-                "[gaudium] Qwen4 Direct prefix park: off ({})",
-                if block {
-                    "the block verifiers keep their prompt positions on the card only"
-                } else {
-                    "it parks the positions prefix reuse keeps, and this load keeps none: --prefix-cache 0"
-                }
-            );
-            return Ok(None);
-        }
-        let plan = self.decode_plan(spec)?;
-        let (base, usable) = match told {
-            Some(_) => (0, None),
-            None => (
-                self.serving_bytes(spec, slots, None, probes, profile)?,
-                crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0),
-            ),
-        };
-        cache::park(&plan, slots, told, ask, base, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}"))
-    }
 }
 
 /// The HBM bytes of a memory plan.
@@ -788,19 +700,25 @@ fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
     Ok(report.totals().into_iter().try_fold(0u64, u64::checked_add).ok_or("Direct serving allocation overflow")?)
 }
 
-/// Why a text load runs the one-row engine.
-const PLAIN: &str = "BF16 text at 4096 positions without a drafter";
-
-/// Says in the load log which engine a load got, why, and what it plans.
-pub(super) fn note_engine(one_row: Option<&str>, report: &crate::engine::mem_report::MemReport) {
-    eprintln!("{}", engine_line(one_row, report.total_bytes()));
+/// Says in the load log which engine a load got, and what it plans: the block verifier, or the
+/// one-row engine that a `diagnostic` option asks for.
+pub(super) fn note_engine(diagnostic: Option<&str>, report: &crate::engine::mem_report::MemReport) {
+    eprintln!("{}", engine_line(diagnostic, report.total_bytes()));
 }
 
-fn engine_line(one_row: Option<&str>, bytes: u64) -> String {
+fn engine_line(diagnostic: Option<&str>, bytes: u64) -> String {
     let gib = bytes as f64 / (1u64 << 30) as f64;
-    match one_row {
+    match diagnostic {
         Some(why) => format!("[gaudium] Qwen4 Direct engine: one row a step ({why}), {gib:.2} GiB of HBM planned"),
         None => format!("[gaudium] Qwen4 Direct engine: block verifier, {gib:.2} GiB of HBM planned"),
+    }
+}
+
+/// Says in the load log that `--prefix-park-gb`, which may be set for a whole server, does nothing
+/// here. It never changes which engine a load gets.
+pub(super) fn note_park(cfg: &EngineConfig) {
+    if cfg.park.is_some() {
+        eprintln!("[gaudium] Qwen4 Direct prefix park: off (it keeps its prompt positions on the card only)");
     }
 }
 
@@ -832,16 +750,8 @@ fn memory_plan(
         CatCheckpoints,
         "prefix-cache",
         "Direct prompt states",
-        cache.kept(),
+        cache.total,
     );
-    if cache.parked() > 0 {
-        report.add(
-            crate::verified::HbmCat::CatKv,
-            "kv-park",
-            "prompts parked beside the held one (--prefix-park-gb)",
-            cache.parked(),
-        );
-    }
     report.add(
         CatScratch,
         "shortlist",
@@ -864,8 +774,8 @@ fn memory_plan(
         || report.totals()
             != [
                 s.weights,
-                s.kv + cache.parked(),
-                s.recurrent + cache.kept(),
+                s.kv,
+                s.recurrent + cache.total,
                 s.step_io + shortlist_bytes,
                 padding + extra + nic_bytes,
             ]
@@ -1004,15 +914,12 @@ fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
-    let (_exclusive, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r|r.queue_member))?;
-    let layout = cache::Layout::new(&plan, load.prefix_slots)?.with_park(load.park)?;
+    let (_exclusive, lease) = Lease::acquire_for(None)?;
+    let layout = cache::Layout::new(&plan, load.prefix_slots)?;
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let shortlist_bytes = super::shortlist::reserved_bytes(1);
     let config = allocation(&plan, layout, nic_bytes, shortlist_bytes)?;
     let mem_report = memory_plan(&plan, config, layout, nic_bytes, shortlist_bytes)?;
-    if let Some(remote) = &load.remote {
-        remote.inherit_queue_membership();
-    }
     // The device can already be open while the SDK initializes its queues.
     let live = crate::live_report::LiveReporter::for_active_device(model_dir);
     live.set_phase("loading", "opening Direct-SCAL");
@@ -1040,9 +947,7 @@ fn run(
         }
         live.set_phase("loading", "preparing Direct-SCAL programs");
         mem_report.log_plan();
-        if load.remote.is_none() {
-            note_engine(load.one_row, &mem_report);
-        }
+        note_engine(load.diagnostic, &mem_report);
         mem_report.publish_live(&live);
         // TODO(rusty-bends-overhaul): The complete model fits in a single
         // checked user slab and all activation views lie in the owned SRAM.
@@ -1128,7 +1033,6 @@ fn run(
             readout::step(&spec, KV_CHUNK, 1)
         });
         let owner = Model {
-            remote: load.remote.as_deref(),
             plan: &plan,
             readout: load.readout.as_deref(),
             live: &live,
@@ -1156,7 +1060,7 @@ fn run(
             .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
-            let mut done = owner.generate(
+            let done = owner.generate(
                 &mut session,
                 &request,
                 &load.profile,
@@ -1164,9 +1068,6 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
-            if let Ok(report) = done.as_mut() {
-                report.park = cache.park_last();
-            }
             if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
                 observer.finish()?;
             }
@@ -1411,12 +1312,12 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let (old, new) = (totals(&base), totals(&plan));
     use super::Options;
     assert_eq!(
-        Options::default().serving_bytes(&spec, 0, None, None, false).unwrap(),
+        Options::default().serving_bytes(&spec, 0, None, false).unwrap(),
         old.iter().sum::<u64>()
     );
     let token = Options::parse(Some("reports"), Some("token")).unwrap();
     assert_eq!(
-        token.serving_bytes(&spec, 0, None, None, false).unwrap(),
+        token.serving_bytes(&spec, 0, None, false).unwrap(),
         new.iter().sum::<u64>()
     );
     let sl = super::shortlist::reserved_bytes(1);
@@ -1425,10 +1326,10 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let with = memory_plan(&plan, cfg, layout, 0, sl).unwrap().totals();
     assert_eq!(with[2], new[2] + layout.total);
     assert_eq!(
-        token.serving_bytes(&spec, 4, None, None, false).unwrap(),
+        token.serving_bytes(&spec, 4, None, false).unwrap(),
         with.iter().sum::<u64>()
     );
-    assert!(token.serving_bytes(&spec, 17, None, None, false).is_err());
+    assert!(token.serving_bytes(&spec, 17, None, false).is_err());
     assert!(memory_plan(
         &plan,
         allocation(&plan, cache::Layout::default(), 0, sl).unwrap(),
@@ -1596,12 +1497,11 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
     Ok(())
 }
 
-// Without a drafter, plain BF16 text at 4,096 positions runs the one-row engine, and a load that
-// asks for anything more is a block verifier. A diagnostic option keeps the one-row engine, and a
-// refusal names that option.
+// A load without a drafter is a block verifier at every context, with images and kept prompts.
+// Only a diagnostic option keeps it on the one-row engine, and a refusal names that option.
 #[cfg(test)]
 #[test]
-fn only_plain_text_and_diagnostics_run_one_row_a_step() {
+fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given() {
     use super::Options;
     let cfg = |ctx: u64, patches: u64| {
         let mut c = EngineConfig::new("model".into(), "kernels".into());
@@ -1610,35 +1510,20 @@ fn only_plain_text_and_diagnostics_run_one_row_a_step() {
     };
     let of = |c: &EngineConfig, o: Options, [readout, resume, taps]: [bool; 3]| {
         let d = o.diagnostic(c, readout, resume, taps);
-        speculative::validate(c, o.one_row(c, d)).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
+        speculative::validate(c, d).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
     };
-    let verifier = Some((false, 0));
-    for (ctx, patches, want) in
-        [(4096, 0, None), (4096, 8192, verifier), (8192, 0, verifier), (262_144, 0, verifier), (1_048_576, 8192, verifier)]
-    {
-        assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), want);
+    for (ctx, patches) in [(4096, 0), (4096, 8192), (262_144, 0), (1_048_576, 8192)] {
+        assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
         // parking is a server-wide option and never picks the engine
         let mut parked = cfg(ctx, patches);
         parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
-        assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), want);
+        assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
     }
-    // FP8 weights, saved prompts or a drafter need the block verifier at 4,096 positions too
-    for set in [
-        (|c| c.precision = WeightPrecision::Fp8) as fn(&mut EngineConfig),
-        |c| c.precision = WeightPrecision::HybridMoeFp8,
-        |c| c.prompt_store = Some(crate::prompt_store::Config { dir: "store".into(), save: None, limit: 1 << 30, any_build: false }),
-        |c| c.spec = Some(crate::engine::qwen3::spec::SpecConfig {
-            method: crate::engine::qwen3::spec::SpecMethod::DFusion, draft_k: vec![7] }),
-    ] {
-        let mut c = cfg(4096, 0);
-        set(&mut c);
-        assert_eq!(Options::TOKEN.one_row(&c, None), None);
-    }
-    let gib = 3 << 29;
+    let gib = 3u64 << 29;
     assert_eq!(engine_line(None, gib), "[gaudium] Qwen4 Direct engine: block verifier, 1.50 GiB of HBM planned");
     assert_eq!(
-        engine_line(Options::TOKEN.one_row(&cfg(4096, 0), None), gib),
-        "[gaudium] Qwen4 Direct engine: one row a step (BF16 text at 4096 positions without a drafter), 1.50 GiB of HBM planned"
+        engine_line(Some("--profile-steps"), gib),
+        "[gaudium] Qwen4 Direct engine: one row a step (--profile-steps), 1.50 GiB of HBM planned"
     );
     let mut profile = cfg(4096, 0);
     profile.q4_save_prefill = Some("state".into());
@@ -1657,45 +1542,4 @@ fn only_plain_text_and_diagnostics_run_one_row_a_step() {
             assert!(of(&long, o, flags).unwrap_err().contains(name), "{name}");
         }
     }
-}
-
-// Parking bills its arena once, as K/V beside the kept positions, refuses a size that holds no
-// slot with the numbers, and is off for a load that keeps no position.
-#[cfg(test)]
-#[test]
-fn parking_adds_its_arena_to_the_plan_and_nothing_else() {
-    let spec = crate::engine::qwen4::tests::spec_35b();
-    let token = super::Options::parse(Some("reports"), Some("token")).unwrap();
-    let plan = token.decode_plan(&spec).unwrap();
-    let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 100_000, copy: Default::default() };
-    let park = cache::park(&plan, 2, None, Some(&ask), 0, None).unwrap().unwrap();
-    // a slot holds the whole 4,096-row chunk (the rows asked, in whole chunks) and the
-    // recurrent pairs: the bytes of one kept position
-    assert_eq!(
-        (park.slots, park.slot_rows(), park.slot_bytes, park.state_bytes),
-        (4, 4096, 96_993_280 + 132_317_184, 132_317_184)
-    );
-    let plain = token.serving_plan(&spec, 2, None, None).unwrap();
-    let parked = token.serving_plan(&spec, 2, Some(park), None).unwrap();
-    let [a, b] = [plain.totals(), parked.totals()];
-    assert_eq!(b[1], a[1] + 4 * 229_310_464);
-    assert_eq!([b[0], b[2], b[3], b[4]], [a[0], a[2], a[3], a[4]]);
-    assert_eq!(
-        token.serving_bytes(&spec, 2, Some(park), None, false).unwrap(),
-        b.iter().sum::<u64>()
-    );
-    // what a parent told its worker is planned again the same way
-    assert_eq!(cache::park(&plan, 2, Some((4, 4096)), None, 0, None).unwrap(), Some(park));
-    assert!(cache::park(&plan, 2, Some((4, 8192)), None, 0, None).is_err());
-    assert_eq!(token.park_with(&spec, 2, None, Some((4, 4096)), false, None, false).unwrap(), Some(park));
-    assert_eq!(token.park_with(&spec, 2, None, Some((0, 0)), false, None, false).unwrap(), None);
-    // no slot fits beside the rest of the plan, or in the size asked: nothing is parked
-    let base = plain.total_bytes();
-    assert_eq!(cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap(), None);
-    let small = crate::prefix_park::Config { bytes: 100 << 20, ..ask };
-    assert_eq!(cache::park(&plan, 2, None, Some(&small), 0, None).unwrap(), None);
-    // nothing asked, no kept position, or a block verifier: nothing is parked
-    assert_eq!(token.park_with(&spec, 2, None, None, false, None, false).unwrap(), None);
-    assert_eq!(token.park_with(&spec, 0, Some(&ask), None, false, None, false).unwrap(), None);
-    assert_eq!(token.park_with(&spec, 2, Some(&ask), None, true, None, false).unwrap(), None);
 }

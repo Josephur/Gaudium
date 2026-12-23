@@ -460,11 +460,9 @@ fn print_usage() {
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
          \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
          \x20                       Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row\n\
-         \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
-         \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
-         \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
-         \x20                       block verifiers, which keep their prompt positions on the card\n\
-         \x20                       only (see docs/prefix-park.md)\n\
+         \x20                       chunks, copied by eDMA programs prepared at load); not\n\
+         \x20                       Qwen4 Direct, which keeps its prompt positions on the card\n\
+         \x20                       only and says so in its load log (see docs/prefix-park.md)\n\
          \x20 --prefix-park-rows <N|id=N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
          \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
@@ -585,11 +583,10 @@ fn print_usage() {
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it).\n\
-         \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
-         \x20                       a time, 881 MiB each on the block verifier, or 913 MiB with\n\
-         \x20                       DFlash2, at 4,096 positions (the recurrent state with its\n\
-         \x20                       replay copies and the drafter's context; the attention rows\n\
-         \x20                       stay in place). On Qwen4,\n\
+         \x20                       Qwen4 Direct aliases keep at most 16: 881 MiB each, or\n\
+         \x20                       913 MiB with DFlash2, at 4,096 positions (the recurrent\n\
+         \x20                       state with its replay copies and the drafter's context; the\n\
+         \x20                       attention rows stay in place). On Qwen4,\n\
          \x20                       Qwen3.8 and Muse Glimmer Direct the context comes first: the\n\
          \x20                       count, given or default, shrinks to what fits beside the\n\
          \x20                       context, down to 0 (logged with the numbers)\n\
@@ -1325,8 +1322,8 @@ fn print_usage() {
          \x20                       steps keep replay. Long prompts then read in tiles of\n\
          \x20                       512 rows (256 or 128 where 512 do not fit). The default\n\
          \x20                       is 0.\n\
-         \x20                       On a routed server it applies to the one-lane block\n\
-         \x20                       verifiers, with or without a drafter, at any context, and\n\
+         \x20                       On a routed server it applies to the one-lane aliases,\n\
+         \x20                       with or without a drafter, at any context, and\n\
          \x20                       changes no other alias.\n\
          \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct\n\
          \x20                       prompt steps of 32 rows and more one row at a time.\n\
@@ -1432,10 +1429,7 @@ fn print_usage() {
          \x20                       One lane takes text and images (encoded on the card, or on\n\
          \x20                       the host with --model-vision id=host) at any multiple of\n\
          \x20                       4096 through 1048576, subject to HBM, with DFlash2, a\n\
-         \x20                       DFusion seed or no drafter (K=0). These loads run the block\n\
-         \x20                       verifier. BF16 text at 4096 without a drafter runs an engine\n\
-         \x20                       that reads one row a step, whose K=0 step is faster. The load\n\
-         \x20                       log names the engine and its memory plan.\n\
+         \x20                       DFusion seed or no drafter (K=0).\n\
          \x20                       With --dfusion-file, omit --draft-model to learn a seed.\n\
          \x20                       It runs with --q4-direct-g2r1 reports and\n\
          \x20                       --q4-direct-plan token, which are the defaults.\n\
@@ -1448,10 +1442,10 @@ fn print_usage() {
          \x20                       Another plan or reader, --q4-save-readout,\n\
          \x20                       --q4-save-prefill, --q4-resume-prefill, --profile-steps and\n\
          \x20                       --q4-direct-nic under --generate are diagnostics. They run\n\
-         \x20                       the one-row engine: BF16 text at context 4096, no drafter.\n\
+         \x20                       an engine that reads one row a step: text at context 4096,\n\
+         \x20                       no drafter.\n\
          \x20                       --generate without a drafter keeps no prompt positions\n\
-         \x20                       unless --prefix-cache 1..16 is given (219 MiB each one row\n\
-         \x20                       at a time, 881 MiB each on the block verifier).\n\
+         \x20                       unless --prefix-cache 1..16 is given (881 MiB each).\n\
          \x20                       Use cache_prompt=false for a fresh prefill. Run archive\n\
          \x20                       and readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\

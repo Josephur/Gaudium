@@ -9,7 +9,7 @@ Keep the installed images in place.
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
 | `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V), K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. BF16 text at 4096 positions without a drafter, captures and other plans read one row a step. |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. Captures and other plans read one row a step in BF16 at 4096 text positions. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -249,11 +249,9 @@ gaudium --serve --q4-direct "$H6" --q4-direct-g2r1 reports \
 
 The two selectors are the defaults and can be left out. The server runs the
 model in its own worker, as an alias selected with `--q4-direct-model` does,
-so it takes the same contexts, images and prompt reuse. BF16 text at 4096
-positions without a drafter, as here, runs an engine that reads one row a
-step; every other load runs the block verifier. The load log names the
-engine and its memory plan. Another plan or reader is for diagnostic runs on
-the one-row engine.
+so it takes the same contexts, images and prompt reuse. Another plan or
+reader runs the diagnostic engine that reads one row a step, at 4096 text
+positions.
 
 Concurrent clients queue for one lane. The engine reads the full logits row
 for sampling, penalties, constraints and log probabilities. Simple
@@ -478,10 +476,9 @@ gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
 ```
 
 The example uses the BF16 Qwen4-35B-A3B checkpoint, one text lane and
-4096 positions. Keep steering and weight patches off. It runs one
-target row per step. With images (`--model-vision q4-direct=4096`), a larger context
-or `--prompt-store` the same ID runs the block verifier, which reads the
-prompt in wide tiles. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
+4096 positions. Keep steering and weight patches off. Without a drafter
+it reads the prompt in wide tiles and runs one target row per decode
+step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
 on this ID, add `--draft-model "q4-direct=$DRAFT"`, where `DRAFT` is the
 matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
