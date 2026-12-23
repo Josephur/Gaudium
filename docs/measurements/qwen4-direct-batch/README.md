@@ -123,7 +123,7 @@ Physical engine utilization and HBM transaction counters were unavailable.
 ## Optional 128-row prompt steps
 
 Use `--q4-direct-batch --lanes 1 --q4-prompt-128` and the matching
-`direct_rows_group128_gaudi2.o` object. This is a greedy BF16 target
+`direct_rows_group_wide_gaudi2.o` object. This is a greedy BF16 target
 path for Qwen4-35B-A3B. It runs 128 consecutive real positions, commits
 the FP32 GDN and convolution state at the exact final position, then
 uses eight-row and single-row replay steps for the tail. It never adds

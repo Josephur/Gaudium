@@ -3,7 +3,7 @@
 //! its even program: half the command pages, which is what decides the widths a load holds.
 //!
 //! After the copy the lane is where a reset lane is, apart from its cursor: even, at slot 0, with
-//! nothing to replay.
+//! nothing to replay. That is also the only state a committed 128- or 256-row tile starts from.
 use super::*;
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
@@ -14,6 +14,11 @@ pub(super) struct Settle {
     rows: Vec<(usize, Vec<PreparedDag>)>,
     /// All of side 1 onto side 0, for a lane that is odd with rows still to replay.
     whole: Vec<PreparedDag>,
+}
+
+/// The slot a full prompt tile of `t` rows leaves its convolution states at.
+fn last_slot(t: u64) -> u64 {
+    if super::super::super::wide_prompt::is_wide_rows(t) { 0 } else { t - 1 }
 }
 
 fn transfers(model: Span, copies: &[Commit]) -> Result<Vec<EdmaTransfer>> {
@@ -44,7 +49,7 @@ impl Settle {
         let whole = Commit { from: odd.0, to: even.0, rows: 1, bytes: odd.1, pitch: odd.1 };
         let mut copies = vec![transfers(model, &[whole])?, transfers(model, &split(layout.commits(0)?).0)?];
         for &t in widths {
-            copies.push(transfers(model, &split(layout.commits(t - 1)?).1)?);
+            copies.push(transfers(model, &split(layout.commits(last_slot(t))?).1)?);
         }
         let mut made = each(s.s, copies, |s, c| copy_programs(s, &c), |s, p| release(s, p))?.into_iter();
         let mut next = || made.next().ok_or("missing state copy");
@@ -116,6 +121,7 @@ mod tests {
         let plans = [
             RowsPlan::build_replay_ctx(&spec, 32, 8192).unwrap(),
             RowsPlan::build_replay_ctx(&spec, 64, 8192).unwrap(),
+            RowsPlan::build_wide_prompt_ctx(&spec, 256, 8192).unwrap(),
         ];
         let layout = &plans[0].layout;
         let model = arena.persistent(layout.bytes(), CACHE_LINE).unwrap();
@@ -124,7 +130,7 @@ mod tests {
         for p in &plans {
             assert_eq!(&p.layout, layout);
             let b = p.bind(model, scratch).unwrap();
-            let slot = p.rows - 1;
+            let slot = last_slot(p.rows);
             let copies = layout.commits(slot).unwrap();
             assert!(copies.len() <= 3, "{copies:?}");
             transfers(model, &copies).unwrap();
@@ -135,16 +141,16 @@ mod tests {
             let at = |s: Span| s.address() - model.address();
             for l in 0..40 {
                 let ple = l == 1;
-                let kinds: &[(&str, &str, u64)] = &[
-                    ("S_in", "S_base", 0),
-                    ("cs_in", "cs_ckpt", 3 * 8192 * 4),
-                    ("ps_in", "ps_ck", 9 * 8192 * 4),
+                let kinds: &[(&str, &str, &str, u64)] = &[
+                    ("S_in", "S_base", "S_out", 0),
+                    ("cs_in", "cs_ckpt", "cs_out", 3 * 8192 * 4),
+                    ("ps_in", "ps_ck", "ps_out", 9 * 8192 * 4),
                 ];
-                for &(input, replay, row) in kinds {
+                for &(input, replay, wide, row) in kinds {
                     if if input == "ps_in" { !ple } else { l % 4 == 3 } {
                         continue;
                     }
-                    let out = b.tensor(&format!("L{l}_{}", replay), false).unwrap();
+                    let out = b.tensor(&format!("L{l}_{}", if p.prompt_only { wide } else { replay }), false).unwrap();
                     let read = next.tensor(&format!("L{l}_{input}"), false).unwrap();
                     let bytes = if row == 0 { out.bytes() } else { row };
                     let want = (at(out) + row * slot, at(read), bytes);
