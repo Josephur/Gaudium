@@ -467,12 +467,12 @@ fn refuses_what_it_does_not_cover() {
     for rows in [0, 1, 3, 5, 17] {
         assert!(build(&spec, &cfg(0, false), Geometry { rows, lmax: LMAX }).is_err());
     }
+    // FP8 target layers keep the BF16 drafter; an FP8 head does not.
+    let base = build(&spec, &cfg(0, false), g).unwrap();
     let mut other = spec.clone();
     other.fp8_weights = true;
-    assert!(build(&other, &cfg(0, false), g).is_err());
-    let mut other = spec.clone();
     other.fp8_moe_experts = true;
-    assert!(build(&other, &cfg(0, false), g).is_err());
+    assert!(build(&other, &cfg(0, false), g).unwrap() == base);
     let mut other = spec.clone();
     other.lm_head = LmHeadPrecision::Fp8;
     assert!(build(&other, &cfg(0, false), g).is_err());

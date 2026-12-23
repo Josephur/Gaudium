@@ -1486,10 +1486,16 @@ pub fn act_path_of(cfg: &Qwen3Config) -> PathBuf {
 
 /// [`act_path_of`] with the environment given (`env(name)`: the path a variable holds).
 pub fn act_path_with(cfg: &Qwen3Config, env: &dyn Fn(&str) -> Option<PathBuf>) -> PathBuf {
-    cfg.fp8_act
-        .clone()
-        .or_else(|| env("GAUDIUM_FP8_ACT"))
-        .unwrap_or_else(|| default_fp8_dir(&cfg.model_dir).join(ACT_TABLE_FILE))
+    configured_act_with(cfg, env).unwrap_or_else(|| default_fp8_dir(&cfg.model_dir).join(ACT_TABLE_FILE))
+}
+
+/// The activation-scale table named by the setting or the environment, if one was.
+pub fn configured_act(cfg: &Qwen3Config) -> Option<PathBuf> {
+    configured_act_with(cfg, &env_path)
+}
+
+fn configured_act_with(cfg: &Qwen3Config, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    cfg.fp8_act.clone().or_else(|| env("GAUDIUM_FP8_ACT"))
 }
 
 /// The optional directory of cached quantised matrices: the configured one or `GAUDIUM_FP8_CACHE`.

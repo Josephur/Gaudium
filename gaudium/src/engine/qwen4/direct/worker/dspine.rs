@@ -205,7 +205,8 @@ impl Client {
         }
         w.path(&self.draft)?;
         w.send(self.max_ctx)?;
-        direct_owner::send_weight_files(w, cfg, self.fp8)?;
+        let format = if self.fp8 { crate::engine::fp8_graph::WeightPrecision::Fp8 } else { crate::engine::fp8_graph::WeightPrecision::Bf16 };
+        direct_owner::send_weight_files(w, cfg, format)?;
         w.tag(self.kv8 as u8)?;
         let (kind, factor) = match cfg.rope_scaling {
             RopeScaling::Auto => (0, 0.0),

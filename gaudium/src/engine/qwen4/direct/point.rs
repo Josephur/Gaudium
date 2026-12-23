@@ -7,7 +7,7 @@ use super::{
     Program,
 };
 use g2cf_exec::tpc::{
-    Element::{Bf16, F32, I32, U32},
+    Element::{Bf16, Fp8_143, F32, I32, U32},
     Operand::{Input, Output},
 };
 
@@ -89,6 +89,34 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
             Input(Bf16) => [512, 1],
             Input(F32) => [192, 2, 1],
             Output(Bf16) => [512, 1],
+        ),
+        // The FP8 form folds the per-channel W_gate / W_up scales into the
+        // activation and casts it for the W_down product.
+        "gaudium_moe_act_fp8" => program!(
+            "moe_act_fp8_gaudi2.o",
+            "e906d2f4256c21e94d248353b0c5cd557f0143a99445ba1106a6ace4a773aeca947cd88e9a7892b4b3c0c274e4bcae1a",
+            ONE, [512, 256],
+            Input(Bf16) => [512, 1],
+            Input(Bf16) => [512, 1],
+            Input(F32) => [192, 2, 1],
+            Input(F32) => [512],
+            Input(F32) => [512],
+            Input(F32) => [1],
+            Output(Fp8_143) => [512, 1],
+        ),
+        // The hyper-connection combine of an FP8 W_o product. The pre-folded
+        // per-channel W_o scale (lane256 order) dequantizes the block input.
+        "gaudium_hc_comb_norm_fp8" => program!(
+            "hc_comb_norm_fp8_gaudi2.o",
+            "be1f97a64b656f7daa899a5c0ba59e6baf4e9e31bb49fee380aa6b6dc545cdb0afd65f771b59077366330a91895cbbc9",
+            grid([4, 1], 1), [2048, 4],
+            Input(Bf16) => [8192, 1],
+            Input(Bf16) => [2048, 1],
+            Input(Bf16) => [4, 1],
+            Input(Bf16) => [2048, 4],
+            Input(F32) => [2048],
+            Output(Bf16) => [8192, 1],
+            Output(Bf16) => [8192, 1],
         ),
         // Omit meta and rtr_in. Replace rtr_out with the two adjacent
         // eight-word compact runs (W12 then W3) in one aligned HBM view.

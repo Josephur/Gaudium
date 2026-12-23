@@ -272,6 +272,21 @@ fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
+// TODO(rusty-bends-overhaul): every FP8 cast site owns one BF16 vector of its
+// scale and every scaled FP8 product one BF16 table of its output channels;
+// a name shared by two nodes keeps one size.
+/// The derived Direct constants of an FP8 graph, added to its model weights.
+fn fp8_constants(g: &GraphBuilder, weights: &mut BTreeMap<String, u64>) -> Result<()> {
+    for n in g.node_io_views() {
+        if let Some((name, bytes, _)) = crate::engine::direct_fp8::Derived::of_node(&n)? {
+            if *weights.entry(name.clone()).or_insert(bytes) != bytes {
+                return Err(format!("inconsistent FP8 constant {name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gather(name: &str) -> bool {
     let rest = crate::core::lanes::slot_bound(name).map_or(name, |(_, r)| r);
     split_layer(rest).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
@@ -303,7 +318,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
     ];
     let rest = crate::core::lanes::slot_bound(node.name).map_or(node.name, |(_, r)| r);
     kernel.iter().any(|p| node.guid.starts_with(p))
-        || matches!(node.guid, "gemm" | "batch_gemm")
+        || super::is_product(node.guid)
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
@@ -312,7 +327,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: usize) -> Result<()> {
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: usize, fp8: bool) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
     let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
     let mut reduced = Vec::new();
@@ -328,7 +343,11 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: 
             let want = match field {
                 "mw_pos" => 32 * rows,
                 "mw_scnt" => 256 * lists,
-                "mw_xg2" | "mw_yb2" => 4096 * list * lists,
+                "mw_yb2" => 4096 * list * lists,
+                "mw_xg2" if !fp8 => 4096 * list * lists,
+                // (FP8 experts: one byte an entry, and one scale a slot row on each side)
+                "mw_xg8" if fp8 => 2048 * list * lists,
+                "mw_xs2" | "mw_as2" if fp8 => 4 * list * lists,
                 _ => {
                     let Some((n, field)) =
                         field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
@@ -340,7 +359,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: 
                     }
                     match field {
                         "GU" => list * 2048,
-                        "ACT" => list * 1024,
+                        "ACT" if !fp8 => list * 1024,
+                        "ACT8" if fp8 => list * 512,
                         _ => continue,
                     }
                 }
@@ -358,7 +378,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: 
             active += 1;
         }
     }
-    if active != layers as u64 * (4 + 2 * lists) {
+    let shared = if fp8 { 6 } else { 4 };
+    if active != layers as u64 * (shared + 2 * lists) {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{rows}"
         ));
@@ -527,7 +548,7 @@ impl RowsPlan {
         if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
             return Err(format!("unsupported Direct wide prompt context {max_ctx}"));
         }
-        if !spec.moe_routed || spec.fp8_weights || spec.fp8_moe_experts {
+        if !super::super::wide_prompt::reads_wide(spec) {
             return Err(
                 "wide Direct prompt panel requires BF16 routed Qwen4-35B-A3B".into(),
             );
@@ -579,7 +600,7 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, rows, expert_layers(true))?;
+        grouped_workspace(&mut kept, rows, expert_layers(true), spec.fp8_moe_experts)?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
@@ -654,7 +675,7 @@ impl RowsPlan {
             }
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -725,6 +746,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let mut own = None;
         for width in WIDTHS {
             let g = step(spec, width, max_ctx);
@@ -799,7 +821,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, rows, expert_layers(false))?;
+            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -872,7 +894,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -898,6 +920,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -928,6 +951,7 @@ impl RowsPlan {
             ..Default::default()
         };
         src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
         let g = graphs::build_q4_batched_decode_step_graph_mode(
             spec,
             max_ctx,
@@ -1025,7 +1049,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, rows, expert_layers(false))?;
+            grouped_workspace(&mut kept, rows, expert_layers(false), spec.fp8_moe_experts)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -1085,7 +1109,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -1116,6 +1140,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -1160,6 +1185,7 @@ impl RowsPlan {
             ..Default::default()
         };
         plain_plan.add_model_graph(&plain);
+        fp8_constants(&plain, &mut plain_plan.weights)?;
         // Retain only model weights from the single-lane reference graph so no
         // unused unprefixed third lane is allocated in KV, pairs, or step I/O.
         let mut src = Q4Plan {
@@ -1331,7 +1357,7 @@ impl RowsPlan {
             plan.plain.insert(name, bytes);
         }
         for (i, node) in nodes.iter().enumerate() {
-            if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if !super::is_product(node.guid) {
                 continue;
             }
             let shape = geometry(&g, i, node)?;
@@ -1362,6 +1388,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
         let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
         let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
@@ -1613,9 +1640,80 @@ impl RowsPlan {
         self.slot_spec
     }
 
+    /// The weight format of the products this plan runs, for reports.
+    pub(in super::super) fn weight_format(&self) -> &'static str {
+        if self.dense.iter().any(|d| d.shape.operands != "bf16") {
+            "FP8"
+        } else if self.layout.fp8_experts() {
+            "HYBRID-MOE-FP8"
+        } else {
+            "BF16"
+        }
+    }
+
     /// Whether the whole-step slab alone fits the on-chip memory.
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
+    }
+
+    /// The scratch tensor a per-channel-scaled FP8 product writes. Its
+    /// channel scale then writes the graph output: a step writes each byte
+    /// once, and the device dependency inference refuses an in-place rewrite.
+    pub(in super::super) fn fp8_raw(output: &str) -> String {
+        format!("{output}#raw")
+    }
+
+    /// The private slot words of one FP8 expert layer (`rows::Fp8::words`).
+    pub(in super::super) fn fp8_words(layer: usize) -> String {
+        format!("L{layer}_mw_words#raw")
+    }
+
+    // TODO(rusty-bends-overhaul): every scaled FP8 product stages into its own
+    // cache-line-aligned region of its output's extent, after every other
+    // activation and inside scratch_bytes, so the regions stay disjoint. The
+    // slot words of each routed layer up to eight rows follow the same rule.
+    fn stage_fp8(&mut self) -> Result<()> {
+        let scaled: Vec<(String, bool)> = self
+            .dense
+            .iter()
+            .filter(|d| d.shape.operands == "fp8_scaled")
+            .map(|d| (d.operands[2].clone(), d.sequence))
+            .collect();
+        let mut staged = vec![];
+        for (output, sequence) in scaled {
+            let bytes = self
+                .activations
+                .get(&output)
+                .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?
+                .bytes;
+            staged.push((Self::fp8_raw(&output), bytes, sequence));
+        }
+        if self.layout.fp8_experts() && self.rows <= 8 {
+            let bytes = super::super::rows::WORDS_BYTES;
+            staged.extend((0..super::LAYERS).map(|l| (Self::fp8_words(l), bytes, false)));
+        }
+        for (name, bytes, sequence) in staged {
+            let size = bytes
+                .checked_next_multiple_of(CACHE_LINE)
+                .ok_or("FP8 staging alignment overflow")?;
+            let r = Region {
+                offset: self.scratch_bytes,
+                bytes,
+            };
+            if !r.offset.is_multiple_of(CACHE_LINE)
+                || self.activations.insert(name.clone(), r).is_some()
+            {
+                return Err(format!("invalid FP8 staging {name}"));
+            }
+            self.scratch_bytes = self
+                .scratch_bytes
+                .checked_add(size)
+                .ok_or("FP8 staging overflow")?;
+            if sequence {
+                self.sequence_bytes += size;
+            }
+        }
+        Ok(())
     }
 
     // TODO(rusty-bends-overhaul): The model and the slab are aligned, disjoint and large enough for every region.
@@ -1901,6 +1999,10 @@ impl Tile {
 mod tests;
 
 impl Layout {
+    /// Whether the routed banks hold FP8 codes with stacked channel scales.
+    pub(in super::super) fn fp8_experts(&self) -> bool {
+        self.fixed.contains_key("L0_EW12_scale")
+    }
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed
             .iter()

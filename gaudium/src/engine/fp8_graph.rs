@@ -59,11 +59,21 @@ pub enum WeightPrecision {
 /// plan. A BF16 checkpoint may still have an explicit FP8 conversion request.
 /// TODO(rusty-bends-overhaul): no requested precision is lost at a worker boundary.
 pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
+    require_formats(cfg, route, false)
+}
+
+/// [`require_bf16`] for a loader that also converts weights to FP8. The KV and the
+/// prediction head stay BF16, and calibration stays with the graphs.
+pub(crate) fn require_bf16_or_converted(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
+    require_formats(cfg, route, matches!(cfg.precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8))
+}
+
+fn require_formats(cfg: &super::EngineConfig, route: &str, converted: bool) -> Result<(), String> {
     use crate::verified::KvDtype;
     use super::lm_head::LmHeadPrecision;
-    let setting = if !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+    let setting = if !converted && !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
         "--precision"
-    } else if cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.fp8_calibrate {
+    } else if cfg.fp8_calibrate || (!converted && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some())) {
         "FP8 activation scales, cache or calibration"
     } else if cfg.kv_dtype != KvDtype::KvBf16 || cfg.kv_calibrate || cfg.kv_scales.is_some() {
         "compressed KV or KV calibration"
@@ -72,7 +82,8 @@ pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(),
     } else {
         return Ok(());
     };
-    Err(format!("{route} only implements BF16 and cannot honor {setting}"))
+    let formats = if converted { "FP8 weights beside a BF16 KV and head" } else { "BF16" };
+    Err(format!("{route} only implements {formats} and cannot honor {setting}"))
 }
 
 #[test]
@@ -102,7 +113,42 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
     }
 }
 
+#[test]
+fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
+    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+        let cfg = || {
+            let mut c = super::EngineConfig::new("model".into(), "kernels".into());
+            c.precision = precision;
+            c.fp8_act = Some("table".into());
+            c.fp8_cache = Some("cache".into());
+            c
+        };
+        require_bf16_or_converted(&cfg(), "direct").unwrap();
+        for change in [
+            (|c: &mut super::EngineConfig| c.fp8_calibrate = true) as fn(&mut super::EngineConfig),
+            |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
+            |c| c.kv_scales = Some("scales".into()),
+            |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
+            // a table without FP8 weights to use it
+            |c| c.precision = WeightPrecision::Bf16,
+        ] {
+            let mut c = cfg();
+            change(&mut c);
+            assert!(require_bf16_or_converted(&c, "direct").is_err());
+        }
+    }
+}
+
 impl WeightPrecision {
+    /// The weight format `spec` was resolved to.
+    pub fn resolved(spec: &super::ModelSpec) -> Self {
+        match (spec.fp8_weights, spec.fp8_moe_experts) {
+            (true, _) => Self::Fp8,
+            (false, true) => Self::HybridMoeFp8,
+            (false, false) => Self::Bf16,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),

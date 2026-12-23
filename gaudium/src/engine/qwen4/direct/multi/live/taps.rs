@@ -119,13 +119,14 @@ impl Projection {
             s.s.verify_program(&dag)?;
             programs.push(dag);
         }
+        let format = s.pairs.first().ok_or("missing observation plan")?.plan.weight_format();
         let planes = (0..LAYERS)
             .map(|l| planes.subspan(l as u64 * CACHE_LINE, 64))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((
             Self { programs },
             Source {
-                model: Observed::routed("Qwen4-35B-A3B", "BF16", LAYERS),
+                model: Observed::routed("Qwen4-35B-A3B", format, LAYERS),
                 allocation,
                 planes,
                 max_rows: 1,

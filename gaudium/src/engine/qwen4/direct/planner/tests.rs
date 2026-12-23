@@ -46,9 +46,78 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
     spec.gdn_k_dim = 64;
     assert!(DecodePlan::build(&spec).is_err());
     spec.gdn_k_dim = 128;
-    spec.fp8_moe_experts = true;
+    spec.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(DecodePlan::build(&spec).is_err());
 }
+
+fn fp8_spec(dense: bool) -> ModelSpec {
+    super::super::decode::resolved_fp8_spec(dense)
+}
+
+/// The FP8 plan places every product but lowers none of them yet: execution
+/// stays refused until FP8 descriptors and casts exist.
+#[test]
+fn fp8_plans_place_their_products_and_refuse_execution() {
+    for (dense, scaled) in [(true, 100), (false, 0)] {
+        let p = DecodePlan::build(&fp8_spec(dense)).unwrap();
+        let fp8 = |kind: &str| p.shapes.iter().filter(|(s, _)| s.operands == kind).map(|(_, n)| n).sum::<usize>();
+        assert_eq!(fp8("fp8_scaled"), scaled);
+        assert_eq!(fp8("fp8"), if dense { 760 } else { 640 });
+        assert!(p.unsupported.values().all(|s| s.operands != "bf16"));
+        assert_eq!(p.unsupported.len(), fp8("fp8_scaled") + fp8("fp8"));
+        assert!(p.tiles.iter().all(|t| !t.node.contains("_mw_")));
+        assert!(p.require_complete().is_err());
+    }
+}
+
+/// FP8 changes only the weight prefix: each FP8 matrix keeps half its BF16
+/// bytes plus one FP32 scale per output channel, and each cast site adds its
+/// scalar pair. Everything else is identical.
+#[test]
+fn fp8_layouts_shrink_only_the_converted_matrices() {
+    const DENSE: [&str; 8] = ["W_qkvz", "W_o", "W_qg", "W_k", "W_v", "W_gate", "W_up", "W_down"];
+    for dense in [true, false] {
+        for ctx in [4096, 262_144, 1_048_576] {
+            let bf16 = RowsPlan::build_ctx_capped(&spec_35b(), 1, ctx, 8).unwrap().layout;
+            let fp8 = RowsPlan::build_ctx_capped(&fp8_spec(dense), 1, ctx, 8).unwrap().layout;
+            assert_eq!(
+                (fp8.kv, fp8.recurrent, fp8.step_io),
+                (bf16.kv, bf16.recurrent, bf16.step_io)
+            );
+            let half: BTreeMap<_, _> = fp8.weights_iter().collect();
+            let mut scales = 0;
+            for (name, bytes) in bf16.weights_iter() {
+                let field = name.split_once('_').filter(|(l, _)| l.starts_with('L')).map(|(_, f)| f);
+                let converted = field.is_some_and(|f| {
+                    ["EW12", "EW3"].contains(&f) || dense && DENSE.contains(&f)
+                });
+                if converted {
+                    assert_eq!(half[name], bytes / 2, "{name}");
+                    // A per-channel table, or the folded scale its consumer applies.
+                    let scale = ["scale", "eff"]
+                        .iter()
+                        .filter_map(|t| half.get(format!("{name}_{t}").as_str()))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    let [scale] = scale[..] else { panic!("{name} needs one scale table") };
+                    let channels = match field {
+                        Some("EW12") => 256 * 1024,
+                        Some("EW3") => 256 * 2048,
+                        _ => scale / 4,
+                    };
+                    assert_eq!(scale, 4 * channels, "{name}");
+                    assert!(scale * 64 <= bytes, "{name}");
+                    scales += 1;
+                } else {
+                    assert_eq!(half.get(name), Some(&bytes), "{name}");
+                }
+            }
+            assert_eq!(scales, if dense { 40 * 2 + 30 + 40 * 4 + 10 * 3 } else { 80 });
+            assert!(fp8.bytes() < bf16.bytes());
+        }
+    }
+}
+
 
 #[test]
 fn full_step_handoffs_and_views_stay_in_sram() {

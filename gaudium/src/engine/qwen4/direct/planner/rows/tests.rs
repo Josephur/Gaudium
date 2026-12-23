@@ -30,7 +30,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         assert!(RowsPlan::build(&spec, rows).is_err());
     }
     let mut fp8 = spec.clone();
-    fp8.fp8_moe_experts = true;
+    fp8.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(RowsPlan::build(&fp8, 2).is_err());
 
     let plans = plans();
@@ -615,6 +615,14 @@ fn a_wide_prompt_plan_refuses_an_unknown_expert_layout_with_an_error() {
     let mut fp8 = spec_35b();
     fp8.fp8_moe_experts = true;
     assert!(graphs::build_q4_direct_prompt_step_graph(&fp8, 4096, 1, 128).is_err());
+    // A load asks for a wide tile exactly where its plan can be built.
+    use super::super::super::wide_prompt::reads_wide;
+    let mut dense = spec_35b();
+    (dense.fp8_weights, dense.fp8_moe_experts) = (true, true);
+    for (spec, wide) in [(spec_35b(), true), (fp8, false), (dense, false)] {
+        assert_eq!(reads_wide(&spec), wide);
+        assert_eq!(RowsPlan::build_wide_prompt_ctx(&spec, 256, 8192).is_ok(), wide);
+    }
     assert!(graphs::build_q4_direct_prompt_step_graph(&spec_35b(), 4096, 1, 64).is_err());
 }
 

@@ -668,7 +668,7 @@ impl Setup {
         widen(spec, max_ctx, &mut plans, &[&[32], &[64]], fits(ARENAS[1]))?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
         let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest) && dir.is_some();
-        if prefill_commit && widest == 64 {
+        if prefill_commit && widest == 64 && super::super::wide_prompt::reads_wide(spec) {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
             widen(spec, max_ctx, &mut plans, &[&[512, 256, 128]], fits(ARENAS[0]))?;
@@ -707,6 +707,7 @@ impl Setup {
         ple: &'a HostPle,
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
+        fp8: &packed::Fp8Source,
         vision: Option<(crate::vision::VisionSpec, Site)>,
         kernels: &Path,
     ) -> Result<Resident<'a, 'b>> {
@@ -779,11 +780,12 @@ impl Setup {
             ),
         };
         session.verify()?;
-        packed::upload(
+        packed::upload_with(
             &self.plans[0],
             &session.pairs[0].bindings,
             store,
             spec,
+            fp8,
             session.s,
             buf.model,
             lease,
@@ -1127,6 +1129,7 @@ impl Resident<'_, '_> {
     pub(in crate::engine::qwen4::direct) fn keep_on_disk(
         &mut self,
         cfg: &crate::prompt_store::Config,
+        weights: &str,
         kernels: &Path,
         target: &Path,
         draft: Option<&Path>,
@@ -1147,8 +1150,7 @@ impl Resident<'_, '_> {
         let mut key = Disk::identity("Qwen4 Direct 1", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
         key.extend([
             ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))),
-            // (another weight format has other bytes)
-            ("weights", format!("BF16, {} bytes", plan.layout.weights)),
+            ("weights", format!("{weights}, {} bytes", plan.layout.weights)),
             ("layout", Disk::layout(&live, &rows)?),
         ]);
         let areas = [&[s.buf.model, s.buf.ids][..], &areas].concat();

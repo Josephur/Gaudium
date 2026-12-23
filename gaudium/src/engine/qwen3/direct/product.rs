@@ -5,7 +5,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
@@ -47,9 +47,7 @@ fn size(x: u32, y: u32, b: u32) -> Result<u64> {
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
 }
-fn fp(b: Span, pitch: u32) -> Fp8Matrix {
-    Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
-}
+use crate::engine::direct_fp8::fp8 as fp;
 
 // The sliding draft cache exceeds the single reduction limit. The
 // split adds one BF16 rounding to proposals only. Target verification
@@ -282,33 +280,7 @@ impl Dense {
                                 bf(c, columns),
                             )?
                         } else if kind == Format::Quant {
-                            if k > 8192
-                                || columns == 248320
-                                || (rows <= 16
-                                    && k >= 4096
-                                    && columns >= 2048
-                                    && columns.is_multiple_of(512))
-                                || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512))
-                            {
-                                Gemm::fp8_143_long_nk(
-                                    rows,
-                                    k,
-                                    columns,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            } else {
-                                Gemm::fp8_143(
-                                    rows,
-                                    k,
-                                    columns,
-                                    BLayout::Nk,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            }
+                            crate::engine::direct_fp8::product(rows, k, columns, a, b, c)?
                         } else if keeps_rows(k, columns) {
                             Gemm::bf16_long_nk(
                                 rows,

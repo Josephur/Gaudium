@@ -2,9 +2,10 @@
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{
     layout::{Feed, Layout},
-    Error, ModelSpec, Result,
+    ModelSpec, Result,
 };
 use crate::engine::{
+    direct_fp8,
     fp8_pack::ExtPacker,
     packer::WeightPacker,
     qwen3::spec::dspine::{self, DSpine},
@@ -56,32 +57,6 @@ fn pack_kn(src: &[u8], k: usize, n: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn channel(data: &[u8]) -> Result<Vec<f32>> {
-    if data.is_empty() || data.len() % 4 != 0 {
-        return Err("invalid scale length".into());
-    }
-    data.chunks_exact(4)
-        .map(|b| {
-            let x = f32::from_le_bytes(b.try_into()?);
-            if !x.is_normal() || x <= 0.0 || x.to_bits() & 0x7fffff != 0 {
-                return Err(format!("non-binary scale: {x}").into());
-            }
-            Ok(x)
-        })
-        .collect()
-}
-fn encode(clones: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
-    let mut out = vec![];
-    for x in clones {
-        let v = x.to_bits();
-        if !x.is_normal() || x <= 0.0 || v & 0x7fffff != 0 {
-            return Err("unrepresentable FP8 scale".into());
-        }
-        out.extend_from_slice(&((v >> 16) as u16).to_le_bytes())
-    }
-    Ok(out)
-}
-
 pub(super) struct Weights<'a> {
     pub live: &'a crate::live_report::LiveReporter,
     pub model: &'a Path,
@@ -138,7 +113,7 @@ impl Uploader<'_> {
         if self.scales.contains(name) {
             self.copies.insert(
                 name.into(),
-                channel(data).map_err(|e| format!("{name}: {e}"))?,
+                direct_fp8::scales(data).map_err(|e| format!("{name}: {e}"))?,
             );
         }
         let converted = if name == "L0_w_in" && self.offset {
@@ -207,23 +182,12 @@ impl Uploader<'_> {
             self.copies
                 .get(k)
                 .map(Vec::as_slice)
-                .ok_or_else(|| Error::from(format!("missing scale: {k}")))
+                .ok_or_else(|| format!("missing scale: {k}"))
         };
         let mut values = vec![];
         for (name, feed) in &self.layout.constants {
             let bytes = match feed {
-                Feed::Cast { scale, lanes } => {
-                    let &[x] = get(scale)? else {
-                        return Err("activation scale rank".into());
-                    };
-                    encode(std::iter::repeat_n(x, *lanes as usize))?
-                }
-                Feed::Channel { input, columns } => {
-                    let &[x] = get(input)? else {
-                        return Err("activation inverse rank".into());
-                    };
-                    encode(get(columns)?.iter().map(|s| s * x))?
-                }
+                Feed::Derived(d) => d.bytes(get)?,
                 Feed::Plain => continue,
             };
             values.push((name, bytes));
@@ -307,11 +271,8 @@ impl Weights<'_> {
         let mut weights = BTreeMap::new();
         for (name, feed) in &l.constants {
             match feed {
-                Feed::Cast { scale, .. } => {
-                    up.scales.insert(scale.clone());
-                }
-                Feed::Channel { input, columns } => {
-                    up.scales.extend([input.clone(), columns.clone()]);
+                Feed::Derived(d) => {
+                    up.scales.extend(d.sources().into_iter().map(str::to_owned));
                 }
                 Feed::Plain => {
                     weights.insert(name.clone(), l.fields[name].bytes);
@@ -391,9 +352,6 @@ mod tests {
         assert_eq!(pack_kn(&flipped, 7, 65).unwrap(), data);
         assert!(pack_kn(&data, 65, 8).is_err());
         assert!(pack_kn(&data, usize::MAX, 2).is_err());
-        assert!(channel(&3f32.to_le_bytes()).is_err());
-        assert!(encode([0.0, f32::NAN].into_iter()).is_err());
-        assert_eq!(encode([2.0].into_iter()).unwrap(), 0x4000u16.to_le_bytes());
     }
 }
 

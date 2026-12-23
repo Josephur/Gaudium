@@ -246,16 +246,16 @@ impl DraftPlan {
 }
 
 // TODO(rusty-bends-overhaul): Only the measured target, the released drafter geometry and the compact widths enter this plan.
+// The drafter reads BF16 taps and the target's BF16 embedding and head, so
+// FP8 target layers leave it unchanged.
 fn admit(spec: &ModelSpec, dc: &DFlash2Cfg, g: Geometry) -> Result<()> {
     spec.validate().map_err(|e| e.to_string())?;
     if spec.family != ModelFamily::Qwen4Moe
         || spec.qwen4.is_none()
-        || spec.fp8_weights
-        || spec.has_fp8_moe()
         || spec.lm_head != LmHeadPrecision::Bf16
         || (spec.hidden, spec.vocab) != (2048, 248320)
     {
-        return Err("Direct DFlash2 drafter requires Qwen4-35B-A3B BF16".into());
+        return Err("Direct DFlash2 drafter requires Qwen4-35B-A3B with a BF16 head".into());
     }
     dc.check_target(spec)?;
     if (

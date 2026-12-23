@@ -251,6 +251,7 @@ fn site(rows: Rows, layers: usize) -> Result<Site> {
                 yb: take(4096 * all)?,
                 w12: take(256 * (4 << 20))?,
                 w3: take(256 * (2 << 20))?,
+                fp8: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -352,6 +353,7 @@ fn one_row_views_satisfy_the_admitted_single_row_contracts() -> Result<()> {
                 (gather.spec.validate)(&args, gather.scalars, &gather.space)?;
             }
             Step::Compact(_) => continue,
+            Step::Words(..) => unreachable!("BF16 layer"),
         }
         seen += 1;
     }
@@ -667,6 +669,53 @@ fn every_eight_row_slice_ends_where_the_next_consumer_begins() -> Result<()> {
         ] {
             assert!(lower_with_mirror(rows, layer, site.storage, start, Some(bad)).is_err());
         }
+    }
+    Ok(())
+}
+
+// The FP8 layer keeps the BF16 step order, binds half-width codes and
+// passes every pinned FP8 validator at each admitted width.
+#[test]
+fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
+    for t in [1, 2, 4, 8] {
+        let rows = Rows::new(t)?;
+        let site = site(rows, 1)?;
+        let mut data = Arena::hbm(0x1001_6010_0000_0000, 1 << 30)?;
+        let all = u64::from(rows.positions());
+        let mut take = |bytes: u64| data.persistent(bytes, CACHE_LINE);
+        let f = Fp8 {
+            xs: take(4 * all)?,
+            scale: take(4 * all)?,
+            s12: take(4 * 1024 * 256)?,
+            s3: take(4 * 2048 * 256)?,
+            words: take(WORDS_BYTES)?,
+        };
+        let base = site.layers[0];
+        let layer = Layer {
+            xg: base.xg.subspan(0, 2048 * all)?,
+            act: base.act.subspan(0, 512 * all)?,
+            w12: base.w12.subspan(0, 256 * (2 << 20))?,
+            w3: base.w3.subspan(0, 256 * (1 << 20))?,
+            fp8: Some(f),
+            ..base
+        };
+        let mirror = (t == 8).then(|| take(rows.route_bytes()).unwrap());
+        let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
+        let tail = &steps[if t == 8 { 2 } else { 1 }..];
+        let [Step::Publish(own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
+            tail
+        else {
+            panic!("FP8 step order at T{t}");
+        };
+        assert_eq!((g.file, sw.file, c.file), (GATHER_FP8, SWIGLU_FP8, COMB_FP8));
+        (sw.spec.validate)(args, &[*word0], &sw.space)?;
+        // The SwiGLU reads exactly the words the private publisher writes.
+        assert_eq!((*word0, args[4].buffer), (0, own[2].buffer));
+        assert_eq!(args[4].size[0], rows.slice().words);
+        assert!(!own[2].buffer.overlaps(site.storage));
+        // A BF16-sized activation no longer fits the FP8 contract.
+        let wide = Layer { act: base.act, ..layer };
+        assert!(lower_with_mirror(rows, &wide, site.storage, 4 * 19, mirror).is_err());
     }
     Ok(())
 }

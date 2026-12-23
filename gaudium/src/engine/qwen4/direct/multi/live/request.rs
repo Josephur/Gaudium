@@ -230,6 +230,9 @@ struct Readout<'a> {
     remote: Option<&'a Remote>,
     local: Option<(crate::engine::qwen4::pick::Picker, &'a GenParams)>,
     position: u64,
+    /// Tokens emitted so far, which index a reference stream.
+    emitted: usize,
+    forks: Vec<crate::engine::qwen3::ForkRecord>,
 }
 
 impl<'a> Readout<'a> {
@@ -237,10 +240,12 @@ impl<'a> Readout<'a> {
         Self {
             remote: remote.filter(|host| host.needs_row()),
             // (penalties, logit_bias and a grammar are applied by the host's pick, at K=0)
-            local: (remote.is_none() && (p.temperature > 0. || p.host_picked())).then(|| {
-                (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)
-            }),
+            local: (remote.is_none()
+                && (p.temperature > 0. || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
+            .then(|| (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)),
             position: prompt.saturating_sub(1) as u64,
+            emitted: 0,
+            forks: Vec::new(),
         }
     }
 
@@ -255,8 +260,17 @@ impl<'a> Readout<'a> {
             host.pick(predicted, scores)?
                 .ok_or_else(|| PickRejected("host rejected Direct row".into()))?
         } else if let Some((picker, params)) = self.local.as_mut() {
-            let id = picker.pick(params, scores, self.position).map_err(PickRejected)?;
+            let id = if params.temperature > 0. || params.host_picked() {
+                picker.pick(params, scores, self.position).map_err(PickRejected)?
+            } else {
+                predicted
+            };
+            // (a reference token replaces the pick, and the row scores the token that is kept)
+            let id = crate::engine::qwen4::record_pick(
+                params, VOCAB as u64, self.emitted, id, Some(scores), &mut self.forks, false,
+            );
             self.position += 1;
+            self.emitted += 1;
             id
         } else {
             predicted
@@ -387,13 +401,14 @@ impl Resident<'_, '_> {
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
             && fusion.is_none() && images.is_empty() && wide.contains(&64)
             && s.pairs[0].plan.max_ctx == KV_CHUNK;
+        let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
                 if host {
-                    "K=0 BF16 Direct-SCAL host readout".into()
+                    format!("K=0 {format} Direct-SCAL host readout")
                 } else {
-                    "K=0 BF16 Direct-SCAL greedy".into()
+                    format!("K=0 {format} Direct-SCAL greedy")
                 }
             } else {
                 let mode = if host { "sampled" } else { "greedy" };
@@ -403,7 +418,7 @@ impl Resident<'_, '_> {
                     k.to_string()
                 };
                 let source = if use_lookup { "dflash2+lookup" } else if flash.is_some() { "dflash2" } else { "dfusion" };
-                format!("{source} K={widths} BF16 Direct-SCAL {mode}")
+                format!("{source} K={widths} {format} Direct-SCAL {mode}")
             },
             ..GenReport::default()
         };
@@ -826,6 +841,7 @@ impl Resident<'_, '_> {
                 pending_proposal = advance(s, &mut lane, &mut lookup)?;
             }
         }
+        report.forks = reader.forks;
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
         if count as u64 != report.launches + report.draft_accepted {
@@ -870,6 +886,15 @@ mod tests {
             assert_eq!(readout.position, input + 1);
         }
         assert!(!Readout::new(None, &GenParams::default(), 13).needs_row());
+        // a reference stream replaces each pick in order, and records where the target disagrees
+        let forced = GenParams { force_tokens: Some(vec![5, 9]), ..Default::default() };
+        let mut readout = Readout::new(None, &forced, 13);
+        assert!(readout.needs_row());
+        let mut row = vec![0u16; VOCAB as usize];
+        assert_eq!(readout.choose(5, &mut row)?, 5);
+        assert_eq!(readout.choose(3, &mut row)?, 9);
+        assert_eq!(readout.choose(4, &mut row)?, 4);
+        assert_eq!(readout.forks.iter().map(|f| (f.pos, f.engine_token)).collect::<Vec<_>>(), [(1, 3)]);
         Ok(())
     }
 

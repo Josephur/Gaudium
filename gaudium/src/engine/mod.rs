@@ -40,6 +40,8 @@ mod direct_sampling;
 mod direct_select;
 pub(crate) mod direct_hbm;
 mod direct_trace;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_fp8;
 pub mod embed;
 pub mod fp8_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

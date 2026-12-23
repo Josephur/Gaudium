@@ -28,6 +28,13 @@ use g2cf_exec::{
     },
 };
 
+/// Whether prompts of `spec` can be read in committed prompt-only tiles. FP8 weights have no such
+/// tile yet: their prompts stay at 64 rows a step.
+// TODO(rusty-bends-overhaul): a load asks for a wide tile only where its plan builder has one.
+pub(super) fn reads_wide(spec: &crate::engine::ModelSpec) -> bool {
+    spec.moe_routed && !spec.fp8_weights && !spec.fp8_moe_experts
+}
+
 /// Whether `rows` is a committed prompt-only width: one of [`WIDE_ROWS`].
 // TODO(rusty-bends-overhaul): every geometry of a wide tile (expert slots, lists, scratch, grids)
 // is computed from its rows, and no width outside WIDE_ROWS binds a kernel.

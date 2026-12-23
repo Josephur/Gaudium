@@ -17,7 +17,8 @@ use super::{
     product::{Dense, Format, Input},
     Result,
 };
-use super::{cast_shape, DRAFT_PREFIX};
+use super::{CastShape, DRAFT_PREFIX};
+use crate::engine::direct_fp8;
 use crate::synapse::{
     ffi::SynDataType as Ty,
     graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
@@ -79,16 +80,7 @@ impl Library {
     }
     fn cast(&mut self, lanes: u32) -> Result<()> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.casts.entry(lanes) {
-            let p = Plan {
-                kernel: Quant::Bf16Quant,
-                lanes,
-                unroll: 1,
-            };
-            let code = p.emit()?;
-            if p.authenticate(Kernel::binary(&code)?)?.needs_h6() {
-                return Err("native cast H6".into());
-            }
-            e.insert((p, code));
+            e.insert(crate::engine::direct_fp8::cast_kernel(lanes)?);
         }
         Ok(())
     }
@@ -416,7 +408,7 @@ impl Lower<'_> {
             || cs.dims != [1]
             || element(self.g, out)? != Element::Fp8_143
             || shape(out)? != (width, t, 1)
-            || cast_shape(t, width)?.lanes != 1024
+            || CastShape::of(t, width)?.lanes != 1024
         {
             return Err(format!("changed swiglu geometry at {}", gate.name).into());
         }
@@ -427,17 +419,17 @@ impl Lower<'_> {
             (span_g, vec![width, t], "gate"),
             (span_u, vec![width, t], "up"),
             (
-                self.v.resolve(&format!("#table.{}", gate.inputs[1].name))?,
+                self.v.resolve(&direct_fp8::table_name(gate.inputs[1].name))?,
                 vec![width],
                 "gs",
             ),
             (
-                self.v.resolve(&format!("#table.{}", up.inputs[1].name))?,
+                self.v.resolve(&direct_fp8::table_name(up.inputs[1].name))?,
                 vec![width],
                 "us",
             ),
             (
-                self.v.resolve(&format!("#cast.{}", cs.name))?,
+                self.v.resolve(&direct_fp8::cast_name(cs.name))?,
                 vec![1024],
                 "cast",
             ),
@@ -747,7 +739,7 @@ impl Lower<'_> {
             {
                 return Err("invalid scale dtype".into());
             }
-            let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
             let rows = 2 * 256 * u64::from(cols);
             if c.bytes() != 2 * rows {
                 return Err(format!("unexpected split projection output {}", y.name).into());
@@ -807,7 +799,7 @@ impl Lower<'_> {
                 return Err("invalid scale dtype".into());
             }
             use Element::Bf16;
-            let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
             let table = if small {
                 table.subspan(0, 2 * u64::from(DRAFT_PREFIX))?
             } else {
@@ -854,20 +846,15 @@ impl Lower<'_> {
         let (k, m, 1) = shape(x)? else {
             return Err("batched cast".into());
         };
-        let d = cast_shape(m, k)?;
+        let d = CastShape::of(m, k)?;
         self.lib.cast(d.lanes)?;
-        let dims = [d.lanes, d.vectors];
+        let dims = d.dims();
         self.calls.push(Call::Cast(
             d.lanes,
-            IndexSpace {
-                base: [0; 5],
-                grid: [1, d.vectors, 1, 1, 1],
-                box_size: [1, d.box_rows, 1, 1, 1],
-                first_tpc: 0,
-            },
+            d.space(),
             [
                 Tensor::dense(self.v.tensor(x)?, &dims)?,
-                Tensor::dense(self.v.resolve(&format!("#cast.{}", sc.name))?, &dims[..1])?,
+                Tensor::dense(self.v.resolve(&direct_fp8::cast_name(sc.name))?, &dims[..1])?,
                 Tensor::dense(self.v.tensor(y)?, &dims)?,
             ],
         ));

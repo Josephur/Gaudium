@@ -882,11 +882,13 @@ $(KDIR)/moe_wave_gather_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/mo
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_GATHER_FP8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -DSLOT_WORDS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_comb_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_COMB_FP8 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \
   $(KDIR)/moe_wave_plan_fp8_gaudi2.o $(KDIR)/moe_wave_gather_fp8_gaudi2.o \
-  $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o $(KDIR)/moe_wave_comb_fp8_gaudi2.o
+  $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o $(KDIR)/moe_wave_comb_fp8_gaudi2.o $(KDIR)/direct_swiglu_fp8_gaudi2.o
 $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
