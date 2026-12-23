@@ -357,7 +357,7 @@ device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
 
 ### Block recurrence
 
-The 128-row and 256-row numbers above were taken with the row form of the
+The prompt numbers above were taken with the row form of the
 DeltaNet recurrence. A load whose 32- and 64-row steps commit their state
 (`GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`) now runs the block form in every prompt
 step of 32 rows and more, and `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` goes back to the
@@ -374,24 +374,46 @@ of four: behind an image the prompt always returns to a multiple of 64 rows
 first. A host test covers lengths, step widths, image positions and resume
 points, and `sim_check direct_gdn_block_replay` the replay of earlier rows.
 
-One card load, 2026-12-23: BF16 weights, head and KV, DFlash2, one lane of
-262,144 positions, greedy, with the shorter wide steps below. The comparison
-is the row form of the same steps, from two other loads.
+One card load of each form, 2026-12-23: BF16 weights, head and KV, DFlash2,
+one lane of 262,144 positions, greedy, prompt steps of 512, 64 and 32 rows. The
+host was busy, with a load of 62 to 90.
 
-| Prompt tokens | Row form (tok/s) | Block form (tok/s) |
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 8,050 | 2,470 / 2,480 / 2,483 | 2,669 / 2,675 / 2,675 | 7.9 % |
+| 29,538 | 2,564 / 2,566 / 2,565 | 2,770 / 2,770 / 2,772 | 8.0 % |
+
+Three keys planted at depths of 1, 50 and 99 % of a log, the same prompts for
+both forms:
+
+| Prompt tokens | Row form | Block form |
 |---:|---:|---:|
-| 8,050 | 2,105 to 2,165 | 2,251 / 2,252 |
-| 29,538 | 2,163 to 2,179 | 2,308 / 2,307 / 2,308 |
+| 8,049, 8,085 and 8,113 | 3 of 3 each | 3 of 3 each |
+| 30,281 and 30,346 | 3 of 3 each | 3 of 3 each |
+| 125,210 | not measured | 3 of 3 |
 
-Eight prompts, four of them with an image, were each read five ways: twice
-cold, at K=0, and twice on from kept rows. Each prompt gave one reply. Two
-follow-up turns had the same log-probabilities resumed and cold. The HBM plan
-is the same as the row form's, 87.49 GiB, and the host process peaked at
-2.6 GiB.
+On a 24,776-token prompt with three planted codes and an unplanned fourth line
+about a "secret code", the block form lists the fourth and leaves out one
+planted code. The row form named all three in an earlier load. K=0 agrees with
+drafting in both.
 
-On a 24,776-token prompt with three planted codes and an unplanned fourth
-line about a "secret code", the block form listed the fourth and left out one
-planted code. The row form named all three. K=0 agrees with drafting in both.
+Perplexity over whole prompts, scored in steps of up to 64 rows. Those give the
+same log-probabilities as 512-row steps (checked on four prompts, below):
+
+| Framing | Positions | Row form | Block form | Ratio |
+|---|---:|---:|---:|---:|
+| Text as a user message | 7,187 | 79.14 | 76.70 | 0.969 |
+| Assistant turn | 7,204 | 5.1526 | 5.1534 | 1.0002 |
+
+**A reply does not depend on what the prefix cache holds.** In another load,
+eight prompts of 704 to 7,874 tokens, four of them with an image, were each
+read seven ways: cold, at K=0, on from kept rows and again after another
+prompt. Each prompt gave one reply, with the same log-probabilities resumed and
+cold. So did two follow-up turns of a text chat and of an image chat. Cold reads
+of four prompts were also the same with steps of up to 512 and up to 64 rows.
+
+The HBM plan is the same for both forms, 87.49 GiB, and the host process peaked
+at 2.9 GB.
 
 #### Acceptance rule for a change of this kind
 
