@@ -3,7 +3,7 @@
 //! Per-output-channel symmetric power-of-two weight quantization,
 //! static activation scale tables, and atomic disk cache persistence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -11,6 +11,9 @@ use std::thread;
 
 /// Gaudi 2 `fp8_143` maximum finite representable magnitude (`S.1110.111` = 240.0).
 pub const FP8_MAX: f32 = 240.0;
+
+/// Headroom of a calibrated activation scale over the largest magnitude seen.
+pub const ACT_MARGIN: f32 = 2.0;
 
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
@@ -240,10 +243,30 @@ pub fn note_unmarked_table(path: &Path, table: &str) {
     }
 }
 
+/// Stands in the place of the scale of a site whose usual values FP8 cannot hold beside its
+/// largest one: the layer's feed-forward block stays in BF16. A reader that does not know the word
+/// skips the line and then misses the site.
+const KEPT: &str = "bf16";
+
+/// The scales of a calibration table. A table that keeps a block in BF16 is an error: only
+/// [`load_act_sites`] says which.
+// TODO(rusty-bends-overhaul): no engine runs a site in FP8 that its table keeps in BF16.
 pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
+    let (scales, kept) = load_act_sites(path)?;
+    match kept.first() {
+        None => Ok(scales),
+        Some(site) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the table keeps the feed-forward blocks of {} sites in BF16 ({site} first), which this engine cannot do", kept.len()),
+        )),
+    }
+}
+
+/// The scales of a calibration table and the sites it keeps in BF16.
+pub fn load_act_sites(path: &Path) -> io::Result<(BTreeMap<String, ActScale>, BTreeSet<String>)> {
     let text = fs::read_to_string(path)?;
     note_unmarked_table(path, &text);
-    let mut map = BTreeMap::new();
+    let (mut map, mut kept) = (BTreeMap::new(), BTreeSet::new());
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(site), Some(k), Some(amax), Some(rms)) =
@@ -251,20 +274,26 @@ pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
         else {
             continue;
         };
-        if let (Ok(k), Ok(amax), Ok(rms)) =
-            (k.parse::<i32>(), amax.parse::<f32>(), rms.parse::<f32>())
-        {
+        let (Ok(amax), Ok(rms)) = (amax.parse::<f32>(), rms.parse::<f32>()) else {
+            continue;
+        };
+        if k == KEPT {
+            kept.insert(site.to_owned());
+            map.insert(site.to_owned(), ActScale { k: ActScale::compute_k(amax, ACT_MARGIN), amax, rms });
+        } else if let Ok(k) = k.parse::<i32>() {
             map.insert(site.to_owned(), ActScale { k, amax, rms });
         }
     }
-    Ok(map)
+    Ok((map, kept))
 }
 
-/// Writes a table; `framing` says how the texts it was measured on were framed.
-pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>, framing: &str) -> io::Result<()> {
+/// Writes a table; `framing` says how the texts it was measured on were framed, `kept` which sites
+/// stay in BF16.
+pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>, kept: &BTreeSet<String>, framing: &str) -> io::Result<()> {
     let mut out = texts_line(framing) + "\n";
     for (site, a) in scales {
-        out.push_str(&format!("{site} {} {} {}\n", a.k, a.amax, a.rms));
+        let k = if kept.contains(site) { KEPT.into() } else { a.k.to_string() };
+        out.push_str(&format!("{site} {k} {} {}\n", a.amax, a.rms));
     }
     write_atomic(path, out.as_bytes())
 }
@@ -345,7 +374,7 @@ mod tests {
     fn a_table_says_how_its_texts_were_framed() {
         let path = std::env::temp_dir().join(format!("gaudium-act-framing-{}.txt", std::process::id()));
         let table = BTreeMap::from([("L0_h".to_string(), ActScale { k: -4, amax: 1312.0, rms: 19.5 })]);
-        store_act_scales(&path, &table, "chat template + token ids").unwrap();
+        store_act_scales(&path, &table, &BTreeSet::new(), "chat template + token ids").unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(texts_of(&text), Some("chat template + token ids"));
         assert_eq!(load_act_scales(&path).unwrap(), table);
@@ -353,6 +382,11 @@ mod tests {
         fs::write(&path, text.lines().skip(1).collect::<Vec<_>>().join("\n")).unwrap();
         assert_eq!(texts_of(&fs::read_to_string(&path).unwrap()), None);
         assert_eq!(load_act_scales(&path).unwrap(), table);
+        // a site kept in BF16 comes back as one, and a reader that cannot keep it refuses the table
+        let kept = BTreeSet::from(["L0_h".to_string()]);
+        store_act_scales(&path, &table, &kept, LIVE_REQUESTS).unwrap();
+        assert_eq!(load_act_sites(&path).unwrap(), (table.clone(), kept));
+        assert!(load_act_scales(&path).unwrap_err().to_string().contains("L0_h"));
         // the K/V table carries the same line among its notes
         let mut kv = crate::core::kv_cache::KvCalibration::default();
         kv.observe(0, &[1.0], &[2.0]);

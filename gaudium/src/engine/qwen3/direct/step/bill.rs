@@ -49,7 +49,7 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
 
 fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool, lib: &mut Library, dir: &Path) -> Result<Bill> {
     if l.kv8() || l.long() && l.half_attention() {
-        return Err("only BF16 weights with BF16 K/V are counted".into());
+        return Err("only paged attention of BF16 K/V and FP32 scores is counted".into());
     }
     let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
     let native = match l.recurrence_bytes() {
@@ -185,14 +185,16 @@ mod tests {
         Ok(())
     }
 
-    /// The 8B's programs at 40,960 positions (part of a group of pages) and at its most, with and
-    /// without its drafter and 512-row tiles, fit the command arena with every optional set.
+    /// The 8B's programs at 40,960 positions (part of a group of pages) and at its most, in BF16 and
+    /// FP8, with and without its drafter and 512-row tiles, fit the command arena with every
+    /// optional set.
     #[test]
     fn the_long_programs_of_the_8b_fit() -> Result<()> {
-        let (s, _) = tests::model_8b();
-        for ctx in [40_960, 131_072] {
+        let forms = tests::forms_8b();
+        for (form, ctx) in [(0, 40_960), (0, 131_072), (1, 131_072), (2, 131_072)] {
             for (seed, tall) in [(false, false), (false, true), (true, true)] {
-                let mut d = tests::model_8b().1;
+                let (form, s, mut d) = forms[form].clone();
+                let fp8 = s.fp8_weights;
                 plan_context(&mut d, ctx)?;
                 let program = program_context(ctx);
                 let mut gs = if seed { seed_graphs(&s, program) } else { graphs_at(&s, &d, program) };
@@ -201,10 +203,10 @@ mod tests {
                 assert_eq!((l.long(), l.tall(), l.context()), (true, tall, ctx));
                 let b = bill(&gs, &l, |_| !seed)?;
                 let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
-                let p = Profile { fp8: false, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
+                let p = Profile { fp8, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
                 let sets = p.for_context(l.paged_groups())?;
                 let last = sets.last().ok_or("no set")?;
-                eprintln!("8B {ctx} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
+                eprintln!("8B {ctx} {form} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
                 assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
                 assert!(last.forms.one && last.forms.eight && last.forms.short);
             }
@@ -217,9 +219,8 @@ mod tests {
     #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
     fn the_8b_lowers_with_the_built_kernels() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS")?;
-        let (s, short) = tests::model_8b();
-        for (ctx, seed) in [(KV_CHUNK, false), (KV_CHUNK, true), (32_768, false), (131_072, false), (131_072, true)] {
-            let mut d = short.clone();
+        let sizes = [(KV_CHUNK, false), (KV_CHUNK, true), (32_768, false), (131_072, false), (131_072, true)];
+        for ((_, s, mut d), (ctx, seed)) in tests::forms_8b().into_iter().flat_map(|f| sizes.map(|s| (f.clone(), s))) {
             plan_context(&mut d, ctx)?;
             let program = program_context(ctx);
             let gs = if seed { seed_graphs(&s, program) } else { graphs_at(&s, &d, program) };
@@ -232,16 +233,38 @@ mod tests {
         Ok(())
     }
 
+    /// A prompt tile keeps the inputs of its products in SRAM, as a load runs it, in each form.
+    #[test]
+    fn the_prompt_tiles_of_the_8b_lower_with_their_sram() -> Result<()> {
+        use crate::engine::qwen3::direct::layout::Local;
+        for (form, s, mut d) in tests::forms_8b() {
+            plan_context(&mut d, 131_072)?;
+            let gs = graphs_at(&s, &d, program_context(131_072));
+            let l = Layout::plan_ctx(&gs, true, 131_072, false)?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let native = Arena::hbm(slab.address() + l.bytes, chunk::storage(l.prompt_rows))?.backing();
+            let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+            let bank = sram.persistent(Local::bytes(s.fp8_weights, l.half_attention()), 128)?;
+            let bank = Local::new(bank, s.fp8_weights, l.half_attention(), &l.geom)?;
+            for (t, g) in gs.iter().filter(|(t, _)| matches!(t, 256 | 512)) {
+                let v = Views { local: Some(bank.rows(*t)?), native: Some(native), ..l.bind(slab, *t, false)? };
+                lower(g, v, &mut Library::unread(), "".as_ref(), false).map_err(|e| format!("{form} T{t}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// The 8B's programs lower with and without its drafter, and fit the command arena.
     #[test]
     fn the_programs_of_the_8b_are_counted() -> Result<()> {
-        let (s, d) = tests::model_8b();
-        for (gs, seed) in [(graphs(&s, &d), false), (seed_graphs(&s, KV_CHUNK), true)] {
+        for ((form, s, d), seed) in tests::forms_8b().into_iter().flat_map(|f| [(f.clone(), false), (f, true)]) {
+            let fp8 = s.fp8_weights;
+            let gs = if seed { seed_graphs(&s, KV_CHUNK) } else { graphs(&s, &d) };
             let l = if seed { Layout::plan_seed_ctx(&gs, true, KV_CHUNK, false)? } else { Layout::plan(&gs, true)? };
             assert_eq!(l.recurrence_bytes(), 0);
             let b = bill(&gs, &l, |_| !seed)?;
-            eprintln!("8B seed={seed}: {b:?}, {} HBM", l.bytes);
-            let p = Profile { fp8: false, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, 200)) };
+            eprintln!("8B {form} seed={seed}: {b:?}, {} HBM", l.bytes);
+            let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, 200)) };
             assert_eq!(p.choices()?.last().ok_or("no set")?.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
         }
         Ok(())

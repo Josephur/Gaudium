@@ -44,6 +44,13 @@ impl Calibration {
         Ok(Some(Self(Arc::new(Mutex::new(ActCalibrator::new())))))
     }
 
+    /// The engine can keep a layer's feed-forward block in BF16 ([`ActCalibrator::kept`]).
+    pub(crate) fn keeping_mlp(self) -> Self {
+        let measured = std::mem::take(&mut *self.lock()).keeping_mlp();
+        *self.lock() = measured;
+        self
+    }
+
     fn lock(&self) -> MutexGuard<'_, ActCalibrator> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }

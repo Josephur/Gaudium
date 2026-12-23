@@ -35,17 +35,17 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use crate::engine::fp8_graph::{
-    site_of_cast_scale, split_layer_name, FP8_MATRIX_SUFFIXES,
+    site_of_cast_scale, split_layer_name, FP8_MATRIX_SUFFIXES, MLP_MATRICES, MLP_SITES,
 };
 use crate::engine::qwen3::Qwen3Config;
 use crate::fp8::{
     bf16_to_f32, cache_map_fp8, cache_store_fp8, e4m3_to_f32, f32_to_bf16_rne, load_act_scales,
-    pow2_ceil, ActScale, FP8_MAX,
+    load_act_sites, pow2_ceil, ActScale, FP8_MAX,
 };
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
@@ -281,7 +281,19 @@ pub(crate) fn layer_act(act: &BTreeMap<String, ActScale>, l: usize) -> Result<[i
 /// Loads a calibration table and checks that it is this model's: exactly the sites
 /// `L<l>_{h, core, h2, m}` of its layers must be present.
 pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, ActScale>, String> {
-    let act = load_act_scales(path).map_err(|e| {
+    match load_act_table_kept(path, spec)? {
+        (act, kept) if kept.is_empty() => Ok(act),
+        (_, kept) => Err(format!(
+            "{} keeps the feed-forward blocks of layers {kept:?} in BF16, which this engine cannot do",
+            path.display()
+        )),
+    }
+}
+
+/// [`load_act_table`] for an engine that can keep the feed-forward block of a layer in BF16: the
+/// table and those layers.
+pub fn load_act_table_kept(path: &Path, spec: &ModelSpec) -> Result<(BTreeMap<String, ActScale>, BTreeSet<usize>), String> {
+    let (act, sites) = load_act_sites(path).map_err(|e| {
         format!(
             "FP8 weights need this model's activation-scale table: cannot read {} ({e}). \
              Create it with `gaudium --fp8-calibrate` (a BF16-graph prefill pass over a few prompts).",
@@ -325,7 +337,15 @@ pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, 
             spec.n_layers
         ));
     }
-    Ok(act)
+    // TODO(rusty-bends-overhaul): a table keeps nothing in BF16 but feed-forward blocks.
+    let mut kept = BTreeSet::new();
+    for site in &sites {
+        match split_layer_name(site) {
+            Some((Some(l), s)) if MLP_SITES.contains(&s) => kept.insert(l),
+            _ => return Err(format!("{} keeps site {site} in BF16; only a feed-forward block can stay in it", path.display())),
+        };
+    }
+    Ok((act, kept))
 }
 
 /// Loads a Qwen4 hybrid-MoE calibration table and verifies that every layer's routed-MoE fallback
@@ -1455,7 +1475,8 @@ impl<'a> ExtPacker<'a> {
             Err(e) => return Some(Err(e)),
         };
         let wide_mlp = m.is_moe() && matches!(suffix, "W_gate" | "W_up" | "W_down");
-        let res = if m.fp8_weights {
+        let kept = MLP_MATRICES.contains(&suffix) && m.bf16_mlp.contains(&layer);
+        let res = if m.fp8_weights && !kept {
             self.fp8_matrix(name, &plan).map(|(w8, sc)| {
                 *self.memo.borrow_mut() = Some((name.to_owned(), sc));
                 w8
@@ -2185,6 +2206,13 @@ mod tests {
         let t = load_act_table(&path, &spec).unwrap();
         assert_eq!(t.len(), 16);
         assert_eq!(t["L3_m"].k, 2);
+        // a feed-forward block kept in BF16 is for engines that ask which; nothing else is kept
+        fs::write(&path, txt.replace("L2_m 2 30", "L2_m bf16 30")).unwrap();
+        assert!(load_act_table(&path, &spec).unwrap_err().contains("{2}"));
+        let (t, kept) = load_act_table_kept(&path, &spec).unwrap();
+        assert_eq!((t.len(), kept), (16, BTreeSet::from([2])));
+        fs::write(&path, txt.replace("L2_core 2 30", "L2_core bf16 30")).unwrap();
+        assert!(load_act_table_kept(&path, &spec).unwrap_err().contains("L2_core"));
         fs::write(&path, format!("{txt}L4_h 1 50 2\n")).unwrap();
         assert!(load_act_table(&path, &spec).is_err());
         fs::write(&path, txt.replace("L2_core 2 30 1.5\n", "")).unwrap();

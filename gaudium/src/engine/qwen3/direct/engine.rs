@@ -274,7 +274,16 @@ pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
 
 // The qualified dense target at the requested weight and K/V precision.
 fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
-    let model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
+    let mut model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
+    // A missing or foreign activation table fails here, before the card is opened.
+    // TODO(rusty-bends-overhaul): every layer of an FP8 load has the scales of its four sites, and
+    // the plan, the programs and the weights keep the same blocks in BF16.
+    if model.fp8_weights {
+        let path = crate::engine::fp8_pack::act_path_of(cfg);
+        model.bf16_mlp = crate::engine::fp8_pack::load_act_table_kept(&path, &model)
+            .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
+            .1;
+    }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
@@ -290,10 +299,10 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 
 /// Refuses a target Direct Qwen3 has no programs or no memory figures for. The sizes measured on
 /// the card take every format, context and lane count of this engine. A model of the other sizes
-/// kernels are built for runs in BF16 on one lane, at any context: its programs are counted from
-/// the checkpoint.
-// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 weights and K/V and one
-// lane only, and one no kernel is built for never.
+/// kernels are built for runs BF16 or FP8 weights over BF16 K/V on one lane, at any context: its
+/// programs are counted from the checkpoint.
+// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 K/V and one lane only,
+// and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let fp8 = cfg
         .precision
@@ -302,7 +311,7 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
     if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() || model.is_embedding {
         return Err(format!("Direct {what} needs a dense Qwen3 or Qwen3.8 text model, not {:?}", model.family));
     }
-    if cfg.step.draft_fp8.is_some_and(|v| v != fp8) {
+    if cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
         return Err(format!("Direct {what} needs the drafter in the precision of the target"));
     }
     if !super::commands::measured(&model) {
@@ -313,7 +322,6 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
             ));
         }
         let missing = [
-            (fp8, "FP8 weights"),
             (kv8(cfg.kv_dtype), "FP8 K/V"),
             (cfg.lanes != 1, "several lanes"),
             (cfg.vision_max_patches > 0, "images"),
@@ -353,11 +361,21 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     target(cfg, "K=0")
 }
 
+/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when its
+/// activation table is there. The programs of the sizes measured on the card have an FP8 drafter.
+fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
+    let table = crate::engine::qwen3::spec::dspine::act_table_path(draft, &cfg.step);
+    super::commands::measured(model) || cfg.step.draft_fp8.unwrap_or_else(|| table.is_file())
+}
+
 pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, DSpineCfg)> {
     let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
     let (draft, widths) = admit(cfg, setup)?;
     let model = target(cfg, "DSpine")?;
-    let fp8 = model.fp8_weights;
+    let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
+    if cfg.verbose && fp8 != model.fp8_weights {
+        eprintln!("[gaudium] Direct DSpine: the drafter runs BF16 weights beside the FP8 model");
+    }
     let mut dc = DSpineCfg::from_json(
         &fs::read_to_string(draft.join("config.json"))
             .map_err(|e| format!("Direct drafter: {e}"))?,
@@ -642,7 +660,10 @@ pub(crate) fn load_with_transport(
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
-    let calib = Calibration::of(cfg, model.fp8_weights)?;
+    let calib = Calibration::of(cfg, model.fp8_weights)?.map(Calibration::keeping_mlp);
+    if cfg.verbose && !model.bf16_mlp.is_empty() {
+        eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of layers {:?} stay in BF16, as the activation table says", model.bf16_mlp);
+    }
     let load = Load {
         remote,
         calib: calib.clone(),

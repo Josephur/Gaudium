@@ -362,7 +362,7 @@ fn resolve_tower(
 }
 
 // No Wave cache state or precision override crosses into a fresh DSpine owner.
-// The worker derives drafter precision from this alias's own target.
+// The worker derives drafter precision from this alias's own target and the drafter's table.
 fn configure_dspine(cfg: &mut Qwen3Config) {
     cfg.prefix_slots = cfg.prefix_slots.min(1);
     cfg.prefix_ram_reservation = Some(0);
