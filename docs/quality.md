@@ -32,6 +32,12 @@ projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_h
 stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
 --mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
 
+Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
+`--config tools/quality/variants.qwen4-direct.json` and a `--gaudium` wrapper that appends
+`--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
+`fp8` variant converts the dense projections and the routed experts, `hybrid-moe-fp8` the experts
+only. K/V, recurrent state, the prediction head and the drafter stay BF16.
+
 ## Long context
 
 `--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's
