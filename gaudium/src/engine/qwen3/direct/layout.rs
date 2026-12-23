@@ -157,6 +157,14 @@ pub(super) fn layer(name: &str) -> Option<usize> {
 pub(super) fn section(name: &str) -> Option<usize> {
     layer(name).map(|l| l / SECTION_LAYERS)
 }
+/// The inputs of a tile of several texts (`Views::packed`): each row's position in its own text, and
+/// the first row and the row past the last one it attends to. Only a load of prompt programs alone
+/// has them.
+pub(super) const PACK_POS: &str = "#pack.pos";
+pub(super) const PACK_BOUNDS: &str = "#pack.bounds";
+/// Rows of the widest such tile, all the keys its attention view holds.
+pub(super) const PACK_ROWS: u32 = super::commands::Attention::Early.width();
+
 impl Declare {
     // TODO(rusty-bends-overhaul): resolving a prompt tensor by name alone
     // must never move a live value into a recycled slot at another width.
@@ -371,7 +379,12 @@ impl Layout {
     }
     /// Whether the load runs 512-row prompt tiles.
     pub(super) fn tall(&self) -> bool {
-        self.prompt_rows > 256
+        // (one page of positions has 512-row tiles of packed texts only)
+        self.prompt_rows > 256 && self.long()
+    }
+    /// Whether the load embeds texts: it has prompt programs alone, and packs short texts.
+    pub(super) fn packs(&self) -> bool {
+        self.fields.contains_key(PACK_POS)
     }
     /// Whether two of those tiles run one layer apart. With BF16 weights they run one at a time:
     /// the products of both tiles would wait for the same HBM (36,448 prompt tokens read at
@@ -562,6 +575,10 @@ impl Layout {
                 }
             }
         }
+        if graphs.iter().all(|(t, _)| *t >= 64) {
+            d.field(PACK_POS, Life::Work, u64::from(PACK_ROWS) * 4)?;
+            d.field(PACK_BOUNDS, Life::Work, u64::from(PACK_ROWS) * 8)?;
+        }
         if kv8 {
             for i in &geom.attention {
                 d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
@@ -697,6 +714,7 @@ impl Layout {
             odd,
             attention: super::commands::Attention::Full,
             pair: false,
+            packed: false,
             shortlist: false,
             native: None,
             local: None,
@@ -712,6 +730,9 @@ pub(super) struct Views<'a> {
     pub attention: super::commands::Attention,
     /// The second of two overlapping tiles needs private cross-layer scratch.
     pub pair: bool,
+    /// The tile holds several whole texts, each at its own positions, or one: every row attends
+    /// to the rows of its own text in the tile and to no kept key.
+    pub packed: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.
     pub shortlist: bool,
     /// Optional shared workspace for the 64-row FP32 recurrence.

@@ -21,8 +21,12 @@ use std::path::Path;
 pub(super) use crate::engine::insight::direct::stock::open;
 
 /// The taps of a one-lane load, for a model of any sizes: the shared plan checks what its
-/// checkpoint describes (layers, channels, attention layers, heads) against the firmware.
+/// checkpoint describes (layers, channels, attention layers, heads) against the firmware. A model
+/// that embeds has no decode step to observe, so it has none.
 pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
+    if model.is_embedding {
+        return Ok(None);
+    }
     DirectPlan::new(tap_model(model, model.kv_dtype), max_ctx, 1, probes)
 }
 

@@ -9,6 +9,7 @@ object attn128_combine_vp_gaudi2.o attn_combine_gaudi2.c
 object attn128_combinex_gaudi2.o attn_combine_gaudi2.c
 object attn128_post_g8q4_gaudi2.o attn_post_f32_gaudi2.c
 object attn128_prep_g8q4_gaudi2.o attn_prep_gaudi2.c
+object attn128_prepp_g8q4_gaudi2.o attn_prep_gaudi2.c
 object attn_cols_exp_gaudi2.o attn_cols_exp_gaudi2.c
 object attn_cols_exp_out_gaudi2.o attn_cols_exp_gaudi2.c
 object attn_cols_finish_gaudi2.o attn_cols_finish_gaudi2.c
@@ -39,6 +40,7 @@ object attn_softmax16i_gaudi2.o attn_softmax16_gaudi2.c
 object attn_softmax16pc_gaudi2.o attn_softmax16_gaudi2.c
 object attn_softmax16poly_gaudi2.o attn_softmax16_gaudi2.c
 object attn_softmax_chunkx_gaudi2.o attn_softmax_chunk_gaudi2.c
+object attn_softmax_pack_gaudi2.o attn_softmax_chunk_gaudi2.c
 object attn_stage_gaudi2.o attn_stage_gaudi2.c
 object attn_stagek8_gaudi2.o attn_stage_gaudi2.c
 object attn_vnat8_gaudi2.o attn_vnat8_gaudi2.c

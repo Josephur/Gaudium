@@ -92,6 +92,13 @@ fn seed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
     build_graphs(s, ctx, None)
 }
 
+/// The programs of a load that embeds texts: prompt tiles that end at the normed last layer. The
+/// 512-row tile is there at every context, since a tile of packed texts reads no kept key.
+fn embed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
+    let s = &emitted(s);
+    [64, 128, 256, 512].map(|t| (t, prompt_tile(s, ctx, None, t.into()))).into()
+}
+
 // TODO(rusty-bends-overhaul): the graphs never depend on the K/V precision: the layout sizes FP8
 // caches and the lowering stores and reads them.
 fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, GraphBuilder)> {
@@ -169,7 +176,7 @@ mod geometry;
 mod runtime;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::qualify as qualify_target;
-use engine::{Event, Load, Prepared, Request};
+use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
     label,

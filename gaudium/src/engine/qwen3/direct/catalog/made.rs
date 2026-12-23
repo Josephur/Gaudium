@@ -33,6 +33,10 @@ const GDN_POST_FP8_K16R2_PIN: [u8; 48] = pin("6d0c25a68f5ada955c3d1ff055a5789f73
 const MOE_ROUTE_PIN: [u8; 48] = pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38");
 const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f");
 
+// a tile of several texts: every row's own position, and the rows it attends to (-DPACKED)
+const ATTN128_PREP_PACK_PIN: [u8; 48] = pin("454fa89b00c4e86185115c6abef588dcfdcc34ee8fdaf1c653b603e11002ac1f5dc867391fda1148e67cb299f2ea4290");
+const ATTN_SOFTMAX_PACK_PIN: [u8; 48] = pin("ad2fe9a979a43d86a616c3510700c095552719a022844d7ae71bf932052dfec123100c0de787023f92e57fc4915e9794");
+
 /// Whether the kernels that fix a size at their build (attention heads of 128 channels, eight of
 /// keys and values with four of queries each, and the drafter's taps) are built for `m`.
 // TODO(rusty-bends-overhaul): a model that passes has a contract for every node of its graphs.
@@ -198,6 +202,20 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             if [k, v] == [t; 2] && c == s && c >= 4096 && rows == 4 * t && n == slots && slots > 0 && slots.is_multiple_of(8) =>
         {
             shape("attn128_prep_g8q4_gaudi2.o", ATTN128_PREP_PIN, ops![B, B, B, F, F, F, F, I, OB, OB, OB], &[t, 0, 1, 4096], line(40))
+        }
+        // the same with the position of every row, whose keys fill the first `t` rows of one page
+        // and zeros the rest of its first `keys`
+        ("gaudium_attn128_prep_pack", [keys], [&[4096, t], &[1024, k], &[1024, v], &[128], &[128], &[128, c], &[128, s], &[p], &[128, rows, 8], &[128, 4096, 8], &[128, 4096, 8]])
+            if [k, v, p] == [t; 3] && c == s && c >= 4096 && rows == 4 * t && t <= *keys && whole(*keys) && *keys <= 4096 =>
+        {
+            shape("attn128_prepp_g8q4_gaudi2.o", ATTN128_PREP_PACK_PIN, ops![B, B, B, F, F, F, F, I, OB, OB, OB], &[t, 0, 1, *keys], line(40))
+        }
+        // the first `keys` rows of one page, of which row `r` reads those from its first bound up to its second
+        ("gaudium_attn_softmax_pack", [t, 1, 0, 0, 1, 0], [&[keys, rows, slots], &[2, b], out, stats])
+            if keys > 0 && keys <= 4096 && keys.is_multiple_of(256) && b == *t && rows.is_multiple_of(*t)
+                && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
+        {
+            shape("attn_softmax_pack_gaudi2.o", ATTN_SOFTMAX_PACK_PIN, ops![F, I, OB, OF], &[*t, 1, keys, 0, 0], grid(rows, slots))
         }
         ("gaudium_attn128_post", [], [&[128, rows, 8], &[4096, t], &[4096, a]]) if a == t && rows == 4 * t => {
             shape("attn128_post_g8q4_gaudi2.o", ATTN128_POST_PIN, ops![F, B, OB], &[t], line(32))

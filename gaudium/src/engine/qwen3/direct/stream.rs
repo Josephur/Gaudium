@@ -11,7 +11,6 @@ use crate::engine::{
     qwen3::spec::dspine::{self, DSpine},
     step_opts::StepOpts,
 };
-use crate::safetensors::SafetensorsStore;
 use crate::synapse::upload::ChunkHeads;
 use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::{
@@ -215,7 +214,7 @@ impl Weights<'_> {
     ) -> Result<()> {
         let begin = Instant::now();
         let spec = &super::emitted(spec);
-        let store = SafetensorsStore::open(self.model)?;
+        let store = crate::engine::qwen3::open_weights(self.model, None, self.verbose)?;
         if self.draft.is_some() == l.seed {
             return Err("Direct layout and drafter checkpoint disagree".into());
         }

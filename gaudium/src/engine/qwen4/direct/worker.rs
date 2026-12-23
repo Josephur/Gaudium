@@ -5,6 +5,7 @@
 //! Wave never sees the child's image overrides. The worker cannot open HTTP.
 mod delivery;
 mod dspine;
+mod embed;
 mod fusion;
 pub(super) use crate::vision::preprocess::checked_direct_image as checked_image;
 mod link;
@@ -16,7 +17,7 @@ use crate::{
     engine::{
         qwen3::prefix_cache::PrefixStats,
         qwen4::{pick::Picker, readout, record_pick},
-        EngineConfig, GenEngine, GenParams, GenReport,
+        EmbedOpts, EmbedReport, EngineConfig, GenEngine, GenParams, GenReport,
     },
     live_report::{LiveReporter, ProfileHandle},
     model_spec::ModelSpec,
@@ -42,7 +43,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERH");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERI");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -383,6 +384,19 @@ impl GenEngine for Worker {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
+    }
+    fn is_embedding(&self) -> bool {
+        self.ds.as_ref().is_some_and(|client| client.embeds)
+    }
+    fn embed_batch(&mut self, inputs: &[Vec<i32>], opts: &EmbedOpts, cancel: Option<&AtomicBool>) -> Result<EmbedReport, String> {
+        if !self.is_embedding() {
+            return Err("model does not support embeddings".into());
+        }
+        crate::engine::embed::check_inputs(inputs, opts, self.spec.vocab, self.spec.hidden, self.max_ctx())?;
+        if inputs.is_empty() {
+            return Ok(EmbedReport::default());
+        }
+        self.embed(inputs, opts, cancel)
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.ds.as_ref().map_or(self.prefix, |client| client.prefix)

@@ -12,7 +12,7 @@ use crate::{
     engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
     engine::rope::{Positions, RopePlan},
     engine::{
-        lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams,
+        lm_head::LmHeadPrecision, EmbedOpts, EmbedReport, EngineConfig, GenEngine, GenParams,
         GenReport,
     },
     live_report::{LiveReporter, ProfileHandle},
@@ -46,6 +46,8 @@ pub(super) enum Proposals {
     /// No drafter: every step is the target's own K=0 step, on a seed's programs without its
     /// verify width.
     Plain,
+    /// The load embeds texts and generates nothing: the prompt programs alone, without a readout.
+    Embed,
 }
 
 impl Proposals {
@@ -65,7 +67,7 @@ impl Proposals {
         match self {
             Self::DSpine { .. } => matches!(rows, 8 | 16),
             Self::Seed { width } => width + 1 == u64::from(rows),
-            Self::Plain => false,
+            Self::Plain | Self::Embed => false,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -73,6 +75,7 @@ impl Proposals {
             Self::Seed { .. } => "DFusion seed",
             Self::DSpine { .. } => "DSpine",
             Self::Plain => "K=0",
+            Self::Embed => "embeddings",
         }
     }
     /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
@@ -114,6 +117,11 @@ impl Proposals {
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 (gs, layout)
             }
+            Self::Embed => {
+                let gs = super::embed_graphs(model, super::program_context(ctx));
+                let layout = super::layout::Layout::plan_seed_ctx(&gs, false, ctx, kv8)?;
+                (gs, layout)
+            }
             Self::Seed { .. } | Self::Plain => {
                 if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
@@ -124,7 +132,7 @@ impl Proposals {
                 (gs, layout)
             }
         };
-        layout.split_k0 = observed && crate::engine::insight::direct::observer::steps_rows(layout.hidden_row());
+        layout.split_k0 = observed && !layout.packs() && crate::engine::insight::direct::observer::steps_rows(layout.hidden_row());
         if !super::commands::measured(model) {
             layout.bill = Some(super::step::bill(&gs, &layout, |t| self.verifies(t))?);
         }
@@ -172,6 +180,12 @@ pub(super) struct Request {
     pub positions: Positions,
 }
 
+/// What the owner of a load is asked.
+pub(super) enum Ask {
+    Generate(Box<Request>),
+    Embed(runtime::Embedding),
+}
+
 struct Engine {
     max_ctx: u64,
     rope: RopePlan,
@@ -184,7 +198,7 @@ struct Engine {
     // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
     ready: Prepared,
-    tx: Option<SyncSender<Request>>,
+    tx: Option<SyncSender<Ask>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
     calib: Option<Calibration>,
@@ -327,8 +341,24 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         .precision
         .dense_fp8(model.fp8_quantized)
         .ok_or_else(|| format!("Direct {what} supports BF16 and FP8 weights"))?;
-    if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() || model.is_embedding {
+    let embeds = embeds(&model, cfg);
+    if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() {
         return Err(format!("Direct {what} needs a dense Qwen3 or Qwen3.8 text model, not {:?}", model.family));
+    }
+    if embeds {
+        let missing = [
+            (fp8, "FP8 weights"),
+            (kv8(cfg.kv_dtype), "FP8 K/V"),
+            (cfg.lanes != 1, "several lanes"),
+            (cfg.vision_max_patches > 0, "images"),
+            (super::commands::measured(&model), "this model"),
+        ];
+        if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
+            return Err(format!("Direct embeddings do not support {what} yet"));
+        }
+        if cfg.spec.is_some() {
+            return Err("an embedding model generates nothing, so it takes no drafter".into());
+        }
     }
     if cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
         return Err(format!("Direct {what} needs the drafter in the precision of the target"));
@@ -354,7 +384,13 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         }
     }
     model.fp8_weights = fp8;
+    model.is_embedding = embeds;
     Ok(model)
+}
+
+/// Whether a load of `model` embeds texts: an embedding checkpoint, or any one it is asked of.
+fn embeds(model: &ModelSpec, cfg: &EngineConfig) -> bool {
+    model.is_embedding || cfg.embed_mode
 }
 
 fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
@@ -363,7 +399,9 @@ fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
         return Ok((Proposals::Seed { width }, vec![width], model));
     }
     if cfg.spec.is_none() {
-        return Ok((Proposals::Plain, vec![], plain_descriptor(cfg)?));
+        let model = plain_descriptor(cfg)?;
+        let source = if model.is_embedding { Proposals::Embed } else { Proposals::Plain };
+        return Ok((source, vec![], model));
     }
     let (draft, widths, model, dc) = descriptor(cfg)?;
     let draft = draft.to_path_buf();
@@ -377,7 +415,14 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
     }
-    target(cfg, "K=0")
+    let mut model = target(cfg, "K=0")?;
+    if let Some(pooling) = cfg.embed_pooling {
+        if !model.is_embedding {
+            return Err("--pooling requires an embedding model (or --embeddings)".into());
+        }
+        model.pooling = pooling;
+    }
+    Ok(model)
 }
 
 /// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when its
@@ -577,6 +622,16 @@ fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
 pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
     if cfg.direct_tall.is_some() {
         return Ok(cfg.clone());
+    }
+    if matches!(proposals(cfg)?.0, Proposals::Embed) {
+        // every text is read once, so none is kept; a long context always has the 512-row tiles
+        return Ok(EngineConfig {
+            prefix_slots: 0,
+            park: None,
+            prompt_store: None,
+            direct_tall: Some(cfg.max_ctx > KV_CHUNK),
+            ..cfg.clone()
+        });
     }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
@@ -846,6 +901,43 @@ impl GenEngine for Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ready.ledger
     }
+    fn is_embedding(&self) -> bool {
+        self.model.is_embedding
+    }
+    fn embed_batch(&mut self, inputs: &[Vec<i32>], opts: &EmbedOpts, cancel: Option<&AtomicBool>) -> Reply<EmbedReport> {
+        if !self.model.is_embedding {
+            return Err("model does not support embeddings".into());
+        }
+        crate::engine::embed::check_inputs(inputs, opts, self.model.vocab, self.model.hidden, self.max_ctx)?;
+        if inputs.is_empty() {
+            return Ok(EmbedReport::default());
+        }
+        let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let stop = Arc::new(AtomicBool::new(stopped()));
+        let (reply, answer) = mpsc::sync_channel(1);
+        let job = runtime::Embedding { texts: inputs.to_vec(), opts: opts.clone(), stop: stop.clone(), reply };
+        if self.tx.as_ref().ok_or("closed Direct owner")?.send(Ask::Embed(job)).is_err() {
+            self.tx.take();
+            return Err("Direct owner unavailable".into());
+        }
+        loop {
+            if stopped() {
+                stop.store(true, Ordering::Relaxed)
+            }
+            match answer.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(answer)) => return answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(Err(e)) => {
+                    self.tx.take();
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.tx.take();
+                    return Err("Direct owner exited while embedding".into());
+                }
+            }
+        }
+    }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.prefix
     }
@@ -893,6 +985,9 @@ impl GenEngine for Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
+        if self.model.is_embedding {
+            return Err("embedding model does not support text generation; use /v1/embeddings or --embed".into());
+        }
         self.last = None;
         let images = std::mem::take(&mut self.pending);
         if prompt.is_empty()
@@ -934,7 +1029,7 @@ impl GenEngine for Engine {
             .tx
             .as_ref()
             .ok_or("closed Direct owner")?
-            .send(request)
+            .send(Ask::Generate(Box::new(request)))
             .is_err()
         {
             self.tx.take();

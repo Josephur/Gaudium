@@ -260,7 +260,7 @@ pub fn build_embed_pack_layer_graph(
     gb
 }
 
-fn bf16_to_f64(bits: u16) -> f64 {
+pub(crate) fn bf16_to_f64(bits: u16) -> f64 {
     f32::from_bits((bits as u32) << 16) as f64
 }
 
@@ -445,7 +445,33 @@ fn mean_pool_bf16_rows(
     finalize_embedding_row(&mean_f64, dims, normalize)
 }
 
-fn fill_packed_metadata(
+/// Refuses inputs or options no embedding request can have on a model of `hidden` channels.
+// TODO(rusty-bends-overhaul): an admitted input has 1 to `max_ctx` ids, all in the vocabulary.
+pub(crate) fn check_inputs(inputs: &[Vec<i32>], opts: &EmbedOpts, vocab: u64, hidden: u64, max_ctx: u64) -> Result<(), String> {
+    for (i, seq) in inputs.iter().enumerate() {
+        if seq.is_empty() {
+            return Err(format!("embedding input[{i}] must contain at least 1 token"));
+        }
+        if seq.len() as u64 > max_ctx {
+            return Err(format!(
+                "request ({} tokens) exceeds the available context size ({max_ctx} tokens), try increasing it",
+                seq.len()
+            ));
+        }
+        if let Some(id) = seq.iter().find(|&&id| id < 0 || id as u64 >= vocab) {
+            return Err(format!("token id {id} out of vocabulary range [0, {vocab})"));
+        }
+    }
+    match opts.dimensions {
+        Some(d) if d == 0 || d as u64 > hidden => Err(format!("dimensions={d} out of supported range 1..={hidden}")),
+        _ => Ok(()),
+    }
+}
+
+/// What a request that was stopped before its last launch answers.
+pub(crate) const CANCELLED: &str = "embedding request cancelled";
+
+pub(crate) fn fill_packed_metadata(
     seqs: &[&[i32]],
     b: usize,
     ids_out: &mut [u8],
@@ -1040,7 +1066,7 @@ impl Qwen3EmbedEngine {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Vec<f32>>, String> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err("embedding request cancelled".into());
+            return Err(CANCELLED.into());
         }
         let total_tokens: usize = seqs.iter().map(|s| s.len()).sum();
         let b = pick_bucket(&self.buckets, total_tokens)? as usize;
@@ -1095,7 +1121,7 @@ impl Qwen3EmbedEngine {
         for l in 0..self.spec.n_layers {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync_compute("drain before cancel")?;
-                return Err("embedding request cancelled".into());
+                return Err(CANCELLED.into());
             }
             let (xin, xout) = if l % 2 == 0 {
                 (self.x_a, self.x_b)
@@ -1202,7 +1228,7 @@ impl Qwen3EmbedEngine {
 
         for (tile_idx, chunk) in toks.chunks(t_tile).enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err("embedding request cancelled".into());
+                return Err(CANCELLED.into());
             }
             tiles += 1;
             let pos = tile_idx * t_tile;
@@ -1255,7 +1281,7 @@ impl Qwen3EmbedEngine {
             for l in 0..self.spec.n_layers {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     self.sync_compute("drain before cancel")?;
-                    return Err("embedding request cancelled".into());
+                    return Err(CANCELLED.into());
                 }
                 let (xin, xout) = if l % 2 == 0 {
                     (self.x_a, self.x_b)
@@ -1408,32 +1434,7 @@ impl Qwen3EmbedEngine {
             return Ok(EmbedReport::default());
         }
         let t0 = Instant::now();
-        let vocab = self.spec.vocab as i32;
-        for (i, seq) in inputs.iter().enumerate() {
-            if seq.is_empty() {
-                return Err(format!("embedding input[{i}] must contain at least 1 token"));
-            }
-            if seq.len() as u64 > self.max_ctx {
-                return Err(format!(
-                    "request ({} tokens) exceeds the available context size ({} tokens), try increasing it",
-                    seq.len(),
-                    self.max_ctx
-                ));
-            }
-            for &id in seq {
-                if id < 0 || id >= vocab {
-                    return Err(format!("token id {id} out of vocabulary range [0, {vocab})"));
-                }
-            }
-        }
-        if let Some(d) = opts.dimensions {
-            if d == 0 || d > self.spec.hidden as usize {
-                return Err(format!(
-                    "dimensions={d} out of supported range 1..={}",
-                    self.spec.hidden
-                ));
-            }
-        }
+        check_inputs(inputs, opts, self.spec.vocab, self.spec.hidden, self.max_ctx)?;
 
         let pooling = opts.pooling.unwrap_or(self.default_pooling);
         let lengths: Vec<usize> = inputs.iter().map(Vec::len).collect();
