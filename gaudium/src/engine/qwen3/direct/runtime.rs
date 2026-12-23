@@ -162,6 +162,15 @@ struct PairStage {
     middle: Option<Compiled>,
 }
 
+/// One section of a prepared program.
+#[derive(Clone)]
+enum Part {
+    Run(Rc<Compiled>),
+    /// The attention of one layer, which only the paged programs compute (every position of a
+    /// load with FP8 K/V): it has no one-page program.
+    Pages(usize),
+}
+
 struct DraftHeads {
     full: Compiled,
     shortlist: Compiled,
@@ -176,8 +185,8 @@ pub(super) struct Runner<'a> {
     // Only paired stages with attention need alternative views.
     paired: BTreeMap<Pair, Vec<PairStage>>,
     fp8: bool,
-    batched: BTreeMap<u32, Vec<Rc<Compiled>>>,
-    code: BTreeMap<(u32, bool, Attention), Vec<Rc<Compiled>>>,
+    batched: BTreeMap<u32, Vec<Part>>,
+    code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
     pages: Option<step::pages::Bank<Compiled>>,
     // Two 512-row prompt tiles, one layer apart (step/tall.rs).
     tall: Option<Vec<step::tall::Step>>,
@@ -581,8 +590,10 @@ impl Runner<'_> {
         if end > self.layout.context() {
             return Err("Direct attention past context".into());
         }
-        // A 512-row tile always attends on pages, also inside the first chunk.
-        let paged = (end > super::KV_CHUNK || w == 512)
+        // A 512-row tile always attends on pages, also inside the first chunk, and so does
+        // every width over FP8 K/V.
+        let whole = end > super::KV_CHUNK || w == 512 || self.layout.kv8();
+        let paged = whole
             && matches!(which, RunPart::Target | RunPart::Prompt { .. });
         // TODO(rusty-bends-overhaul): a 512-row tile is an aligned prompt
         // tile, past the first KV chunk unless early tiles are enabled.
@@ -594,7 +605,7 @@ impl Runner<'_> {
         {
             return Err(format!("invalid 512-row prompt tile at {pos}").into());
         }
-        let view = if end > super::KV_CHUNK || w == 512 {
+        let view = if whole {
             Attention::Full
         } else {
             Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?
@@ -674,13 +685,20 @@ impl Runner<'_> {
                 }
                 Ok(())
             };
-            if let Some(layer) = buf.page.filter(|_| paged) {
+            // TODO(rusty-bends-overhaul): an attention section without a one-page program only
+            // ever runs on pages.
+            let layer = match buf {
+                Part::Run(cmd) => cmd.page.filter(|_| paged),
+                Part::Pages(layer) => Some(*layer),
+            };
+            if let Some(layer) = layer {
                 self.pages
                     .as_ref()
+                    .filter(|_| paged)
                     .ok_or("missing attention pages")?
                     .visit(layer, pos, w, false, false, submit)?;
-            } else {
-                submit(buf)?;
+            } else if let Part::Run(cmd) = buf {
+                submit(cmd)?;
             }
             if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
@@ -714,7 +732,7 @@ impl Runner<'_> {
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         self.put("pf_rows", &[0, rows as u32])?;
-        let batched = batch_prompt(pos, odd, w, rows);
+        let batched = !self.layout.kv8() && batch_prompt(pos, odd, w, rows);
         self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
     }
@@ -873,6 +891,7 @@ impl Runner<'_> {
         }
         for parts in self.code.values().chain(self.batched.values()) {
             for p in parts {
+                let Part::Run(p) = p else { continue };
                 self.lease.verify()?;
                 self.s.verify_program(&p.program)?;
             }
@@ -979,7 +998,7 @@ fn command_profile(
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
         _ => 0,
     };
-    Ok(commands::Profile { fp8: model.fp8_weights, prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1182,12 +1201,16 @@ pub(super) fn run(
         } else {
             stagger::STAGES
         };
+        // Over FP8 K/V every position runs the paged attention: the one-page programs of the
+        // first 4,096 positions, their paired and batched prompt tiles and their short views read
+        // a BF16 cache, and are not prepared.
+        let kv8 = layout.kv8();
         for (w, g) in gs {
             // The other verify width only shapes a seed's layout.
             if matches!(w, 8 | 16) && seed_rows.is_some_and(|rows| rows != w) {
                 continue;
             }
-            if w == ROWS as u32 {
+            if w == ROWS as u32 && !kv8 {
                 let partial = Pair::for_rows(ROWS + 1, load.model.fp8_weights);
                 for kind in [partial, Pair::Both] {
                     let mut v = layout.bind(slab.span(), w, false)?;
@@ -1278,7 +1301,9 @@ pub(super) fn run(
                 ] {
                     // Lower both original views to preserve kernel packing, the
                     // mandatory fresh native prompts and both draft heads.
-                    if w==512 && view!=Attention::Full {continue;}
+                    if (w == 512 || kv8) && view != Attention::Full {
+                        continue;
+                    }
                     let keep = coverage.includes(w, view);
                     let original = matches!(view, Attention::Full | Attention::Early);
                     if !keep && !original {
@@ -1305,8 +1330,9 @@ pub(super) fn run(
                         if !full.is_readout() {
                             return Err("missing full projection".into());
                         }
-                        // The block is called with zero input offset, hence uses the short graph.
-                        if view == Attention::Early {
+                        // The block is called with zero input offset, hence uses the short graph
+                        // where there is one.
+                        if view == if kv8 { Attention::Full } else { Attention::Early } {
                             views.shortlist = true;
                             let mut alt =
                                 step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
@@ -1392,8 +1418,12 @@ pub(super) fn run(
             let mut list = vec![];
             for p in parts {
                 lease.before_program()?;
+                if let Some(layer) = p.page().filter(|_| kv8) {
+                    list.push(Part::Pages(layer));
+                    continue;
+                }
                 if let Some((_, program)) = bank.iter().find(|(earlier, _)| p.identical(earlier)) {
-                    list.push(Rc::clone(program));
+                    list.push(Part::Run(Rc::clone(program)));
                     continue;
                 }
                 let prepared = p.build(&mut s, &kernels).map_err(|e| {
@@ -1411,7 +1441,7 @@ pub(super) fn run(
                 }
                 let prepared = Rc::new(prepared);
                 bank.push((p, Rc::clone(&prepared)));
-                list.push(prepared);
+                list.push(Part::Run(prepared));
             }
             if cfg.verbose {
                 eprintln!("[gaudium] Direct program T{w}, odd={odd}, attention={view:?}, batched={native}, pages={}", before-s.free_command_pages());
@@ -1476,7 +1506,8 @@ pub(super) fn run(
             }
             paired.insert(kind, stages);
         }
-        if paired.len() != 2 || batched.len() != 2 {
+        let expected = if kv8 { 0 } else { 2 };
+        if paired.len() != expected || batched.len() != expected {
             return Err("missing prompt program".into());
         }
         let tall = match tall_stages {
@@ -1590,6 +1621,7 @@ pub(super) fn run(
             act: &act,
             quant: quant.as_deref(),
             cache: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),
+            rope: (&load.rope, cfg.max_ctx),
             verbose: cfg.verbose,
         }
         .upload(runner.s, slab, &layout, &load.model, &lease)?;
@@ -1780,10 +1812,11 @@ impl Runner<'_> {
             _ if !draft_skip() => 0,
             ring => prompt.saturating_sub(ring as usize),
         };
-        let label = if load.model.fp8_weights {
-            "FP8"
-        } else {
-            "BF16"
+        let label = match (load.model.fp8_weights, self.layout.kv8()) {
+            (true, false) => "FP8",
+            (false, false) => "BF16",
+            (true, true) => "FP8 (FP8 K/V)",
+            (false, true) => "BF16 (FP8 K/V)",
         };
         let method = if plain {
             format!("K=0 Direct {label}")
@@ -1988,7 +2021,7 @@ impl Runner<'_> {
             // Short or unaligned rows of the first KV page, and every row of
             // it without early tiles, use the original paired schedule. A
             // 512-row tile never pairs.
-            let pair = if prefill && !cached && w != 512 {
+            let pair = if prefill && !cached && w != 512 && !self.layout.kv8() {
                 pair_len(pos, prompt.min(MAX as usize), odd, self.images.is_some())
             } else {
                 None

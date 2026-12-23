@@ -859,7 +859,8 @@ fn print_usage() {
          \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
          \x20                       hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its\n\
          \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
-         \x20                       or falls back to analytical Cauchy-Schwarz bounds\n\
+         \x20                       or falls back to analytical Cauchy-Schwarz bounds. A Direct\n\
+         \x20                       Qwen3.8 owner takes fp8 from 8192 positions, and no table\n\
          \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
          \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
          \x20                       if present, else analytical)\n\
@@ -1879,7 +1880,9 @@ fn print_usage() {
          \x20                       bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
          \x20                       packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense\n\
          \x20                       Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the\n\
-         \x20                       reference of its speculation; prefill runs 256-row tiles\n\
+         \x20                       reference of its speculation; prefill runs 256-row tiles.\n\
+         \x20                       A Direct Qwen3.8 owner takes fp8 from 8192 positions, without\n\
+         \x20                       a table, and keeps its 512-row prompt tiles\n\
          \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
          \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\

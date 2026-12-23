@@ -24,6 +24,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             fp8,
             prefix: true,
             images: true,
+            kv8: false,
             encoder: None,
             park: 0,
         }
@@ -56,6 +57,28 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     Ok(())
 }
 
+// FP8 K/V halves the target's caches, keeps no second copy of the values and one scale table per
+// attention layer, and is a format of the long layouts.
+#[test]
+fn fp8_kv_halves_the_caches_of_a_long_layout() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, 131_072)?;
+        let gs = graphs_at(&s, &d, program_context(131_072));
+        let of = |kv8| layout::Layout::plan_ctx(&gs, true, 131_072, kv8);
+        let (bf, k8) = (of(false)?, of(true)?);
+        assert_eq!((bf.pinned_kv, k8.pinned_kv), (131_072 * 2048 * 32, 131_072 * 1024 * 32));
+        assert_eq!(step::pages::values8_bytes(&k8), 0);
+        let tables = |l: &layout::Layout| l.constants.keys().filter(|n| n.ends_with("_kv8")).count();
+        assert_eq!((tables(&bf), tables(&k8)), (0, 16));
+        assert!(k8.bytes < bf.bytes - bf.pinned_kv / 2 + (1 << 20));
+    }
+    let (s, d) = model(true);
+    let e = layout::Layout::plan_ctx(&graphs(&s, &d), true, KV_CHUNK, true).err().unwrap().to_string();
+    assert!(e.contains("from 8192 positions"), "{e}");
+    Ok(())
+}
+
 #[test]
 fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {
@@ -65,6 +88,7 @@ fn slab_owns_all_views_in_both_precisions() {
             fp8,
             prefix: true,
             images: true,
+            kv8: false,
             encoder: None,
             park: 0,
         }
@@ -615,7 +639,7 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
         // the drafter, the programs and their layout are those of the program context
         assert_eq!(d.ring, if ctx == KV_CHUNK { 0 } else { RING }, "{ctx}");
         let gs = graphs(&s, &d);
-        let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
+        let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
         assert_eq!((l.context(), l.program(), l.long()), (ctx, program_context(ctx), ctx > KV_CHUNK));
         if ctx > KV_CHUNK {
             let rows = ctx.next_multiple_of(4 * KV_CHUNK);
@@ -637,10 +661,10 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
         assert!(request_widths(ctx, &[15, 7], edge, &p).is_err(), "{ctx}");
         // a layout serves no context it was not built for
         let other = if ctx == KV_CHUNK { 8_192 } else { KV_CHUNK };
-        assert!(layout::Layout::plan_ctx(&gs, true, other).is_err(), "{ctx}");
-        assert!(layout::Layout::plan_ctx(&gs, true, ctx + 1).is_err(), "{ctx}");
+        assert!(layout::Layout::plan_ctx(&gs, true, other, false).is_err(), "{ctx}");
+        assert!(layout::Layout::plan_ctx(&gs, true, ctx + 1, false).is_err(), "{ctx}");
     }
-    assert!(layout::Layout::plan_ctx(&graphs(&s, &long), true, LONG + KV_CHUNK).is_err());
+    assert!(layout::Layout::plan_ctx(&graphs(&s, &long), true, LONG + KV_CHUNK, false).is_err());
     Ok(())
 }
 
@@ -659,7 +683,7 @@ fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
             plan_context(&mut d, ctx)?;
             assert_eq!(d.ring, RING, "{ctx}");
             let gs = graphs_at(&s, &d, ctx);
-            let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
+            let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
             assert_eq!((l.context(), l.program(), l.long()), (ctx, ctx, true));
             let rows = ctx.next_multiple_of(4 * KV_CHUNK);
             assert_eq!((l.kv_rows(), l.pinned_kv), (rows, 32 * rows * 2048), "{ctx}");
@@ -672,7 +696,7 @@ fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
                 assert_eq!(l.fields[t].bytes, (ctx + 256) * 128 * 4, "{ctx} {t}");
             }
             // a layout serves no context past its programs
-            assert!(layout::Layout::plan_ctx(&gs, true, ctx + KV_CHUNK).is_err());
+            assert!(layout::Layout::plan_ctx(&gs, true, ctx + KV_CHUNK, false).is_err());
         }
     }
     Ok(())
@@ -722,15 +746,18 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     let dir: &std::path::Path = dir.as_ref();
     let mut short = vec![];
-    for (fp8, long, images) in (0..8).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0)) {
+    for (fp8, long, images, kv8) in (0..16).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0)) {
+        if kv8 && !long {
+            continue;
+        }
         let (s, mut d) = model(fp8);
         if long {
             plan_context(&mut d, LONG)?;
         }
         let gs = graphs(&s, &d);
-        let l = layout::Layout::plan(&gs, true)?;
+        let l = layout::Layout::plan_ctx(&gs, true, context(&d), kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -750,7 +777,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let mut lib = step::Library::new();
         for (w, g) in &gs {
             let w = *w;
-            if w == 256 {
+            if w == 256 && !kv8 {
                 for (first, second) in [(fp8, false), (true, true)] {
                     let mut v = l.bind(slab, w, false)?;
                     v.native = first.then_some(scratch);
@@ -783,7 +810,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             for odd in [false, true] {
                 for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
                     let original = matches!(view, Attention::Full | Attention::Early);
-                    if (w == 512 && view != Attention::Full) || !(original || coverage.includes(w, view)) {
+                    if ((w == 512 || kv8) && view != Attention::Full) || !(original || coverage.includes(w, view)) {
                         continue;
                     }
                     let mut v = l.bind(slab, w, odd)?;
@@ -797,7 +824,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                     } else {
                         lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
                     }
-                    if matches!(w, 8 | 16) && view == Attention::Early {
+                    if matches!(w, 8 | 16) && (kv8 || view == Attention::Early) {
                         v.shortlist = true;
                         step::lower(g, v, &mut lib, dir, images)?;
                     }
@@ -813,12 +840,12 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
-        eprintln!("fp8={fp8} long={long} images={images}: {} of {billed} windows", windows.len());
+        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images}: {} of {billed} windows", windows.len());
         for w in &windows {
             eprintln!("  {}", w.join(" "));
         }
         if windows.len() > billed {
-            short.push(format!("fp8={fp8} long={long} images={images}: {billed} billed for {windows:#?}"));
+            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images}: {billed} billed for {windows:#?}"));
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));
@@ -835,10 +862,10 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     let dir: &std::path::Path = dir.as_ref();
     for ctx in [36_864, 131_072, LONG, LONG + 16 * KV_CHUNK, 999_424] {
-        for fp8 in [true, false] {
+        for (fp8, kv8) in [(true, false), (false, false), (true, true), (false, true)] {
             let (s, mut d) = model(fp8);
             plan_context(&mut d, ctx)?;
-            let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx)?;
+            let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx, kv8)?;
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let mut lib = step::Library::new();
             let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
@@ -850,7 +877,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let (prob, values8) = if fp8 { (Some(sram), values8) } else { (None, None) };
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, prefix: false, images: false, encoder: None, park: 0 }
+            let few = commands::Profile { fp8, kv8, prefix: false, images: false, encoder: None, park: 0 }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
@@ -999,7 +1026,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                     // and fold per layer.
                     let scaling = usize::from(!step::pages::fused_query());
                     let cursors = usize::from(step::pages::device_cursors());
-                    let diagonal = usize::from(step::pages::diagonal_pages() && values8.is_some());
+                    let diagonal = usize::from(step::pages::diagonal_pages(false) && values8.is_some());
                     let added = 16 * (1 + scaling + cursors + usize::from(values8.is_some()) + diagonal);
                     assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), calls + added);
                     tiles.push(parts);
@@ -1262,6 +1289,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         fp8,
                         prefix: cache,
                         images,
+                        kv8: false,
                         encoder: None,
                         park: 0,
                     };
@@ -1317,6 +1345,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         fp8,
         prefix,
         images: true,
+        kv8: false,
         encoder: None,
         park: 0,
     }

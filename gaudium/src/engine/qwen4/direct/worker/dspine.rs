@@ -14,6 +14,7 @@ use crate::{
         },
     },
     synapse::ffi::SynDataType,
+    verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{collections::VecDeque, path::PathBuf};
@@ -67,6 +68,8 @@ pub(super) struct Client {
     pub(super) kind: Kind,
     pub(super) max_ctx: u64,
     fp8: bool,
+    /// FP8 K/V caches (`--kv-cache fp8`).
+    kv8: bool,
     widths: Vec<u64>,
     draft: PathBuf,
     // A DFusion seed verifier: no drafter checkpoint and one fixed width.
@@ -141,6 +144,7 @@ pub(crate) fn start_dspine(
         kind: Kind::DSpine,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
+        kv8: matches!(model.kv_dtype, KvDtype::KvFp8),
         widths,
         draft,
         seed,
@@ -179,6 +183,7 @@ impl Client {
             kind: Kind::DFlash2,
             max_ctx: cfg.max_ctx,
             fp8: false,
+            kv8: false,
             widths,
             draft: draft.unwrap_or_default(),
             seed,
@@ -199,6 +204,7 @@ impl Client {
         w.path(&self.draft)?;
         w.send(self.max_ctx)?;
         direct_owner::send_weight_files(w, cfg, self.fp8)?;
+        w.tag(self.kv8 as u8)?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         fusion::send_vision(w, cfg)?;
@@ -258,6 +264,8 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         return Err(bad("invalid Direct context"));
     }
     direct_owner::recv_weight_files(w, cfg)?;
+    // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
+    cfg.kv_dtype = if w.flag()? { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
     cfg.prefix_slots = u64::from(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
@@ -1410,6 +1418,7 @@ mod tests {
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: true,
+            kv8: false,
             widths: vec![15, 7],
             draft: PathBuf::new(),
             seed: false,
@@ -1522,6 +1531,7 @@ mod tests {
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: false,
+            kv8: false,
             widths: vec![7],
             draft: PathBuf::new(),
             seed: true,
@@ -1589,6 +1599,11 @@ mod tests {
         let mut wrong = seed_client();
         wrong.draft = "draft".into();
         assert!(round(&wrong).is_err());
+        // the K/V format of the parent's plan reaches the worker
+        for (kv8, name) in [(true, "fp8"), (false, "bf16")] {
+            dspine.kv8 = kv8;
+            assert_eq!(crate::core::kv_cache::kv_dtype_name(round(&dspine).unwrap().kv_dtype), name);
+        }
         // the parent's parking plan reaches the worker, and nothing else is parked there
         let child = round(&dspine).unwrap();
         assert_eq!((child.park_told, child.park), (Some((0, 0)), None));
