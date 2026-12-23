@@ -51,7 +51,7 @@ pub(super) trait LiveState {
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]>;
 }
 
-/// Live state copied span by span in one pipelined program each way.
+/// Live state copied span by span in pipelined programs, [`PIPELINED_COPIES`] spans to a program.
 pub(super) struct Linear<'a>(pub &'a [Span]);
 
 impl LiveState for Linear<'_> {
@@ -61,7 +61,7 @@ impl LiveState for Linear<'_> {
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
         let parts = pieces(self.0, place, 1)?;
-        Ok([vec![copy(session, &parts[0], true)?], vec![copy(session, &parts[0], false)?]])
+        Ok([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?])
     }
 }
 
@@ -680,22 +680,34 @@ fn pieces(live: &[Span], pool: Span, count: u64) -> Result<Vec<Vec<[Span; 2]>>> 
         .collect()
 }
 
-fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<PreparedDag> {
-    let nodes = pieces
-        .iter()
-        .map(|&[live, kept]| {
-            let (from, to) = if save { (live, kept) } else { (kept, live) };
-            // A copy of bytes: the state may mix formats.
-            let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
-            Ok(Node { op: Operation::Edma(op), after: vec![] })
+/// Copies one pipelined eDMA program takes: one sync counter each, and the pipeline has two.
+const PIPELINED_COPIES: usize = 2;
+
+/// The copies of `pieces` (live to kept: `save`) as the nodes of each pipelined program, in order.
+// TODO(rusty-bends-overhaul): every piece is in exactly one program, in order, and no program
+// holds more copies than the eDMA pipeline has counters.
+fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
+    let node = |&[live, kept]: &[Span; 2]| {
+        let (from, to) = if save { (live, kept) } else { (kept, live) };
+        // A copy of bytes: the state may mix formats.
+        let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
+        Ok(Node { op: Operation::Edma(op), after: vec![] })
+    };
+    pieces.chunks(PIPELINED_COPIES).map(|c| c.iter().map(node).collect()).collect()
+}
+
+fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
+    copy_nodes(pieces, save)?
+        .into_iter()
+        .map(|nodes| {
+            let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
+            if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
+                return Err("invalid Direct prefix transfer".into());
+            }
+            session.verify_program(&program)?;
+            Ok(program)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
-    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        return Err("invalid Direct prefix transfer".into());
-    }
-    session.verify_program(&program)?;
-    Ok(program)
+        .collect()
 }
 
 /// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
@@ -1065,6 +1077,35 @@ mod tests {
         assert!(pieces(&live, pool, 2).is_err());
         assert!(pieces(&[], pool, 3).is_err());
         assert!(pieces(&[live[0], pool.subspan(0, b).unwrap()], pool, 3).is_err());
+    }
+
+    // The block verifiers' live state is five spans (the target's, the token lines and three of the
+    // drafter's), a single lane's one or two: the runtime's packet builder takes the programs of
+    // each, and refuses one program of more copies than PIPELINED_COPIES.
+    #[test]
+    fn a_live_state_of_any_number_of_spans_lowers_to_pipelined_programs() {
+        use g2cf_exec::packets::{dag::Dag, SyncPool};
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
+        let commands = arena.persistent(4 << 20, 1 << 20).unwrap();
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        // the sizes of Qwen4-35B-A3B with DFlash2 at 131,072 positions
+        let sizes = [923_277_568, 1024, 13_107_968, 19_961_856, 1_310_720];
+        let live: Vec<Span> = sizes.iter().map(|&n| arena.persistent(n, CACHE_LINE).unwrap()).collect();
+        for n in 1..=live.len() {
+            let live = &live[..n];
+            let place = arena.persistent(slot_bytes(live), CACHE_LINE).unwrap();
+            let parts = pieces(live, place, 1).unwrap().remove(0);
+            let buffers: Vec<Span> = live.iter().copied().chain([place]).collect();
+            for save in [true, false] {
+                let programs = copy_nodes(&parts, save).unwrap();
+                assert_eq!(programs.iter().map(Vec::len).sum::<usize>(), n);
+                for nodes in &programs {
+                    Dag::new_edma_pipeline(nodes, &buffers, commands, &[], &sync).unwrap();
+                }
+                let all: Vec<_> = programs.into_iter().flatten().collect();
+                assert_eq!(Dag::new_edma_pipeline(&all, &buffers, commands, &[], &sync).is_ok(), n <= PIPELINED_COPIES, "{n}");
+            }
+        }
     }
 
     /// The `(from, to, bytes)` runs a list of transfers copies live to kept.
