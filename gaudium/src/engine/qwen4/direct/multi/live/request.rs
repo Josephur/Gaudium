@@ -954,15 +954,13 @@ mod tests {
                 let narrow = blocks.iter().filter(|b| b.0 >= end && b.0 < last && b.1 < 64).count();
                 assert!(narrow <= 8, "{narrow} narrow tiles behind the image {start}..{end}");
 
-                // another question on the same image: on from right behind it
-                let behind = end.next_multiple_of(64);
-                if behind + 1 < len {
-                    let mut t = table(&wide);
-                    read(&mut t, &prompt, &image, &wide, limit);
-                    let mut other = prompt[..behind + 1].to_vec();
-                    other.resize(behind + 200, -5);
-                    assert_eq!(read(&mut t, &other, &image, &wide, limit).0, behind);
-                }
+                // another question on the same image, new from the first token behind it (the one
+                // that closes the image): on from less than a block before the image's end
+                let mut t = table(&wide);
+                read(&mut t, &prompt, &image, &wide, limit);
+                let mut other = prompt[..end + 1].to_vec();
+                other.resize(end + 200, -5);
+                assert_eq!(read(&mut t, &other, &image, &wide, limit).0, end / 64 * 64);
                 // another picture in the same place: on from before it
                 let other = [ImageId { pixels: [8, 8], ..image[0] }];
                 let mut t = table(&wide);

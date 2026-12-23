@@ -227,8 +227,8 @@ the ones a request with `cache_prompt: false` gets.
   that its own cold read would cross inside a 256-row block.
 - **The prompt pass goes by those positions:** no block runs past a position the plan keeps, and
   after an image, which leaves the pass on a multiple of 8 rows only, 8- and 32-row blocks lead
-  back to a multiple of 64. A prompt with images also keeps the first position behind its last
-  image, so another question on the same image does not read the image again.
+  back to a multiple of 64. A prompt with images also keeps the last position up to the end of
+  its last image, so another question on the same image reads less than 64 rows of it again.
 - **Cancelled and K=0 requests:** a
   cancelled prompt pass keeps the position it stops at if that is a multiple of 64. A request at
   K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
