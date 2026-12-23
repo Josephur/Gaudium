@@ -40,24 +40,23 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
-    pub(super) fn dflash_worker(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
-            Some(aliases::Route::Qwen4 { dflash: true, .. })))
+    pub(super) fn q4_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::Qwen4 { .. })))
     }
 
     // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id) || self.dflash_worker(id)
+        self.dspine_worker(id) || self.q4_worker(id)
     }
 
-    // The DSpine owners and the Qwen4 DFlash2 owners (in process, or a worker whose parent
+    // The DSpine owners and the one-lane Qwen4 owners (in process, or a worker whose parent
     // picks) compare each proposal with the actual target pick, including a grammar or
     // penalty applied on the host.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         matches!(self, Self::DSpine { .. } | Self::Direct(_))
             || self.dspine_worker(id)
-            || self.dflash_worker(id)
+            || self.q4_worker(id)
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -248,7 +247,8 @@ pub fn run_step_server(mut cfg: ServerConfig, flags: &[&str]) -> Result<(), Stri
     super::run_server_with(cfg, Some(Comparison::WaveSteps))
 }
 
-/// Run a single Qwen4 text server inside an existing external card lease.
+/// Run a single Qwen4 text server on the diagnostic engine that reads one row a step, for a
+/// schedule or reader other than token with reports, inside an existing external card lease.
 pub fn run_direct_server(
     mut cfg: ServerConfig,
     flags: &[&str],
@@ -257,6 +257,9 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    if cfg.max_ctx != KV_CHUNK {
+        return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
+    }
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     let model = &cfg.models[0];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -292,9 +295,7 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         resident_bytes: {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            let ask = crate::prefix_park::config_for(Some(&model.id));
-            let park = options.park_with(&spec, slots, ask.as_ref(), None, false, probes.as_deref(), nic.is_some())?;
-            options.serving_bytes(&spec, slots, park, probes.as_deref(), nic.is_some())?
+            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())?
         },
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -332,17 +333,6 @@ mod tests {
                 (
                     "dflash".into(),
                     Route::Qwen4 {
-                        dflash: true,
-                        h6: "coefficients".into(),
-                        profile: Some("reports".into()),
-                        bytes: 1,
-                        kept: [0; 2],
-                    },
-                ),
-                (
-                    "token".into(),
-                    Route::Qwen4 {
-                        dflash: false,
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
@@ -355,15 +345,13 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
-        assert!(routed.dflash_worker("dflash"));
-        for id in ["draft", "token", "wave", "DFLASH"] {
-            assert!(!routed.dflash_worker(id));
+        assert!(routed.q4_worker("dflash"));
+        for id in ["draft", "wave", "DFLASH"] {
+            assert!(!routed.q4_worker(id));
         }
         assert!(routed.preview_worker("dflash"));
         assert!(routed.verifies_host_picks("dflash"));
-        assert!(!routed.preview_worker("token"));
         assert!(!routed.preview_worker("wave"));
-        assert!(!routed.verifies_host_picks("token"));
         assert!(!routed.verifies_host_picks("wave"));
         assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
     }

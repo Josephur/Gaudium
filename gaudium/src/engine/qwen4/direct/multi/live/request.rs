@@ -230,9 +230,10 @@ struct Readout<'a> {
     remote: Option<&'a Remote>,
     local: Option<(crate::engine::qwen4::pick::Picker, &'a GenParams)>,
     position: u64,
-    /// Tokens emitted so far, which index a reference stream.
+    /// Tokens a local request has emitted, and what it read off their rows.
     emitted: usize,
     forks: Vec<crate::engine::qwen3::ForkRecord>,
+    checked: u64,
 }
 
 impl<'a> Readout<'a> {
@@ -241,11 +242,12 @@ impl<'a> Readout<'a> {
             remote: remote.filter(|host| host.needs_row()),
             // (penalties, logit_bias and a grammar are applied by the host's pick, at K=0)
             local: (remote.is_none()
-                && (p.temperature > 0. || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
+                && (p.temperature > 0. || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some() || p.sample_check))
             .then(|| (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)),
             position: prompt.saturating_sub(1) as u64,
             emitted: 0,
             forks: Vec::new(),
+            checked: 0,
         }
     }
 
@@ -260,14 +262,25 @@ impl<'a> Readout<'a> {
             host.pick(predicted, scores)?
                 .ok_or_else(|| PickRejected("host rejected Direct row".into()))?
         } else if let Some((picker, params)) = self.local.as_mut() {
+            if params.sample_check {
+                let top = scores.iter().enumerate().fold(0, |top, (i, &v)| {
+                    if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(scores[top]) { i } else { top }
+                });
+                self.checked += 1;
+                if top as i32 != predicted {
+                    return Err(format!("direct argmax disagrees at row {}: card {predicted}, host {top}", self.emitted).into());
+                }
+            }
             let id = if params.temperature > 0. || params.host_picked() {
                 picker.pick(params, scores, self.position).map_err(PickRejected)?
             } else {
                 predicted
             };
-            // (a reference token replaces the pick, and the row scores the token that is kept)
+            // (a reference token replaces the pick, and the row scores the token that is kept;
+            // --sample-check prints the top of each forced row)
+            let trace = params.sample_check && params.force_tokens.as_ref().is_some_and(|f| self.emitted < f.len());
             let id = crate::engine::qwen4::record_pick(
-                params, VOCAB as u64, self.emitted, id, Some(scores), &mut self.forks, false,
+                params, VOCAB as u64, self.emitted, id, Some(&*scores), &mut self.forks, trace,
             );
             self.position += 1;
             self.emitted += 1;
@@ -841,7 +854,8 @@ impl Resident<'_, '_> {
                 pending_proposal = advance(s, &mut lane, &mut lookup)?;
             }
         }
-        report.forks = reader.forks;
+        report.forks = std::mem::take(&mut reader.forks);
+        report.sample_check_rows = reader.checked;
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
         if count as u64 != report.launches + report.draft_accepted {
@@ -896,6 +910,28 @@ mod tests {
         assert_eq!(readout.choose(4, &mut row)?, 4);
         assert_eq!(readout.forks.iter().map(|f| (f.pos, f.engine_token)).collect::<Vec<_>>(), [(1, 3)]);
         Ok(())
+    }
+
+    // A local request reads forced tokens, log probabilities and the argmax check off its rows,
+    // counts them from its first token, and fails when the card's argmax is not the row's.
+    #[test]
+    fn a_local_request_forces_scores_and_checks_its_own_rows() {
+        let row = || {
+            let mut row = vec![0u16; VOCAB];
+            row[7] = 0x4080;
+            row
+        };
+        let tap = crate::logprobs::LogprobTap::new(0);
+        let p = GenParams { force_tokens: Some(vec![3, 7]), logprobs: Some(tap.clone()), sample_check: true, ..Default::default() };
+        let mut readout = Readout::new(None, &p, 13);
+        assert!(readout.needs_row());
+        for want in [3, 7, 7] {
+            assert_eq!(readout.choose(7, &mut row()).unwrap(), want);
+        }
+        assert_eq!((readout.emitted, readout.checked), (3, 3));
+        let scored: Vec<_> = std::iter::from_fn(|| tap.pop()).map(|e| e.token).collect();
+        assert_eq!(scored, [3, 7, 7]);
+        assert!(readout.choose(6, &mut row()).unwrap_err().to_string().contains("card 6, host 7"));
     }
 
     use crate::engine::{direct_prefix::{block_captures, next_capture, save_row}, qwen3::prefix_cache::{ImageId, PrefixCache}};

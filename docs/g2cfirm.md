@@ -9,7 +9,7 @@ Keep the installed images in place.
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
 | `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B in BF16 on one lane), K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports on-card or host vision and up to 1048576 positions on one lane, and is what `--precision fp8` and `hybrid-moe-fp8` need: they convert the same BF16 checkpoint. |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. Captures and other plans read one row a step in BF16 at 4096 text positions. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -247,15 +247,19 @@ gaudium --serve --q4-direct "$H6" --q4-direct-g2r1 reports \
   --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
 ```
 
-Concurrent clients queue for one lane. Every request starts with fresh
-state and runs its own prefill. The engine reads the full logits row
+The two selectors are the defaults and can be left out. The server runs the
+model in its own worker, as an alias selected with `--q4-direct-model` does,
+so it takes the same contexts, images and prompt reuse. Another plan or
+reader runs the diagnostic engine that reads one row a step, at 4096 text
+positions.
+
+Concurrent clients queue for one lane. The engine reads the full logits row
 for sampling, penalties, constraints and log probabilities. Simple
 greedy generation reads the winning token. A request whose grammar and
 token bans leave no valid continuation fails independently.
 
 Start with `--serve` unless requesting the optional NIC taps described
-below. Recipe flags, drafters and the internal card queue are unavailable
-here. Use the same profile and lease for the entire server process.
+below. Use the same profile and lease for the entire server process.
 A client may disconnect mid-stream. SIGTERM asks the active request to stop between completed rows. Wait for the
 server to report card release and exit successfully before releasing
 the lease. A failed close prevents the server from reusing the device.
@@ -292,8 +296,9 @@ gaudium --no-comm-layer --mme-firmware "$MME" --mme-buckets-v2 \
 ```
 
 This diagnostic uses the full Wave decode graph for every prompt token.
-Both servers start each request from scratch, serialize queued clients and
-use one BF16 text model with no drafter. The Wave process may use its
+Start the Direct server with `--prefix-cache 0`, so that both start each
+request from scratch. Both serialize queued clients and use one BF16 text
+model with no drafter. The Wave process may use its
 recipe cache. Prefix reuse, steering, probes and weight patches are
 unavailable during the comparison.
 
@@ -469,19 +474,20 @@ gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
 ```
 
 The example uses the BF16 Qwen4-35B-A3B checkpoint, one text lane and
-4096 positions. Keep steering and weight patches off. It runs one
-target row per decode step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
+4096 positions. Keep steering and weight patches off. Without a drafter
+it reads the prompt in wide tiles and runs one target row per decode
+step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
 on this ID, add `--draft-model "q4-direct=$DRAFT"`, where `DRAFT` is the
 matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
 
-An ID with a drafter also takes `--precision q4-direct=fp8` or
+This ID also takes `--precision q4-direct=fp8` or
 `hybrid-moe-fp8` with `--fp8-act q4-direct=<table>` and
 `--fp8-cache q4-direct=<dir>`, the same table and code cache Wave reads.
 Full FP8 converts the dense projections and the routed experts, the hybrid
 form the experts only. K/V, recurrent state, the prediction head and the
-drafter stay BF16. Several lanes, plain K=0 loads and FP8 checkpoints are
+drafter stay BF16. Several lanes and FP8 checkpoints are
 refused before the card opens.
 
 BF16 is the default. Perplexity is 2.9 % above BF16's with full FP8 and 0.7 %
@@ -489,7 +495,7 @@ above it with the experts only. Both forms read prompts slower than BF16,
 which has wide prompt tiles that FP8 does not have yet. See the
 [measurements](measurements/qwen4-direct-token/precision.md#fp8-on-the-block-verifier).
 
-With DFlash2 or a DFusion seed, this ID also takes images and larger
+It also takes images and larger
 contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes
 images of up to 4096 patches on the card and `q4-direct=host` on the host.
 Check the [memory plan](measurements/dfusion/direct.md#startup-and-checkpoint-compatibility)
@@ -509,10 +515,8 @@ before selecting the maximum.
   full row otherwise. A mismatch ends the block, as for sampling.
 * Forced tokens and log probabilities use K=0.
   Set `gaudium_method` to `"0"` to disable speculation explicitly.
-  A DFlash2 ID uses [batched prefill](measurements/qwen4-direct-prompt/README.md)
-  even at K=0. The available prompt widths depend on the context plan.
-  Prefix reuse is disabled for
-  that ID because its drafter has an additional context ring.
+  The prompt is read [in blocks](measurements/qwen4-direct-prompt/README.md)
+  at K=0 too. The available prompt widths depend on the context plan.
 * Radar and probes are optional. A probe file for this ID overrides the
   default. Check the stream as above with `--model q4-direct`. Turning off
   `gaudium_insight` skips both readouts. The [Observatory](observatory.md)

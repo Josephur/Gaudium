@@ -7,26 +7,26 @@ use crate::prompt_store;
 use crate::verified::VisDevice;
 
 pub(super) const REFINE: u8 = 31;
+/// The proposer word of an owner without a drafter or a seed (0: DFlash2, else a seed's width).
+const ALONE: u64 = u64::MAX;
 
 // TODO(rusty-bends-overhaul): both endpoints agree on one target context,
-// one count of kept prompt positions (the parent's memory plan), one weight
-// format with its table and code cache, one seed width or an external model, and the same optional host tower.
+// one count of kept prompt positions (the parent's memory plan), one weight format with its
+// table and code cache, one seed width, an external model or neither, and the same optional
+// host tower.
 pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
-    let spec = cfg
-        .spec
-        .as_ref()
-        .ok_or_else(|| bad("missing Direct verifier"))?;
     w.send(cfg.max_ctx)?;
     w.send(decode::prefix_slots(cfg))?;
     send_vision(w, cfg)?;
     direct_owner::send_weight_files(w, cfg, cfg.precision)?;
     send_store(w, cfg)?;
-    match &spec.method {
-        SpecMethod::DFlash2 { draft_model } => {
+    match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
+        None => w.send(ALONE),
+        Some((SpecMethod::DFlash2 { draft_model }, _)) => {
             w.send(0)?;
             w.path(draft_model)
         }
-        SpecMethod::DFusion => w.send(spec.draft_k.first().copied().unwrap_or(7)),
+        Some((SpecMethod::DFusion, k)) => w.send(k.first().copied().unwrap_or(7)),
         _ => Err(bad("invalid Qwen4 Direct proposer")),
     }
 }
@@ -74,19 +74,20 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     recv_vision(w, cfg)?;
     direct_owner::recv_weight_files(w, cfg)?;
     recv_store(w, cfg)?;
-    cfg.spec = Some(match w.recv()? {
-        0 => SpecConfig {
+    cfg.spec = match w.recv()? {
+        ALONE => None,
+        0 => Some(SpecConfig {
             method: SpecMethod::DFlash2 {
                 draft_model: w.recv_path()?,
             },
             draft_k: vec![],
-        },
-        k @ (1 | 3 | 7) => SpecConfig {
+        }),
+        k @ (1 | 3 | 7) => Some(SpecConfig {
             method: SpecMethod::DFusion,
             draft_k: vec![k],
-        },
+        }),
         _ => return Err(bad("invalid DFusion seed width")),
-    });
+    };
     Ok(())
 }
 
@@ -163,7 +164,7 @@ mod tests {
 
     #[test]
     fn opening_a_long_context_worker_preserves_vision_and_proposal_mode() -> io::Result<()> {
-        for k in [0, 1, 3, 7] {
+        for k in [0, 1, 3, 7, ALONE] {
             let (mut parent, mut child) = socket();
             let mut cfg = EngineConfig::new("model".into(), "kernels".into());
             cfg.max_ctx = 1_048_576;
@@ -175,7 +176,7 @@ mod tests {
             cfg.vision_max_tokens = 1024;
             cfg.vision_host_budget_bytes = 1 << 30;
             cfg.vision_device = if k == 1 { VisDevice::VisCard } else { VisDevice::VisHost };
-            cfg.spec = Some(if k == 0 {
+            cfg.spec = (k != ALONE).then(|| if k == 0 {
                 SpecConfig {
                     method: SpecMethod::DFlash2 {
                         draft_model: "draft".into(),
@@ -209,7 +210,8 @@ mod tests {
             assert_eq!(worker.vision_max_tokens, 1024);
             assert_eq!(worker.vision_host_budget_bytes, 1 << 30);
             assert_eq!(worker.vision_device, cfg.vision_device);
-            let spec = worker.spec.unwrap();
+            assert_eq!(worker.spec.is_none(), k == ALONE);
+            let Some(spec) = worker.spec else { continue };
             assert_eq!(spec.draft_k, cfg.spec.unwrap().draft_k);
             match spec.method {
                 SpecMethod::DFusion => assert_ne!(k, 0),

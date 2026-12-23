@@ -3,7 +3,7 @@
 mod cache;
 mod profile;
 mod speculative;
-pub(super) use speculative::dflash_plan;
+pub(super) use speculative::verifier_plan;
 pub(super) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
@@ -24,7 +24,6 @@ use crate::{
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::{qwen_vl::{self, Site}, Tower};
-use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
@@ -144,8 +143,6 @@ struct Load {
     /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
     /// the weights.
     store: Option<(crate::prompt_store::Config, String)>,
-    /// Prompts parked beside the held one (`--prefix-park-gb`).
-    park: Option<ParkPlan>,
     stats: cache::Stats,
     teardown: Teardown,
     model: PathBuf,
@@ -166,7 +163,7 @@ struct Load {
 // TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
 // never a native FP8 checkpoint, and FP8 never reaches the resident step. A format setting
 // this load would not use is refused, never dropped.
-fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::weights::packed::Fp8Source> {
+fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     if spec.fp8_quantized {
         return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
@@ -174,8 +171,8 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
     if matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
         return Ok(Default::default());
     }
-    if cfg.spec.is_none() {
-        return Err("Direct Qwen4 FP8 weights run on the block verifier; load a drafter".into());
+    if let Some(name) = diagnostic {
+        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights only. Leave it out for FP8").into());
     }
     let act = super::super::resolve_q4_precision(cfg, spec)?;
     if spec.fp8_weights && act.is_empty() {
@@ -209,9 +206,9 @@ fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
 }
 
 /// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
-/// what that load refuses.
+/// what that load refuses. (A served load has no diagnostic option.)
 pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
-    direct_precision(cfg, spec).map(|_| ()).map_err(|e| e.to_string())
+    direct_precision(cfg, spec, None).map(|_| ()).map_err(|e| e.to_string())
 }
 
 struct Engine {
@@ -221,6 +218,9 @@ struct Engine {
     last_vision: Option<VisionReport>,
     remote: bool,
     tapped: bool,
+    /// The widest draft of a block verifier (0 without a drafter or seed); `None`: the engine
+    /// that reads one row a step.
+    verify: Option<usize>,
     draft: Option<crate::engine::qwen3::spec::readout::SpecInfo>,
     max_ctx: u64,
     stats: cache::Stats,
@@ -305,39 +305,40 @@ pub(super) fn load_with_transport(
             return Err("a readout capture needs a new file and the Direct token schedule".into());
         }
     }
-    if (cfg.max_ctx != KV_CHUNK && cfg.spec.is_none())
-        || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
+    if !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
     {
-        return Err("--q4-direct needs one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
+        return Err("--q4-direct needs one lane and a context that is a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    let fp8 = direct_precision(cfg, &mut spec).map_err(|e| e.to_string())?;
+    let taps_here = remote.is_none() && nic.is_some();
+    let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
+    let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");
     }
     // (a worker is told what its parent decided)
     let stored;
-    let cfg = if cfg.prompt_store.is_some() && cfg.spec.is_some() && remote.is_none() {
+    let cfg = if (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && remote.is_none() {
         stored = options.kept_config(&spec, cfg, nic.is_some())?;
         &stored
     } else {
         cfg
     };
+    if remote.is_none() {
+        note_park(cfg);
+    }
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
-    let draft = speculative::validate(
-        cfg,
-        options,
-        readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
-    )?;
+    let draft = speculative::validate(cfg, diagnostic)?;
     if draft.is_none() {
         crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
     }
-    let info = draft.as_ref().map(speculative::Config::info);
+    let info = draft.as_ref().and_then(speculative::Config::info);
+    let verify = draft.as_ref().map(speculative::Config::max_k);
     let site = vision_site(cfg)?;
     if site.is_some() {
         let mrope = site.as_ref().map_or(0, |(vs, _)| vs.mrope_section.iter().sum::<u64>());
@@ -346,7 +347,6 @@ pub(super) fn load_with_transport(
         }
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
-    let park = options.park_plan(&spec, cfg, nic.is_some())?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -358,7 +358,6 @@ pub(super) fn load_with_transport(
         taps,
         prefix_slots: cfg.prefix_slots,
         store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
-        park,
         stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
@@ -398,6 +397,7 @@ pub(super) fn load_with_transport(
         pending: Vec::new(),
         last_vision: None,
         tapped,
+        verify,
         draft: info,
         max_ctx: cfg.max_ctx,
         stats,
@@ -466,9 +466,8 @@ impl GenEngine for Engine {
     ) -> Reply<GenReport> {
         self.last_vision = None;
         let images = std::mem::take(&mut self.pending);
-        if let Some(info) = &self.draft {
-            let k = info.draft_k.first().copied().ok_or("empty Qwen4 verifier")?;
-            speculative::admit_for(prompt, params, k as usize, self.remote, self.max_ctx)?;
+        if let Some(k) = self.verify {
+            speculative::admit_for(prompt, params, k, self.remote, self.max_ctx)?;
         } else {
             step::admit(prompt, params)?;
         }
@@ -550,7 +549,6 @@ impl Drop for Engine {
 }
 
 struct Model<'a> {
-    remote: Option<&'a super::worker::Remote>,
     plan: &'a DecodePlan,
     readout: Option<&'a Path>,
     live: &'a crate::live_report::LiveReporter,
@@ -604,14 +602,32 @@ impl super::Options {
         DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)
     }
 
-    /// Validate the exact per-alias DFlash2 reservation before queue admission.
     /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
     /// (as many as [`Self::kept_config`] plans).
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
+    pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
         let cfg = &self.kept_config(spec, cfg, profile)?;
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
+        let (_, report, kept) = verifier_plan(self, cfg, spec, taps.as_ref())?;
         Ok((plan_total(&report)?, [prefix_slots(cfg), kept]))
+    }
+
+    /// What keeps a load of `cfg` without a drafter on the engine that reads one row a step: the
+    /// diagnostic option asked for. `None`: the load is a block verifier, as every load with a
+    /// drafter or a seed. `taps_here`: this process gets the NIC profile (a worker's parent asks
+    /// for the taps itself).
+    // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
+    // no context, image or prompt reuse is refused for want of a drafter.
+    fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
+        [
+            (readout, "--q4-save-readout"),
+            (cfg.q4_save_prefill.is_some(), "--q4-save-prefill"),
+            (resume, "--q4-resume-prefill"),
+            (!cfg.step.profile.is_empty(), "--profile-steps"),
+            (taps_here, "--q4-direct-nic on the command line"),
+            (self != Self::TOKEN, "a --q4-direct-plan or --q4-direct-g2r1 other than token with reports"),
+        ]
+        .into_iter()
+        .find_map(|(asked, name)| asked.then_some(name))
     }
 
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
@@ -620,24 +636,19 @@ impl super::Options {
     /// `profile`: whether the load was given a staged NIC profile.
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
         let mut cfg = cfg.clone();
-        if let Some(store) = cfg.prompt_store.as_ref().filter(|_| cfg.spec.is_some()) {
+        if let Some(store) = cfg.prompt_store.as_ref() {
             // a prompt on disk is a kept position, so the load keeps one where it has room for it
             crate::prompt_store::Store::check_dir(store)?;
             cfg.prefix_slots = cfg.prefix_slots.max(1);
         }
         let cfg = &cfg;
         // (the taps each plan below runs, as its load plans them)
-        let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
-        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
         let taps = taps.as_ref();
         let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
         let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
-            match &cfg.spec {
-                Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
-                None => plan_total(&self.serving_plan(spec, n, None, taps)?),
-            }
-            .map_err(|e| e.to_string())
+            plan_total(&verifier_plan(self, &with(n), spec, taps)?.1)
         })?;
         Ok(with(slots))
     }
@@ -647,12 +658,11 @@ impl super::Options {
         self,
         spec: &ModelSpec,
         slots: u64,
-        park: Option<ParkPlan>,
         probes: Option<&Path>,
         profile: bool,
     ) -> Reply<u64> {
         let taps = self.tap_plan(spec, probes, profile, KV_CHUNK)?;
-        let report = self.serving_plan(spec, slots, park, taps.as_ref())?;
+        let report = self.serving_plan(spec, slots, taps.as_ref())?;
         // TODO(rusty-bends-overhaul): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
         report
@@ -662,15 +672,13 @@ impl super::Options {
             .ok_or_else(|| "Direct-SCAL serving allocation overflow".into())
     }
 
-    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, park:Option<ParkPlan>, taps:Option<&DirectPlan>)
+    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, taps:Option<&DirectPlan>)
         -> Reply<crate::engine::mem_report::MemReport>
     {
         let nic_bytes = taps.map_or(0, DirectPlan::hbm_bytes);
         let shortlist_bytes = super::shortlist::reserved_bytes(1);
         let plan = self.decode_plan(spec)?;
-        let cache = cache::Layout::new(&plan, slots)
-            .and_then(|c| c.with_park(park))
-            .map_err(|e| e.to_string())?;
+        let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
         allocation(&plan, cache, nic_bytes, shortlist_bytes)
             .and_then(|config| memory_plan(&plan, config, cache, nic_bytes, shortlist_bytes))
             .map_err(|e| e.to_string())
@@ -684,61 +692,19 @@ impl super::Options {
         }
         .0)
     }
-
-    /// Prefix parking of a T=1 load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`): what
-    /// its parent told a worker, or what is asked beside the rest of the plan in the card's HBM
-    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Parks
-    /// nothing, with a log line, when not even one slot fits or the load keeps no prompt
-    /// position.
-    pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
-        let block = cfg.spec.is_some();
-        self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)
-    }
-
-    /// [`Self::park_plan`] of a load that keeps `slots` positions, asked `ask`, told `told`;
-    /// `block`: a block verifier.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn park_with(
-        self,
-        spec: &ModelSpec,
-        slots: u64,
-        ask: Option<&crate::prefix_park::Config>,
-        told: Option<(u64, u64)>,
-        block: bool,
-        probes: Option<&Path>,
-        profile: bool,
-    ) -> Reply<Option<ParkPlan>> {
-        // (a worker told no slot parks nothing, as one told nothing)
-        let told = told.filter(|&(n, _)| n > 0);
-        if told.is_none() && ask.is_none() {
-            return Ok(None);
-        }
-        if block || slots == 0 {
-            eprintln!(
-                "[gaudium] Qwen4 Direct prefix park: off ({})",
-                if block {
-                    "the block verifiers keep their prompt positions on the card only"
-                } else {
-                    "it parks the positions prefix reuse keeps, and this load keeps none: --prefix-cache 0"
-                }
-            );
-            return Ok(None);
-        }
-        let plan = self.decode_plan(spec)?;
-        let (base, usable) = match told {
-            Some(_) => (0, None),
-            None => (
-                self.serving_bytes(spec, slots, None, probes, profile)?,
-                crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0),
-            ),
-        };
-        cache::park(&plan, slots, told, ask, base, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}"))
-    }
 }
 
 /// The HBM bytes of a memory plan.
 fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
     Ok(report.totals().into_iter().try_fold(0u64, u64::checked_add).ok_or("Direct serving allocation overflow")?)
+}
+
+/// Says in the load log that `--prefix-park-gb`, which may be set for a whole server, does nothing
+/// here. It never changes which engine a load gets.
+pub(super) fn note_park(cfg: &EngineConfig) {
+    if cfg.park.is_some() {
+        eprintln!("[gaudium] Qwen4 Direct prefix park: off (it keeps its prompt positions on the card only)");
+    }
 }
 
 /// Prompt positions a load of `cfg` keeps (`--prefix-cache`), one row at a time or with a block
@@ -769,16 +735,8 @@ fn memory_plan(
         CatCheckpoints,
         "prefix-cache",
         "Direct prompt states",
-        cache.kept(),
+        cache.total,
     );
-    if cache.parked() > 0 {
-        report.add(
-            crate::verified::HbmCat::CatKv,
-            "kv-park",
-            "prompts parked beside the held one (--prefix-park-gb)",
-            cache.parked(),
-        );
-    }
     report.add(
         CatScratch,
         "shortlist",
@@ -801,8 +759,8 @@ fn memory_plan(
         || report.totals()
             != [
                 s.weights,
-                s.kv + cache.parked(),
-                s.recurrent + cache.kept(),
+                s.kv,
+                s.recurrent + cache.total,
                 s.step_io + shortlist_bytes,
                 padding + extra + nic_bytes,
             ]
@@ -941,15 +899,12 @@ fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
-    let (_exclusive, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r|r.queue_member))?;
-    let layout = cache::Layout::new(&plan, load.prefix_slots)?.with_park(load.park)?;
+    let (_exclusive, lease) = Lease::acquire_for(None)?;
+    let layout = cache::Layout::new(&plan, load.prefix_slots)?;
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let shortlist_bytes = super::shortlist::reserved_bytes(1);
     let config = allocation(&plan, layout, nic_bytes, shortlist_bytes)?;
     let mem_report = memory_plan(&plan, config, layout, nic_bytes, shortlist_bytes)?;
-    if let Some(remote) = &load.remote {
-        remote.inherit_queue_membership();
-    }
     // The device can already be open while the SDK initializes its queues.
     let live = crate::live_report::LiveReporter::for_active_device(model_dir);
     live.set_phase("loading", "opening Direct-SCAL");
@@ -1062,7 +1017,6 @@ fn run(
             readout::step(&spec, KV_CHUNK, 1)
         });
         let owner = Model {
-            remote: load.remote.as_deref(),
             plan: &plan,
             readout: load.readout.as_deref(),
             live: &live,
@@ -1089,7 +1043,7 @@ fn run(
             .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
-            let mut done = owner.generate(
+            let done = owner.generate(
                 &mut session,
                 &request,
                 &load.profile,
@@ -1097,9 +1051,6 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
-            if let Ok(report) = done.as_mut() {
-                report.park = cache.park_last();
-            }
             if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
                 observer.finish()?;
             }
@@ -1186,6 +1137,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        verify: None,
         draft: None,
         vision: None,
         image_limits: (0,0),
@@ -1243,6 +1195,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        verify: None,
         draft: None,
         vision: None,
         image_limits: (0,0),
@@ -1342,12 +1295,12 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let (old, new) = (totals(&base), totals(&plan));
     use super::Options;
     assert_eq!(
-        Options::default().serving_bytes(&spec, 0, None, None, false).unwrap(),
+        Options::default().serving_bytes(&spec, 0, None, false).unwrap(),
         old.iter().sum::<u64>()
     );
     let token = Options::parse(Some("reports"), Some("token")).unwrap();
     assert_eq!(
-        token.serving_bytes(&spec, 0, None, None, false).unwrap(),
+        token.serving_bytes(&spec, 0, None, false).unwrap(),
         new.iter().sum::<u64>()
     );
     let sl = super::shortlist::reserved_bytes(1);
@@ -1356,10 +1309,10 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     let with = memory_plan(&plan, cfg, layout, 0, sl).unwrap().totals();
     assert_eq!(with[2], new[2] + layout.total);
     assert_eq!(
-        token.serving_bytes(&spec, 4, None, None, false).unwrap(),
+        token.serving_bytes(&spec, 4, None, false).unwrap(),
         with.iter().sum::<u64>()
     );
-    assert!(token.serving_bytes(&spec, 17, None, None, false).is_err());
+    assert!(token.serving_bytes(&spec, 17, None, false).is_err());
     assert!(memory_plan(
         &plan,
         allocation(&plan, cache::Layout::default(), 0, sl).unwrap(),
@@ -1420,11 +1373,11 @@ fn fp8_formats_resolve_before_the_card() {
     let base = crate::engine::qwen4::tests::spec_35b();
     let run = |cfg: &EngineConfig, spec: &ModelSpec| {
         let mut spec = spec.clone();
-        direct_precision(cfg, &mut spec).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
+        direct_precision(cfg, &mut spec, None).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
     };
     let note = |cfg: &EngineConfig| {
         let mut spec = base.clone();
-        direct_precision(cfg, &mut spec).unwrap();
+        direct_precision(cfg, &mut spec, None).unwrap();
         quality_note(&spec)
     };
     // BF16 needs no table and changes nothing. It is what an alias without a format gets.
@@ -1443,12 +1396,16 @@ fn fp8_formats_resolve_before_the_card() {
         }
     }
     (cfg.fp8_act, cfg.fp8_cache) = (act.clone(), None);
-    // FP8 needs the block verifier.
+    // FP8 runs on the block verifier, with or without a drafter. A diagnostic option, which
+    // keeps the one-row engine, is refused by name.
     cfg.precision = WeightPrecision::Fp8;
-    assert!(run(&cfg, &base).is_err());
-    cfg.spec = drafter;
-    let (src, dense, experts) = run(&cfg, &base).unwrap();
-    assert!(dense && experts && src.act.len() == 200);
+    for spec in [None, drafter] {
+        cfg.spec = spec;
+        let (src, dense, experts) = run(&cfg, &base).unwrap();
+        assert!(dense && experts && src.act.len() == 200);
+    }
+    let refusal = direct_precision(&cfg, &mut base.clone(), Some("--profile-steps")).err().unwrap().to_string();
+    assert!(refusal.starts_with("--profile-steps"), "{refusal}");
     assert!(note(&cfg).unwrap().starts_with("FP8 weights: perplexity is 2.9 %"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
@@ -1459,7 +1416,7 @@ fn fp8_formats_resolve_before_the_card() {
         cfg.precision = precision;
         cfg.fp8_act = act.clone().filter(|_| precision != WeightPrecision::Bf16);
         let mut spec = base.clone();
-        direct_precision(&cfg, &mut spec).unwrap();
+        direct_precision(&cfg, &mut spec, None).unwrap();
         stored_weights(&cfg, &spec)
     };
     let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
@@ -1498,7 +1455,7 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
         cfg.precision = precision;
         let mut spec = crate::engine::model_spec(&model)?;
         spec.moe_routed = true;
-        let fp8 = direct_precision(&cfg, &mut spec)?;
+        let fp8 = direct_precision(&cfg, &mut spec, None)?;
         let plan = super::planner::RowsPlan::build_ctx_capped(&spec, 1, 8192, 8)?;
         // Globals, one recurrent layer and one attention layer.
         let keep = |n: &str| crate::engine::qwen4::split_layer(n).is_none_or(|(l, _)| l == 0 || l == 3);
@@ -1523,43 +1480,43 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
     Ok(())
 }
 
-// Parking bills its arena once, as K/V beside the kept positions, refuses a size that holds no
-// slot with the numbers, and is off for a load that keeps no position.
+// A load without a drafter is a block verifier at every context, with images and kept prompts.
+// Only a diagnostic option keeps it on the one-row engine, and a refusal names that option.
 #[cfg(test)]
 #[test]
-fn parking_adds_its_arena_to_the_plan_and_nothing_else() {
-    let spec = crate::engine::qwen4::tests::spec_35b();
-    let token = super::Options::parse(Some("reports"), Some("token")).unwrap();
-    let plan = token.decode_plan(&spec).unwrap();
-    let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 100_000, copy: Default::default() };
-    let park = cache::park(&plan, 2, None, Some(&ask), 0, None).unwrap().unwrap();
-    // a slot holds the whole 4,096-row chunk (the rows asked, in whole chunks) and the
-    // recurrent pairs: the bytes of one kept position
-    assert_eq!(
-        (park.slots, park.slot_rows(), park.slot_bytes, park.state_bytes),
-        (4, 4096, 96_993_280 + 132_317_184, 132_317_184)
-    );
-    let plain = token.serving_plan(&spec, 2, None, None).unwrap();
-    let parked = token.serving_plan(&spec, 2, Some(park), None).unwrap();
-    let [a, b] = [plain.totals(), parked.totals()];
-    assert_eq!(b[1], a[1] + 4 * 229_310_464);
-    assert_eq!([b[0], b[2], b[3], b[4]], [a[0], a[2], a[3], a[4]]);
-    assert_eq!(
-        token.serving_bytes(&spec, 2, Some(park), None, false).unwrap(),
-        b.iter().sum::<u64>()
-    );
-    // what a parent told its worker is planned again the same way
-    assert_eq!(cache::park(&plan, 2, Some((4, 4096)), None, 0, None).unwrap(), Some(park));
-    assert!(cache::park(&plan, 2, Some((4, 8192)), None, 0, None).is_err());
-    assert_eq!(token.park_with(&spec, 2, None, Some((4, 4096)), false, None, false).unwrap(), Some(park));
-    assert_eq!(token.park_with(&spec, 2, None, Some((0, 0)), false, None, false).unwrap(), None);
-    // no slot fits beside the rest of the plan, or in the size asked: nothing is parked
-    let base = plain.total_bytes();
-    assert_eq!(cache::park(&plan, 2, None, Some(&ask), base, Some(base + (100 << 20))).unwrap(), None);
-    let small = crate::prefix_park::Config { bytes: 100 << 20, ..ask };
-    assert_eq!(cache::park(&plan, 2, None, Some(&small), 0, None).unwrap(), None);
-    // nothing asked, no kept position, or a block verifier: nothing is parked
-    assert_eq!(token.park_with(&spec, 2, None, None, false, None, false).unwrap(), None);
-    assert_eq!(token.park_with(&spec, 0, Some(&ask), None, false, None, false).unwrap(), None);
-    assert_eq!(token.park_with(&spec, 2, Some(&ask), None, true, None, false).unwrap(), None);
+fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given() {
+    use super::Options;
+    let cfg = |ctx: u64, patches: u64| {
+        let mut c = EngineConfig::new("model".into(), "kernels".into());
+        (c.max_ctx, c.vision_max_patches, c.prefix_slots) = (ctx, patches, 3);
+        c
+    };
+    let of = |c: &EngineConfig, o: Options, [readout, resume, taps]: [bool; 3]| {
+        let d = o.diagnostic(c, readout, resume, taps);
+        speculative::validate(c, d).map(|v| v.map(|v| (v.info().is_some(), v.max_k())))
+    };
+    for (ctx, patches) in [(4096, 0), (4096, 8192), (262_144, 0), (1_048_576, 8192)] {
+        assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
+        // parking is a server-wide option and never picks the engine
+        let mut parked = cfg(ctx, patches);
+        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
+    }
+    let mut profile = cfg(4096, 0);
+    profile.q4_save_prefill = Some("state".into());
+    let windowed = Options::parse(Some("reports"), Some("windowed")).unwrap();
+    for (c, o, flags, name) in [
+        (&cfg(4096, 0), Options::TOKEN, [true, false, false], "--q4-save-readout"),
+        (&cfg(4096, 0), Options::TOKEN, [false, true, false], "--q4-resume-prefill"),
+        (&cfg(4096, 0), Options::TOKEN, [false, false, true], "--q4-direct-nic"),
+        (&cfg(4096, 0), windowed, [false; 3], "--q4-direct-plan"),
+        (&profile, Options::TOKEN, [false; 3], "--q4-save-prefill"),
+    ] {
+        assert_eq!(of(c, o, flags).unwrap(), None, "{name}");
+        for (ctx, patches) in [(8192, 0), (4096, 256)] {
+            let mut long = c.clone();
+            (long.max_ctx, long.vision_max_patches) = (ctx, patches);
+            assert!(of(&long, o, flags).unwrap_err().contains(name), "{name}");
+        }
+    }
 }

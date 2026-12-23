@@ -453,11 +453,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
                         Gemma 4 Direct (whole 4,096-row chunks) and
                         Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
-                        chunks, copied by eDMA programs prepared at load), and Qwen4
-                        Direct one row at a time (4,096 positions, a whole prompt in a
-                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
-                        block verifiers, which keep their prompt positions on the card
-                        only (see docs/prefix-park.md)
+                        chunks, copied by eDMA programs prepared at load); not
+                        Qwen4 Direct, which keeps its prompt positions on the card
+                        only and says so in its load log (see docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -476,7 +474,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for its user only) copies that part from disk and reads only
                         the rest, in any later process. One lane of Direct Qwen3.8
                         with a context above 4,096, of Direct Muse Glimmer, or of
-                        Direct Qwen4 with a drafter or DFusion. A file is taken only
+                        Direct Qwen4. A file is taken only
                         by a load of the same build, checkpoint, drafter, kernels,
                         weight and K/V formats, positions and prompt tiles, and only
                         when every checksum holds; otherwise the log says why and the
@@ -578,10 +576,10 @@ Serve options:
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it).
-                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
-                        a time, 913 MiB each with DFlash2 at 4,096 positions (the
-                        recurrent state with its replay copies and the drafter's
-                        context; the attention rows stay in place). On Qwen4,
+                        Qwen4 Direct aliases keep at most 16: 881 MiB each, or
+                        913 MiB with DFlash2, at 4,096 positions (the recurrent
+                        state with its replay copies and the drafter's context; the
+                        attention rows stay in place). On Qwen4,
                         Qwen3.8 and Muse Glimmer Direct the context comes first: the
                         count, given or default, shrinks to what fits beside the
                         context, down to 0 (logged with the numbers)
@@ -1309,7 +1307,7 @@ Qwen prefill environment variables:
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
                         softmax runs (token-identical).
-  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.
+  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for one-lane Qwen4 Direct only.
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. Long prompts then read in tiles of
@@ -1317,8 +1315,9 @@ Qwen prefill environment variables:
                         pages are left, a second program reads the first quarter
                         of the context without scoring the rest of it: same
                         output, sooner. The default is 0.
-                        On a routed server it applies to the one-lane aliases
-                        with a drafter, at any context, and changes no other alias.
+                        On a routed server it applies to the one-lane aliases,
+                        with or without a drafter, at any context, and
+                        changes no other alias.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1388,34 +1387,38 @@ Generate options:
                         Qwen4 Direct has its own profile (--q4-direct-nic): it
                         carries another MME image.
   --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.
-  --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.
-                        Plain --generate uses text at context 4096 by default.
-                        One-lane DFlash2 and DFusion runs take images (encoded on the
-                        card, or on the host with --model-vision id=host) and
-                        multiples of 4096 through 1048576, subject to HBM.
+  --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B on Linux x86-64.
+                        One lane takes text and images (encoded on the card, or on
+                        the host with --model-vision id=host) at any multiple of
+                        4096 through 1048576, subject to HBM, with DFlash2, a
+                        DFusion seed or no drafter (K=0).
                         With --dfusion-file, omit --draft-model to learn a seed.
-                        The verifier uses --q4-direct-g2r1 reports and
-                        --q4-direct-plan token (both default with DFusion).
+                        It runs with --q4-direct-g2r1 reports and
+                        --q4-direct-plan token, which are the defaults.
                         Use --spec dflash2 --draft-model DIR to run the external
                         drafter. It adapts K=1, 3 or 7. Pin one with --draft-k
                         under --generate. Check token IDs with --compare-k0.
                         Greedy uses the card argmax. Positive temperatures use
                         the host sampler with --seed, --top-k, --top-p and --min-p.
                         Requires a card grant, verified H6 and staged MME images.
-                        Standalone block verification excludes prefix caching,
-                        NIC taps, captures and --profile-steps.
-                        Plain Direct prefix reuse is off by default. With
-                        --prefix-cache 1..16 a state uses about 219 MiB per slot
-                        (913 MiB with a served DFlash2 alias at 4096).
+                        Another plan or reader, --q4-save-readout,
+                        --q4-save-prefill, --q4-resume-prefill, --profile-steps and
+                        --q4-direct-nic under --generate are diagnostics. They run
+                        an engine that reads one row a step: text at context 4096,
+                        no drafter.
+                        --generate without a drafter keeps no prompt positions
+                        unless --prefix-cache 1..16 is given (881 MiB each).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
                         QMAN program boundaries. Supply a new path for each trace.
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
-                        guarded reports. The original Compact image is the default.
-  --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a
-                        drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.
+                        guarded reports. The default is reports with the token
+                        plan. With another plan or a diagnostic option it is the
+                        original Compact image.
+  --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane
+                        also converts to fp8 or hybrid-moe-fp8). Repeatable.
                         BF16 is the default. FP8's perplexity is 2.9 % above
                         BF16's (experts only: 0.7 %). FP8 reads prompts slower:
                         it has no wide prompt tiles yet.
@@ -1423,8 +1426,8 @@ Generate options:
                         profile for NIC taps. On one lane, --draft-model id=dir
                         selects adaptive DFlash2. With --dfusion-file and no
                         external drafter the seed uses K=7 by default.
-                        Constraints and logprobs use K=0. The block verifier
-                        does not cache prompt prefixes.
+                        Without either every request runs at K=0.
+                        Logprobs use K=0.
                         --q4-direct-worker is an internal socket entry point.
                         --mg-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
@@ -1436,7 +1439,8 @@ Generate options:
                         reads asynchronously. No --nic-firmware or --no-comm-layer
                         on a standalone Direct owner.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
-                        (default), fused, tpc-trains, independent or token. The
+                        (the default of the diagnostic options), fused, tpc-trains,
+                        independent or token (the default otherwise). The
                         shared prediction head uses the grouped schedule, except
                         that token runs both bodies and the head as one program
                         per predicted token. It needs --q4-direct-g2r1 reports.

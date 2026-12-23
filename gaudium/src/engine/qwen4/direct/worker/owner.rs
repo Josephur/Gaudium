@@ -60,120 +60,6 @@ impl Remote {
             _ => Err(bad("missing Direct shortlist pick")),
         }
     }
-    /// `n` prompt rows are on the card, `cached` of them from an earlier prompt.
-    pub(crate) fn cancelled(&self, n: u64, cached: u64) -> io::Result<bool> {
-        let mut w = self.link()?;
-        w.tag(PREFILL)?;
-        w.send(n)?;
-        w.send(cached)?;
-        w.flush()?;
-        w.cancelled()
-    }
-    fn deliver(&self, id: i32, tap: Option<&InsightTap>) -> io::Result<bool> {
-        let mut w = self.link()?;
-        w.observations()?;
-        if let Some(tap) = tap {
-            w.frames(tap)?;
-        }
-        w.tag(TOKEN)?;
-        w.send(id as u64)?;
-        w.flush()?;
-        w.cancelled()
-    }
-    fn serve(&self, engine: &mut dyn GenEngine) -> io::Result<()> {
-        let mut w = self.link()?;
-        w.tag(READY)?;
-        for n in engine.hbm_bytes() {
-            w.send(n)?;
-        }
-        w.send(VERSION)?;
-        w.flush()?;
-        loop {
-            match w.code()? {
-                CLOSE => return Ok(()),
-                GENERATE => (),
-                _ => return Err(bad("unknown Direct command")),
-            }
-            let prompt = w.recv_ids(super::super::super::KV_CHUNK as usize)?;
-            let max_new = w.recv()?;
-            let stop_on_eos = w.flag()?;
-            let extra_eos_ids = w.recv_ids(VOCAB)?;
-            let rows = w.flag()?;
-            let shortlist = w.flag()?;
-            if shortlist && !rows {
-                return Err(bad("invalid Direct shortlist flag"));
-            }
-            self.rows.store(rows, Ordering::Release);
-            self.shortlist.store(shortlist, Ordering::Release);
-            let sample_check = w.flag()?;
-            let cache_prompt = w.flag()?;
-            let insight = w.flag()?.then(InsightTap::new);
-            let base = w.recv()?;
-            if let Some(tap) = &insight {
-                tap.set_base(base);
-            }
-            let cancel = AtomicBool::new(w.flag()?);
-            drop(w);
-            let params = GenParams {
-                max_new,
-                stop_on_eos,
-                extra_eos_ids,
-                sample_check,
-                insight,
-                cache_prompt,
-                ..Default::default()
-            };
-            let mut error = None;
-            let result = engine.generate_cancellable(
-                &prompt,
-                &params,
-                Some(&cancel),
-                &mut |token| match self.deliver(token, params.insight.as_ref()) {
-                    Ok(false) => (),
-                    Ok(true) => cancel.store(true, Ordering::Relaxed),
-                    Err(e) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        error = Some(e);
-                    }
-                },
-            );
-            if let Some(e) = error {
-                return Err(e);
-            }
-            w = self.link()?;
-            w.observations()?;
-            match result {
-                Ok(r) => {
-                    w.tag(DONE)?;
-                    w.ids(&r.generated_tokens)?;
-                    for f in [
-                        r.ttft_ms,
-                        r.prefill_tok_s,
-                        r.decode_ms,
-                        r.decode_tok_s,
-                        r.ms_per_step,
-                        r.tokens_per_launch,
-                    ] {
-                        w.send(f.to_bits())?;
-                    }
-                    w.send(r.launches)?;
-                    w.send(r.sample_check_rows)?;
-                    w.send(r.prefix_common)?;
-                    w.send(r.reused_tokens)?;
-                    w.send_prefix(engine.prefix_stats())?;
-                    w.send_park(r.park)?;
-                    w.tag(r.stopped_by_eos as u8)?;
-                    w.tag(r.stopped_by_cancel as u8)?;
-                    w.flush()?;
-                }
-                Err(reason) if engine.is_poisoned() => {
-                    w.error(ERROR, &reason)?;
-                    return Ok(());
-                }
-                Err(reason) => w.error(REJECTED, &reason)?,
-            }
-        }
-    }
 }
 
 fn read_open(w: &mut Link) -> io::Result<Option<u32>> {
@@ -196,13 +82,7 @@ fn run(ds: bool) -> io::Result<()> {
     let profile = w.flag()?.then(|| w.recv_path()).transpose()?;
     let verbose = w.flag()?;
     w.recv_ask()?.configure();
-    let kind = if ds {
-        Some(dspine::Kind::DSpine)
-    } else if w.flag()? {
-        Some(dspine::Kind::DFlash2)
-    } else {
-        None
-    };
+    let kind = if ds { dspine::Kind::DSpine } else { dspine::Kind::DFlash2 };
     let remote = Arc::new(Remote {
         wire: Mutex::new(w),
         rows: AtomicBool::new(false),
@@ -230,24 +110,12 @@ fn run(ds: bool) -> io::Result<()> {
             Some(remote.clone()),
         )
     } else {
-        if kind == Some(dspine::Kind::DFlash2) {
-            fusion::configure(&mut *remote.link()?, &mut cfg)?;
-        } else {
-            let mut w = remote.link()?;
-            cfg.prefix_slots = w.recv()?;
-            let park = (w.recv()?, w.recv()?);
-            if park.0 > crate::engine::direct_prefix::MAX_SLOTS * 64 || (park.0 == 0) != (park.1 == 0) {
-                return Err(bad("invalid worker prefix parking"));
-            }
-            cfg.park_told = Some(park);
-            cfg.park = None;
-        }
-        let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
+        fusion::configure(&mut *remote.link()?, &mut cfg)?;
         decode::load_with_transport(
             &cfg,
             Path::new(H6),
             None,
-            options,
+            Options::TOKEN,
             None,
             profile.as_deref(),
             Some(remote.clone()),
@@ -255,11 +123,7 @@ fn run(ds: bool) -> io::Result<()> {
     };
     let outcome = match loaded {
         Ok(mut engine) => {
-            let result = if let Some(kind) = kind {
-                remote.serve_blocks(engine.as_mut(), kind)
-            } else {
-                remote.serve(engine.as_mut())
-            };
+            let result = remote.serve_blocks(engine.as_mut(), kind);
             drop(engine);
             result
         }

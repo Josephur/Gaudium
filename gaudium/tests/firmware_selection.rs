@@ -84,26 +84,32 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
             vec!["--q4-direct", "x", "--q4-direct", "x"],
             "duplicate --q4-direct",
         ),
+        // Another plan keeps the one-row diagnostic engine, and says so beside a longer context.
         (
-            vec!["--q4-direct", "x", "--draft-model", "test=none"],
+            vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "windowed", "--draft-model", "test=none"],
             "does not support --draft-model",
         ),
-        (vec!["--q4-direct", "x", "--parallel", "2"], "one lane"),
+        (vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "windowed", "--parallel", "2"], "one lane"),
         (
-            vec!["--q4-direct", "x", "--max-ctx", "8192"],
-            "context 4096",
+            vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "windowed", "--max-ctx", "8192"],
+            "a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine",
         ),
         (
-            vec!["--q4-direct", "x", "--precision", "test=fp8"],
+            vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "windowed", "--precision", "test=fp8"],
             "requires BF16",
         ),
+        // Otherwise a standalone server is routed like an alias: with or without a drafter, at a
+        // long context and with images it gets as far as its files.
+        (vec!["--q4-direct", "x", "--draft-model", "test=none"], "needs an H6 file"),
+        (vec!["--q4-direct", "x", "--max-ctx", "1048576"], "needs an H6 file"),
+        (vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"], "needs an H6 file"),
         (
             vec!["--q4-direct", "x", "--model", "other=elsewhere"],
             "requires one Qwen4",
         ),
         (
             vec!["--q4-direct", "x", "--mock-engine"],
-            "does not support --mock-engine",
+            "cannot use mock engines",
         ),
         (
             vec!["--q4-direct", "x", "--q4-direct-plan", "token"],
@@ -366,24 +372,23 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
             "--generate", "--model", "absent", "--kernels", "absent",
             "--prompt", "--q4-direct", "--system", "--draft-model",
         ]),
-        "requires Qwen4 Direct DFlash2",
+        "requires --q4-direct",
     );
     reject(
         command().args([
-            "--serve", "--model", "q=absent", "--kernels", "absent",
-            "--q4-direct", "missing", "--draft-model", "q=none",
+            "--serve", "--model", "q=absent", "--kernels", "absent", "--draft-model", "q=none",
         ]),
-        "requires routed Qwen4 Direct DFlash2",
+        "requires --q4-direct",
     );
     for (extra, expected) in [
         // The switch applies to the aliases that can use it and stops no other one: every
         // selection reaches the deliberately absent deployment.
-        (vec!["--draft-model", "w=d"], "applies to: no alias"),
-        (vec!["--draft-model", "a=d", "--parallel", "b=2"], "applies to: a\n"),
-        (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a\n"),
-        // A one-lane alias with a drafter takes it at any context (its verifier plans prompt tiles there).
+        (vec!["--parallel", "a=2", "--parallel", "b=2"], "applies to: no alias"),
+        (vec!["--parallel", "b=2"], "applies to: a\n"),
+        // A one-lane alias takes it with or without a drafter, at any context: its verifier plans
+        // the same prompt tiles.
+        (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a, b\n"),
         (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], "applies to: a, b\n"),
-        (vec!["--draft-model", "a=d", "--draft-model", "b=d"], "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], "needs an H6 file"),
     ] {
         reject(

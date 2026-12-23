@@ -156,7 +156,7 @@ pub(crate) fn start_dspine(
         prefix: None,
         park,
     };
-    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
+    let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
@@ -169,16 +169,14 @@ pub(crate) fn start_dspine(
 
 impl Client {
     pub(super) fn qwen4(cfg: &EngineConfig, draft: Option<PathBuf>) -> Result<Self, String> {
-        let seed = draft.is_none();
-        let widths = if seed {
-            let spec = cfg.spec.as_ref().ok_or("missing seed width")?;
-            match spec.draft_k.as_slice() {
-                [] => vec![7],
-                [k @ (1 | 3 | 7)] => vec![*k],
-                _ => return Err("invalid Qwen4 seed width".into()),
-            }
-        } else {
-            vec![7, 3, 1]
+        let seed = draft.is_none() && cfg.spec.is_some();
+        let widths = match cfg.spec.as_ref().map(|spec| spec.draft_k.as_slice()) {
+            // no drafter and no seed: every request runs at K=0
+            None => vec![],
+            Some(_) if !seed => vec![7, 3, 1],
+            Some([]) => vec![7],
+            Some([k @ (1 | 3 | 7)]) => vec![*k],
+            Some(_) => return Err("invalid Qwen4 seed width".into()),
         };
         Ok(Self {
             kind: Kind::DFlash2,
@@ -707,7 +705,13 @@ impl Client {
             Kind::DSpine => ds::request_widths(self.max_ctx, &self.widths, prompt.len(), p)?,
             Kind::DFlash2 => {
                 let (mut widths, limit) = dflash_widths_at(prompt, p, self.max_ctx)?;
-                if self.seed {
+                if self.widths.is_empty() {
+                    // TODO(rusty-bends-overhaul): an owner without a drafter is never asked for a draft.
+                    if p.spec_k.or(p.force_draft_k).is_some_and(|k| k != 0) {
+                        return Err("this model is loaded without a drafter: it runs at K=0".into());
+                    }
+                    widths.clear();
+                } else if self.seed {
                     if !p.dfusion.as_ref().is_some_and(|tap| tap.active) {
                         widths.clear();
                     } else if !widths.is_empty() {
@@ -1590,6 +1594,28 @@ mod tests {
             let mut got = GenReport { generated_tokens: vec![5], prompt_tokens: 9, ..GenReport::default() };
             let (_, prefix) = recv_report(&mut r, &mut got, 0).unwrap();
             assert_eq!((got.park, prefix), (park, stats));
+        }
+    }
+
+    // A Qwen4 owner without a drafter offers no speculation, and refuses a pinned width before
+    // anything reaches its worker.
+    #[test]
+    fn a_qwen4_owner_without_a_drafter_refuses_a_width() {
+        let cfg = EngineConfig::new("model".into(), "kernels".into());
+        let mut client = Client::qwen4(&cfg, None).unwrap();
+        assert!(client.widths.is_empty() && !client.seed && client.spec_info().is_none());
+        let live = LiveReporter::in_memory("test", "0", "q4-direct");
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut w = Link::new(a).unwrap();
+        for k in [1, 3, 7] {
+            let mut state = State::Idle;
+            let mut p = GenParams { spec_k: Some(k), ..Default::default() };
+            for _ in 0..2 {
+                let e = client.generate(&mut state, &mut w, &live, &[1, 2], &p, None, &mut |_| ()).unwrap_err();
+                assert_eq!(e, "this model is loaded without a drafter: it runs at K=0");
+                assert!(state == State::Idle);
+                (p.spec_k, p.force_draft_k) = (None, Some(k));
+            }
         }
     }
 

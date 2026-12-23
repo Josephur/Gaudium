@@ -667,7 +667,7 @@ impl Setup {
         let fits = |arena| move |plans: &[RowsPlan]| Ok(memory(plans, slots.min(1), arena)?.planned() <= limit);
         widen(spec, max_ctx, &mut plans, &[&[32], &[64]], fits(ARENAS[1]))?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
-        let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest) && dir.is_some();
+        let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest);
         if prefill_commit && widest == 64 && super::super::wide_prompt::reads_wide(spec) {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
@@ -953,7 +953,7 @@ impl Memory {
         ] {
             report.add(cat, part, label, bytes)
         }
-        report.set_source("SCAL", if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL DFusion" });
+        report.set_source("SCAL", if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL block verifier" });
         if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
             || !report.unclassified().is_empty()
         {
@@ -971,6 +971,7 @@ impl Memory {
 
 enum Proposer {
     Flash(Box<speculate::Device>),
+    /// No drafter on the card: a request drafts from the host's DFusion seed, or runs at K=0.
     Seed(reset::Reset),
 }
 
