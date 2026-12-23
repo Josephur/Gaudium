@@ -302,6 +302,59 @@ BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
 Perplexity ratio was 1, KL and mean negative log likelihood change
 were zero. The check uses a short input in a larger allocation.
 
+### No next-token product in wide steps
+
+A step of 128 rows and more predicts no token. Its graph ends after the
+last layer's cache writes, so it has no vocabulary product, argmax or
+final mixer, and layer 39 runs neither its block search, its attention
+product nor its experts. Every state write and the five residuals the
+drafter reads stay, as a host test checks. The prompt's last row always
+goes to a narrower step: a prompt of exactly 512 tokens takes one 256-row
+step and reads the rest in replay steps.
+
+On the resident single-lane server a second thread also reads the
+embedding rows of the next step while the card runs the current one.
+
+Single HL-225, Qwen4-35B-A3B, BF16 weights, head and KV, FP32 recurrent
+state, DFlash2, resident server with one lane of 262,144 positions, prompt
+steps of 256, 64 and 32 rows, greedy, 2026-12-23. No prompt row came from
+the prefix cache.
+
+| Prompt | Before (tok/s) | New (tok/s) |
+|---:|---:|---:|
+| 8,050 | 1,951 (older build) | 2,112 |
+| 29,538 | 1,970 / 1,968 | 2,163 / 2,178 / 2,178 |
+| 29,538, no drafting | not measured | 2,194 |
+| 117,382 | 1,937 (older build) | 2,160 |
+
+The replies at all three lengths and to four short prompts match the stored
+ones, and at 29,538 tokens the drafted reply equals the undrafted one. All
+three planted keys were found at 8K and at 32K tokens (depths 1, 50 and 99 %).
+The command pages of the 256-row step fell from 6,288 to 5,890.
+
+A second load switched the read-ahead on and off in turn. Its build had the
+same prompt steps, and a faster recurrence kernel that was switched off:
+
+| Prompt | Read-ahead off (tok/s) | Read-ahead on (tok/s) |
+|---:|---:|---:|
+| 8,050 | 2,112 / 2,121 | 2,105 / 2,165 |
+| 17,439 to 17,484 | 2,117 / 2,113 | 2,176 / 2,177 |
+| 29,538 | 2,120 / 2,112 / 2,109 | 2,163 / 2,179 / 2,174 |
+
+The programs of a 256-row step at position 25,600 took 115.8 ms, against
+125.3 ms before. No engine worked for 4.5 ms of it. At 8,050 tokens the
+read-ahead shows no clear gain: the host was busy, with a load of 70 to 124.
+
+In that load all ten 100-token replies to the 8,050 and 29,538-token prompts
+matched main's. Drafted and undrafted replies matched in seven chats, three
+of them about images, and on two prompts of 6,903 and 24,776 tokens, where all
+three planted codes were found. A second request reused 8,000 kept positions
+with the same reply.
+
+The plan was 87.50 GiB: weights 67.95, KV 5.78, state 8.01 (7.14 of it prefix
+cache), scratch 5.56, other 0.19. 95.25 GiB were free before the load. The
+device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the

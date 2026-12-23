@@ -140,16 +140,6 @@ macro_rules! base_contracts {
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
-                "argmax_fwd_bf16" => {
-                    let one = point::contract("argmax_fwd_bf16")?;
-                    const ABI: Signature = Signature::new(
-                        &[Input(Bf16), Output(I32)],
-                        &[&[248320, $rows], &[1, $rows]],
-                        &[],
-                        boxes([$rows, 1], [$rows / 16, 1]),
-                    );
-                    ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
-                }
                 "gaudium_hc_norm" => {
                     let one = hc::contract("gaudium_hc_norm")?;
                     const ABI: Signature = Signature::new(
@@ -282,7 +272,6 @@ mod tests {
                 "gaudium_moe_route",
                 "silu_fwd_bf16",
                 "gaudium_moe_act",
-                "argmax_fwd_bf16",
             ] {
                 let prog = contract(guid, rows, 36_864).expect(guid);
                 let boxes: u32 = prog

@@ -31,8 +31,6 @@ pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
 pub const MAX_CTX: u64 = 1_048_576;
 // The selection kernel ranks every four-token block of the context in one row.
 const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
-/// Residual rows a DFlash2 drafter reads of a finished target step.
-const TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
 /// MME tiles of one launched product: a single descriptor list.
 pub(in super::super) const LIST_TILES: u32 = 64;
 /// Independent lanes in the two-slot speculative replay layout.
@@ -311,7 +309,7 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64, layers: usize) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
     let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
     let mut reduced = Vec::new();
@@ -357,13 +355,19 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             active += 1;
         }
     }
-    if active != 40 * (4 + 2 * lists) {
+    if active != layers as u64 * (4 + 2 * lists) {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{rows}"
         ));
     }
     *blocks = reduced;
     Ok(())
+}
+
+/// Layers of a step that run their experts. A `prompt_only` tile leaves out the last layer's:
+/// their output leads only to the vocabulary product, which it does not have.
+const fn expert_layers(prompt_only: bool) -> usize {
+    super::LAYERS - prompt_only as usize
 }
 
 /// Sections of a step that reuses scratch between its layers, drained one after the other: every
@@ -477,6 +481,11 @@ impl RowsPlan {
         (self.prompt_only || self.striped_indexer).then_some(DRAINED_SECTIONS)
     }
 
+    /// Layers whose experts this step runs, the first ones of the model.
+    pub(in crate::engine::qwen4::direct) fn expert_layers(&self) -> usize {
+        expert_layers(self.prompt_only)
+    }
+
     /// Plan the target rows of one step. The widths share every model region.
     // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
@@ -567,11 +576,11 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, rows)?;
+        grouped_workspace(&mut kept, rows, expert_layers(true))?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
-            if b.members.iter().any(|(name, _, _)| TAPS.contains(name)) {
+            if b.members.iter().any(|(name, _, _)| graphs::Q4_DRAFT_TAPS.contains(name)) {
                 b.last = DRAINED_SECTIONS - 1;
             }
         }
@@ -786,7 +795,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, expert_layers(false))?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -1011,7 +1020,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, rows)?;
+            grouped_workspace(&mut kept, rows, expert_layers(false))?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();

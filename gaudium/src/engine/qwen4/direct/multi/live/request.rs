@@ -513,15 +513,20 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let from = lane.pos;
-            let keep = if primed { kept.next(&plan, from) } else { None };
             let on_image = |pos: usize, n: usize| self.vision.as_ref().is_some_and(|v| v.overlaps(pos, n));
-            let (input, n) = next_block(prompt, from, lane.limit, &wide, lane.settled(), keep, on_image)?;
+            let block = |from: usize, settled: bool| {
+                let keep = if primed { kept.next(&plan, from) } else { None };
+                next_block(prompt, from, lane.limit, &wide, settled, keep, on_image)
+            };
+            let (input, n) = block(from, lane.settled())?;
             let residual = match self.vision.as_ref().filter(|v| v.overlaps(from, n)) {
                 Some(tower) => Some(tower.residual(s, from, &input)?),
                 None => None,
             };
             let last = lane.pos + n == prompt.len();
-            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n))?;
+            // The tile this one leads to when it settles the lane. Another one reads its own rows.
+            let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
+            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?;
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
