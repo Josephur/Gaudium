@@ -804,7 +804,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             .transpose()?;
         let tall = l.tall();
         let prob = (tall && l.half_attention() && step::pages::sram_prob())
-            .then(|| sram.persistent(step::pages::PROB_SRAM, 128))
+            .then(|| sram.persistent(step::pages::prob_sram(l.geom.heads()), 128))
             .transpose()?;
         let n = step::pages::values8_bytes(&l);
         let values8 = (n > 0)
@@ -873,7 +873,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             }
         }
         if long {
-            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, choice.forms)?;
+            step::pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, choice.forms)?;
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
@@ -905,7 +905,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx, kv8)?;
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let mut lib = step::Library::new();
-            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
+            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
             let n = step::pages::values8_bytes(&l);
             let values8 = (n > 0 && fp8)
                 .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
@@ -918,7 +918,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
-                step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, forms)?;
+                step::pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, forms)?;
             }
             if l.half_attention() && l.paired() {
                 let mut a = l.bind(slab, 512, false)?;
@@ -962,11 +962,11 @@ fn full_context_lowering(seed: bool) -> Result<()> {
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
-        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None, commands::Forms::all(l.paged_groups()))?;
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), None, None, commands::Forms::all(l.paged_groups()))?;
         // Probability slots in SRAM after the prompt activations.
         let sram = Arena::sram(48 << 20)?
             .backing()
-            .subspan(14 << 20, step::pages::PROB_SRAM)?;
+            .subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
         // And the retained FP8 values after the slab.
         let v8 = step::pages::values8_bytes(&l);
         let values8 = (v8 > 0 && fp8)
@@ -974,7 +974,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
             .transpose()?
             .map(|a| a.backing());
         if fp8 {
-            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8, commands::Forms::all(l.paged_groups()))?;
+            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), Some(sram), values8, commands::Forms::all(l.paged_groups()))?;
             // Every value product of a 512-row resident program reads the
             // retained FP8 values, never the per-program conversion area.
             if let Some(v) = values8 {
@@ -1547,6 +1547,36 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
     })?;
     Ok(())
 }
+/// FP8 weights give the 8B's long prompts the halved attention, one tile at a time: its scores and
+/// values are those of heads of 128 channels, and each layer has retained values of its own.
+#[test]
+fn the_8b_reads_long_prompts_with_the_halved_attention() -> Result<()> {
+    for (_, s, mut d) in forms_8b() {
+        let ctx = 32_768;
+        plan_context(&mut d, ctx)?;
+        let gs = graphs_at(&s, &d, program_context(ctx));
+        let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
+        assert_eq!((l.half_attention(), l.copies_values(), l.paired()), (s.fp8_weights, s.fp8_weights, false));
+        let bytes = step::pages::values8_bytes(&l);
+        assert_eq!(bytes, if s.fp8_weights { 36 * ctx * 8 * 128 } else { 0 });
+        if bytes == 0 {
+            continue;
+        }
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let values = Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), bytes)?.backing();
+        let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
+        let forms = commands::Forms::all(l.paged_groups());
+        let plan = step::pages::Plan::new(&l, slab, &mut step::Library::unread(), "".as_ref(), Some(sram), Some(values), forms)?;
+        // TODO(rusty-bends-overhaul): the value products of a 512-row tile read every retained page
+        // of every layer, and nothing else.
+        let head = step::pages::GROUP_ROWS / 4 * 128;
+        let reads: std::collections::BTreeSet<_> = plan.value_reads(512).into_iter().collect();
+        let want: std::collections::BTreeSet<_> = (0..bytes / head).map(|i| (values.address() + i * head, head)).collect();
+        assert!(reads == want, "{} of {} heads of pages", reads.len(), want.len());
+    }
+    Ok(())
+}
+
 /// A model whose command pages are counted loads with prompt reuse off, as the command line does
 /// by default, and then neither keeps a prompt nor bills one.
 #[test]

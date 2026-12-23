@@ -375,9 +375,9 @@ impl Layout {
     }
     /// Whether two of those tiles run one layer apart. With BF16 weights they run one at a time:
     /// the products of both tiles would wait for the same HBM (36,448 prompt tokens read at
-    /// 3,419 tok/s in pairs and 3,654 one by one).
+    /// 3,419 tok/s in pairs and 3,654 one by one). So do heads the pair has no kernels for.
     pub(super) fn paired(&self) -> bool {
-        self.tall() && self.half_attention() && self.fp8 && pair512()
+        self.tall() && self.half_attention() && super::step::pages::pairs(self.geom.heads()) && self.fp8 && pair512()
     }
     /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
     pub(super) fn paged_groups(&self) -> u64 {
@@ -517,7 +517,7 @@ impl Layout {
         // own cross-layer activations and the scratch of attention layers,
         // where both tiles meet in one program. Other layer pools differ.
         let fp8 = d.sizes.keys().any(|name| name.starts_with("#raw."));
-        if pair512() && fp8 && super::step::pages::halved(geom.heads()) {
+        if pair512() && fp8 && super::step::pages::pairs(geom.heads()) {
             if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 512) {
                 let mut extra = Declare::default();
                 extra.inspect(512, g)?;

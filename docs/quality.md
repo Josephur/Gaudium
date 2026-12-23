@@ -123,6 +123,25 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
     --long-needles max/4 --timeout 3600 --out <dir>
 ```
 
+### Scores after a long prompt
+
+The suite's perplexity and agreement start from short prompts, so they never run the programs that
+read long prompts: a change to those needs `--long-score <tokens,...>` as well. For each length the
+prompt is that many tokens of `--long-text <file>` (use real text, not a synthetic one). The
+`--long-positions` tokens scored after it (default 1200) are the text that follows, then a third of
+them an exact quote from 40 % into the prompt. A model can continue a text from its last page alone,
+but it cannot quote what it did not read.
+
+Each variant reads each prompt once. That run gives the perplexity, the greedy choice at every
+position (`agreement` is the share where it equals the reference's) and `quote`, the share of quoted
+tokens that are the greedy choice. The bars below hold for each length by itself. `long-score.json`
+under `--out` keeps every choice.
+
+```bash
+tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> \
+    --long-score 30000,128000 --long-text <file> --out <dir>
+```
+
 ## Bars
 
 A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its

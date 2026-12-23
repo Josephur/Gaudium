@@ -367,18 +367,25 @@ impl Profile {
     }
 
     /// The command sets of a long context whose pages were counted, in the order `long_choices`
-    /// gives BF16 weights with 512-row tiles.
+    /// gives BF16 weights with 512-row tiles. The short programs of the first groups come before
+    /// them, and those of the others, which save a tile a page or two in many, after them.
     // TODO(rusty-bends-overhaul): every counted page is in the required set or in one item.
     fn counted_choices(self, bill: super::step::Bill, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
-        let [paged, one, eight, short] = bill.paged;
+        let [paged, one, eight, short, tail] = bill.paged;
         let mut required = self.required();
         required.command_pages += paged;
         let set = |g: Group| (Extra::Set(g), bill.groups[g as usize]);
-        let items = [
-            (Extra::One, one), (Extra::Eight, eight), (Extra::Short, short),
-            set(Prompt), set(Decode), set(Decode1K), set(Decode2K), set(Pairs), set(Paired2K), set(Decode3K), set(Tail2K),
-        ];
+        // (without short programs of a group, `tail` is zero)
+        let tails = |n: u64| std::iter::repeat_n((Extra::Tail, tail), if tail > 0 { n as usize } else { 0 });
+        let first = groups.min(FIRST_TAILS);
+        let items: Vec<_> = tails(first)
+            .chain([
+                (Extra::One, one), (Extra::Eight, eight), (Extra::Short, short),
+                set(Prompt), set(Decode), set(Decode1K), set(Decode2K), set(Pairs), set(Paired2K), set(Decode3K), set(Tail2K),
+            ])
+            .chain(tails(groups - first))
+            .collect();
         Self::select(required, Forms::NONE, &items, u64::MAX).map_err(|e| no_room(&e, groups, required, paged))
     }
 

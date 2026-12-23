@@ -1271,7 +1271,7 @@ fn print_usage() {
          \x20 GAUDIUM_DIRECT_SRAM_SCORES  0 = keep the BF16 attention scores of 512-row prompt\n\
          \x20                       tiles in HBM. Default on (with SRAM_PROB and FP8_VALUES): the\n\
          \x20                       two SRAM slots hold the scores instead, each head's attention\n\
-         \x20                       runs as two halves of three query heads, and the probabilities\n\
+         \x20                       runs as two halves of its query heads, and the probabilities\n\
          \x20                       go to HBM; 512 more command pages (token-identical).\n\
          \x20 GAUDIUM_DIRECT_DRAFT_SKIP  0 = compute the drafter context of every paired\n\
          \x20                       512-row prompt tile. Default on: a tile whose drafter ring rows\n\
@@ -1285,9 +1285,10 @@ fn print_usage() {
          \x20                       in Direct speculative decoding. Default 5 (minimum suffix\n\
          \x20                       match length; 4..=32 = custom minimum; token-identical).\n\
          \x20 GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention\n\
-         \x20                       program of a 512-row prompt tile to FP8 again. Default on: a\n\
-         \x20                       4 GiB FP8 copy of the attention V caches is kept, and each tile\n\
-         \x20                       converts only the pages it changed (token-identical).\n\
+         \x20                       program of a 512-row prompt tile to FP8 again. Default on:\n\
+         \x20                       an FP8 copy of the attention V caches is kept, half their size\n\
+         \x20                       in HBM, and each tile converts only the pages it changed\n\
+         \x20                       (token-identical).\n\
          \x20 GAUDIUM_DIRECT_VALUE_ROWS  0 = convert the whole page of each 512-row prompt tile\n\
          \x20                       in the FP8 copy of the attention V caches. Default on (with\n\
          \x20                       FP8_VALUES): each tile converts only its own rows, and a page's\n\

@@ -90,8 +90,8 @@ macro_rules! ring {
     };
 }
 
-const QS_PIN: [u8; 48]=pin("fb45eecc15db16bbefacfbddbe2f15d40af629bffe81d56c43894e0dfe4a2153cb22e9cdd7ab167df368399d9f82fc60");
-const SOFT16_PIN: [u8; 48]=pin("ebe09028ecf5e99d72e710814caeb4c055f521b1eb88b2592850b05e83ddefd86942302d3ff872c4c07e17dd6f4925b0");
+pub(super) const QS_PIN: [u8; 48]=pin("fb45eecc15db16bbefacfbddbe2f15d40af629bffe81d56c43894e0dfe4a2153cb22e9cdd7ab167df368399d9f82fc60");
+pub(super) const SOFT16_PIN: [u8; 48]=pin("ebe09028ecf5e99d72e710814caeb4c055f521b1eb88b2592850b05e83ddefd86942302d3ff872c4c07e17dd6f4925b0");
 
 macro_rules! half {
     ($t:literal, $base:literal) => {
@@ -185,7 +185,7 @@ macro_rules! qs {
         }
     }
 }
-const VN8_PIN: [u8; 48]=pin("ef4e0b7d59db09c308d4c732ad8bf4ae0b1eebd036769605c25f635a9d4eb7cd3d5f3d44b69fb0a1017a127e28fe424e");
+pub(super) const VN8_PIN: [u8; 48]=pin("ef4e0b7d59db09c308d4c732ad8bf4ae0b1eebd036769605c25f635a9d4eb7cd3d5f3d44b69fb0a1017a127e28fe424e");
 // The V pages of a whole group, or of the first one to three pages of a
 // prompt tile's last group.
 macro_rules! vnat8 {
@@ -199,7 +199,7 @@ macro_rules! vnat8 {
         }
     };
 }
-const VN8P_PIN: [u8; 48]=pin("7de476fe70a5c4caa06fe9aef6afd3d34eeae11d325c448642339297fdeb57bc0c5405dde3fe82933cfb3635cbca2f71");
+pub(super) const VN8P_PIN: [u8; 48]=pin("7de476fe70a5c4caa06fe9aef6afd3d34eeae11d325c448642339297fdeb57bc0c5405dde3fe82933cfb3635cbca2f71");
 // Pages range[0] through range[1] of a layer's whole V cache into its
 // retained FP8 copy, in the order of the per-program conversion.
 macro_rules! vnat8_pages {
@@ -213,7 +213,7 @@ macro_rules! vnat8_pages {
         }
     };
 }
-const VN8R_PIN: [u8; 48]=pin("19afaaa8199d6535d1ee4f6b3b4d2613a44ba5369d441bda9014d00056f2ce25f98738bb70b6f5ef4978b943bb800998");
+pub(super) const VN8R_PIN: [u8; 48]=pin("19afaaa8199d6535d1ee4f6b3b4d2613a44ba5369d441bda9014d00056f2ce25f98738bb70b6f5ef4978b943bb800998");
 // The whole 512-row steps holding rows range[2 slot] up to range[2 slot + 1]
 // of a layer's V cache into its retained FP8 copy, in the order of the
 // per-program conversion. The index space covers one step's 32 blocks and

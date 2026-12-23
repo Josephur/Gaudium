@@ -1268,7 +1268,7 @@ pub(super) fn run(
             && layout.half_attention()
             && step::pages::sram_prob()
         {
-            let bytes = step::pages::PROB_SRAM;
+            let bytes = step::pages::prob_sram(layout.geom.heads());
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct attention probabilities and zero tile exceed SRAM".into());
             }
@@ -1463,7 +1463,6 @@ pub(super) fn run(
                     slab.span(),
                     &mut lib,
                     &cfg.kernels_dir,
-                    load.model.fp8_weights,
                     prob_sram,
                     values8,
                     choice.forms,

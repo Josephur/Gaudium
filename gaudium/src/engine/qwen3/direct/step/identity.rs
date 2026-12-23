@@ -88,7 +88,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
         Ok(())
     };
     if l.long() {
-        let sram = Arena::sram(SRAM_BYTES)?.backing().subspan(14 << 20, pages::PROB_SRAM)?;
+        let sram = Arena::sram(SRAM_BYTES)?.backing().subspan(14 << 20, pages::prob_sram(l.geom.heads()))?;
         let n = pages::values8_bytes(&l);
         let values8 = (n > 0 && fp8)
             .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
@@ -97,7 +97,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
         let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
         let all = Forms::all(l.paged_groups());
         for (what, forms) in [("all", all), ("few", Forms { tails: all.tails, ..Forms::NONE })] {
-            let plan = pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, forms)?;
+            let plan = pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, forms)?;
             line(format!("pages {what}"), print(|p| plan.print(&lib, p))?);
         }
         if ctx != LONG {

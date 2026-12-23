@@ -1,7 +1,7 @@
 //! Contracts for the sizes of a checkpoint that `catalog.rs` lists nothing for: the listed text
 //! of a kernel, or its build for the model's heads, with the operands, scalars and index space
 //! its rule gives the node's own shapes. Each one is made once and kept, as the listed ones are.
-use super::*;
+use super::{paged::{QS_PIN, SOFT16_PIN, VN8P_PIN, VN8R_PIN, VN8_PIN}, *};
 use g2cf_exec::{
     packets::PacketError,
     tpc::{IndexSpace, KernelSpec, Operand, Tensor},
@@ -49,6 +49,14 @@ fn grid(rows: u32, heads: u32) -> Option<IndexSpace> {
     Some(space([rows, heads, 1, 1, 1], [bx[0], bx[1], 1, 1, 1]))
 }
 
+/// [`grid`] for a kernel that takes its rows two at a time: a block of rows is whole pairs.
+fn pairs(rows: u32, heads: u32) -> Option<IndexSpace> {
+    if rows < 24 {
+        return grid(rows, heads);
+    }
+    Some(space([rows, heads, 1, 1, 1], [rows.div_ceil(24).next_multiple_of(2), heads, 1, 1, 1]))
+}
+
 macro_rules! ops {
     ($($op:expr),+) => {{
         const OPS: &[Operand] = &[$($op),+];
@@ -73,6 +81,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     const OF: Operand = Output(F32);
     const OI: Operand = Output(I32);
     const O8: Operand = Output(Fp8_143);
+    const ONE: u32 = 1f32.to_bits();
     let shape = |file, text, ops, scalars: &[u32], space: Option<IndexSpace>| {
         Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space? })
     };
@@ -135,6 +144,32 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
                 && origin.is_multiple_of(4096) && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
         {
             shape("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, ops![F, I, OB, OF], &[*t, *n, keys, 0, 0, *origin], grid(rows, slots))
+        }
+        // the same softmax of BF16 scores in the unit of the scaled queries, into FP8 probabilities
+        ("gaudium_attn_softmax16", [t, n, 0, origin, 1], [&[keys, rows, slots], &[1], out, stats])
+            if keys > 0 && keys <= 4096 && keys.is_multiple_of(512) && rows.is_multiple_of(*t) && slots.is_multiple_of(*n)
+                && (*n == 1 || *origin == 0) && origin.is_multiple_of(4096) && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
+        {
+            shape("attn_softmax16poly_gaudi2.o", SOFT16_PIN, ops![B, I, O8, OF], &[*t, *n, 0, *origin], pairs(rows, slots))
+        }
+        // the queries in that unit
+        ("gaudium_attn_qs16", [], [&[width, rows, heads], out]) if whole(width) && **out == [width, rows, heads] => {
+            shape("attn_qs16_gaudi2.o", QS_PIN, ops![B, OB], &[], grid(rows, heads))
+        }
+        // whole pages of values for FP8 products; and pages or 512-row steps of a layer's cache,
+        // whose `heads` K/V heads of a page follow each other, into its FP8 copy
+        ("gaudium_attn_vnat8", [], [&[width, 4096, slots], out]) if whole(width) && slots > 0 && **out == [width, 4096, slots] => {
+            shape("attn_vnat8_gaudi2.o", VN8_PIN, ops![B, O8], &[ONE], Some(space([256, slots, 1, 1, 1], [11, slots, 1, 1, 1])))
+        }
+        ("gaudium_attn_vnat8p", [heads], [&[width, 4096, slots], &[2], out])
+            if whole(width) && *heads > 0 && slots > 0 && slots.is_multiple_of(*heads) && **out == [width, 4096, slots] =>
+        {
+            shape("attn_vnat8p_gaudi2.o", VN8P_PIN, ops![B, I, O8], &[ONE, *heads], Some(space([256, *heads, 1, 1, 1], [11, *heads, 1, 1, 1])))
+        }
+        ("gaudium_attn_vnat8r", [heads, slot @ (0 | 1)], [&[width, 4096, slots], &[4], out])
+            if whole(width) && *heads > 0 && heads.is_multiple_of(2) && slots > 0 && slots.is_multiple_of(*heads) && **out == [width, 4096, slots] =>
+        {
+            shape("attn_vnat8r_gaudi2.o", VN8R_PIN, ops![B, I, O8], &[ONE, *heads, *slot], Some(space([32, *heads, 1, 1, 1], [3, heads / 2, 1, 1, 1])))
         }
         // the fold of `n` pages, one row at a time or (a second parameter of 2) two
         ("gaudium_attn128_combine", [n, build @ (1 | 2)], [&[128, rows, slots], stats, &[128, r, heads]])
@@ -259,11 +294,39 @@ mod tests {
             assert!((1..=24).contains(&boxes), "{what}: {:?}", made.space);
             seen.insert(e.guid);
         }
-        let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_softmax_chunk gaudium_df_ids gaudium_df_topk1 \
+        let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_qs16 gaudium_attn_softmax16 gaudium_attn_softmax_chunk gaudium_attn_vnat8 gaudium_df_ids gaudium_df_topk1 \
             gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_fused_add_norm \
             gaudium_fused_add_norm_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
+    }
+
+    /// The halved attention of heads of 128 channels: every launch covers its rows in one box per
+    /// TPC at most, and the softmax takes them in whole pairs.
+    #[test]
+    fn the_halved_attention_of_narrow_heads_has_contracts() {
+        let space = |guid: &str, params: &[u32], dims: &[&[u32]]| {
+            let s = rule(guid, params, dims).unwrap_or_else(|| panic!("{guid} {params:?} {dims:?}")).space;
+            let boxes: u32 = (0..5).map(|i| s.grid[i].div_ceil(s.box_size[i])).product();
+            assert!((1..=24).contains(&boxes), "{guid} {dims:?}: {boxes} boxes");
+            s
+        };
+        for t in [64, 128, 256, 512] {
+            space("gaudium_attn_qs16", &[], &[&[128, 4 * t, 8], &[128, 4 * t, 8]]);
+            for (rows, slots) in [(4 * t, 8), (4 * t, 1), (2 * t, 1)] {
+                let score = [4096, rows, slots];
+                let s = space("gaudium_attn_softmax16", &[t, 1, 0, 8192, 1], &[&score, &[1], &score, &[64, 2, rows, slots]]);
+                assert!(s.box_size[0].is_multiple_of(2) && s.grid[0] == rows && s.box_size[1] == slots);
+            }
+        }
+        let cache = [128, 4096, 64];
+        let s = space("gaudium_attn_vnat8r", &[8, 1], &[&cache, &[4], &cache]);
+        assert_eq!((s.grid[0], s.grid[1]), (32, 8));
+        space("gaudium_attn_vnat8p", &[8], &[&cache, &[2], &cache]);
+        space("gaudium_attn_vnat8", &[], &[&cache, &cache]);
+        // (pages of another number of heads, or a slot past the two ranges)
+        assert!(rule("gaudium_attn_vnat8r", &[6, 0], &[&cache, &[4], &cache]).is_none());
+        assert!(rule("gaudium_attn_vnat8r", &[8, 2], &[&cache, &[4], &cache]).is_none());
     }
 
     /// A contract is made once, holds for its own launch only, and never for shapes that disagree.
