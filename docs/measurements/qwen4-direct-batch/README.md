@@ -541,6 +541,48 @@ The HBM plans did not change: 56.13 GiB in FP8, 57.37 with FP8 experts only and
 262,144 positions. Loading peaked at 33.0 GB of host memory in FP8 and 2.7 GB in
 BF16. HBM traffic was not measured.
 
+### Expert slots of 64 rows in wide steps
+
+A wide step collects the rows of each expert into slots, and every slot reads
+its expert's matrices once. The slots of steps above 64 rows now hold 64 rows
+instead of 32, so 512 rows need at most 316 slots in five lists, not 376 in six.
+The step at position 6,144 of the 8,050-token prompt used 187 slots a layer
+instead of 238. The height and the number of slots in a list are values of the
+pass (`SlotShape` in `engine/direct_experts.rs`), separate from its rows. Steps
+of 64 rows and fewer keep slots of eight.
+
+One card load of each form, 2026-12-23, with the setup of the section above. The
+numbers before are the ones of that section.
+
+| Weights | Prompt tokens | 32 rows a slot (tok/s) | 64 rows a slot (tok/s) | Gain |
+|---|---:|---:|---:|---:|
+| FP8 | 8,050 | 3,083 / 3,095 | 3,115 / 3,121 | 0.9 % |
+| FP8 | 29,538 | 3,195 / 3,217 | 3,211 / 3,244 | 0.7 % |
+| BF16 | 8,050 | 2,796 | 2,871 / 2,873 | 2.7 % |
+| BF16 | 29,538 | 2,920 / 2,920 | 3,002 / 3,003 | 2.8 % |
+| FP8 experts only | 8,050 | 2,926 / 2,932 | 2,946 / 2,952 | 0.7 % |
+| FP8 experts only | 29,538 | 3,036 / 3,042 | 3,064 / 3,064 | 0.8 % |
+
+A list of 64-row slots costs more than one of 32-row slots, which is why FP8 gains
+so little. In the FP8 trace the first product and its activation took 128, 118,
+127, 103, 33 and 32 us a list before and take 184, 132, 142, 34 and 32 now: 524
+instead of 541 us a layer. The activation sets this time. A core takes three slots
+of a list, so the busiest one can now get 192 rows instead of 96, and on the TPC
+simulator the kernel needs 990 cycles a row. The second product takes 30 to 42 us
+a list in both. The device programs of the step took 151.8 ms instead of 153.5.
+
+Every greedy reply has the token hash it had with 32 rows a slot. For FP8, steps of
+512 and of 64 rows gave the same reply and the same 24 log-probabilities for the
+8,050-token prompt, and all three keys at depths of 1, 50 and 99 % of a 129,372-token
+log were found, read at 3,049 tok/s. In the other two
+forms those two checks are not measured.
+
+The HBM plans did not change (56.13 GiB in FP8, 57.37 with FP8 experts only, 87.49
+in BF16, with 95.25 free before each load). Dropping one list frees 351 command
+pages in the 512-row program. The largest context loaded was 262,144 positions.
+Loading peaked at 32.9 GB of host memory in FP8 and 2.8 GB in BF16. HBM traffic was
+not measured.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the

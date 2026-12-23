@@ -22,6 +22,7 @@ use crate::core::qwen4::{
     qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols, qsa_sub_coff,
     validate_q4_hc, validate_q4_ple_layer_id,
 };
+use crate::engine::mme_moe::DirectGrouped;
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
@@ -2375,7 +2376,7 @@ fn append_q4_decoder_slots_mode(
     routed_group: u64,
     chunked_qsa: bool,
     keep_cal: bool,
-    direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
+    direct_prompt: Option<DirectGrouped>,
 ) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -3053,7 +3054,7 @@ fn append_q4_decoder_trunk_slots_mode(
     lmax: u64,
     write_ckpt: bool,
     gdn_fast: bool,
-    direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
+    direct_prompt: Option<DirectGrouped>,
 ) -> (Vec<TensorId>, Option<TensorId>) {
     let qsa_plan = if direct_prompt.is_some() { QsaPlan::Whole } else { QsaPlan::Unsplit };
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -3162,8 +3163,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
             "direct wide prompt step requires routed Qwen4 experts (got T={rows})"
         ));
     }
-    let grouped =
-        crate::engine::mme_moe::DirectGrouped::new(rows, spec.experts_per_tok, spec.n_experts)?;
+    let grouped = DirectGrouped::new(crate::engine::direct_experts::pass(spec, rows))?;
     spec.qwen4.as_ref().ok_or("direct wide prompt step requires a Qwen4 spec")?;
     let hid = spec.hidden;
 

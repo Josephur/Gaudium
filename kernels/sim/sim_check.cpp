@@ -1996,6 +1996,51 @@ static std::string case_direct_wave_plan(Glue& g) {
     return "";
 }
 
+// The grouping of a wide prompt step against a plain model of it: the position of every assignment, the count and the word
+// of every slot, for both slot heights, spread and skewed routes and an ID outside the bank.
+static std::string case_direct_rows_group(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(29);
+    for (uint32_t rows : {32u, 64u}) {
+        for (uint32_t T : {128u, 512u, 2048u}) {
+            const uint32_t S = (256 + (8 * T - 256) / rows + 63) / 64 * 64;
+            for (int form = 0; form < 4; ++form) {   // spread, skewed, one expert takes the most slots, a bad ID
+                Buf ids(DATA_I32, {8, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {S}), counts(DATA_I32, {S});
+                for (uint32_t i = 0; i < 8 * T; ++i)
+                    ints(ids)[i] = form == 1 ? static_cast<int>(rng() % 256 * (rng() % 256) / 256) : form == 2 ? static_cast<int>(std::min(i, 255u)) : static_cast<int>(rng() % 256);
+                if (form == 3) ints(ids)[8 * T - 1] = 256;
+                for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+                std::string e = simulate(g, "direct_rows_group_wide", {&ids}, {&pos, &words, &counts}, {rows}, nullptr, false, 1);
+                if (!e.empty()) return e;
+                std::vector<int32_t> open(256, -1), count(S, 0), word(S, 0), at(8 * T, -1);
+                uint32_t used = 0;
+                for (uint32_t i = 0; form != 3 && i < 8 * T; ++i) {
+                    int32_t& slot = open[ints(ids)[i]];
+                    if (slot < 0 || count[slot] == static_cast<int32_t>(rows)) slot = static_cast<int32_t>(used++);
+                    at[i] = slot * static_cast<int32_t>(rows) + count[slot]++;
+                    word[slot] = ints(ids)[i] | count[slot] << 16;
+                }
+                if (form == 3) word[0] = 0x1ffff;
+                const std::string where = " at " + std::to_string(T) + " rows, " + std::to_string(rows) + " a slot, form " + std::to_string(form);
+                if (used > S) return "the lists do not hold every slot" + where;
+                if (memcmp(at.data(), ints(pos), 32 * T)) return "wrong position" + where;
+                if (memcmp(count.data(), ints(counts), 4 * S)) return "wrong count" + where;
+                if (memcmp(word.data(), ints(words), 4 * S)) return "wrong word" + where;
+            }
+        }
+    }
+    // a slot height the lists were not sized for groups nothing
+    Buf ids(DATA_I32, {8, 128}), pos(DATA_I32, {8, 128}), words(DATA_I32, {320}), counts(DATA_I32, {320});
+    for (uint32_t rows : {0u, 8u, 48u, 128u}) {
+        for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        std::string e = simulate(g, "direct_rows_group_wide", {&ids}, {&pos, &words, &counts}, {rows}, nullptr, false, 1);
+        if (!e.empty()) return e;
+        for (Buf* b : {&pos, &words, &counts})
+            if (std::any_of(b->bytes.begin(), b->bytes.end(), [](uint8_t x) { return x != 0xa5; })) return "grouped with " + std::to_string(rows) + " rows a slot";
+    }
+    return "";
+}
+
 // mg_sigmoid.h through the two kernels that expose its two results: the activation with an up branch of ones stores
 // bf16(g * sigmoid(g)), the attention gate with an attention output of ones stores bf16(sigmoid(g)). Every one of the
 // 65,536 bf16 encodings of g is given once. Each table is pinned by a digest (the kernels built on the header must keep
@@ -2121,6 +2166,7 @@ static const Case CASES[] = {
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},
     {"direct_gdn_block_replay", case_direct_gdn_block_replay},
+    {"direct_rows_group", case_direct_rows_group},
     {"direct_silu", case_direct_silu},
     {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},
