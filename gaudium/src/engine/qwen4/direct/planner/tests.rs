@@ -606,4 +606,3 @@ fn token_plan_keeps_the_hot_set_and_moves_only_late_cache_gathers() {
     }
     assert_eq!(moved.len(), 14);
 }
-
