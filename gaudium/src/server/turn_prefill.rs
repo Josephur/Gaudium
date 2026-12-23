@@ -29,7 +29,7 @@ use crate::signals::LoadStop;
 
 /// The text the next message is rendered as while the opening is cut: private-use characters,
 /// which no template rewrites and no client sends.
-const MARK: &str = "\u{E000}gaudium-next-turn\u{E001}";
+pub(super) const MARK: &str = "\u{E000}gaudium-next-turn\u{E001}";
 
 /// A pending turn prefill: the opening's tokens, for model `idx`.
 pub(super) struct TurnJob {
@@ -129,8 +129,7 @@ pub(super) fn next_turn_body(val: &JsonValue, reply: JsonValue, first_call: Opti
 /// template does not show the placeholder.
 pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue) -> Option<(Vec<i32>, bool)> {
     let prompt = prepare_prompt(a2ui, m, body).ok()?;
-    let at = prompt.text.find(MARK)?;
-    Some((m.tokenizer.encode(&prompt.text[..at], true), !prompt.media.is_empty()))
+    Some((prompt.encode_until(&m.tokenizer, MARK)?, !prompt.media.is_empty()))
 }
 
 /// After a reply: leaves the next turn's opening pending when the verified rule wants it.

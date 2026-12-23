@@ -199,6 +199,9 @@ pub struct ChatPrompt {
     /// tokenized with its own special-token flag (`None`: `text` is tokenized whole, with
     /// special tokens recognized).
     pub segments: Option<Vec<Qwen4Segment>>,
+    /// The message data holds media markers, which stay text (`None`: it holds none, or the model has
+    /// a segment protocol).
+    pub typed: Option<super::typed_markers::Typed>,
 }
 
 fn object(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -413,31 +416,33 @@ fn convert_parts(
     })
 }
 
+/// Whether a content part is an image, a video or an audio clip.
+pub fn is_media_part(p: &JsonValue) -> bool {
+    matches!(
+        p.get("type").and_then(JsonValue::as_str),
+        Some(
+            "image_url"
+                | "image"
+                | "input_image"
+                | "input_video"
+                | "video"
+                | "video_url"
+                | "input_audio"
+                | "audio"
+                | "audio_url"
+        )
+    )
+}
+
 /// Whether any message of a request body holds an image or a video part.
 pub fn has_media_parts(body: &JsonValue) -> bool {
-    let media = |p: &JsonValue| {
-        matches!(
-            p.get("type").and_then(JsonValue::as_str),
-            Some(
-                "image_url"
-                    | "image"
-                    | "input_image"
-                    | "input_video"
-                    | "video"
-                    | "video_url"
-                    | "input_audio"
-                    | "audio"
-                    | "audio_url"
-            )
-        )
-    };
     body.get("messages")
         .and_then(JsonValue::as_array)
         .is_some_and(|msgs| {
             msgs.iter().any(|m| {
                 m.get("content")
                     .and_then(JsonValue::as_array)
-                    .is_some_and(|parts| parts.iter().any(media))
+                    .is_some_and(|parts| parts.iter().any(is_media_part))
             })
         })
 }
@@ -461,7 +466,7 @@ pub fn has_audio_parts(body: &JsonValue) -> bool {
 }
 
 /// One tool call of an assistant message, its `arguments` as an object (clients send JSON text).
-fn convert_tool_call(call: &JsonValue) -> Result<JsonValue, String> {
+pub(super) fn convert_tool_call(call: &JsonValue) -> Result<JsonValue, String> {
     let mut c = call.clone();
     let nested = c.get("function").is_some_and(|f| f.as_object().is_some());
     let func = if nested {
@@ -772,6 +777,7 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         ignored,
         media,
         segments: None,
+        typed: None,
     })
 }
 
@@ -1039,6 +1045,7 @@ pub fn render_qwen4_chat(format: &OutputFormat, body: &JsonValue) -> Result<Chat
         ignored,
         media,
         segments: Some(segs),
+        typed: None,
     })
 }
 
