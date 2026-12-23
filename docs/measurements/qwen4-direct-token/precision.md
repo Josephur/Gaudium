@@ -84,6 +84,16 @@ Experts-only FP8 misses the agreement bar too. It disagrees with BF16 at
 FP8 forms differ from each other at 50. It ran at a context of 36,864
 instead of 4,096 and on a later SDK.
 
+The 47 positions are spread over the stream, 0 to 12 in each stretch of 32,
+in both forms. FP8's own pick led BF16's token by at most 1 logit at 30 of
+them. It led by more than 2 at 6 (full FP8) and 7 (experts only), and by
+4.4 at most. Many are close calls, but not all. BF16's own margins were not
+logged.
+
+The BF16 stream was made with `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT` off, as
+were all four scoring runs. A second BF16 load, at another context,
+reproduced all 256 tokens.
+
 Sampled rows of every expert and dense matrix in all 40 layers show
 where the weight error is: everywhere alike. It is 2.66 % (RMS) per
 matrix type, 3.09 % in the worst expert matrix and 4.85 % in the worst
