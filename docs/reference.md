@@ -1312,7 +1312,11 @@ Qwen prefill environment variables:
   GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
-                        steps keep replay. The default is 0.
+                        steps keep replay. Long prompts then read in tiles of
+                        512 rows (256 or 128 where 512 do not fit). Where command
+                        pages are left, a second program reads the first quarter
+                        of the context without scoring the rest of it: same
+                        output, sooner. The default is 0.
                         On a routed server it applies to the one-lane aliases
                         with a drafter, at any context, and changes no other alias.
 

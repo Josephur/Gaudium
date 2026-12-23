@@ -1317,7 +1317,11 @@ fn print_usage() {
          \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
-         \x20                       steps keep replay. The default is 0.\n\
+         \x20                       steps keep replay. Long prompts then read in tiles of\n\
+         \x20                       512 rows (256 or 128 where 512 do not fit). Where command\n\
+         \x20                       pages are left, a second program reads the first quarter\n\
+         \x20                       of the context without scoring the rest of it: same\n\
+         \x20                       output, sooner. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\

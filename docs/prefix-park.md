@@ -225,7 +225,10 @@ the ones a request with `cache_prompt: false` gets.
   whose widest is 32 or 8), at the end of a full block that is not the prompt's last. Every indexer
   block entry below it is then complete, and the drafter has read it as context. The state there
   does not depend on the widths of the blocks before it, so a request may resume at a position
-  that its own cold read would cross inside a 256-row block.
+  that its own cold read would cross inside a wider block.
+- **Spacing far behind the end:** positions half a wide block or more behind the last one move down
+  to a multiple of the widest prompt width that loaded. The prompt then goes in wide blocks up to
+  its last two, and only those give way to 64-row blocks.
 - **The prompt pass goes by those positions:** no block runs past a position the plan keeps, and
   after an image, which leaves the pass on a multiple of 8 rows only, 8- and 32-row blocks lead
   back to a multiple of 64. A prompt with images also keeps the last position up to the end of
