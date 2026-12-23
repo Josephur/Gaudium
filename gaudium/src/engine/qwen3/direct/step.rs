@@ -279,11 +279,16 @@ impl Lower<'_> {
     }
     /// Emit the products of one 256-row half of a 512-row FP8 projection.
     fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
-        if d.kind != Format::Quant || d.m != 512 || d.batches != 1 {
+        let input_bytes = match d.kind {
+            Format::Quant => 1,
+            Format::Bf16 => 2,
+            _ => 0,
+        };
+        if input_bytes == 0 || d.m != 512 || d.batches != 1 {
             return Err(format!("unsplittable projection {d:?}").into());
         }
         let half = Dense { m: 256, ..d };
-        let rows_in = 256 * u64::from(d.k);
+        let rows_in = input_bytes * 256 * u64::from(d.k);
         let rows_out = 2 * 256 * u64::from(d.n);
         if a.bytes() != 2 * rows_in || raw.bytes() != 2 * rows_out {
             return Err(format!("unexpected split projection buffers {d:?}").into());
@@ -678,6 +683,12 @@ impl Lower<'_> {
             batches,
         };
         let front = self.front_halves() && n.name.ends_with("_qkvz_gemm");
+        if !quant && front && !small && (m, k, cols, batches) == (512, 5120, 16384, 1) {
+            for h in 0..2 {
+                self.half_gemm(d, a, b, raw, h)?;
+            }
+            return Ok(());
+        }
         if quant
             && !small
             && self.halves()

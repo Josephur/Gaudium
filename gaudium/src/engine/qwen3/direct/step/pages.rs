@@ -806,7 +806,6 @@ impl Plan {
         if !l.long()
             || field.offset < l.state_end
             || field.bytes != bytes(l.prompt_rows, l.kv_rows())
-            || (l.prompt_rows > 256 && !fp8)
         {
             return Err("invalid long context slab".into());
         }
@@ -908,7 +907,7 @@ impl Plan {
                 jobs.insert(Key::Answer(layer, t), Job::copy(&[(x.answer, ao)])?);
                 // Paired tiles with glue carry their query and fold inside
                 // their own sections.
-                if t == 512 && crate::engine::qwen3::direct::layout::pair512() && !tall_glue() {
+                if t == 512 && crate::engine::qwen3::direct::layout::pair512() && !(fp8 && tall_glue()) {
                     let mut late = l.bind(slab, t, true)?;
                     late.pair = true;
                     let name = |key: &str| format!("L{layer}_{key}");

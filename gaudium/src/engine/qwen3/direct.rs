@@ -102,7 +102,7 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, Gr
     for t in [64, 128, 256] {
         graphs.push((t, prompt_tile(s, ctx, dc, t.into())));
     }
-    if ctx >= LONG && s.fp8_weights {
+    if ctx >= LONG {
         graphs.push((512, prompt_tile(s, ctx, dc, 512)));
     }
     graphs

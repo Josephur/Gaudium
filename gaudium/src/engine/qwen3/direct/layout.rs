@@ -663,7 +663,7 @@ impl Local {
         if fp8 {
             14 << 20
         } else {
-            19 << 20
+            38 << 20
         }
     }
     pub(super) fn new(area: Span, fp8: bool) -> Result<Self> {
@@ -676,7 +676,7 @@ impl Local {
     // read before the same physical slice is assigned to the next layer.
     // TODO(rusty-bends-overhaul): every site of a tile fits the bank.
     pub(super) fn rows(mut self, t: u32) -> Result<Self> {
-        if !(t == 256 || (t == 512 && self.fp8)) {
+        if !matches!(t, 256 | 512) {
             return Err(format!("unqualified prompt SRAM tile T{t}").into());
         }
         self.rows = t.into();

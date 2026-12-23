@@ -22,6 +22,9 @@ pub(super) const SIDE8_SPLIT: &[usize]=&[2,3,4,5,6,7,8,9,0,12,1,10,11];
 // scale, convolution and norm, so the first half's prep overlaps the second
 // half's projection.
 pub(super) const SIDE8_HALVES: &[usize] = &[4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 16, 1, 12, 13, 3, 14, 15];
+// The same with BF16 products, which have no scale: QKVZ of both halves, eight BA products, the
+// convolution and norm of each half, and the gate.
+pub(super) const SIDE8_DENSE: &[usize] = &[2, 3, 4, 5, 6, 7, 8, 9, 0, 14, 1, 10, 11, 12, 13];
 const SIDE4_SPLIT: &[usize] = &[2, 3, 4, 5, 0, 8, 1, 6, 7];
 const SIDE4_B: &[usize] = &[1, 2, 3, 4, 0, 6, 5];
 const SIDE_Q: &[usize] = &[2, 0, 4, 1, 3]; // BA, QKVZ, gate, scale, prep
@@ -38,7 +41,7 @@ impl GateOrder {
                 || start > len
                 || pattern.len() > len - start
                 || ![
-                    SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
+                    SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
                     SIDE_Z2, SIDE_Z4,
                 ]
                 .contains(&pattern)
@@ -85,7 +88,7 @@ impl GateOrder {
         for &(start, pat) in &self.runs {
             // A seeded T512 split layer adds AX and X to their seeds. Check
             // the recurrence after this run is still exactly that.
-            if (pat == SIDE8_SPLIT || pat == SIDE8_HALVES) && mode != super::chunk::Seed::Base {
+            if [SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE].contains(&pat) && mode != super::chunk::Seed::Base {
                 let half = mode == super::chunk::Seed::SeededHalf;
                 super::chunk::validate_seeded(&again, start + pat.len(), half, self.halves)?;
             }
@@ -131,8 +134,8 @@ pub(super) fn schedule_gates(
         let q = n.guid == "fp8_gemm_bf16";
         let mm = if q { "fp8_gemm_bf16" } else { "gemm" };
         // A halved native front issues each QKVZ half with its own scale.
-        let front = q && native && !packed && halves && width == 512;
-        let count = if front { 4 } else { 1 + usize::from(q) + usize::from(packed) };
+        let front = native && !packed && halves && width == 512;
+        let count = if front { 2 * (1 + usize::from(q)) } else { 1 + usize::from(q) + usize::from(packed) };
         let (p, first) = &bounds[i];
         let mut next = first.start;
         let mut check = |j: usize, end: &str, guid: &str, calls: usize| -> Result<()> {
@@ -153,7 +156,7 @@ pub(super) fn schedule_gates(
         let slices = (width as usize).div_ceil(64);
         check(1, "ba_gemm", "gemm", slices)?;
         let prep = if front { 4 } else { 2 };
-        let split= q && native && matches!(width,256|512) && bounds.get(i+2).is_some_and(|e|e.1.len()==prep);
+        let split= (q || front) && native && matches!(width,256|512) && bounds.get(i+2).is_some_and(|e|e.1.len()==prep);
         check(2,"gdn_prep","gaudium_gdn_prep",if split{prep}else{1})?;
         check(3, "gdn_gate", "gaudium_gdn_gate", 1)?;
         layers += 1;
@@ -181,16 +184,19 @@ pub(super) fn schedule_gates(
             (1, false) => SIDE_B,
             (2, true) => SIDE2_Q,
             (2, false) => SIDE2_B,
-            (8, true) if split => {
+            (8, _) if split && (q || front) => {
                 // A seeded layer must still lower as one recurrence, then
                 // the two split output stages.
                 if super::chunk::seed_mode() != super::chunk::Seed::Base {
                     let calls = super::chunk::recurrence_calls(8, true, super::chunk::seed_rounds());
                     check(4, "gdn", "gaudium_gdn_f32", calls)?;
                     // Norm and gate, once per 256-row half when halved.
-                    check(5, "gdn_post", "gaudium_gdn_post_fp8", if halves { 4 } else { 2 })?;
+                    let post = if q { "gaudium_gdn_post_fp8" } else { "gaudium_gdn_post" };
+                    check(5, "gdn_post", post, if halves { 4 } else { 2 })?;
                 }
-                if front {
+                if !q {
+                    SIDE8_DENSE
+                } else if front {
                     SIDE8_HALVES
                 } else {
                     SIDE8_SPLIT
@@ -219,7 +225,7 @@ mod tests {
     #[test]
     fn only_disjoint_gate_moves_are_allowed() {
         for pattern in [
-            SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
+            SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
             SIDE_Z2, SIDE_Z4,
         ] {
             let mut schedule = GateOrder {

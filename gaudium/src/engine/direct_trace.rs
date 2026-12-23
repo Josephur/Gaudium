@@ -218,6 +218,81 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
     Ok(())
 }
 
+/// Time split of one prompt tile whose programs are submitted one at a time, by kind of program
+/// (layer numbers removed). Tiles count as submissions of `GAUDIUM_DIRECT_STEP_PROF`: the tiles
+/// inside its window run every program with queue markers, and the tile on either side of the
+/// window runs as always and reports its wall time alone, to compare with.
+pub(crate) struct TileProfile {
+    call: u64,
+    start: std::time::Instant,
+    traced: bool,
+    kinds: BTreeMap<String, Split>,
+    refused: BTreeMap<String, u64>,
+}
+
+impl TileProfile {
+    /// Counts a prompt tile, or a pair submitted as one; `None` for one that reports nothing.
+    pub(crate) fn begin() -> Option<Self> {
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let traced = reports(call);
+        (traced || reports(call + 1) || (call > 0 && reports(call - 1))).then(|| Self {
+            call,
+            start: std::time::Instant::now(),
+            traced,
+            kinds: BTreeMap::new(),
+            refused: BTreeMap::new(),
+        })
+    }
+
+    /// Runs `dag` with queue markers. `false`: this tile is not traced, or the program cannot
+    /// be; nothing ran and the caller submits it as always.
+    pub(crate) fn run(&mut self, s: &mut DagSession, dag: &PreparedDag, name: &str) -> Result<bool, Error> {
+        if !self.traced {
+            return Ok(false);
+        }
+        let kind = kind_of(name);
+        let mut plan = match s.prepare_split_queue_trace(&[dag]) {
+            Ok(plan) => plan,
+            Err(_) => {
+                *self.refused.entry(kind).or_default() += 1;
+                return Ok(false);
+            }
+        };
+        let shot = s.run_prepared_split_queues(&mut plan);
+        s.release_split_queue_trace(plan)?;
+        let cover = shot?.queues.post_fence_coverage;
+        self.kinds.entry(kind).or_default().add(&Split::of(cover.span_ticks, &cover.ticks), 1);
+        Ok(true)
+    }
+
+    pub(crate) fn finish(self, what: &str) {
+        let wall = self.start.elapsed().as_secs_f64() * 1e3;
+        eprintln!("[direct-tile] call={} {what}: wall_ms={wall:.3}{}", self.call, if self.traced { " (traced)" } else { "" });
+        let mut all = Split::default();
+        for (kind, split) in &self.kinds {
+            all.add(split, 1);
+            eprintln!("[direct-tile] call={} {kind}: {split}", self.call);
+        }
+        if self.traced {
+            eprintln!("[direct-tile] call={} total: {all}", self.call);
+        }
+        for (kind, n) in &self.refused {
+            eprintln!("[direct-tile] call={} {kind}: {n} programs cannot be traced", self.call);
+        }
+    }
+}
+
+/// A program's name without its layer numbers (`L12_core+L13_h` is `L_core+L_h`).
+fn kind_of(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if !(c.is_ascii_digit() && out.ends_with('L')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// An engine class left out of Direct programs for a timing run (`GAUDIUM_DIRECT_SKIP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Skip {
@@ -319,6 +394,13 @@ fn culprit(nodes: &[Node], at: usize, marks: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_kinds_drop_the_layer_number() {
+        assert_eq!(kind_of("L12_core+L3_h"), "L_core+L_h");
+        assert_eq!(kind_of("ctx_concat"), "ctx_concat");
+        assert_eq!(kind_of("L0_mlp_512"), "L_mlp_512");
+    }
 
     #[test]
     fn step_window_is_first_and_count() {

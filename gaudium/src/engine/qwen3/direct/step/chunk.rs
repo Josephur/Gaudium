@@ -127,7 +127,8 @@ pub(super) fn with_kh<T>(on: bool, f: impl FnOnce() -> T) -> T {
 // TODO(rusty-bends-overhaul): only a split long FP8 512-row tile (eight
 // chunks) selects seed updates. Every other tile lowers exactly as Base.
 pub(super) const fn admit(mode: Seed, chunks: u32, split: bool, rows: u32, fp8: bool) -> Seed {
-    if chunks == 8 && split && rows == 512 && fp8 {
+    let _ = fp8;
+    if chunks == 8 && split && rows == 512 {
         mode
     } else {
         Seed::Base
@@ -457,6 +458,15 @@ fn split_post()->(Program,Program){
     );
     (a,b)
 }
+/// The output gate of a 256-row half with BF16 weights, after `split_post`'s norm.
+fn split_post_bf16() -> Program {
+    signature!("gdn_postb_gaudi2.o",pin("cc2c6f169ecfd4d68ac2e4d63da759cb8a8365450e6a56a1434c8217f9f6fe761b5b9b69c720231dccbd637fb1a82f8a"),
+        space([48,4,1,1,1],[8,1,1,1,1]),[256,64,64],
+        Input(F32)=>[128,128,48,4], Input(Bf16)=>[16384,256],
+        Input(F32)=>[128], Input(F32)=>[64,256,48],
+        Output(Bf16)=>[6144,256],
+    )
+}
 fn double_prep()->(Program,Program){
     let a=signature!("direct_prompt_prepa_gaudi2.o",pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9"),
         space([80,8,1,1,1],[14,2,1,1,1]),[512,64<<16,64],
@@ -680,11 +690,14 @@ impl Lower<'_> {
         let layer = super::super::layout::layer(name).ok_or("unbound GDN stage")?;
         let spans = args.iter().map(|a| a.span).collect::<Vec<_>>();
         let a = spans.as_slice();
-        // Validate the existing ownership and shape before changing the layout.
-        let _ = super::match_program(guid, params, args)?.args(a)?;
         let slot = self.v.part("pf_rows", 8)?;
         let (id, gb, gbt, all_x, rest) = scratch(full, layer, n)?;
         let split = matches!(n,4|8) && self.v.layout.long() && self.split.ids.is_empty();
+        // Validate the existing ownership and shape before changing the layout. No single program
+        // takes the BF16 output stage of an unsplit projection: its two halves check their own.
+        if guid != "gaudium_gdn_post" || !split {
+            let _ = super::match_program(guid, params, args)?.args(a)?;
+        }
         let c = capacity(full)?;
         let end = work(c) - tail(c);
         let separate = |offset: u64, bytes: u64| -> Result<Span> {
@@ -763,6 +776,21 @@ impl Lower<'_> {
                 self.cp(program, a)
             }
             "gaudium_gdn_gate" => self.cp(by_n!(gate, n, 0, 0), &[a[0], a[1], a[2], slot, gb]),
+            "gaudium_gdn_post" if split => {
+                if n != 8 || !self.halves() || a.len() != 4 {
+                    return Err("unqualified split BF16 output stage".into());
+                }
+                // As the FP8 output stage below, without its quantization.
+                let rat = separate(m << 20, (3 * m) << 18)?;
+                let (norm, gate) = (split_post().0, split_post_bf16());
+                let half = |s: Span, h: u64| s.subspan(h * (s.bytes() / 2), s.bytes() / 2);
+                for h in 0..2 {
+                    let (x, r) = (half(all_x, h)?, half(rat, h)?);
+                    self.cp(norm, &[x, r])?;
+                    self.cp(gate, &[x, half(a[1], h)?, a[2], r, half(a[3], h)?])?;
+                }
+                Ok(())
+            }
             "gaudium_gdn_post" => self.cp(by_n!(post, n, 0, 0), &[all_x, a[1], a[2], a[3]]),
             "gaudium_gdn_post_fp8" => {
                 if split && n == 8 && self.halves() {
@@ -1555,14 +1583,13 @@ mod seeded_tests {
                             assert!(parts.iter().zip(&base).all(|(a, b)| a.identical(b)), "{t}");
                             return Ok(());
                         }
-                        assert!(fp8);
                         seen += 1;
                         check_t512(&lib, &base, &parts, full, mode == Seed::SeededHalf)
                     }))?;
                 }
             }
         }
-        assert_eq!(seen, 5);
+        assert_eq!(seen, 10);
         Ok(())
     }
 
@@ -1605,7 +1632,7 @@ mod seeded_tests {
                 .runs
                 .iter()
                 .filter(|(_, pat)| {
-                    [super::super::order::SIDE8_SPLIT, super::super::order::SIDE8_HALVES].contains(pat)
+                    [super::super::order::SIDE8_SPLIT, super::super::order::SIDE8_HALVES, super::super::order::SIDE8_DENSE].contains(pat)
                 })
                 .map(|(s, pat)| s + pat.len())
                 .collect::<Vec<_>>();
@@ -1616,7 +1643,7 @@ mod seeded_tests {
             } else {
                 super::super::order::SIDE8_SPLIT
             };
-            assert!(p.order.runs.iter().all(|(_, pat)| *pat == front));
+            assert!(p.order.runs.iter().all(|(_, pat)| *pat == front || (p.order.halves && *pat == super::super::order::SIDE8_DENSE)));
             // The output stages run once per 256-row half when halved.
             let halves = p.order.halves;
             for &start in &starts {

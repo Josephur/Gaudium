@@ -1125,6 +1125,9 @@ fn print_usage() {
          \x20                       Glimmer Direct decode submissions first..first+count (one-row\n\
          \x20                       steps, block passes and drafter programs, counted together)\n\
          \x20                       and the host time of a draft cycle's parts between them.\n\
+         \x20                       Qwen3.8 Direct counts prompt tiles instead and prints how long\n\
+         \x20                       each kind of program of those tiles kept the matrix engines and\n\
+         \x20                       the kernel cores busy, and the plain time of the tile on either side.\n\
          \x20 GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct\n\
          \x20                       load, time the building blocks of paged prompt attention on\n\
          \x20                       scratch memory, print them and stop without loading a model.\n\
