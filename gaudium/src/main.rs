@@ -584,10 +584,10 @@ fn print_usage() {
          \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
          \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
          \x20                       recurrent state with its replay copies and the drafter's\n\
-         \x20                       context; the attention rows stay in place). On Qwen4 and\n\
-         \x20                       Qwen3.8 Direct the context comes first: the count, given or\n\
-         \x20                       default, shrinks to what fits beside the context, down to 0\n\
-         \x20                       (logged with the numbers)\n\
+         \x20                       context; the attention rows stay in place). On Qwen4,\n\
+         \x20                       Qwen3.8 and Muse Glimmer Direct the context comes first: the\n\
+         \x20                       count, given or default, shrinks to what fits beside the\n\
+         \x20                       context, down to 0 (logged with the numbers)\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -3804,7 +3804,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
-    if mg_h6.is_some() {
+    if mg_h6.is_some() || g4_h6.is_some() {
         gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
     }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
