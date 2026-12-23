@@ -309,13 +309,14 @@ impl Resident<'_, '_> {
         // of the 4K text suffix index. Both use the same target verifier.
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
             && fusion.is_none() && images.is_empty() && largest == 64;
+        let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
                 if host {
-                    "K=0 BF16 Direct-SCAL host readout".into()
+                    format!("K=0 {format} Direct-SCAL host readout")
                 } else {
-                    "K=0 BF16 Direct-SCAL greedy".into()
+                    format!("K=0 {format} Direct-SCAL greedy")
                 }
             } else {
                 let mode = if host { "sampled" } else { "greedy" };
@@ -325,7 +326,7 @@ impl Resident<'_, '_> {
                     k.to_string()
                 };
                 let source = if use_lookup { "dflash2+lookup" } else if flash.is_some() { "dflash2" } else { "dfusion" };
-                format!("{source} K={widths} BF16 Direct-SCAL {mode}")
+                format!("{source} K={widths} {format} Direct-SCAL {mode}")
             },
             ..GenReport::default()
         };

@@ -1314,6 +1314,7 @@ mod tests {
             ]);
             for (t, ctx, widest, commit) in cases {
                 let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
+                assert_eq!(p.weight_format(), if dense { "FP8" } else { "HYBRID-MOE-FP8" });
                 let [model, scratch, id_lines, routes] = storage(&p)?;
                 let mut last = None;
                 for odd in [false, true] {

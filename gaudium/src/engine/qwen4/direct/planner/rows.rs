@@ -1536,6 +1536,17 @@ impl RowsPlan {
     }
 
     /// Whether the whole-step slab alone fits the on-chip memory.
+    /// The weight format of the products this plan runs, for reports.
+    pub(in super::super) fn weight_format(&self) -> &'static str {
+        if self.dense.iter().any(|d| d.shape.operands != "bf16") {
+            "FP8"
+        } else if self.layout.fp8_experts() {
+            "HYBRID-MOE-FP8"
+        } else {
+            "BF16"
+        }
+    }
+
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
     }
