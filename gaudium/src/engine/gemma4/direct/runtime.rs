@@ -12,6 +12,7 @@ use super::reuse::Kept;
 use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
+use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_load::{check_stop, load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
@@ -45,7 +46,8 @@ const READ_AHEAD: usize = 3;
 /// `taps` bytes of the step taps' readers.
 // TODO(rusty-bends-overhaul): the report's total is the page-rounded layout, the kept prompts and
 // the session reserve, the bytes the load allocates.
-pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<(MemReport, u64), String> {
+/// `tower`: the weights and the scratch of an on-card vision encoder, beside the layout like `taps`.
+pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, tower: [u64; 2]) -> std::result::Result<(MemReport, u64), String> {
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
@@ -66,17 +68,21 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<
     if taps > 0 {
         r.add(CatScratch, "nic-taps", "radar and probe readers", taps);
     }
+    if tower != [0; 2] {
+        r.add(CatWeights, "vision weights", "vision encoder", tower[0]);
+        r.add(CatScratch, "vision scratch", "vision encoder", tower[1]);
+    }
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps)
+    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps + tower.iter().sum::<u64>())
 }
 
 /// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with
 /// `extra` beside its text steps; refused with its numbers when it does not fit `card` bytes.
 pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
     let l = Layout::plan(d, ctx, extra)?;
-    let (r, total) = report(&l, &Kept::default(), 0)?;
+    let (r, total) = report(&l, &Kept::default(), 0, [0; 2])?;
     if let Some(card) = card {
         plan::check_fit(&l, card)?;
     }
@@ -133,8 +139,8 @@ struct ImagePrograms<P> {
     /// unit 0, and its unit 1 beside the second tile's unit 0.
     first: P,
     pair: P,
-    /// The two products of the embedder.
-    dense: P,
+    /// The products of the embedder: the first only without a tower.
+    dense: Option<P>,
     project: P,
     /// The projection of a clip's rows, on a load that takes audio.
     clip: Option<P>,
@@ -185,8 +191,8 @@ impl<P> Programs<P> {
         v.extend(self.readout);
         if let Some(i) = self.images {
             v.extend(i.gather);
-            v.extend([i.first, i.pair, i.dense, i.project]);
-            v.extend(i.clip);
+            v.extend([i.first, i.pair, i.project]);
+            v.extend(i.dense.into_iter().chain(i.clip));
         }
         v
     }
@@ -437,7 +443,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
                     p.beside();
                     e.unit(p, b, u0, a1, true)
                 })?,
-                dense: m.make("image dense", &mut |p, _| e.soft_dense(p, z))?,
+                dense: z.dense.map(|x| m.make("image dense", &mut |p, _| e.soft_dense(p, &x, z.size.rows()))).transpose()?,
                 project: m.make("image projection", &mut |p, b| e.soft_project(p, b, z))?,
                 clip: z.audio.map(|w| m.make("audio projection", &mut |p, b| e.clip_project(p, b, z, w))).transpose()?,
             })
@@ -571,7 +577,9 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
     }
     if let Some(z) = &l.soft {
         live.set_phase("loading", "uploading the Gemma 4 Direct image embedder");
-        put_mat(s, hbm, base, z.dense, pk.store().tensor_data("model.vision_embedder.patch_dense.weight").map_err(|e| e.to_string())?.as_ref())?;
+        if let Some(x) = z.dense {
+            put_mat(s, hbm, base, x.w, pk.store().tensor_data("model.vision_embedder.patch_dense.weight").map_err(|e| e.to_string())?.as_ref())?;
+        }
         put_mat(s, hbm, base, z.proj, pk.store().tensor_data("model.embed_vision.embedding_projection.weight").map_err(|e| e.to_string())?.as_ref())?;
         if let Some(m) = z.audio {
             put_mat(s, hbm, base, m, pk.store().tensor_data("model.embed_audio.embedding_projection.weight").map_err(|e| e.to_string())?.as_ref())?;
@@ -602,6 +610,8 @@ pub(crate) struct Resident {
     pub(super) taps: Option<Taps>,
     /// The host's share of the image embedder.
     encoder: Option<Encoder>,
+    /// The vision tower of a load whose image input has one.
+    pub(super) vit: Option<DirectVit>,
     /// Whether a tile's `ext` table holds anything but zeros.
     ext_set: [bool; 2],
     /// Command pages after preparation, and those left free.
@@ -622,6 +632,8 @@ pub(crate) struct Beside<'a> {
     pub(super) tapping: Option<Tapping<'a>>,
     /// The image input, with the embedder's sizes in the layout.
     pub(super) images: Option<(G4vDims, Soft)>,
+    /// The vision tower in front of the embedder, in HBM of the session behind the layout.
+    pub(super) tower: Option<Tower>,
     pub(super) draft: Option<(&'a G4SpecCfg, Draft)>,
     /// The activation scales and the cache of a load with FP8 matrices.
     pub(super) fp8: Option<&'a Fp8Files>,
@@ -645,7 +657,7 @@ impl Resident {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let Beside { bytes: beside, tapping, images, draft, fp8, suppress } = beside;
+        let Beside { bytes: beside, tapping, images, tower, draft, fp8, suppress } = beside;
         let (drafter, draft) = draft.unzip();
         let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
@@ -658,7 +670,7 @@ impl Resident {
             Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
             None => DagSession::open_stock_sram(config)?,
         };
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize), Option<Taps>)> {
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize), Option<Taps>, Option<DirectVit>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -670,7 +682,19 @@ impl Resident {
             if layout.total() != planned.total() {
                 return Err(format!("Gemma 4 Direct layout of {} bytes differs from its plan of {}", layout.total(), planned.total()).into());
             }
-            // Programs first: a layout or binding error surfaces before the weights move.
+            // Programs first: a layout or binding error surfaces before the weights move. Those of the
+            // tower come before the load's spare ones, which take what command pages are left.
+            let vit = match tower {
+                Some(tower) => {
+                    live.set_phase("loading", "preparing the Gemma 4 Direct vision tower");
+                    lease.before_program()?;
+                    let free = session.free_command_pages();
+                    let vit = DirectVit::open(&mut session, kernels_dir, tower)?;
+                    eprintln!("[g4-direct] vision tower: {} command pages", free - session.free_command_pages());
+                    Some(vit)
+                }
+                None => None,
+            };
             let staged = texts.stage(&mut session)?;
             let kernels = Kernels::card(staged);
             let emit = Emit::new(&kernels, &layout);
@@ -702,6 +726,11 @@ impl Resident {
             if let Some(G4Drafter::Assist(a)) = drafter.map(|c| &c.drafter) {
                 super::draft::load(&mut session, hbm, &layout, a, live, lease)?;
             }
+            if let (Some(vit), Some((v, _))) = (&vit, &images) {
+                live.set_phase("loading", "uploading the Gemma 4 Direct vision tower");
+                lease.before_program()?;
+                super::image::load_tower(vit, &mut session, &store, v)?;
+            }
             live.set_phase("loading", "clearing Gemma 4 Direct caches");
             let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
             let from = state_start(&layout)?;
@@ -715,10 +744,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
-            Ok((hbm, layout, progs, pages, taps))
+            Ok((hbm, layout, progs, pages, taps, vit))
         })();
         match opened {
-            Ok((hbm, layout, progs, pages, taps)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, encoder, ext_set: [false; 2], pages }),
+            Ok((hbm, layout, progs, pages, taps, vit)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, encoder, vit, ext_set: [false; 2], pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -912,7 +941,8 @@ impl Resident {
     /// The embedder's dense product of the leading normed rows `x`, for every row it holds.
     pub(super) fn soft_dense(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<f32>> {
         let z = self.layout.soft.ok_or("this load takes no images")?;
-        let out = self.soft_product(x, z.x, z.sum, |i| Ok(&i.dense), lease)?;
+        let z = z.dense.ok_or("this load's images go through a vision tower")?;
+        let out = self.soft_product(x, z.x, z.sum, |i| Ok(i.dense.as_ref().ok_or("no image dense program")?), lease)?;
         Ok(out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     }
 
@@ -1049,6 +1079,9 @@ impl Resident {
                 let _ = self.session.release(d);
             }
         }
+        if let Some(vit) = self.vit.take() {
+            vit.release(&mut self.session);
+        }
         self.session.close()?;
         Ok(taps?)
     }
@@ -1175,8 +1208,9 @@ mod tests {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
             return;
         }
-        let soft = Some(Soft { budget: 280, values: 6912, hid: 3840, samples: Some(640) });
-        for (spec, ctx, soft, k, fp8) in [(b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, None, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
+        let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
+        let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
+        for (spec, ctx, soft, k, fp8) in [(b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };

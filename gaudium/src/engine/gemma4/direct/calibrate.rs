@@ -36,7 +36,7 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let adm = admit(&cfg, card_bytes(), false)?;
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, ..Default::default() };
+    let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };
     let res = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     let mut m = Measure { res: Some(res), embed: None, owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize };
     let first: Builder<'_> = Box::new(|e, p, b| e.embed(p, b, 0, &e.l.tile[0], TILE));

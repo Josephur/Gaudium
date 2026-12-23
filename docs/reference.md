@@ -1500,10 +1500,11 @@ Generate options:
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
                         inputs and shared-key layers, block drafters, drafters with
-                        ordered embeddings (the E sizes), FP8 K/V, vision towers
-                        and audio encoders are refused for now: 31B serves
-                        text with --no-vision; 12B, which has neither, takes
-                        images and audio clips. In --serve, a follow-up turn resumes at the
+                        ordered embeddings (the E sizes), FP8 K/V and audio
+                        encoders are refused for now. 31B takes images through
+                        its vision tower (1.8 GiB of HBM; --no-vision leaves it
+                        out); 12B, which has no towers, takes images and audio
+                        clips. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
                         sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).
@@ -2188,9 +2189,10 @@ or reads it to rewrite a file.
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
 | `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
-| `GAUDIUM_VIT_MODEL` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | A checkpoint directory with a Qwen-VL vision tower: the encoder on the card must match the one on the host. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_MODEL` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host`, `engine::gemma4::direct::image::tests::card_tower_matches_a_reference` (`--ignored`) | A checkpoint directory with a Qwen-VL vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_REFS` | `engine::gemma4::direct::image::tests::card_tower_matches_a_reference` (`--ignored`) | The output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). |
 | `GAUDIUM_VIT_IMAGE` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | The PPM image that check encodes. |
-| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `engine::gemma4::direct::image::tests::card_tower_matches_a_reference` (`--ignored`) | The H6 coefficient file those checks install in their session. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

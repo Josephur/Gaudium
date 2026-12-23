@@ -1,12 +1,13 @@
 //! What a Gemma 4 Direct load runs, decided from the checkpoint, the settings and the card
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
 use super::codes::CALIBRATE;
-use super::image::sizes;
+use super::image::{sizes, tower};
 use super::plan::{check_context, dims, Draft, Extra, Soft};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
+use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
 use crate::engine::insight::direct::DirectPlan;
@@ -29,6 +30,9 @@ pub(crate) struct Admitted {
     pub(crate) tap_bytes: u64,
     /// The image input, and the embedder's sizes in the layout.
     pub(crate) images: Option<(G4vGeo, Soft)>,
+    /// The vision tower in front of the embedder, and its weights and scratch in HBM.
+    pub(crate) tower: Option<Tower>,
+    pub(crate) tower_bytes: [u64; 2],
     /// The audio input (its matrix is in the image embedder's sizes).
     pub(crate) audio: Option<AudioInput>,
     /// The drafter, and its sizes in the layout.
@@ -42,7 +46,7 @@ pub(crate) struct Admitted {
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 K/V and readout and BF16 or FP8 matrices, no
-// block drafter, audio encoder, vision tower, calibration, steering or patches, at a context the model and the card hold.
+// block drafter, audio encoder, clipped vision tower, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -68,6 +72,8 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     }
     let audio = AudioInput::of("Gemma 4", cfg, spec.gemma4.as_ref().map_or(-1, |g| g.audio_token_id))?;
     let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo, audio.map(|a| a.dims.spt)).map(|z| (geo, z))).transpose()?;
+    let tower = images.as_ref().map(|(geo, _)| tower(geo)).transpose()?.flatten();
+    let tower_bytes = tower.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| format!("Gemma 4 vision tower: {e}"))?.unwrap_or_default();
     if audio.is_some() && images.is_none() {
         return Err("Gemma 4 Direct takes audio on a load with its image input (--vision-max-patches)".into());
     }
@@ -93,22 +99,39 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let taps = taps::plan(&d, ctx, layout.rows, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
     if let Some(card) = card {
-        plan_fits(base + tap_bytes, card)?;
+        plan_fits(base, tap_bytes, tower_bytes, card)?;
     }
-    let kept = plan_kept(cfg, &layout, base + tap_bytes, card)?;
-    let (report, total) = report(&layout, &kept, tap_bytes)?;
+    let kept = plan_kept(cfg, &layout, base + tap_bytes + tower_bytes.iter().sum::<u64>(), card)?;
+    let (report, total) = report(&layout, &kept, tap_bytes, tower_bytes)?;
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
         if !eos.contains(&id) {
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, audio, draft, fp8, suppress, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, tower_bytes, audio, draft, fp8, suppress, report, total })
 }
 
-/// Refuses a layout that leaves the step taps no room.
-fn plan_fits(need: u64, card: u64) -> Reply<()> {
-    let short = |_| format!("Gemma 4 Direct with its step taps needs {need} bytes of HBM, {card} usable");
+impl Admitted {
+    /// The HBM a load takes from its session behind the layout.
+    pub(super) fn beside_bytes(&self) -> u64 {
+        self.kept.bytes() + self.tap_bytes + self.tower_bytes.iter().sum::<u64>()
+    }
+}
+
+/// Refuses a layout (`base` bytes with the session's own) that leaves the step taps and the vision
+/// tower no room.
+// TODO(rusty-bends-overhaul): an admitted load's layout, taps, tower and kept prompts together fit
+// the usable HBM.
+fn plan_fits(base: u64, taps: u64, [weights, scratch]: [u64; 2], card: u64) -> Reply<()> {
+    let need = base + taps + weights + scratch;
+    let short = |_| {
+        format!(
+            "Gemma 4 Direct needs {need} bytes of HBM (text and drafter {base}, step taps {taps}, vision tower weights {weights}, \
+             its scratch {scratch}), {card} usable: {} short; a shorter --max-ctx or --no-vision makes room",
+            need.saturating_sub(card)
+        )
+    };
     crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }
 
@@ -120,4 +143,54 @@ pub(super) fn card_bytes() -> Option<u64> {
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
 pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(admit(cfg, card_bytes(), profile)?.total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::draft::tests::assist;
+    use super::super::image;
+    use super::super::plan::Layout;
+    use super::*;
+    use crate::engine::gemma4::tests::b31;
+    use crate::engine::gemma4::vision::G4vKind;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_31b_keeps_its_whole_context_beside_its_vision_tower() {
+        // what the card has for one process
+        let card = 97_536 * MIB;
+        let d = dims(&b31()).unwrap();
+        let geo = super::super::tests::geo(G4vKind::Tower, 280);
+        let tower = image::tower(&geo).unwrap().unwrap();
+        assert_eq!((tower.slots, tower.merge, tower.turns), (4096, 9, 2));
+        let split = DirectVit::hbm_split(&tower).unwrap();
+        let of = |soft| {
+            let draft = Draft { d: assist(&d).decoder_dims(&d), k: 4 };
+            plan_for(&d, 262_144, &Extra { soft, draft: Some(draft), suppress: vec![[258_882, 2]] }, Some(card)).unwrap()
+        };
+        let ((text, _, without), (layout, _, base)) = (of(None), of(Some(sizes(&geo, None).unwrap())));
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.prefix_slots = 8;
+        let kept = |l: &Layout, base| plan_kept(&cfg, l, base, Some(card)).unwrap();
+        plan_fits(base, 0, split, card).unwrap();
+        let with = kept(&layout, base + split.iter().sum::<u64>());
+        assert_eq!((kept(&text, without).slots, with.slots), (6, 5));
+        let (r, total) = report(&layout, &with, 0, split).unwrap();
+        assert!(r.matches_plan(total) && total <= card, "{total} of {card}");
+        eprintln!("base {without} -> {base}, tower {split:?}, total {total} of {card}");
+        // short by one byte: refused with every part, never a smaller context
+        let need = base + split.iter().sum::<u64>();
+        plan_fits(base, 0, split, need).unwrap();
+        let e = plan_fits(base, 0, split, need - 1).unwrap_err();
+        assert!([need, base, split[0], split[1]].iter().all(|n| e.contains(&n.to_string())) && e.contains(": 1 short"), "{e}");
+    }
+
+    #[test]
+    fn a_tower_with_clipped_projections_is_refused() {
+        let mut geo = super::super::tests::geo(G4vKind::Tower, 280);
+        geo.d.clipped = true;
+        assert!(image::tower(&geo).unwrap_err().contains("clipped"));
+        assert!(image::tower(&super::super::tests::geo(G4vKind::Unified, 280)).unwrap().is_none());
+    }
 }
