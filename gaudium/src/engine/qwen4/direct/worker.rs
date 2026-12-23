@@ -359,7 +359,7 @@ impl GenEngine for Worker {
         self.ledger
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
-        self.prefix
+        self.ds.as_ref().map_or(self.prefix, |client| client.prefix)
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())
