@@ -19,11 +19,28 @@
 pub(crate) mod kernels;
 pub(crate) mod plan;
 pub(crate) mod program;
+mod image;
+mod reuse;
 pub(crate) mod runtime;
 mod check;
+mod draft;
 mod engine;
+mod taps;
 pub(crate) mod worker;
 
 pub use check::check;
 pub use engine::serving_bytes;
 pub use worker::{load, serve_worker};
+
+#[cfg(test)]
+mod tests {
+    use super::super::vision::{self, run::G4vGeo, G4vDims, G4vKind};
+
+    /// The image input of a load of the 12B (no tower) or the 31B whose largest image takes
+    /// `budget` soft tokens.
+    pub(super) fn geo(kind: G4vKind, budget: u64) -> G4vGeo {
+        let cfg = if kind == G4vKind::Unified { vision::tests::UNIFIED_12B } else { vision::tests::TOWER_31B };
+        let spec = vision::vision_spec(cfg, None, None).unwrap();
+        G4vGeo { d: G4vDims::from_config_json(cfg).unwrap(), spec, max_n: budget, budget, max_tokens: budget, feat_cols: 0, pad_cols: 0 }
+    }
+}
