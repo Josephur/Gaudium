@@ -397,9 +397,7 @@ pub(crate) fn checked_direct_image(vs: &VisionSpec, im: &PreparedImage, left: &m
         || !im.grid_w.is_multiple_of(m)
         || im.merge != m
         || im.row_len == 0
-        || vs.in_channels.checked_mul(vs.temporal)
-            .and_then(|v| v.checked_mul(vs.patch))
-            .and_then(|v| v.checked_mul(vs.patch)) != Some(im.row_len as u64)
+        || im.row_len != crate::engine::gemma4::vision::row_len(vs)
     {
         return Err(bad("invalid Direct image shape"));
     }
@@ -407,7 +405,15 @@ pub(crate) fn checked_direct_image(vs: &VisionSpec, im: &PreparedImage, left: &m
         .grid_h
         .checked_mul(im.grid_w)
         .ok_or_else(|| bad("image size overflow"))?;
-    let pixels = n.checked_mul(im.row_len).ok_or_else(|| bad("image data overflow"))?;
+    // (a row holds one patch, or all patches of a token: the values are the patches' either way)
+    let pixels = vs
+        .in_channels
+        .checked_mul(vs.temporal)
+        .and_then(|v| v.checked_mul(vs.patch))
+        .and_then(|v| v.checked_mul(vs.patch))
+        .and_then(|v| usize::try_from(v).ok())
+        .and_then(|v| v.checked_mul(n))
+        .ok_or_else(|| bad("image data overflow"))?;
     *left = left
         .checked_sub(n / m / m)
         .ok_or_else(|| bad("image exceeds token budget"))?;

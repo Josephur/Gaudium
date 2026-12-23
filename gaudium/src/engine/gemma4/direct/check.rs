@@ -5,7 +5,7 @@
 use super::engine::admit;
 use super::plan::{CHUNK, TILE};
 use super::program::{groups, units, Prog, Unit};
-use super::runtime::{Builder, Probe, Resident};
+use super::runtime::{Beside, Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
 use crate::engine::qwen4::direct::device::Lease;
 use g2cf_exec::runtime::dag::PreparedDag;
@@ -230,7 +230,7 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     }
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, adm.kept.bytes() + adm.tap_bytes, None, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
+    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.kept.bytes() + adm.tap_bytes, ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, [sliding, global], prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));

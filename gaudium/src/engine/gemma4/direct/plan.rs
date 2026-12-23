@@ -110,6 +110,41 @@ pub(crate) struct Flow {
     /// Token ids `[TILE]` i32 and the pass's first position (word 0).
     pub(crate) ids: Span,
     pub(crate) cursor: Span,
+    /// On a load that takes images: by row, how many positions after its own it attends in the
+    /// sliding layers (`[TILE]` i32; the rest of its image, 0 for text).
+    pub(crate) ext: Option<Span>,
+}
+
+/// The sizes of the image embedder a load holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Soft {
+    /// Soft tokens of the largest image.
+    pub(crate) budget: u32,
+    /// Values of one input row, and the embedder's width.
+    pub(crate) values: u32,
+    pub(crate) hid: u32,
+}
+
+impl Soft {
+    /// Rows the embedder's products run (a height the matrix engine takes whole).
+    pub(crate) fn rows(&self) -> u32 {
+        self.budget.next_multiple_of(256)
+    }
+}
+
+/// The image embedder's two matrices and the rows between them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Embedder {
+    pub(crate) size: Soft,
+    /// Dense `[hid][values]` and the projection to the decoder's width.
+    pub(crate) dense: Mat,
+    pub(crate) proj: Mat,
+    /// Normed input rows bf16 `[rows][values]` and their dense product f32 `[rows][hid]`.
+    pub(crate) x: Span,
+    pub(crate) sum: Span,
+    /// Normed rows bf16 `[rows][proj.k]` and the soft tokens bf16 `[rows][proj.n]`.
+    pub(crate) n: Span,
+    pub(crate) out: Span,
 }
 
 /// The buffers one layer writes during a pass of `rows` rows, at the widest layer kind's
@@ -210,6 +245,8 @@ pub(crate) struct Layout {
     /// The readout's row of a tile (word 0). A readout's argmax lands in word 0 of the first
     /// flow's ids, where a step reads its token.
     pub(crate) sel: Span,
+    /// The image embedder of a load that takes images.
+    pub(crate) soft: Option<Embedder>,
     /// The readout: the final norm of the selected row (`[hp]`), logits and capped logits `[vocab]`.
     pub(crate) fin: Span,
     pub(crate) logits: Span,
@@ -304,13 +341,14 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
 }
 
 impl Layout {
-    /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]).
-    pub(crate) fn plan(d: &G4Dims, ctx: u32) -> Result<Self, String> {
-        Self::build(d, ctx, PLAN_BASE, u64::MAX)
+    /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]), with the image
+    /// embedder `soft` if it takes images.
+    pub(crate) fn plan(d: &G4Dims, ctx: u32, soft: Option<Soft>) -> Result<Self, String> {
+        Self::build(d, ctx, soft, PLAN_BASE, u64::MAX)
     }
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
-    pub(crate) fn build(d: &G4Dims, ctx: u32, base: u64, room: u64) -> Result<Self, String> {
+    pub(crate) fn build(d: &G4Dims, ctx: u32, soft: Option<Soft>, base: u64, room: u64) -> Result<Self, String> {
         if !ctx.is_multiple_of(CHUNK) || ctx == 0 {
             return Err(format!("Gemma 4 Direct context {ctx} is not a multiple of {CHUNK}"));
         }
@@ -386,6 +424,17 @@ impl Layout {
             };
             layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, q, k, v, qn, kn, o, gate, up, down, ple });
         }
+        // TODO(rusty-bends-overhaul): an embedder's rows hold the largest image, and its output rows
+        // are as wide as the decoder's.
+        let soft_w = match soft {
+            Some(z) if z.budget > 0 && z.budget <= TILE => {
+                let (n, k) = (u64::from(z.hid), u64::from(z.values));
+                let dense = Mat { span: vec(&mut a, n * k * bf, &mut w)?, n: z.hid, k: z.values, src: [z.hid, z.values] };
+                Some((z, dense, mat(&mut a, hid, n, &mut w)?))
+            }
+            Some(z) => return Err(format!("Gemma 4 Direct takes images of 1 to {TILE} soft tokens, not {}", z.budget)),
+            None => None,
+        };
         bytes.weights = w;
 
         let lpos = u64::from(ctx);
@@ -428,6 +477,7 @@ impl Layout {
                 emb: vec(&mut a, t * hp * bf, &mut ab)?,
                 ids: vec(&mut a, t * 4, &mut io)?,
                 cursor: vec(&mut a, LINE, &mut io)?,
+                ext: soft.map(|_| vec(&mut a, t * 4, &mut io)).transpose()?,
             })
         };
         let flows = [flow()?, flow()?];
@@ -444,6 +494,13 @@ impl Layout {
             let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
             step.push(acts(&mut a, d, STEP_ROWS, hp, flows[0], [input, out], q, &mut ab)?);
         }
+        let soft = soft_w
+            .map(|(size, dense, proj)| -> Result<Embedder, String> {
+                let r = u64::from(size.rows());
+                let mut rows = |w: u32, el: u64| vec(&mut a, r * u64::from(w) * el, &mut ab);
+                Ok(Embedder { size, dense, proj, x: rows(size.values, bf)?, sum: rows(size.hid, 4)?, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
+            })
+            .transpose()?;
         bytes.acts = ab;
 
         // Global attention: a tile's query rows against one chunk, every chunk's partials.
@@ -483,6 +540,7 @@ impl Layout {
             step,
             glob,
             sel,
+            soft,
             fin,
             logits,
             capped,
@@ -594,7 +652,7 @@ mod tests {
             let n = contexts(limit).count() as u64;
             assert_eq!(n, limit / u64::from(CHUNK), "{name}");
             for ctx in contexts(limit) {
-                let l = Layout::plan(&d, ctx).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
+                let l = Layout::plan(&d, ctx, None).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
                 assert_eq!(l.total(), l.bytes.total(), "{name} {ctx}");
                 assert!(l.total() > last, "{name} {ctx}: the plan grows with the context");
                 last = l.total();
@@ -619,7 +677,7 @@ mod tests {
         for (name, d, limit) in sizes() {
             assert!(d.ring >= d.window + u64::from(TILE) - 1, "{name}");
             for ctx in [CHUNK, limit as u32] {
-                let l = Layout::plan(&d, ctx).unwrap();
+                let l = Layout::plan(&d, ctx, None).unwrap();
                 let mut global = 0;
                 let mut ring = 0;
                 for (i, kv) in l.kv.iter().enumerate() {
@@ -648,7 +706,7 @@ mod tests {
             let p = pad_n(n);
             assert!(p >= n && p % 512 == 0 && p - n < 512, "{n}");
         }
-        let l = Layout::plan(&dims(&b12()).unwrap(), CHUNK).unwrap();
+        let l = Layout::plan(&dims(&b12()).unwrap(), CHUNK, None).unwrap();
         assert_eq!(l.hp, 4096);
         let w = &l.layers[0];
         assert_eq!((w.q.n, w.q.k), (4096, 4096));
@@ -662,10 +720,10 @@ mod tests {
         // HL-225: 96 GiB of HBM, about 1 GiB taken by the driver at start (measured 95.06 GiB free).
         let usable = crate::core::hbm::usable_hbm_bytes(96 * GIB, GIB, 0);
         for (name, d, limit) in sizes() {
-            let l = Layout::plan(&d, limit as u32).unwrap();
+            let l = Layout::plan(&d, limit as u32, None).unwrap();
             check_fit(&l, usable).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        let l = Layout::plan(&dims(&b31()).unwrap(), 262_144).unwrap();
+        let l = Layout::plan(&dims(&b31()).unwrap(), 262_144, None).unwrap();
         let e = check_fit(&l, 40 * GIB).unwrap_err();
         assert!(e.contains("needs") && e.contains("short") && e.contains(&format!("{}", 40 * GIB)), "{e}");
     }

@@ -49,9 +49,11 @@ pub(crate) enum K {
     Embed,
     ResNorm,
     ResNormS,
+    /// [`K::SoftRing`] with the rest of a row's image in its window.
+    SoftRingX,
 }
 
-pub(crate) static KERNELS: [TableKernel; 15] = [
+pub(crate) static KERNELS: [TableKernel; 16] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -179,6 +181,13 @@ pub(crate) static KERNELS: [TableKernel; 15] = [
         operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
         scalars: 1,
         validate: resnorms,
+    },
+    TableKernel {
+        file: "ga_softmax_ringx_gaudi2.o",
+        pin: pin("b17d213646c171569e1929077fbf8da2feaa4088c93cfc4d13bd05c1a453198d1c3105c21e5b01dba7db7c84d1ef2e3a"),
+        operands: &[Input(F32), Input(I32), Input(I32), Output(Bf16), Output(F32)],
+        scalars: 4,
+        validate: soft_ringx,
     },
 ];
 
@@ -386,10 +395,20 @@ fn qprep(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
 // TODO(rusty-bends-overhaul): ga_softmax_ring writes every slot of P {RING, R, G} and every
 // row's statistics; RING is a power of two, a multiple of 256, at most 4096.
 fn soft_ring(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let [ring, r, g, ..] = t.first().ok_or(PacketError::Job)?.size;
-    let [st, coff, w, mode] = s else { return Err(PacketError::Job) };
-    ok(t.len() == 4
-        && ring.is_power_of_two()
+    ok(t.len() == 4 && ring_softmax(t, s, sp))
+}
+
+/// The ring softmax that also reads, by row, how many positions after its own the row attends.
+fn soft_ringx(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ext = s.first().is_some_and(|&n| t.get(2).is_some_and(|e| shaped(e, &[n], false)));
+    ok(t.len() == 5 && ext && ring_softmax(t, s, sp))
+}
+
+/// Scores and the cursor first, weights and statistics last.
+fn ring_softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> bool {
+    let ([st, coff, w, mode], Some(out)) = (s, t.len().checked_sub(2).filter(|&n| n >= 2)) else { return false };
+    let [ring, r, g, ..] = t[0].size;
+    ring.is_power_of_two()
         && ring.is_multiple_of(256)
         && ring <= 4096
         && *st > 0
@@ -400,10 +419,10 @@ fn soft_ring(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<()
         && *coff as i32 <= 0
         && shaped(&t[0], &[ring, r, g], false)
         && shaped(&t[1], &[1], false)
-        && shaped(&t[2], &[ring, r, g], false)
-        && shaped(&t[3], &[64, 2, r, g], false)
-        && apart(t, 2)
-        && grid(sp, [r * g, 1]))
+        && shaped(&t[out], &[ring, r, g], false)
+        && shaped(&t[out + 1], &[64, 2, r, g], false)
+        && apart(t, out)
+        && grid(sp, [r * g, 1])
 }
 
 // TODO(rusty-bends-overhaul): attn_softmax_chunk writes every column of P {C, R, B} and every
@@ -673,15 +692,17 @@ impl<'k> Kernels<'k> {
         self.go(b, k, &t, &s, [nh + f.nkv, 1])
     }
 
-    /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots.
-    pub(crate) fn soft_ring(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], ring: u32, r: u32, g: u32, n: u32, window: u32) -> Result<Operation> {
-        let t = [
-            dense(sc, F32, &[ring, r, g])?,
-            dense(cur, I32, &[1])?,
-            dense(p, Bf16, &[ring, r, g])?,
-            dense(st, F32, &[64, 2, r, g])?,
-        ];
-        self.go(b, K::SoftRing, &t, &[n, 0, window, 0], [r * g, 1])
+    /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots; with `ext`, row
+    /// `t` of the pass also attends the `ext[t]` positions after its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn soft_ring(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], ext: Option<Span>, ring: u32, r: u32, g: u32, n: u32, window: u32) -> Result<Operation> {
+        let mut t = vec![dense(sc, F32, &[ring, r, g])?, dense(cur, I32, &[1])?];
+        if let Some(ext) = ext {
+            t.push(dense(ext, I32, &[n])?);
+        }
+        t.extend([dense(p, Bf16, &[ring, r, g])?, dense(st, F32, &[64, 2, r, g])?]);
+        let k = if ext.is_some() { K::SoftRingX } else { K::SoftRing };
+        self.go(b, k, &t, &[n, 0, window, 0], [r * g, 1])
     }
 
     /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`: a

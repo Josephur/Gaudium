@@ -101,7 +101,7 @@ mod tests {
             assert_eq!(DirectPlan::planned(model(&d), 4096, true, false, false).is_ok(), radar);
             for ctx in [4096u32, 131_072, 262_144] {
                 let plan = DirectPlan::planned(model(&d), u64::from(ctx), radar, true, true).unwrap();
-                let l = Layout::plan(&d, ctx).unwrap();
+                let l = Layout::plan(&d, ctx, None).unwrap();
                 let (query_row, hidden_row) = plan.row_bytes();
                 assert_eq!(hidden(&l, plan.probe_unit().unwrap()).unwrap().bytes(), hidden_row);
                 if let Some(unit) = plan.radar_unit() {

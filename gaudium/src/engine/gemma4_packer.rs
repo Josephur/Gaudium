@@ -98,6 +98,11 @@ impl<'a> Gemma4Packer<'a> {
         }
     }
 
+    /// The checkpoint the weights come from.
+    pub(crate) fn store(&self) -> &'a SafetensorsStore {
+        self.store
+    }
+
     fn tensor_ref(&self, suffix: &str) -> Result<(String, &'a TensorMeta), String> {
         let full = format!("{}{}", self.spec.text_prefix, suffix);
         let meta = self

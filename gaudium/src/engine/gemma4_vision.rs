@@ -43,7 +43,7 @@ pub mod graphs;
 pub mod run;
 #[cfg(test)]
 #[path = "gemma4_vision_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// The family's image text: the template writes the pad, the processor puts the begin and end
 /// tokens around it (read from `tokenizer_config.json` when there is one).

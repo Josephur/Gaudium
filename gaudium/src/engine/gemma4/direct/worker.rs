@@ -5,17 +5,20 @@
 //! penalties, grammars and log-probabilities: a request that uses them gets each logits row
 //! sent back to be picked there ([`HostRows`]).
 use super::engine::{admit, card_bytes, Admitted};
+use super::image::Placed;
 use super::reuse::snapshots;
-use super::runtime::{report, Resident, Tapping};
+use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
-    self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
+    self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Features, Reply, WorkerProfile,
 };
+use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_prefix::Snapshots;
-use crate::engine::qwen3::prefix_cache::{Plan, PrefixStats};
+use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::insight::direct::link::Ask;
 use crate::engine::{EngineConfig, GenEngine, GenReport};
+use crate::vision::{kept::KeptImages, PreparedImage, VisionReport, VisionSpec};
 use std::path::Path;
 use std::time::Instant;
 
@@ -34,13 +37,19 @@ const METHOD: &str = "k0";
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
-    let Admitted { spec, report, total, kept, taps, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let Admitted { spec, report, total, kept, taps, images, .. } = admit(cfg, card_bytes(), nic.is_some())?;
     let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
     cfg.prefix_slots = kept.slots;
     cfg.park_told = Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows())));
-    direct_batch_worker::start_tapped(PROFILE, &cfg, h6, nic, ask, grant, |_, _| Ok((spec, report, total)))
+    let vision = images.map(|(geo, _)| {
+        // A request may hold what the image path plans for one.
+        cfg.vision_max_tokens = geo.max_tokens;
+        geo.spec
+    });
+    let features = Features { staged: nic, taps: ask, vision };
+    direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
 /// Opens a Gemma 4 load on Direct-SCAL with the H6 tables at `h6`.
@@ -64,12 +73,27 @@ struct Server {
     lane: Option<Lane<u32, Reuse>>,
     /// The positions of earlier prompts a request can start from.
     kept: Snapshots,
+    vision: Option<Vision>,
 }
 
-/// A request's side of prompt reuse: its tokens as the table compares them, and its plan.
+/// The image input of a load.
+struct Vision {
+    spec: VisionSpec,
+    limits: ImageLimits,
+    /// The soft tokens of the last request's images.
+    encoded: KeptImages,
+    /// The next request's images.
+    next: Vec<PreparedImage>,
+    report: Option<VisionReport>,
+}
+
+/// A request's side of prompt reuse: its tokens and images as the table compares them, its plan,
+/// and where its images are.
 struct Reuse {
     ids: Vec<i32>,
+    images: Vec<ImageId>,
     plan: Plan,
+    placed: Placed,
 }
 
 impl Server {
@@ -88,13 +112,40 @@ impl Server {
         Ok(r)
     }
 
+    /// The soft tokens of a request's images and the rows they take. An image that ends at or
+    /// before row `resume` is in the caches already.
+    fn encode(&mut self, images: Vec<PreparedImage>, blocks: Vec<(usize, usize)>, resume: usize) -> Reply<Placed> {
+        let Some(v) = self.vision.as_mut().filter(|_| !images.is_empty()) else { return Ok(Placed::default()) };
+        let started = Instant::now();
+        let mut report = VisionReport { images: images.len(), ..Default::default() };
+        report.patches = images.iter().map(|i| i.n_patches() as u64).sum();
+        report.image_tokens = images.iter().map(|i| i.n_tokens() as u64).sum();
+        // (the blocks are in prompt order, so the images to encode are the last ones)
+        let held = blocks.iter().take_while(|&&(first, n)| first + n <= resume).count();
+        let rest = images.into_iter().skip(held).collect::<Vec<_>>();
+        let (r, lease) = (&mut self.resident, &self.owner.lease);
+        let mut rows = vec![None; held];
+        if !rest.is_empty() {
+            let encode = |missing: &[&PreparedImage]| missing.iter().map(|im| r.encode_image(im, lease).map_err(|e| format!("encode an image: {e}"))).collect::<Reply<Vec<_>>>();
+            let (soft, reused) = v.encoded.rows(rest, encode)?;
+            report.reused_images = held + reused;
+            rows.extend(soft.iter().map(|(_, rows)| Some(rows.clone())));
+        } else {
+            report.reused_images = held;
+        }
+        report.encode_ms = started.elapsed().as_secs_f64() * 1e3;
+        v.report = Some(report);
+        Ok(Placed { blocks, rows })
+    }
+
     /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
     fn prompt(&mut self) -> Reply<()> {
         let lane = self.lane.as_mut().ok_or("inactive lane")?;
         let (r, lease) = (&mut self.resident, &self.owner.lease);
         let ran = (|| {
-            lane.pos = r.prompt_tiles(&lane.prompt, lane.pos, true, lease)?;
-            self.kept.capture(&mut r.session, &lane.auxiliary.plan, lane.pos as u64, &|| lease.verify())
+            let from = lane.pos as u64;
+            lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, true, lease)?;
+            self.kept.drained(&mut r.session, &lane.auxiliary.plan, from, lane.pos as u64, true, &|| lease.verify()).map(drop)
         })();
         if let Err(e) = ran {
             self.kept.failed();
@@ -102,7 +153,7 @@ impl Server {
         }
         if lane.pos == lane.prompt.len() {
             // Generation writes behind the prompt only, and never a kept position.
-            self.kept.finished(&lane.auxiliary.ids, &[], lane.pos as u64);
+            self.kept.finished(&lane.auxiliary.ids, &lane.auxiliary.images, lane.pos as u64);
         }
         Ok(())
     }
@@ -115,8 +166,9 @@ impl BatchLaneServer for Server {
         let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
         let plan = adm.taps.take();
         let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
-        let beside = adm.kept.bytes() + adm.tap_bytes;
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, tapping, &owner.live, &owner.lease);
+        let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
+        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images };
+        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
         let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
             format!("Gemma 4 Direct load: {e}")
@@ -143,7 +195,28 @@ impl BatchLaneServer for Server {
         };
         owner.live.set_phase("idle", "ready");
         let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept })
+        let vision = adm.images.map(|(geo, _)| Vision {
+            limits: ImageLimits::new(PROFILE.short_name, cfg, Some(&geo.spec)),
+            spec: geo.spec,
+            encoded: KeptImages::default(),
+            next: Vec::new(),
+            report: None,
+        });
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision })
+    }
+
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        self.vision.as_ref().map(|v| (&v.spec, v.limits))
+    }
+
+    fn set_images(&mut self, _lane: usize, images: Vec<PreparedImage>) {
+        if let Some(v) = &mut self.vision {
+            v.next = images;
+        }
+    }
+
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        self.vision.as_mut().and_then(|v| v.report.take())
     }
 
     fn hbm_bytes(&self) -> [u64; 5] {
@@ -172,8 +245,8 @@ impl BatchLaneServer for Server {
                 if lane.pos < lane.prompt.len() {
                     // Keep what was read for the request that asks again.
                     let lease = &self.owner.lease;
-                    let ids = &lane.auxiliary.ids;
-                    let kept = self.kept.stopped(&mut self.resident.session, ids, &[], lane.pos as u64, true, &|| lease.verify());
+                    let Reuse { ids, images, .. } = &lane.auxiliary;
+                    let kept = self.kept.stopped(&mut self.resident.session, ids, images, lane.pos as u64, true, &|| lease.verify());
                     kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
                 }
                 let report = self.finish(lane, false, true)?;
@@ -185,20 +258,31 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct runs one request at a time".into());
             }
             let prompt = check_prompt(&a.prompt, self.ctx, self.vocab)?;
+            let (images, blocks) = match &mut self.vision {
+                Some(v) => {
+                    v.report = None;
+                    let images = std::mem::take(&mut v.next);
+                    let blocks = image_runs(&a.prompt, |t| t == v.spec.image_token_id, &images)?;
+                    (images, blocks)
+                }
+                None => Default::default(),
+            };
+            let ids = image_ids(&images, &blocks);
             let mut params = a.params;
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
             self.owner.admit(0, prompt.len());
             let (started, lease) = (Instant::now(), &self.owner.lease);
-            let begun = self.kept.begin(&mut self.resident.session, &a.prompt, &[], params.cache_prompt, &|| lease.verify());
+            let begun = self.kept.begin(&mut self.resident.session, &a.prompt, &ids, params.cache_prompt, &|| lease.verify());
             let plan = begun.map_err(|e| {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
             })?;
             self.owner.live.set_cached(plan.resume);
+            let placed = self.encode(images, blocks, plan.resume as usize)?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             let at = plan.resume as usize;
-            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, plan });
+            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, images: ids, plan, placed });
             (lane.pos, lane.started) = (at, started);
             self.lane = Some(lane);
         }

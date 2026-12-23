@@ -54,6 +54,7 @@ use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
 use super::VOCAB;
 use crate::engine::direct_batch_pick::Control;
+use crate::engine::direct_image::ImageLimits;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
@@ -120,7 +121,7 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERC");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERD");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -362,7 +363,7 @@ struct Proxy {
     child: Child,
     spec: ModelSpec,
     vision_spec: Option<VisionSpec>,
-    limits: super::engine::ImageLimits,
+    limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     max_ctx: u64,
     /// The block verifier the child loaded (one lane only).
@@ -446,7 +447,7 @@ pub(crate) fn start_with_grant(
         link,
         child,
         spec: spec.clone(),
-        limits: super::engine::ImageLimits::new(cfg, vision_spec.as_ref()),
+        limits: ImageLimits::new("Muse Glimmer", cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         max_ctx: cfg.max_ctx,
@@ -754,18 +755,7 @@ impl Proxy {
         let link = &mut self.link;
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
-            link.send_u64(images.len() as u64)?;
-            for img in &images {
-                link.send_u64(img.grid_h as u64)?;
-                link.send_u64(img.grid_w as u64)?;
-                link.send_u64(img.row_len as u64)?;
-                link.send_u64(img.merge as u64)?;
-                link.send_u64(img.width as u64)?;
-                link.send_u64(img.height as u64)?;
-                link.send_u64(img.pixels.len() as u64)?;
-                let bytes: Vec<u8> = img.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
-                link.write.write_all(&bytes)?;
-            }
+            link.send_images(&images)?;
             link.tag(GENERATE)?;
             link.send_u64(prompt.len() as u64)?;
             for &t in prompt {
@@ -1005,57 +995,9 @@ fn serve(link: &mut Link) -> Reply<()> {
 }
 
 fn serve_images(link: &mut Link, engine: &mut Engine) -> Reply<()> {
-    let frame = (|| -> io::Result<Reply<Vec<PreparedImage>>> {
-        let n = link.recv_u64()? as usize;
-        let mut left = engine.limits.tokens;
-        if n > left {
-            return Err(bad("worker image count too large"));
-        }
-        let mut images = Vec::with_capacity(n);
-        for _ in 0..n {
-            let grid_h = link.recv_u64()? as usize;
-            let grid_w = link.recv_u64()? as usize;
-            let row_len = link.recv_u64()? as usize;
-            let merge = link.recv_u64()? as usize;
-            let width = link.recv_u64()? as usize;
-            let height = link.recv_u64()? as usize;
-            let npx = link.recv_u64()? as usize;
-            let mut image = PreparedImage {
-                src_width: width,
-                src_height: height,
-                width,
-                height,
-                grid_h,
-                grid_w,
-                row_len,
-                merge,
-                pixels: Vec::new(),
-            };
-            if npx
-                != engine
-                    .limits
-                    .size(engine.vision_spec(), &image, &mut left)?
-            {
-                return Err(bad("inconsistent worker image data"));
-            }
-            let mut bytes = vec![0u8; npx * 2];
-            link.read.read_exact(&mut bytes)?;
-            image.pixels = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes)
-                .collect();
-            images.push(image);
-        }
-        Ok(Ok(images))
-    })();
-    let images = match frame {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(format!("Muse Glimmer Direct worker images: {e}")),
-    };
+    let limits = engine.limits;
+    let images = link.recv_images(&limits, engine.vision_spec());
+    let images = images.map_err(|e| format!("Muse Glimmer Direct worker images: {e}"))?;
     engine.set_request_images(images)
 }
 

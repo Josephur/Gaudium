@@ -18,7 +18,7 @@
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Front, Kernels};
-use super::plan::{Acts, Layout, CHUNK, TILE};
+use super::plan::{Acts, Embedder, Layout, CHUNK, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_order::{predecessors, Access};
@@ -202,6 +202,12 @@ impl Emit<'_> {
 
     /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
     pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        self.gather_rows(p, b, a, n)?;
+        self.first_norm(p, b, layer, a, n)
+    }
+
+    /// `a.x[0] = embed[id] * sqrt(hid)`.
+    pub(crate) fn gather_rows(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
         p.mark("embed");
         let l = self.l;
         let ids = lead(a.flow.ids, u64::from(n) * 4)?;
@@ -210,7 +216,13 @@ impl Emit<'_> {
         p.push(op, &[l.embed.span, ids], &[emb]);
         let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
         p.push(op, &[emb, l.embed_scale], &[x0]);
-        let (w, h) = (l.layers[layer].w_in, self.hidden(a.h, n)?);
+        Ok(())
+    }
+
+    /// `layer`'s norm of the pass input.
+    fn first_norm(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark("first norm");
+        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.l.layers[layer].w_in, self.hidden(a.h, n)?);
         let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp())?;
         p.push(op, &[x0, w], &[h]);
         Ok(())
@@ -293,8 +305,12 @@ impl Emit<'_> {
         let (sc, pr) = (all(rg.scores, 4)?, all(rg.probs, 2)?);
         let st = lead(rg.stats, u64::from(r) * u64::from(nkv) * 512)?;
         let cur = lead(a.flow.cursor, 4)?;
-        let op = self.k.soft_ring(b, [sc, cur, pr, st], ring, r, nkv, n, d.window as u32)?;
-        p.push(op, &[sc, cur], &[pr, st]);
+        // A step's row is text: only a prompt tile holds image rows.
+        let ext = a.flow.ext.filter(|_| n == TILE).map(|e| lead(e, u64::from(n) * 4)).transpose()?;
+        let op = self.k.soft_ring(b, [sc, cur, pr, st], ext, ring, r, nkv, n, d.window as u32)?;
+        let mut reads = vec![sc, cur];
+        reads.extend(ext);
+        p.push(op, &reads, &[pr, st]);
         for g in 0..u64::from(nkv) {
             let (pg, v, o) = (part(rg.probs, g * rs * 2, rs * 2)?, part(kv.v, g * rk * 2, rk * 2)?, part(rg.part, g * rq * 4, rq * 4)?);
             p.extend(f32_rows(r, ring, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
@@ -408,11 +424,16 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// One unit of a prompt tile on the buffers `a`.
-    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts) -> Result<()> {
+    /// One unit of a prompt tile on the buffers `a`. The first unit embeds the tile's ids, unless
+    /// `placed`: then the pass input is in `a.x[0]`, image rows among it.
+    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts, placed: bool) -> Result<()> {
         let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
         if layer == 0 && !matches!(u, Unit::Tail { .. }) {
-            self.embed(p, b, 0, a, TILE)?;
+            if placed {
+                self.first_norm(p, b, 0, a, TILE)?;
+            } else {
+                self.embed(p, b, 0, a, TILE)?;
+            }
         }
         match u {
             Unit::Sliding { .. } => {
@@ -458,6 +479,19 @@ impl Emit<'_> {
         let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape)?;
         p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[out, y]);
         Ok(())
+    }
+
+    /// The dense product of the image embedder, `sum = x dense^T` in f32.
+    pub(crate) fn soft_dense(&self, p: &mut Prog, e: &Embedder) -> Result<()> {
+        p.mark("image dense");
+        p.extend(f32_rows(e.size.rows(), e.dense.k, e.dense.n, BLayout::Nk, [e.x, e.dense.span, e.sum])?, &[e.x, e.dense.span], &[e.sum]);
+        Ok(())
+    }
+
+    /// The projection of the image embedder's normed rows to the decoder's width.
+    pub(crate) fn soft_project(&self, p: &mut Prog, b: Bind<'_, '_>, e: &Embedder) -> Result<()> {
+        p.mark("image projection");
+        self.project(p, b, e.n, e.proj, e.out, e.size.rows())
     }
 
     /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's

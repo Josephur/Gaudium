@@ -10,6 +10,7 @@ use crate::{
     engine::qwen3::prefix_cache::PrefixStats,
     nic::insight::{InsightTap, Item},
     model_spec::ModelSpec,
+    vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
     fs::File,
@@ -120,6 +121,16 @@ pub(crate) trait BatchLaneServer: Sized {
     fn prefix_stats(&self) -> Option<PrefixStats> {
         None
     }
+    /// The image input of this load (`None`: it takes none).
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        None
+    }
+    /// The images of the request that `lane` admits next, in prompt order, inside the load's limits.
+    fn set_images(&mut self, _lane: usize, _images: Vec<PreparedImage>) {}
+    /// What the encoder did for the last finished request, if it had images.
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        None
+    }
     fn clear_all(&mut self);
     fn step_lanes(
         &mut self,
@@ -131,6 +142,7 @@ pub(crate) trait BatchLaneServer: Sized {
 }
 
 use super::direct_batch_pick::{Control, HostRows, ROW};
+use super::direct_image::ImageLimits;
 use super::direct_wire::{bad, Link};
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
@@ -161,11 +173,32 @@ struct Proxy {
     prefix: Option<PrefixStats>,
     /// Whether the worker bound the shared taps.
     tapped: bool,
+    images: Images,
     teardown: Teardown,
     broken: bool,
 }
 
-/// Starts a worker whose family binds no taps.
+/// The parent's side of image input.
+struct Images {
+    spec: Option<VisionSpec>,
+    limits: ImageLimits,
+    /// The images of the next request, and what the encoder did for the last one's.
+    next: Vec<PreparedImage>,
+    report: Option<VisionReport>,
+}
+
+/// What a family's worker does beyond text requests.
+#[derive(Default)]
+pub(crate) struct Features<'a> {
+    /// The staged NIC profile the worker opens through.
+    pub staged: Option<&'a Path>,
+    /// The step taps it runs.
+    pub taps: Option<taps::Ask>,
+    /// The image input it takes.
+    pub vision: Option<VisionSpec>,
+}
+
+/// Starts a worker whose family binds no taps and takes no images.
 pub(crate) fn start_with_grant<F>(
     profile: WorkerProfile,
     cfg: &EngineConfig,
@@ -178,29 +211,31 @@ where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
     crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
-    start_tapped(profile, cfg, h6, staged, None, grant, plan_fn)
+    start_featured(profile, cfg, h6, Features { staged, ..Default::default() }, grant, plan_fn)
 }
 
-/// Starts a worker on the NIC profile `staged`, if any, that runs the taps of `ask` (`None`:
-/// none).
-pub(crate) fn start_tapped<F>(
+/// Starts a worker with `features`.
+pub(crate) fn start_featured<F>(
     profile: WorkerProfile,
     cfg: &EngineConfig,
     h6: &Path,
-    staged: Option<&Path>,
-    ask: Option<taps::Ask>,
+    features: Features<'_>,
     grant: direct_owner::Grant<'_>,
     plan_fn: F,
 ) -> Reply<Box<dyn GenEngine>>
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
+    let Features { staged, taps: ask, vision } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
     let lanes = cfg.lanes.max(1);
     if lanes > 1 && ask.is_some() {
         return Err(format!("{} runs its taps on one lane", profile.long_name));
+    }
+    if lanes > 1 && vision.is_some() {
+        return Err(format!("{} takes images on one lane", profile.long_name));
     }
     if lanes > 64 {
         return Err("batch control mask supports at most 64 lanes".into());
@@ -244,6 +279,7 @@ where
         ledger: [0; 5],
         prefix: None,
         tapped: ask.is_some(),
+        images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
         teardown,
         broken: false,
     };
@@ -260,6 +296,9 @@ where
         let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
         proxy.link.send_u64(park)?;
         proxy.link.send_u64(park_rows)?;
+        let images = proxy.images.spec.is_some();
+        proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
+        proxy.link.send_u64(cfg.vision_max_tokens)?;
         ask.unwrap_or_default().write(&mut proxy.link.write)?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
@@ -365,6 +404,18 @@ impl GenEngine for Proxy {
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
     }
+    fn vision_spec(&self) -> Option<&VisionSpec> {
+        self.images.spec.as_ref()
+    }
+    fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Reply<()> {
+        self.images.next.clear();
+        self.images.limits.validate(self.images.spec.as_ref(), &images)?;
+        self.images.next = images;
+        Ok(())
+    }
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.images.report.clone()
+    }
 
     fn generate_cancellable(
         &mut self,
@@ -373,6 +424,9 @@ impl GenEngine for Proxy {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
+        // (a refused request takes its images with it)
+        let images = std::mem::take(&mut self.images.next);
+        self.images.report = None;
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
@@ -386,7 +440,7 @@ impl GenEngine for Proxy {
             } else {
                 GENERATE
             })?;
-            send_request(&mut self.link, prompt, p)?;
+            send_request(&mut self.link, prompt, p, &images)?;
             self.link.flush()?;
             let mut generated = Vec::new();
             let mut stopped = false;
@@ -429,6 +483,7 @@ impl GenEngine for Proxy {
                         let mut report = self.link.recv_base_report(Some(generated))?;
                         self.link.recv_reuse(&mut report)?;
                         self.prefix = self.link.recv_prefix()?;
+                        self.images.report = self.link.recv_vision_report()?;
                         return Ok(Ok(report));
                     }
                     ERROR => return Ok(Err(self.link.recv_text()?)),
@@ -585,7 +640,7 @@ impl GenEngine for Proxy {
                     for &idx in &admit_indices {
                         let job = active[idx].as_ref().unwrap();
                         self.link.send_u64(idx as u64)?;
-                        send_request(&mut self.link, &job.prompt, &job.params)?;
+                        send_request(&mut self.link, &job.prompt, &job.params, &[])?;
                     }
                     self.link.send_u64(cancels.len() as u64)?;
                     for &idx in &cancels {
@@ -734,8 +789,8 @@ fn send_readouts(link: &mut Link, tap: Option<&InsightTap>) -> io::Result<()> {
 }
 
 /// A request as the worker reads it: the prompt, the sampler settings, whether it may start from
-/// a kept position, and whether it wants readouts (behind how many reply tokens).
-fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams) -> io::Result<()> {
+/// a kept position, whether it wants readouts (behind how many reply tokens), and its images.
+fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[PreparedImage]) -> io::Result<()> {
     link.send_u64(prompt.len() as u64)?;
     for &t in prompt {
         link.send_i32(t)?;
@@ -743,10 +798,11 @@ fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams) -> io::Result<()
     link.send_params(p)?;
     link.tag(u8::from(p.cache_prompt))?;
     link.tag(u8::from(p.insight.is_some()))?;
-    link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))
+    link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
+    link.send_images(images)
 }
 
-fn recv_request(link: &mut Link, lane: usize) -> io::Result<BatchLaneAdmit> {
+fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -> io::Result<BatchLaneAdmit> {
     let n = link.recv_u64()? as usize;
     let prompt = (0..n).map(|_| link.recv_i32()).collect::<io::Result<_>>()?;
     let mut params = link.recv_params()?;
@@ -762,6 +818,14 @@ fn recv_request(link: &mut Link, lane: usize) -> io::Result<BatchLaneAdmit> {
         let tap = InsightTap::new();
         tap.set_base(base);
         params.insight = Some(tap);
+    }
+    match srv.image_input() {
+        Some((spec, limits)) => {
+            let images = link.recv_images(&limits, Some(spec))?;
+            srv.set_images(lane, images);
+        }
+        None if link.recv_u64()? == 0 => {}
+        None => return Err(bad("a text load received images")),
     }
     Ok(BatchLaneAdmit { lane, prompt, params })
 }
@@ -798,6 +862,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         }
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
+        let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
         let ask = taps::Ask::read(&mut link.read)?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         // This process runs the features its parent selected and no other.
@@ -808,6 +873,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.prefix_slots = prefix_slots;
+        (cfg.vision_max_patches, cfg.vision_max_tokens) = (patches, tokens);
         // What the parent planned and admitted: nothing else is parked here.
         cfg.park_told = Some(park);
         if profile.dense_conversion {
@@ -923,7 +989,7 @@ fn serve_session<S: BatchLaneServer>(
                 let mut admits = Vec::with_capacity(n_admits);
                 for _ in 0..n_admits {
                     let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    admits.push(recv_request(link, lane).map_err(|e| e.to_string())?);
+                    admits.push(recv_request(link, lane, srv).map_err(|e| e.to_string())?);
                 }
                 let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
                 let mut cancels = Vec::with_capacity(n_cancels);
@@ -988,7 +1054,7 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
 }
 
 fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
-    let first = recv_request(link, 0).map_err(|e| e.to_string())?;
+    let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
     let tap = first.params.insight.clone();
     srv.clear_all();
     let mut admits = vec![first];
@@ -1014,6 +1080,7 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
                 .and_then(|_| link.send_base_report(&report, false))
                 .and_then(|_| link.send_reuse(&report))
                 .and_then(|_| link.send_prefix(srv.prefix_stats()))
+                .and_then(|_| link.send_vision_report(srv.vision_report().as_ref()))
                 .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
             return answers(link, &mut owed, 0).map(drop);
@@ -1311,6 +1378,7 @@ mod tests {
             ledger: [0; 5],
             prefix: None,
             tapped: true,
+            images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
             teardown: Teardown::default(),
             broken: false,
         };
@@ -1399,7 +1467,7 @@ mod tests {
 
         // Single-shot GENERATE round trip.
         client.tag(GENERATE)?;
-        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() })?;
+        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() }, &[])?;
         client.flush()?;
         assert_eq!(client.code()?, TOKEN);
         let tok = client.recv_i32()?;
@@ -1409,6 +1477,7 @@ mod tests {
         client.recv_reuse(&mut report)?;
         assert_eq!((report.reused_tokens, report.prefix_common), (1, 2));
         assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
+        assert!(client.recv_vision_report()?.is_none());
         assert_eq!(report.prompt_tokens, 2);
         assert_eq!(report.method, "fake-batch");
 
@@ -1417,7 +1486,7 @@ mod tests {
         client.tag(LANE_STEP)?;
         client.send_u64(1)?;
         client.send_u64(1)?;
-        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() })?;
+        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() }, &[])?;
         client.send_u64(1)?;
         client.send_u64(0)?;
         client.flush()?;

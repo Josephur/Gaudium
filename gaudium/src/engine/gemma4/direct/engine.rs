@@ -1,10 +1,11 @@
 //! What a Gemma 4 Direct load runs, decided from the checkpoint, the settings and the card
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
-use super::plan::{check_context, dims};
+use super::image::sizes;
+use super::plan::{check_context, dims, Soft};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report};
 use super::taps;
-use crate::engine::gemma4::G4Dims;
+use crate::engine::gemma4::{vision::run::G4vGeo, G4Dims};
 use crate::engine::insight::direct::DirectPlan;
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
@@ -23,12 +24,14 @@ pub(crate) struct Admitted {
     /// The step taps the load runs, and the HBM of their readers.
     pub(crate) taps: Option<DirectPlan>,
     pub(crate) tap_bytes: u64,
+    /// The image input, and the embedder's sizes in the layout.
+    pub(crate) images: Option<(G4vGeo, Soft)>,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 weights, K/V and readout, no
-// drafter, images, calibration, steering or patches, at a context the model and the card hold.
+// drafter, vision tower, calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -52,9 +55,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16) || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps K/V and the readout in BF16".into());
     }
-    if cfg.vision_max_patches > 0 {
-        return Err("Gemma 4 Direct does not encode images yet".into());
-    }
+    let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo).map(|z| (geo, z))).transpose()?;
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() {
         return Err("Gemma 4 Direct has no calibration, weight patches or steering yet".into());
     }
@@ -62,7 +63,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
-    let (layout, _, base) = plan_for(&d, ctx, card)?;
+    let (layout, _, base) = plan_for(&d, ctx, images.as_ref().map(|i| i.1), card)?;
     let taps = taps::plan(&d, ctx, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
     if let Some(card) = card {
@@ -76,7 +77,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, report, total })
 }
 
 /// Refuses a layout that leaves the step taps no room.
