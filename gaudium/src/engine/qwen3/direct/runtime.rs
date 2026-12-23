@@ -222,9 +222,8 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
 
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-pub(super) fn tall_pairs(long: bool, fp8: bool) -> bool {
-    let _ = fp8;
-    long && super::layout::pair512() && step::list_order() && step::row_split()
+pub(super) fn tall_pairs(tall: bool) -> bool {
+    tall && super::layout::pair512() && step::list_order() && step::row_split()
 }
 
 // Whether a program gathers a tile's embeddings: alone for a single tile or
@@ -1029,7 +1028,7 @@ fn command_profile(
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
         _ => 0,
     };
-    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1103,7 +1102,7 @@ pub(super) fn run(
     }
     let (gs, mut layout) =
         load.proposals
-            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
@@ -1191,7 +1190,7 @@ pub(super) fn run(
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
         let local = if layout.long() {
-            let bytes = super::layout::Local::bytes(load.model.fp8_weights);
+            let bytes = super::layout::Local::bytes(load.model.fp8_weights, layout.half_attention());
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct prompt and zero tile exceed SRAM".into());
             }
@@ -1202,12 +1201,17 @@ pub(super) fn run(
             Some(super::layout::Local::new(
                 buf.span(),
                 load.model.fp8_weights,
+                layout.half_attention(),
             )?)
         } else {
             None
         };
         // Probability slots of the 512-row attention pipeline.
-        let prob_sram = if layout.long() && layout.prompt_rows > 256 && step::pages::sram_prob() {
+        let prob_sram = if layout.long()
+            && layout.tall()
+            && layout.half_attention()
+            && step::pages::sram_prob()
+        {
             let bytes = step::pages::PROB_SRAM;
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct attention probabilities and zero tile exceed SRAM".into());
@@ -1271,7 +1275,7 @@ pub(super) fn run(
                     prompt_stages.push((kind, full, early, middle));
                 }
             }
-            if w == 512 && tall_pairs(layout.long(), load.model.fp8_weights) {
+            if w == 512 && tall_pairs(layout.tall()) {
                 // Both tiles repeat the full-view 512-row lowering. The later
                 // one keeps private activations and reads its projection
                 // inputs from memory, since one bank of SRAM holds one tile.
@@ -1292,7 +1296,7 @@ pub(super) fn run(
                 let mut second = lib.alternative(|lib| {
                     step::lower(&g, b, lib, &cfg.kernels_dir, load.vision.is_some())
                 })?;
-                if step::pages::tall_glue() && load.model.fp8_weights {
+                if step::pages::tall_glue() && layout.half_attention() {
                     for (parts, v) in [(&mut first, a), (&mut second, b)] {
                         let calls = step::pages::glue(
                             &layout,
@@ -2552,7 +2556,7 @@ pub(super) fn plans(
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -2580,6 +2584,45 @@ pub(super) fn plans(
     base(park.as_ref())
 }
 
+/// Whether a settled load of `cfg` runs 512-row prompt tiles (one that is not settled does not).
+fn tall(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.direct_tall == Some(true)
+}
+
+/// Whether a BF16 load of `ctx` positions has 512-row prompt tiles at all.
+pub(super) fn may_be_tall(ctx: u64) -> bool {
+    ctx > super::KV_CHUNK && step::row_split()
+}
+
+/// What a load of `cfg` has beside its context in `usable` bytes of HBM and in the command
+/// arena: the context comes first, then the 512-row prompt tiles, then the kept prompt
+/// positions. FP8 weights have those tiles always. With an unknown card (`None`) the tiles stay
+/// out and the positions stay as asked. A context that does not fit alone is left without either,
+/// so that its refusal gives the least it needs.
+// TODO(rusty-bends-overhaul): a context that loads without the 512-row tiles and the kept
+// positions is never refused with them, and a tile is never left out for kept positions.
+pub(super) fn settle(
+    cfg: &crate::engine::EngineConfig,
+    model: &super::ModelSpec,
+    source: &super::engine::Proposals,
+    profile: bool,
+    usable: Option<u64>,
+) -> crate::engine::EngineConfig {
+    let with = |tall: bool, prefix_slots: u64| crate::engine::EngineConfig {
+        direct_tall: Some(tall),
+        prefix_slots,
+        ..cfg.clone()
+    };
+    let fits = |tall: bool, slots: u64| {
+        let bare = crate::engine::EngineConfig { park: None, ..with(tall, slots) };
+        let need = plans(&bare, model, source, profile, None).ok()?.iter().map(|r| r.total_bytes()).max()?;
+        usable.map(|n| need <= n)
+    };
+    let tall = model.fp8_weights || may_be_tall(cfg.max_ctx) && fits(true, 0) == Some(true);
+    let kept = usable.is_none() || fits(tall, cfg.prefix_slots) == Some(true);
+    with(tall, if kept { cfg.prefix_slots } else { 0 })
+}
+
 /// The load asks for prefix parking, or was told what to park.
 fn parks(cfg: &crate::engine::EngineConfig) -> bool {
     cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)
@@ -2596,16 +2639,16 @@ pub(super) fn park_plan(
     if !parks(cfg) {
         return Ok(None);
     }
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     if cfg.park_told.is_some() {
-        return super::reuse::park_for(cfg, &layout, model.fp8_weights, 0);
+        return super::reuse::park_for(cfg, &layout, 0);
     }
     let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
         .iter()
         .map(|r| r.total_bytes())
         .max()
         .unwrap_or(0);
-    super::reuse::park_for(cfg, &layout, model.fp8_weights, rest)
+    super::reuse::park_for(cfg, &layout, rest)
 }
 
 #[cfg(test)]

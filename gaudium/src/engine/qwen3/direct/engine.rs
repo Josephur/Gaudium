@@ -57,20 +57,24 @@ impl Proposals {
             Self::DSpine { .. } => "DSpine",
         }
     }
-    /// The programs and their layout for `model` at context `ctx`.
+    /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
+    /// 512-row prompt tiles (`settle`); a long FP8 load always does.
     pub fn layout(
         &self,
         model: &ModelSpec,
         ctx: u64,
         cache: bool,
+        tall: bool,
     ) -> super::Result<(
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         let kv8 = kv8(model.kv_dtype);
+        let keep = |t: u32| t != 512 || tall || model.fp8_weights;
         match self {
             Self::DSpine { dc, .. } => {
-                let gs = super::graphs_at(model, dc, super::program_context(ctx));
+                let mut gs = super::graphs_at(model, dc, super::program_context(ctx));
+                gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
@@ -78,7 +82,8 @@ impl Proposals {
                 if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
-                let gs = super::seed_graphs(model, super::program_context(ctx));
+                let mut gs = super::seed_graphs(model, super::program_context(ctx));
+                gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
@@ -439,17 +444,42 @@ pub(super) fn report(
     Ok(r)
 }
 
+/// `cfg` with what its load has room for beside the context (`runtime::settle`), logged when it
+/// is less than asked. The process that admits a load settles it once and tells its worker.
+pub(crate) fn settle(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
+    let settled = settled(cfg, nic)?;
+    if cfg.direct_tall.is_none() {
+        if settled.direct_tall == Some(false) && runtime::may_be_tall(cfg.max_ctx) {
+            eprintln!("[gaudium] Qwen3.8 Direct at {} positions: prompts run in 256-row tiles (512-row tiles do not fit beside the context)", cfg.max_ctx);
+        }
+        if settled.prefix_slots < cfg.prefix_slots {
+            eprintln!("[gaudium] Qwen3.8 Direct at {} positions: prompt reuse is off (its kept positions do not fit beside the context)", cfg.max_ctx);
+        }
+    }
+    Ok(settled)
+}
+
+fn settled(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
+    if cfg.direct_tall.is_some() {
+        return Ok(cfg.clone());
+    }
+    let (source, _, model) = proposals(cfg)?;
+    Ok(runtime::settle(cfg, &model, &source, nic, super::reuse::usable()))
+}
+
 pub(crate) fn serving_plans(
     cfg: &EngineConfig,
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
+    let cfg = &settled(cfg, nic)?;
     let (source, _, model) = proposals(cfg)?;
     runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string())
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
 pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
+    let cfg = &settled(cfg, nic)?;
     let (source, _, model) = proposals(cfg)?;
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
@@ -483,6 +513,7 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    let cfg = &settle(cfg, nic.is_some())?;
     let (source, widths, model) = proposals(cfg)?;
     let seed = source.seed().is_some();
     let vision = images

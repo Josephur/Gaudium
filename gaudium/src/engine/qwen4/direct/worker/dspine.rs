@@ -112,6 +112,7 @@ pub(crate) fn start_dspine(
         None => drop(coefficients(h6)?),
     }
     // A DFusion seed names no drafter: the child loads the target alone.
+    let cfg = &ds::settle(cfg, profile.is_some())?;
     let seed = matches!(
         cfg.spec.as_ref().map(|s| &s.method),
         Some(SpecMethod::DFusion)
@@ -204,6 +205,7 @@ impl Client {
         direct_owner::send_weight_files(w, cfg, self.fp8)?;
         w.tag(self.kv8 as u8)?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
+        w.tag((cfg.direct_tall == Some(true)) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
@@ -265,6 +267,8 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
     cfg.kv_dtype = if w.flag()? { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
     cfg.prefix_slots = u64::from(w.flag()?);
+    // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
+    cfg.direct_tall = Some(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
@@ -1601,6 +1605,18 @@ mod tests {
         for (kv8, name) in [(true, "fp8"), (false, "bf16")] {
             dspine.kv8 = kv8;
             assert_eq!(crate::core::kv_cache::kv_dtype_name(round(&dspine).unwrap().kv_dtype), name);
+        }
+        // so do the prompt tiles it settled on, as a settled choice
+        for asked in [None, Some(false), Some(true)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.direct_tall = asked;
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.direct_tall, Some(asked == Some(true)));
         }
         // the parent's parking plan reaches the worker, and nothing else is parked there
         let child = round(&dspine).unwrap();

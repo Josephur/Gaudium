@@ -512,7 +512,8 @@ impl Lower<'_> {
             }
             // Paired 512-row tiles with attention glue: the prep stores the
             // scaled queries straight into the attention workspace.
-            if self.v.pair && self.v.t == 512 && pages::tall_glue() && (kv8 || pages::fused_query()) {
+            let half = self.v.layout.half_attention();
+            if self.v.pair && self.v.t == 512 && half && pages::tall_glue() && (kv8 || pages::fused_query()) {
                 let query = pages::query(self.v.layout, self.v.slab)?;
                 if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
                     return Err("invalid paired attention query".into());
@@ -1375,7 +1376,7 @@ pub(super) fn lower(
             let mut audited = 0;
             for section in &parts {
                 audited +=
-                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some())?;
+                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some_and(|b| b.whole()))?;
             }
             assert_eq!(audited, l.split.ids.len());
         }

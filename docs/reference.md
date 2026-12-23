@@ -1121,6 +1121,9 @@ Engine environment variables:
                         Glimmer Direct decode submissions first..first+count (one-row
                         steps, block passes and drafter programs, counted together)
                         and the host time of a draft cycle's parts between them.
+                        Qwen3.8 Direct counts prompt tiles instead and prints how long
+                        each kind of program of those tiles kept the matrix engines and
+                        the kernel cores busy, and the plain time of the tile on either side.
   GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct
                         load, time the building blocks of paged prompt attention on
                         scratch memory, print them and stop without loading a model.

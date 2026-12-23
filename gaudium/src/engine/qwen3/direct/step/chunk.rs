@@ -11,9 +11,9 @@ use g2cf_exec::tpc::{
 };
 use g2cf_mme_desc::{BLayout, DenseF32Batch, DenseF32Selection, Fp32Matrix, KHalf};
 
-/// Private T512 FP8 experiment with the stock FP32 output update
-/// (`DenseF32Batch::add_to_output`). Every other tile and precision keeps
-/// the TPC additions. One-line switch for a test build:
+/// The recurrence of a long 512-row tile with the stock FP32 output update
+/// (`DenseF32Batch::add_to_output`). Every other tile keeps the TPC
+/// additions. One-line switch for a test build:
 /// `pub(crate) const SEED: Seed = Seed::Seeded;`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Seed {
@@ -124,10 +124,9 @@ pub(super) fn with_kh<T>(on: bool, f: impl FnOnce() -> T) -> T {
     KH.with(|c| c.set(old));
     out
 }
-// TODO(rusty-bends-overhaul): only a split long FP8 512-row tile (eight
+// TODO(rusty-bends-overhaul): only a split long 512-row tile (eight
 // chunks) selects seed updates. Every other tile lowers exactly as Base.
-pub(super) const fn admit(mode: Seed, chunks: u32, split: bool, rows: u32, fp8: bool) -> Seed {
-    let _ = fp8;
+pub(super) const fn admit(mode: Seed, chunks: u32, split: bool, rows: u32) -> Seed {
     if chunks == 8 && split && rows == 512 {
         mode
     } else {
@@ -658,17 +657,10 @@ impl Lower<'_> {
         self.calls.push(Call::Project(Operation::DenseF32(op)));
         Ok(())
     }
-    /// Whether the DeltaNet recurrence of the layer whose node names start
-    /// with `prefix` reads FP8 core input.
-    fn fp8_core(&self, prefix: Option<&str>) -> bool {
-        prefix
-            .and_then(|p| self.g.find_tensor(&format!("{p}core_xq")))
-            .is_some_and(|id| self.g.tensor_dtype(id) == crate::synapse::ffi::SynDataType::Fp8_143)
-    }
-    /// Whether that layer's recurrence uses per-key-head products. Its prep
-    /// and its recurrence both decide with this.
-    fn kh_layer(&self, prefix: Option<&str>, n: u32, split: bool) -> bool {
-        let seeded = admit(seed_mode(), n, split, self.v.t, self.fp8_core(prefix)) != Seed::Base;
+    /// Whether a recurrence of `n` chunks uses per-key-head products. Its prep
+    /// and the recurrence both decide with this.
+    fn per_key_head(&self, n: u32, split: bool) -> bool {
+        let seeded = admit(seed_mode(), n, split, self.v.t) != Seed::Base;
         seeded && kh_grams()
     }
     fn plus(&mut self, x: Span, y: Span, z: Span) -> Result<()> {
@@ -736,7 +728,7 @@ impl Lower<'_> {
                     }
                     let carry = spare(0, state)?;
                     let unused = spare(state, state)?;
-                    let kh = self.kh_layer(name.strip_suffix("gdn_prep"), n, split);
+                    let kh = self.per_key_head(n, split);
                     let (q16, k16) = kh_operands(a[5])?;
                     for h in 0..2 {
                         let (from, to, ckpt) = if h == 0 {
@@ -762,7 +754,7 @@ impl Lower<'_> {
                     let y=separate(0,m<<20)?;
                     let (conv,norm)=if n==8 {double_prep()}else{split_prep()};
                     self.cp(conv,&[a[0],a[1],a[2],a[3],slot,y,a[7],a[8],a[9]])?;
-                    if self.kh_layer(name.strip_suffix("gdn_prep"), n, split) {
+                    if self.per_key_head(n, split) {
                         let (q16, k16) = kh_operands(a[5])?;
                         return self.cp(prepb_kh(n)?, &[y, q16, k16, a[6]]);
                     }
@@ -822,8 +814,7 @@ impl Lower<'_> {
                     return Err("prefill state must use valid rows".into());
                 }
                 // Seeded modes keep the workspace layout. Unused spans stay reserved.
-                let fp8 = self.fp8_core(name.strip_suffix("gdn"));
-                let seed = admit(seed_mode(), n, split, self.v.t, fp8);
+                let seed = admit(seed_mode(), n, split, self.v.t);
                 let seeded = seed != Seed::Base;
                 let half = if seed == Seed::SeededHalf {
                     Sel::Upper
@@ -875,7 +866,7 @@ impl Lower<'_> {
                 let batch = n * 48;
                 self.mm(n, [128, 128, 64], false, true, id, gb, gbt)?;
                 self.cp(by_n!(statein, n, 0, 0), &[a[0], start])?;
-                if self.kh_layer(name.strip_suffix("gdn"), n, split) {
+                if self.per_key_head(n, split) {
                     // The prep stored q and k per key head in the q operand.
                     let (q16, k16) = kh_operands(q)?;
                     let (kk16, qk16) = (kk.subspan(0, kk.bytes() / 3)?, qk.subspan(0, qk.bytes() / 3)?);
@@ -1475,17 +1466,11 @@ mod seeded_tests {
     }
 
     #[test]
-    fn admission_selects_only_split_t512_fp8() -> Result<()> {
+    fn admission_selects_only_split_t512() -> Result<()> {
         for mode in [Seed::Base, Seed::Seeded, Seed::SeededHalf] {
-            assert_eq!(admit(mode, 8, true, 512, true), mode);
-            for (c, s, t, f) in [
-                (4, true, 512, true),
-                (8, false, 512, true),
-                (8, true, 256, true),
-                (8, true, 512, false),
-                (1, false, 64, true),
-            ] {
-                assert_eq!(admit(mode, c, s, t, f), Seed::Base);
+            assert_eq!(admit(mode, 8, true, 512), mode);
+            for (c, s, t) in [(4, true, 512), (8, false, 512), (8, true, 256), (1, false, 64)] {
+                assert_eq!(admit(mode, c, s, t), Seed::Base);
             }
         }
         assert_eq!(with_seed(Seed::SeededHalf, seed_mode), Seed::SeededHalf);
@@ -1561,7 +1546,7 @@ mod seeded_tests {
                 if matches!(t, 256 | 512) {
                     let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
                     v.local = Some(
-                        layout::Local::new(memory.persistent(layout::Local::bytes(fp8), 128)?, fp8)?
+                        layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention())?
                             .rows(t)?,
                     );
                 }
