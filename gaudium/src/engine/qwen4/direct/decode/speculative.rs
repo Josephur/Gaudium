@@ -7,6 +7,8 @@ pub(super) struct Config {
     root: Option<PathBuf>,
     max_ctx: u64,
     pinned: Option<usize>,
+    /// Prompt positions kept for reuse (`--prefix-cache`).
+    slots: u64,
 }
 
 impl Config {
@@ -43,35 +45,37 @@ pub(super) fn validate(
         _ => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
     if restricted
-        || cfg.prefix_slots != 0
         || cfg.q4_save_prefill.is_some()
         || !cfg.step.profile.is_empty()
         || options.reader != Reader::G2r1Reports
         || options.schedule != Schedule::Token
     {
-        return Err("Direct block verification needs --q4-direct-plan token and --q4-direct-g2r1 reports without prefix cache, captures or profiling. Use a routed alias for NIC taps".into());
+        return Err("Direct block verification needs --q4-direct-plan token and --q4-direct-g2r1 reports without captures or profiling. Use a routed alias for NIC taps".into());
     }
     Ok(Some(Config {
         root,
         max_ctx: cfg.max_ctx,
         pinned,
+        slots: prefix_slots(cfg),
     }))
 }
 
+/// The drafter, the memory plan and the bytes of one kept prompt position of a block verifier.
 pub(in crate::engine::qwen4::direct) fn dflash_plan(
     options: super::super::Options,
     cfg: &EngineConfig,
     spec: &ModelSpec,
     taps: Option<&DirectPlan>,
-) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport)> {
+) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
     let plan = validate(cfg, options, false)?.ok_or("missing DFlash2 model")?;
     if plan.root.is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site)).map_err(|e| e.to_string())?;
-    Ok((plan.root, setup.report))
+        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots).map_err(|e| e.to_string())?;
+    let kept = setup.kept_bytes();
+    Ok((plan.root, setup.report, kept))
 }
 
 #[cfg(test)]
@@ -140,7 +144,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site))?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots)?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -222,6 +226,9 @@ pub(super) fn run(
                 || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                 |id| request.token(id),
             );
+            if let Some(stats) = owner.prefix_stats() {
+                *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+            }
             let vision = owner.finish_vision()?;
             if let Some(t) = taps.as_mut() {
                 t.finish()?;
