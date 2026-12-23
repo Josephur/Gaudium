@@ -19,9 +19,16 @@ pub(super) struct Geometry {
     pub queries: u64,
     /// Channels between the two halves of a layer's MLP.
     pub inter: u64,
+    /// Key and value heads of a recurrent layer (none in a model of attention alone).
+    pub recurrence: [u64; 2],
+    /// Routed experts of each layer (none in a dense model).
+    pub experts: u64,
     /// The drafter's layers in the graphs (none without a drafter).
     pub draft_layers: usize,
 }
+
+/// Channels of one head of a recurrence.
+const RECURRENT_HEAD: u64 = 128;
 
 /// The heads of a model's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,14 +54,24 @@ impl Geometry {
         let mut seen = std::collections::BTreeSet::new();
         // rows of a tile, and the query rows of an attention layer
         let (mut rows, mut asked) = (0, 0);
+        // channels of the first recurrence's convolution: queries, keys and values
+        let mut convolved = 0;
         for n in g.node_io_views() {
             if let Some(l) = layout::layer(n.name) {
                 seen.insert(l);
             }
+            if n.guid == crate::engine::direct_experts::NODE {
+                match n.inputs.get(4).map(|bank| &*bank.dims) {
+                    Some(&[_, _, experts]) if experts > 0 && [0, experts].contains(&out.experts) => out.experts = experts,
+                    bank => return Err(format!("experts of an unexpected bank {bank:?} at {}", n.name).into()),
+                }
+            }
             for v in n.inputs.iter().chain(&n.outputs) {
                 match (v.name, &*v.dims) {
                     ("embed_table", &[hidden, vocab]) => (out.hidden, out.vocab) = (hidden, vocab),
-                    ("L0_m", &[inter, t]) => (out.inter, rows) = (inter, t),
+                    ("L0_m" | "L0_ms", &[inter, t]) => (out.inter, rows) = (inter, t),
+                    ("L0_S_in", &[_, _, values, ..]) => out.recurrence[1] = values,
+                    ("L0_conv_w", &[channels, _]) => convolved = channels,
                     (name, &[_, n, _]) if name.starts_with('L') && name.ends_with("_qb") => {
                         if asked != 0 && asked != n {
                             return Err(format!("attention layers of two query counts at {name}").into());
@@ -87,12 +104,29 @@ impl Geometry {
             return Err("programs without an MLP or with uneven query rows".into());
         }
         out.queries = asked / rows;
+        let [keys, values] = &mut out.recurrence;
+        *keys = (convolved / RECURRENT_HEAD).saturating_sub(*values) / 2;
+        if convolved != RECURRENT_HEAD * (2 * *keys + *values) || (*keys == 0) != (out.attention.len() == out.layers) {
+            return Err(format!("a recurrence of {keys} key and {values} value heads over {convolved} channels").into());
+        }
         Ok(out)
     }
 
     /// The recurrent layers, in order.
     pub(super) fn recurrent(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.layers).filter(|l| !self.attention.contains(l))
+    }
+
+    /// Channels of the queries, keys and values of a recurrent layer, and of its gate.
+    pub(super) fn recurrent_widths(&self) -> [u64; 2] {
+        let [keys, values] = self.recurrence;
+        [RECURRENT_HEAD * (2 * keys + values), RECURRENT_HEAD * values]
+    }
+
+    /// Whether the prompts' recurrence runs as the native chunked products, which are written for
+    /// 16 key and 48 value heads; any other runs row by row or in blocks of four rows.
+    pub(super) fn chunked_recurrence(&self) -> bool {
+        self.recurrence == [16, 48]
     }
 
     /// Channels of a row of a K or V cache.

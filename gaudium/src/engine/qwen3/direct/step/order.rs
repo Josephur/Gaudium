@@ -2,19 +2,20 @@
 //! the accelerator computes the much larger QKVZ projection.
 //! With separate Z, the recurrence can start once QKV and the gate are ready.
 //! A prompt block uses one BA product per group of up to 64 rows.
-use super::{DagBinder, Node, NodeIoView, Result, Section};
+use super::{DagBinder, Geometry, Node, NodeIoView, Result, Section};
+use std::borrow::Cow;
 #[derive(Default)]
 pub(super) struct GateOrder {
     // Each run stores old section-local offsets in their new order.
-    pub(super) runs: Vec<(usize, &'static [usize])>,
+    pub(super) runs: Vec<(usize, Cow<'static, [usize]>)>,
     // The recurrence output norm and gate run as two 256-row halves.
     pub(super) halves: bool,
+    // QKV and Z are separate products (`z_split`). The pattern alone does not tell: two products of
+    // 256 rows each move the same way.
+    pub(super) split: bool,
 }
 pub(super) const SIDE_Z2: &[usize] = &[2, 3, 0, 1, 5, 4];
 pub(super) const SIDE_Z4: &[usize] = &[2, 3, 4, 5, 0, 1, 7, 6];
-const SIDE2_Q: &[usize] = &[2, 3, 0, 5, 1, 4];
-const SIDE2_B: &[usize] = &[1, 2, 0, 4, 3];
-const SIDE4_Q: &[usize] = &[2, 3, 4, 5, 0, 7, 1, 6];
 pub(super) const SIDE8_SPLIT: &[usize]=&[2,3,4,5,6,7,8,9,0,12,1,10,11];
 // Halved front: QKVZ and scale of rows 0..256 then 256..512, eight BA
 // products, the convolution and norm of each half, and the gate. The MME
@@ -26,26 +27,31 @@ pub(super) const SIDE8_HALVES: &[usize] = &[4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 16, 
 // convolution and norm of each half, and the gate.
 pub(super) const SIDE8_DENSE: &[usize] = &[2, 3, 4, 5, 6, 7, 8, 9, 0, 14, 1, 10, 11, 12, 13];
 const SIDE4_SPLIT: &[usize] = &[2, 3, 4, 5, 0, 8, 1, 6, 7];
-const SIDE4_B: &[usize] = &[1, 2, 3, 4, 0, 6, 5];
-const SIDE_Q: &[usize] = &[2, 0, 4, 1, 3]; // BA, QKVZ, gate, scale, prep
 pub(super) const SIDE_Z: &[usize] = &[2, 0, 1, 4, 3]; // BA, QKV, Z, gate, prep
-const SIDE_B: &[usize] = &[1, 0, 3, 2]; // BA, QKVZ, gate, prep
+
+/// The order of a layer whose QKVZ projection is `products` whole products, with the scale of an
+/// FP8 weight (`scale`), beside `ba` products of BA: BA, QKVZ, gate, scale, prep.
+fn plain(products: usize, ba: usize, scale: bool) -> Vec<usize> {
+    let first = products + usize::from(scale);
+    let prep = first + ba;
+    (first..prep).chain(0..products).chain([prep + 1]).chain(products..first).chain([prep]).collect()
+}
+
+/// Whether `pattern` holds every index below its length once.
+fn permutes(pattern: &[usize]) -> bool {
+    let mut seen = vec![false; pattern.len()];
+    !pattern.is_empty() && pattern.iter().all(|&i| seen.get_mut(i).is_some_and(|s| !std::mem::replace(s, true)))
+}
+
 impl GateOrder {
     // TODO(rusty-bends-overhaul): disjoint, forward-only permutations
     // preserve every inferred tensor and explicit control dependency.
     pub(super) fn inverse(&self, len: usize) -> Result<Vec<usize>> {
         let mut dest = (0..len).collect::<Vec<_>>();
         let mut end = 0;
-        for &(start, pattern) in &self.runs {
-            if start < end
-                || start > len
-                || pattern.len() > len - start
-                || ![
-                    SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
-                    SIDE_Z2, SIDE_Z4,
-                ]
-                .contains(&pattern)
-            {
+        for (start, pattern) in &self.runs {
+            let start = *start;
+            if start < end || start > len || pattern.len() > len - start || !permutes(pattern) {
                 return Err("invalid order range".into());
             }
             end = start + pattern.len();
@@ -85,14 +91,15 @@ impl GateOrder {
             return Err("order changed dataflow".into());
         }
         let mode = super::chunk::seed_mode();
-        for &(start, pat) in &self.runs {
+        for (start, pat) in &self.runs {
+            let (start, pat) = (*start, &**pat);
             // A seeded T512 split layer adds AX and X to their seeds. Check
             // the recurrence after this run is still exactly that.
             if [SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE].contains(&pat) && mode != super::chunk::Seed::Base {
                 let half = mode == super::chunk::Seed::SeededHalf;
                 super::chunk::validate_seeded(&again, start + pat.len(), half, self.halves)?;
             }
-            if [SIDE_Z, SIDE_Z2, SIDE_Z4].contains(&pat) {
+            if self.split {
                 let offset = start + (pat.len() - 5);
                 if matches!(
                     again.get(offset + 5).map(|n| &n.op),
@@ -116,7 +123,7 @@ pub(super) fn schedule_gates(
     packed: bool,
     native: bool,
     halves: bool,
-    recurrent: usize,
+    geom: &Geometry,
 ) -> Result<()> {
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
@@ -136,8 +143,15 @@ pub(super) fn schedule_gates(
         let mm = if q { "fp8_gemm_bf16" } else { "gemm" };
         // A halved native front issues each QKVZ half with its own scale.
         let front = native && !packed && halves && width == 512;
-        let count = if front { 2 * (1 + usize::from(q)) } else { 1 + usize::from(q) + usize::from(packed) };
         let (p, first) = &bounds[i];
+        // The 27B's projection is one product. One of other sizes may take a product per 256 rows.
+        let count = if front {
+            2 * (1 + usize::from(q))
+        } else if packed || geom.chunked_recurrence() {
+            1 + usize::from(q) + usize::from(packed)
+        } else {
+            first.len().max(1 + usize::from(q))
+        };
         let mut next = first.start;
         let mut check = |j: usize, end: &str, guid: &str, calls: usize| -> Result<()> {
             let x = nodes.get(i + j).ok_or("truncated order group")?;
@@ -161,8 +175,7 @@ pub(super) fn schedule_gates(
         check(2,"gdn_prep","gaudium_gdn_prep",if split{prep}else{1})?;
         check(3, "gdn_gate", "gaudium_gdn_gate", 1)?;
         layers += 1;
-        let perm = match (slices, q) {
-            (1, true) => SIDE_Q,
+        let perm = Cow::Borrowed(match (slices, q) {
             (1 | 2 | 4, false) if packed => {
                 check(
                     4,
@@ -182,9 +195,6 @@ pub(super) fn schedule_gates(
                     _ => unreachable!(),
                 }
             }
-            (1, false) => SIDE_B,
-            (2, true) => SIDE2_Q,
-            (2, false) => SIDE2_B,
             (8, _) if split && (q || front) => {
                 // A seeded layer must still lower as one recurrence, then
                 // the two split output stages.
@@ -204,13 +214,19 @@ pub(super) fn schedule_gates(
                 }
             }
             (4,true) if split => SIDE4_SPLIT,
-            (4, true) => SIDE4_Q,
-            (4, false) => SIDE4_B,
+            // (a 512-row tile of the native recurrence exists only split)
+            (1 | 2 | 4 | 8, _) if !split && (slices < 8 || !geom.chunked_recurrence()) => {
+                sections[*p].order.runs.push((first.start, Cow::Owned(plain(count - usize::from(q), slices, q))));
+                sections[*p].order.halves = halves;
+                continue;
+            }
             _ => return Err("bad BA slices".into()),
-        };
+        });
         sections[*p].order.runs.push((first.start, perm));
+        sections[*p].order.split = packed;
         sections[*p].order.halves = halves;
     }
+    let recurrent = geom.recurrent().count();
     if layers != recurrent {
         return Err(format!("expected {recurrent} DeltaNet layers, got {layers}").into());
     }
@@ -225,13 +241,24 @@ mod tests {
     use super::*;
     #[test]
     fn only_disjoint_gate_moves_are_allowed() {
-        for pattern in [
-            SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE, SIDE4_SPLIT, SIDE4_B, SIDE_Z,
-            SIDE_Z2, SIDE_Z4,
-        ] {
+        let plain = [
+            (plain(1, 1, true), vec![2, 0, 4, 1, 3]),
+            (plain(1, 1, false), vec![1, 0, 3, 2]),
+            (plain(1, 2, true), vec![2, 3, 0, 5, 1, 4]),
+            (plain(1, 2, false), vec![1, 2, 0, 4, 3]),
+            (plain(1, 4, true), vec![2, 3, 4, 5, 0, 7, 1, 6]),
+            (plain(1, 4, false), vec![1, 2, 3, 4, 0, 6, 5]),
+            (plain(2, 4, true), vec![3, 4, 5, 6, 0, 1, 8, 2, 7]),
+        ]
+        .map(|(made, want)| {
+            assert_eq!(made, want);
+            made
+        });
+        let listed = [SIDE8_SPLIT, SIDE8_HALVES, SIDE8_DENSE, SIDE4_SPLIT, SIDE_Z, SIDE_Z2, SIDE_Z4];
+        for pattern in listed.into_iter().map(<[usize]>::to_vec).chain(plain) {
             let mut schedule = GateOrder {
-                runs: vec![(1, pattern)],
-                halves: false,
+                runs: vec![(1, pattern.clone().into())],
+                ..Default::default()
             };
             let end = 1 + pattern.len();
             assert!(schedule.inverse(end - 1).is_err());
@@ -240,14 +267,11 @@ mod tests {
             for (new, &old) in pattern.iter().enumerate() {
                 assert_eq!(indices[old + 1], new + 1);
             }
-            schedule.runs.push((end - 1, pattern));
+            schedule.runs.push((end - 1, pattern.into()));
             assert!(schedule.inverse(2 * end).is_err());
         }
-        assert!(GateOrder {
-            runs: vec![(0, &[1, 1])],
-            halves: false,
+        for wrong in [&[1, 1][..], &[1, 2], &[]] {
+            assert!(GateOrder { runs: vec![(0, wrong.into())], ..Default::default() }.inverse(2).is_err());
         }
-        .inverse(2)
-        .is_err());
     }
 }

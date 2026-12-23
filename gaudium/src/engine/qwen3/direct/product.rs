@@ -106,9 +106,9 @@ impl Dense {
             n,
             batches,
         } = self;
-        // TODO(rusty-bends-overhaul): only the six-head QK and PV of one
+        // TODO(rusty-bends-overhaul): only the QK and PV of the six or eight query heads of one
         // 512-row prompt tile exceed the 2048-row single-list limit.
-        let tall = matches!(kind, Format::Scores | Format::Values) && m == 6 * 512;
+        let tall = matches!(kind, Format::Scores | Format::Values) && matches!(m, 3072 | 4096);
         if [m, k, n, batches].contains(&0)
             || (m > 2048 && !tall)
             || k > 32768
@@ -219,7 +219,7 @@ impl Dense {
                         bf(b, pitch),
                         Fp32Matrix::new(c.address(), c.bytes(), n),
                     )?;
-                    // TODO(rusty-bends-overhaul): a 3072-row product is one
+                    // TODO(rusty-bends-overhaul): a product of more than 2,048 rows is one
                     // looped descriptor over complete 512-row blocks.
                     let r = if m > 2048 {
                         if kind == Format::Scores {
@@ -312,7 +312,8 @@ impl Dense {
                     };
                     // TODO(rusty-bends-overhaul): splits keep full K and share B.
                     // Each row block is a complete reduction of its own rows.
-                    let rows = if m >= 128 && n == 128 && k == 5120 {
+                    let rows = if m >= 128 && kind == Format::Bf16 && !keeps_rows(k, n) {
+                        // (a weight read transposed has no tall path)
                         64
                     } else if m == 512 && !is_panel(m, n) {
                         // Only the 256-row tall path is qualified off the panel.
@@ -473,21 +474,17 @@ mod tests {
 
     #[test]
     fn wide_prompt_attention_is_one_loop_per_kv_group() -> Result<()> {
-        for (kind, k, n) in [(Format::Scores, 256, 4096), (Format::Values, 4096, 256)] {
-            let d = Dense {
-                kind,
-                m: 3072,
-                k,
-                n,
-                batches: 4,
-            };
+        // six query heads on four K/V heads, and eight on two
+        let sizes = [(3072, 4), (4096, 2)];
+        for ((kind, k, n), (m, batches)) in [(Format::Scores, 256, 4096), (Format::Values, 4096, 256)].into_iter().flat_map(|f| sizes.map(|s| (f, s))) {
+            let d = Dense { kind, m, k, n, batches };
             let ops = d.products(reserve(d))?;
-            assert_eq!(ops.len(), 4);
+            assert_eq!(ops.len(), batches as usize);
             for op in &ops {
                 let Operation::Fp32(p) = op else {
                     panic!("expected FP32")
                 };
-                assert_eq!((p.dimensions(), p.tile_count()), ([3072, k, n], 1));
+                assert_eq!((p.dimensions(), p.tile_count()), ([m, k, n], 1));
             }
             for m in [2560, 3584] {
                 assert!(Dense { m, ..d }.bytes().is_err());
@@ -501,6 +498,36 @@ mod tests {
             batches: 1,
         };
         assert!(wide.bytes().is_err());
+        Ok(())
+    }
+
+    /// The products of a model of 2,048 channels, whose BF16 weights are read transposed: whole
+    /// reductions over every row and column, in blocks of 64 rows for prompts.
+    #[test]
+    fn a_narrow_model_reduces_every_row_once() -> Result<()> {
+        for m in [1, 8, 16, 64, 128, 256, 512] {
+            for (k, n) in [(2048, 12288), (2048, 8192), (2048, 512), (2048, 256), (2048, 128), (2048, 1), (4096, 2048), (512, 2048)] {
+                for kind in [Format::Bf16, Format::Quant] {
+                    if kind == Format::Quant && n < 512 {
+                        continue;
+                    }
+                    let d = Dense { kind, m, k, n, batches: 1 };
+                    let v = reserve(d);
+                    let ops = d.for_location(v, Attention::Full, Input::PagedHbm).map_err(|e| format!("{d:?}: {e}"))?;
+                    let step = if kind == Format::Bf16 && !keeps_rows(k, n) && m >= 128 { 64 } else { m.min(256) };
+                    assert_eq!(ops.len(), m.div_ceil(step) as usize, "{d:?}");
+                    let mut end = v[2].address();
+                    for op in ops {
+                        let Operation::Gemm(g) = op else { panic!("expected a dense product") };
+                        assert_eq!(g.dimensions(), [step, k, n]);
+                        let [_, b, c] = g.matrix_spans();
+                        assert_eq!((b.0, c.0), (v[1].address(), end));
+                        end += c.1;
+                    }
+                    assert_eq!(end, v[2].address() + v[2].bytes());
+                }
+            }
+        }
         Ok(())
     }
 

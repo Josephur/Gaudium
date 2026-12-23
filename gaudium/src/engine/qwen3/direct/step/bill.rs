@@ -233,6 +233,26 @@ mod tests {
         Ok(())
     }
 
+    /// The kernels as built carry the texts the 35B's programs name (its experts have none yet).
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn the_kernels_of_the_35b_are_built() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        for (fp8, ctx) in [(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)] {
+            let gs = seed_graphs(&tests::model_35b(fp8), program_context(ctx));
+            let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+            let (mut named, mut read) = (Library::unread(), Library::new());
+            count(&gs, &l, |_| true, &mut named, Path::new(""))?;
+            for p in named.texts.programs {
+                read.texts.load(p, dir.as_ref())?;
+            }
+            // with kernels read, a program without its experts is refused
+            let e = count(&gs, &l, |_| true, &mut read, dir.as_ref()).err().ok_or("lowered without its experts")?;
+            assert!(e.to_string().contains("no programs for routed experts"), "{e}");
+        }
+        Ok(())
+    }
+
     /// A prompt tile keeps the inputs of its products in SRAM, as a load runs it, in each form.
     #[test]
     fn the_prompt_tiles_of_the_8b_lower_with_their_sram() -> Result<()> {
@@ -267,6 +287,43 @@ mod tests {
             let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, 200)) };
             assert_eq!(p.choices()?.last().ok_or("no set")?.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
         }
+        Ok(())
+    }
+
+    /// Every program of the 35B but its experts lowers at one page of positions and at all it has,
+    /// in BF16 and FP8, and fits the command arena with every optional set.
+    #[test]
+    fn the_programs_of_the_35b_lower() -> Result<()> {
+        std::thread::scope(|s| {
+            let runs = [(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)].map(|(fp8, ctx)| s.spawn(move || lower_35b(fp8, ctx).map_err(|e| e.to_string())));
+            runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
+    }
+
+    fn lower_35b(fp8: bool, ctx: u64) -> Result<()> {
+        let s = tests::model_35b(fp8);
+        let gs = seed_graphs(&s, program_context(ctx));
+        let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+        assert_eq!((l.geom.recurrence, l.geom.recurrent_widths(), l.geom.experts), ([16, 32], [8192, 4096], 256));
+        assert_eq!((l.geom.hidden, l.geom.inter, l.geom.layers, l.geom.attention.len()), (2048, 512, 40, 10));
+        assert_eq!((l.geom.kv_heads, l.geom.queries, l.geom.head), (2, 8, 256));
+        // no workspace of the native recurrence, and no pairs of 512-row tiles
+        assert_eq!((l.recurrence_bytes(), l.paired(), l.half_attention()), (0, false, false));
+        assert_eq!(l.tall(), ctx > KV_CHUNK);
+        let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
+        let b = bill(&gs, &l, |_| true)?;
+        let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "35B fp8={fp8} {ctx}: {:.2} GiB, weights {:.2}, K/V {:.2}, state {:.2}, prefix {:.2}; {b:?}, prefix pages {prefix}",
+            gib(l.bytes), gib(l.weight_bytes), gib(l.kv_bytes), gib(l.state_end - l.weight_bytes - l.kv_bytes), gib(crate::engine::qwen3::direct::reuse::size(&l)?),
+        );
+        let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
+        let sets = if l.long() { p.for_context(l.paged_groups())? } else { p.choices()? };
+        let last = sets.last().ok_or("no set")?;
+        assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
+        // 262,144 positions, one kept set and the scratch are below what the card has free
+        assert!(l.bytes < 95 << 30, "{}", l.bytes);
         Ok(())
     }
 }

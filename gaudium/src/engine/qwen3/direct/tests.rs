@@ -38,6 +38,12 @@ pub(super) fn forms_8b() -> [(&'static str, ModelSpec, DSpineCfg); 3] {
     [("BF16", bf16, d16.clone()), ("FP8", fp8, d8), ("mixed", mixed, d16)]
 }
 
+/// The mixture of the family: 2,048 channels, two K/V heads with eight of queries each, a recurrence
+/// of 16 key and 32 value heads, 256 routed experts.
+pub(super) fn model_35b(fp8: bool) -> ModelSpec {
+    ModelSpec { fp8_weights: fp8, ..crate::engine::moe::tests::qwen36_moe_spec() }
+}
+
 #[test]
 fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     for fp8 in [false, true] {

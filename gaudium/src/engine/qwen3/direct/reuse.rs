@@ -72,13 +72,17 @@ pub(super) const fn slots(long: bool) -> u64 {
         1
     }
 }
-/// Bytes of a row of a cache copied whole: the drafter's, and the target's at 4,096 positions.
-const CACHE_ROW: u64 = 2048;
-const RECURRENT: u64 = 48 * 128 * 128 * 4;
-const CONV: u64 = 10240 * 3 * 4;
+/// Bytes of a row of a drafter's cache.
+const DRAFT_ROW: u64 = 2048;
+/// Bytes of a recurrent layer's state and of its convolution rows, in FP32.
+fn recurrent_fields(l: &Layout) -> [(&'static str, u64); 2] {
+    let [_, values] = l.geom.recurrence;
+    let [qkv, _] = l.geom.recurrent_widths();
+    [("S_out", values * 128 * 128 * 4), ("cs_out", qkv * 3 * 4)]
+}
 /// Bytes of one bank of the recurrent state (none for a model of attention layers alone).
 fn frame_bytes(l: &Layout) -> u64 {
-    l.geom.recurrent().count() as u64 * (RECURRENT + CONV)
+    l.geom.recurrent().count() as u64 * recurrent_fields(l).iter().map(|f| f.1).sum::<u64>()
 }
 /// Rows of one parked chunk of a pinned cache: four 4,096-key pages, 32 MiB.
 const PARK_CHUNK: u64 = 16_384;
@@ -116,7 +120,9 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
                 continue;
             }
             let rows = if l.long() { RING } else { KV_CHUNK };
-            if f.bytes != rows * CACHE_ROW {
+            // (at 4,096 positions the target's caches are copied whole too)
+            let row = if name.starts_with('L') { l.kv_row() } else { DRAFT_ROW };
+            if f.bytes != rows * row {
                 return Err("unexpected prefix KV height".into());
             }
         }
@@ -161,7 +167,7 @@ pub(super) fn size(l: &Layout) -> Result<u64> {
 fn frame(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
     let view = l.bind(slab, stagger::ROWS as u32, odd)?;
     let mut spans = Vec::new();
-    for (label, n) in [("S_out", RECURRENT), ("cs_out", CONV)] {
+    for (label, n) in recurrent_fields(l) {
         let mut part = Vec::new();
         for layer in l.geom.recurrent() {
             part.push(view.part(&format!("L{layer}_{label}"), n)?);

@@ -134,9 +134,12 @@ object gdn_gate_gaudi2.o gdn_gate_gaudi2.c
 object gdn_posta_gaudi2.o gdn_posta_gaudi2.c
 object gdn_postb_gaudi2.o gdn_postb_gaudi2.c
 object gdn_postd_fp8_gaudi2.o gdn_post_gaudi2.c
+object gdn_postd_fp8_k16r2_gaudi2.o gdn_post_gaudi2.c
 object gdn_postd_fp8_k16r2s_gaudi2.o gdn_post_gaudi2.c
 object gdn_postd_gaudi2.o gdn_post_gaudi2.c
+object gdn_postd_k16r2_gaudi2.o gdn_post_gaudi2.c
 object gdn_postd_k16r2s_gaudi2.o gdn_post_gaudi2.c
+object gdn_postdp_k16r2_gaudi2.o gdn_post_gaudi2.c
 object gdn_postdp_k16r2s_gaudi2.o gdn_post_gaudi2.c
 object gdn_postdpz_gaudi2.o gdn_post_gaudi2.c
 object gdn_postdz_gaudi2.o gdn_post_gaudi2.c
