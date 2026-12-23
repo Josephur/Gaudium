@@ -282,6 +282,8 @@ pub fn run_direct_server(
         return Err("--serve --q4-direct requires the Qwen4-35B-A3B BF16 checkpoint".into());
     }
     spec.moe_routed = true;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    aliases::choose_probes(&cfg, &model.id)?;
     // Existing Direct comparisons start from zero state unless explicitly
     // requested. Never inherit the service's regular multi-model default.
     let slots = if flags.contains(&"--prefix-cache") {
@@ -454,6 +456,8 @@ pub fn run_dspine_server(
     cfg.prefix_slots=cfg.prefix_slots.min(1);
     cfg.cache_ram_bytes=Some(0);
     cfg.recipe_preparation=super::RecipePreparation::OnDemand;
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    aliases::choose_probes(&cfg, &model.id)?;
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {

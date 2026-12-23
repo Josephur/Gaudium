@@ -78,7 +78,7 @@ struct Projection {
     programs: Vec<PreparedDag>,
 }
 impl Projection {
-    fn bind(s: &mut Session<'_, '_>, dir: &Path) -> Result<(Self, Source)> {
+    fn bind(s: &mut Session<'_, '_>, dir: &Path, checkpoint: &Path) -> Result<(Self, Source)> {
         let text = experts::object(dir, FILE)?;
         let handle =
             s.s.stage_kernel(&experts::checked(&text, FILE, kernel(1)?.spec)?)?;
@@ -126,7 +126,7 @@ impl Projection {
         Ok((
             Self { programs },
             Source {
-                model: Observed::routed("Qwen4-35B-A3B", format, LAYERS),
+                model: Observed::routed(checkpoint, format, LAYERS),
                 allocation,
                 planes,
                 max_rows: 1,
@@ -199,12 +199,13 @@ impl Resident<'_, '_> {
         plan: DirectPlan,
         verified: &VerifiedArcs,
         dir: &Path,
+        checkpoint: &Path,
     ) -> Result<Taps> {
         let s = &mut self.session;
         let model = plan.model().clone();
         s.lease.verify()?;
         let (projections, source) = if plan.observes() {
-            let (p, src) = Projection::bind(s, dir)?;
+            let (p, src) = Projection::bind(s, dir, checkpoint)?;
             (Some(p), Some(src))
         } else {
             (None, None)

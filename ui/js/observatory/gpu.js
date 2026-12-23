@@ -1,6 +1,6 @@
 import * as shader from './shaders.js';
 import { at, buses } from './geometry.js';
-import { bf16 } from './trace.js';
+import { bf16, clamp } from './trace.js';
 
 function compile(gl, vertex, fragment) {
   const p = gl.createProgram();
@@ -175,7 +175,7 @@ export function gpu(canvas) {
       if (!scene.chip) put(p.c,p.u,p.v,p,5);
     }
     const u = glass();
-    gl.uniform1f(u.clarity,Math.min(1, .18 + cam.scale/114) * (scene.faces.length === 64 ? .79 : 1));
+    gl.uniform1f(u.clarity,Math.min(1, .18 + cam.scale/114) * clamp(1 - (scene.faces.length - 40)*.00875,.79,1));
     camera(u,cam);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);

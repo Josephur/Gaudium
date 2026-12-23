@@ -193,7 +193,8 @@ The decode axis starts at one. A window may start partway through a run.
 | Field | Meaning |
 |---|---|
 | `run`, `step`, `phase` | Opaque request identifier, step number and `prefill` or `decode` |
-| `backend`, `model`, `precision`, `layers` | Direct target and weight precision. See the model details below. |
+| `backend`, `model`, `precision`, `layers` | Direct target (the name of its checkpoint directory) and weight precision. See the model details below. |
+| `kind` | `routed` (the steps carry `routes`) or `dense` (they carry `bf16_peaks`). Captures of before this field have none. |
 | `prompt`, `reused` | Prompt length and positions reused by the owner |
 | `position`, `rows`, `committed` | First input position, program width and committed predictions. Prefill reports uncached prompt length and one prediction. Dense speculative suffixes can be rejected. |
 | `wall_us`, `elapsed_us`, `ttft_us` | Monotonic host intervals. Time since the previous prediction readout, time since request start and time to first readout. The first wall interval equals TTFT. |
@@ -201,8 +202,8 @@ The decode axis starts at one. A window may start partway through a run.
 | `host` | Optional disjoint decode measurements outside submissions. `prepare_us` covers lease checks and Qwen4 position-dependent embedding work. `upload_us` covers input staging calls. `readout_us` covers token or candidate reads and selection, including logits and host selection when applicable. |
 | `arc`, `sample_us`, `arc_ticks` | Collector ID, asynchronous worker request through readback, and raw uncalibrated ARC ticks. No extra wall time should be added for this overlap. |
 | `sample`, `dropped` | Sample status and cumulative producer record loss in this run |
-| `routes` | Qwen4 only, `[40][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. For DFlash2 these describe the first input row of the step. |
-| `channels`, `bf16_peaks` | Dense only, 16 channels and `[64][rows]` unsigned BF16 magnitude bits. Present for `ok` decode steps only. |
+| `routes` | Routed only, `[layers][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. For DFlash2 these describe the first input row of the step. |
+| `channels`, `bf16_peaks`, `sampled_rows` | Dense only, 16 channels and `[layers][rows]` unsigned BF16 magnitude bits. With `sampled_rows` the reader took only that many leading rows of the step. Present for `ok` decode steps only. |
 
 One completed drain precedes each sample. `prefill` has no layer sample.
 `late` means a buffer could have been reused, `busy` means the read could
@@ -301,8 +302,13 @@ workspace and its place in the memory plan, staging, scoring, frame
 delivery and the worker link's frames.
 
 A new Direct engine gets all three features by writing those two
-descriptions and six calls. Qwen3.8 (DSpine), Qwen4 and Muse Glimmer
-1.5 Direct are on it.
+descriptions and six calls. Qwen3.8, Qwen3-8B, Qwen4, Muse Glimmer 1.5
+and Gemma 4 Direct are on it. No size is fixed: Qwen3.8 and Qwen3-8B are
+one engine, and its description comes from the checkpoint (layers,
+channels, attention layers, heads).
+
+The frames name the model by its checkpoint directory and say what they
+sample, and the viewer and the report go by that, not by a list of models.
 
 | Model shape | How the shared module handles it |
 |---|---|
@@ -326,7 +332,9 @@ with the number that does not fit, never by name and never silently.
   a model with another row stride only the first row of a step is at an
   address the core can form, so the observer samples row 0 of each step
   and says so in the frame (`sampled_rows`). Muse Glimmer 1.5 (6,656
-  values) is such a model. Lifting it needs the stride in the observer's
+  values) and Qwen3-8B (4,096) are such models. Their K=0 steps all write
+  that row, where the 27B's write two rows in turn, so more of their
+  samples can be `late`. Lifting it needs the stride in the observer's
   configuration word, which is a firmware change.
 * *Lanes*: the batched Direct workers (`--parallel` above 1) are
   separate step programs that do not implement the interface yet. A load

@@ -130,11 +130,11 @@ impl Step {
         let phase = if self.step == 0 { "prefill" } else { "decode" };
         let mut out = format!(
             "{{\"schema\":\"{SCHEMA}\",\"run\":\"{}\",\"step\":{},\"phase\":\"{phase}\",\
-             \"backend\":\"direct\",\"model\":\"{name}\",\"precision\":\"{precision}\",\"layers\":{},\
+             \"backend\":\"direct\",\"model\":\"{name}\",\"precision\":\"{precision}\",\"kind\":\"{}\",\"layers\":{},\
              \"position\":{},\"rows\":{},\"committed\":{},\"prompt\":{},\"reused\":{},\
              \"wall_us\":{},\"elapsed_us\":{},\"ttft_us\":{},\"target\":{},\"draft\":{},\
              \"arc\":{},\"sample\":\"{}\",\"sample_us\":{},\"arc_ticks\":{},\"dropped\":{}",
-            self.run, self.step, model.layers, self.position, self.rows, self.committed, self.prompt, self.reused,
+            self.run, self.step, model.kind.name(), model.layers, self.position, self.rows, self.committed, self.prompt, self.reused,
             self.wall.as_micros(), self.elapsed.as_micros(), self.ttft.as_micros(),
             self.target.json(), self.draft.json(), fw::ARC_OBSERVER, sample.status,
             sample.elapsed.as_micros(), sample.ticks, self.dropped
@@ -220,6 +220,7 @@ mod tests {
         let s = Sample::checked(model, 1, words, 0);
         let f = parse_json(&test_step(1).json(model, s)).unwrap();
         assert_eq!(f.get("model").unwrap().as_str(), Some("Qwen4-35B-A3B"));
+        assert_eq!(f.get("kind").unwrap().as_str(), Some("routed"));
         assert_eq!(f.get("layers").unwrap().as_u64(), Some(40));
         let layers = f.get("routes").unwrap().as_array().unwrap();
         assert_eq!(layers.len(), 40);
@@ -246,11 +247,13 @@ mod tests {
     #[test]
     fn a_row_zero_reader_names_what_it_sampled_for_any_depth() {
         // An odd layer count leaves half a result word unused.
-        let model = &Model::dense("any \"model\"", "BF16", 51, 13312);
+        // the frames name the directory of the checkpoint
+        let model = &Model::dense("/models/any \"model\"/", "BF16", 51, 13312);
         assert_eq!(model.words(1), 26);
         let s = Sample::checked(model, 1, vec![0x0002_0001; 26], 0);
         let f = parse_json(&test_step(16).json(model, s)).unwrap();
         assert_eq!(f.get("model").unwrap().as_str(), Some("any \"model\""));
+        assert_eq!(f.get("kind").unwrap().as_str(), Some("dense"));
         assert_eq!(f.get("rows").unwrap().as_u64(), Some(16));
         assert_eq!(f.get("sampled_rows").unwrap().as_u64(), Some(1));
         let layers = f.get("bf16_peaks").unwrap().as_array().unwrap();

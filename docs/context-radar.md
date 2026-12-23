@@ -256,7 +256,7 @@ What the scores are on this architecture, and what the radar reads:
 - **No radar code per model.** A Direct engine describes its model and says where a step's query block
   and a layer's key cache live ([the tap interface](observatory.md#the-tap-interface)). The shared module
   picks the unit, plans the core's workspace into the load's memory plan, summarises the keys, scores each
-  drained step and delivers the frames. Qwen3.8 (DSpine), Qwen4 and Muse Glimmer 1.5 Direct run on it. The
+  drained step and delivers the frames. Qwen3.8, Qwen3-8B, Qwen4, Muse Glimmer 1.5 and Gemma 4 Direct run on it. The
   process needs a staged NIC profile (`--direct-nic`, or `--q4-direct-nic` for Qwen4, whose profile also
   carries its compute image).
 - **Mixed sliding-window and full attention** (Muse Glimmer 1.5: every fourth layer is full attention, the
