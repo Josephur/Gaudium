@@ -110,6 +110,8 @@ fn command(profile: Option<&Path>) -> Command {
         "GAUDIUM_DIRECT_QK_AHEAD",
         // Pass the same opt-in to the Direct verifier that built the parent plan.
         super::replay::PREFILL_COMMIT_ENV,
+        // The recurrence form of wide prompt steps.
+        super::wide_prompt::BLOCK_GDN_ENV,
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {

@@ -73,9 +73,11 @@ fn standalone(name: &str) -> bool {
             | group::GROUP_TRIM
             | group::COMB_PAD
             | replay::GDN_F32RC_FILE
+            | replay::GDN_F32BC_FILE
             | group::COPY
             | "gdn_postdp_k16r2s_gaudi2.o"
             | "gdn_f32v_gaudi2.o"
+            | "gdn_f32b_gaudi2.o"
     ) || super::super::fp8::cast_lanes(name).is_some()
 }
 

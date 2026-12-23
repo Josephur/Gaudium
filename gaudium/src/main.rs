@@ -1327,6 +1327,11 @@ fn print_usage() {
          \x20                       On a routed server it applies to the one-lane block\n\
          \x20                       verifiers, with or without a drafter, at any context, and\n\
          \x20                       changes no other alias.\n\
+         \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct\n\
+         \x20                       prompt steps of 32 rows and more one row at a time.\n\
+         \x20                       1 = four rows at a time, which is faster and rounds\n\
+         \x20                       differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1\n\
+         \x20                       and is the default with it.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\

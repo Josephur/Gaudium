@@ -1322,6 +1322,11 @@ Qwen prefill environment variables:
                         On a routed server it applies to the one-lane block
                         verifiers, with or without a drafter, at any context, and
                         changes no other alias.
+  GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct
+                        prompt steps of 32 rows and more one row at a time.
+                        1 = four rows at a time, which is faster and rounds
+                        differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1
+                        and is the default with it.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
