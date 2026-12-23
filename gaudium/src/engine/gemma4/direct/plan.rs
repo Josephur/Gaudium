@@ -746,10 +746,13 @@ mod tests {
 
     fn spans(l: &Layout) -> Vec<Span> {
         let mut v = vec![l.embed.span, l.embed_scale, l.w_final, l.rope_g.0, l.rope_g.1, l.rope_s.0, l.rope_s.1];
+        let own = l.draft.iter();
+        v.extend(own.clone().flat_map(|d| [d.pre.span, d.post.span, d.table.span, d.dec.w_final, d.cat, d.y, d.tok, d.sel]));
+        v.extend(own.clone().flat_map(|d| d.acts.iter().map(|a| a.x[1])));
         if let Some((t, p, n)) = l.ple {
             v.extend([t, p.span, n]);
         }
-        for w in &l.layers {
+        for w in l.layers.iter().chain(own.clone().flat_map(|d| &d.dec.layers)) {
             v.extend([w.w_in, w.w_pa, w.w_post, w.w_pf, w.ls, w.q.span, w.qn, w.o.span, w.gate.span, w.up.span, w.down.span]);
             v.extend(w.k.map(|m| m.span));
             v.extend(w.v.map(|m| m.span));
@@ -765,7 +768,7 @@ mod tests {
             v.extend(a.flow.x);
             v.extend([a.flow.emb, a.flow.ids, a.flow.cursor]);
         }
-        for a in l.tile.iter().chain(&l.step) {
+        for a in l.tile.iter().chain(&l.step).chain(own.flat_map(|d| &d.acts)) {
             v.extend([a.h, a.h2, a.q, a.k, a.v, a.core, a.o, a.gate, a.up, a.m, a.mo]);
             let r = a.ring;
             v.extend([r.qb, r.scores, r.probs, r.part, r.stats]);
@@ -781,12 +784,15 @@ mod tests {
 
     #[test]
     fn every_context_of_every_size_is_laid_out_without_overlap() {
-        for (name, d, limit) in sizes() {
+        let own = Draft { d: super::super::draft::tests::assist12().decoder_dims(&dims(&b12()).unwrap()), k: 4 };
+        let plain = sizes().into_iter().map(|(name, d, limit)| (name, d, limit, Extra::default()));
+        let drafting = ("12B drafting", dims(&b12()).unwrap(), 262_144, Extra { draft: Some(own), soft: None });
+        for (name, d, limit, extra) in plain.chain([drafting]) {
             let mut last = 0;
             let n = contexts(limit).count() as u64;
             assert_eq!(n, limit / u64::from(CHUNK), "{name}");
             for ctx in contexts(limit) {
-                let l = Layout::plan(&d, ctx, &Extra::default()).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
+                let l = Layout::plan(&d, ctx, &extra).unwrap_or_else(|e| panic!("{name} {ctx}: {e}"));
                 assert_eq!(l.total(), l.bytes.total(), "{name} {ctx}");
                 assert!(l.total() > last, "{name} {ctx}: the plan grows with the context");
                 last = l.total();
