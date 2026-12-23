@@ -379,6 +379,11 @@ impl Tables {
     }
 }
 
+/// Whether the load keeps prompt positions of its own (its lanes, if it has several, keep theirs).
+fn keeps(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.prefix_slots != 0 && cfg.lanes <= 1
+}
+
 /// The tile a prompt goes on with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NextTile {
@@ -397,6 +402,9 @@ pub(super) struct ReadTile {
     pub odd: bool,
     /// Where the slab holds the normed last layer of row `end - 1`.
     pub row: u64,
+    /// The state behind these rows is in bank 0, and every prompt that starts like this one reaches
+    /// it there: a prompt may go on from it.
+    pub whole: bool,
 }
 
 fn raw(xs: &[u32]) -> Vec<u8> {
@@ -452,7 +460,8 @@ impl Runner<'_> {
         };
         let first = if late { pos + w } else { pos };
         let row = self.final_row(w as u32, end - first, late)?;
-        Ok(ReadTile { end, odd: !late && !odd, row })
+        let odd = !late && !odd;
+        Ok(ReadTile { end, odd, row, whole: !odd && (late || self.layout.long()) })
     }
 
     /// Where the slab holds the normed last layer of the last of the `rows` valid rows of a tile of
@@ -1287,7 +1296,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     let (gs, mut layout) =
         load.proposals
-            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
+            .layout(&load.model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
     if layout.seed != load.proposals.target_only() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
@@ -1316,7 +1325,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let tower = vision_tower(cfg, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
-    let profile = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?;
+    let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref())?;
     if matches!(purpose, Work::Lanes { .. }) != (cfg.lanes > 1) {
         return Err("a load of several lanes needs a server of them".into());
     }
@@ -1332,7 +1341,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         (profile.for_context(layout.paged_groups())?, None)
     };
     if park.is_some() {
-        let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
+        let bare = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), None)?
             .for_context(layout.paged_groups())?;
         let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
         if a != b {
@@ -2834,7 +2843,7 @@ pub(super) fn plans(
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
     let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -2855,7 +2864,7 @@ pub(super) fn plans(
             if images.is_some_and(|value| value != visual) {
                 continue;
             }
-            let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
+            let p = command_profile(model, &layout, keeps(cfg), visual, tower.as_ref(), park)?;
             choices.extend(p.for_context(layout.paged_groups())?.into_iter().map(|c| (visual, c)));
         }
         choices
@@ -2893,7 +2902,7 @@ pub(super) fn park_plan(
     if !parks(cfg) {
         return Ok(None);
     }
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
     if cfg.park_told.is_some() {
         return super::reuse::park_for(cfg, &layout, 0);
     }

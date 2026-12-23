@@ -178,6 +178,8 @@ pub(super) struct Lane<T, A = ()> {
     pub started: Instant,
     pub first_tok_at: Option<Instant>,
     pub launches: u64,
+    /// Rows of the prompt that were not read again, and tokens it shared with the prompt they are of.
+    pub reused: [usize; 2],
 }
 
 impl<T, A> Lane<T, A> {
@@ -191,6 +193,7 @@ impl<T, A> Lane<T, A> {
             started: Instant::now(),
             first_tok_at: None,
             launches: 0,
+            reused: [0; 2],
         }
     }
 
@@ -232,6 +235,7 @@ impl<T, A> Lane<T, A> {
         r.stopped_by_eos = stopped_by_eos;
         r.stopped_by_cancel = stopped_by_cancel;
         r.launches = st.launches;
+        (r.reused_tokens, r.prefix_common) = (st.reused[0] as u64, st.reused[1] as u64);
         r.tokens_per_launch = if st.launches > 0 {
             st.generated.len() as f64 / st.launches as f64
         } else {

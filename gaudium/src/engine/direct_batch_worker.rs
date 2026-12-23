@@ -194,6 +194,7 @@ use super::direct_audio::{AudioInput, Clip};
 use super::direct_image::ImageLimits;
 use super::gemma4::audio::paired_runs;
 use super::direct_wire::{bad, Link};
+use super::lane_reuse::LaneHomes;
 use super::rope::RopeScaling;
 use super::qwen3::spec::readout::SpecInfo;
 const HOST_GENERATE: u8 = 13;
@@ -670,6 +671,7 @@ impl GenEngine for Proxy {
         let mut generated = vec![0u64; b];
         let mut lane_steps = vec![LaneSteps::default(); b];
         let mut exclusive_active = false;
+        let mut homes = LaneHomes::new(b);
 
         let res = (|| -> Reply<()> {
             self.link
@@ -687,9 +689,9 @@ impl GenEngine for Proxy {
                 }
                 let mut admit_indices = Vec::new();
                 while !exclusive_active {
-                    let Some(free_idx) = active.iter().position(|s| s.is_none()) else {
+                    if active.iter().all(|s| s.is_some()) {
                         break;
-                    };
+                    }
                     let idle = active.iter().all(|s| s.is_none());
                     match feed.head(idle) {
                         FeedHead::End => {
@@ -739,6 +741,11 @@ impl GenEngine for Proxy {
                                 })));
                                 continue;
                             }
+                            // A conversation goes on in the lane that keeps its rows.
+                            let free = |l: usize| active[l].is_none();
+                            let home = if self.prefix.is_some() { homes.choose(&job.prompt, free) } else { (0..b).find(|&l| free(l)) };
+                            let free_idx = home.ok_or("no lane is free")?;
+                            homes.give(free_idx, &job.prompt);
                             (job.out)(LaneOut::Started {
                                 lane: free_idx,
                                 steps: true,
