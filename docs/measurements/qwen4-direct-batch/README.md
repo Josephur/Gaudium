@@ -315,8 +315,32 @@ step and reads the rest in replay steps.
 On the resident single-lane server a second thread also reads the
 embedding rows of the next step while the card runs the current one.
 
-**Not measured on the card yet.** From the step trace of a 256-row step,
-the removed work takes about 9 ms of 130 ms.
+Single HL-225, Qwen4-35B-A3B, BF16 weights, head and KV, FP32 recurrent
+state, DFlash2, resident server with one lane of 262,144 positions, greedy,
+2026-12-23. Fresh prompts, prefix cache on, nothing reused. The binary also
+held a faster recurrence kernel, switched off for this load. "Before" is an
+earlier load of main with 256-row steps, "off" the new build with the
+read-ahead off. Both rows of a pair ran in one load, in turn.
+
+| Prompt | Before (tok/s) | New, read-ahead off (tok/s) | New (tok/s) |
+|---:|---:|---:|---:|
+| 8,050 | not measured | 2,112 / 2,121 | 2,105 / 2,165 |
+| 17,439 to 17,484 | not measured | 2,117 / 2,113 | 2,176 / 2,177 |
+| 29,538 | 1,976 to 1,983 | 2,120 / 2,112 / 2,109 | 2,163 / 2,179 / 2,174 |
+
+The programs of a 256-row step at position 25,600 take 115.8 ms, against
+125.3 ms before. No engine works for 4.5 ms of it. At 8,050 tokens the
+read-ahead shows no clear gain: the host was busy, with a load of 70 to 124.
+
+All ten 100-token replies to the 8,050 and 29,538-token prompts match main's.
+Drafted and undrafted greedy replies match in seven chats, three of them
+about images, and on two prompts of 6,903 and 24,776 tokens, where all three
+planted codes were found. A second request reused 8,000 kept positions with
+the same reply.
+
+The plan is 87.50 GiB: weights 67.95, KV 5.78, state 8.01 (7.14 of it prefix
+cache), scratch 5.56, other 0.19. 95.25 GiB were free before the load. The
+device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
 
 ## Long single-lane prompts with the standard SDK
 
