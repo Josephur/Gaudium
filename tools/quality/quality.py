@@ -14,6 +14,10 @@ processes each, one after another:
           positions where the variant's own greedy choice differs) and its mean NLL (the reference scores its own stream,
           so the difference is how much less likely the variant finds the reference's tokens)
 
+A config with "one_load" runs the three in one process per variant, at the needles' context. Its "framed" texts run in
+the same process: each is teacher-forced as the model's reply to a request in its chat template, and scored on the
+pooled perplexity ratio and on how often the variant's own greedy token is the reference's.
+
 A variant's optional "gaudium" key names the binary it runs (default --gaudium), so two builds can be compared on the
 same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
@@ -29,6 +33,7 @@ This opens the card: run it under the card lock of your site, with nothing else 
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -49,6 +54,7 @@ NLL_RE = re.compile(r"teacher-forced NLL: ([\d.]+) \| PPL: ([\d.]+) \((\d+) toke
 FORCED_RE = re.compile(r"teacher-forced (\d+) positions: (\d+) disagree with greedy K=0")
 TOKENS_RE = re.compile(r"^TOKENS: \[(.*)\]$", re.M)
 PREFILL_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in")
+FORK_RE = re.compile(r"^FORK @(\d+): engine (\d+) ", re.M)
 IDS_RE = re.compile(r"^ids=\[(.*)\]$", re.M)
 
 GEN_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s\) \| decode: (\d+) tok in [\d.]+ ms "
@@ -97,6 +103,33 @@ def tokenize(gaudium, model_dir, text):
     if p.returncode != 0 or not m:
         raise SystemExit(f"quality: --tokenize failed ({p.returncode}): {p.stderr.strip()[-300:]}")
     return [int(x) for x in m.group(1).split(",") if x.strip()]
+
+
+def text_start(gaudium, model_dir):
+    """The tokens a text starts with: the begin token of a tokenizer that has one and does not say it adds none.
+    `--tokenize` leaves it out, and a model trained with it does not read a text without it."""
+    try:
+        with open(os.path.join(model_dir, "tokenizer_config.json"), encoding="utf-8") as f:
+            tc = json.load(f)
+    except FileNotFoundError:
+        return []
+    bos = tc.get("bos_token")
+    bos = bos.get("content") if isinstance(bos, dict) else bos
+    if not bos or tc.get("add_bos_token") is False:
+        return []
+    ids = tokenize(gaudium, model_dir, bos)
+    if len(ids) != 1:
+        raise SystemExit(f"quality: the begin token {bos!r} is {len(ids)} tokens")
+    return ids
+
+
+def render_request(gaudium, model_dir, ask):
+    """Token ids of a conversation of one user message, up to where the reply starts, thinking off."""
+    body = json.dumps({"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False}})
+    p = subprocess.run([gaudium, "--apply-template", model_dir, "-"], input=body, capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        raise SystemExit(f"quality: --apply-template exit {p.returncode}: {p.stderr[-400:]}")
+    return tokenize(gaudium, model_dir, p.stdout.removesuffix("\n"))
 
 
 def write_ids(path, ids):
@@ -214,9 +247,10 @@ class Suite:
             ids += part[:a.ppl_tokens]
             names.append(name)
         pre, rest = os.path.join(self.inp, "texts.prefix.ids"), os.path.join(self.inp, "texts.rest.ids")
-        write_ids(pre, ids[:PREFIX_TOKENS])
+        write_ids(pre, text_start(a.gaudium, self.model_dir) + ids[:PREFIX_TOKENS])
         write_ids(rest, ids[PREFIX_TOKENS:])
         prep["texts"].append({"name": "+".join(names), "prefix": pre, "rest": rest, "scored": len(ids) - PREFIX_TOKENS})
+        prep["framed"] = [self.framed_text(t) for t in cfg.get("framed", {}).get("texts", [])]
         # the chars per token of this tokenizer on the haystack, measured on a sample
         sample = needle_text(20000, 0.5, 11111, 0)
         cpt = len(sample) / max(1, len(tokenize(a.gaudium, self.model_dir, sample)))
@@ -241,6 +275,30 @@ class Suite:
         with open(os.path.join(self.inp, "prepared.json"), "w") as f:
             json.dump(prep, f, indent=1)
         return prep
+
+    def framed_text(self, t):
+        """A text as the reply to a request: the id files of the request and of the text's first tokens. An entry names
+        a file and the request it answers, or the two id files."""
+        if "ids" in t:
+            ids = []
+            for key in ("prompt_ids", "ids"):
+                with open(t[key], encoding="utf-8") as f:
+                    ids.append([int(x) for x in f.read().replace(",", " ").split()])
+        else:
+            path = os.path.join(DATA, t["file"].replace("{models}", self.a.models))
+            with open(path, "rb") as f:
+                raw = f.read()
+            if t.get("sha256", (got := hashlib.sha256(raw).hexdigest())) != got:
+                raise SystemExit(f"quality: {path} is not the text the config was written for (sha256 {got})")
+            ids = [render_request(self.a.gaudium, self.model_dir, t["ask"]), tokenize(self.a.gaudium, self.model_dir, raw.decode("utf-8"))]
+        reply = ids[1][:t["tokens"]]
+        if len(reply) < t["tokens"]:
+            raise SystemExit(f"quality: the framed text {t['name']} has {len(reply)} tokens, not {t['tokens']}")
+        out = {"name": t["name"], "known": t.get("known", False), "scored": len(reply), "ids": reply}
+        for part, v in (("prefix", ids[0]), ("rest", reply)):
+            out[part] = os.path.join(self.inp, f"framed.{t['name']}.{part}.ids")
+            write_ids(out[part], v)
+        return out
 
     def run(self, cmd, name):
         log = os.path.join(self.a.out, name + ".log")
@@ -318,7 +376,46 @@ class Suite:
             n["reasoning"] = str(n["passkey"]) in reasoning
         return res
 
+    def one_load(self, v, prep, ref_stream):
+        """The three parts in one engine process: the free prompts, then the agreement prompt and the texts forced."""
+        res = {"variant": v["name"], "failures": [], "ppl": []}
+        needles, texts = prep["needles"], prep["texts"] + prep["framed"]
+        ref = "@0"      # the reference scores the stream it has just written
+        if ref_stream is not None:
+            ref = os.path.join(self.inp, "reference-stream.ids")
+            write_ids(ref, ref_stream)
+        cmd = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
+               "--prompt-file", prep["agree"]] + [x for t in texts for x in ("--also-prompt-ids-file", t["prefix"])]
+        cmd += [x for f in [n["path"] for n in needles] + [prep["agree"]] for x in ("--also-prompt-file", f)]
+        # the engine's order of requests: the first, the token-ID ones, the text ones
+        cmd += [x for f in ["-"] + [t["rest"] for t in texts] + ["-"] * len(needles) + [ref] for x in ("--force-tokens-file", f)]
+        rc, log = self.run(self.engine(v, cmd), f"{v['name']}-all")
+        if self.a.dry_run:
+            return res
+        streams = [[int(x) for x in m.split(",") if x.strip()] for m in TOKENS_RE.findall(log)]
+        # the engine's own greedy tokens where they are not the forced ones, forced request by forced request
+        forks = [{int(at): int(tok) for at, tok in FORK_RE.findall(part)} for part in re.split(FORCED_RE.pattern, log)[3::3]]
+        forced = [(int(n), int(d)) for n, d in FORCED_RE.findall(log)]
+        nll = [(float(a), float(b), int(n), float(t)) for a, b, n, t in NLL_RE.findall(log)]
+        want = [t["scored"] for t in texts] + [len(ref_stream if ref_stream is not None else streams[0] if streams else [])]
+        if rc != 0 or len(streams) != 1 + len(needles) + len(want) or [f[0] for f in forced] != want or [n[2] for n in nll] != want:
+            # a score counts only from a complete run
+            res["failures"].append(f"exit {rc}, {len(streams)} streams, {[n[2] for n in nll]} of {want} tokens scored")
+            return res
+        res["stream"] = streams[0]
+        res["needles"] = [{"tokens": n["tokens"], "depth": n["depth"], "found": any(contains(s, f) for f in n["forms"])}
+                          for n, s in zip(needles, streams[1 + len(texts):])]
+        res["agree"] = {"positions": want[-1], "disagree": forced[-1][1], "agreement": 1 - forced[-1][1] / max(1, want[-1]), "nll": nll[-1][0]}
+        res["ppl"] = [{"text": t["name"], "nll": a, "ppl": b, "tokens": n, "top1": top / 100}
+                      for t, (a, b, n, top) in zip(prep["texts"], nll)]
+        first = len(prep["texts"])
+        res["framed"] = [{"text": t["name"], "known": t["known"], "nll": n[0], "tokens": n[2], "forks": f}
+                         for t, n, f in zip(prep["framed"], nll[first:], forks[first:])]
+        return res
+
     def variant(self, v, prep, ref_stream):
+        if self.cfg.get("one_load") and not self.a.build_cache:
+            return self.one_load(v, prep, ref_stream)
         res = {"variant": v["name"], "failures": []}
         # gen: the agreement prompt, then every needle prompt
         gen = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
@@ -376,7 +473,29 @@ class Suite:
         return res
 
 
-def score(results, bars):
+def framed_scores(ref, r, bars):
+    """The framed texts of a variant against the reference's: a row's cells, and what misses `bars`. Texts a variant was
+    scored on before ("known") are reported one by one and stay out of the pooled numbers."""
+    row, fails, pool = {}, [], [0, 0.0, 0]
+    for p, q in zip(ref["framed"], r["framed"]):
+        n = p["tokens"]
+        # each side's greedy token is the forced one except at its forks
+        same = n - sum(p["forks"].get(i) != q["forks"].get(i) for i in p["forks"].keys() | q["forks"].keys())
+        name = p["text"] + (" (known)" if p["known"] else "")
+        row[f"framed ratio {name}"], row[f"same greedy token {name}"] = math.exp(q["nll"] - p["nll"]), same / n
+        if not p["known"]:
+            pool = [pool[0] + n, pool[1] + n * (q["nll"] - p["nll"]), pool[2] + same]
+    if pool[0]:
+        ratio, agree = math.exp(pool[1] / pool[0]), pool[2] / pool[0]
+        row["framed ratio, pooled"], row["same greedy token, pooled"] = ratio, agree
+        if ratio > bars["ppl_ratio_max"]:
+            fails.append(f"pooled perplexity of the framed texts is {ratio:.4f} x the reference's (bar {bars['ppl_ratio_max']})")
+        if agree < bars["agreement_min"]:
+            fails.append(f"the reference's greedy token on {agree:.3f} of the framed positions (bar {bars['agreement_min']})")
+    return row, fails
+
+
+def score(results, bars, framed_bars=None):
     ref = results[0]
     rows, bad = [], []
     ref_ppl = {p["text"]: p for p in ref.get("ppl", [])}
@@ -398,6 +517,10 @@ def score(results, bars):
                 row["nll delta"] = r["agree"]["nll"] - ref["agree"]["nll"]
             if r is not ref and r["agree"]["agreement"] < bars["agreement_min"]:
                 row["failures"].append(f"top-1 agreement {r['agree']['agreement']:.3f} < {bars['agreement_min']}")
+        if r is not ref and ref.get("framed") and r.get("framed"):
+            cells, fails = framed_scores(ref, r, framed_bars)
+            row.update(cells)
+            row["failures"] += fails
         if r.get("needles") is not None:
             found = sum(n["found"] for n in r["needles"])
             row["needles"] = f"{found}/{len(r['needles'])}"
@@ -521,7 +644,7 @@ def main(argv=None):
     suite = Suite(a, cfg)
     prep = suite.prepare()
     print(f"quality: {len(variants)} variant(s) of {cfg['model']}, reference {variants[0]['name']}; "
-          f"{len(prep['texts'])} texts, {len(prep['needles'])} needles up to {max(n['tokens'] for n in prep['needles'])} tokens; out {a.out}")
+          f"{len(prep['texts'])} texts, {len(prep['framed'])} framed, {len(prep['needles'])} needles up to {max(n['tokens'] for n in prep['needles'])} tokens; out {a.out}")
     results, ref_stream = [], None
     for v in variants:
         print(f"\n== {v['name']}", flush=True)
@@ -531,7 +654,7 @@ def main(argv=None):
         results.append(r)
     if a.dry_run or a.build_cache:
         return 0 if all(not r["failures"] for r in results) else 1
-    rows, bad = score(results, cfg["bars"])
+    rows, bad = score(results, cfg["bars"], cfg.get("framed", {}).get("bars"))
     with open(os.path.join(a.out, "score.json"), "w") as f:
         json.dump({"model": cfg["model"], "reference": variants[0]["name"], "bars": cfg["bars"], "rows": rows,
                    "raw": [{k: v for k, v in r.items() if k != "stream"} for r in results]}, f, indent=1)

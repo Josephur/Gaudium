@@ -24,9 +24,11 @@
 //! BF16 / f32.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use g2cf_proto::mme_indirect::{fp8_143_bias, G2cfMmeSlotV2};
 
+use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
 use crate::synapse::device::HpuDevice;
@@ -529,6 +531,26 @@ impl Clips {
     /// The site loses values with this table.
     pub fn any(&self) -> bool {
         self.clipped > 0 || self.amax * self.scale.cs() > crate::fp8::FP8_MAX
+    }
+}
+
+/// A load that measures activation scales: an engine of a calibration load, or a Direct session
+/// that measures and does nothing else.
+pub trait MeasuresScales {
+    /// Reads `prompt` and folds what the quantised products would multiply into the statistics.
+    fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String>;
+    /// What was measured so far (`None`: this load measures nothing).
+    fn measured(&self) -> Option<ActCalibrator>;
+}
+
+impl MeasuresScales for Box<dyn GenEngine> {
+    fn measure(&mut self, prompt: &[i32], cancel: &AtomicBool) -> Result<GenReport, String> {
+        let params = GenParams { max_new: 1, stop_on_eos: false, ..GenParams::default() };
+        self.generate_cancellable(prompt, &params, Some(cancel), &mut |_| {})
+    }
+
+    fn measured(&self) -> Option<ActCalibrator> {
+        self.fp8_calibration()
     }
 }
 

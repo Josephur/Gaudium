@@ -17,7 +17,7 @@ A variant's optional `"gaudium"` key names the binary it runs instead of `--gaud
 | Process | Input | Scores |
 |---|---|---|
 | gen | the agreement prompt, and the needle prompts: a passkey hidden at 10 %, 50 % and 90 % of a seeded synthetic text full of decoy numbers, at about 8K and 28K tokens (`--full`: also 60K) | the greedy stream of the agreement prompt (the reference's is what the others are scored on); whether each answer holds its passkey |
-| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024) | perplexity, and top-1 accuracy on the text |
+| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024). The document starts with the begin token of a tokenizer that has one (`bos_token`, unless `add_bos_token` is false): Gemma 4 without it only repeats its input. Perplexities of such a model measured before this rule are not comparable | perplexity, and top-1 accuracy on the text |
 | agree | the reference's greedy stream of the agreement prompt, teacher-forced | top-1 agreement (the share of positions where the variant's own greedy choice is the reference's token) and the variant's mean NLL of that stream; the reference scores its own stream too, so `nll delta` is how much less likely the variant finds the reference's tokens |
 
 The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and
@@ -44,6 +44,38 @@ and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct
 against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
 there.
 
+Gemma 4 12B with FP8 matrices on its Direct engine misses the bar on this suite's plain texts: its
+perplexity ratio there is 1.099, against at most 1.03. A second test, texts framed as replies in the
+chat template, was chosen after that result, because a chat model is used in that form and the plain
+texts are far from it. There the ratio is 1.005
+([measurements](measurements/gemma4-direct-fp8/README.md)). BF16 stays the default. The tool still
+reports the plain-text miss as a failure.
+
+Gemma 4 on its Direct-SCAL engine: pass `--config tools/quality/variants.gemma4-direct.json` and a
+wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` variant needs the
+activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-act` names it). The
+config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
+context the needles need.
+
+Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
+in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on
+how often the variant's own greedy token is the reference's (bar 90 %). The rule that chose them was
+written down before any variant was scored on them:
+
+- They are the first tokens of files that already existed, about 4,400 in all, and a file is not
+  replaced after a score. The request is `Write the beginning of the file <name>.`
+- General prose, 800 tokens each: the first page of `docs/` in byte order, and the first Markdown file
+  in the model folders that is neither a README nor a guide to running the model (Muse Glimmer's usage
+  policy; read from `--models`, not copied here).
+- Code, 700 tokens each: the first script of `tools/` and the first file of `gaudium/src/`, in byte
+  order.
+- Maths-like text, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
+  tables and code (the repository has no page of mathematics as such), and the first file of formal
+  proofs, `gaudium/verified/a2ui.bend`.
+
+The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
+(their first 6,000 characters), and every text's SHA-256 is in the config.
+
 Qwen3-8B on the same engine: pass `--config tools/quality/variants.qwen3-8b-direct.json` and a wrapper
 that appends `--q3-direct <H6>` alone. It scores FP8 against BF16 weights.
 
@@ -65,8 +97,8 @@ the line still loads, with one notice in the log. Do not calibrate on the suite'
 given texts the table's scales push past the FP8 range, and fails when any do or when a site has no
 scale. A calibration does the same with the table it is about to replace.
 
-Muse Glimmer (`--mg-direct`) and the dense Qwen3 models (`--q3-direct`: Qwen3.8-27B and Qwen3-8B)
-calibrate on their Direct engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it
+Muse Glimmer (`--mg-direct`), the dense Qwen3 models (`--q3-direct`: Qwen3.8-27B and Qwen3-8B) and
+the Gemma 4 text checkpoints (`--g4-direct`) calibrate on their Direct engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it
 where a program leaves the inputs of the quantised products (`Site`) and reads one tile of a prompt.
 
 ## Long context

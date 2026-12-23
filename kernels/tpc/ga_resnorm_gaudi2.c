@@ -9,6 +9,8 @@
 //  out0 sum bf16 {C, P}   out1 y bf16 {C, P}.   index space {P}.   scalar: eps (f32 bits)
 //  N <= C, both multiples of 128; channels N..C of both outputs are written zero (see ga_rmsnorm_pad).
 //  The second norm takes the sums from VLM: a tensor load after the store of the same address may read the old bytes.
+//  -DFP8: y is fp8 {C, P}, the row above times the power of two sc[cidx] (sc f32 {64}, the layer's factors, read behind w2), rounded
+//  half to even and clipped; C and N are multiples of 256.   scalars: eps, cidx
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -29,12 +31,18 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define SUM(i_) const bfloat128 r##i_ = res_##i_ + NORMED(x_##i_, s1, w1_##i_);
 #endif
 #define KEEP(i_) SV[(k >> 7) + i_] = r##i_; v_bf16_st_tnsr(((int5){k + 128 * i_, p, 0, 0, 0}), sum, r##i_);
+#define TO_FP8(p_, q_) ({ bfloat256 _b; _b.v1 = (p_); _b.v2 = (q_); convert_bfloat256_to_minifloat256(_b, SW_LINEAR | SW_RHNE | SW_CLIP_FP); })
+#define OUT8(i_, j_) v_f8_st_tnsr(((int5){k + 128 * i_, p, 0, 0, 0}), y, TO_FP8(NORMED(SV[(k >> 7) + i_], s2, w2_##i_), NORMED(SV[(k >> 7) + j_], s2, w2_##j_)));
 #define OUT(i_) v_bf16_st_tnsr(((int5){k + 128 * i_, p, 0, 0, 0}), y, NORMED(SV[(k >> 7) + i_], s2, w2_##i_));
 
 __local__ bfloat128 SV[48];   // one row's sums: N <= 6144
 
-#ifdef SCALE
+#if defined(SCALE) && defined(FP8)
+void main(tensor x, tensor w1, tensor res, tensor ls, tensor w2, tensor sc, tensor sum, tensor y, int eps_bits, int cidx)
+#elif defined(SCALE)
 void main(tensor x, tensor w1, tensor res, tensor ls, tensor w2, tensor sum, tensor y, int eps_bits)
+#elif defined(FP8)
+void main(tensor x, tensor w1, tensor res, tensor w2, tensor sc, tensor sum, tensor y, int eps_bits, int cidx)
 #else
 void main(tensor x, tensor w1, tensor res, tensor w2, tensor sum, tensor y, int eps_bits)
 #endif
@@ -47,6 +55,11 @@ void main(tensor x, tensor w1, tensor res, tensor w2, tensor sum, tensor y, int 
     const int C = get_dim_size(x, 0), N = get_dim_size(w1, 0);
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)N;
     const bfloat128 zero = 0;
+#ifdef FP8
+    const minifloat256 zero8 = 0;
+    const int5 fc = {cidx, 0, 0, 0, 0};
+    const float cs = s_f32_ld_g(gen_addr(fc, sc));
+#endif
 #ifdef SCALE
     const bfloat128 lsv = v_bf16_ld_tnsr_b(((int5){0, 0, 0, 0, 0}), ls);
 #endif
@@ -60,9 +73,17 @@ void main(tensor x, tensor w1, tensor res, tensor w2, tensor sum, tensor y, int 
             LD(0, x) LD(1, x) LD(2, x) LD(3, x) LD(0, res) LD(1, res) LD(2, res) LD(3, res) LDW(0, w1) LDW(1, w1) LDW(2, w1) LDW(3, w1)
             SUM(0) SUM(1) SUM(2) SUM(3) KEEP(0) KEEP(1) KEEP(2) KEEP(3) SQ(r0) SQ(r1) SQ(r2) SQ(r3) }
         for (; k < N; k += 128) { LD(0, x) LD(0, res) LDW(0, w1) SUM(0) KEEP(0) SQ(r0) }
+#ifdef FP8
+        const float64 s2 = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps) * cs;
+        for (k = 0; k + 512 <= N; k += 512) { LDW(0, w2) LDW(1, w2) LDW(2, w2) LDW(3, w2) OUT8(0, 1) OUT8(2, 3) }
+        for (; k < N; k += 256) { LDW(0, w2) LDW(1, w2) OUT8(0, 1) }
+        for (; k < C; k += 256) { int5 c = {k, p, 0, 0, 0}; v_f8_st_tnsr(c, y, zero8);
+            v_bf16_st_tnsr(c, sum, zero); c[0] = k + 128; v_bf16_st_tnsr(c, sum, zero); }
+#else
         const float64 s2 = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps);
         for (k = 0; k + 512 <= N; k += 512) { LDW(0, w2) LDW(1, w2) LDW(2, w2) LDW(3, w2) OUT(0) OUT(1) OUT(2) OUT(3) }
         for (; k < N; k += 128) { LDW(0, w2) OUT(0) }
         for (; k < C; k += 128) { const int5 c = {k, p, 0, 0, 0}; v_bf16_st_tnsr(c, sum, zero); v_bf16_st_tnsr(c, y, zero); }
+#endif
     }
 }

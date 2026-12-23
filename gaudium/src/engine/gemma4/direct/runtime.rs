@@ -5,14 +5,17 @@
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
 use super::image::{cut, Encoder, Placed};
+use super::codes;
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
 use super::reuse::Kept;
 use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_load::{check_stop, load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
+use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen4::direct::device::Lease;
@@ -46,7 +49,8 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
-    r.add(CatWeights, "target weights", "BF16 matrices and norms", b.weights);
+    let what = if l.d.fp8 { "FP8 matrices, BF16 readout and norms" } else { "BF16 matrices and norms" };
+    r.add(CatWeights, "target weights", what, b.weights);
     if b.draft > 0 {
         r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
     }
@@ -405,7 +409,9 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
             }
             runs.push(by_first);
         }
-        let merge = (1..=chunks).map(|nch| m.make(&format!("tile merge {nch}"), &mut |p, b| e.merge(p, b, a, t, nch))).collect::<Result<Vec<_>>>()?;
+        // Every global layer runs the same merges: they cast by one factor ([`super::codes`]).
+        let g = globals.first().copied().unwrap_or(0);
+        let merge = (1..=chunks).map(|nch| m.make(&format!("tile merge {nch}"), &mut |p, b| e.merge(p, b, g, a, t, nch))).collect::<Result<Vec<_>>>()?;
         Ok(Between { runs, merge })
     };
     let mut between = [between(a0)?, between(a1)?];
@@ -460,20 +466,21 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
     Ok(Programs { step, draft, tile, pairs, last, between, readout, images, left })
 }
 
-/// Copies a checkpoint matrix `[n][k]` into its padded device matrix, zero beyond the source.
+/// Copies a matrix `[n][k]`, in the format of `m`, into its padded device matrix, zero beyond the
+/// source.
 // TODO(rusty-bends-overhaul): every padded row holds the source row then zeros, the rows past
 // the source are zero, and each copy stays inside the matrix's span.
 pub(super) fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat, raw: &[u8]) -> Result<()> {
     let [n, k] = m.src.map(|x| x as usize);
-    let (np, kp) = (m.n as usize, m.k as usize);
-    if raw.len() != n * k * 2 || n > np || k > kp {
+    let (np, kp, el) = (m.n as usize, m.k as usize, m.el() as usize);
+    if raw.len() != n * k * el || n > np || k > kp {
         return Err(format!("matrix of {} bytes for {n}x{k} into {np}x{kp}", raw.len()).into());
     }
-    let dst = m.span.subspan(0, (np * kp * 2) as u64)?;
+    let dst = m.span.subspan(0, (np * kp * el) as u64)?;
     if (n, k) == (np, kp) {
         return upload_chunked(s, hbm, base, dst, raw);
     }
-    let row = kp * 2;
+    let row = kp * el;
     let rows = (STAGE / row).max(1);
     let mut buf = vec![0u8; rows * row];
     let at = dst.address() - base;
@@ -481,21 +488,20 @@ pub(super) fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat
         let rn = rows.min(np - r0);
         let out = &mut buf[..rn * row];
         check_stop()?;
-        padded_rows(out, raw, r0, n, k, kp);
+        padded_rows(out, raw, r0, n, k * el, row);
         s.upload_range(hbm, at + (r0 * row) as u64, out)?;
     }
     Ok(())
 }
 
-/// Device rows `r0..` of a matrix padded to `kp` columns, filling `out` (whole rows): source
-/// row `r` of `k` bf16 columns, then zeros; rows at or past `n` are zero.
-fn padded_rows(out: &mut [u8], raw: &[u8], r0: usize, n: usize, k: usize, kp: usize) {
-    let row = kp * 2;
+/// Device rows `r0..` of a matrix whose rows are padded to `row` bytes, filling `out` (whole
+/// rows): source row `r` of `src` bytes, then zeros; rows at or past `n` are zero.
+fn padded_rows(out: &mut [u8], raw: &[u8], r0: usize, n: usize, src: usize, row: usize) {
     out.fill(0);
     for (i, dst) in out.chunks_mut(row).enumerate() {
         let r = r0 + i;
         if r < n {
-            dst[..k * 2].copy_from_slice(&raw[r * k * 2..(r + 1) * k * 2]);
+            dst[..src].copy_from_slice(&raw[r * src..(r + 1) * src]);
         }
     }
 }
@@ -514,13 +520,15 @@ pub(super) fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
     Ok([lo, hi].repeat(width as usize))
 }
 
-fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4Packer<'_>, live: &LiveReporter, lease: &Lease) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4Packer<'_>, fp8: Option<&Fp8Files>, live: &LiveReporter, lease: &Lease) -> Result<()> {
     let base = l.base;
     let w = |name: &str| pk.pack_weight(name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
     // Matrices go through a padded host copy, page by page: a checkpoint that is not in the page
     // cache would be read at the pace of single faults. The next layers are read meanwhile.
     let ahead = |i: usize| {
-        if i < l.layers.len() {
+        // (matrices in the FP8 cache are not read from the checkpoint)
+        if i < l.layers.len() && fp8.is_none_or(|f| f.cache.is_none()) {
             for x in ["W_qg", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down"] {
                 pk.read_ahead(&format!("L{i}_{x}"));
             }
@@ -547,6 +555,12 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
         let mut mats = vec![(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")];
         mats.extend(lw.k.map(|m| (m, "W_k")));
         mats.extend(lw.v.map(|m| (m, "W_v")));
+        if let Some(table) = lw.scales {
+            let files = fp8.ok_or("FP8 matrices without their activation scales")?;
+            let layer = codes::layer(files, &l.d, i, &mats, pk, &mut |m, codes| put_mat(s, hbm, base, m, codes))?;
+            put(s, hbm, base, table, &layer)?;
+            continue;
+        }
         for (m, x) in mats {
             put_mat(s, hbm, base, m, &w(&name(x))?).map_err(|e| format!("{}: {e}", name(x)))?;
         }
@@ -602,6 +616,8 @@ pub(crate) struct Beside<'a> {
     /// The image input, with the embedder's sizes in the layout.
     pub(super) images: Option<(G4vDims, Soft)>,
     pub(super) draft: Option<(&'a G4SpecCfg, Draft)>,
+    /// The activation scales and the cache of a load with FP8 matrices.
+    pub(super) fp8: Option<&'a Fp8Files>,
     /// The runs of tokens its readouts mask.
     pub(super) suppress: Vec<[u32; 2]>,
 }
@@ -622,7 +638,7 @@ impl Resident {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let Beside { bytes: beside, tapping, images, draft, suppress } = beside;
+        let Beside { bytes: beside, tapping, images, draft, fp8, suppress } = beside;
         let (drafter, draft) = draft.unzip();
         let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
@@ -675,7 +691,7 @@ impl Resident {
             };
             let pk = Gemma4Packer::new(&store, spec, d);
             let t0 = Instant::now();
-            load_weights(&mut session, hbm, &layout, &pk, live, lease)?;
+            load_weights(&mut session, hbm, &layout, &pk, fp8, live, lease)?;
             if let Some(G4Drafter::Assist(a)) = drafter.map(|c| &c.drafter) {
                 super::draft::load(&mut session, hbm, &layout, a, live, lease)?;
             }
@@ -796,6 +812,46 @@ impl Resident {
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         Ok(done)
+    }
+
+    /// Reads the tile of prompt tokens `ids` at position `at` and folds what each layer's matrices
+    /// multiply into `cal`: its input `h`, attention output `core`, MLP input `h2` and product `m`.
+    /// `embed` is a program of the first layer's input alone: that layer's own program writes the
+    /// next layer's input over it.
+    // TODO(rusty-bends-overhaul): each site is read between the program that writes it and the
+    // next one that does, and only the rows that hold prompt tokens.
+    pub(super) fn observe(&mut self, ids: &[u32], at: usize, embed: &PreparedDag, lease: &Lease, cal: &Calibration) -> Result<()> {
+        if self.layout.d.fp8 {
+            return Err("activation scales are measured with BF16 matrices".into());
+        }
+        if ids.is_empty() || ids.len() > TILE as usize || at % TILE as usize != 0 || at + ids.len() > self.layout.ctx as usize {
+            return Err(format!("a tile of {} tokens at {at} in a {}-position load", ids.len(), self.layout.ctx).into());
+        }
+        let d = self.layout.d.clone();
+        let a = self.layout.tile[0];
+        let site = |layer: usize, what: &str, width: u64, span: Span| Site { name: format!("L{layer}_{what}"), width, span };
+        self.inputs(ids, at as u32)?;
+        let nch = (at + ids.len() - 1) / CHUNK as usize + 1;
+        lease.before_program()?;
+        self.session.run_sequence(&[embed])?;
+        cal.fold(&mut self.session, self.hbm, &[site(0, "h", d.hid, a.h)], ids.len())?;
+        for (i, u) in units(&d).iter().enumerate() {
+            lease.before_program()?;
+            let pr = self.progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
+            let mut seq = vec![pr.tile.get(i).ok_or("a tile without its programs")?];
+            if let Unit::Front { global, .. } = *u {
+                seq.extend(pr.between[0].seq(global, nch)?);
+            }
+            self.session.run_sequence(&seq)?;
+            let (Unit::Sliding { layer } | Unit::Tail { layer }) = *u else { continue };
+            let (_, dh) = d.heads(d.is_global(layer));
+            let mut sites = vec![site(layer, "core", d.nh * dh, a.core), site(layer, "h2", d.hid, a.h2), site(layer, "m", d.layer_inter(layer), a.m)];
+            if layer + 1 < d.n_layers {
+                sites.push(site(layer + 1, "h", d.hid, a.h));
+            }
+            cal.fold(&mut self.session, self.hbm, &sites, ids.len())?;
+        }
+        Ok(())
     }
 
     /// The embedding rows of the tiles that hold image rows, with the soft tokens in their places
@@ -1096,12 +1152,12 @@ mod tests {
             return;
         }
         let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
-        for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 40_960, None, 4), (b31(), 262_144, None, 4)] {
-            let d = plan::dims(&spec).unwrap();
+        for (spec, ctx, soft, k, fp8) in [(b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, None, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
+            let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
-            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl), spare).unwrap_or_else(|e| panic!("{} layers at {ctx}, {spare} spare: {e}", d.n_layers));
+            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}), {spare} spare: {e}", d.n_layers));
             if ctx > 65_536 {
                 ops(usize::MAX);
                 continue;
@@ -1146,10 +1202,10 @@ mod tests {
         let raw: Vec<u8> = (1..=(n * k * 2) as u8).collect();
         let mut out = vec![0xffu8; 2 * kp * 2];
         // Rows 2 and 3: the last source row, then a padding row.
-        padded_rows(&mut out, &raw, 2, n, k, kp);
+        padded_rows(&mut out, &raw, 2, n, 2 * k, 2 * kp);
         assert_eq!(&out[..4], &raw[8..12]);
         assert!(out[4..].iter().all(|&b| b == 0));
-        padded_rows(&mut out, &raw, 0, n, k, kp);
+        padded_rows(&mut out, &raw, 0, n, 2 * k, 2 * kp);
         assert_eq!((&out[..4], &out[8..12]), (&raw[..4], &raw[4..8]));
         assert!(out[4..8].iter().chain(&out[12..]).all(|&b| b == 0));
     }

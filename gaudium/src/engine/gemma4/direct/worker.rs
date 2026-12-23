@@ -30,13 +30,13 @@ use std::path::Path;
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW02"),
+    version: u64::from_le_bytes(*b"G4DRAW03"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
     stock_environment: true,
     predicted_position: false,
-    dense_conversion: false,
+    dense_conversion: true,
 };
 
 /// A request's method in its report, plain and drafted.
@@ -46,6 +46,9 @@ const METHODS: [&str; 2] = ["k0", "assistant"];
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
     let Admitted { spec, report, total, kept, taps, images, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    if let Some(note) = super::codes::quality_note(spec.fp8_weights) {
+        eprintln!("[gaudium] Gemma 4 Direct: {note}");
+    }
     let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
@@ -222,7 +225,7 @@ impl BatchLaneServer for Server {
         let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
         let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
         let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, suppress: adm.suppress.clone() };
+        let beside = Beside { bytes: adm.kept.bytes() + adm.tap_bytes, tapping, images, draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
         let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
         let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
@@ -437,7 +440,7 @@ impl BatchLaneServer for Server {
 // TODO(rusty-bends-overhaul): an admitted prompt is nonempty, leaves the load room for its
 // first token and names only rows of the embedding table.
 /// The prompt as embedding rows, refused when it is empty, fills the load or leaves the vocabulary.
-fn check_prompt(prompt: &[i32], ctx: usize, vocab: usize) -> Reply<Vec<u32>> {
+pub(super) fn check_prompt(prompt: &[i32], ctx: usize, vocab: usize) -> Reply<Vec<u32>> {
     if prompt.is_empty() || prompt.len() >= ctx {
         return Err(format!("Gemma 4 Direct takes prompts of 1 to {} tokens, not {}", ctx - 1, prompt.len()));
     }
@@ -463,8 +466,8 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW02"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW03"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
-        assert!(!PROFILE.dense_conversion && !PROFILE.predicted_position);
+        assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }
 }

@@ -1,4 +1,5 @@
-//! Dense BF16 projections of the Direct engines, shared by the model families:
+//! Dense projections of the Direct engines, shared by the model families, in BF16 or with FP8-143
+//! operands (exponent bias 7, the scales left to the kernels before and after) and a BF16 result:
 //! `C[M, N] = A[M, K] B[N, K]^T` with the weight B in the checkpoint's `[N, K]` order, each
 //! output reduced over the whole K once and stored once, on the matrix engine's packed walks.
 //!
@@ -7,7 +8,7 @@
 //! 16 rows or fewer ([`repeats`]). A product that cannot take its walk is refused, never run on a
 //! slower one. A row's result does not depend on how many rows share the product.
 use g2cf_exec::{arena::Span, packets::dag::Operation};
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, LayoutError, MAX_M};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm, LayoutError, MAX_M};
 
 /// Widest column group of the repeated long walk.
 const REPEAT_COLUMNS: u32 = 32768;
@@ -42,17 +43,34 @@ fn view(s: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), pitch)
 }
 
-/// Plans one product over dense views: A `[m][k]`, B `[n][k]`, C `[m][n]`.
+/// An FP8-143 view at exponent bias 7, the one the packed walks are qualified with.
+fn codes(s: Span, pitch: u32) -> Fp8Matrix {
+    Fp8Matrix::new(s.address(), s.bytes(), pitch, 7)
+}
+
+/// Plans one product over dense BF16 views: A `[m][k]`, B `[n][k]`, C `[m][n]`.
 pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
     let (a, b, c) = (view(a, k), view(b, k), view(c, n));
+    walk(if panel(m) { Gemm::bf16_panel_nk(m, k, n, a, b, c)? } else { Gemm::bf16_long_nk(m, k, n, a, b, c)? })
+}
+
+/// [`bf16_nk`] with A and B in FP8-143.
+pub(crate) fn fp8_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
+    let (a, b, c) = (codes(a, k), codes(b, k), view(c, n));
+    walk(if panel(m) { Gemm::fp8_143_panel_nk(m, k, n, a, b, c)? } else { Gemm::fp8_143_long_nk(m, k, n, a, b, c)? })
+}
+
+/// The traversal of a panel or long product of `m` rows and `n` columns.
+fn walk(g: Gemm) -> Result<Gemm, LayoutError> {
+    let [m, k, n] = g.dimensions();
     if panel(m) {
-        let g = Gemm::bf16_panel_nk(m, k, n, a, b, c)?;
         let height = if m.is_multiple_of(512) { 512 } else { 256 };
         // The last column block clips to N.
         g.with_panel_walk(height, n.next_multiple_of(512).min(REPEAT_COLUMNS), false).ok_or(LayoutError::Columns)
+    } else if repeats(m, k, n, g.input().bytes()) {
+        g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns)
     } else {
-        let g = Gemm::bf16_long_nk(m, k, n, a, b, c)?;
-        if repeats(m, k, n, 2) { g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns) } else { Ok(g) }
+        Ok(g)
     }
 }
 
@@ -92,6 +110,18 @@ mod tests {
     }
 
     #[test]
+    fn an_fp8_product_takes_the_walk_of_its_bf16_twin() {
+        for (k, n) in [(4096, 4096), (6656, 19968), (15360, 4096), (8192, 5120)] {
+            for m in [1, 2, 16, 17, 64, 256, 512] {
+                let half = |s: Span| s.subspan(0, s.bytes() / 2).unwrap();
+                let s = spans(m, k, n);
+                let q = fp8_nk(m, k, n, [half(s[0]), half(s[1]), s[2]]).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));
+                assert_eq!(q.tile_count(), bf16_nk(m, k, n, s).unwrap().tile_count(), "{m}x{k}x{n}");
+            }
+        }
+    }
+
+    #[test]
     fn every_row_count_of_a_step_and_a_tile_plans() {
         for (k, n) in [(4096, 4096), (4096, 15360), (3840, 15360), (15360, 3840), (3840, 2048), (4096, 262_144), (3840, 262_144), (5376, 21504), (21504, 5376), (19968, 6656), (8192, 5376), (1536, 256)] {
             assert!(fits(k, n));
@@ -99,6 +129,8 @@ mod tests {
                 let [a, b, c] = spans(m, k, n);
                 let g = Gemm::bf16_long_nk(m, k, n, view(a, k), view(b, k), view(c, n)).unwrap();
                 assert_eq!(g.with_repeated_nk(REPEAT_COLUMNS).is_some(), repeats(m, k, n, 2), "{m}x{k}x{n}");
+                let g = Gemm::fp8_143_long_nk(m, k, n, codes(a, k), codes(b, k), view(c, n)).unwrap();
+                assert_eq!(g.with_repeated_nk(REPEAT_COLUMNS).is_some(), repeats(m, k, n, 1), "FP8 {m}x{k}x{n}");
             }
             for m in [1, 2, 16, 17, 64, 256, 512, 1024] {
                 let g = bf16_nk(m, k, n, spans(m, k, n)).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));

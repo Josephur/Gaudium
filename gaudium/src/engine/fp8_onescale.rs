@@ -17,8 +17,41 @@
 //! table (slots [`sidx`]) that the FP8 producer kernels read.
 use super::fp8_pack::e4m3_rne;
 use crate::fp8::{bf16_to_f32, cache_map_fp8, cache_store_fp8, FP8_MAX};
+use crate::engine::{fp8_pack, EngineConfig};
+use crate::fp8::ActScale;
+use crate::model_spec::ModelSpec;
 use crate::safetensors::MappedShard;
-use std::path::Path;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// What an FP8 weight upload needs beyond the checkpoint.
+pub(crate) struct Fp8Files {
+    /// The model's activation-scale table (`L<l>_{h, core, h2, m}`).
+    pub(crate) act: BTreeMap<String, ActScale>,
+    /// Optional directory of quantised matrices (`--fp8-cache`).
+    pub(crate) cache: Option<PathBuf>,
+}
+
+impl Fp8Files {
+    /// The files of a load of `spec`, none when it runs BF16 weights. `calibrate` is the command
+    /// that writes a missing table.
+    pub(crate) fn of(cfg: &EngineConfig, spec: &ModelSpec, calibrate: &str) -> Result<Option<Self>, String> {
+        if !spec.fp8_weights {
+            return Ok(None);
+        }
+        let path = fp8_pack::act_path_of(cfg);
+        let act = fp8_pack::load_act_table(&path, spec).map_err(|e| format!("{e} ({calibrate})"))?;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
+                act.len(),
+                path.display()
+            );
+        }
+        Ok(Some(Self { act, cache: fp8_pack::cache_dir_of(cfg) }))
+    }
+}
 
 /// Scale-table slots of one layer (`[64] f32`).
 pub(crate) mod sidx {
@@ -116,18 +149,16 @@ impl Codes {
 
 /// [`quantize_pow2`] of an `[n, k]` BF16 matrix through the optional FP8 cache directory
 /// (`--fp8-cache`): entry `<name>_onescale`, in the house format with the one scale repeated per
-/// row, so it cannot be taken for a per-row entry of the same matrix.
+/// row, so it cannot be taken for a per-row entry of the same matrix. `src` is read only when the
+/// directory does not hold the matrix.
 // TODO(rusty-bends-overhaul): a cache entry is used only when all n scales are one power of two.
-pub(crate) fn load_matrix(
+pub(crate) fn load_matrix<'a>(
     cache: Option<&Path>,
     name: &str,
     n: usize,
     k: usize,
-    src: &[u8],
+    src: impl FnOnce() -> Result<Cow<'a, [u8]>, String>,
 ) -> Result<(Codes, i32), String> {
-    if src.len() != 2 * n * k {
-        return Err(format!("{name}: {} bytes are not a BF16 [{n}, {k}] matrix", src.len()));
-    }
     let entry = format!("{name}_onescale");
     if let Some(dir) = cache {
         let hit = cache_map_fp8(dir, &entry, n, k)
@@ -138,7 +169,11 @@ pub(crate) fn load_matrix(
             return Ok((Codes::Mapped(codes), kb));
         }
     }
-    let (w8, kb) = quantize_pow2(src).map_err(|e| format!("{name}: {e}"))?;
+    let src = src()?;
+    if src.len() != 2 * n * k {
+        return Err(format!("{name}: {} bytes are not a BF16 [{n}, {k}] matrix", src.len()));
+    }
+    let (w8, kb) = quantize_pow2(&src).map_err(|e| format!("{name}: {e}"))?;
     if let Some(dir) = cache {
         cache_store_fp8(dir, &entry, &w8, &vec![2f32.powi(-kb); n])
             .map_err(|e| format!("write FP8 cache entry {entry} in {}: {e}", dir.display()))?;
@@ -267,14 +302,14 @@ mod tests {
         let src = bf16_bytes(&vals);
         let (want, kb) = quantize_pow2(&src).unwrap();
         for hit in [false, true] {
-            let (codes, k) = load_matrix(Some(&dir), "L0_q", 4, 16, &src).unwrap();
+            let (codes, k) = load_matrix(Some(&dir), "L0_q", 4, 16, || Ok(src.as_slice().into())).unwrap();
             assert_eq!(matches!(codes, Codes::Mapped(_)), hit);
             assert_eq!((codes.as_bytes(), k), (&want[..], kb));
         }
         // Another shape, or per-row scales under the entry's name, is never used as one scale.
-        assert!(load_matrix(None, "L0_q", 4, 15, &src).is_err());
+        assert!(load_matrix(None, "L0_q", 4, 15, || Ok(src.as_slice().into())).is_err());
         cache_store_fp8(&dir, "L1_q_onescale", &want, &[0.5, 0.5, 0.25, 0.5]).unwrap();
-        assert!(load_matrix(Some(&dir), "L1_q", 4, 16, &src).is_err());
+        assert!(load_matrix(Some(&dir), "L1_q", 4, 16, || Ok(src.as_slice().into())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(one_exponent(&[0.125; 3]), Some(3));
         assert_eq!(one_exponent(&[4.0]), Some(-2));

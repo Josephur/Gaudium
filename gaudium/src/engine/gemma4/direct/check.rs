@@ -230,7 +230,7 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     }
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.kept.bytes() + adm.tap_bytes, suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
+    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.kept.bytes() + adm.tap_bytes, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, [sliding, global], prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));
@@ -267,7 +267,7 @@ pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
             e.embed(p, b, gl, a, 1)?;
             e.pre(p, b, gl, a, 1)?;
             e.chunks(p, b, gl, a, 1, 0, 1)?;
-            e.merge(p, b, a, 1, 1)?;
+            e.merge(p, b, gl, a, 1, 1)?;
             e.post(p, b, gl, a, e.l.fin, 1)
         })),
     ]

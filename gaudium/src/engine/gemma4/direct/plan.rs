@@ -33,7 +33,8 @@ pub(crate) fn padded_hidden(d: &G4Dims) -> u64 {
     pad(d.hid)
 }
 
-/// A device matrix `[n][k]` bf16 (the checkpoint's `[out][in]` order) at padded extents.
+/// A device matrix `[n][k]` (the checkpoint's `[out][in]` order) at padded extents, in bf16 or as
+/// FP8 codes with one scale.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mat {
     pub(crate) span: Span,
@@ -43,6 +44,14 @@ pub(crate) struct Mat {
     pub(crate) k: u32,
     /// Rows and columns in the checkpoint.
     pub(crate) src: [u32; 2],
+    pub(crate) fp8: bool,
+}
+
+impl Mat {
+    /// Bytes of an element of the matrix, and of the rows it multiplies.
+    pub(crate) fn el(&self) -> u64 {
+        if self.fp8 { 1 } else { 2 }
+    }
 }
 
 /// The weights of one decoder layer.
@@ -54,6 +63,8 @@ pub(crate) struct LayerWeights {
     pub(crate) w_pf: Span,
     /// The layer scalar repeated over the padded hidden width (bf16), for the channel scale.
     pub(crate) ls: Span,
+    /// The scale table (f32 `[64]`, `fp8_onescale::layer_table`) of a layer with FP8 matrices.
+    pub(crate) scales: Option<Span>,
     pub(crate) q: Mat,
     pub(crate) k: Option<Mat>,
     pub(crate) v: Option<Mat>,
@@ -472,12 +483,13 @@ impl Layout {
         let bf = 2u64;
         let hid = d.hid;
         let hp = padded_hidden(d);
-        let mat = |a: &mut Bump, n: u64, k: u64, w: &mut u64| -> Result<Mat, String> {
+        let stored = |a: &mut Bump, n: u64, k: u64, fp8: bool, w: &mut u64| -> Result<Mat, String> {
             let (np, kp) = (pad(n), pad(k));
-            let span = a.take(np * kp * bf)?;
+            let span = a.take(np * kp * if fp8 { 1 } else { bf })?;
             *w += span.bytes();
-            Ok(Mat { span, n: u32w(np, "matrix rows")?, k: u32w(kp, "matrix columns")?, src: [n as u32, k as u32] })
+            Ok(Mat { span, n: u32w(np, "matrix rows")?, k: u32w(kp, "matrix columns")?, src: [n as u32, k as u32], fp8 })
         };
+        let mat = |a: &mut Bump, n: u64, k: u64, w: &mut u64| stored(a, n, k, false, w);
         let vec = |a: &mut Bump, b: u64, w: &mut u64| -> Result<Span, String> {
             let s = a.take(b)?;
             *w += s.bytes();
@@ -488,7 +500,7 @@ impl Layout {
         let embed = {
             let span = a.take(d.vocab * hp * bf)?;
             w += span.bytes();
-            Mat { span, n: u32w(d.vocab, "vocabulary")?, k: u32w(hp, "hidden width")?, src: [d.vocab as u32, hid as u32] }
+            Mat { span, n: u32w(d.vocab, "vocabulary")?, k: u32w(hp, "hidden width")?, src: [d.vocab as u32, hid as u32], fp8: false }
         };
         let embed_scale = vec(&mut a, hp * bf, &mut w)?;
         let w_final = vec(&mut a, hid * bf, &mut w)?;
@@ -503,6 +515,7 @@ impl Layout {
         };
         let decoder = |a: &mut Bump, d: &G4Dims, w: &mut u64| -> Result<Vec<LayerWeights>, String> {
             let (hid, hp) = (d.hid, padded_hidden(d));
+            let dense = |a: &mut Bump, n: u64, k: u64, w: &mut u64| stored(a, n, k, d.fp8, w);
             let mut layers = Vec::with_capacity(d.n_layers);
             for l in 0..d.n_layers {
                 let glob = d.is_global(l);
@@ -514,20 +527,21 @@ impl Layout {
                 let w_post = vec(a, hid * bf, w)?;
                 let w_pf = vec(a, hid * bf, w)?;
                 let ls = vec(a, hp * bf, w)?;
-                let q = mat(a, d.nh * dh, hid, w)?;
+                let scales = d.fp8.then(|| vec(a, 64 * 4, w)).transpose()?;
+                let q = dense(a, d.nh * dh, hid, w)?;
                 let qn = vec(a, dh * 4, w)?;
                 let (k, kn, v) = if shared {
                     (None, None, None)
                 } else {
-                    let k = mat(a, nkv * dh, hid, w)?;
+                    let k = dense(a, nkv * dh, hid, w)?;
                     let kn = vec(a, dh * 4, w)?;
-                    let v = if glob && d.keqv { None } else { Some(mat(a, nkv * dh, hid, w)?) };
+                    let v = if glob && d.keqv { None } else { Some(dense(a, nkv * dh, hid, w)?) };
                     (Some(k), Some(kn), v)
                 };
-                let o = mat(a, hid, d.nh * dh, w)?;
-                let gate = mat(a, inter, hid, w)?;
-                let up = mat(a, inter, hid, w)?;
-                let down = mat(a, hid, inter, w)?;
+                let o = dense(a, hid, d.nh * dh, w)?;
+                let gate = dense(a, inter, hid, w)?;
+                let up = dense(a, inter, hid, w)?;
+                let down = dense(a, hid, inter, w)?;
                 let ple = if d.ple > 0 {
                     let pg = mat(a, d.ple, hid, w)?;
                     let pp = mat(a, hid, d.ple, w)?;
@@ -536,7 +550,7 @@ impl Layout {
                 } else {
                     None
                 };
-                layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, q, k, v, qn, kn, o, gate, up, down, ple });
+                layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, scales, q, k, v, qn, kn, o, gate, up, down, ple });
             }
             Ok(layers)
         };
@@ -546,7 +560,7 @@ impl Layout {
         let soft_w = match soft {
             Some(z) if z.budget > 0 && z.budget <= TILE => {
                 let (n, k) = (u64::from(z.hid), u64::from(z.values));
-                let dense = Mat { span: vec(&mut a, n * k * bf, &mut w)?, n: z.hid, k: z.values, src: [z.hid, z.values] };
+                let dense = Mat { span: vec(&mut a, n * k * bf, &mut w)?, n: z.hid, k: z.values, src: [z.hid, z.values], fp8: false };
                 Some((z, dense, mat(&mut a, hid, n, &mut w)?))
             }
             Some(z) => return Err(format!("Gemma 4 Direct takes images of 1 to {TILE} soft tokens, not {}", z.budget)),
@@ -796,6 +810,7 @@ mod tests {
             v.extend(w.k.map(|m| m.span));
             v.extend(w.v.map(|m| m.span));
             v.extend(w.kn);
+            v.extend(w.scales);
             if let Some((g, p, n)) = w.ple {
                 v.extend([g.span, p.span, n]);
             }
@@ -829,7 +844,8 @@ mod tests {
             let extra = drafting(&d);
             (name, d, 262_144, extra)
         });
-        for (name, d, limit, extra) in plain.chain(drafting) {
+        let codes = ("12B FP8", G4Dims { fp8: true, ..dims(&b12()).unwrap() }, 262_144, Extra::default());
+        for (name, d, limit, extra) in plain.chain(drafting).chain([codes]) {
             let mut last = 0;
             let n = contexts(limit).count() as u64;
             assert_eq!(n, limit / u64::from(CHUNK), "{name}");
@@ -890,6 +906,20 @@ mod tests {
             }
         }
         assert_eq!((pad(1), pad(128), pad(3841)), (128, 128, 3968));
+    }
+
+    #[test]
+    fn an_fp8_load_halves_its_dense_matrices_and_nothing_else() {
+        for (name, d, _) in sizes() {
+            let bf16 = Layout::plan(&d, CHUNK, &Extra::default()).unwrap();
+            let fp8 = Layout::plan(&G4Dims { fp8: true, ..d.clone() }, CHUNK, &Extra::default()).unwrap();
+            let dense: u64 = bf16.layers.iter().flat_map(|w| [w.q, w.o, w.gate, w.up, w.down].into_iter().chain(w.k).chain(w.v)).map(|m| m.span.bytes()).sum();
+            let tables = d.n_layers as u64 * 256;
+            assert_eq!(fp8.bytes.weights, bf16.bytes.weights - dense / 2 + tables, "{name}");
+            assert_eq!(fp8.total() - fp8.bytes.weights, bf16.total() - bf16.bytes.weights, "{name}");
+            assert!(!fp8.embed.fp8 && fp8.layers.iter().all(|w| w.q.fp8 && w.scales.is_some()));
+            assert!(bf16.layers.iter().all(|w| !w.q.fp8 && w.scales.is_none()));
+        }
     }
 
     #[test]

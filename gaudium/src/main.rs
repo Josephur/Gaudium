@@ -12,7 +12,7 @@ use gaudium::core::hbm::{check_hbm_fit, usable_hbm_bytes, HbmLedgerGuard};
 use gaudium::core::kv_pool::{BlockPoolTracker, BLOCKS_PER_SLAB, BLOCK_BYTES};
 use gaudium::core::lifecycle::{DeviceGuard, ExpertSlotGuard, RecipeGuard, RequestGuard};
 use gaudium::core::shapes::{validate_gdn, validate_gqa, validate_hidden};
-use gaudium::engine::fp8_graph::WeightPrecision;
+use gaudium::engine::fp8_graph::{MeasuresScales, WeightPrecision};
 use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
@@ -1476,14 +1476,16 @@ fn print_usage() {
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
-         \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
+         \x20                       (--generate first). One lane, BF16 K/V and readout, BF16\n\
+         \x20                       weights or, with --precision fp8, FP8 projections and MLP\n\
+         \x20                       (needs a table by --fp8-calibrate --g4-direct),\n\
          \x20                       greedy or sampled, alone or with the size's own -assistant\n\
          \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
-         \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
+         \x20                       ordered embeddings (the E sizes), FP8 K/V, audio and vision\n\
          \x20                       towers are refused for now: 31B serves text with\n\
          \x20                       --no-vision; 12B, which has no tower, takes\n\
          \x20                       images. In --serve, a follow-up turn resumes at the\n\
@@ -1992,7 +1994,11 @@ fn print_usage() {
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
          \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
-         \x20                       after it generate freely\n\
+         \x20                       after it generate freely.\n\
+         \x20                       Given several times: the n-th belongs to the n-th request, which\n\
+         \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
+         \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
+         \x20                       from the first prompt, then the token-ID ones, then the text ones\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines\n\
@@ -2009,6 +2015,8 @@ fn print_usage() {
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
+         \x20 --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine\n\
+         \x20                       (no recipes; the table serves both engines)\n\
          \x20 --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the\n\
          \x20                       ordinary BF16 prompt programs, the same operands read back\n\
          \x20 --check <table>       Measure only: how many values of the prompts each scale of this\n\
@@ -2648,6 +2656,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut step_prefill = false;
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
+    let mut force_list: Vec<Forced> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3185,12 +3194,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             }
             "--dump-tokens" => dump_tokens = true,
             "--force-tokens-file" => {
-                let path = next_val(&mut i, "--force-tokens-file")?;
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("read --force-tokens-file {path}: {e}"))?;
-                let ids = parse_force_tokens(&text)
-                    .map_err(|e| format!("--force-tokens-file {path}: {e}"))?;
-                params.force_tokens = Some(ids);
+                let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
+                force_list.push(forced);
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
@@ -3198,6 +3203,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         i += 1;
     }
 
+    if let [Forced::Ids(ids)] = &force_list[..] {
+        params.force_tokens = Some(ids.clone());
+        force_list.clear();
+    }
     let df_options = df_args.finish()?;
     let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some();
     if let Some(o) = &df_options {
@@ -3813,6 +3822,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if !force_list.is_empty() {
+        let runs = if width_sweep || sweep_draft_k { 2 } else { samplings.len().max(1) };
+        check_forced(&force_list, all_prompts.len(), runs)?;
+    }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
@@ -3954,6 +3967,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         }
     }
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
+    let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
     // in how drafts are drawn share it.
     type K0Key = (usize, u32, u64, u32, u32, u64, bool);
@@ -3972,6 +3986,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     for (prompt_idx, set_idx, force_k) in runs {
         let mut run_params = prompt_params(&settings[set_idx], prompt_idx);
         run_params.force_draft_k = force_k;
+        if let Some(ids) = force_list.get(prompt_idx).and_then(|f| f.ids(&replies)) {
+            run_params.max_new = ids.len() as u64;
+            run_params.stop_on_eos = false;
+            run_params.force_tokens = Some(ids.to_vec());
+        }
         let (prompt_ids, params) = (&all_prompts[prompt_idx], &run_params);
         if width_sweep {
             match force_k {
@@ -4101,6 +4120,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
 
         if dump_tokens {
             eprintln!("TOKENS: {:?}", report.generated_tokens);
+        }
+        if !force_list.is_empty() {
+            replies.push(report.generated_tokens.clone());
         }
         if let Some(t) = &insight_tap {
             print_insight(t);
@@ -4337,6 +4359,54 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
+/// n-th belongs to the n-th request.
+#[derive(Clone, Debug, PartialEq)]
+enum Forced {
+    /// `-`: the request runs free.
+    Free,
+    /// `@<n>`: the reply request `n` got earlier in this run.
+    Reply(usize),
+    Ids(Vec<i32>),
+}
+
+impl Forced {
+    fn parse(v: &str) -> Result<Self, String> {
+        if v == "-" {
+            return Ok(Self::Free);
+        }
+        if let Some(n) = v.strip_prefix('@') {
+            return n.parse().map(Self::Reply).map_err(|_| format!("--force-tokens-file {v}: '@' takes a request number"));
+        }
+        let text = std::fs::read_to_string(v).map_err(|e| format!("read --force-tokens-file {v}: {e}"))?;
+        parse_force_tokens(&text).map(Self::Ids).map_err(|e| format!("--force-tokens-file {v}: {e}"))
+    }
+
+    /// The forced tokens, given the replies of the requests before.
+    fn ids<'a>(&'a self, replies: &'a [Vec<i32>]) -> Option<&'a [i32]> {
+        match self {
+            Self::Free => None,
+            Self::Reply(n) => replies.get(*n).map(Vec::as_slice),
+            Self::Ids(ids) => Some(ids),
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): an accepted list has one entry per request, and `@n` only names a
+// request that has run.
+fn check_forced(list: &[Forced], requests: usize, runs: usize) -> Result<(), String> {
+    if list.len() != requests || runs != 1 {
+        return Err(format!(
+            "{} --force-tokens-file for {requests} requests under {runs} settings: give one for all, or one per request ('-' for a free one) with one setting",
+            list.len()
+        ));
+    }
+    match list.iter().enumerate().find(|(i, f)| matches!(f, Forced::Reply(n) if n >= i)) {
+        Some((i, _)) => Err(format!("--force-tokens-file of request {i} names a reply that comes later")),
+        None => Ok(()),
+    }
+}
+
 /// The parameters prompt `idx` of a command runs under. A `--force-tokens-file` is the reference
 /// stream of the first prompt, read to its end; the prompts after it generate freely.
 fn prompt_params(base: &Qwen3GenParams, idx: usize) -> Qwen3GenParams {
@@ -4451,7 +4521,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut no_cache = false;
     let mut verbose = false;
     // the Direct engine that measures, and its coefficients
-    let mut direct: Option<(bool, PathBuf)> = None;
+    let mut direct: Option<(String, PathBuf)> = None;
     let mut check: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -4465,8 +4535,8 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
-            "--mg-direct" | "--q3-direct" => {
-                if direct.replace((flag == "--mg-direct", next_val(&mut i, flag)?.into())).is_some() {
+            "--mg-direct" | "--q3-direct" | "--g4-direct" => {
+                if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
                     return Err("name one Direct engine, once".into());
                 }
             }
@@ -4493,7 +4563,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
     let kernels_dir = match (kernels_dir, &direct) {
         (Some(d), _) => d,
-        (None, Some((true, _))) => PathBuf::new(),
+        (None, Some((f, _))) if f == "--mg-direct" => PathBuf::new(),
         (None, _) => {
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
@@ -4525,31 +4595,23 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = match &direct {
+    let mut engine: Box<dyn MeasuresScales> = match &direct {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some((true, h6)) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some((false, h6)) => gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?,
+        Some((flag, h6)) => match flag.as_str() {
+            "--mg-direct" => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
+            "--g4-direct" => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
+            _ => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
+        },
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Some(_) => return Err("the Direct engines require Linux x86-64".into()),
-        None => load_engine(&cfg)?,
-    };
-    let params = Qwen3GenParams {
-        max_new: 1,
-        stop_on_eos: false,
-        ..Qwen3GenParams::default()
+        None => Box::new(load_engine(&cfg)?),
     };
     let mut rows = 0usize;
     for (name, ids) in &prompts {
         if gaudium::signals::term_requested() {
             return Err("cancelled before every prompt was measured: no table written".into());
         }
-        let report = engine.generate_cancellable(
-            ids,
-            &params,
-            Some(gaudium::signals::term_flag()),
-            &mut |_| {},
-        )?;
+        let report = engine.measure(ids, gaudium::signals::term_flag())?;
         if report.stopped_by_cancel {
             return Err("cancelled before every prompt was measured: no table written".into());
         }
@@ -4561,7 +4623,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         );
     }
     let measured = engine
-        .fp8_calibration()
+        .measured()
         .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
     let table = measured.table();
     if table.is_empty() {
@@ -7347,6 +7409,19 @@ mod tests {
         tap.push(entry(-0.1));
         tap.push(entry(-0.2));
         assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn a_forced_list_pairs_requests_and_names_earlier_replies_only() {
+        use super::{check_forced, Forced};
+        let list = [Forced::parse("-").unwrap(), Forced::parse("@0").unwrap(), Forced::Ids(vec![4])];
+        assert_eq!(check_forced(&list, 3, 1), Ok(()));
+        assert!(check_forced(&list, 2, 1).is_err() && check_forced(&list, 3, 2).is_err());
+        assert!(check_forced(&[Forced::Reply(0)], 1, 1).is_err());
+        assert!(check_forced(&[Forced::Free, Forced::Reply(2), Forced::Free], 3, 1).is_err());
+        assert!(Forced::parse("@x").is_err() && Forced::parse("/nonexistent/ids").is_err());
+        let replies = [vec![7, 8]];
+        assert_eq!(list.iter().map(|f| f.ids(&replies)).collect::<Vec<_>>(), [None, Some(&[7, 8][..]), Some(&[4][..])]);
     }
 
     #[test]

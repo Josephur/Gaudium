@@ -83,7 +83,7 @@ pub(super) fn step_programs<M: Prepare>(e: &Emit<'_>, nch: u32, n: u32, m: &mut 
             e.pre(p, b, w, a, n)?;
             if d.is_global(w) {
                 e.chunks(p, b, w, a, n, 0, nch)?;
-                e.merge(p, b, a, n, nch)?;
+                e.merge(p, b, w, a, n, nch)?;
             } else {
                 e.ring(p, b, w, a, n)?;
             }

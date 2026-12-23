@@ -28,6 +28,11 @@ if a[:1] == ["--tokenize"]:
     t = a[2]
     ids = [100 + int(c) if c.isdigit() else ord(c) % 97 for c in t]
     print("vocab=1000 tokens=%d" % len(ids)); print("ids=[" + ", ".join(map(str, ids)) + "]"); sys.exit(0)
+if a[:1] == ["--apply-template"]:
+    import json
+    r = json.load(sys.stdin)
+    assert r["chat_template_kwargs"] == {"enable_thinking": False}
+    print("U:" + r["messages"][0]["content"] + "\nA:"); sys.exit(0)
 if os.environ.get("FAKE_HANG"):
     import signal, time
     marker = os.environ["FAKE_HANG"]
@@ -43,16 +48,23 @@ if os.environ.get("FAKE_HANG"):
 fp8 = "fp8" in a
 def val(f):
     return a[a.index(f) + 1] if f in a else None
-if "--force-tokens-file" in a:
-    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
-        sys.exit(2)
-    n = len([x for x in open(val("--force-tokens-file")).read().replace(",", " ").split() if x])
-    if os.environ.get("FAKE_SHORT"):
-        n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
+def forced(n):
     nll = 1.20 if not fp8 else 1.21
     dis = 0 if not fp8 else max(1, n // 20)
     print("[gaudium] teacher-forced %d positions: %d disagree with greedy K=0" % (n, dis), file=sys.stderr)
     print("[gaudium] teacher-forced NLL: %.6f | PPL: %.6f (%d tokens, top-1 agree: %.2f%%)" % (nll, 2.718281828 ** nll, n, 60.0), file=sys.stderr)
+    for i in range(dis if fp8 else 2):
+        print("FORK @%d: engine %d (logit 2.0) vs forced 5 (logit 1.0) gap 1.0" % (i, 7 + (fp8 and i == 1)), file=sys.stderr)
+def ids_in(f):
+    return len([x for x in open(f).read().replace(",", " ").split() if x])
+several = [a[i + 1] for i, x in enumerate(a) if x == "--force-tokens-file"]
+if len(several) == 1:
+    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
+        sys.exit(2)
+    n = ids_in(several[0])
+    if os.environ.get("FAKE_SHORT"):
+        n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
+    forced(n)
     sys.exit(0)
 files = [val("--prompt-file")] + [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-file"]
 if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
@@ -65,12 +77,18 @@ if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
     print("[gaudium] prefill: %d tok in 2000.0 ms (500.0 tok/s) | decode: 99 tok in 2.0 ms (50.00 tok/s, 20.00 ms/step) | eos=%s"
           % (len(text), "false" if os.environ.get("FAKE_CUT") else "true"), file=sys.stderr)
     sys.exit(0)
-for f in files:
+files[1:1] = [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-ids-file"]     # the engine's order
+if several:
+    assert len(several) == len(files), (several, files)
+    assert all((".ids" in s) <= (".ids" in f or f.endswith("agree.txt")) for s, f in zip(several, files)), (several, files)
+for i, f in enumerate(files):
     text = open(f).read()
     m = re.search(r"the passkey is (\d+)", text)
     toks = list(range(5, 45)) if not m or os.environ.get("FAKE_MISS") else [220] + [100 + int(c) for c in m.group(1)]
     print("TOKENS: [" + ", ".join(map(str, toks)) + "]", file=sys.stderr)
     print("[gaudium] prefill: 10 tok in 1.0 ms (10000.0 tok/s) | decode: 2 tok in 2.0 ms (1000.00 tok/s, 1.00 ms/step) | eos=true", file=sys.stderr)
+    if several and several[i] != "-":
+        forced((40 if several[i] == "@0" else ids_in(several[i])) - bool(os.environ.get("FAKE_SHORT")))
 sys.exit(0)
 '''
 
@@ -123,6 +141,70 @@ class QualityTests(unittest.TestCase):
         self.assertAlmostEqual(fp8["ppl ratio prose.txt+code.rs"], 2.718281828 ** 0.01, places=4)
         self.assertGreater(fp8["agreement"], 0.9)
         self.assertIn("| bf16 |", out)
+
+    def test_one_load_a_variant_scores_the_same(self):
+        rc, out = self.run_suite()
+        want = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["one_load"] = True
+        path = os.path.join(self.tmp, "v.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_suite("--config", path)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(load_json(os.path.join(self.tmp, "out", "score.json"))["rows"], want)
+        self.assertEqual(out.count("  $ "), 2)
+        os.environ["FAKE_SHORT"] = "1"
+        rc, out = self.run_suite("--config", path)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("tokens scored", out)
+
+    def test_framed_texts_are_pooled_and_known_ones_stand_beside_them(self):
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["one_load"] = True
+        ids = os.path.join(self.tmp, "known.ids")
+        quality.write_ids(ids, list(range(40)))
+        code = {"name": "code", "file": "code.rs", "ask": "Write it.", "tokens": 100}
+        cfg["framed"] = {"texts": [code, {"name": "old", "prompt_ids": ids, "ids": ids, "tokens": 40, "known": True}],
+                         "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.9}}
+        path = os.path.join(self.tmp, "v.json")
+
+        def run():
+            with open(path, "w") as f:
+                json.dump(cfg, f)
+            return self.run_suite("--config", path)
+        rc, out = run()
+        self.assertEqual(rc, 0, out)
+        row = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"][1]
+        self.assertAlmostEqual(row["framed ratio, pooled"], 2.718281828 ** 0.01, places=5)
+        # the fake's fp8 differs from the forced tokens at five positions, and from the reference's choice at four
+        self.assertEqual((row["same greedy token code"], row["same greedy token, pooled"]), (0.96, 0.96))
+        self.assertIn("framed ratio old (known)", row)
+        with open(os.path.join(self.tmp, "out", "inputs", "framed.code.prefix.ids")) as f:
+            self.assertEqual(len(f.read().replace(",", " ").split()), len("U:Write it.\nA:"))
+        cfg["framed"]["bars"] = {"ppl_ratio_max": 1.005, "agreement_min": 0.97}
+        rc, out = run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("pooled perplexity of the framed texts", out)
+        self.assertIn("greedy token on 0.960", out)
+        for bad in ({**code, "sha256": "0"}, {**code, "tokens": 10**6}):
+            cfg["framed"]["texts"] = [bad]
+            with self.assertRaises(SystemExit):
+                run()
+
+    def test_a_text_starts_with_the_begin_token_its_tokenizer_has(self):
+        def start(config):
+            if config is not None:
+                with open(os.path.join(self.tmp, "tokenizer_config.json"), "w") as f:
+                    json.dump(config, f)
+            return quality.text_start(self.eng, self.tmp)
+        self.assertEqual(start(None), [])
+        for none in ({}, {"bos_token": None}, {"bos_token": "B", "add_bos_token": False}):
+            self.assertEqual(start(none), [], none)
+        for one in ({"bos_token": "B"}, {"bos_token": {"content": "B"}, "add_bos_token": True}):
+            self.assertEqual(start(one), [ord("B") % 97], one)
+        with self.assertRaises(SystemExit):
+            start({"bos_token": "BB"})
 
     def test_a_variant_can_run_its_own_build(self):
         other = os.path.join(self.tmp, "gaudium-branch")

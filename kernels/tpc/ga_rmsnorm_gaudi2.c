@@ -13,6 +13,8 @@
 //  whole padded row (a matrix product over a padded K) sees one dense writer.
 //  The weight is converted like the row (v_convert_bf16_to_f32_all_b puts the even channels of a block of 128 in v1 and the odd ones
 //  in v2), so its lanes meet the row's by construction.
+//  -DFP8 (with -DPADDED): y is fp8 {C, P}, the row above times the power of two sc[cidx] (sc f32 {64}, the layer's factors), rounded
+//  half to even and clipped; C and N are multiples of 256.   scalars: eps, cidx
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -21,7 +23,12 @@
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 
+#ifdef FP8
+#define TO_FP8(p_, q_) ({ bfloat256 _b; _b.v1 = (p_); _b.v2 = (q_); convert_bfloat256_to_minifloat256(_b, SW_LINEAR | SW_RHNE | SW_CLIP_FP); })
+void main(tensor x, tensor w, tensor sc, tensor y, int eps_bits, int cidx)
+#else
 void main(tensor x, tensor w, tensor y, int eps_bits)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -35,6 +42,10 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
     const int N = C;
 #endif
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)N;
+#ifdef FP8
+    const int5 fc = {cidx, 0, 0, 0, 0};
+    const float cs = s_f32_ld_g(gen_addr(fc, sc));
+#endif
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         int5 c = {0, p, 0, 0, 0};
         // the sum of squares: two accumulators (the even and the odd channels of each block), block after block from channel 0
@@ -48,18 +59,29 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
             a1 = a1 + f0.v1 * f0.v1; a2 = a2 + f0.v2 * f0.v2; a1 = a1 + f1.v1 * f1.v1; a2 = a2 + f1.v2 * f1.v2;
             a1 = a1 + f2.v1 * f2.v1; a2 = a2 + f2.v2 * f2.v2; a1 = a1 + f3.v1 * f3.v1; a2 = a2 + f3.v2 * f3.v2; }
         for (; k < N; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); a1 = a1 + a.v1 * a.v1; a2 = a2 + a.v2 * a.v2; }
+#ifdef FP8
+        const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps) * cs;
+#else
         const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps);
+#endif
         int5 wc = {0, 0, 0, 0, 0};
         for (k = 0; k + 256 <= N; k += 256) {
             c[0] = k; wc[0] = k; const bfloat128 x0 = v_bf16_ld_tnsr_b(c, x), w0 = v_bf16_ld_tnsr_b(wc, w);
             c[0] = k + 128; wc[0] = k + 128; const bfloat128 x1 = v_bf16_ld_tnsr_b(c, x), w1 = v_bf16_ld_tnsr_b(wc, w);
             const float128 f0 = v_convert_bf16_to_f32_all_b(x0), g0 = v_convert_bf16_to_f32_all_b(w0), f1 = v_convert_bf16_to_f32_all_b(x1), g1 = v_convert_bf16_to_f32_all_b(w1);
             float128 o0, o1; o0.v1 = f0.v1 * s * g0.v1; o0.v2 = f0.v2 * s * g0.v2; o1.v1 = f1.v1 * s * g1.v1; o1.v2 = f1.v2 * s * g1.v2;
+#ifdef FP8
+            c[0] = k; v_f8_st_tnsr(c, y, TO_FP8(v_convert_f32_to_bf16_all_b(o0), v_convert_f32_to_bf16_all_b(o1))); }
+#else
             c[0] = k; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o0)); c[0] = k + 128; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o1)); }
         for (; k < N; k += 128) { c[0] = k; wc[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)), g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
             float128 oo; oo.v1 = a.v1 * s * g.v1; oo.v2 = a.v2 * s * g.v2;
             v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo)); }
-#ifdef PADDED
+#endif
+#ifdef FP8
+        const minifloat256 zero = 0;
+        for (; k < C; k += 256) { c[0] = k; v_f8_st_tnsr(c, y, zero); }
+#elif defined(PADDED)
         const bfloat128 zero = 0;
         for (; k < C; k += 128) { c[0] = k; v_bf16_st_tnsr(c, y, zero); }
 #endif

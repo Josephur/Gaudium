@@ -1471,14 +1471,16 @@ Generate options:
                         less without) of its sliding-window K/V are copied. A follow-up
                         turn resumes at the last kept multiple of 1024 tokens.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
-                        (--generate first). One lane, BF16 weights, K/V and readout,
+                        (--generate first). One lane, BF16 K/V and readout, BF16
+                        weights or, with --precision fp8, FP8 projections and MLP
+                        (needs a table by --fp8-calibrate --g4-direct),
                         greedy or sampled, alone or with the size's own -assistant
                         drafter (--spec assistant --draft-model <dir>, --draft-k; in
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
                         inputs and shared-key layers, block drafters, drafters with
-                        ordered embeddings (the E sizes), FP8, audio and vision
+                        ordered embeddings (the E sizes), FP8 K/V, audio and vision
                         towers are refused for now: 31B serves text with
                         --no-vision; 12B, which has no tower, takes
                         images. In --serve, a follow-up turn resumes at the
@@ -1987,7 +1989,11 @@ Generate options:
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely
+                        after it generate freely.
+                        Given several times: the n-th belongs to the n-th request, which
+                        runs for its length; '-' leaves a request free, '@<n>' forces the
+                        reply request n (from 0) got earlier in the run. Requests count
+                        from the first prompt, then the token-ID ones, then the text ones
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
 FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
@@ -2004,6 +2010,8 @@ and a `# texts:` line that says how the prompts were framed):
   --no-cache            Disable on-disk compiled recipe cache
   --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
                         16-row passes, every layer's operands read back (no recipes)
+  --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine
+                        (no recipes; the table serves both engines)
   --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the
                         ordinary BF16 prompt programs, the same operands read back
   --check <table>       Measure only: how many values of the prompts each scale of this

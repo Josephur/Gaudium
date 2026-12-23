@@ -8,6 +8,8 @@
 //  index space 2-D: dim0 = R, dim1 = G.   scalars: nch
 //  -DCORE (gaudium_ga_core): the output is what gaudium_ga_post makes of ao, in the same pass: core bf16 {64 GA_NV2 NH, T}, head
 //  h = GQ g + hl of row r = hl T + t at channels 64 GA_NV2 h, natural channel order.   scalars: nch, T, GQ, G
+//  -DCORE -DFP8: core is fp8, the output above times the power of two sc[cidx] (sc f32 {64}, the layer's factors, read behind stats),
+//  rounded half to even and clipped.   scalars: nch, T, GQ, G, cidx
 #ifndef GA_NV2
 #define GA_NV2 4
 #endif
@@ -21,7 +23,13 @@
     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
 
-#ifdef CORE
+#ifdef FP8
+#define PAIR(lo_, hi_) ({ float128 _o; _o.v1 = (lo_) * inv; _o.v2 = (hi_) * inv; v_convert_f32_to_bf16_all_b(_o); })
+#define OUT4(b_, p0_, p1_, p2_, p3_) { bfloat256 _q; _q.v1 = PAIR(p0_, p1_); _q.v2 = PAIR(p2_, p3_); \
+    v_f8_st_tnsr(((int5){64 * GA_NV2 * (g * GQ + row / T) + 128 * (b_), row % T, 0, 0, 0}), core, \
+        convert_bfloat256_to_minifloat256(_q, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
+void main(tensor ao_part, tensor stats, tensor sc, tensor core, int nch, int T, int GQ, int G, int cidx)
+#elif defined(CORE)
 #define OUT2(b_, lo_, hi_) { float128 _o; _o.v1 = (lo_) * inv; _o.v2 = (hi_) * inv; \
     v_bf16_st_tnsr(((int5){64 * GA_NV2 * (g * GQ + row / T) + 128 * (b_), row % T, 0, 0, 0}), core, v_convert_f32_to_bf16_all_b(_o)); }
 void main(tensor ao_part, tensor stats, tensor core, int nch, int T, int GQ, int G)
@@ -35,6 +43,10 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
     const int G = get_dim_size(ao, 2);
 #endif
     const float NEG = -1e30f;
+#ifdef FP8
+    const int5 fc = {cidx, 0, 0, 0, 0};
+    const float cs = s_f32_ld_g(gen_addr(fc, sc));
+#endif
     for (int g = idx[1]; g < idx[1] + isz[1]; ++g) {
         for (int row = idx[0]; row < idx[0] + isz[0]; ++row) {
             float64 M = NEG;
@@ -62,7 +74,13 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 #endif
             }
             float64 inv = v_reciprocal_f32(S);
-#ifdef CORE
+#ifdef FP8
+            inv = inv * cs;
+            OUT4(0, o0, o1, o2, o3)
+#if GA_NV2 == 8
+            OUT4(2, o4, o5, o6, o7)
+#endif
+#elif defined(CORE)
             OUT2(0, o0, o1) OUT2(1, o2, o3)
 #if GA_NV2 == 8
             OUT2(2, o4, o5) OUT2(3, o6, o7)
