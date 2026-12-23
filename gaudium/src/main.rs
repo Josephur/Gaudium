@@ -1423,6 +1423,21 @@ fn print_usage() {
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
+         \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
+         \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
+         \x20                       K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to\n\
+         \x20                       the model's max_position_embeddings; a context the card does\n\
+         \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
+         \x20                       inputs and shared-key layers, drafters, FP8, images and prefix\n\
+         \x20                       reuse are refused for now.\n\
+         \x20                       Kernels come from --kernels.\n\
+         \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
+         \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
+         \x20                       internal socket entry point.\n\
+         \x20 --g4-direct-check     With --g4-direct: run the first sliding and the first global\n\
+         \x20                       layer on the prompt's embedding (up to 40 rows, then 4 steps)\n\
+         \x20                       against a host reference from the checkpoint, print the\n\
+         \x20                       error of each, then generate --max-new tokens greedily.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
@@ -2538,6 +2553,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_h6: Option<PathBuf> = None;
     let mut mg_h6: Option<PathBuf> = None;
     let mut mg_dflash2: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
+    let mut g4_check = false;
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
@@ -2636,6 +2653,13 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 }
                 mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
             }
+            "--g4-direct" => {
+                if g4_h6.is_some() {
+                    return Err("duplicate --g4-direct".into());
+                }
+                g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?));
+            }
+            "--g4-direct-check" => g4_check = true,
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -3166,6 +3190,20 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
+    }
+    if g4_check && g4_h6.is_none() {
+        return Err("--g4-direct-check requires --g4-direct".into());
+    }
+    if g4_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--g4-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--g4-direct requires --generate first without global runtime options".into());
+        }
+        if build_cache {
+            return Err("Direct Gemma 4 builds no recipes".into());
+        }
     }
     if mg_h6.is_some() {
         if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
@@ -3742,7 +3780,23 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
+    if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if all_prompts.len() != 1 {
+                return Err("--g4-direct-check runs one prompt".into());
+            }
+            return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    }
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = g4_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::gemma4::direct::load(&cfg, h6)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = mg_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             match mg_dflash2.as_deref() {
@@ -4932,9 +4986,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_reader = None;
     let mut direct_plan = None;
     let mut mg_h6: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
     let mut q3_models = Vec::new();
     let mut direct_models = Vec::new();
     let mut mg_models = Vec::new();
+    let mut g4_models = Vec::new();
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
@@ -5092,6 +5148,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 let path = PathBuf::from(next_val(&mut i, flag)?);
                 if path.as_os_str().is_empty() || mg_h6.replace(path).is_some() {
                     return Err("--mg-direct requires one H6 path".into());
+                }
+            }
+            "--g4-direct-model" => g4_models.push(next_val(&mut i, flag)?),
+            "--g4-direct" => {
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || g4_h6.replace(path).is_some() {
+                    return Err("--g4-direct requires one H6 path".into());
                 }
             }
             "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
@@ -6060,7 +6123,10 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     if mg_h6.is_some() && mg_models.is_empty() {
         return Err("select the Muse Glimmer alias with --mg-direct-model".into());
     }
-    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() {
+    if g4_h6.is_some() == g4_models.is_empty() && (g4_h6.is_some() || !g4_models.is_empty()) {
+        return Err("Use --g4-direct and --g4-direct-model together for routed service".into());
+    }
+    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() || !g4_models.is_empty() {
         if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
             return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
         }
@@ -6082,6 +6148,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 profile: direct_nic.map(PathBuf::from),
             }),
             mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
+            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: None }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
@@ -6266,12 +6333,13 @@ fn main() {
 
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--ik2-direct-worker") {
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--g4-direct-worker"|"--ik2-direct-worker") {
         gaudium::signals::install();
         let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
             else if args[1]=="--q3-direct-batch-worker"{gaudium::engine::qwen3::direct::batch_worker::serve_worker}
             else if args[1]=="--q4-direct-batch-worker"{gaudium::engine::qwen4::direct::batch_worker::serve_worker}
             else if args[1]=="--mg-direct-worker"{gaudium::engine::muse_glimmer::direct::worker::serve_worker}
+            else if args[1]=="--g4-direct-worker"{gaudium::engine::gemma4::direct::serve_worker}
             else if args[1]=="--ik2-direct-worker"{gaudium::engine::inkling2::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
@@ -6532,7 +6600,7 @@ fn main() {
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model"));
+        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model"));
     if !routed && matches!(mode, Some("--serve" | "--generate"))
         && args.windows(2).any(|pair| {
             matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")

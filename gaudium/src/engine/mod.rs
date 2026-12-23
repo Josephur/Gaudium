@@ -8,6 +8,8 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_list;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_dense;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_batch_pick;
