@@ -1028,6 +1028,23 @@ mod tests {
     const CHUNKS: u64 = 16;
     const ROWS: u64 = CHUNK * CHUNKS;
 
+    /// How an engine keeps a prompt: its tile, the rows of one K/V chunk, its context, whether
+    /// it keeps the position one row before the held prompt's end (`PrefixCache::single_row`),
+    /// and whether a kept position copies the K/V rows with the state.
+    #[derive(Clone, Copy)]
+    struct Shape {
+        tile: u64,
+        chunk: u64,
+        rows: u64,
+        single_row: bool,
+        kept_rows: bool,
+    }
+    /// Kept positions at tile boundaries, rows parked by chunks (Muse Glimmer, Qwen3.8 Direct).
+    const TILED: Shape = Shape { tile: TILE, chunk: CHUNK, rows: ROWS, single_row: false, kept_rows: false };
+    /// The position one row before the end, kept with every row, and all rows in one chunk
+    /// (Qwen4 Direct one row at a time).
+    const WHOLE: Shape = Shape { tile: 1, chunk: ROWS, rows: ROWS, single_row: true, kept_rows: true };
+
     /// The state after the first `k` tokens of `prompt`, and the K/V row of token `p`, as a
     /// prefill from scratch writes them.
     fn state(prompt: &[i32], k: usize) -> u64 {
@@ -1040,14 +1057,35 @@ mod tests {
     /// A Direct engine's state, as the copies of [`DirectSite`] move it: rows by whole chunks,
     /// the kept state through the live state.
     struct Dev {
+        shape: Shape,
         rows: Vec<u64>,
         kept: Vec<u64>,
+        /// The rows a kept position copied with its state (`Shape::kept_rows`).
+        kept_rows: Vec<Vec<u64>>,
         live: u64,
         park_rows: Vec<Vec<u64>>,
         park_state: Vec<u64>,
         /// Chunks a copy moves before it fails (`None`: none fails).
         fail_after: Option<usize>,
         copies: u64,
+    }
+
+    impl Dev {
+        /// The live state (and, for a shape that keeps them, the rows) into kept slot `s`.
+        fn keep(&mut self, s: usize) {
+            self.kept[s] = self.live;
+            if self.shape.kept_rows {
+                self.kept_rows[s] = self.rows.clone();
+            }
+        }
+
+        /// Kept slot `s` back into the live state (and the rows).
+        fn take(&mut self, s: usize) {
+            self.live = self.kept[s];
+            if self.shape.kept_rows {
+                self.rows = self.kept_rows[s].clone();
+            }
+        }
     }
 
     struct Site<'a> {
@@ -1057,12 +1095,13 @@ mod tests {
 
     impl Site<'_> {
         fn chunks(&mut self, slot: usize, from: u64, to: u64, save: bool) -> std::result::Result<u64, String> {
-            let range = chunk_range(TILE, CHUNK, from, to);
+            let Shape { tile, chunk, .. } = self.dev.shape;
+            let range = chunk_range(tile, chunk, from, to);
             for (n, c) in range.clone().enumerate() {
                 if self.dev.fail_after == Some(n) {
                     return Err("copy failed".into());
                 }
-                let rows = c * CHUNK as usize..(c + 1) * CHUNK as usize;
+                let rows = c * chunk as usize..(c + 1) * chunk as usize;
                 let park = self.dev.park_rows[slot].get_mut(rows.clone()).ok_or("past the slot")?;
                 if save {
                     park.copy_from_slice(&self.dev.rows[rows]);
@@ -1071,7 +1110,7 @@ mod tests {
                 }
             }
             self.dev.copies += 1;
-            Ok(range.len() as u64 * CHUNK)
+            Ok(range.len() as u64 * chunk)
         }
     }
 
@@ -1083,10 +1122,10 @@ mod tests {
             self.table
         }
         fn row_tiles(&self) -> u64 {
-            ROWS / TILE
+            self.dev.shape.rows / self.dev.shape.tile
         }
         fn park(&mut self, slot: usize, from: u64, to: u64, kept: usize) -> std::result::Result<HbmCopyStats, String> {
-            self.dev.live = self.dev.kept[kept];
+            self.dev.take(kept);
             let bytes = self.chunks(slot, from, to, true)?;
             self.dev.park_state[slot] = self.dev.live;
             Ok(HbmCopyStats { bytes, ..HbmCopyStats::default() })
@@ -1102,7 +1141,7 @@ mod tests {
             let bytes = self.chunks(slot, from, to, false)?;
             if let Some(k) = kept {
                 self.dev.live = self.dev.park_state[slot];
-                self.dev.kept[k] = self.dev.live;
+                self.dev.keep(k);
             }
             Ok(HbmCopyStats { bytes, ..HbmCopyStats::default() })
         }
@@ -1117,12 +1156,16 @@ mod tests {
 
     impl Engine {
         fn new(kept: u64, park_slots: u64, slot_rows: u64) -> Self {
+            Self::with(TILED, kept, park_slots, slot_rows)
+        }
+
+        fn with(shape: Shape, kept: u64, park_slots: u64, slot_rows: u64) -> Self {
             let g = ParkGeometry {
                 caches: 2,
                 heads: 1,
                 row_bytes: 64,
                 uniform_rows: true,
-                tile: TILE,
+                tile: shape.tile,
                 state_bytes: 128,
                 ring_bytes: 0,
             };
@@ -1134,11 +1177,16 @@ mod tests {
             };
             assert_eq!(plan.slots, park_slots);
             Self {
-                table: PrefixCache::new(TILE, kept, 128, true, 0),
+                table: match shape.single_row {
+                    true => PrefixCache::single_row(kept, 128),
+                    false => PrefixCache::new(shape.tile, kept, 128, true, 0),
+                },
                 tier: ParkTier::new(1 << 40, plan, true, 0, false),
                 dev: Dev {
-                    rows: vec![0; ROWS as usize],
+                    shape,
+                    rows: vec![0; shape.rows as usize],
                     kept: vec![0; kept as usize],
+                    kept_rows: vec![vec![0; shape.rows as usize]; kept as usize],
                     live: 0,
                     park_rows: vec![vec![0; plan.slot_rows() as usize]; park_slots as usize],
                     park_state: vec![0; park_slots as usize],
@@ -1182,7 +1230,7 @@ mod tests {
             assert!(plan.resume == 0 || (wanted && plan.resume < plan.lcp));
             let resume = plan.resume as usize;
             if let Some(s) = plan.resume_slot {
-                self.dev.live = self.dev.kept[s];
+                self.dev.take(s);
             }
             // what the request takes over is what a prefill from scratch writes
             if resume > 0 {
@@ -1191,23 +1239,24 @@ mod tests {
             for p in 0..resume {
                 assert_eq!(self.dev.rows[p], row(prompt, p), "row {p} of a resume at {resume}");
             }
+            let Shape { tile, rows, .. } = self.dev.shape;
             let end = cancel_at.map_or(n, |c| c.clamp(resume, n));
             for p in resume..end {
                 self.dev.rows[p] = row(prompt, p);
                 self.dev.live = state(prompt, p + 1);
-                if (p + 1) as u64 % TILE == 0 {
-                    if let Some(s) = plan.capture_at((p + 1) as u64 / TILE) {
-                        self.dev.kept[s] = self.dev.live;
+                if (p + 1) as u64 % tile == 0 {
+                    if let Some(s) = plan.capture_at((p + 1) as u64 / tile) {
+                        self.dev.keep(s);
                     }
                 }
             }
             if end < n {
                 // `Snapshots::stopped`
-                let tiles = end as u64 / TILE;
+                let tiles = end as u64 / tile;
                 self.table.tiles_done(prompt, &[], tiles);
                 self.table.prefill_end(prompt, &[], end as u64);
                 if let Some(s) = self.table.keep_stop(prompt, &[]) {
-                    self.dev.kept[s] = self.dev.live;
+                    self.dev.keep(s);
                     self.table.tiles_done(prompt, &[], tiles);
                 }
                 self.table.request_end(true, end as u64);
@@ -1215,13 +1264,13 @@ mod tests {
             }
             // generation writes rows past the prompt, and the live state, with what no prefill
             // of any prompt writes
-            let written = (n + gen).min(ROWS as usize);
+            let written = (n + gen).min(rows as usize);
             for p in n..written {
                 self.dev.rows[p] = self.noise();
             }
             self.dev.live = self.noise();
             // `Snapshots::finished`
-            self.table.tiles_done(prompt, &[], n as u64 / TILE);
+            self.table.tiles_done(prompt, &[], n as u64 / tile);
             self.table.prefill_end(prompt, &[], n as u64);
             self.table.request_end(true, written as u64);
             Some(plan.resume)
@@ -1256,8 +1305,16 @@ mod tests {
 
     #[test]
     fn alternating_conversations_resume_exactly_what_a_cold_prefill_writes() {
-        for (kept, parked, slot_rows, seed) in [(4, 2, 64, 1u64), (2, 1, 32, 2), (8, 3, 128, 3), (4, 4, 16, 4)] {
-            let mut e = Engine::new(kept, parked, slot_rows);
+        for (shape, kept, parked, slot_rows, seed) in [
+            (TILED, 4, 2, 64, 1u64),
+            (TILED, 2, 1, 32, 2),
+            (TILED, 8, 3, 128, 3),
+            (TILED, 4, 4, 16, 4),
+            (WHOLE, 1, 2, ROWS, 5),
+            (WHOLE, 4, 3, ROWS, 6),
+            (WHOLE, 2, 1, ROWS, 7),
+        ] {
+            let mut e = Engine::with(shape, kept, parked, slot_rows);
             let mut rng = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
             let mut next = |m: u64| {
                 rng ^= rng << 13;
@@ -1332,6 +1389,63 @@ mod tests {
         assert_eq!(e.table.stats().held_positions, 0);
         assert_eq!(e.tier.stats().entries, 0);
         assert_eq!(e.request(&third, true, 5, None), Some(0));
+    }
+
+    // An engine whose kept position holds every row (Qwen4 Direct one row at a time): a side
+    // request parks the held prompt whole, and its next turn resumes one row before the old end.
+    #[test]
+    fn a_whole_state_engine_parks_the_main_conversation_for_a_side_request() {
+        for kept in [1, 4] {
+            let mut e = Engine::with(WHOLE, kept, 2, ROWS);
+            let main: Vec<i32> = (1..=60).collect();
+            assert_eq!(e.request(&main, true, 5, None), Some(0));
+            let side: Vec<i32> = (900..910).collect();
+            assert_eq!(e.request(&side, true, 3, None), Some(0));
+            assert!(e.tier.last().parked);
+            let mut next = main.clone();
+            next.extend(500..520);
+            assert_eq!(e.request(&next, true, 5, None), Some(59), "one row before the old end");
+            assert!(e.tier.last().restored);
+            // the same turn without parking reads its prompt again
+            let mut off = Engine::with(WHOLE, kept, 0, ROWS);
+            off.request(&main, true, 5, None);
+            off.request(&side, true, 3, None);
+            assert_eq!(off.request(&next, true, 5, None), Some(0));
+        }
+    }
+
+    // A next turn that changes rows below the kept position, a cancelled prompt and a parked
+    // prompt that a full arena evicts: each resumes no further than what a cold read writes
+    // (`Engine::request` checks every row and the state it takes over).
+    #[test]
+    fn a_whole_state_engine_resumes_only_rows_a_cold_read_writes() {
+        let main: Vec<i32> = (1..=60).collect();
+        let side: Vec<i32> = (900..910).collect();
+        // rows changed below the kept position, after a side request: nothing to resume
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        e.request(&main, true, 5, None);
+        e.request(&side, true, 3, None);
+        let mut changed = main.clone();
+        changed[30] = 7777;
+        changed.extend(500..510);
+        assert!(e.request(&changed, true, 5, None).unwrap() <= 30);
+        // a prompt cancelled after 40 rows resumes from no further than its stop
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(40)), Some(0));
+        assert!(e.request(&main, true, 5, None).unwrap() <= 40);
+        // three conversations, two parking slots: the one parked longest ago is evicted and
+        // read again; the others come back
+        let mut e = Engine::with(WHOLE, 1, 2, ROWS);
+        let talks: Vec<Vec<i32>> = (0..3).map(|i| (1..=40).map(|t| t + 100 * i).collect()).collect();
+        for t in &talks {
+            e.request(t, true, 3, None);
+        }
+        e.request(&side, true, 3, None);
+        assert_eq!(e.tier.stats().evictions, 1);
+        let turn = |t: &Vec<i32>| [t.clone(), vec![5000]].concat();
+        assert_eq!(e.request(&turn(&talks[0]), true, 3, None), Some(0), "evicted");
+        assert_eq!(e.request(&turn(&talks[2]), true, 3, None), Some(39));
+        assert!(e.tier.last().restored);
     }
 
     #[test]

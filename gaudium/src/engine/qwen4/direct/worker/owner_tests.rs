@@ -6,6 +6,20 @@ use crate::{
     nic::insight::{Item, ProbeFrame, RadarFrame},
 };
 
+/// What the test owner reports parking did for a request that resumed `rows`.
+fn parked(rows: u64) -> crate::engine::qwen3::park_tier::ParkReport {
+    crate::engine::qwen3::park_tier::ParkReport {
+        parked: true,
+        park_bytes: 229_310_464,
+        park_ms: 0.25,
+        restored: true,
+        restore_bytes: 229_310_464,
+        restore_rows: rows,
+        edma: true,
+        ..Default::default()
+    }
+}
+
 struct TestDecode {
     remote: Arc<Remote>,
     spec: ModelSpec,
@@ -41,6 +55,7 @@ impl GenEngine for TestDecode {
         if p.cache_prompt && prompt.len() > 2 {
             r.prefix_common = prompt.len() as u64 - 1;
             r.reused_tokens = r.prefix_common - 1;
+            r.park = Some(parked(r.reused_tokens));
         }
         if self.remote.cancelled(r.reused_tokens, r.reused_tokens).unwrap()
             || self.remote.cancelled(prompt.len() as u64, r.reused_tokens).unwrap()
@@ -255,6 +270,8 @@ fn a_reply_carries_its_prompt_reuse_only_where_it_was_allowed() {
         let p = GenParams { max_new: 1, cache_prompt, ..Default::default() };
         let r = engine.generate_cancellable(&[1, 2, 3, 4, 5], &p, None, &mut |_| {}).unwrap();
         assert_eq!((r.reused_tokens, r.prefix_common), (reused, reused + u64::from(cache_prompt)));
+        // what parking did crosses the worker protocol whole
+        assert_eq!(r.park, cache_prompt.then(|| parked(reused)));
     }
     let stats = engine.prefix_stats().unwrap();
     assert_eq!((stats.slots, stats.last_lcp), (7, 16));
