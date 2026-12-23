@@ -1108,6 +1108,11 @@ fn print_usage() {
          \x20                       host and device time split of single and paired prefill tiles there.\n\
          \x20 GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer\n\
          \x20                       Direct and run single 512-row prompt tiles.\n\
+         \x20 GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens\n\
+         \x20                       or fewer use, or do not use, the paged layout, which reads\n\
+         \x20                       prompts in 512-row tiles between the other lanes' steps\n\
+         \x20                       (default: up to 16 lanes use it; more keep the single-shot\n\
+         \x20                       layout, which reads a prompt one row per step).\n\
          \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\
          \x20                       Glimmer and every program of Qwen3.8 Direct without the\n\
          \x20                       matrix-engine operations or without the kernel launches. The\n\
@@ -1271,8 +1276,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
-         \x20                       On a routed server it applies to the one-lane aliases at\n\
-         \x20                       4096 positions with a drafter and changes no other alias.\n\
+         \x20                       On a routed server it applies to the one-lane aliases\n\
+         \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1391,10 +1396,11 @@ fn print_usage() {
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
          \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.\n\
          \x20                       One lane holds up to 1048576 tokens of text or images. Two or\n\
-         \x20                       more lanes hold text, a multiple of 512 tokens each; above\n\
-         \x20                       8192 their full-attention layers read keys in 16384-key\n\
+         \x20                       more lanes hold text, a multiple of 512 tokens each. Up to\n\
+         \x20                       16 lanes, and any lane above 8192 tokens, read keys in 16384-key\n\
          \x20                       chunks, at most 64 chunks over all lanes (4 x 32768 or\n\
-         \x20                       2 x 131072). Images are encoded on\n\
+         \x20                       2 x 131072), and read prompts in 512-row tiles between the\n\
+         \x20                       other lanes' steps. Images are encoded on\n\
          \x20                       the card (up to 8192 patches each), or on the host with\n\
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
