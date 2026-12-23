@@ -147,6 +147,7 @@ pub(super) fn open(
 ) -> Result<DagSession> {
     let profile = Profile::from_dir(root)?;
     check_reader(reader, profile.mme)?;
+    crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
     profile.open(root, config, None, lease, verified)
 }
 
