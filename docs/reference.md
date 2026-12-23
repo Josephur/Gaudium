@@ -1337,7 +1337,8 @@ Generate options:
                         --q3-direct-worker is an internal socket entry point.
   --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or
                         observatory on every Direct backend that runs the stock
-                        compute firmware (--q3-direct, --mg-direct). With no taps,
+                        compute firmware (--q3-direct, --mg-direct, --g4-direct).
+                        With no taps,
                         just verify the profile. Without a profile, use stock NICs.
                         Qwen4 Direct has its own profile (--q4-direct-nic): it
                         carries another MME image.
@@ -1419,6 +1420,9 @@ Generate options:
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
                         sliding-window K/V, 0.63 GiB on 12B).
+                        With a staged --direct-nic profile it runs the NIC taps
+                        (the radar where a global layer has at most 1,024 key
+                        elements a position: 12B, not 31B).
                         Kernels come from --kernels.
                         With --serve, --g4-direct-model <id> selects a Gemma 4
                         alias it serves (repeatable). --g4-direct-worker is an

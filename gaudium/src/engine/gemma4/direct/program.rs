@@ -1,8 +1,8 @@
 //! The operations of Gemma 4 passes, as Direct programs.
 //!
 //! A decode step runs a group of whole layers per program: the sliding layers up to a global
-//! layer, and that layer. Each layer of a step has buffers of its own, so the only bytes a step
-//! program writes twice are the residual stream's. A step's programs exist once per width of a
+//! layer, and that layer. Each layer of a step has buffers of its own, so a step program writes
+//! no byte twice, and the step taps find every layer's rows after it. A step's programs exist once per width of a
 //! ladder of chunk counts ([`widths`]): the pass runs those of the narrowest width that holds its
 //! positions, and the softmax masks the keys past them. A prompt tile runs one program per unit
 //! ([`Unit`]: a sliding layer, or a global layer's front or tail) over buffers its layers share;
@@ -200,12 +200,12 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// The pass input for `n` rows: `x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
+    /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
     pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark("embed");
         let l = self.l;
         let ids = lead(a.flow.ids, u64::from(n) * 4)?;
-        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.flow.x[0], n)?);
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
         let op = self.k.embed(b, l.embed.span, ids, emb, self.hp(), l.embed.n, n)?;
         p.push(op, &[l.embed.span, ids], &[emb]);
         let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
@@ -238,7 +238,7 @@ impl Emit<'_> {
             self.project(p, b, a.h, wv, a.v, n)?;
         }
         let qb_bytes = u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * 2;
-        let qb = lead(if glob { l.glob.qb } else { a.ring.qb }, qb_bytes)?;
+        let qb = lead(if glob { a.gqb } else { a.ring.qb }, qb_bytes)?;
         let qrows = lead(a.q, u64::from(n) * u64::from(w.q.n) * 2)?;
         let krows = lead(a.k, u64::from(n) * u64::from(wk.n) * 2)?;
         let vrows = w.v.map(|wv| lead(a.v, u64::from(n) * u64::from(wv.n) * 2)).transpose()?;
@@ -312,7 +312,7 @@ impl Emit<'_> {
     // batches of its own; partials and statistics are indexed by the chunk, not by the program.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
-        self.score(p, layer, n, first, nch, 0)?;
+        self.score(p, layer, a.gqb, n, first, nch, 0)?;
         self.weigh(p, b, a, n, first, nch, 0)?;
         self.gather(p, layer, n, first, nch, 0)
     }
@@ -327,11 +327,11 @@ impl Emit<'_> {
         let slot = |c: u32| ((c - first) % 2) as usize;
         for c in first..first + count {
             if c == first {
-                self.score(p, layer, n, c, 1, slot(c))?;
+                self.score(p, layer, a.gqb, n, c, 1, slot(c))?;
             }
             self.weigh(p, b, a, n, c, 1, slot(c))?;
             if c + 1 < first + count {
-                self.score(p, layer, n, c + 1, 1, slot(c + 1))?;
+                self.score(p, layer, a.gqb, n, c + 1, 1, slot(c + 1))?;
             }
             self.gather(p, layer, n, c, 1, slot(c))?;
         }
@@ -349,7 +349,8 @@ impl Emit<'_> {
         ([r64 * dh64 * 2, c * dh64 * 2, r64 * c], [nkv, dh, r])
     }
 
-    fn score(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn score(&self, p: &mut Prog, layer: usize, qb: Span, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
         p.mark(format!("layer {layer} chunks {first}..{} scores", first + nch));
         let kv = self.l.kv[layer].ok_or("a global layer without a cache")?;
         let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
@@ -357,7 +358,7 @@ impl Emit<'_> {
         let at = u64::from(first * nkv);
         for i in 0..u64::from(nkv * nch) {
             let g = i % u64::from(nkv);
-            let (q, k, s) = (part(gl.qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
+            let (q, k, s) = (part(qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
             p.extend(f32_rows(r, dh, CHUNK, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
         }
         Ok(())
@@ -428,7 +429,7 @@ impl Emit<'_> {
     }
 
     /// The rest of `layer` after its attention core (`a.core`): output projection and its
-    /// residual, the MLP, its residual and the layer scalar into `x[0]`, and the next layer's
+    /// residual, the MLP, its residual and the layer scalar into `a.x[1]`, and the next layer's
     /// input norm into `next` (after the last layer the final norm).
     pub(crate) fn post(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, next: Span, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} post"));
@@ -441,7 +442,7 @@ impl Emit<'_> {
         }
         let shape = [self.hid(), n, self.hp()];
         self.project(p, b, a.core, w.o, a.o, n)?;
-        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.flow.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
+        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
         let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape)?;
         p.push(op, &[o, w.w_pa, x0, w.w_post], &[x1, h2]);
         self.project(p, b, a.h2, w.gate, a.gate, n)?;
@@ -453,9 +454,9 @@ impl Emit<'_> {
         p.push(op, &[g, u], &[m]);
         self.project(p, b, a.m, w.down, a.mo, n)?;
         let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
-        let (mo, y) = (self.hidden(a.mo, n)?, self.hidden(next, n)?);
-        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [x0, y], shape)?;
-        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[x0, y]);
+        let (mo, y, out) = (self.hidden(a.mo, n)?, self.hidden(next, n)?, self.hidden(a.x[1], n)?);
+        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape)?;
+        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[out, y]);
         Ok(())
     }
 

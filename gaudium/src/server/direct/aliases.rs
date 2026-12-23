@@ -47,9 +47,10 @@ pub(in crate::server) enum Route {
         profile: Option<PathBuf>,
         bytes: u64,
     },
-    /// One Gemma 4 lane, K=0.
+    /// One Gemma 4 lane, K=0, with the taps' staged NIC profile.
     Gemma4 {
         h6: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
     },
 }
@@ -189,16 +190,16 @@ impl Route {
                     Err("Direct Muse Glimmer requires Linux x86-64".into())
                 }
             }
-            Self::Gemma4 { h6, .. } => {
+            Self::Gemma4 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::gemma4::direct::worker::start_with_grant(
-                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = (h6, grant);
+                    let _ = (h6, profile, grant);
                     Err("Direct Gemma 4 requires Linux x86-64".into())
                 }
             }
@@ -736,17 +737,20 @@ fn routes_of(
             crate::engine::insight::direct::stock::preflight(p)?;
         }
     }
-    if let Some(DirectAliases { ids, h6, profile }) = g4 {
-        if !h6.is_file() || profile.is_some() {
-            return Err("--g4-direct-model needs an H6 file and takes no NIC profile yet".into());
+    if let Some(DirectAliases { ids, h6, profile: nic }) = g4 {
+        if !h6.is_file() {
+            return Err("--g4-direct-model needs an H6 file".into());
         }
         for id in ids {
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg)
+            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, nic.is_some())
                 .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), bytes });
+            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes });
+        }
+        if let Some(p) = nic.as_ref().filter(|_| preflight) {
+            crate::engine::insight::direct::stock::preflight(p)?;
         }
     }
     Ok(routes)

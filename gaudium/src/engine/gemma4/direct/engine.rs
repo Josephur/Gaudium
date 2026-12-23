@@ -3,7 +3,9 @@
 use super::plan::{check_context, dims};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report};
+use super::taps;
 use crate::engine::gemma4::G4Dims;
+use crate::engine::insight::direct::DirectPlan;
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -11,7 +13,6 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 type Reply<T> = std::result::Result<T, String>;
 
 /// A load this backend runs, decided before the card is asked for.
-#[derive(Clone)]
 pub(crate) struct Admitted {
     pub(crate) spec: ModelSpec,
     pub(crate) d: G4Dims,
@@ -19,6 +20,9 @@ pub(crate) struct Admitted {
     pub(crate) eos: Vec<i32>,
     /// What the load keeps of earlier prompts.
     pub(crate) kept: Kept,
+    /// The step taps the load runs, and the HBM of their readers.
+    pub(crate) taps: Option<DirectPlan>,
+    pub(crate) tap_bytes: u64,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -26,7 +30,8 @@ pub(crate) struct Admitted {
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 weights, K/V and readout, no
 // drafter, images, calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
-pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>) -> Reply<Admitted> {
+/// `profile`: whether the load is given a staged NIC profile.
+pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
@@ -50,24 +55,34 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>) -> Reply<Admitted> {
     if cfg.vision_max_patches > 0 {
         return Err("Gemma 4 Direct does not encode images yet".into());
     }
-    if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() || cfg.probes_file.is_some() {
-        return Err("Gemma 4 Direct has no calibration, weight patches, steering or probes yet".into());
+    if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() {
+        return Err("Gemma 4 Direct has no calibration, weight patches or steering yet".into());
     }
-    crate::nic::options::untapped_reason("Gemma 4 Direct", "radar, observatory and mind reader come in a later step of this backend")?;
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
     let (layout, _, base) = plan_for(&d, ctx, card)?;
-    let kept = plan_kept(cfg, &layout, base, card)?;
-    let (report, total) = report(&layout, &kept)?;
+    let taps = taps::plan(&d, ctx, cfg.probes_file.as_deref(), profile)?;
+    let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
+    if let Some(card) = card {
+        plan_fits(base + tap_bytes, card)?;
+    }
+    let kept = plan_kept(cfg, &layout, base + tap_bytes, card)?;
+    let (report, total) = report(&layout, &kept, tap_bytes)?;
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
         if !eos.contains(&id) {
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, report, total })
+}
+
+/// Refuses a layout that leaves the step taps no room.
+fn plan_fits(need: u64, card: u64) -> Reply<()> {
+    let short = |_| format!("Gemma 4 Direct with its step taps needs {need} bytes of HBM, {card} usable");
+    crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }
 
 /// The card-memory size of this host's card, when it reports one.
@@ -76,6 +91,6 @@ pub(super) fn card_bytes() -> Option<u64> {
 }
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
-pub fn serving_bytes(cfg: &EngineConfig) -> Reply<u64> {
-    Ok(admit(cfg, card_bytes())?.total)
+pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    Ok(admit(cfg, card_bytes(), profile)?.total)
 }

@@ -26,6 +26,7 @@ mod reuse;
 pub(crate) mod runtime;
 mod check;
 mod engine;
+mod taps;
 pub(crate) mod worker;
 
 pub use check::check;

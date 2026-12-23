@@ -215,7 +215,7 @@ fn rows_of_x(res: &mut Resident, n: usize) -> Reply<Vec<Vec<f32>>> {
 /// Runs the check and then a greedy generation of `max_new` tokens; prints one line per result.
 pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Reply<()> {
     let card = crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
-    let adm = admit(cfg, card)?;
+    let adm = admit(cfg, card, false)?;
     adm.report.log_plan();
     if prompt.is_empty() {
         return Err("the check needs a prompt".into());
@@ -230,7 +230,7 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     }
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, adm.kept.bytes(), &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
+    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, adm.kept.bytes() + adm.tap_bytes, None, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
     let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, [sliding, global], prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));

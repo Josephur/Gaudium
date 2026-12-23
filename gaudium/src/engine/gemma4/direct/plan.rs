@@ -33,6 +33,11 @@ pub(crate) fn pad_n(n: u64) -> u64 {
     n.next_multiple_of(512)
 }
 
+/// The hidden width a load carries, in elements.
+pub(crate) fn padded_hidden(d: &G4Dims) -> u64 {
+    pad_k(d.hid).max(pad_n(d.hid))
+}
+
 /// A device matrix `[n][k]` bf16 (the checkpoint's `[out][in]` order) at padded extents.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mat {
@@ -97,7 +102,7 @@ pub(crate) struct Ring {
 /// can be in flight at different layers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Flow {
-    /// Residual stream `[TILE][hp]`: the pass input and every layer's output (`x[0]`), and the
+    /// Residual stream `[TILE][hp]`: the pass input and a tile's layer outputs (`x[0]`), and the
     /// attention residual (`x[1]`). A step uses the leading rows.
     pub(crate) x: [Span; 2],
     /// Gathered embedding rows `[TILE][hp]`.
@@ -113,6 +118,11 @@ pub(crate) struct Flow {
 pub(crate) struct Acts {
     /// The pass these buffers belong to.
     pub(crate) flow: Flow,
+    /// The residual stream before and after the layer (`[rows][hp]`): one buffer in a tile, a
+    /// buffer per layer in a step, whose rows the step taps read until the next step.
+    pub(crate) x: [Span; 2],
+    /// Query block of a global layer, as [`Ring::qb`]: shared in a tile, the layer's own in a step.
+    pub(crate) gqb: Span,
     /// Norms of the layer's input (written by the layer before) and of the attention residual,
     /// the A operands of the projections
     /// (`[rows][hp]`, zero beyond `hid`).
@@ -138,8 +148,6 @@ pub(crate) struct Acts {
 /// attention and the combine run in programs of their own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Glob {
-    /// Query block bf16 `{dh, gq rows, nkv}`.
-    pub(crate) qb: Span,
     /// One chunk's scores f32 and weights bf16 `{CHUNK, gq rows, nkv}`, twice: while the kernels
     /// weigh one chunk the matrix engine scores the next.
     pub(crate) scores: [Span; 2],
@@ -254,7 +262,7 @@ fn u32w(x: u64, what: &str) -> Result<u32, String> {
 }
 
 /// The buffers one layer writes in a pass of `rows` rows (see [`Acts`]).
-fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, total: &mut u64) -> Result<Acts, String> {
+fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], gqb: Span, total: &mut u64) -> Result<Acts, String> {
     let r = u64::from(rows);
     let bf = 2u64;
     let (s_nkv, s_dh) = d.heads(false);
@@ -270,6 +278,8 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, total: &mut u6
     };
     Ok(Acts {
         flow,
+        x,
+        gqb,
         h: take(r * hp * bf)?,
         h2: take(r * hp * bf)?,
         q: take(r * pad_n(q_w) * bf)?,
@@ -309,7 +319,7 @@ impl Layout {
         let mut bytes = Bytes::default();
         let bf = 2u64;
         let hid = d.hid;
-        let hp = pad_k(hid).max(pad_n(hid));
+        let hp = padded_hidden(d);
         let mat = |a: &mut Bump, n: u64, k: u64, w: &mut u64| -> Result<Mat, String> {
             let (np, kp) = (pad_n(n), pad_k(k));
             let span = a.take(np * kp * bf)?;
@@ -420,20 +430,26 @@ impl Layout {
             })
         };
         let flows = [flow()?, flow()?];
-        let tile = [acts(&mut a, d, TILE, hp, flows[0], &mut ab)?, acts(&mut a, d, TILE, hp, flows[1], &mut ab)?];
-        let mut step = Vec::with_capacity(d.n_layers);
-        for _ in 0..d.n_layers {
-            step.push(acts(&mut a, d, STEP_ROWS, hp, flows[0], &mut ab)?);
+        let (g_nkv, g_dh) = d.heads(true);
+        let gqb = |rows: u64| g_dh * (d.nh / g_nkv) * rows * g_nkv * bf;
+        let q = vec(&mut a, gqb(t), &mut ab)?;
+        let mut tile = |f: Flow| acts(&mut a, d, TILE, hp, f, [f.x[0]; 2], q, &mut ab);
+        let tile = [tile(flows[0])?, tile(flows[1])?];
+        let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
+        let s = u64::from(STEP_ROWS);
+        for l in 0..d.n_layers {
+            let input = step.last().map_or(flows[0].x[0], |p| p.x[1]);
+            let out = vec(&mut a, s * hp * bf, &mut ab)?;
+            let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
+            step.push(acts(&mut a, d, STEP_ROWS, hp, flows[0], [input, out], q, &mut ab)?);
         }
         bytes.acts = ab;
 
         // Global attention: a tile's query rows against one chunk, every chunk's partials.
-        let (g_nkv, g_dh) = d.heads(true);
         let rows_g = (d.nh / g_nkv) * t;
         let mut sb = 0u64;
         let chunk_b = u64::from(CHUNK) * rows_g * g_nkv;
         let glob = Glob {
-            qb: vec(&mut a, g_dh * rows_g * g_nkv * bf, &mut sb)?,
             scores: [vec(&mut a, chunk_b * 4, &mut sb)?, vec(&mut a, chunk_b * 4, &mut sb)?],
             probs: [vec(&mut a, chunk_b * bf, &mut sb)?, vec(&mut a, chunk_b * bf, &mut sb)?],
             part: vec(&mut a, g_dh * rows_g * g_nkv * chunks * 4, &mut sb)?,
@@ -560,8 +576,11 @@ mod tests {
             let r = a.ring;
             v.extend([r.qb, r.scores, r.probs, r.part, r.stats]);
         }
+        v.extend(l.step.iter().map(|a| a.x[1]));
+        v.push(l.tile[0].gqb);
+        v.extend(l.step.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).map(|(_, a)| a.gqb));
         let g = l.glob;
-        v.extend([g.qb, g.scores[0], g.scores[1], g.probs[0], g.probs[1], g.part, g.stats]);
+        v.extend([g.scores[0], g.scores[1], g.probs[0], g.probs[1], g.part, g.stats]);
         v.extend([l.sel, l.fin, l.logits, l.capped]);
         v
     }

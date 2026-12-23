@@ -13,8 +13,10 @@ use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
+use crate::nic::insight::InsightTap;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
@@ -32,10 +34,11 @@ const STAGE: usize = 64 << 20;
 const READ_AHEAD: usize = 3;
 
 /// The memory report of a layout: the categories the ledger and the dashboard show, then the
-/// session's own reserve. `kept`: what the load keeps of earlier prompts beside the layout.
+/// session's own reserve. Beside the layout: `kept`, what the load keeps of earlier prompts, and
+/// `taps` bytes of the step taps' readers.
 // TODO(rusty-bends-overhaul): the report's total is the page-rounded layout, the kept prompts and
 // the session reserve, the bytes the load allocates.
-pub(crate) fn report(l: &Layout, kept: &Kept) -> std::result::Result<(MemReport, u64), String> {
+pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<(MemReport, u64), String> {
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
@@ -49,17 +52,20 @@ pub(crate) fn report(l: &Layout, kept: &Kept) -> std::result::Result<(MemReport,
     if kept.park.is_some() {
         r.add(CatKv, "kv-park", "prompts parked beside the held one (--prefix-park-gb)", kept.park_bytes());
     }
+    if taps > 0 {
+        r.add(CatScratch, "nic-taps", "radar and probe readers", taps);
+    }
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes())
+    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps)
 }
 
 /// The memory plan of a load of `ctx` positions that keeps no earlier prompt, refused with its numbers when it does not fit
 /// `card` bytes.
 pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
     let l = Layout::plan(d, ctx)?;
-    let (r, total) = report(&l, &Kept::default())?;
+    let (r, total) = report(&l, &Kept::default(), 0)?;
     if let Some(card) = card {
         plan::check_fit(&l, card)?;
     }
@@ -365,8 +371,15 @@ pub(crate) struct Resident {
     hbm: ResidentBuffer,
     pub(crate) layout: Layout,
     progs: Option<Programs>,
+    taps: Option<Taps>,
     /// Command pages after preparation, and those left free.
     pub(crate) pages: (usize, usize),
+}
+
+/// How a load runs its step taps: the staged NIC profile it opens through, and the plan to bind.
+pub(crate) struct Tapping<'a> {
+    pub(super) profile: &'a Path,
+    pub(super) plan: Option<DirectPlan>,
 }
 
 /// Timing of one prompt.
@@ -381,7 +394,7 @@ impl Resident {
     /// load; the caller already holds the card's grant. `beside`: HBM the caller takes from the
     /// session behind the layout.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, beside: u64, live: &LiveReporter, lease: &Lease) -> Result<Self> {
+    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, beside: u64, tapping: Option<Tapping<'_>>, live: &LiveReporter, lease: &Lease) -> Result<Self> {
         let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
@@ -390,8 +403,12 @@ impl Resident {
         let arena = planned.total().next_multiple_of(4096);
         let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
         live.set_phase("loading", "opening Gemma 4 Direct");
-        let mut session = DagSession::open_stock_sram(config)?;
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize))> {
+        let arcs = VerifiedArcs::default();
+        let mut session = match &tapping {
+            Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
+            None => DagSession::open_stock_sram(config)?,
+        };
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize), Option<Taps>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -420,6 +437,14 @@ impl Resident {
                 pages.1,
                 fp.kernel_windows
             );
+            let taps = match tapping.and_then(|t| t.plan) {
+                Some(plan) => {
+                    lease.before_program()?;
+                    let name = model_dir.file_name().map_or_else(|| "Gemma 4".into(), |n| n.to_string_lossy());
+                    Some(super::taps::bind(plan, &layout, hbm, &name, &mut session, &arcs)?)
+                }
+                None => None,
+            };
             let pk = Gemma4Packer::new(&store, spec, d);
             let t0 = Instant::now();
             load_weights(&mut session, hbm, &layout, &pk, live, lease)?;
@@ -436,10 +461,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
-            Ok((hbm, layout, progs, pages))
+            Ok((hbm, layout, progs, pages, taps))
         })();
         match opened {
-            Ok((hbm, layout, progs, pages)) => Ok(Self { session, hbm, layout, progs: Some(progs), pages }),
+            Ok((hbm, layout, progs, pages, taps)) => Ok(Self { session, hbm, layout, progs: Some(progs), taps, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -534,14 +559,46 @@ impl Resident {
         if pos >= self.layout.ctx {
             return Err(format!("decode position {pos} beyond the {}-position load", self.layout.ctx).into());
         }
+        if let Some(taps) = &self.taps {
+            taps.rewrite();
+        }
         self.put_words(self.layout.tile[0].flow.cursor, &[pos])?;
         lease.before_program()?;
-        let Self { session, progs, .. } = &mut *self;
+        let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let i = width_for(&pr.widths, pos).ok_or("a step past the widest programs")?;
         let seq: Vec<&PreparedDag> = pr.step[i].iter().collect();
-        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
+        let Some(taps) = taps else {
+            crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
+            return Ok(());
+        };
+        // The readouts of the step before are published meanwhile, from copies of its rows.
+        taps.beside(|| crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step"))??;
+        let step = Step { lane: 0, pos: pos as usize, width: STEP_ROWS, committed: STEP_ROWS as usize, odd: false };
+        Ok(taps.step(session, step)?)
+    }
+
+    /// A request starts on a prompt of `prompt` rows; `tap` receives its readouts, if it asked.
+    pub(crate) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
+        if let Some(taps) = &mut self.taps {
+            // The key summaries are made anew: kept rows may have come back from a parking slot.
+            taps.begin(0, tap, 0)?;
+            taps.run(prompt);
+        }
         Ok(())
+    }
+
+    /// The prompt is in the caches, `reused` rows of it from an earlier one, and its first reply
+    /// token is chosen.
+    pub(crate) fn tap_prefilled(&mut self, prompt: usize, reused: u64) {
+        if let Some(taps) = &mut self.taps {
+            taps.prefilled(prompt, reused);
+        }
+    }
+
+    /// The request ended, however it ended: its last readouts are published.
+    pub(crate) fn tap_end(&mut self) -> Result<()> {
+        Ok(self.taps.as_mut().map_or(Ok(()), Taps::end)?)
     }
 
     /// Programs for a check, built on this load's buffers with one more staging of the kernels.
@@ -598,13 +655,15 @@ impl Resident {
 
     /// Releases every program and drains and closes the session.
     pub(crate) fn close(mut self) -> Result<()> {
+        // The readers settle before a program or the session is released.
+        let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
         if let Some(p) = self.progs.take() {
             for d in p.all() {
                 let _ = self.session.release(d);
             }
         }
         self.session.close()?;
-        Ok(())
+        Ok(taps?)
     }
 }
 

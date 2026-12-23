@@ -6,7 +6,7 @@
 //! sent back to be picked there ([`HostRows`]).
 use super::engine::{admit, card_bytes, Admitted};
 use super::reuse::snapshots;
-use super::runtime::{report, Resident};
+use super::runtime::{report, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
     self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
@@ -14,6 +14,7 @@ use crate::engine::direct_batch_worker::{
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_prefix::Snapshots;
 use crate::engine::qwen3::prefix_cache::{Plan, PrefixStats};
+use crate::engine::insight::direct::link::Ask;
 use crate::engine::{EngineConfig, GenEngine, GenReport};
 use std::path::Path;
 use std::time::Instant;
@@ -30,19 +31,21 @@ const PROFILE: WorkerProfile = WorkerProfile {
 
 const METHOD: &str = "k0";
 
-/// Starts a Gemma 4 Direct worker for `cfg`; `grant` is the routed server's card queue.
-pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
-    let Admitted { spec, report, total, kept, .. } = admit(cfg, card_bytes())?;
+/// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
+/// `grant` is the routed server's card queue.
+pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    let Admitted { spec, report, total, kept, taps, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
     cfg.prefix_slots = kept.slots;
     cfg.park_told = Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows())));
-    direct_batch_worker::start_with_grant(PROFILE, &cfg, h6, None, grant, |_, _| Ok((spec, report, total)))
+    direct_batch_worker::start_tapped(PROFILE, &cfg, h6, nic, ask, grant, |_, _| Ok((spec, report, total)))
 }
 
 /// Opens a Gemma 4 load on Direct-SCAL with the H6 tables at `h6`.
-pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    start_with_grant(cfg, h6, None)
+pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    start_with_grant(cfg, h6, nic, None)
 }
 
 /// The child side of [`start_with_grant`] (`gaudium --g4-direct-worker`).
@@ -71,7 +74,8 @@ struct Reuse {
 
 impl Server {
     /// Ends the request: its report, with what it took over from an earlier prompt.
-    fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> GenReport {
+    fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
+        self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
         self.owner.retire(0);
         let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
         let mut r = lane.finish(METHOD, eos, cancelled);
@@ -81,7 +85,7 @@ impl Server {
         if r.ttft_ms > 0.0 {
             r.prefill_tok_s = (r.prompt_tokens as f64 - resume as f64) / (r.ttft_ms / 1000.0);
         }
-        r
+        Ok(r)
     }
 
     /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
@@ -106,15 +110,19 @@ impl Server {
 
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let adm = admit(cfg, card_bytes())?;
+        let profile = direct_owner::staged_profile();
+        let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
         let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, adm.kept.bytes(), &owner.live, &owner.lease);
+        let plan = adm.taps.take();
+        let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
+        let beside = adm.kept.bytes() + adm.tap_bytes;
+        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, tapping, &owner.live, &owner.lease);
         let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
             format!("Gemma 4 Direct load: {e}")
         })?;
         // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout, &adm.kept) {
+        match report(&resident.layout, &adm.kept, adm.tap_bytes) {
             Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
                 r.log_plan();
                 r.publish_live(&owner.live);
@@ -147,8 +155,12 @@ impl BatchLaneServer for Server {
     }
 
     fn clear_all(&mut self) {
-        if self.lane.take().is_some_and(|l| l.pos < l.prompt.len()) {
-            self.kept.failed();
+        if let Some(lane) = self.lane.take() {
+            if lane.pos < lane.prompt.len() {
+                self.kept.failed();
+            }
+            // The request is gone: a reader that fails here fails the next one's start.
+            let _ = self.resident.tap_end();
         }
         self.owner.clear();
     }
@@ -164,7 +176,7 @@ impl BatchLaneServer for Server {
                     let kept = self.kept.stopped(&mut self.resident.session, ids, &[], lane.pos as u64, &|| lease.verify());
                     kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
                 }
-                let report = self.finish(lane, false, true);
+                let report = self.finish(lane, false, true)?;
                 dones.push((0, report));
             }
         }
@@ -184,6 +196,7 @@ impl BatchLaneServer for Server {
                 format!("start from a kept prompt: {e}")
             })?;
             self.owner.live.set_cached(plan.resume);
+            self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             let at = plan.resume as usize;
             let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, plan });
             (lane.pos, lane.started) = (at, started);
@@ -228,7 +241,7 @@ impl BatchLaneServer for Server {
         owner.advanced(0, at + 1, now.duration_since(lane.started));
         if rejected {
             let lane = self.lane.take().ok_or("inactive host lane")?;
-            dones.push((0, self.finish(lane, false, true)));
+            dones.push((0, self.finish(lane, false, true)?));
             self.owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         }
@@ -240,13 +253,16 @@ impl BatchLaneServer for Server {
         if forced.is_some() || !greedy {
             r.set_token(tok as u32).map_err(|e| format!("write token: {e}"))?;
         }
-        lane.first_tok_at.get_or_insert(now);
+        if lane.first_tok_at.is_none() {
+            lane.first_tok_at = Some(now);
+            r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
+        }
         lane.generated.push(tok);
         let eos = lane.params.stop_on_eos && (self.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
         let full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= self.ctx;
         if eos || full {
             let lane = self.lane.take().ok_or("inactive lane")?;
-            dones.push((0, self.finish(lane, eos, false)));
+            dones.push((0, self.finish(lane, eos, false)?));
         }
         self.owner.completed();
         Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })

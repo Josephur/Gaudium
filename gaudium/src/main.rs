@@ -1342,7 +1342,8 @@ fn print_usage() {
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
          \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory on every Direct backend that runs the stock\n\
-         \x20                       compute firmware (--q3-direct, --mg-direct). With no taps,\n\
+         \x20                       compute firmware (--q3-direct, --mg-direct, --g4-direct).\n\
+         \x20                       With no taps,\n\
          \x20                       just verify the profile. Without a profile, use stock NICs.\n\
          \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
          \x20                       carries another MME image.\n\
@@ -1424,6 +1425,9 @@ fn print_usage() {
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
          \x20                       at most 16, as many as fit behind the context; each holds the\n\
          \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
+         \x20                       With a staged --direct-nic profile it runs the NIC taps\n\
+         \x20                       (the radar where a global layer has at most 1,024 key\n\
+         \x20                       elements a position: 12B, not 31B).\n\
          \x20                       Kernels come from --kernels.\n\
          \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
          \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
@@ -3174,11 +3178,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
@@ -3785,7 +3790,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = g4_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::gemma4::direct::load(&cfg, h6)? }
+        { gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
     } else if let Some(h6) = mg_h6.as_deref() {
@@ -6082,11 +6087,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
-    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    let (q3_nic, [mg_nic, g4_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
     ])?;
     match (card_telemetry, card_telemetry_device) {
         (Some(v), dev) => gaudium::server::telemetry::configure(
@@ -6137,7 +6143,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 profile: direct_nic.map(PathBuf::from),
             }),
             mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
-            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: None }),
+            g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: g4_nic }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
