@@ -451,9 +451,9 @@ fn print_usage() {
          \x20                       value is for every model without its own. The value is a\n\
          \x20                       ceiling: parking is planned after the context and everything\n\
          \x20                       else and takes what is left (the start log says how many slots\n\
-         \x20                       a load got); the graph engine parks nothing when nothing is\n\
-         \x20                       left, a Direct engine refuses the load with the numbers when not\n\
-         \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
+         \x20                       a load got). When not even one slot fits, nothing is parked and\n\
+         \x20                       the log says why with the numbers: a context is never refused\n\
+         \x20                       for parking. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
          \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
@@ -583,10 +583,9 @@ fn print_usage() {
          \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
          \x20                       recurrent state with its replay copies and the drafter's\n\
          \x20                       context; the attention rows stay in place). On Qwen4 and\n\
-         \x20                       Qwen3.8 Direct the context comes first: without this flag the\n\
-         \x20                       default count shrinks to what fits beside the context, down\n\
-         \x20                       to 0 (logged); an explicit N that does not fit is refused\n\
-         \x20                       with the numbers and the count that fits\n\
+         \x20                       Qwen3.8 Direct the context comes first: the count, given or\n\
+         \x20                       default, shrinks to what fits beside the context, down to 0\n\
+         \x20                       (logged with the numbers)\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -1227,7 +1226,7 @@ fn print_usage() {
          \x20                       output norm and gate, SwiGLU and residual norms run as two\n\
          \x20                       256-row halves so TPC and MME work overlap (token-identical).\n\
          \x20 GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8\n\
-         \x20                       prompt as 256-row pairs (256-row tiles with images). Default on:\n\
+         \x20                       prompt as 256-row pairs (256-row tiles where images are). Default:\n\
          \x20                       aligned 512-row tiles from row 0, whose paged attention runs only\n\
          \x20                       the KV pages they reach. Rounding differs between the two, so\n\
          \x20                       long FP8 replies can be worded differently (not token-identical).\n\
