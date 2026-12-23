@@ -17,8 +17,8 @@ use crate::{
         direct_prefix,
         lane_reuse::{Kept, LaneReuse},
         lane_slices::{Slice, SliceDriver, SlicedLanes, Turn},
-        qwen3::prefix_cache::{ImageId, PrefixStats},
-        GenParams,
+        qwen3::{prefix_cache::{ImageId, PrefixStats}, KV_CHUNK},
+        EngineConfig, GenParams,
     },
 };
 use g2cf_exec::{
@@ -43,6 +43,62 @@ pub(super) fn pool_note(session: &DagSession) -> String {
         session.total_command_pages(),
         fp.kernel_windows,
     )
+}
+
+/// `cfg` for several lanes. Beside the context asked for come one kept prompt position a lane, if any
+/// are `asked` for, then the widest prompt tiles (`may`: this model has them), then the other kept
+/// positions: without one a follow-up reads its whole chat again. A context the card has no room for
+/// is refused with the largest one that fits. `card`: the HBM a load may plan.
+// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs and
+// kept positions does not fit, and the one named instead fits.
+pub(super) fn lanes_config(
+    cfg: &EngineConfig,
+    card: u64,
+    asked: u64,
+    may: bool,
+    plan: impl Fn(&EngineConfig) -> std::result::Result<u64, String>,
+) -> std::result::Result<EngineConfig, String> {
+    let with = |max_ctx: u64, tall: bool, prefix_slots: u64| EngineConfig {
+        max_ctx,
+        direct_tall: Some(tall),
+        prefix_slots,
+        park: None,
+        prompt_store: None,
+        probes_file: None,
+        ..cfg.clone()
+    };
+    let fits = |max_ctx, tall, kept| plan(&with(max_ctx, tall, kept)).is_ok_and(|n| n <= card);
+    let some = [true, false].into_iter().flat_map(|tall| (1..=asked).rev().map(move |kept| (tall, kept)));
+    for (n, (tall, kept)) in some.chain([(true, 0), (false, 0)]).filter(|c| may || !c.0).enumerate() {
+        // (planning takes a while: where the least does not fit, nothing between does)
+        if n == 1 && !fits(cfg.max_ctx, false, 0) {
+            break;
+        }
+        if fits(cfg.max_ctx, tall, kept) {
+            if kept < asked {
+                direct_prefix::note(format!(
+                    "[gaudium] Direct lanes prefix cache: {kept} of {asked} kept prompt positions a lane fit beside {} lanes of {} positions{}",
+                    cfg.lanes, cfg.max_ctx, if kept == 0 { ", so every request reads its whole prompt" } else { "" },
+                ));
+            }
+            return Ok(with(cfg.max_ctx, tall, kept));
+        }
+    }
+    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+    let why = match plan(&with(cfg.max_ctx, false, 0)) {
+        Ok(n) => format!("they need {:.2} GiB of HBM and a load may take {:.2}", gib(n), gib(card)),
+        Err(e) => e,
+    };
+    let (mut low, mut high) = (0, cfg.max_ctx / KV_CHUNK);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid * KV_CHUNK, false, 0) { low = mid } else { high = mid }
+    }
+    let least = if low == 0 { "no context fits that many lanes".into() } else {
+        let ctx = low * KV_CHUNK;
+        format!("the largest context that fits is {ctx} positions a lane ({} in total)", ctx * cfg.lanes)
+    };
+    Err(format!("{} lanes of {} positions do not fit: {why}; {least}", cfg.lanes, cfg.max_ctx))
 }
 
 /// Largest single staging copy, and copies per program (as prefix parking runs them).
@@ -439,8 +495,9 @@ pub(super) trait LaneEngine {
         Ok(())
     }
     /// Reads the next tile of a prompt from row `base` on; `prompt` ends with its last tiled row.
-    /// Returns the rows read by now.
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize>;
+    /// Returns the rows read by now. `keep`: the next row whose state is to be kept, which a tile
+    /// that ends past it loses.
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, keep: Option<usize>) -> Result<usize>;
     /// The tiles have read lane `lane`'s rows `0..rows`.
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()>;
     /// Lane `lane`'s prompt is given up, and nothing of it kept.
@@ -540,10 +597,11 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
         }
         let base = pre.done;
         let stride = self.pace.stride(base, !self.table.batch().is_empty());
+        let keep = self.reuse.as_ref().and_then(|r| r.next(lane, base));
         let began = Instant::now();
         pre.done = self
             .engine
-            .prompt_tile(lane, &pre.lane.prompt[..pre.rows], base, stride)
+            .prompt_tile(lane, &pre.lane.prompt[..pre.rows], base, stride, keep)
             .map_err(|e| format!("lane {lane} prompt tile at {base}: {e}"))?;
         if pre.done <= base || pre.done > pre.rows {
             return Err(format!("lane {lane} read a tile from row {base} to {} of {}", pre.done, pre.rows));
@@ -1143,7 +1201,7 @@ mod tests {
         fn tiled_rows(&self, len: usize) -> usize {
             len - usize::from(!self.whole)
         }
-        fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize> {
+        fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, keep: Option<usize>) -> Result<usize> {
             let rows = &prompt[base..];
             self.strides.push((base, stride));
             let moves = self.staged.stage(lane, base)?;
@@ -1160,6 +1218,7 @@ mod tests {
             let tile = TILE;
             assert!(base + tile <= self.max_ctx, "a tile past the context");
             let n = rows.len().min(tile);
+            assert!(keep.is_none_or(|at| at >= base + n), "a tile past a row to keep");
             if self.kept > 0 {
                 // (the model moves no state for a lane that takes the staging back)
                 if base == 0 || moves.load.is_some() {
@@ -1192,7 +1251,7 @@ mod tests {
             self.staged.dropped(lane);
         }
         fn kept(&self) -> Option<Kept> {
-            Some(Kept { tile: (TILE * self.apart) as u64, slots: self.kept, state: 1 })
+            Some(Kept { tile: (TILE * self.apart) as u64, wide: 1, slots: self.kept, state: 1 })
         }
         fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
             let moves = self.staged.stage(lane, rows)?;

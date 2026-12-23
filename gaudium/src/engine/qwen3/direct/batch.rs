@@ -1284,7 +1284,7 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     /// Reads the tile one lane would read next.
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize> {
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, _keep: Option<usize>) -> Result<usize> {
         self.runner.lease.before_program()?;
         let at = self.reading[lane];
         let fresh = self.lanes.stage.stage(self.runner.s, lane, base, usize::from(at.odd))?;

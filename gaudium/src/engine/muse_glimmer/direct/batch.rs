@@ -1937,7 +1937,7 @@ impl LaneEngine for BatchEngine {
     fn tiled_rows(&self, len: usize) -> usize {
         tiled_rows(len)
     }
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _stride: Stride) -> Result<usize> {
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _stride: Stride, _keep: Option<usize>) -> Result<usize> {
         BatchEngine::prompt_tile(self, lane, &prompt[base..], base)
     }
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {

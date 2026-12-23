@@ -12,7 +12,7 @@
 use crate::core::lanes::{best_offer, Offer};
 use crate::verified::{ln_fork_takes, LaneState};
 use crate::engine::{
-    direct_prefix::block_captures,
+    direct_prefix::{block_captures, next_capture},
     qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats},
 };
 
@@ -21,6 +21,9 @@ use crate::engine::{
 pub(super) struct Kept {
     /// Rows between two positions a prompt can go on from.
     pub tile: u64,
+    /// Of those, how many the widest prompt tile covers: positions well behind a prompt's end fall on
+    /// whole ones.
+    pub wide: u64,
     /// Positions each lane keeps, with the state behind them.
     pub slots: u64,
     /// Bytes of that state (0: the rows are all there is, and a position is only a number).
@@ -30,7 +33,7 @@ pub(super) struct Kept {
 impl Kept {
     /// `asked` positions a lane; without a state one stands for the end of every tile.
     pub(super) fn of(tile: u64, asked: u64, state: u64) -> Self {
-        Self { tile, slots: if state == 0 { asked.min(1) } else { asked }, state }
+        Self { tile, wide: 1, slots: if state == 0 { asked.min(1) } else { asked }, state }
     }
 }
 
@@ -70,7 +73,7 @@ impl LaneReuse {
     pub(super) fn new(lanes: usize, kept: Kept) -> Option<Self> {
         (kept.slots > 0).then(|| Self {
             kept,
-            tables: (0..lanes).map(|_| PrefixCache::new(kept.tile, kept.slots, kept.state, true, 0)).collect(),
+            tables: (0..lanes).map(|_| PrefixCache::new(kept.tile, kept.slots, kept.state, true, 0).wide_blocks(kept.wide)).collect(),
             runs: (0..lanes).map(|_| None).collect(),
             last: 0,
         })
@@ -140,6 +143,12 @@ impl LaneReuse {
         self.runs[lane] = Some(Run { prompt: prompt.to_vec(), marks: marks.to_vec(), plan, captured: Vec::new() });
         self.last = lane;
         Ok(start)
+    }
+
+    /// The next row behind `pos` whose state lane `lane` is to keep: a tile that ends past it loses it.
+    pub(super) fn next(&self, lane: usize, pos: usize) -> Option<usize> {
+        let run = self.runs[lane].as_ref()?;
+        next_capture(&run.plan, self.kept.tile, pos as u64).map(|at| at as usize)
     }
 
     /// A tile of lane `lane` read the rows `from..to`. The slot the state behind them goes to now,
