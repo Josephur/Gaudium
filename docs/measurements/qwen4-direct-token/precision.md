@@ -136,6 +136,60 @@ chat framing, clip nothing either (1,760 pairs of site and text). A new
 table would not bring the 3.0 points back. The rounding error of the
 activations was not measured on its own.
 
+## FP8 prompts in 512-row steps
+
+FP8 loads used to read long prompts in 64-row steps. They now have the same
+512, 256 and 128-row prompt steps as BF16. One load each on HL-225: one lane of
+262,144 positions, DFlash2, greedy, FP32 recurrent state,
+`GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`, 2026-12-23, no prompt row from the prefix
+cache. The host was busy, with a load of 37 to 53. The 256-row numbers come
+from the same build with the wider step left out.
+
+| Prompt tokens | FP8, 64 rows | FP8, 256 rows | FP8, 512 rows | Experts only, 512 rows | BF16, 512 rows |
+|---:|---:|---:|---:|---:|---:|
+| 8,050 | 1,381 | 2,403 / 2,408 / 2,408 | 2,567 / 2,572 / 2,571 | 2,443 / 2,448 / 2,450 | 2,483 |
+| 29,538 | 1,382 | 2,419 / 2,421 / 2,422 | 2,641 / 2,644 / 2,644 | 2,511 / 2,512 / 2,513 | 2,565 |
+
+All values are prompt tokens per second. A reply of 100 tokens decoded at 199
+to 203 tok/s in FP8 and at 186 to 188 with FP8 experts only.
+
+The device programs of one FP8 step of 512 rows took 189 ms. The matrix engines
+worked for 136 ms of it, the TPC cores for 180 ms, both together for 130 ms and
+neither for 2.9 ms. From position 65,536 on, a step takes 211 ms, rising to
+229 ms at 133,000. HBM traffic was not measured.
+
+| GiB | FP8 | FP8 experts only |
+|---|---:|---:|
+| Weights | 36.77 | 38.07 |
+| KV | 5.78 | 5.78 |
+| State, 7.14 of it kept prompts | 8.01 | 8.01 |
+| Scratch | 5.38 | 5.31 |
+| Other | 0.19 | 0.19 |
+| Total | 56.13 | 57.37 |
+
+95.25 GiB were free before each load. The host process peaked at 33.8 GB while
+loading and held 2.4 GB afterwards.
+
+**The step width does not change the result.** In one FP8 load, two turns of a
+chat with an image, three more prompts with an image, three text prompts and
+the two prompts above were read with steps of up to 512 and of up to 64 rows.
+The chat was also read in 8-row steps. Replies and log-probabilities were
+identical each time. So were resumed and cold turns, and drafted and undrafted
+replies, in both FP8 forms.
+
+Three keys were planted in a log at depths of 1, 50 and 99 %:
+
+| Prompt tokens | FP8 keys found | FP8 tok/s | Experts-only keys found |
+|---:|---:|---:|---:|
+| 8,049 | 3 of 3 | 2,515 | 3 of 3 |
+| 32,878 | 3 of 3 | 2,625 | not measured |
+| 135,307 | 3 of 3 | 2,471 | not measured |
+| 256,540 | 3 of 3 | 2,273 | not measured |
+
+With a fourth line about a "secret code" in the text, full FP8 names that code
+and leaves out one of the three planted ones. It does the same with 64-row
+steps.
+
 ## Which answers changed
 
 The [task screen](../../../tools/quality/sixlet/README.md) uses two

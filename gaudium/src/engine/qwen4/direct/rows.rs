@@ -432,25 +432,40 @@ fn validate_swiglu_fp8(
     scalars: &[u32],
     space: &IndexSpace,
 ) -> Result<(), PacketError> {
-    let ([gu, s12, xs, count, words, act, scale], [word0]) = (args, scalars) else {
+    let ([gu, ..], [word0]) = (args, scalars) else {
         return Err(PacketError::Job);
     };
     let rows = Rows::new(gu.size[1]).map_err(|_| PacketError::Job)?;
-    let (t, slots) = (rows.get(), rows.slots());
-    if *space != rows.slot_space()
-        || *word0 >= 32
-        || words.size[0] != word0 + rows.slice().words
-        || rows.slice().words < slots
-    {
+    if *space != rows.slot_space() || *word0 >= 32 {
         return Err(PacketError::Job);
     }
-    dense(gu, &[2 * EF, t, slots], 2)?;
+    swiglu_fp8_views(args, rows.get(), rows.slots(), rows.slice().words, *word0)
+}
+
+/// The operands of the FP8 SwiGLU over `slots` slots of `height` rows, whose experts are `words`
+/// published words from coordinate `word0` on.
+// TODO(rusty-bends-overhaul): every slot has a complete gate, up and activation plane of the same
+// height, one input and one output scale a row, one count and one expert word.
+pub(super) fn swiglu_fp8_views(
+    args: &[Tensor],
+    height: u32,
+    slots: u32,
+    words: u32,
+    word0: u32,
+) -> Result<(), PacketError> {
+    let [gu, s12, xs, count, ids, act, scale] = args else {
+        return Err(PacketError::Job);
+    };
+    if words < slots {
+        return Err(PacketError::Job);
+    }
+    dense(gu, &[2 * EF, height, slots], 2)?;
     dense(s12, &[2 * EF, BANK], 4)?;
-    dense(xs, &[1, t, slots], 4)?;
+    dense(xs, &[1, height, slots], 4)?;
     dense(count, &[slots], 4)?;
-    dense(words, &[word0 + rows.slice().words], 4)?;
-    dense(act, &[EF, t, slots], 1)?;
-    dense(scale, &[1, t, slots], 4)
+    dense(ids, &[word0 + words], 4)?;
+    dense(act, &[EF, height, slots], 1)?;
+    dense(scale, &[1, height, slots], 4)
 }
 
 fn validate_comb_fp8(

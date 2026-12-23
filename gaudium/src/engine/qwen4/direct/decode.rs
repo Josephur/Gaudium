@@ -199,12 +199,10 @@ fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
 fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
-            "FP8 weights: perplexity is 2.9 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
-             BF16 is the default",
+            "FP8 weights: perplexity is 2.9 % above BF16's. BF16 is the default",
         ),
         (false, true) => Some(
-            "FP8 experts: perplexity is 0.7 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
-             BF16 is the default",
+            "FP8 experts: perplexity is 0.7 % above BF16's. BF16 is the default",
         ),
         (false, false) => None,
     }

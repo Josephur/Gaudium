@@ -402,6 +402,45 @@ const fn expert_layers(prompt_only: bool) -> usize {
 // and keeps logical nodes <= 4096.
 pub(in crate::engine::qwen4::direct) const DRAINED_SECTIONS: usize = 10;
 
+/// A per-channel-scaled FP8 product of a step: its output, the scratch tensor its raw sums go to
+/// ([`RowsPlan::fp8_raw`]), the bytes of each, and whether it is a sequence product.
+type RawProduct<'a> = (&'a str, String, u64, bool);
+
+fn raw_products<'a>(g: &GraphBuilder, nodes: &[NodeIoView<'a>]) -> Result<Vec<RawProduct<'a>>> {
+    let mut raws = vec![];
+    for (i, node) in nodes.iter().enumerate() {
+        if !super::is_product(node.guid) {
+            continue;
+        }
+        let shape = geometry(g, i, node)?;
+        if shape.operands == "fp8_scaled" {
+            let output = node.outputs[0].name;
+            raws.push((output, RowsPlan::fp8_raw(output), 2 * shape.m * shape.n, sequence(node)));
+        }
+    }
+    Ok(raws)
+}
+
+/// Gives the raw sums of each scaled product a block of their own that lives as long as the
+/// product's output, so drained sections reuse it. Returns the bytes of the sequence products.
+// TODO(rusty-bends-overhaul): the raw sums and the scaled output of a product are live together
+// and therefore disjoint, and both have the same extent.
+fn stage_raw<'a>(blocks: &mut Vec<super::Block<'a>>, raws: &'a [RawProduct<'_>]) -> Result<u64> {
+    let mut sequence_bytes = 0;
+    for (output, raw, bytes, sequence) in raws {
+        let (first, last) = blocks
+            .iter()
+            .find(|b| b.members.iter().any(|(name, _, len)| name == output && len == bytes))
+            .map(|b| (b.first, b.last))
+            .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?;
+        blocks.push(super::Block { first, last, bytes: *bytes, members: vec![(raw, 0, *bytes)], offset: 0 });
+        if *sequence {
+            sequence_bytes += bytes.next_multiple_of(CACHE_LINE);
+        }
+    }
+    Ok(sequence_bytes)
+}
+
 // TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
 // section accessing any of its views. Every use outside a named layer, and
 // everything supplied or consumed by the host, stays live for the full step.
@@ -550,7 +589,7 @@ impl RowsPlan {
         }
         if !super::super::wide_prompt::reads_wide(spec) {
             return Err(
-                "wide Direct prompt panel requires BF16 routed Qwen4-35B-A3B".into(),
+                "wide Direct prompt panel requires routed Qwen4-35B-A3B experts".into(),
             );
         }
         // Inherit the exact T=1..64 persistent Layout (RING=64 unchanged).
@@ -602,6 +641,8 @@ impl RowsPlan {
         }
         grouped_workspace(&mut kept, rows, expert_layers(true), spec.fp8_moe_experts)?;
         prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+        let raws = raw_products(&g, &nodes)?;
+        sequence_bytes += stage_raw(&mut kept, &raws)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
             if b.members.iter().any(|(name, _, _)| graphs::Q4_DRAFT_TAPS.contains(name)) {

@@ -1427,8 +1427,7 @@ Generate options:
   --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane
                         also converts to fp8 or hybrid-moe-fp8). Repeatable.
                         BF16 is the default. FP8's perplexity is 2.9 % above
-                        BF16's (experts only: 0.7 %). FP8 reads prompts slower:
-                        it has no wide prompt tiles yet.
+                        BF16's (experts only: 0.7 %).
                         Use reports and token. Supply a staged --q4-direct-nic
                         profile for NIC taps. On one lane, --draft-model id=dir
                         selects adaptive DFlash2. With --dfusion-file and no

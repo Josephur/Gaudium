@@ -612,14 +612,12 @@ fn a_wide_prompt_plan_refuses_an_unknown_expert_layout_with_an_error() {
             assert!(RowsPlan::build_wide_prompt_ctx(&spec, rows, 4096).is_err());
         }
     }
-    let mut fp8 = spec_35b();
-    fp8.fp8_moe_experts = true;
-    assert!(graphs::build_q4_direct_prompt_step_graph(&fp8, 4096, 1, 128).is_err());
-    // A load asks for a wide tile exactly where its plan can be built.
-    use super::super::super::wide_prompt::reads_wide;
-    let mut dense = spec_35b();
-    (dense.fp8_weights, dense.fp8_moe_experts) = (true, true);
-    for (spec, wide) in [(spec_35b(), true), (fp8, false), (dense, false)] {
+    // A load asks for a wide tile exactly where its plan can be built, in every weight format.
+    use super::super::super::{decode::resolved_fp8_spec, wide_prompt::reads_wide};
+    let mut unrouted = spec_35b();
+    unrouted.moe_routed = false;
+    let fp8 = |dense| (resolved_fp8_spec(dense), true);
+    for (spec, wide) in [(spec_35b(), true), fp8(false), fp8(true), (unrouted, false)] {
         assert_eq!(reads_wide(&spec), wide);
         assert_eq!(RowsPlan::build_wide_prompt_ctx(&spec, 256, 8192).is_ok(), wide);
     }
