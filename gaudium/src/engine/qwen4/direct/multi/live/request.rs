@@ -101,20 +101,25 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 /// the widest loaded prompt width (`wide`) below it, or 8 rows.
 ///
 /// `keep` is the next position whose state is to be kept. A tile before it is full, ends there
-/// at the latest and starts on a multiple of its own rows (64 for the wider ones): behind an
-/// image, where the cursor is only 8-aligned, narrow tiles lead back to where wide ones start.
+/// at the latest and starts on a multiple of its own rows (64 for the wider ones). Behind an
+/// image, where the cursor is only 8-aligned, the next multiple of 64 counts as such a position
+/// too: narrow tiles lead back to it, whatever is kept. The block recurrence
+/// (`wide_prompt::block_gdn`) rounds differently from the row form of the 8-row tiles, so which
+/// rows an 8-row tile reads must follow from the prompt alone.
 // TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
 // runs past `limit`. A tile above 64 rows holds prompt rows only and never the prompt's last.
-// No tile ends past `keep`, and a tile before `keep` holds prompt rows only.
+// No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
+// and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
 fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>) -> Result<(Vec<i32>, usize)> {
     if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
-    if let Some(at) = keep {
-        if at <= pos || at >= prompt.len() || !at.is_multiple_of(8) {
-            return Err("bad Direct kept position".into());
-        }
+    if keep.is_some_and(|at| at <= pos || at >= prompt.len() || !at.is_multiple_of(8)) {
+        return Err("bad Direct kept position".into());
+    }
+    let grid = Some(pos.next_multiple_of(64)).filter(|&at| at > pos && at < prompt.len());
+    if let Some(at) = keep.into_iter().chain(grid).min() {
         let starts = |t: usize| pos.is_multiple_of(t.min(64)) && (t <= 64 || settled);
         let t = wide.iter().copied().filter(|&t| pos + t <= at && starts(t)).max().unwrap_or(8);
         return Ok((prompt[pos..pos + t].to_vec(), t));
@@ -1002,6 +1007,45 @@ mod tests {
                 let mut t = table(&wide);
                 read(&mut t, &prompt, &image, &wide, limit);
                 assert!(read(&mut t, &prompt, &other, &wide, limit).0 <= start);
+            }
+        }
+    }
+
+    // The block recurrence of the tiles above 8 rows takes its rows four at a time and rounds
+    // differently from the row form of the narrower ones. A reply that does not depend on what
+    // the table holds needs every row in the same form and the same group of four in any pass.
+    #[test]
+    fn the_recurrence_reads_a_row_the_same_way_whatever_is_kept() {
+        let limit = 8_192;
+        for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 128, 256]] {
+            let grid = kept::grid(wide.iter().map(|&w| w as u64)) as usize;
+            for (len, image) in (1..700).step_by(7).map(|n| (n, 0..0)).chain([(limit - 5, 0..0), (limit, 0..0)])
+                .chain((0..72).flat_map(|off| [(1_500 + off, 20 + off..420 + off), (1_203, 300 + off..1_100), (900, 100..801 + off)]))
+            {
+                let prompt = vec![1; len];
+                let on_image = |pos: usize, n: usize| pos < image.end && image.start < pos + n;
+                // `(block form, group of four)` of every row from `resume`, a tile ending on every
+                // `every`-th position of the grid (0: on none)
+                let pass = |resume: usize, every: usize| {
+                    let (mut pos, mut settled, mut rows) = (resume, true, vec![None; resume]);
+                    while pos < len {
+                        let step = grid * every;
+                        let keep = (every > 0).then(|| (pos + 1).next_multiple_of(step.max(1))).filter(|&at| at < len);
+                        let (input, n) = next_block(&prompt, pos, limit, wide, settled, keep, on_image).unwrap();
+                        let block = input.len() > 8;
+                        assert!(!block || pos.is_multiple_of(4));
+                        rows.extend((pos..pos + n).map(|row| Some((block, if block { row / 4 } else { 0 }))));
+                        (pos, settled) = (pos + n, block);
+                    }
+                    rows
+                };
+                let cold = pass(0, 0);
+                for every in [1, 2, 3, 7] {
+                    assert_eq!(pass(0, every), cold, "{len} rows, image {image:?}, {wide:?}, every {every}");
+                }
+                for resume in (grid..len).step_by(grid) {
+                    assert_eq!(pass(resume, 0)[resume..], cold[resume..], "{len} rows, image {image:?}, {wide:?}, from {resume}");
+                }
             }
         }
     }
