@@ -35,6 +35,8 @@ pub(super) struct Part {
 pub(super) struct Pair<'a> {
     pub(super) plan: &'a RowsPlan,
     pub(super) bindings: RowsBindings<'a>,
+    /// The programs serve a step that ends at or before this position ([`super::front`]).
+    until: u64,
     pub(super) programs: [Vec<Part>; 2],
     // When vision is enabled, projected rows replace just the token
     // gathers. Both paths share one target program per state parity.
@@ -86,7 +88,7 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true])
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true], p.max_ctx)
     }
 
     fn with_vision(
@@ -100,11 +102,12 @@ impl<'a> Pair<'a> {
         // The state parities to prepare programs for ([`settle`]: a prompt width that commits
         // its state needs only the even one).
         parities: &[bool],
+        until: u64,
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
-        let storage = s.alloc_compact_routes(route_bytes(t))?;
+        let storage = s.alloc_compact_routes(if until == p.max_ctx { route_bytes(p)? } else { front_route_bytes(p, until)? })?;
         let bind = || p.bind(buf.model.span(), buf.scratch.span());
         let seq = Bound {
             p,
@@ -113,7 +116,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower(storage.span())?;
+        .lower_front(storage.span(), until)?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut slots = BTreeMap::new();
@@ -148,7 +151,7 @@ impl<'a> Pair<'a> {
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower(storage.span())?;
+                let seq = b.lower_front(storage.span(), until)?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -242,6 +245,7 @@ impl<'a> Pair<'a> {
         Ok(Self {
             plan: p,
             bindings,
+            until,
             programs: pairs,
             lookup,
             storage,
@@ -360,6 +364,48 @@ impl Lane {
         Ok(())
     }
 }
+/// Whether a program for the first `until` positions may run `t` rows from `pos`: it reads no key
+/// and writes no score past `until`.
+// TODO(rusty-bends-overhaul): no program runs a step that ends past its limit, and the program of
+// the whole context serves every step inside the context.
+fn serves(until: u64, pos: usize, t: usize) -> bool {
+    pos.checked_add(t).is_some_and(|end| end as u64 <= until)
+}
+
+impl<'p> Session<'_, 'p> {
+    /// A second program of the loaded wide prompt tile `p` for the [`front`] of the context, on the
+    /// same buffers, state and kernels. It loads last and only into command pages and route words
+    /// nothing else took: without it every wide tile runs the program for the whole context.
+    // TODO(rusty-bends-overhaul): the two programs of a width differ only in index activations past
+    // `until`, so a tile that ends at or before it leaves the same state, K/V and logits by either.
+    fn add_front(&mut self, p: &'p RowsPlan, lib: &Library) -> Result<()> {
+        let Some(until) = front(p.max_ctx) else { return Ok(()) };
+        self.lease.verify()?;
+        let t = p.rows;
+        let taken: u64 = self.pairs.iter().map(|pair| pair.storage.bytes()).sum();
+        let routes = front_route_bytes(p, until)?;
+        if taken + routes > ROUTE_ARENA {
+            eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions: no room for its {routes} bytes of route words beside {taken}, left out");
+            return Ok(());
+        }
+        let before = self.s.free_command_pages();
+        let auth = lib.authenticate(rows::Rows::new(t.min(8).try_into()?)?)?;
+        match Pair::with_vision(self.s, self.lease, self.buf, p, &auth, false, false, &[false], until) {
+            Ok(pair) => {
+                pair.verify(self.s)?;
+                self.pairs.push(pair);
+                let pages = before.saturating_sub(self.s.free_command_pages());
+                eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions takes {pages} command pages");
+                Ok(())
+            }
+            Err(e) if short_of_pages(&e.to_string()) => {
+                eprintln!("[gaudium] Qwen4 Direct T{t} program for the first {until} positions: no room in the command pages ({before} free), left out");
+                Ok(())
+            }
+            Err(e) => Err(format!("Direct prompt width T{t}, first {until} positions: {e}").into()),
+        }
+    }
+}
 impl Session<'_, '_> {
     fn verify(&mut self) -> Result<()> {
         self.lease.verify()?;
@@ -402,7 +448,8 @@ impl Session<'_, '_> {
         let pair = self
             .pairs
             .iter()
-            .find(|p| p.plan.rows == t as u64)
+            .filter(|p| p.plan.rows == t as u64 && serves(p.until, l.pos, t))
+            .min_by_key(|p| p.until)
             .ok_or("width unavailable")?;
         if input.iter().any(|&i| !(0..248320).contains(&i))
             || l.slot >= l.prev
@@ -624,7 +671,7 @@ impl Setup {
         if prefill_commit && widest == 64 {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
-            widen(spec, max_ctx, &mut plans, &[&[256, 128]], fits(ARENAS[0]))?;
+            widen(spec, max_ctx, &mut plans, &[&[512, 256, 128]], fits(ARENAS[0]))?;
         }
         // (the whole load with one kept position, as the widths: more positions give way to it)
         let arena = command_arena(prompt_only(widest), limit, |arena| Ok(memory(&plans, slots.min(1), arena)?.planned()))?;
@@ -679,7 +726,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true])
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true], p.max_ctx)
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -990,7 +1037,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             // The target pair, then the drafter's programs for the same width: both or neither.
             let (vision, prefill) = (vision && !p.prompt_only, commit && !p.prompt_only);
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities) {
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities, p.max_ctx) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -1021,6 +1068,9 @@ impl<'a, 'b> Resident<'a, 'b> {
                 ),
                 Err(e) => return Err(format!("Direct prompt width T{}: {e}", p.rows).into()),
             }
+        }
+        if let Some((p, lib)) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.prompt_only && loaded.contains(&p.rows)) {
+            s.add_front(p, lib)?;
         }
         if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
             s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
@@ -1131,6 +1181,22 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    /// The program for the front of the context takes a tile up to its limit, not one row past it,
+    /// and the whole one takes what is left.
+    #[test]
+    fn the_front_program_serves_only_tiles_that_end_inside_its_limit() {
+        for ctx in [65_536u64, 262_144, 1_048_576] {
+            let until = front(ctx).unwrap();
+            for t in [128usize, 256, 512] {
+                let edge = until as usize - t;
+                assert!(serves(until, 0, t) && serves(until, edge, t));
+                assert!(!serves(until, edge + 8, t) && !serves(until, edge + 64, t) && !serves(until, until as usize, t));
+                assert!(serves(ctx, edge + 8, t) && serves(ctx, ctx as usize - t, t) && !serves(ctx, ctx as usize - t + 8, t));
+                assert!(!serves(ctx, usize::MAX, t));
+            }
+        }
+    }
 
     #[test]
     fn only_a_shortage_of_command_pages_leaves_a_prompt_width_out() {

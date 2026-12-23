@@ -14,8 +14,8 @@
 //!   drafter's context rings, block state, activations and residual taps. A resume restores
 //!   all of it and clears nothing; on the host the cursor, the state copy in use, the replay
 //!   start and the PLE context come back with it.
-//! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-
-//!   and 256-row blocks leave the same bits in the state and give the same logits (measured on
+//! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-,
+//!   256- and 512-row blocks leave the same bits in the state and give the same logits (measured on
 //!   the card). So a request may go on from a position that its cold read would cross inside a
 //!   wide block, and the prompt pass picks its blocks to end on the positions the plan keeps:
 //!   behind an image, where the cursor is only 8-aligned, it goes back to the grid first

@@ -4,7 +4,7 @@
 use super::super::{
     super::decode::{COMPACT, SETUP},
     live::{reset, Part},
-    proof, route_batches, route_bytes, widen,
+    proof, route_batches, route_bytes, widen, ROUTE_ARENA,
 };
 use super::*;
 use g2cf_exec::runtime::dag::MAX_SHARED_BYTES;
@@ -16,8 +16,6 @@ const HEADROOM: u64 = 16 << 20;
 const SESSION: u64 = HEADROOM + MAX_SHARED_BYTES + SETUP + H6_BYTES + COMPACT;
 use super::super::hbm_limit;
 use crate::engine::direct_hbm::gib;
-/// SDK private Compact MME route arena budget (`COMPACT_ROUTE_BYTES = 1 MiB`).
-pub(super) const COMPACT_ROUTE_LIMIT: u64 = 1 << 20;
 /// SDK private Compact MME run-table pool budget (`COMPACT_TABLE_PAGES = 128`).
 pub(super) const COMPACT_TABLE_PAGE_LIMIT: usize = 128;
 /// Maximum context capacity admitted for the first opt-in `T = 256` candidate
@@ -175,13 +173,10 @@ impl Plans {
                         gib(needed), gib(limit)
                     ));
                 }
-                let total_routes: u64 = plans
-                    .steps
-                    .iter()
-                    .map(|s| route_bytes(s.rows))
-                    .chain(std::iter::once(route_bytes(p.rows)))
-                    .sum();
-                if total_routes > COMPACT_ROUTE_LIMIT {
+                let total_routes = (plans.steps.iter().chain(std::iter::once(&p)))
+                    .try_fold(0, |sum, s| Ok(sum + route_bytes(s)?))
+                    .map_err(|e: Box<dyn std::error::Error>| e.to_string())?;
+                if total_routes > ROUTE_ARENA {
                     return Err(format!(
                         "{flag} route arena {total_routes} B exceeds 1 MiB SDK limit"
                     ));
@@ -596,9 +591,7 @@ mod tests {
                 vec![(1, false), (8, false), (256, true)]
             );
             assert!(plans.reserved() <= hbm_limit().unwrap(), "ctx={ctx}");
-            let total_routes: u64 = plans.steps.iter().map(|s| route_bytes(s.rows)).sum();
-            assert_eq!(total_routes, 512 << 10);
-            assert!(total_routes <= COMPACT_ROUTE_LIMIT);
+            assert!(super::super::super::routes_fit(&plans.steps).unwrap());
             let pages_per_parity: usize = plans
                 .steps
                 .iter()
@@ -725,9 +718,7 @@ mod tests {
                 vec![(1, false), (8, false), (128, true)]
             );
             assert!(plans.reserved() <= hbm_limit().unwrap(), "ctx={ctx}");
-            let total_routes: u64 = plans.steps.iter().map(|s| route_bytes(s.rows)).sum();
-            assert_eq!(total_routes, 512 << 10);
-            assert!(total_routes <= COMPACT_ROUTE_LIMIT);
+            assert!(super::super::super::routes_fit(&plans.steps).unwrap());
             let pages_per_parity: usize = plans
                 .steps
                 .iter()
