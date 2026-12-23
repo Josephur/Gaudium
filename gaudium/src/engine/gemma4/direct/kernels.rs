@@ -40,15 +40,15 @@ pub(crate) enum K {
     QPrep,
     SoftRing,
     SoftChunk,
-    Comb4,
-    Comb8,
-    Post,
+    Core4,
+    Core8,
     Gelu,
     SoftCap,
     Argmax,
     ChScale,
-    Add,
     Embed,
+    ResNorm,
+    ResNormS,
 }
 
 pub(crate) static KERNELS: [TableKernel; 15] = [
@@ -111,32 +111,25 @@ pub(crate) static KERNELS: [TableKernel; 15] = [
         validate: soft_ring,
     },
     TableKernel {
-        file: "attn_softmax_chunk_gaudi2.o",
-        pin: pin("757bdccc2915e5ce5a9eb62d74866682e8c505fc75c2ddbe06841edbdd50e68343bf9d2347be6c5956b99d9bd635f179"),
+        file: "attn_softmax_chunkx_gaudi2.o",
+        pin: pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb"),
         operands: &[Input(F32), Input(I32), Output(Bf16), Output(F32)],
-        scalars: 5,
+        scalars: 6,
         validate: soft_chunk,
     },
     TableKernel {
-        file: "ga_combine4_gaudi2.o",
-        pin: pin("42f0dffd8dbc99883bffc3f2d45185a1bfd6b3a738d9261fe1c9ae990d6a7af145fae8155ecb41059d3069ae927932d0"),
-        operands: &[Input(F32), Input(F32), Output(F32)],
-        scalars: 1,
-        validate: comb4,
+        file: "ga_core4_gaudi2.o",
+        pin: pin("2d73b8479e9581de869549bdeaae9d01a1e0e7b6c33a081a336b2a6e4d2b1c5e3e8099d9dd6535795d42a71edf430bc4"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: core4,
     },
     TableKernel {
-        file: "ga_combine8_gaudi2.o",
-        pin: pin("560ae4b401de78223082a44f0b1bfb348b6c8628e9e01d8158080b5e31d09ae8504c72565c6b636b619fdfe25bbd9759"),
-        operands: &[Input(F32), Input(F32), Output(F32)],
-        scalars: 1,
-        validate: comb8,
-    },
-    TableKernel {
-        file: "ga_post_gaudi2.o",
-        pin: pin("720fd33845753e872da55eeb485830b30c3be3d962ca78c893eaee10b259c5a401eaf4631721a7e9d26e03f56ea11ada"),
-        operands: &[Input(F32), Output(Bf16)],
-        scalars: 3,
-        validate: post,
+        file: "ga_core8_gaudi2.o",
+        pin: pin("b9d321d778a8207659335bc2b8facb0cec10da7d5db5b4947f92d7facdaaabbe2dbc039047088806d9e5947dbd0f8079"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: core8,
     },
     TableKernel {
         file: "ga_gelu_gaudi2.o",
@@ -167,18 +160,25 @@ pub(crate) static KERNELS: [TableKernel; 15] = [
         validate: chscale,
     },
     TableKernel {
-        file: "direct_df_add_gaudi2.o",
-        pin: pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
-        operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
-        scalars: 0,
-        validate: add,
-    },
-    TableKernel {
         file: "direct_df_embed_gaudi2.o",
         pin: pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f"),
         operands: &[Input(Bf16), Input(I32), Output(Bf16)],
         scalars: 0,
         validate: embed,
+    },
+    TableKernel {
+        file: "ga_resnorm_gaudi2.o",
+        pin: pin("3d79497c212a5e745cb194c085ce054012887b9200f2126f061b05d6b55491d6ca163ff765e2c57cd2d32d807c2a5a38"),
+        operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
+        scalars: 1,
+        validate: resnorm,
+    },
+    TableKernel {
+        file: "ga_resnorms_gaudi2.o",
+        pin: pin("1d0200be9bea271ac563c8f442d354e31b68a9fb9d3cb33449bed94dfccbabce9a2d27a024a468a8d1485fd81cbc0da7"),
+        operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
+        scalars: 1,
+        validate: resnorms,
     },
 ];
 
@@ -204,15 +204,20 @@ pub(crate) fn rows(s: Span, el: Element, c: u32, rows: u32, pitch: u32) -> Resul
     Ok(Tensor { buffer: s.subspan(0, elems * el.bytes())?, size: [c, rows, 1, 1, 1], stride: [1, pitch, 0, 0, 0] })
 }
 
-/// An index space over `grid` (one or two axes) whose boxes give at most one box per core.
+/// An index space over `grid` (one or two axes) in equal boxes, at most one per core, split so
+/// that the largest box is as small as it can be.
+// TODO(rusty-bends-overhaul): the boxes cover the grid and there are at most CORES of them.
 pub(crate) fn space(grid: [u32; 2]) -> IndexSpace {
     let [a, b] = [grid[0].max(1), grid[1].max(1)];
-    let parts0 = a.min(CORES);
-    let box0 = a.div_ceil(parts0);
-    let parts0 = a.div_ceil(box0);
-    let parts1 = (CORES / parts0).max(1).min(b);
-    let box1 = b.div_ceil(parts1);
-    IndexSpace { base: [0; 5], grid: [a, b, 1, 1, 1], box_size: [box0, box1, 1, 1, 1], first_tpc: 0 }
+    let (mut best, mut size) = ([a, b], u64::MAX);
+    for parts0 in (1..=a.min(CORES)).rev() {
+        let boxes = [a.div_ceil(parts0), b.div_ceil((CORES / parts0).min(b))];
+        let n = u64::from(boxes[0]) * u64::from(boxes[1]);
+        if n < size {
+            (best, size) = (boxes, n);
+        }
+    }
+    IndexSpace { base: [0; 5], grid: [a, b, 1, 1, 1], box_size: [best[0], best[1], 1, 1, 1], first_tpc: 0 }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -402,66 +407,81 @@ fn soft_ring(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<()
 }
 
 // TODO(rusty-bends-overhaul): attn_softmax_chunk writes every column of P {C, R, B} and every
-// (row, batch) statistic; C is a multiple of 256 up to 4096 and B a multiple of nch.
+// (row, batch) statistic, one point per (row, batch); C is a multiple of 512 up to 4096, B a
+// multiple of nch, and batch b holds the keys from pbase + (b / (B / nch)) C.
 fn soft_chunk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [c, r, b, ..] = t.first().ok_or(PacketError::Job)?.size;
-    let [st, nch, s_c, _coff, mode] = s else { return Err(PacketError::Job) };
+    let [st, nch, s_c, coff, mode, pbase] = s else { return Err(PacketError::Job) };
     ok(t.len() == 4
-        && c.is_multiple_of(256)
+        && c.is_multiple_of(512)
         && c <= 4096
         && *s_c == c
         && *nch >= 1
         && b.is_multiple_of(*nch)
         && *st > 0
         && r.is_multiple_of(*st)
-        && *mode <= 1
+        && *mode == 0
+        && *coff == 0
+        && pbase.is_multiple_of(c)
         && shaped(&t[0], &[c, r, b], false)
         && shaped(&t[1], &[1], false)
         && shaped(&t[2], &[c, r, b], false)
         && shaped(&t[3], &[64, 2, r, b], false)
         && apart(t, 2)
-        && grid(sp, [r * b, 1]))
+        && grid(sp, [r, b]))
 }
 
-// TODO(rusty-bends-overhaul): ga_combine reads nch chunk-major partials and statistics of each
-// (row, group) and writes ao {DH, R, G} whole.
-fn comb(t: &[Tensor], s: &[u32], sp: &IndexSpace, dh: u32) -> std::result::Result<(), PacketError> {
-    let [nch] = s else { return Err(PacketError::Job) };
-    let o = t.get(2).ok_or(PacketError::Job)?;
-    let [_, r, g, ..] = o.size;
+// TODO(rusty-bends-overhaul): ga_core reads nch chunk-major partials and statistics of each
+// (row hl T + t, group g) and writes channels [dh h, dh (h + 1)) of row t of core {dh gq G, T},
+// h = gq g + hl: every head of every row once.
+fn core(t: &[Tensor], s: &[u32], sp: &IndexSpace, dh: u32) -> std::result::Result<(), PacketError> {
+    let [nch, st, gq, g] = s else { return Err(PacketError::Job) };
+    let r = gq * st;
     ok(t.len() == 3
         && *nch >= 1
+        && *st > 0
+        && *gq > 0
+        && *g > 0
         && shaped(&t[0], &[dh, r, g * nch], false)
         && shaped(&t[1], &[64, 2, r, g * nch], false)
-        && shaped(o, &[dh, r, g], false)
+        && shaped(&t[2], &[dh * gq * g, *st], false)
         && apart(t, 2)
-        && grid(sp, [r, g]))
+        && grid(sp, [r, *g]))
 }
 
-fn comb4(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    comb(t, s, sp, 256)
+fn core4(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    core(t, s, sp, 256)
 }
 
-fn comb8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    comb(t, s, sp, 512)
+fn core8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    core(t, s, sp, 512)
 }
 
-// TODO(rusty-bends-overhaul): ga_post maps ao {DH, GQ T, NKV} onto core {DH NH, T} one head per
-// point.
-fn post(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let [st, gq, nv] = s else { return Err(PacketError::Job) };
-    let a = t.first().ok_or(PacketError::Job)?;
-    let [dh, rows_a, nkv, ..] = a.size;
-    let nh = gq * nkv;
-    ok(t.len() == 2
-        && heads(dh)
-        && *nv == dh / 128
-        && *st > 0
-        && rows_a == gq * st
-        && shaped(a, &[dh, rows_a, nkv], false)
-        && shaped(&t[1], &[dh * nh, *st], false)
-        && apart(t, 1)
-        && grid(sp, [nh, 1]))
+// TODO(rusty-bends-overhaul): ga_resnorm reads row p < P of x, res {C, P} and the weights {N},
+// keeps the row's N <= 6144 sums in its 48 local vectors and writes row p of sum and y whole.
+/// `x, w1, res, (ls), w2 -> sum, y`: dense rows of `c` padded channels, weights of the `n` real.
+fn resnorm_common(t: &[Tensor], s: &[u32], sp: &IndexSpace, scaled: bool) -> bool {
+    let ins = 4 + usize::from(scaled);
+    if t.len() != ins + 2 || s.len() != 1 {
+        return false;
+    }
+    let ([c, p, ..], n) = (t[0].size, t[1].size[0]);
+    c.is_multiple_of(128)
+        && n.is_multiple_of(128)
+        && (1..=c.min(6144)).contains(&n)
+        && [0, 2, ins, ins + 1].iter().all(|&i| shaped(&t[i], &[c, p], false))
+        && [1, ins - 1].iter().all(|&i| shaped(&t[i], &[n], false))
+        && (!scaled || shaped(&t[3], &[c], false))
+        && apart(t, ins)
+        && grid(sp, [p, 1])
+}
+
+fn resnorm(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(resnorm_common(t, s, sp, false))
+}
+
+fn resnorms(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(resnorm_common(t, s, sp, true))
 }
 
 // TODO(rusty-bends-overhaul): ga_gelu maps every 256-element block of g, u {F, T} once.
@@ -512,18 +532,6 @@ fn chscale(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), 
         && shaped(&t[2], &[c, n], false)
         && apart(t, 2)
         && grid(sp, [c / 128, 1]))
-}
-
-// TODO(rusty-bends-overhaul): direct_df_add maps every 128-element block of three flat views of
-// one length once.
-fn add(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let [n, ..] = t.first().ok_or(PacketError::Job)?.size;
-    ok(t.len() == 3
-        && s.is_empty()
-        && n.is_multiple_of(128)
-        && t.iter().all(|x| shaped(x, &[n], false))
-        && apart(t, 2)
-        && grid(sp, [n / 128, 1]))
 }
 
 // TODO(rusty-bends-overhaul): direct_df_embed writes row r < T of rows {C, T} from row ids[r]
@@ -676,36 +684,39 @@ impl<'k> Kernels<'k> {
         self.go(b, K::SoftRing, &t, &[n, 0, window, 0], [r * g, 1])
     }
 
-    /// Masked softmax of `r` rows per group over one chunk of `c` positions starting at
-    /// `first`: a row at position `p` sees the chunk's positions up to `p`.
+    /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`: a
+    /// row at position `p` sees the positions up to `p`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32) -> Result<Operation> {
+    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32, nch: u32) -> Result<Operation> {
         let t = [
-            dense(sc, F32, &[c, r, g])?,
+            dense(sc, F32, &[c, r, g * nch])?,
             dense(cur, I32, &[1])?,
-            dense(p, Bf16, &[c, r, g])?,
-            dense(st, F32, &[64, 2, r, g])?,
-        ];
-        let coff = (first as i32).checked_neg().ok_or("chunk start beyond i32")?;
-        self.go(b, K::SoftChunk, &t, &[n, 1, c, coff as u32, 0], [r * g, 1])
-    }
-
-    /// The merge of `nch` chunk-major partials of `r` rows and `g` groups of width `dh`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn combine(&self, b: Bind<'_, '_>, part: Span, st: Span, ao: Span, dh: u32, r: u32, g: u32, nch: u32) -> Result<Operation> {
-        let t = [
-            dense(part, F32, &[dh, r, g * nch])?,
+            dense(p, Bf16, &[c, r, g * nch])?,
             dense(st, F32, &[64, 2, r, g * nch])?,
-            dense(ao, F32, &[dh, r, g])?,
         ];
-        let k = if dh == 512 { K::Comb8 } else { K::Comb4 };
-        self.go(b, k, &t, &[nch], [r, g])
+        self.go(b, K::SoftChunk, &t, &[n, nch, c, 0, 0, first], [r, g * nch])
     }
 
-    /// The combined output of `nkv` groups of `gq n` rows to `n` rows of `nh dh` channels.
-    pub(crate) fn post(&self, b: Bind<'_, '_>, ao: Span, core: Span, dh: u32, gq: u32, nkv: u32, n: u32) -> Result<Operation> {
-        let t = [dense(ao, F32, &[dh, gq * n, nkv])?, dense(core, Bf16, &[dh * gq * nkv, n])?];
-        self.go(b, K::Post, &t, &[n, gq, dh / 128], [gq * nkv, 1])
+    /// The merge of `nch` chunk-major partials of `g` groups of `gq n` rows of width `dh` into
+    /// `n` rows of `gq g dh` channels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn core(&self, b: Bind<'_, '_>, part: Span, st: Span, core: Span, dh: u32, gq: u32, n: u32, g: u32, nch: u32) -> Result<Operation> {
+        let r = gq * n;
+        let t = [dense(part, F32, &[dh, r, g * nch])?, dense(st, F32, &[64, 2, r, g * nch])?, dense(core, Bf16, &[dh * gq * g, n])?];
+        let k = if dh == 512 { K::Core8 } else { K::Core4 };
+        self.go(b, k, &t, &[nch, n, gq, g], [r, g])
+    }
+
+    /// The end of a sublayer and the next one's input norm, over the first `c` channels of `n`
+    /// rows of `pitch`: `sum = (res + rmsnorm(x) w1) [ls]`, `y = rmsnorm(sum) w2`.
+    pub(crate) fn resnorm(&self, b: Bind<'_, '_>, [x, w1, res, w2]: [Span; 4], ls: Option<Span>, [sum, y]: [Span; 2], [c, n, pitch]: [u32; 3]) -> Result<Operation> {
+        let (rows, w) = (|s| dense(s, Bf16, &[pitch, n]), |s| dense(s, Bf16, &[c]));
+        let mut t = vec![rows(x)?, w(w1)?, rows(res)?];
+        if let Some(ls) = ls {
+            t.push(dense(ls, Bf16, &[pitch])?);
+        }
+        t.extend([w(w2)?, rows(sum)?, rows(y)?]);
+        self.go(b, if ls.is_some() { K::ResNormS } else { K::ResNorm }, &t, &[EPS_BITS], [n, 1])
     }
 
     pub(crate) fn gelu(&self, b: Bind<'_, '_>, g: Span, u: Span, m: Span, f: u32, n: u32) -> Result<Operation> {
@@ -727,12 +738,6 @@ impl<'k> Kernels<'k> {
     pub(crate) fn chscale(&self, b: Bind<'_, '_>, x: Span, s: Span, y: Span, c: u32, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[c, n])?, dense(s, Bf16, &[c])?, dense(y, Bf16, &[c, n])?];
         self.go(b, K::ChScale, &t, &[n], [c / 128, 1])
-    }
-
-    /// `sum = a + b` over `n` elements.
-    pub(crate) fn add(&self, b: Bind<'_, '_>, x: Span, y: Span, sum: Span, n: u32) -> Result<Operation> {
-        let t = [dense(x, Bf16, &[n])?, dense(y, Bf16, &[n])?, dense(sum, Bf16, &[n])?];
-        self.go(b, K::Add, &t, &[], [n / 128, 1])
     }
 
     /// Row `ids[r]` of `table {c, v}` to row `r < n` of `rows`.
@@ -767,16 +772,19 @@ mod tests {
     #[test]
     fn spaces_never_take_more_than_one_box_per_core() {
         for g in [[1, 1], [5, 1], [24, 1], [25, 1], [8192, 1], [60, 1], [60, 512], [1024, 8], [16, 1], [1, 512]] {
-            let n = crate::engine::direct_abi::worker_count(space(g)).unwrap();
-            assert!(n <= 24, "{g:?}");
+            let s = space(g);
+            assert!(crate::engine::direct_abi::worker_count(s).unwrap() <= 24, "{g:?}");
+            assert!((0..2).all(|i| s.box_size[i] >= 1 && s.box_size[i] <= g[i]), "{g:?}: {:?}", s.box_size);
         }
     }
 
     #[test]
     fn the_table_matches_its_order() {
         assert_eq!(KERNELS[K::Embed as usize].file, "direct_df_embed_gaudi2.o");
-        assert_eq!(KERNELS[K::SoftChunk as usize].file, "attn_softmax_chunk_gaudi2.o");
+        assert_eq!(KERNELS[K::SoftChunk as usize].file, "attn_softmax_chunkx_gaudi2.o");
         assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_pad_gaudi2.o");
+        assert_eq!(KERNELS[K::Core8 as usize].file, "ga_core8_gaudi2.o");
+        assert_eq!(KERNELS[K::ResNormS as usize].file, "ga_resnorms_gaudi2.o");
     }
 
     #[test]
@@ -832,16 +840,50 @@ mod tests {
             dense(p, Bf16, &[c, r, g]).unwrap(),
             dense(st, F32, &[64, 2, r, g]).unwrap(),
         ];
-        assert_eq!(check(K::SoftChunk, &t, &[512, 1, c, (-8192i32) as u32, 0], [r * g, 1]), Ok(()));
-        assert!(check(K::SoftChunk, &t, &[512, 1, 2048, 0, 0], [r * g, 1]).is_err());
+        assert_eq!(check(K::SoftChunk, &t, &[512, 1, c, 0, 0, 8192], [r, g]), Ok(()));
+        assert!(check(K::SoftChunk, &t, &[512, 1, 2048, 0, 0, 0], [r, g]).is_err());
+        assert!(check(K::SoftChunk, &t, &[512, 1, c, 0, 0, 100], [r, g]).is_err(), "a base inside a chunk");
         let part = m.take(512 * r as u64 * 4 * 64);
-        let ao = m.take(512 * r as u64 * 4);
+        let out = m.take(512 * 16 * 512 * 2);
         let t = [
             dense(part, F32, &[512, r, 64]).unwrap(),
             dense(st, F32, &[64, 2, r, 64]).unwrap(),
-            dense(ao, F32, &[512, r, 1]).unwrap(),
+            dense(out, Bf16, &[512 * 16, 512]).unwrap(),
         ];
-        assert_eq!(check(K::Comb8, &t, &[64], [r, 1]), Ok(()));
-        assert!(check(K::Comb4, &t, &[64], [r, 1]).is_err());
+        assert_eq!(check(K::Core8, &t, &[64, 512, 16, 1], [r, 1]), Ok(()));
+        assert!(check(K::Core4, &t, &[64, 512, 16, 1], [r, 1]).is_err());
+        assert!(check(K::Core8, &t, &[64, 256, 32, 1], [r, 1]).is_err(), "the heads and rows of another shape");
+    }
+
+    #[test]
+    fn several_groups_of_chunks_launch_one_point_per_row_and_batch() {
+        // 31B: 4 K/V heads of 8 query heads; 5 chunks of one decode row.
+        let mut m = Slab::new();
+        let (c, r, b) = (4096u32, 8u32, 20u32);
+        let t = [
+            dense(m.take(u64::from(c * r * b) * 4), F32, &[c, r, b]).unwrap(),
+            dense(m.take(128), I32, &[1]).unwrap(),
+            dense(m.take(u64::from(c * r * b) * 2), Bf16, &[c, r, b]).unwrap(),
+            dense(m.take(u64::from(r * b) * 512), F32, &[64, 2, r, b]).unwrap(),
+        ];
+        assert_eq!(check(K::SoftChunk, &t, &[1, 5, c, 0, 0, 0], [r, b]), Ok(()));
+        assert!(check(K::SoftChunk, &t, &[1, 5, c, 0, 0, 0], [r * b, 1]).is_err());
+        let s = space([r, b]);
+        assert!(s.box_size[0] * s.box_size[1] <= 8, "{:?}: 160 points over 24 cores", s.box_size);
+    }
+
+    #[test]
+    fn a_fused_residual_norm_writes_apart_from_what_it_reads_and_holds_its_row() {
+        let mut m = Slab::new();
+        let mut row = |n: u64| dense(m.take(n * 4096 * 2), Bf16, &[4096, n as u32]).unwrap();
+        let (x, res, sum, y) = (row(512), row(512), row(512), row(512));
+        let ls = row(1);
+        let ls = dense(ls.buffer, Bf16, &[4096]).unwrap();
+        let w = |s: Tensor| dense(s.buffer, Bf16, &[3840]).unwrap();
+        let (w1, w2) = (w(row(1)), w(row(1)));
+        assert_eq!(check(K::ResNorm, &[x, w1, res, w2, sum, y], &[EPS_BITS], [512, 1]), Ok(()));
+        assert_eq!(check(K::ResNormS, &[x, w1, res, ls, w2, sum, y], &[EPS_BITS], [512, 1]), Ok(()));
+        assert!(check(K::ResNorm, &[x, w1, res, w2, res, y], &[EPS_BITS], [512, 1]).is_err(), "in place");
+        assert!(check(K::ResNorm, &[x, w1, res, ls, sum, y], &[EPS_BITS], [512, 1]).is_err(), "two widths");
     }
 }

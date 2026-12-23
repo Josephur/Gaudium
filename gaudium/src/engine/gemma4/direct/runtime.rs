@@ -5,7 +5,7 @@
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
 use super::plan::{self, Layout, Mat, CHUNK, STEP_ROWS, TILE};
-use super::program::{segments, Emit, Prog};
+use super::program::{groups, width_for, widths, Emit, Prog};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::G4Dims;
@@ -66,11 +66,10 @@ enum TileProg<P = PreparedDag> {
 
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
 struct Programs<P = PreparedDag> {
-    /// The step's segments, in order (the last one ends with the readout).
-    step: Vec<P>,
-    /// `[global layer][chunk]` attention of a step, and the merges by chunk count.
-    step_chunks: Vec<Vec<P>>,
-    step_merge: Vec<P>,
+    /// The chunk counts a step has programs for, and by count the step's programs in order (the
+    /// last one ends with the readout).
+    widths: Vec<u32>,
+    step: Vec<Vec<P>>,
     tile: Vec<TileProg<P>>,
     tile_chunks: Vec<Vec<P>>,
     tile_merge: Vec<P>,
@@ -79,9 +78,7 @@ struct Programs<P = PreparedDag> {
 
 impl<P> Programs<P> {
     fn all(self) -> Vec<P> {
-        let mut v = self.step;
-        v.extend(self.step_chunks.into_iter().flatten());
-        v.extend(self.step_merge);
+        let mut v: Vec<P> = self.step.into_iter().flatten().collect();
         for t in self.tile {
             match t {
                 TileProg::Whole(p) => v.push(p),
@@ -96,10 +93,18 @@ impl<P> Programs<P> {
 }
 
 fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<PreparedDag> {
+    prepare_named(s, e, what, f, None)
+}
+
+/// [`prepare`], and the name of each operation into `labels` when given.
+fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>, labels: Option<&mut Vec<String>>) -> Result<PreparedDag> {
     let reuse = e.reuse();
     s.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut p = Prog::default();
         f(&mut p, Bind::Card(b))?;
+        if let Some(l) = labels {
+            *l = p.labels();
+        }
         p.finish(Bind::Card(b), &reuse, what)
     })
     .map_err(|err| format!("prepare {what}: {err}").into())
@@ -112,49 +117,38 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
     let l = e.l;
     let d = &l.d;
     let n = STEP_ROWS;
-    let segs = segments(d);
-    let last = segs.len() - 1;
+    let layers = groups(d);
+    let widths = widths(l.chunks());
     phase("preparing Gemma 4 Direct step programs");
-    let mut step = Vec::with_capacity(segs.len());
-    for (i, sg) in segs.iter().enumerate() {
-        step.push(prep(&format!("step segment {i}"), &mut |p, b| {
-            match sg.after {
-                None => e.embed(p, b, n)?,
-                Some(g) => e.post(p, b, g, &l.step[g], n)?,
-            }
-            for w in sg.whole.clone() {
-                let a = &l.step[w];
-                e.pre(p, b, w, a, n)?;
-                e.ring(p, b, w, a, n)?;
-                e.post(p, b, w, a, n)?;
-            }
-            if let Some(g) = sg.front {
-                e.pre(p, b, g, &l.step[g], n)?;
-            }
-            if i == last {
-                e.readout(p, b, n)?;
-            }
-            Ok(())
-        })?);
+    let mut step = Vec::with_capacity(widths.len());
+    for &nch in &widths {
+        let mut v = Vec::with_capacity(layers.len());
+        for g in &layers {
+            v.push(prep(&format!("step layers {g:?} over {nch} chunks"), &mut |p, b| {
+                if g.start == 0 {
+                    e.embed(p, b, 0, &l.step[0], n)?;
+                }
+                for w in g.clone() {
+                    let a = &l.step[w];
+                    e.pre(p, b, w, a, n)?;
+                    if d.is_global(w) {
+                        e.chunks(p, b, w, n, 0, nch)?;
+                        e.merge(p, b, a, n, nch)?;
+                    } else {
+                        e.ring(p, b, w, a, n)?;
+                    }
+                    e.post(p, b, w, a, l.step.get(w + 1).map_or(l.fin, |x| x.h), n)?;
+                }
+                if g.end == d.n_layers {
+                    e.readout(p, b)?;
+                }
+                Ok(())
+            })?);
+        }
+        step.push(v);
     }
     let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
     let chunks = l.chunks();
-    let attention = |prep: &mut Prep<'_, P>, rows: u32, what: &str| -> Result<(Vec<Vec<P>>, Vec<P>)> {
-        let mut per = Vec::with_capacity(globals.len());
-        for &g in &globals {
-            let mut v = Vec::with_capacity(chunks as usize);
-            for c in 0..chunks {
-                v.push(prep(&format!("{what} layer {g} chunk {c}"), &mut |p, b| e.chunk(p, b, g, rows, c))?);
-            }
-            per.push(v);
-        }
-        let mut merge = Vec::with_capacity(chunks as usize);
-        for nch in 1..=chunks {
-            merge.push(prep(&format!("{what} merge {nch}"), &mut |p, b| e.merge(p, b, rows, nch))?);
-        }
-        Ok((per, merge))
-    };
-    let (step_chunks, step_merge) = attention(prep, n, "step")?;
     phase("preparing Gemma 4 Direct prompt programs");
     let t = TILE;
     let a = &l.tile;
@@ -164,26 +158,34 @@ fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>)
         if d.is_global(w) {
             let pre = prep(&format!("tile layer {w} front"), &mut |p, b| {
                 if first {
-                    e.embed(p, b, t)?;
+                    e.embed(p, b, w, a, t)?;
                 }
                 e.pre(p, b, w, a, t)
             })?;
-            let post = prep(&format!("tile layer {w} tail"), &mut |p, b| e.post(p, b, w, a, t))?;
+            let post = prep(&format!("tile layer {w} tail"), &mut |p, b| e.post(p, b, w, a, a.h, t))?;
             tile.push(TileProg::Global { pre, post });
         } else {
             tile.push(TileProg::Whole(prep(&format!("tile layer {w}"), &mut |p, b| {
                 if first {
-                    e.embed(p, b, t)?;
+                    e.embed(p, b, w, a, t)?;
                 }
                 e.pre(p, b, w, a, t)?;
                 e.ring(p, b, w, a, t)?;
-                e.post(p, b, w, a, t)
+                e.post(p, b, w, a, a.h, t)
             })?));
         }
     }
-    let (tile_chunks, tile_merge) = attention(prep, t, "tile")?;
-    let readout = prep("readout", &mut |p, b| e.readout(p, b, t))?;
-    Ok(Programs { step, step_chunks, step_merge, tile, tile_chunks, tile_merge, readout })
+    let mut tile_chunks = Vec::with_capacity(globals.len());
+    for &g in &globals {
+        let v = (0..chunks).map(|c| prep(&format!("tile layer {g} chunk {c}"), &mut |p, b| e.chunks(p, b, g, t, c, 1)));
+        tile_chunks.push(v.collect::<Result<Vec<_>>>()?);
+    }
+    let tile_merge = (1..=chunks).map(|nch| prep(&format!("tile merge {nch}"), &mut |p, b| e.merge(p, b, a, t, nch))).collect::<Result<Vec<_>>>()?;
+    let readout = prep("readout", &mut |p, b| {
+        e.select(p, b)?;
+        e.readout(p, b)
+    })?;
+    Ok(Programs { widths, step, tile, tile_chunks, tile_merge, readout })
 }
 
 /// Copies a checkpoint matrix `[n][k]` into its padded device matrix, zero beyond the source.
@@ -456,34 +458,28 @@ impl Resident {
             return Err(format!("decode position {pos} beyond the {}-position load", self.layout.ctx).into());
         }
         self.put_words(self.layout.cursor, &[pos])?;
-        let nch = (pos / CHUNK + 1) as usize;
         lease.before_program()?;
         let Self { session, progs, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let mut seq: Vec<&PreparedDag> = Vec::with_capacity(pr.step.len() * (nch + 2));
-        for (i, sg) in pr.step.iter().enumerate() {
-            seq.push(sg);
-            if let Some(chunks) = pr.step_chunks.get(i) {
-                seq.extend(&chunks[..nch]);
-                seq.push(&pr.step_merge[nch - 1]);
-            }
-        }
+        let i = width_for(&pr.widths, pos).ok_or("a step past the widest programs")?;
+        let seq: Vec<&PreparedDag> = pr.step[i].iter().collect();
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 step")?;
         Ok(())
     }
 
     /// Programs for a check, built on this load's buffers with one more staging of the kernels.
-    pub(crate) fn probes(&mut self, kernels_dir: &Path, builders: Vec<(String, Builder<'_>)>) -> Result<Vec<PreparedDag>> {
+    pub(crate) fn probes(&mut self, kernels_dir: &Path, builders: Vec<(String, Builder<'_>)>) -> Result<Vec<(PreparedDag, Vec<String>)>> {
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let staged = texts.stage(&mut self.session)?;
         let kernels = Kernels::card(staged);
         let emit = Emit { k: &kernels, l: &self.layout, cap: self.layout.d.softcap };
         let mut out = Vec::with_capacity(builders.len());
         for (what, f) in builders {
-            match prepare(&mut self.session, &emit, &what, |p, b| f(&emit, p, b)) {
-                Ok(d) => out.push(d),
+            let mut labels = Vec::new();
+            match prepare_named(&mut self.session, &emit, &what, |p, b| f(&emit, p, b), Some(&mut labels)) {
+                Ok(d) => out.push((d, labels)),
                 Err(e) => {
-                    for d in out {
+                    for (d, _) in out {
                         let _ = self.session.release(d);
                     }
                     return Err(e);
@@ -498,26 +494,17 @@ impl Resident {
         lease.before_program()?;
         let Self { session, progs, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let mut v: Vec<&PreparedDag> = Vec::with_capacity(seq.len());
-        for p in seq {
-            v.push(match *p {
-                Probe::Own(d) => d,
-                Probe::Chunk { tile, global, chunk } => {
-                    let c = if tile { &pr.tile_chunks } else { &pr.step_chunks };
-                    &c[global][chunk]
-                }
-                Probe::Merge { tile, nch } => {
-                    let m = if tile { &pr.tile_merge } else { &pr.step_merge };
-                    &m[nch - 1]
-                }
-                Probe::TilePost(layer) => match pr.tile.get(layer) {
-                    Some(TileProg::Global { post, .. }) => post,
-                    _ => return Err(format!("layer {layer} has no tile tail program").into()),
-                },
-            });
-        }
+        let v = seq.iter().map(|p| p.resolve(pr)).collect::<Result<Vec<_>>>()?;
         session.run_sequence(&v)?;
         Ok(())
+    }
+
+    /// Runs one probe program once with queue markers: its engine coverage and dispatches.
+    pub(crate) fn trace(&mut self, p: &Probe<'_>, lease: &Lease) -> Result<(crate::engine::direct_trace::Split, Vec<crate::engine::direct_trace::Step>)> {
+        lease.before_program()?;
+        let Self { session, progs, .. } = &mut *self;
+        let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
+        crate::engine::direct_trace::capture(session, p.resolve(pr)?)
     }
 
     /// Writes the pass inputs of a probe: token ids, the first position, the readout row.
@@ -578,9 +565,28 @@ pub(crate) type Builder<'f> = Box<dyn FnOnce(&Emit<'_>, &mut Prog, Bind<'_, '_>)
 /// One program of a probe sequence.
 pub(crate) enum Probe<'a> {
     Own(&'a PreparedDag),
-    Chunk { tile: bool, global: usize, chunk: usize },
-    Merge { tile: bool, nch: usize },
+    TileChunk { global: usize, chunk: usize },
+    TileMerge(usize),
     TilePost(usize),
+    /// Program `part` of a step over the narrowest width (the last one ends with the readout).
+    Step(usize),
+}
+
+impl Probe<'_> {
+    fn resolve<'p>(&'p self, pr: &'p Programs<PreparedDag>) -> Result<&'p PreparedDag> {
+        Ok(match *self {
+            Probe::Own(d) => d,
+            Probe::TileChunk { global, chunk } => {
+                pr.tile_chunks.get(global).and_then(|c| c.get(chunk)).ok_or_else(|| format!("no chunk program {global}/{chunk}"))?
+            }
+            Probe::TileMerge(nch) => nch.checked_sub(1).and_then(|i| pr.tile_merge.get(i)).ok_or_else(|| format!("no merge program for {nch} chunks"))?,
+            Probe::TilePost(layer) => match pr.tile.get(layer) {
+                Some(TileProg::Global { post, .. }) => post,
+                _ => return Err(format!("layer {layer} has no tile tail program").into()),
+            },
+            Probe::Step(part) => pr.step[0].get(part).ok_or_else(|| format!("no step program {part}"))?,
+        })
+    }
 }
 
 #[cfg(test)]

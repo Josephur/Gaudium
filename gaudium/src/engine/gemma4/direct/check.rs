@@ -4,9 +4,11 @@
 //! order (rounded to bf16 where the card stores bf16). Then the whole model generates greedily.
 use super::engine::admit;
 use super::plan::TILE;
-use super::program::Prog;
+use super::program::{groups, Prog};
 use super::runtime::{Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
+use crate::engine::qwen4::direct::device::Lease;
+use g2cf_exec::runtime::dag::PreparedDag;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::EngineConfig;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -241,29 +243,67 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
 pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
     vec![
         (format!("check tile layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
-            e.embed(p, b, TILE)?;
             let a = &e.l.tile;
+            e.embed(p, b, sl, a, TILE)?;
             e.pre(p, b, sl, a, TILE)?;
             e.ring(p, b, sl, a, TILE)?;
-            e.post(p, b, sl, a, TILE)
+            e.post(p, b, sl, a, a.h, TILE)
         })),
         (format!("check tile layer {gl} front"), Box::new(move |e, p: &mut Prog, b| {
-            e.embed(p, b, TILE)?;
+            e.embed(p, b, gl, &e.l.tile, TILE)?;
             e.pre(p, b, gl, &e.l.tile, TILE)
         })),
         (format!("check step layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
-            e.embed(p, b, 1)?;
             let a = &e.l.step[sl];
+            e.embed(p, b, sl, a, 1)?;
             e.pre(p, b, sl, a, 1)?;
             e.ring(p, b, sl, a, 1)?;
-            e.post(p, b, sl, a, 1)
+            e.post(p, b, sl, a, e.l.fin, 1)
         })),
-        (format!("check step layer {gl} front"), Box::new(move |e, p: &mut Prog, b| {
-            e.embed(p, b, 1)?;
-            e.pre(p, b, gl, &e.l.step[gl], 1)
+        (format!("check step layer {gl}"), Box::new(move |e, p: &mut Prog, b| {
+            let a = &e.l.step[gl];
+            e.embed(p, b, gl, a, 1)?;
+            e.pre(p, b, gl, a, 1)?;
+            e.chunks(p, b, gl, 1, 0, 1)?;
+            e.merge(p, b, a, 1, 1)?;
+            e.post(p, b, gl, a, e.l.fin, 1)
         })),
-        (format!("check step layer {gl} tail"), Box::new(move |e, p: &mut Prog, b| e.post(p, b, gl, &e.l.step[gl], 1))),
     ]
+}
+
+/// Times the check's programs, a tile's chunk and a step's outer programs once each with queue
+/// markers, and prints every dispatch with the operations it ran.
+fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]) {
+    let last = groups(&res.layout.d).len() - 1;
+    let named = |i: usize| (Probe::Own(&progs[i].0), Some(&progs[i].1));
+    let runs = [
+        ("step sliding layer", named(2)),
+        ("step global layer", named(3)),
+        ("tile sliding layer", named(0)),
+        ("tile global front", named(1)),
+        ("tile chunk", (Probe::TileChunk { global: 0, chunk: 0 }, None)),
+        ("step first program", (Probe::Step(0), None)),
+        ("step last program", (Probe::Step(last), None)),
+    ];
+    for (what, (probe, labels)) in runs {
+        match res.trace(&probe, lease) {
+            Ok((split, steps)) => {
+                println!("[g4-direct-trace] {what}: {split}");
+                for s in steps {
+                    let ops: Vec<&str> = s.nodes.iter().map(|&n| labels.and_then(|l| l.get(n)).map_or("", |l| l.as_str())).collect();
+                    println!(
+                        "[g4-direct-trace] {what} {} {:.2}..{:.2} ({:.2} us) nodes {:?} {ops:?}",
+                        s.engine,
+                        s.start as f64 / 50.0,
+                        s.end as f64 / 50.0,
+                        s.end.saturating_sub(s.start) as f64 / 50.0,
+                        s.nodes
+                    );
+                }
+            }
+            Err(e) => println!("[g4-direct-trace] {what}: no trace: {e}"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,11 +313,11 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
     let measured = (|| -> Reply<Vec<(usize, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         let mut out = Vec::new();
         for (layer, tile_seq, step_seq) in [
-            (sl, vec![Probe::Own(&progs[0])], vec![Probe::Own(&progs[2])]),
+            (sl, vec![Probe::Own(&progs[0].0)], vec![Probe::Own(&progs[2].0)]),
             (
                 gl,
-                vec![Probe::Own(&progs[1]), Probe::Chunk { tile: true, global: 0, chunk: 0 }, Probe::Merge { tile: true, nch: 1 }, Probe::TilePost(gl)],
-                vec![Probe::Own(&progs[3]), Probe::Chunk { tile: false, global: 0, chunk: 0 }, Probe::Merge { tile: false, nch: 1 }, Probe::Own(&progs[4])],
+                vec![Probe::Own(&progs[1].0), Probe::TileChunk { global: 0, chunk: 0 }, Probe::TileMerge(1), Probe::TilePost(gl)],
+                vec![Probe::Own(&progs[3].0)],
             ),
         ] {
             res.inputs(&ids[..rows], 0).map_err(|e| e.to_string())?;
@@ -294,7 +334,10 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
         }
         Ok(out)
     })();
-    for p in progs {
+    if measured.is_ok() {
+        trace(res, lease, &progs);
+    }
+    for (p, _) in progs {
         let _ = res.release(p);
     }
     let measured = measured?;

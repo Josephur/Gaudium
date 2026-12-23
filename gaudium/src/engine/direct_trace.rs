@@ -8,7 +8,7 @@ use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag},
-    trace::Engine,
+    trace::{Engine, Interval},
 };
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -81,37 +81,50 @@ impl std::fmt::Display for Split {
 }
 
 /// Run `dag` once with queue markers. The program really executes, so its inputs must be
-/// valid memory (their contents do not matter for the timing).
+/// valid memory (their contents do not matter for the timing). A program the per-fence trace
+/// does not take (one with pipelined dispatches) is traced by whole lists: each step's window
+/// then starts when its list is fetched, before its own fences, so only the ends compare.
 pub(crate) fn capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>), Error> {
+    if dag.split_queue_trace_pages().is_err() {
+        let q = s.run_sequence_queues(&[dag])?;
+        let windows = q.workers.iter().map(|w| (w.dispatch, w.interval));
+        return Ok((Split::of(q.coverage.span_ticks, &q.coverage.ticks), steps_of(dag, q.coverage.origin, windows)));
+    }
     let mut plan = s.prepare_split_queue_trace(&[dag])?;
     let shot = s.run_prepared_split_queues(&mut plan);
     s.release_split_queue_trace(plan)?;
     let q = shot?.queues;
     let cover = &q.post_fence_coverage;
+    let windows = q.workers.iter().map(|w| (w.dispatch, w.post_fence_interval));
+    Ok((Split::of(cover.span_ticks, &cover.ticks), steps_of(dag, cover.origin, windows)))
+}
+
+/// One step per dispatch: the union of its workers' windows, from `origin`.
+fn steps_of(dag: &PreparedDag, origin: u64, windows: impl Iterator<Item = (usize, Interval)>) -> Vec<Step> {
     let mut steps: BTreeMap<usize, Step> = BTreeMap::new();
-    for w in &q.workers {
-        let start = w.post_fence_interval.start.wrapping_sub(cover.origin);
-        let end = w.post_fence_interval.end.wrapping_sub(cover.origin);
-        let engine = match w.envelope.engine {
+    for (dispatch, w) in windows {
+        let start = w.start.wrapping_sub(origin);
+        let end = w.end.wrapping_sub(origin);
+        let engine = match w.engine {
             Engine::Mme => "mme",
             Engine::Tpc => "tpc",
             Engine::Edma => "edma",
             Engine::Pdma => "pdma",
         };
         steps
-            .entry(w.dispatch)
+            .entry(dispatch)
             .and_modify(|p| {
                 p.start = p.start.min(start);
                 p.end = p.end.max(end);
             })
             .or_insert_with(|| Step {
                 engine,
-                nodes: dag.dispatch_nodes(w.dispatch).map(<[usize]>::to_vec).unwrap_or_default(),
+                nodes: dag.dispatch_nodes(dispatch).map(<[usize]>::to_vec).unwrap_or_default(),
                 start,
                 end,
             });
     }
-    Ok((Split::of(cover.span_ticks, &cover.ticks), steps.into_values().collect()))
+    steps.into_values().collect()
 }
 
 /// `GAUDIUM_DIRECT_SOB_AUDIT=N`: after each program the host reads only the

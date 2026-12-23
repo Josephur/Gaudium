@@ -91,15 +91,14 @@ pub(crate) struct Ring {
     /// Partial output f32 `{dh, gq rows, nkv}`, statistics f32 `{64, 2, gq rows, nkv}`.
     pub(crate) part: Span,
     pub(crate) stats: Span,
-    /// Normalised output f32 `{dh, gq rows, nkv}`.
-    pub(crate) ao: Span,
 }
 
 /// The buffers one layer writes during a pass of `rows` rows, at the widest layer kind's
 /// widths. A narrower layer uses the leading bytes of each.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Acts {
-    /// Norms of the input and of the attention residual, the A operands of the projections
+    /// Norms of the layer's input (written by the layer before) and of the attention residual,
+    /// the A operands of the projections
     /// (`[rows][hp]`, zero beyond `hid`).
     pub(crate) h: Span,
     pub(crate) h2: Span,
@@ -109,15 +108,13 @@ pub(crate) struct Acts {
     pub(crate) v: Span,
     /// Attention core, the A operand of `W_o` (`[rows][nh dh]`).
     pub(crate) core: Span,
-    /// `W_o core` and its norm (`[rows][hp]`).
+    /// `W_o core` (`[rows][hp]`).
     pub(crate) o: Span,
-    pub(crate) pa: Span,
-    /// MLP gate, up, product (`[rows][inter]`), `W_down m` and its norm (`[rows][hp]`).
+    /// MLP gate, up, product (`[rows][inter]`) and `W_down m` (`[rows][hp]`).
     pub(crate) gate: Span,
     pub(crate) up: Span,
     pub(crate) m: Span,
     pub(crate) mo: Span,
-    pub(crate) pf: Span,
     pub(crate) ring: Ring,
 }
 
@@ -134,8 +131,6 @@ pub(crate) struct Glob {
     /// `{64, 2, gq rows, nkv chunks}`, chunk-major.
     pub(crate) part: Span,
     pub(crate) stats: Span,
-    /// Combined output f32 `{dh, gq rows, nkv}`.
-    pub(crate) ao: Span,
 }
 
 /// Bytes of a plan by category, the memory report's lines.
@@ -177,9 +172,9 @@ pub(crate) struct Layout {
     pub(crate) layers: Vec<LayerWeights>,
     /// Keys and values of the layers that own them.
     pub(crate) kv: Vec<Option<LayerKv>>,
-    /// Residual stream `[TILE][hp]`: the pass input and every layer's output (`x[0]`), the
-    /// attention residual (`x[1]`), the MLP residual (`x[2]`). A step uses the leading rows.
-    pub(crate) x: [Span; 3],
+    /// Residual stream `[TILE][hp]`: the pass input and every layer's output (`x[0]`), and the
+    /// attention residual (`x[1]`). A step uses the leading rows.
+    pub(crate) x: [Span; 2],
     /// Gathered embedding rows `[TILE][hp]`.
     pub(crate) emb: Span,
     /// The buffers of a prompt tile, shared by its layers (one program per layer).
@@ -189,12 +184,11 @@ pub(crate) struct Layout {
     /// Global attention, sized for a tile; a step uses the leading rows of each chunk.
     pub(crate) glob: Glob,
     /// Token ids `[TILE]` i32 (the step's argmax lands in word 0), the pass's first position
-    /// (word 0), the readout's row of `x[0]` (word 0).
+    /// (word 0), the readout's row of a tile (word 0).
     pub(crate) ids: Span,
     pub(crate) cursor: Span,
     pub(crate) sel: Span,
-    /// The readout: the selected row and its norm (`[hp]`), logits and capped logits `[vocab]`.
-    pub(crate) last: Span,
+    /// The readout: the final norm of the selected row (`[hp]`), logits and capped logits `[vocab]`.
     pub(crate) fin: Span,
     pub(crate) logits: Span,
     pub(crate) capped: Span,
@@ -270,19 +264,16 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, total: &mut u64) -> Result
         v: take(r * pad_n(kv_w) * bf)?,
         core: take(r * q_w * bf)?,
         o: take(r * hp * bf)?,
-        pa: take(r * hp * bf)?,
         gate: take(r * pad_n(inter) * bf)?,
         up: take(r * pad_n(inter) * bf)?,
         m: take(r * pad_n(inter) * bf)?,
         mo: take(r * hp * bf)?,
-        pf: take(r * hp * bf)?,
         ring: Ring {
             qb: take(s_dh * rows_s * s_nkv * bf)?,
             scores: take(d.ring * rows_s * s_nkv * 4)?,
             probs: take(d.ring * rows_s * s_nkv * bf)?,
             part: take(s_dh * rows_s * s_nkv * 4)?,
             stats: take(STATS_ROW * rows_s * s_nkv)?,
-            ao: take(s_dh * rows_s * s_nkv * 4)?,
         },
     })
 }
@@ -406,7 +397,7 @@ impl Layout {
         // Activations: shared by the layers of a tile, one set per layer in a step.
         let t = u64::from(TILE);
         let mut ab = 0u64;
-        let x = [vec(&mut a, t * hp * bf, &mut ab)?, vec(&mut a, t * hp * bf, &mut ab)?, vec(&mut a, t * hp * bf, &mut ab)?];
+        let x = [vec(&mut a, t * hp * bf, &mut ab)?, vec(&mut a, t * hp * bf, &mut ab)?];
         let emb = vec(&mut a, t * hp * bf, &mut ab)?;
         let tile = acts(&mut a, d, TILE, hp, &mut ab)?;
         let mut step = Vec::with_capacity(d.n_layers);
@@ -425,7 +416,6 @@ impl Layout {
             probs: vec(&mut a, u64::from(CHUNK) * rows_g * g_nkv * bf, &mut sb)?,
             part: vec(&mut a, g_dh * rows_g * g_nkv * chunks * 4, &mut sb)?,
             stats: vec(&mut a, STATS_ROW * rows_g * g_nkv * chunks, &mut sb)?,
-            ao: vec(&mut a, g_dh * rows_g * g_nkv * 4, &mut sb)?,
         };
         bytes.attn = sb;
 
@@ -433,7 +423,6 @@ impl Layout {
         let ids = vec(&mut a, t * 4, &mut io)?;
         let cursor = vec(&mut a, LINE, &mut io)?;
         let sel = vec(&mut a, LINE, &mut io)?;
-        let last = vec(&mut a, hp * bf, &mut io)?;
         let fin = vec(&mut a, hp * bf, &mut io)?;
         let logits = vec(&mut a, d.vocab * bf, &mut io)?;
         let capped = vec(&mut a, d.vocab * bf, &mut io)?;
@@ -461,7 +450,6 @@ impl Layout {
             ids,
             cursor,
             sel,
-            last,
             fin,
             logits,
             capped,
@@ -551,13 +539,13 @@ mod tests {
         v.extend(l.x);
         v.push(l.emb);
         for a in std::iter::once(&l.tile).chain(&l.step) {
-            v.extend([a.h, a.h2, a.q, a.k, a.v, a.core, a.o, a.pa, a.gate, a.up, a.m, a.mo, a.pf]);
+            v.extend([a.h, a.h2, a.q, a.k, a.v, a.core, a.o, a.gate, a.up, a.m, a.mo]);
             let r = a.ring;
-            v.extend([r.qb, r.scores, r.probs, r.part, r.stats, r.ao]);
+            v.extend([r.qb, r.scores, r.probs, r.part, r.stats]);
         }
         let g = l.glob;
-        v.extend([g.qb, g.scores, g.probs, g.part, g.stats, g.ao]);
-        v.extend([l.ids, l.cursor, l.sel, l.last, l.fin, l.logits, l.capped]);
+        v.extend([g.qb, g.scores, g.probs, g.part, g.stats]);
+        v.extend([l.ids, l.cursor, l.sel, l.fin, l.logits, l.capped]);
         v
     }
 

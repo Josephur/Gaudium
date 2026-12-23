@@ -6,6 +6,8 @@
 //  out0 ao     f32 {64 GA_NV2, R, G}: ao[:, r, g] = sum_ch w_ch ao_part[:, r, ch G + g] / sum_ch w_ch s_ch,  w_ch = exp(m_ch - max_ch m_ch)
 //  nch = 1 (a sliding layer's ring) is the plain 1 / s normalisation. Channel order as stored by the PV GEMM (the V rows' lane order).
 //  index space 2-D: dim0 = R, dim1 = G.   scalars: nch
+//  -DCORE (gaudium_ga_core): the output is what gaudium_ga_post makes of ao, in the same pass: core bf16 {64 GA_NV2 NH, T}, head
+//  h = GQ g + hl of row r = hl T + t at channels 64 GA_NV2 h, natural channel order.   scalars: nch, T, GQ, G
 #ifndef GA_NV2
 #define GA_NV2 4
 #endif
@@ -19,11 +21,19 @@
     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
 
+#ifdef CORE
+#define OUT2(b_, lo_, hi_) { float128 _o; _o.v1 = (lo_) * inv; _o.v2 = (hi_) * inv; \
+    v_bf16_st_tnsr(((int5){64 * GA_NV2 * (g * GQ + row / T) + 128 * (b_), row % T, 0, 0, 0}), core, v_convert_f32_to_bf16_all_b(_o)); }
+void main(tensor ao_part, tensor stats, tensor core, int nch, int T, int GQ, int G)
+#else
 void main(tensor ao_part, tensor stats, tensor ao, int nch)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
+#ifndef CORE
     const int G = get_dim_size(ao, 2);
+#endif
     const float NEG = -1e30f;
     for (int g = idx[1]; g < idx[1] + isz[1]; ++g) {
         for (int row = idx[0]; row < idx[0] + isz[0]; ++row) {
@@ -52,6 +62,12 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 #endif
             }
             float64 inv = v_reciprocal_f32(S);
+#ifdef CORE
+            OUT2(0, o0, o1) OUT2(1, o2, o3)
+#if GA_NV2 == 8
+            OUT2(2, o4, o5) OUT2(3, o6, o7)
+#endif
+#else
             int5 oc = {0, row, g, 0, 0};
             v_f32_st_tnsr(oc, ao, o0 * inv); oc[0] = 64;
             v_f32_st_tnsr(oc, ao, o1 * inv); oc[0] = 128;
@@ -62,6 +78,7 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             v_f32_st_tnsr(oc, ao, o5 * inv); oc[0] = 384;
             v_f32_st_tnsr(oc, ao, o6 * inv); oc[0] = 448;
             v_f32_st_tnsr(oc, ao, o7 * inv);
+#endif
 #endif
         }
     }
