@@ -14,6 +14,7 @@ use crate::engine::insight::direct::{
     observer::{Observer, Reports},
     Step, Taps, VerifiedArcs,
 };
+use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_vit::{
     qwen_vl::{self, Encoder, Fault, QwenVision},
     DirectVit, Tower,
@@ -111,6 +112,18 @@ pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Op
 // has to fit in the short QK and PV views.
 pub(super) fn short_pair(pos: usize) -> bool {
     pos.checked_add(2 * ROWS).is_some_and(|end| end <= 512)
+}
+
+/// Rows of a tile of a calibration prompt.
+const CALIBRATED: u32 = 128;
+/// The sites after each section of a prompt program.
+type Sites = BTreeMap<(u32, bool, Attention), Vec<Vec<Site>>>;
+/// What a calibration load reads after each section of a tile, of whose rows the first `rows` hold
+/// tokens.
+struct Reading {
+    sites: Sites,
+    into: Calibration,
+    rows: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,6 +263,7 @@ pub(super) struct Runner<'a> {
     draft_skip: usize,
     /// The first of the tokenizer's added tokens (chat and media markers), all past its words.
     first_special: u32,
+    calib: Option<Reading>,
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
@@ -731,6 +745,11 @@ impl Runner<'_> {
             } else if let Part::Run(cmd) = buf {
                 submit(cmd)?;
             }
+            if let Some(c) = self.calib.as_ref().filter(|_| matches!(which, RunPart::Prompt { .. })) {
+                let sites = c.sites.get(&(w, odd, view)).ok_or("a prompt tile without calibration sites")?;
+                self.s.audit_sobs()?;
+                c.into.fold(self.s, self.slab, sites.get(index).ok_or("missing calibration sites")?, c.rows)?;
+            }
             if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
                     place_images(self.s, self.slab, self.layout, img, "x0", pos, w)?;
@@ -766,6 +785,18 @@ impl Runner<'_> {
         let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
         self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
+    }
+    /// Reads one tile of a calibration prompt with the ordinary programs. The tiles are narrow
+    /// enough that every layer keeps its inputs in HBM.
+    fn calibrate(&mut self, tokens: &[u32], pos: usize, odd: bool) -> Result<()> {
+        let mut ids = [0u32; CALIBRATED as usize];
+        let ids = &mut ids[..prompt_width(tokens.len())];
+        ids[..tokens.len()].copy_from_slice(tokens);
+        self.calib.as_mut().ok_or("not a calibration load")?.rows = tokens.len();
+        self.put("ids", ids)?;
+        self.put("cursor", &[pos as u32])?;
+        self.recur(TILE_ROWS, &[0, tokens.len() as u32])?;
+        self.part(ids.len() as u32, odd, RunPart::Prompt { spine: false, batched: false }, pos as u32)
     }
     // Only the final valid hidden row feeds the one-row readout. Its bank
     // also holds the cached readout when the next request reuses this prefix.
@@ -1253,6 +1284,7 @@ pub(super) fn run(
         let mut tall_stages = None;
         let mut glue = false;
         let mut programs = vec![];
+        let mut sites = Sites::new();
         let mut readout_parts = vec![];
         let mut samples = vec![];
         let prompt_stages_each = stagger::stages(&layout);
@@ -1404,6 +1436,9 @@ pub(super) fn run(
                             }
                             readout_parts.push(((w, odd), full, slim));
                         }
+                    }
+                    if load.calib.is_some() && matches!(w, 64 | CALIBRATED) {
+                        sites.insert((w, odd, view), step::sites::sites(&g, views, &parts, &load.model)?);
                     }
                     if keep {
                         programs.push(((w, odd, view), false, parts));
@@ -1661,6 +1696,7 @@ pub(super) fn run(
                 _ => 0,
             },
             draft_skip: 0,
+            calib: load.calib.clone().map(|c| Reading { sites, into: c, rows: 0 }),
             first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
         };
         runner.verify()?;
@@ -1953,6 +1989,16 @@ impl Runner<'_> {
             report.park = cache.park_last();
         }
         self.reset()?;
+        if let Some(cal) = &load.calib {
+            let mut odd = false;
+            let read = cal.run(&r.prompt, CALIBRATED as usize, &r.stop, |tokens, pos| {
+                self.calibrate(tokens, pos, odd).map_err(|e| e.to_string())?;
+                odd = !odd;
+                self.live.prefill_progress((pos + tokens.len()) as u64);
+                Ok(())
+            })?;
+            return Ok(done(GenReport { method: "FP8 calibration".into(), ..read }, None));
+        }
         let mut reader = Readout::new(p, prompt, load.model.vocab);
         let remote = load.remote.as_deref();
         let device_sample = super::sampler::supported(p) && !remote.is_some_and(|c| c.needs_row());

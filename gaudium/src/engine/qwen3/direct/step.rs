@@ -7,6 +7,7 @@ mod identity;
 mod list;
 mod order;
 pub(super) mod pages;
+pub(super) mod sites;
 pub(super) mod stagger;
 pub(super) mod tall;
 mod windows;

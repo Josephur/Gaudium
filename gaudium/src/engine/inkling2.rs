@@ -4358,8 +4358,8 @@ impl Inkling2Engine {
         Ok(Some(engine))
     }
 
-    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
-        self.cal.as_ref().map(|c| c.table())
+    pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.cal.clone()
     }
 
     pub fn spec(&self) -> &ModelSpec {
