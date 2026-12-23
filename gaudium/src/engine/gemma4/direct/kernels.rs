@@ -717,6 +717,9 @@ enum Table<'k> {
     Card(TableKernels<'k>),
     #[cfg_attr(not(test), allow(dead_code))]
     Host { code: Vec<Authenticated<'k>>, owned: Vec<Span>, text: Span },
+    /// No kernel files: each launch is checked against its contract and written down.
+    #[cfg(test)]
+    Dry(std::cell::RefCell<Vec<String>>),
 }
 
 pub(crate) struct Kernels<'k> {
@@ -805,7 +808,34 @@ impl<'k> Kernels<'k> {
         Ok(Self { table: Table::Host { code, owned, text } })
     }
 
+    /// The table without its kernel files. A copy stands in for each launch.
+    #[cfg(test)]
+    pub(crate) fn dry() -> Self {
+        Self { table: Table::Dry(Default::default()) }
+    }
+
+    /// The launches written down since the last call.
+    #[cfg(test)]
+    pub(crate) fn launches(&self) -> Vec<String> {
+        match &self.table {
+            Table::Dry(all) => all.take(),
+            _ => Vec::new(),
+        }
+    }
+
     fn go(&self, b: Bind<'_, '_>, k: K, t: &[Tensor], s: &[u32], g: [u32; 2]) -> Result<Operation> {
+        #[cfg(test)]
+        if let Table::Dry(all) = &self.table {
+            let def = &KERNELS[k as usize];
+            if (t.len(), s.len()) != (def.operands.len(), def.scalars) {
+                return Err(format!("{}: {} operands, {} scalars", def.file, t.len(), s.len()).into());
+            }
+            (def.validate)(t, s, &space(g)).map_err(|e| format!("{}: {e}", def.file))?;
+            all.borrow_mut().push(format!("{} {t:?} {s:?} {g:?}", def.file));
+            let line = |at: u64| Ok::<_, Box<dyn std::error::Error>>(g2cf_exec::arena::Arena::hbm(at, 4096)?.backing().subspan(0, 128)?);
+            let from = t[0].buffer.address() & !4095;
+            return Ok(Operation::Edma(g2cf_exec::packets::dag::EdmaTransfer::linear(line(from)?, line(from ^ (1 << 38))?, 128, Bf16)?));
+        }
         let launch = match (b, &self.table) {
             (Bind::Card(b), Table::Card(table)) => table.launch_tensors(b, k as usize, t, s, space(g))?,
             (Bind::Host(_), Table::Host { code, owned, text }) => code[k as usize]

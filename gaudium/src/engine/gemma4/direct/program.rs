@@ -117,6 +117,21 @@ impl Prog {
         self.second = Some(self.ops.len());
     }
 
+    /// The operations as text: each product, a kernel's place, and the bytes each touches.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> String {
+        let op = |op: &Operation| match op {
+            Operation::Gemm(g) => format!("{g:?}"),
+            Operation::Fp32(g) => format!("{g:?}"),
+            Operation::DenseF32(g) => format!("{g:?}"),
+            Operation::Edma(_) => "launch".into(),
+            _ => "other".into(),
+        };
+        let mut out: Vec<String> = self.ops.iter().zip(&self.bytes).map(|(o, b)| format!("{} {:?} {:?}", op(o), b.reads, b.writes)).collect();
+        out.push(format!("{:?} {:?}", self.second, self.control));
+        out.join("\n")
+    }
+
     /// Each operation's name for a timing report: the mark it falls under and its kind.
     pub(crate) fn labels(&self) -> Vec<String> {
         self.ops

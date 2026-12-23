@@ -1160,6 +1160,40 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, files: &[Vec<u8>]
     Ok(ops)
 }
 
+/// Every program of a load as text, its launches, products and the bytes each touches, built
+/// without kernel files: what a change to one size must leave alone in the others.
+#[cfg(test)]
+pub(super) fn programs_text(d: &G4Dims, ctx: u32, beside: &Extra) -> Result<String> {
+    struct Text<'a> {
+        k: &'a Kernels<'a>,
+        out: String,
+    }
+    impl Prepare for Text<'_> {
+        type P = ();
+
+        fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<()> {
+            let mut p = Prog::default();
+            f(&mut p, Bind::Host(&[]))?;
+            self.out += &format!("{what}\n{}\n{}\n", p.text(), self.k.launches().join("\n"));
+            Ok(())
+        }
+
+        fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<()>> {
+            self.make(what, f).map(Some)
+        }
+
+        fn release(&mut self, _: Vec<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+    let layout = Layout::plan(d, ctx, beside)?;
+    let k = Kernels::dry();
+    let ks: Vec<u32> = beside.draft.iter().flat_map(|x| [x.k, x.k.div_ceil(2)]).collect();
+    let mut m = Text { k: &k, out: String::new() };
+    build_programs(&Emit::new(&k, &layout), &ks, &|_| {}, &mut m)?;
+    Ok(m.out)
+}
+
 /// Emits one check program.
 pub(crate) type Builder<'f> = Box<dyn FnOnce(&Emit<'_>, &mut Prog, Bind<'_, '_>) -> Result<()> + 'f>;
 
@@ -1224,6 +1258,21 @@ mod tests {
             let [none, few, all] = [0, 45, usize::MAX].map(ops);
             assert!(none > 0 && none <= few && few <= all && (ctx < 40_960 || none < few && few < all), "{none} {few} {all}");
         }
+    }
+
+    /// The programs of the sizes that were qualified on the card. A change here needs that again.
+    #[test]
+    fn qualified_sizes_keep_their_programs() {
+        let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
+        let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
+        let digest = |spec, soft, fp8| {
+            let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
+            let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let all = programs_text(&d, 12_288, &Extra { soft, draft, suppress: vec![[258_882, 2]] }).unwrap();
+            crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string()
+        };
+        let got = [digest(b12(), soft, false), digest(b12(), soft, true), digest(b31(), towered, false), digest(b31(), towered, true)];
+        assert_eq!(got, ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
     }
 
     #[test]
