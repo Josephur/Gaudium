@@ -1085,8 +1085,8 @@ mod tests {
     #[test]
     fn a_live_state_of_any_number_of_spans_lowers_to_pipelined_programs() {
         use g2cf_exec::packets::{dag::Dag, SyncPool};
-        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
-        let commands = arena.persistent(4 << 20, 1 << 20).unwrap();
+        let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+        let mut arena = Arena::hbm(0x1001_6001_0000_0000, 8 << 30).unwrap();
         let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
         // the sizes of Qwen4-35B-A3B with DFlash2 at 131,072 positions
         let sizes = [923_277_568, 1024, 13_107_968, 19_961_856, 1_310_720];
