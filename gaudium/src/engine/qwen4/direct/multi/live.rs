@@ -1042,12 +1042,12 @@ impl<'a, 'b> Resident<'a, 'b> {
                 group::COMB_PAD
             );
         }
-        self.keep_positions(setup, loaded.iter().copied().max().unwrap_or(8))?;
+        self.keep_positions(setup, kept::grid(loaded.iter().copied()))?;
         Ok(loaded)
     }
 
-    /// Prepares the kept prompt positions, on multiples of `tile` rows, the widest prompt block of
-    /// the load. Last: a prompt width speeds up every request, so where the command space is short
+    /// Prepares the kept prompt positions, on multiples of `tile` rows ([`kept::grid`]).
+    /// Last: a prompt width speeds up every request, so where the command space is short
     /// it is a position that is left out.
     fn keep_positions(&mut self, setup: &Setup, tile: u64) -> Result<()> {
         let [slots, bytes] = setup.kept;
