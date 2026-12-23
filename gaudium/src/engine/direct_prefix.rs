@@ -906,7 +906,7 @@ impl Disk {
     /// Decides where the request with this prompt, that starts at row `from`, is saved. `whole`:
     /// the state it leaves is one any later request can take.
     pub(super) fn plan(&mut self, form: usize, prompt: &[i32], from: u64, tile: u64, whole: bool) -> Result<()> {
-        self.due = None;
+        self.forget();
         let store = self.stores.get(form).ok_or("no store for this form of positions")?;
         let Some(at) = store.save_at() else { return Ok(()) };
         let len = prompt.len() as u64;
@@ -930,6 +930,12 @@ impl Disk {
             Err(why) => not(why),
         }
         Ok(())
+    }
+
+    /// A new request: nothing of the one before it, which may have been cancelled, is saved.
+    // TODO(rusty-bends-overhaul): a state is only ever saved under the token ids of its request.
+    pub(super) fn forget(&mut self) {
+        self.due = None;
     }
 
     /// The row this request is saved at.

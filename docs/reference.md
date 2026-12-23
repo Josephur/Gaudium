@@ -470,6 +470,22 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         read back right, else the load says why and copies by d2d;
                         Muse Glimmer Direct always copies by its own eDMA programs;
                         needs --prefix-park-gb
+  --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
+                        whose prompt starts like one saved in <dir> (absolute; made
+                        for its user only) copies that part from disk and reads only
+                        the rest, in any later process. Direct Qwen3.8 with one lane
+                        and a context above 4,096. A file is taken only by a load of
+                        the same checkpoint, drafter, weight and K/V formats and
+                        positions, and only when every checksum holds; otherwise the
+                        log says why and the prompt is read. A restored prompt skips
+                        the code that reads prompts: never use one to qualify a
+                        change of that code (see docs/prompt-store.md)
+  --prompt-save <last|N>
+                        Also save prompts there: at the last position before the end
+                        the engine can resume from, or at the last one up to row N.
+                        32 KiB a row with FP8 K/V, 64 with BF16, checked against the
+                        free space first; the files hold the prompt; needs
+                        --prompt-store
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)

@@ -729,6 +729,9 @@ impl Reuse {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let may_park = self.book.may_park();
         let images = positions_id(positions);
+        if let Some(disk) = self.disk.as_mut() {
+            disk.forget();
+        }
         let restored = self.kept.unpark(s, &ids, images.as_slice(), wanted, may_park, &guard(lease)).and_then(|parked| {
             let Some(disk) = self.disk.as_ref().filter(|_| wanted) else {
                 return Ok(parked);
