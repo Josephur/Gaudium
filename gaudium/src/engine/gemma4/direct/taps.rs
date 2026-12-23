@@ -85,12 +85,12 @@ impl TapSource for Rows<'_> {
     }
 }
 
-/// Binds the readers, after authenticated discovery and before the first model program. `name`:
-/// the model as the observatory shows it; `widths`: the rows a step may run.
-pub(super) fn bind(plan: DirectPlan, l: &Layout, widths: &[u32], hbm: ResidentBuffer, name: &str, session: &mut DagSession, arcs: &VerifiedArcs) -> Result<Taps, String> {
+/// Binds the readers, after authenticated discovery and before the first model program. `checkpoint`:
+/// its directory, which names the model in the observatory; `widths`: the rows a step may run.
+pub(super) fn bind(plan: DirectPlan, l: &Layout, widths: &[u32], hbm: ResidentBuffer, checkpoint: &std::path::Path, session: &mut DagSession, arcs: &VerifiedArcs) -> Result<Taps, String> {
     let stride = plan.model().hidden_stride;
     let observe = plan.observes().then(|| Source {
-        model: Model::dense(name, "BF16", l.d.n_layers, stride),
+        model: Model::dense(checkpoint, "BF16", l.d.n_layers, stride),
         allocation: hbm,
         planes: l.step.iter().map(|a| a.x[1]).collect(),
         max_rows: l.rows,

@@ -72,6 +72,7 @@ pub(super) fn bind(
     model: &Model<'_>,
     session: &mut DagSession,
     verified: &VerifiedArcs,
+    checkpoint: &std::path::Path,
 ) -> Result<Taps> {
     if !model.programs.token() {
         return Err("Direct NIC taps require the token schedule".into());
@@ -79,7 +80,7 @@ pub(super) fn bind(
     let described = plan.model().clone();
     model.lease.verify()?;
     let source = model.programs.observer.as_ref().map(|(allocation, planes)| Source {
-        model: Observed::routed("Qwen4-35B-A3B", "BF16", planes.len()),
+        model: Observed::routed(checkpoint, "BF16", planes.len()),
         allocation: *allocation,
         planes: planes.clone(),
         max_rows: 1,

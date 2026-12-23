@@ -3109,7 +3109,7 @@ impl ResidentModel {
                 if let Some(lease) = tapping.lease {
                     lease.before_program()?;
                 }
-                Some(super::taps::bind(plan, &layout, hbm, &mut session, &arcs, with_block)?)
+                Some(super::taps::bind(plan, &layout, hbm, &mut session, &arcs, with_block, model_dir)?)
             }
             None => None,
         };

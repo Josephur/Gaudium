@@ -12,6 +12,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
@@ -30,6 +31,15 @@ pub(crate) enum Kind {
     /// A layer's BF16 output rows, `stride` bytes apart.
     Dense,
 }
+impl Kind {
+    /// As the frames say it (`frame` in ui/js/observatory/trace.js).
+    fn name(self) -> &'static str {
+        match self {
+            Self::Routed => "routed",
+            Self::Dense => "dense",
+        }
+    }
+}
 
 /// The observed model, as its owner describes it. The reader takes every
 /// number from here: no model is named in this module.
@@ -44,20 +54,33 @@ pub(crate) struct Model {
     /// Dense only: bytes from one row of a plane to the next.
     pub stride: u64,
 }
+/// Whether the firmware can form the address of any row but the first of a dense plane whose
+/// rows are `stride` bytes apart. An engine that lets one-row steps write two rows in turn, so
+/// that a reader has a step's time, does so only where this holds.
+pub(crate) fn steps_rows(stride: u64) -> bool {
+    stride == u64::from(fw::OBS_STRIDE)
+}
+
+/// A checkpoint's name: the last part of its directory.
+fn name_of(checkpoint: &Path) -> Arc<str> {
+    checkpoint.file_name().map_or_else(|| "unnamed".into(), |n| n.to_string_lossy().into())
+}
+
 impl Model {
-    pub(crate) fn routed(name: &str, precision: &'static str, layers: usize) -> Self {
+    /// The observed model of `checkpoint`: the frames name its directory.
+    pub(crate) fn routed(checkpoint: impl AsRef<Path>, precision: &'static str, layers: usize) -> Self {
         Self {
             kind: Kind::Routed,
-            name: name.into(),
+            name: name_of(checkpoint.as_ref()),
             precision,
             layers,
             stride: 64,
         }
     }
-    pub(crate) fn dense(name: &str, precision: &'static str, layers: usize, stride: u64) -> Self {
+    pub(crate) fn dense(checkpoint: impl AsRef<Path>, precision: &'static str, layers: usize, stride: u64) -> Self {
         Self {
             kind: Kind::Dense,
-            name: name.into(),
+            name: name_of(checkpoint.as_ref()),
             precision,
             layers,
             stride,
@@ -71,7 +94,7 @@ impl Model {
     fn bound_rows(&self, max_rows: u32) -> u32 {
         match self.kind {
             Kind::Routed => 1,
-            Kind::Dense if self.stride == u64::from(fw::OBS_STRIDE) => max_rows,
+            Kind::Dense if steps_rows(self.stride) => max_rows,
             Kind::Dense => 1,
         }
     }
@@ -207,6 +230,13 @@ struct Ticket {
     bank: usize,
     value: u64,
 }
+impl Ticket {
+    // TODO(rusty-bends-overhaul): the firmware is never asked for a row outside those it was
+    // configured with: it refuses the request, which takes the core out of use.
+    fn bound_to(&self, rows: u32) -> bool {
+        self.bank < rows as usize
+    }
+}
 impl Generation {
     fn ticket(&self, odd: bool) -> Ticket {
         let bank = usize::from(odd);
@@ -284,7 +314,11 @@ fn run(
             Message::Read(id, ticket, rows) => {
                 // A step wider than the bound reader samples its leading rows.
                 let rows = rows.min(bound);
-                pending = Some((id, read(&mut link, &model, rows, &generation, ticket)));
+                pending = Some((id, if ticket.bound_to(bound) {
+                    read(&mut link, &model, rows, &generation, ticket)
+                } else {
+                    Sample::empty("invalid")
+                }));
             }
             Message::Commit(step) => {
                 let sample = if step.step == 0 {
@@ -502,6 +536,10 @@ mod tests {
         let stride = 13312;
         let model = &Model::dense("dense", "BF16", 52, stride);
         assert_eq!(model.bound_rows(16), 1);
+        assert!(!steps_rows(model.stride) && steps_rows(u64::from(fw::OBS_STRIDE)));
+        // the second row of alternating one-row steps is out of its reach
+        let g = Generation::default();
+        assert!(g.ticket(false).bound_to(1) && !g.ticket(true).bound_to(1) && g.ticket(true).bound_to(16));
         assert_eq!(
             Model::dense("dense", "BF16", 52, u64::from(fw::OBS_STRIDE)).bound_rows(16),
             16

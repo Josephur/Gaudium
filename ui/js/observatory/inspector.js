@@ -1,6 +1,6 @@
 import { banks } from './geometry.js';
 import { chipActivity } from './chip.js';
-import { bf16, clamp, layerCounts, ms } from './trace.js';
+import { bf16, clamp, layerCounts, ms, routed, sampledRows } from './trace.js';
 
 const $ = id => document.getElementById(id);
 const number = n => n.toLocaleString('en-US');
@@ -26,7 +26,7 @@ function table(root, entries) {
 }
 function routes(root) {
   root.innerHTML = `
-    <div class="specs"><span>MoE <strong>8 / 256</strong></span><span>Layers <strong>40</strong></span><span>Row <strong id="position"></strong></span></div>
+    <div class="specs"><span>MoE <strong>8 / 256</strong></span><span>Layers <strong id="depth"></strong></span><span>Row <strong id="position"></strong></span></div>
     <div class="split"><h3>Expert matrix</h3><span id="matrix-label"></span></div>
     <div class="matrix" role="group" aria-label="Expert IDs in row-major order"></div>
     <div class="cells-key"><span><i class="key"></i><span id="active-count"></span></span><span><i class="key dim"></i><span id="idle-count"></span></span></div>
@@ -108,6 +108,7 @@ function routes(root) {
     label('active-count', ids.length ? 'Selected (8)' : 'Unavailable');
     label('idle-count', ids.length ? 'Unselected (248)' : 'No sample');
     label('position',number(f.position));
+    label('depth',f.layers);
     highlight();
     table(root,[
       ['Distinct in window', counts.sampled ? counts.distinct+' / 256' : null],
@@ -128,14 +129,14 @@ function color(value, top) {
 }
 function dense(root,pick) {
   root.innerHTML = `
-    <div class="specs"><span>Dense <strong>64 layers</strong></span><span>Width <strong id="width"></strong></span><span>AL <strong id="al"></strong></span></div>
+    <div class="specs"><span>Dense <strong id="depth"></strong></span><span>Width <strong id="width"></strong></span><span>AL <strong id="al"></strong></span></div>
     <div class="split"><h3>Activation peaks</h3><span id="matrix-label"></span></div>
     <canvas id="heat" tabindex="0" aria-label="Activation per layer and candidate row. Use left and right to select a row."></canvas>
     <div class="cells-key"><span>0</span><i class="ramp"></i><span id="max"></span><span>log scale</span></div>
     <div class="slots"><h3>Row <span id="row"></span><small id="commit"></small></h3>
-    <p class="note">Peak |BF16| over the first 16 channels. Dim columns are uncommitted rows. Orange marks a nonfinite sample.</p></div>${stats}`;
+    <p class="note">Peak |BF16| over the first 16 channels. Dim columns are uncommitted rows. A model whose rows the reader cannot step shows its first row. Orange marks a nonfinite sample.</p></div>${stats}`;
   const heat = $('heat'), ctx = heat.getContext('2d');
-  let f, layer, row = 0, values, top, invalid;
+  let f, layer, row = 0, rows = 1, values, top, invalid;
   function paint() {
     if (!f) return;
     const r = heat.getBoundingClientRect();
@@ -147,7 +148,7 @@ function dense(root,pick) {
     ctx.setTransform(d,0,0,d,0,0);
     ctx.clearRect(0,0,r.width,r.height);
     if (!values) return;
-    const w = r.width/f.rows, h = r.height/f.layers;
+    const w = r.width/rows, h = r.height/f.layers;
     const range = Math.log1p(top) || 1;
     values.forEach((v,i) => v.forEach((n,j) => {
       ctx.globalAlpha = j < f.committed || n == null ? 1 : .34;
@@ -164,7 +165,7 @@ function dense(root,pick) {
   }
   function select() {
     const v = values?.[layer][row];
-    label('row',values ? (row+1)+' / '+f.rows : '—');
+    label('row',values ? (row+1)+' / '+rows : '—');
     label('commit',values ? (row < f.committed ? 'Committed' : 'Uncommitted') : '');
     table(root,[
       ['Selected peak', values ? (v == null ? 'Nonfinite' : Number(v.toPrecision(5))) : null],
@@ -179,7 +180,7 @@ function dense(root,pick) {
   heat.onclick = e => {
     if (!values) return;
     const r = heat.getBoundingClientRect();
-    row = clamp(Math.floor((e.clientX-r.left)*f.rows/r.width),0,f.rows-1);
+    row = clamp(Math.floor((e.clientX-r.left)*rows/r.width),0,rows-1);
     pick(clamp(Math.floor((e.clientY-r.top)*f.layers/r.height),0,f.layers-1));
     select();
   };
@@ -187,20 +188,22 @@ function dense(root,pick) {
     if (!values || !['ArrowLeft','ArrowRight'].includes(e.key)) return;
     e.preventDefault();
     e.stopPropagation();
-    row = clamp(row+(e.key==='ArrowLeft' ? -1 : 1),0,f.rows-1);
+    row = clamp(row+(e.key==='ArrowLeft' ? -1 : 1),0,rows-1);
     select();
   };
   const update = (data,index,focus) => {
     f = data.frames[index];
     layer = focus;
-    row = clamp(row,0,f.rows-1);
+    rows = sampledRows(f);
+    row = clamp(row,0,rows-1);
     values = f.bf16_peaks?.map(v=>v.map(bf16));
     const flat = values?.flat();
     invalid = flat?.filter(n=>n==null).length;
     top = flat ? Math.max(...flat) : 0;
     label('width',f.step ? f.rows : '—');
+    label('depth',f.layers+' layers');
     label('al',data.al?.toFixed(2) ?? '—');
-    label('matrix-label',values ? '64 × '+f.rows : '—');
+    label('matrix-label',values ? f.layers+' × '+rows+(rows < f.rows ? ' of '+f.rows : '') : '—');
     label('max', values ? Number(top.toPrecision(4)) : '—');
     select();
   };
@@ -309,7 +312,7 @@ export function inspector(pick) {
   let mode, update;
   return (data,index,chip,focus) => {
     const f = data.frames[index];
-    const next = chip ? hardware : f.layers === 40 ? routes : dense;
+    const next = chip ? hardware : routed(f) ? routes : dense;
     if (mode !== next) {
       update?.dispose?.();
       mode = next;

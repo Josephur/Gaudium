@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   bf16, frame, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
-  timing, windowFor,
+  routed, sampledRows, timing, windowFor,
 } from '../js/observatory/trace.js';
 import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
 import { chipActivity } from '../js/observatory/chip.js';
@@ -86,7 +86,7 @@ test('gaps count once and late rows retain wall time without fabricated expert d
   assert.equal(layerCounts(data.frames, 2).sampled, 1);
   assert.equal(windowFor([missing, moe.frames[4]]).gaps, 1);
   assert.equal(split({...missing, wall_us:1}).outside, null);
-  for (const edit of [{sample:'ok'}, {routes}, {bf16_peaks:null}, {rows:8}, {committed:1.5},
+  for (const edit of [{sample:'ok'}, {routes}, {bf16_peaks:null}, {rows:0}, {rows:65}, {rows:1.5}, {committed:2}, {kind:'other'}, {model:''}, {layers:65}, {committed:1.5},
     {step:-1}, {backend:'unknown'}, {arc:50}, {run:'<invalid>'}, {target:{}}, {wall_us:2**48}]) {
     assert.throws(() => frame({...missing, ...edit}));
   }
@@ -108,6 +108,33 @@ test('dense peaks retain uncommitted columns and distinguish nonfinite BF16 magn
   }
 });
 
+test('any dense model is shown by the kind its frames name, with the rows its reader sampled', () => {
+  const { bf16_peaks, model, ...rest } = dense.frames[0];
+  // 36 layers, 16-row steps whose reader takes the first row only
+  const f = {...rest, model:'Qwen3-8B', kind:'dense', layers:36, rows:16, committed:3,
+    sampled_rows:1, bf16_peaks:Array(36).fill([0x3f80])};
+  assert.deepEqual(frame(f), f);
+  assert.deepEqual([routed(f), sampledRows(f)], [false, 1]);
+  assert.equal(sampledRows(dense.frames[0]), dense.frames[0].rows);
+  assert.ok(routed(moe.frames[0]) && !routed(dense.frames[0]), 'captures without a kind');
+  assert.ok(chipActivity(frame(f), null).summary.peakMag === 1);
+  for (const edit of [{sampled_rows:0}, {sampled_rows:17}, {sampled_rows:2}, {kind:'routed'},
+    {layers:35}, {model:'a\nb'}, {model:7}]) {
+    assert.throws(() => frame({...f, ...edit}), JSON.stringify(edit));
+  }
+  const {sampled_rows, ...unsaid} = f;
+  assert.throws(() => frame(unsaid), 'one column of a 16-row step must be named');
+  // two models do not share a run
+  assert.throws(() => ordered([frame(f), {...frame(f), step:f.step+1, layers:52}]));
+});
+
+test('a routed step of several drafted rows is a frame, at either precision of its experts', () => {
+  const f = {...moe.frames[0], kind:'routed', model:'Qwen4-35B-A3B-FP8', rows:8, committed:5, precision:'HYBRID-MOE-FP8'};
+  assert.deepEqual(frame(f), f);
+  assert.equal(layerCounts([frame(f)], 0).sampled, 1);
+  assert.throws(() => frame({...f, sampled_rows:1}));
+});
+
 test('timeline tick bounds enclose flat, narrow and varied captures', () => {
   for (const values of [[0], [6730, 6754], [123, 42001], [1,2,3,4,7,8,16]]) {
     for (const tokens of [true, false]) {
@@ -121,7 +148,7 @@ test('timeline tick bounds enclose flat, narrow and varied captures', () => {
 
 test('projected centers select the same layer or logical resource on both renderers', () => {
   for (const [w,h] of [[1120,610], [360,315]]) {
-    for (const n of [40,64]) {
+    for (const n of [36,40,52,64]) {
       const cam = camera(w,h,.18,.22,1,false);
       const items = stack(n,n/2,w/h);
       assert.equal(items.filter(i=>i.selected).length, 1);

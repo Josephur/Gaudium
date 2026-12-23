@@ -338,9 +338,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         --context-radar (a model that cannot take it, or one the probes
                         are not for, is handled the same way; graphs as for
                         --context-radar), tokens and speed stay as they are. A plain file is
-                        for every model; <model id>=<file> (repeatable, one per id)
-                        gives a model probes of its own, and a model with neither has
-                        the mind reader off (/props says why). With no file, or with
+                        for every model it was made for; <model id>=<file>
+                        (repeatable, one per id) gives a model probes of its own, and a
+                        model with neither has the mind reader off (/props says why).
+                        A one-lane Direct model that the plain file does not fit, or
+                        that it was not calibrated for, runs as with auto. With no file, or with
                         auto, a Direct model makes its own probes the first time
                         gaudium --serve loads it (at most 160 built-in prompts and
                         300 s, before the load is ready; never inside a request) and

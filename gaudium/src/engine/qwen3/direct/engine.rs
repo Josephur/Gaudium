@@ -87,6 +87,24 @@ impl Proposals {
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
+        self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory)
+    }
+
+    /// [`Self::layout`] with or without the observatory. Where its reader can take either of two
+    /// rows, the one-row steps write them in turn, so the programs of the two parities differ.
+    // TODO(rusty-bends-overhaul): the parity of the load is set before its programs are counted,
+    // and no step writes a row its reader cannot reach.
+    pub(super) fn layout_observed(
+        &self,
+        model: &ModelSpec,
+        ctx: u64,
+        cache: bool,
+        tall: bool,
+        observed: bool,
+    ) -> super::Result<(
+        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        super::layout::Layout,
+    )> {
         let kv8 = kv8(model.kv_dtype);
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
         let (gs, mut layout) = match self {
@@ -106,6 +124,7 @@ impl Proposals {
                 (gs, layout)
             }
         };
+        layout.split_k0 = observed && crate::engine::insight::direct::observer::steps_rows(layout.hidden_row());
         if !super::commands::measured(model) {
             layout.bill = Some(super::step::bill(&gs, &layout, |t| self.verifies(t))?);
         }

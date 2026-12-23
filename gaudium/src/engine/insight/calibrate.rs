@@ -257,6 +257,26 @@ fn fresh(cache: &Path, key: &str) -> Option<PathBuf> {
         .find(|path| read(path).is_ok_and(|(_, made_for)| made_for.as_deref() == Some(key)))
 }
 
+/// Why the probes in `file`, named for every model, are not those of `cfg`'s model of `units`
+/// layers and hidden rows of `hidden` values: they do not fit it, or they were calibrated for
+/// another checkpoint or precision. A file made by hand names no checkpoint and is taken where
+/// it fits.
+// TODO(rusty-bends-overhaul): a file is some model's only if its layer and row width are the
+// model's, and its fingerprint, where it records one, is the load's own.
+pub fn foreign(cfg: &EngineConfig, file: &Path, hidden: u64, units: u64) -> Result<Option<String>, String> {
+    let (set, made_for) = read(file)?;
+    if set.hidden != hidden || set.layer >= units {
+        return Ok(Some(format!(
+            "its probes are for layer {} and hidden rows of {} values, this model has {units} layers and rows of {hidden}",
+            set.layer, set.hidden
+        )));
+    }
+    Ok(match made_for {
+        Some(key) if fingerprint(cfg).ok().as_ref() != Some(&key) => Some("it was calibrated for another checkpoint or precision".into()),
+        _ => None,
+    })
+}
+
 /// Moves the file a new calibration replaces out of its way: one made for another
 /// fingerprint to its keyed name, one made by hand to `probes.previous.json`.
 fn set_aside(cache: &Path) -> Result<(), String> {

@@ -2,6 +2,8 @@
 // An incomplete sample is a gap. No expert IDs or firing times are inferred.
 export const SCHEMA = 'gaudium.observatory.v1';
 export const MAX_FRAMES = 4096;
+// The depth the reader keeps, and the widest step of any engine with room.
+const MAX_LAYERS = 64, MAX_ROWS = 64;
 export const LIVE_PAGE_MS = 350;
 
 // Pace a received page at the recorded readout times. Limit the delay
@@ -34,42 +36,54 @@ function numbers(input, names) {
   return result;
 }
 
+// What a frame samples: expert slots or activation peaks. The engine names it.
+// Captures of before it did are told apart by the one routed model of that time.
+export const routed = f => 'kind' in f ? f.kind === 'routed' : f.model === 'Qwen4-35B-A3B';
+// Rows of the step the reader sampled: its leading ones, or all of them.
+export const sampledRows = f => f.sampled_rows ?? f.rows;
+
 export function frame(input) {
   const { schema, run, phase, backend, model, precision, sample } = input ?? {};
-  const routed = model === 'Qwen4-35B-A3B';
+  const moe = routed(input ?? {});
   if (schema !== SCHEMA || typeof run !== 'string' || !/^[\w.-]{1,80}$/.test(run) ||
-      backend !== 'direct' || !['BF16', 'FP8'].includes(precision) ||
-      (!routed && model !== 'Qwen3.8-27B') ||
+      backend !== 'direct' || !['BF16', 'FP8', 'HYBRID-MOE-FP8'].includes(precision) ||
+      typeof model !== 'string' || !/^[^\p{Cc}]{1,120}$/u.test(model) ||
+      ('kind' in input && !['routed', 'dense'].includes(input.kind)) ||
       !['prefill', 'ok', 'invalid', 'late', 'busy', 'fault'].includes(sample)) {
     throw new Error('Expected a Gaudium Direct v1 capture');
   }
   const f = { schema, run, phase, backend, model, precision, sample,
     ...numbers(input, 'step layers position rows committed prompt reused wall_us elapsed_us ttft_us arc sample_us arc_ticks dropped') };
+  if ('kind' in input) f.kind = input.kind;
   const prefill = f.step === 0;
-  if (f.arc !== 49 || f.layers !== (routed ? 40 : 64) || f.reused > f.prompt || !f.prompt ||
+  if (f.arc !== 49 || f.layers < 1 || f.layers > MAX_LAYERS || f.reused > f.prompt || !f.prompt ||
       f.committed < 1 || (prefill && f.committed !== 1) || f.ttft_us > f.elapsed_us || f.wall_us > f.elapsed_us ||
       phase !== (prefill ? 'prefill' : 'decode') || (sample === 'prefill') !== prefill ||
-      (!prefill && (!(routed ? [1] : [1, 8, 16]).includes(f.rows) || f.committed > f.rows))) {
+      (!prefill && (f.rows < 1 || f.rows > MAX_ROWS || f.committed > f.rows))) {
     throw new Error('Inconsistent step geometry');
   }
   for (const part of ['target', 'draft']) {
     f[part] = numbers(input[part], 'runs submit_us doorbell_ns increments patched skipped passthrough');
   }
   if ('host' in input) f.host = numbers(input.host, 'prepare_us upload_us readout_us');
-  if (('routes' in input) !== (routed && sample === 'ok') ||
-      ('bf16_peaks' in input) !== (!routed && sample === 'ok')) {
+  if (('routes' in input) !== (moe && sample === 'ok') ||
+      ('bf16_peaks' in input) !== (!moe && sample === 'ok')) {
     throw new Error('Inconsistent sample payload');
   }
   if (sample === 'ok') {
-    const key = routed ? 'routes' : 'bf16_peaks';
+    const key = moe ? 'routes' : 'bf16_peaks';
     const data = input[key];
+    if ('sampled_rows' in input) {
+      Object.assign(f, numbers(input, 'sampled_rows'));
+      if (moe || f.sampled_rows < 1 || f.sampled_rows > f.rows) throw new Error('Invalid sampled rows');
+    }
     if (!Array.isArray(data) || data.length !== f.layers ||
-        !data.every(row => Array.isArray(row) && row.length === (routed ? 8 : f.rows) &&
-          (!routed || new Set(row).size === 8) &&
-          row.every(v => Number.isInteger(v) && v >= 0 && v < (routed ? 256 : 32768)))) {
+        !data.every(row => Array.isArray(row) && row.length === (moe ? 8 : sampledRows(f)) &&
+          (!moe || new Set(row).size === 8) &&
+          row.every(v => Number.isInteger(v) && v >= 0 && v < (moe ? 256 : 32768)))) {
       throw new Error('Invalid layer data');
     }
-    if (!routed) {
+    if (!moe) {
       if (input.channels !== 16) throw new Error('Unexpected sample width');
       f.channels = 16;
     }
@@ -101,6 +115,7 @@ export function ordered(records) {
   for (const f of records) {
     const prev = last.get(f.run);
     if (prev && (f.step <= prev.step || f.elapsed_us < prev.elapsed_us || f.dropped < prev.dropped || prev.model !== f.model ||
+        prev.layers !== f.layers || routed(prev) !== routed(f) ||
         prev.precision !== f.precision || f.prompt !== prev.prompt || f.ttft_us !== prev.ttft_us)) {
       throw new Error('Trace steps are out of order or mixed');
     }

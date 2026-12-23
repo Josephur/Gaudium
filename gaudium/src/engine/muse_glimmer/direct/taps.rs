@@ -157,6 +157,7 @@ pub(super) fn bind(
     session: &mut DagSession,
     arcs: &VerifiedArcs,
     block: bool,
+    checkpoint: &std::path::Path,
 ) -> Result<Taps, String> {
     let stride = plan.model().hidden_stride;
     let observe = if plan.observes() {
@@ -166,7 +167,7 @@ pub(super) fn bind(
             .collect::<Result<Vec<_>, _>>()?;
         Some(Source {
             model: Model::dense(
-                "Muse-Glimmer-1.5-30B",
+                checkpoint,
                 if layout.fp8.is_some() { "FP8" } else { "BF16" },
                 N_LAYERS,
                 stride,
