@@ -817,6 +817,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -1035,6 +1036,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         Ok(plan)
     }
 
@@ -1281,6 +1283,7 @@ impl RowsPlan {
                 plan.routed += 1;
             }
         }
+        plan.stage_fp8()?;
         let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
         let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
         let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
@@ -1535,6 +1538,52 @@ impl RowsPlan {
     /// Whether the whole-step slab alone fits the on-chip memory.
     pub fn fits_sram(&self) -> bool {
         self.scratch_bytes <= SRAM_BYTES
+    }
+
+    /// The scratch tensor a per-channel-scaled FP8 product writes. Its
+    /// channel scale then writes the graph output: a step writes each byte
+    /// once, and the device dependency inference refuses an in-place rewrite.
+    pub(in super::super) fn fp8_raw(output: &str) -> String {
+        format!("{output}#raw")
+    }
+
+    // TODO(rusty-bends-overhaul): every scaled FP8 product stages into its own
+    // cache-line-aligned region of its output's extent, after every other
+    // activation and inside scratch_bytes, so the regions stay disjoint.
+    fn stage_fp8(&mut self) -> Result<()> {
+        let scaled: Vec<(String, bool)> = self
+            .dense
+            .iter()
+            .filter(|d| d.shape.operands == "fp8_scaled")
+            .map(|d| (d.operands[2].clone(), d.sequence))
+            .collect();
+        for (output, sequence) in scaled {
+            let bytes = self
+                .activations
+                .get(&output)
+                .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?
+                .bytes;
+            let size = bytes
+                .checked_next_multiple_of(CACHE_LINE)
+                .ok_or("FP8 staging alignment overflow")?;
+            let r = Region {
+                offset: self.scratch_bytes,
+                bytes,
+            };
+            if !r.offset.is_multiple_of(CACHE_LINE)
+                || self.activations.insert(Self::fp8_raw(&output), r).is_some()
+            {
+                return Err(format!("invalid FP8 staging for {output}"));
+            }
+            self.scratch_bytes = self
+                .scratch_bytes
+                .checked_add(size)
+                .ok_or("FP8 staging overflow")?;
+            if sequence {
+                self.sequence_bytes += size;
+            }
+        }
+        Ok(())
     }
 
     // TODO(rusty-bends-overhaul): The model and the slab are aligned, disjoint and large enough for every region.

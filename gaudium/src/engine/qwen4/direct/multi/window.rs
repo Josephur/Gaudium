@@ -17,7 +17,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("df_topk1_gaudi2.o",abi::pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8")),
 ("df_topk2_gaudi2.o",abi::pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7")),
 ("df_walk_gaudi2.o",abi::pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951")),
-("direct_chscale_inplace_gaudi2.o",abi::pin("3cd8f86955bab72aa57af1a9ceb3ea54224e564d29fff9bec06bc285a360eec8689ec5792895b55f410a185db8f132de")),
+("direct_chscale_gaudi2.o",abi::pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db")),
 ("direct_df_add_gaudi2.o",abi::pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d")),
 ("direct_df_cast_gaudi2.o",abi::pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f")),
 ("direct_df_dvmap_gaudi2.o",abi::pin("8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313")),

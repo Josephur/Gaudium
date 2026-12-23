@@ -77,34 +77,34 @@ pub(super) fn cast(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<(
 
 const ROWS: [u32; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 
-/// The channel scale built to read and overwrite one tensor (`-DIN_PLACE`).
-/// A launch never lets a written view overlap another view, so the product
-/// is passed once.
-pub(super) const CHSCALE_IN_PLACE: &str = "direct_chscale_inplace_gaudi2.o";
-pub(super) const CHSCALE_IN_PLACE_PIN: &str = "3cd8f86955bab72aa57af1a9ceb3ea54224e564d29fff9bec06bc285a360eec8689ec5792895b55f410a185db8f132de";
-
-// TODO(rusty-bends-overhaul): one table entry per output column, and the
-// product is the only written view.
+// TODO(rusty-bends-overhaul): one table entry per output column; the raw
+// product and the scaled output are disjoint spans of the same extent.
 fn validate_scale(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let ([y, s], [rows]) = (args, scalars) else {
+    let ([x, s, y], [rows]) = (args, scalars) else {
         return Err(PacketError::Job);
     };
-    let columns = y.size[0];
+    let columns = x.size[0];
     if direct_fp8::chscale_space(columns).ok().as_ref() != Some(space) {
         return Err(PacketError::Job);
     }
-    dense(y, &[columns, *rows], 2)?;
-    dense(s, &[columns], 2)
+    dense(x, &[columns, *rows], 2)?;
+    dense(s, &[columns], 2)?;
+    dense(y, &[columns, *rows], 2)
 }
 
-/// Scale the raw product `c {columns, rows}` in place by its channel table.
-pub(super) fn scale(rows: u32, columns: u32, c: Span, table: Span) -> Result<(Program, Vec<Tensor>)> {
+/// Scale the raw product `x {columns, rows}` by its channel table into `y`.
+/// A step writes each byte once, so the product stages in its own scratch
+/// and the scale writes the graph output (the shared out-of-place kernel).
+pub(super) fn scale(rows: u32, columns: u32, x: Span, table: Span, y: Span) -> Result<(Program, Vec<Tensor>)> {
     let at = ROWS.iter().position(|&r| r == rows).ok_or("no scale width")?;
+    if x.overlaps(y) {
+        return Err("channel scale: the raw product overlaps its output".into());
+    }
     let p = Program {
-        file: CHSCALE_IN_PLACE,
+        file: direct_fp8::CHSCALE_FILE,
         spec: KernelSpec {
-            text_sha384: const { super::abi::pin(CHSCALE_IN_PLACE_PIN) },
-            operands: &[Output(Bf16), Input(Bf16)],
+            text_sha384: const { super::abi::pin(direct_fp8::CHSCALE_PIN) },
+            operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
             scalar_words: 1,
             validate: validate_scale,
         },
@@ -112,7 +112,11 @@ pub(super) fn scale(rows: u32, columns: u32, c: Span, table: Span) -> Result<(Pr
         space: direct_fp8::chscale_space(columns)?,
     };
     let view = |s, d: &[u32]| Tensor::dense(s, d).map_err(|e| format!("channel scale: {e:?}"));
-    let args = vec![view(c, &[columns, rows])?, view(table, &[columns])?];
+    let args = vec![
+        view(x, &[columns, rows])?,
+        view(table, &[columns])?,
+        view(y, &[columns, rows])?,
+    ];
     Ok((p, args))
 }
 
@@ -130,16 +134,17 @@ mod tests {
             let (p, args) = cast(rows as u32, 2048, x, t, y)?;
             assert_eq!(cast_lanes(p.file), Some(2048));
             (p.spec.validate)(&args, p.scalars, &p.space).map_err(|e| format!("{e:?}"))?;
-            let (c, s) = (take(2 * 12288 * rows)?, take(2 * 12288)?);
-            let (p, args) = scale(rows as u32, 12288, c, s)?;
+            let (c, s, o) = (take(2 * 12288 * rows)?, take(2 * 12288)?, take(2 * 12288 * rows)?);
+            assert!(scale(rows as u32, 12288, c, s, c).is_err());
+            let (p, args) = scale(rows as u32, 12288, c, s, o)?;
             assert_eq!(p.scalars, [rows as u32]);
             (p.spec.validate)(&args, p.scalars, &p.space).map_err(|e| format!("{e:?}"))?;
             // A table of the wrong width is refused.
             let short = Tensor::dense(take(2 * 8192)?, &[8192]).map_err(|e| format!("{e:?}"))?;
-            let bad = [args[0], short];
+            let bad = [args[0], short, args[2]];
             assert!((p.spec.validate)(&bad, p.scalars, &p.space).is_err());
         }
-        assert!(scale(3, 12288, take(2 * 12288 * 3)?, take(2 * 12288)?).is_err());
+        assert!(scale(3, 12288, take(2 * 12288 * 3)?, take(2 * 12288)?, take(2 * 12288 * 3)?).is_err());
         Ok(())
     }
 }

@@ -216,7 +216,7 @@ impl Library {
                     }
                 };
                 // The channel scale launches one grid per product width.
-                let launch = p.file == super::fp8::CHSCALE_IN_PLACE
+                let launch = p.file == crate::engine::direct_fp8::CHSCALE_FILE
                     || (image.0.space == p.space && image.0.scalars == p.scalars);
                 if image.0.spec.text_sha384 != p.spec.text_sha384
                     || image.0.spec.operands != p.spec.operands
@@ -506,8 +506,12 @@ impl Bound<'_> {
     fn fp8_dense(&self, d: &super::planner::Dense, ops: &mut Vec<Work>) -> Result<()> {
         let [a, b, c] = &d.operands;
         let (t, k, n) = (self.p.rows, d.shape.k, d.shape.n);
-        let (a, w, c) = (self.t(a)?, self.b.bank(b)?, self.t(c)?);
-        if (a.bytes(), w.bytes(), c.bytes()) != (t * k, k * n, 2 * t * n) {
+        let scaled = d.shape.operands == "fp8_scaled";
+        let out = self.t(c)?;
+        // A scaled product stages its raw sums; the channel scale writes `c`.
+        let raw = if scaled { self.t(&RowsPlan::fp8_raw(c))? } else { out };
+        let (a, w, c) = (self.t(a)?, self.b.bank(b)?, raw);
+        if (a.bytes(), w.bytes(), c.bytes(), out.bytes()) != (t * k, k * n, 2 * t * n, 2 * t * n) {
             return Err(format!("incorrect FP8 operand extent at {}", d.node).into());
         }
         // Keep each product within 64 rows, as the BF16 path does.
@@ -523,9 +527,9 @@ impl Bound<'_> {
             )?;
             ops.push(Work::Matrix(Operation::Gemm(g)));
         }
-        if d.shape.operands == "fp8_scaled" {
+        if scaled {
             let table = self.b.bank(&crate::engine::direct_fp8::table_name(b))?;
-            let (p, args) = super::fp8::scale(t.try_into()?, n.try_into()?, c, table)?;
+            let (p, args) = super::fp8::scale(t.try_into()?, n.try_into()?, c, table, out)?;
             ops.push(Work::kernel(p, args, None)?);
         }
         Ok(())
@@ -1137,10 +1141,11 @@ mod tests {
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn fp8_steps_authenticate_and_pack_their_windows() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS").map_err(|e| e.to_string())?;
-        for dense in [true, false] {
+        // FP8, hybrid FP8 experts, and BF16 as the control of the host model.
+        for (dense, experts) in [(true, false), (false, true), (false, false)] {
             let mut spec = crate::engine::qwen4::tests::spec_35b();
             spec.fp8_weights = dense;
-            spec.fp8_moe_experts = !dense;
+            spec.fp8_moe_experts = experts;
             let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8)).into_iter().chain([(32, 4096, 64), (64, 4096, 64)]);
             for (t, ctx, widest) in cases {
                 let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
@@ -1157,19 +1162,106 @@ mod tests {
                 .lower(routes)?;
                 let layout = window::pack(&seq.ops, &auth)?;
                 window::entries(&layout, &auth)?;
-                // Every kernel binds: no written view overlaps another view.
-                let owned = [Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?.backing()];
-                let code = owned[0].subspan(159 << 30, g2cf_exec::tpc::KERNEL_BYTES)?;
-                for w in &seq.ops {
-                    if let Work::Kernel(p, args, scalars) = w {
-                        let k = &auth[p.file];
-                        if k.needs_h6() {
-                            continue;
-                        }
-                        k.launch(&owned, code, args, scalars, p.space, Cache::Prefetch)
-                            .map_err(|e| format!("T{t} {}: {e}", p.file))?;
+                // Every kernel binds (no written view overlaps another view)
+                // and every section orders its operations.
+                // The session's data buffers, and kernel code outside them.
+                let data = [model, scratch, id_lines, routes];
+                let code = Arena::hbm(0x1001_6000_0000_0000 + (159 << 30), g2cf_exec::tpc::KERNEL_BYTES)?.backing();
+                let owned = [model, scratch, id_lines, routes, code];
+                let mut checked = 0;
+                // Every operand of every operation lies inside one data buffer.
+                let inside = |base: u64, len: u64| data.iter().any(|b| {
+                    base >= b.address() && base.checked_add(len).is_some_and(|e| e <= b.address() + b.bytes())
+                });
+                for (i, w) in seq.ops.iter().enumerate() {
+                    let spans: Vec<(u64, u64)> = match w {
+                        Work::Kernel(_, args, _) => args.iter().map(|a| (a.buffer.address(), a.buffer.bytes())).collect(),
+                        Work::Matrix(Operation::Gemm(g)) => g.matrix_spans().to_vec(),
+                        Work::Matrix(Operation::Fp32(g)) => g.matrix_spans().to_vec(),
+                        Work::Matrix(_) => vec![],
+                        Work::Routed(t, _) => [t.a(), t.b(), t.c(), t.routes()].map(|s| (s.address(), s.bytes())).to_vec(),
+                    };
+                    if let Some(&(base, len)) = spans.iter().find(|&&(b, l)| !inside(b, l)) {
+                        let what = match w {
+                            Work::Kernel(p, ..) => p.file.to_string(),
+                            Work::Matrix(_) => "matrix".into(),
+                            Work::Routed(..) => "routed".into(),
+                        };
+                        return Err(format!("T{t} op {i} {what}: {base:#x}+{len:#x} outside the data buffers").into());
                     }
                 }
+                for (part, section) in seq.sections(&p)?.into_iter().enumerate() {
+                    // The device inference admits no rewrite (no reuse spans):
+                    // a write may not touch bytes an earlier operation of the
+                    // same section read or wrote. This model covers the H6
+                    // kernels that cannot be bound on the host.
+                    let mut seen: Vec<(Span, usize)> = vec![];
+                    for (i, w) in section.ops.iter().enumerate() {
+                        let mut views: Vec<(Span, bool)> = vec![];
+                        match w {
+                            Work::Kernel(p, args, _) => {
+                                for (a, o) in args.iter().zip(p.spec.operands) {
+                                    views.push((a.buffer, matches!(o, g2cf_exec::tpc::Operand::Output(_))));
+                                }
+                            }
+                            Work::Matrix(op) => {
+                                let spans = match op {
+                                    Operation::Gemm(g) => g.matrix_spans(),
+                                    Operation::Fp32(g) => g.matrix_spans(),
+                                    Operation::DenseF32(g) if !g.adds_to_output() => g.matrix_spans(),
+                                    _ => continue,
+                                };
+                                for (j, (base, len)) in spans.into_iter().enumerate() {
+                                    views.push((Arena::hbm(base, len)?.backing(), j == 2));
+                                }
+                            }
+                            Work::Routed(r, _) => {
+                                views.extend([(r.a(), false), (r.b(), false), (r.routes(), false), (r.c(), true)]);
+                            }
+                        }
+                        // Route words are written through sliced views, one
+                        // published range per layer; the device checks those.
+                        views.retain(|(v, _)| !routes.contains(*v));
+                        for &(v, write) in &views {
+                            if let Some(&(_, j)) = write.then(|| seen.iter().find(|(o, _)| o.overlaps(v))).flatten() {
+                                return Err(format!(
+                                    "T{t} part {part}: op {i} {} rewrites bytes of op {j} {}",
+                                    section.labels.get(i).map_or("?", |l| l.as_str()),
+                                    section.labels.get(j).map_or("?", |l| l.as_str()),
+                                )
+                                .into());
+                            }
+                        }
+                        seen.extend(views.into_iter().map(|(v, _)| (v, i)));
+                    }
+                    let mut nodes = vec![];
+                    let mut h6 = false;
+                    for (w, after) in section.ops.iter().zip(section.controls()) {
+                        let op = match w {
+                            Work::Kernel(p, args, scalars) => {
+                                let k = &auth[p.file];
+                                if k.needs_h6() {
+                                    h6 = true;
+                                    continue;
+                                }
+                                Operation::Tpc(
+                                    k.launch(&owned, code, args, scalars, p.space, Cache::Prefetch)
+                                        .map_err(|e| format!("T{t} {}: {e}", p.file))?,
+                                )
+                            }
+                            Work::Matrix(op) => op.clone(),
+                            Work::Routed(train, _) => Operation::CompactMme(train.clone()),
+                        };
+                        nodes.push(Node { op, after });
+                    }
+                    // A section with H6 kernels cannot be bound on the host.
+                    if !h6 {
+                        g2cf_exec::packets::dag::Dag::with_tiled_dependencies(nodes, &data)
+                            .map_err(|e| format!("T{t} part {part} dependencies: {e}"))?;
+                        checked += 1;
+                    }
+                }
+                eprintln!("T{t} dense={dense}: {checked} sections ordered on the host");
             }
         }
         Ok(())
@@ -1210,7 +1302,7 @@ mod tests {
                             .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == f))
                             .count()
                     };
-                    assert_eq!(files(super::super::fp8::CHSCALE_IN_PLACE), if dense { 100 } else { 0 });
+                    assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 } else { 0 });
                     assert_eq!(files("#native_cast_2048"), if dense { 80 } else { 0 });
                     for f in [rows::GATHER_FP8, rows::COMB_FP8] {
                         assert_eq!(files(f), 40, "{f}");
