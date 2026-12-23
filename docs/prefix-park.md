@@ -207,10 +207,10 @@ the ones a request with `cache_prompt: false` gets.
   the resume position hold what an earlier request wrote instead of zeros. The readers mask
   them, as they mask the rows a rejected draft leaves behind the cursor.
 - **Where a position is kept:** at the end of a full text block that is not the prompt's last
-  (64 rows at 4,096 positions, 8 beyond). Every block before it is then the one a cold read of
+  (the widest prompt width the load has: 64, 32 or 8 rows). Every block before it is then the one a cold read of
   any longer prompt runs, every indexer block entry below it is complete, and the drafter has
   read it as context. A position the plan keeps that a block goes past is dropped, for example
-  after an image that leaves the blocks off the 64-row boundaries at 4,096 positions. A
+  after an image that leaves the blocks off those boundaries. A
   cancelled prompt pass keeps its stop position only between two such blocks.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
   positions`). The context comes first: without `--prefix-cache` the default count shrinks

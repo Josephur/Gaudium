@@ -4,7 +4,7 @@
 //! - **Rows in place.** The attention caches and the indexer's key rows and block entries are
 //!   append-only: they stay where the prompt pass wrote them, and a later request that starts
 //!   like the held prompt reads them there. A kept position is the end of a full prompt block,
-//!   a multiple of the block width (64 rows at 4,096 positions, 8 beyond), so every indexer
+//!   a multiple of the widest prompt width the load has (64, 32 or 8 rows), so every indexer
 //!   block entry below it is complete and was written by the prompt pass. Rows past it hold
 //!   what an earlier request wrote there instead of zeros; the readers mask them as they mask
 //!   the rows a rejected draft leaves behind the cursor (causal attention, and the indexer's
@@ -73,23 +73,35 @@ impl Kept {
         Self { snaps: Snapshots::off(), lanes: Vec::new(), open: false }
     }
 
-    /// `slots` positions on tiles of `tile` rows (the widest prompt block), each a copy of `live`.
-    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, tile: u64, live: &[Span]) -> Result<Self> {
+    /// `slots` positions, each a copy of `live`, on the narrowest prompt blocks until
+    /// [`Self::set_tile`] says which prompt widths the load has.
+    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span]) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = PrefixCache::new(tile, slots, bytes, true, 0);
+        let table = PrefixCache::new(8, slots, bytes, true, 0);
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;
         eprintln!(
-            "[gaudium] Qwen4 Direct prefix cache: {slots} kept position(s) of {:.2} GiB at {tile}-row prompt blocks, {} command pages ({} free)",
+            "[gaudium] Qwen4 Direct prefix cache: {slots} kept position(s) of {:.2} GiB, {} command pages ({} free)",
             bytes as f64 / (1u64 << 30) as f64,
             free.saturating_sub(s.s.free_command_pages()),
             s.s.free_command_pages(),
         );
         Ok(Self { snaps, lanes: vec![None; slots as usize], open: false })
+    }
+
+    /// Positions fall on multiples of `tile` rows, the widest prompt block the load runs. Only
+    /// before the first request: the table starts empty.
+    // TODO(rusty-bends-overhaul): the table's tile is the widest loaded prompt block, the only
+    // block behind which a position is kept.
+    pub(super) fn set_tile(&mut self, tile: u64) {
+        let table = self.snaps.table_mut();
+        if table.enabled() {
+            *table = retiled(table, tile);
+        }
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
@@ -165,6 +177,12 @@ impl Kept {
     }
 }
 
+/// An empty table like `table`, with positions on multiples of `tile` rows.
+fn retiled(table: &PrefixCache, tile: u64) -> PrefixCache {
+    let s = table.stats();
+    PrefixCache::new(tile, s.slots, s.slot_bytes, true, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +191,17 @@ mod tests {
         tests::spec_35b,
     };
     use g2cf_exec::arena::Arena;
+
+    #[test]
+    fn the_table_keeps_its_slots_on_the_widest_loaded_block() {
+        for tile in [8, 32, 64] {
+            let mut t = retiled(&PrefixCache::new(8, 3, 77, true, 0), tile);
+            let s = t.stats();
+            assert_eq!((t.tile(), s.slots, s.slot_bytes, t.enabled()), (tile, 3, 77, true));
+            let plan = t.plan(&vec![1; 1000], &[], true, false);
+            assert!(!plan.captures.is_empty() && plan.captures.iter().all(|&(k, _)| k * tile < 1000), "{tile}");
+        }
+    }
 
     // A kept position holds the target's state past its rows (both copies of the recurrent
     // state, the replay checkpoints and the step inputs before the gathers), the token lines and

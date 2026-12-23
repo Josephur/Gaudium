@@ -534,11 +534,11 @@ impl super::Options {
     /// Validate the exact per-alias DFlash2 reservation before queue admission.
     /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
     /// (as many as [`Self::kept_config`] plans).
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, u64)> {
+    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
         let cfg = &self.kept_config(spec, cfg, profile)?;
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
         let (_, report, kept) = dflash_plan(self, cfg, spec, taps.as_ref())?;
-        Ok((plan_total(&report)?, kept))
+        Ok((plan_total(&report)?, [prefix_slots(cfg), kept]))
     }
 
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the

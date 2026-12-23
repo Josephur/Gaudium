@@ -196,6 +196,8 @@ pub(super) fn run(
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
             .transpose()?;
+        owner.add_prompt_widths(&setup)?;
+        owner.verify()?;
         lease.verify()?;
         live.set_phase("idle", "Direct block verifier ready");
         ready

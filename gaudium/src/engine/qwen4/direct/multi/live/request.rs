@@ -95,12 +95,17 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
-fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !matches!(largest, 8 | 64) {
+/// The next prompt tile from `pos`: the width the remaining length asks for, or the widest
+/// loaded prompt width (`wide`, a subset of 32 and 64) below it, or 8 rows.
+// TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
+// runs past `limit`.
+fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize]) -> Result<(Vec<i32>, usize)> {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|w| matches!(w, 32 | 64)) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
-    let rows = replay::prompt_width(left).min(largest);
+    let want = replay::prompt_width(left);
+    let rows = if want <= 8 { want } else { wide.iter().copied().filter(|&w| w <= want).max().unwrap_or(8) };
     // After an image tile the cursor can be only 8-aligned, even on
     // engines supporting 64-row prefill. Never pad past the last chunk.
     let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
@@ -327,11 +332,13 @@ impl Resident<'_, '_> {
         };
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
-        let largest = s.pairs.last().ok_or("missing Direct replay plan")?.plan.rows as usize;
+        let wide: Vec<usize> = s.pairs.iter().map(|p| p.plan.rows as usize).filter(|&t| t > 8).collect();
+        let largest = wide.iter().copied().max().unwrap_or(8);
         // Keep the release DFusion and vision proposal protocols independent
         // of the 4K text suffix index. Both use the same target verifier.
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
-            && fusion.is_none() && images.is_empty() && largest == 64;
+            && fusion.is_none() && images.is_empty() && wide.contains(&64)
+            && s.pairs[0].plan.max_ctx == KV_CHUNK;
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
@@ -456,7 +463,7 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let from = lane.pos;
-            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, largest)?;
+            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, &wide)?;
             let mut residual = None;
             let mut image = false;
             if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
@@ -800,25 +807,26 @@ mod tests {
     // never such a block, and the blocks before one depend only on the rows before it).
     #[test]
     fn a_kept_block_end_is_a_block_end_of_every_longer_prompt() {
-        let blocks = |len: usize, limit: usize, largest: usize| {
+        let blocks = |len: usize, limit: usize, wide: &[usize]| {
             let prompt = vec![1; len];
             let (mut out, mut pos) = (Vec::new(), 0);
             while pos < len {
-                let (tile, n) = prompt_block(&prompt, pos, limit, largest).unwrap();
+                let (tile, n) = prompt_block(&prompt, pos, limit, wide).unwrap();
                 out.push((pos, tile.len(), n));
                 pos += n;
             }
             out
         };
-        for (limit, largest) in [(4096, 64), (8192, 8)] {
+        for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[])] {
+            let largest = wide.iter().copied().max().unwrap_or(8);
             let near_end = (limit - 300..limit).step_by(7);
             for short in (1..400).chain(near_end) {
-                let a = blocks(short, limit, largest);
+                let a = blocks(short, limit, wide);
                 let kept: Vec<usize> = (0..a.len())
                     .filter(|&i| a[i].2 == largest && a[i].0 + largest < short)
                     .collect();
                 for long in [short + 1, short + 9, short + 64, limit].into_iter().filter(|&l| l <= limit) {
-                    let b = blocks(long, limit, largest);
+                    let b = blocks(long, limit, wide);
                     for &i in kept.iter().rev().take(3) {
                         assert_eq!(&b[..=i], &a[..=i], "{short} and {long} rows differ before row {}", a[i].0 + largest);
                         assert!((a[i].0 + largest).is_multiple_of(largest));
@@ -834,7 +842,7 @@ mod tests {
             for end in pos+1..=4096 {
                 let mut cursor = pos;
                 while cursor < end {
-                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, 64).unwrap();
+                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64]).unwrap();
                     assert!(cursor + tile.len() <= 4096 && valid > 0);
                     cursor += valid;
                 }
@@ -927,7 +935,7 @@ mod tests {
             let ids: Vec<_> = (0..limit as i32).collect();
             for count in 1..=16 {
                 let end = limit - 16 + count;
-                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, 8).unwrap();
+                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[]).unwrap();
                 assert_eq!(n, count.min(8));
                 assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
                 assert!(tile.len() <= 8);
@@ -936,9 +944,27 @@ mod tests {
                     assert_eq!(t, if count > k { k + 1 } else { 1 });
                 }
             }
-            assert!(prompt_block(&ids, 0, limit-1, 8).is_err());
+            assert!(prompt_block(&ids, 0, limit-1, &[]).is_err());
         }
         assert_eq!(width_for_ctx(usize::MAX, 1, 4096), 1);
+    }
+
+    #[test]
+    fn prompt_tiles_use_only_the_loaded_prompt_widths() {
+        for wide in [&[][..], &[32], &[64], &[32, 64]] {
+            for len in 1..=200 {
+                let prompt: Vec<_> = (0..len as i32).collect();
+                let mut cursor = 0;
+                while cursor < len {
+                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide).unwrap();
+                    assert!(b.len() <= 8 || wide.contains(&b.len()), "wide={wide:?} len={len}");
+                    assert!(n > 0 && n <= b.len());
+                    cursor += n;
+                }
+                assert_eq!(cursor, len);
+            }
+        }
+        assert!(prompt_block(&[0; 8], 0, 4096, &[16]).is_err());
     }
 
     #[test]
@@ -947,7 +973,7 @@ mod tests {
             let prompt: Vec<_> = (0..len as i32).collect();
             let mut cursor = 0;
             while cursor < len {
-                let (b, n) = prompt_block(&prompt, cursor, 4096, 64).unwrap();
+                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64]).unwrap();
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
@@ -967,9 +993,9 @@ mod tests {
             }
             assert_eq!(cursor, len);
         }
-        assert!(prompt_block(&[], 0, 4096, 64).is_err());
-        assert!(prompt_block(&[0; 9], 1, 4096, 64).is_err());
-        assert!(prompt_block(&[0; 4097], 0, 4096, 64).is_err());
+        assert!(prompt_block(&[], 0, 4096, &[32, 64]).is_err());
+        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64]).is_err());
+        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64]).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
                 let w = width_for_ctx(k, p, 4096);
