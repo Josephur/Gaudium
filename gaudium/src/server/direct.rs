@@ -334,6 +334,7 @@ mod tests {
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
+                        kept: [0; 2],
                     },
                 ),
                 (
@@ -343,6 +344,7 @@ mod tests {
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
+                        kept: [0; 2],
                     },
                 ),
             ]

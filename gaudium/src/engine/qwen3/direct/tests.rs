@@ -599,7 +599,7 @@ fn only_overlapping_full_width_text_prompts_pair() {
 // and no position at or past the context asked.
 #[test]
 fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
-    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + KV_CHUNK, 12_288 + 512, 0] {
+    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + 1, super::REACH + KV_CHUNK, 12_288 + 512, 0] {
         assert!(!supported_context(n), "{n}");
     }
     let (s, mut long) = model(false);
@@ -641,6 +641,40 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
         assert!(layout::Layout::plan_ctx(&gs, true, ctx + 1).is_err(), "{ctx}");
     }
     assert!(layout::Layout::plan_ctx(&graphs(&s, &long), true, LONG + KV_CHUNK).is_err());
+    Ok(())
+}
+
+// Above the native positions the programs, their RoPE tables, the K/V caches and the paged
+// attention are planned for the context itself, any whole number of pages: the memory plan says
+// what it takes. Every whole page a signed 32-bit position addresses is served.
+#[test]
+fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
+    assert_eq!(super::REACH, 2_147_479_552);
+    assert!(supported_context(super::REACH) && !supported_context(super::REACH + KV_CHUNK));
+    for ctx in [LONG + KV_CHUNK, 524_288, 999_424] {
+        assert!(supported_context(ctx) && whole_pages(ctx), "{ctx}");
+        assert_eq!(program_context(ctx), ctx);
+        for fp8 in [false, true] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            assert_eq!(d.ring, RING, "{ctx}");
+            let gs = graphs_at(&s, &d, ctx);
+            let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
+            assert_eq!((l.context(), l.program(), l.long()), (ctx, ctx, true));
+            let rows = ctx.next_multiple_of(4 * KV_CHUNK);
+            assert_eq!((l.kv_rows(), l.pinned_kv), (rows, 32 * rows * 2048), "{ctx}");
+            // both RoPE tables hold a row for every position the programs reach
+            for t in ["rope_c", "rope_s"] {
+                assert_eq!(l.fields[t].bytes, ctx * 128 * 4, "{ctx} {t}");
+            }
+            // and the drafter's 256 more
+            for t in ["rope128_c", "rope128_s"] {
+                assert_eq!(l.fields[t].bytes, (ctx + 256) * 128 * 4, "{ctx} {t}");
+            }
+            // a layout serves no context past its programs
+            assert!(layout::Layout::plan_ctx(&gs, true, ctx + KV_CHUNK).is_err());
+        }
+    }
     Ok(())
 }
 
@@ -696,7 +730,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(long)?.last().unwrap();
+        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -775,7 +809,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             }
         }
         if long {
-            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, choice.forms)?;
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
@@ -791,18 +825,20 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     Ok(())
 }
 
-// A context of fewer groups than 262,144 positions lowers its paged attention, and the fold of
-// each paired 512-row tile, for its own groups: each program meets an authenticated contract.
+// The paged attention of a context of any whole number of groups lowers for its own groups, and
+// so does the fold of each paired 512-row tile: below 262,144 positions, at it, and past the 64
+// pages of the compact statistics, where every page folds with the plain statistics and the made
+// folds. Each program meets an authenticated text's contract.
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
-fn paged_attention_of_a_shorter_context_lowers() -> Result<()> {
+fn paged_attention_of_any_context_lowers() -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     let dir: &std::path::Path = dir.as_ref();
-    for ctx in [36_864, 131_072, LONG] {
+    for ctx in [36_864, 131_072, LONG, LONG + 16 * KV_CHUNK, 999_424] {
         for fp8 in [true, false] {
             let (s, mut d) = model(fp8);
             plan_context(&mut d, ctx)?;
-            let l = layout::Layout::plan_ctx(&graphs(&s, &d), true, ctx)?;
+            let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx)?;
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let mut lib = step::Library::new();
             let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
@@ -812,7 +848,14 @@ fn paged_attention_of_a_shorter_context_lowers() -> Result<()> {
                 .transpose()?
                 .map(|a| a.backing());
             let (prob, values8) = if fp8 { (Some(sram), values8) } else { (None, None) };
-            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            // every form, and the fewest this layout may have
+            let all = commands::Forms::all(l.paged_groups());
+            let few = commands::Profile { fp8, prefix: false, images: false, encoder: None, park: 0 }
+                .for_context(l.paged_groups())?[0]
+                .forms;
+            for forms in [all, few] {
+                step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, forms)?;
+            }
             if fp8 && l.prompt_rows == 512 {
                 let mut a = l.bind(slab, 512, false)?;
                 a.pair = true;
@@ -855,7 +898,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
-        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None)?;
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None, commands::Forms::all(l.paged_groups()))?;
         // Probability slots in SRAM after the prompt activations.
         let sram = Arena::sram(48 << 20)?
             .backing()
@@ -867,7 +910,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
             .transpose()?
             .map(|a| a.backing());
         if fp8 {
-            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8)?;
+            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8, commands::Forms::all(l.paged_groups()))?;
             // Every value product of a 512-row resident program reads the
             // retained FP8 values, never the per-program conversion area.
             if let Some(v) = values8 {
@@ -1007,9 +1050,10 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     let mut cfg = seed_config(KV_CHUNK, &[7]);
     cfg.step.draft_fp8 = Some(true);
     assert!(engine::seed_shape(&cfg).is_err());
-    // (a context that is no whole number of pages, or past the long programs)
+    // (a context that is no whole number of pages, or past what 32-bit positions address)
     assert!(engine::seed_shape(&seed_config(8192 + 512, &[7])).is_err());
-    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(super::REACH + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_ok());
     assert!(engine::seed_shape(&seed_config(8192, &[7])).is_ok());
     cfg = seed_config(KV_CHUNK, &[7]);
     cfg.lanes = 2;
@@ -1221,7 +1265,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         encoder: None,
                         park: 0,
                     };
-                    for choice in profile.for_context(ctx == LONG)? {
+                    for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
                         for extra in [0, 1_918_976] {
                             let (config, ledger) = runtime::memory(&l, extra, choice.plan)?;
                             let (wide, _) = runtime::memory(&full, extra, choice.plan)?;

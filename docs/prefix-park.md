@@ -179,12 +179,47 @@ the worker reports what parking did with each reply (`gaudium.prefix.park`).
 
 Not parked:
 
-- the block verifiers (DFlash2, also with images; the only Qwen4 Direct path past 4,096
-  positions). They keep no prompt positions: every request clears their state, because a kept
-  copy would also need the drafter's context and the verifier's replay state. A load that asks
-  for parking logs `prefix park: off (the block verifiers keep no prompt positions)`;
+- the block verifiers (DFlash2 or a DFusion seed, also with images; the only Qwen4 Direct path
+  past 4,096 positions). They keep `--prefix-cache` positions on the card (below), but park
+  nothing yet. A load that asks for parking logs `prefix park: off (the block verifiers keep
+  their prompt positions on the card only)`;
 - `--prefix-cache 0`: nothing is kept, so nothing is parked (logged);
 - more than one lane: the Direct engine runs one lane only.
+
+### Prompt reuse on the block verifiers
+
+The block verifiers keep `--prefix-cache` positions (at most 16; 0 turns reuse off) on the same
+shared code, described in `engine/qwen4/direct/multi/live/kept.rs`. A next turn that starts like
+the held prompt resumes at the furthest kept position below its common prefix, restores the
+state there and runs the rest of its prompt; its answer, and the drafts each step accepts, are
+the ones a request with `cache_prompt: false` gets.
+
+- **What a kept position holds:** everything a request reset clears except the rows. That is
+  both copies of the recurrent state, the replay checkpoints and the step inputs, the token
+  lines, and the drafter's context rings, block state, activations and residual taps. The
+  host keeps the cursor, the state copy in use, the replay start and the PLE context with it.
+  At 4,096 positions a position takes 913.4 MiB with DFlash2: 880.5 MiB of target state,
+  32.8 MiB of drafter state and 0.1 MiB of token lines. The default 8 positions take 7.1 GiB.
+  Longer contexts need about the same per position, because the recurrent state does not grow
+  with the context.
+- **Rows in place:** the attention caches and the indexer's key rows and block entries stay
+  where the prompt pass wrote them. A resume reads them there and restores no row. The rows past
+  the resume position hold what an earlier request wrote instead of zeros. The readers mask
+  them, as they mask the rows a rejected draft leaves behind the cursor.
+- **Where a position is kept:** at the end of a full text block that is not the prompt's last
+  (the widest prompt width the load has: 64, 32 or 8 rows). Every block before it is then the one a cold read of
+  any longer prompt runs, every indexer block entry below it is complete, and the drafter has
+  read it as context. A position the plan keeps that a block goes past is dropped, for example
+  after an image that leaves the blocks off those boundaries. A
+  cancelled prompt pass keeps the position it stops at if its last block was such a block. A request at
+  K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
+  drafter does not read its prompt.
+- **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
+  positions`). The context comes first: without `--prefix-cache` the default count shrinks
+  to as many as fit beside the rest of the plan, down to none, and the load logs how many it
+  keeps and why. An explicit `--prefix-cache N` is kept as asked, and an alias it does not
+  fit is refused with the numbers and the count that would fit. Each position adds two eDMA programs, prepared at load; the start log
+  gives their command pages and the pages still free.
 
 ## Qwen3.8 Direct
 

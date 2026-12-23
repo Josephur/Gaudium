@@ -186,6 +186,17 @@ impl Tower {
         Ok(Some(report))
     }
 
+    /// The image runs of a request as the prefix table compares them (where each image sits in
+    /// the prompt, its grid and its pixels), before anything is encoded.
+    pub(super) fn image_ids(&self, prompt: &[i32], images: &[PreparedImage]) -> Result<Vec<crate::engine::qwen3::prefix_cache::ImageId>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let grids: Vec<_> = images.iter().map(|img| (img.grid_h, img.grid_w)).collect();
+        let layout = layout_prompt(prompt, &grids, &self.spec).map_err(PickRejected)?;
+        Ok(crate::engine::qwen3::prefix_cache::image_ids(images, &layout))
+    }
+
     pub(super) fn overlaps(&self, pos: usize, n: usize) -> bool {
         self.active.as_ref().is_some_and(|a| {
             a.layout

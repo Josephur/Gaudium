@@ -46,6 +46,8 @@ pub(super) struct Layout {
     pub(super) seed: bool,
     // The context served on these programs (0: all they reach), see `plan_ctx`.
     served: u64,
+    /// The positions the programs reach (their RoPE tables): 4,096, or the long programs'.
+    program: u64,
 }
 #[derive(Default)]
 struct Declare {
@@ -374,15 +376,19 @@ impl Layout {
     pub(super) fn long(&self) -> bool {
         self.pinned_kv != 0
     }
+    /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
+    pub(super) fn paged_groups(&self) -> u64 {
+        if self.long() {
+            self.kv_rows() / super::step::pages::GROUP_ROWS
+        } else {
+            0
+        }
+    }
 
     /// The positions the programs reach: their RoPE tables, the drafter they plan and the K/V
     /// extent this layout reserves.
     pub(super) fn program(&self) -> u64 {
-        if self.long() {
-            super::LONG
-        } else {
-            super::KV_CHUNK
-        }
+        self.program
     }
 
     /// The context served: no position at or past it is admitted, written or read.
@@ -465,10 +471,20 @@ impl Layout {
                 }
             }
         }
-        let long = d.sizes.get("rope_c") == Some(&(Life::Weight, 128 * 4 * super::LONG));
-        let program = if long { super::LONG } else { super::KV_CHUNK };
+        // the programs reach the rows of their RoPE tables: one page, or at least the native
+        // positions
+        let program = match d.sizes.get("rope_c") {
+            Some(&(Life::Weight, bytes)) if bytes.is_multiple_of(128 * 4) => bytes / (128 * 4),
+            _ => return Err("missing Direct rotary table".into()),
+        };
+        let long = program > super::KV_CHUNK;
         let served = ctx.unwrap_or(program);
-        if !super::supported_context(served) || served > program || (served > super::KV_CHUNK) != long {
+        if (long && program < super::LONG)
+            || !super::whole_pages(program)
+            || !super::whole_pages(served)
+            || served > program
+            || (served > super::KV_CHUNK) != long
+        {
             return Err(format!("Direct Qwen3.8 programs of {program} positions cannot serve a context of {served}").into());
         }
         let kv_rows = if long { served.next_multiple_of(super::step::pages::GROUP_ROWS) } else { super::KV_CHUNK };
@@ -489,6 +505,7 @@ impl Layout {
         let mut a = d.layout;
         a.seed = seed;
         a.served = served;
+        a.program = program;
         a.prompt_rows = graphs
             .iter()
             .map(|(t, _)| *t)
@@ -590,8 +607,7 @@ impl Layout {
             .bytes
             .checked_next_multiple_of(4096)
             .ok_or("layout overflow")?;
-        if a.bytes > 92 << 30
-            || a.weight_bytes == 0
+        if a.weight_bytes == 0
             || a.state_end <= a.weight_bytes
             || a.state_end >= a.bytes
         {

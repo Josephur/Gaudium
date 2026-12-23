@@ -56,6 +56,11 @@ pub(crate) const fn extent(max: u32) -> u32 {
 }
 const EXTENT: u32 = 1 << 31;
 
+/// Whether signature dimensions `dims` are all fixed (none is an [`extent`]).
+pub(crate) fn fixed(dims: &[u32]) -> bool {
+    dims.iter().all(|&d| d & EXTENT == 0)
+}
+
 /// `dims` with its extent dimension (see [`extent`]) set from a view of `bytes` bytes of `el`.
 // TODO(rusty-bends-overhaul): a resolved operand is dense, holds exactly the view's bytes, and its
 // extent is positive and no larger than the signature allows.
