@@ -618,11 +618,13 @@ fn mixed_server_isolates_chat_and_embedding_endpoints() {
 #[test]
 fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly() {
     use std::io::Read;
+    // Room for a loaded host to get four requests in before the hold ends.
+    const HOLD: u64 = 4;
 
     let per_model = vec![(
         "emb".to_string(),
         ModelRunOptions {
-            switch_hold_secs: Some(1),
+            switch_hold_secs: Some(HOLD),
             ..Default::default()
         },
     )];
@@ -638,6 +640,7 @@ fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly
     assert_eq!(eh.h.state.models[0].lanes, 2);
 
     // 1. Load the embedding model and inspect /gaudium/engine status.
+    let before_hold = Instant::now();
     let (st, ok) = eh.h.post("/v1/embeddings", r#"{"model":"emb","input":"warm"}"#);
     assert_eq!(st, 200, "{ok}");
 
@@ -646,14 +649,13 @@ fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly
     let eng = parsed(&eng_txt);
     assert_eq!(s(&eng, &["resident"]), "emb");
     assert_eq!(at(&eng, &["models", "0", "switch_hold_s"]).as_u64(), Some(0));
-    assert_eq!(at(&eng, &["models", "1", "switch_hold_s"]).as_u64(), Some(1));
+    assert_eq!(at(&eng, &["models", "1", "switch_hold_s"]).as_u64(), Some(HOLD));
     assert!(
         at(&eng, &["switch_hold_left_s"]).as_u64().unwrap_or(0) >= 1,
         "{eng_txt}"
     );
 
-    // 2. Send a streamed chat request in lane mode while emb's 1s hold is active.
-    let chat_start = Instant::now();
+    // 2. Send a streamed chat request in lane mode while emb's hold is active.
     let mut c = send_raw(
         &eh.h.state,
         "/v1/chat/completions",
@@ -681,11 +683,11 @@ fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly
     let (_, eng_mid) = eh.h.get("/gaudium/engine");
     assert_eq!(s(&parsed(&eng_mid), &["resident"]), "emb", "{eng_mid}");
 
-    // 4. Once the 1s hold expires, the waiting chat request swaps to chat and streams its reply.
+    // 4. Once the hold expires, the waiting chat request swaps to chat and streams its reply.
     c.read_to_end(&mut raw).unwrap();
-    let waited = chat_start.elapsed();
+    let waited = before_hold.elapsed();
     assert!(
-        waited >= Duration::from_millis(850),
+        waited >= Duration::from_secs(HOLD),
         "chat swapped before hold expired ({waited:?})"
     );
     let (status, _, body) = split_response(&raw);
