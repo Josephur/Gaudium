@@ -1256,6 +1256,8 @@ pub(crate) fn append_post_and_mlp(
 ) -> (TensorId, Option<TensorId>) {
     let hid = spec.hidden;
     let keep_moe = spec.is_moe();
+    let fp8 = gb.fp8_weights();
+    gb.set_fp8_weights(fp8 && !spec.mlp_in_bf16(lpfx));
     let keep_cal = !gb.fp8_weights();
     let h2_consumer_fp8 = super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_gate"))
         && super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_up"));
@@ -1304,6 +1306,7 @@ pub(crate) fn append_post_and_mlp(
         );
         (x2, h2)
     };
+    gb.set_fp8_weights(fp8);
 
     append_mlp_body(gb, spec, x2, h2, lpfx, t, fused_anorm, wnext_norm)
 }
@@ -1390,7 +1393,6 @@ pub(crate) fn append_mlp_body(
 ) -> (TensorId, Option<TensorId>) {
     let hid = spec.hidden;
     let inter = spec.intermediate;
-    let keep_cal = !gb.fp8_weights();
     // [moe hook] router + dense-masked wide MLP + layer tail replace the dense SwiGLU MLP
     if spec.is_moe() {
         return crate::engine::moe::append_moe_mlp(
@@ -1405,6 +1407,10 @@ pub(crate) fn append_mlp_body(
         );
     }
 
+    // the next layer's norm below is in the precision of its own reader
+    let fp8 = gb.fp8_weights();
+    gb.set_fp8_weights(fp8 && !spec.mlp_in_bf16(lpfx));
+    let keep_cal = !gb.fp8_weights();
     let gate = add_linear_bf16_interm(
         gb,
         h2,
@@ -1441,6 +1447,7 @@ pub(crate) fn append_mlp_body(
         t,
         &format!("{lpfx}mo"),
     );
+    gb.set_fp8_weights(fp8);
 
     if let Some((next_w, next_h)) = wnext_norm {
         let (next_consumer_fp8, next_needs_bf16_y) =

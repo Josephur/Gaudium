@@ -25,6 +25,10 @@ const ROW_BLOCK: u32 = 96;
 /// with six query heads each. The plain pipeline takes any [`Heads`].
 const HEADS: u64 = 4;
 const WIDE: Heads = Heads { kv: HEADS, queries: 6, width: 256 };
+/// Whether the halved pipeline has kernels for heads of these sizes.
+pub(in super::super) fn halved(heads: Heads) -> bool {
+    heads == WIDE
+}
 /// Rows of one group of paged attention: `N` pages of 4,096 keys.
 pub(in super::super) const GROUP_ROWS: u64 = KV_CHUNK * N;
 const ROWS: u64 = GROUP_ROWS;

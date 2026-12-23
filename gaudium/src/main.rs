@@ -17,7 +17,7 @@ use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
 use gaudium::engine::{load_engine, GenEngine};
-use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_scales, store_act_scales};
+use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_sites, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
 use gaudium::server::{
@@ -1365,7 +1365,9 @@ fn print_usage() {
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
-         \x20                       Qwen3-8B so far runs in BF16 on one lane.\n\
+         \x20                       Qwen3-8B so far runs on one lane, in BF16 or, with\n\
+         \x20                       --precision fp8 and a table from --fp8-calibrate, with\n\
+         \x20                       FP8 weights over BF16 KV.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
@@ -1744,6 +1746,8 @@ fn print_usage() {
          \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /\n\
          \x20                       Inkling 2 MTP: on by default when the drafter's activation-scale\n\
          \x20                       table exists. --mg-direct DFlash2: the target's format by default.\n\
+         \x20                       --q3-direct DSpine: BF16 beside a BF16 model. Beside an FP8 one\n\
+         \x20                       Qwen3.8-27B takes FP8 only, the other sizes take either.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
          \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
          \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
@@ -4493,10 +4497,10 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     // the table the new measurement is held against: read before any card time
     let known = match &check {
-        Some(path) => Some((path.clone(), load_act_scales(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
-        None => load_act_scales(&out).ok().map(|t| (out.clone(), t)),
+        Some(path) => Some((path.clone(), load_act_sites(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
+        None => load_act_sites(&out).ok().map(|t| (out.clone(), t)),
     };
-    if check.is_some() && known.as_ref().is_some_and(|(_, t)| t.is_empty()) {
+    if check.is_some() && known.as_ref().is_some_and(|(_, t)| t.0.is_empty()) {
         return Err("the --check table has no scales".into());
     }
 
@@ -4556,8 +4560,10 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     if table.is_empty() {
         return Err("calibration measured no site (prompts of one token run no prefill)".into());
     }
-    if let Some((path, known)) = &known {
-        let (clips, missing) = measured.against(known);
+    if let Some((path, (known, in_bf16))) = &known {
+        let (mut clips, missing) = measured.against(known);
+        // a site that stays in BF16 has no scale to clip at
+        clips.retain(|c| !in_bf16.contains(&c.site));
         let lost = clips.iter().filter(|c| c.any()).count();
         for c in clips.iter().filter(|c| verbose || c.any()) {
             println!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
@@ -4570,11 +4576,15 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    store_act_scales(&out, &table, &framing).map_err(|e| format!("write {}: {e}", out.display()))?;
+    let kept = measured.kept();
+    store_act_scales(&out, &table, &kept, &framing).map_err(|e| format!("write {}: {e}", out.display()))?;
     if verbose {
         for (site, a) in &table {
-            eprintln!("[calibrate] {site} k={} amax={} rms={}", a.k, a.amax, a.rms);
+            eprintln!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site));
         }
+    }
+    for site in &kept {
+        println!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16", table[site].amax, 100.0 * measured.lost(site));
     }
     let (kmin, kmax) = table.values().fold((i32::MAX, i32::MIN), |(lo, hi), a| {
         (lo.min(a.k), hi.max(a.k))

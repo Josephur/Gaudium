@@ -62,7 +62,9 @@ pub(super) struct Weights<'a> {
     pub model: &'a Path,
     /// The DSpine checkpoint. A DFusion seed has none and uploads the
     /// target alone.
-    pub draft: Option<&'a Path>,
+    pub draft: Option<(&'a Path, &'a dspine::DSpineCfg)>,
+    /// The drafter's activation table, where one was named.
+    pub draft_act: Option<&'a Path>,
     pub act: &'a Path,
     pub quant: Option<&'a Path>,
     pub cache: Option<&'a Path>,
@@ -218,18 +220,16 @@ impl Weights<'_> {
             return Err("Direct layout and drafter checkpoint disagree".into());
         }
         let mut draft = match self.draft {
-            Some(path) => {
+            Some((path, dc)) => {
                 let mut draft = DSpine::open(path, spec)?;
                 let opt = StepOpts {
-                    draft_fp8: Some(spec.fp8_weights),
+                    draft_fp8: Some(dc.fp8),
+                    draft_fp8_act: self.draft_act.map(Path::to_path_buf),
                     ..StepOpts::default()
                 };
                 let conf = draft.configure(spec, path, &opt)?;
                 super::plan_context(&mut draft.cfg, l.program())?;
-                if draft.cfg.fp8 != spec.fp8_weights
-                    || draft.cfg.fp8_head != spec.fp8_weights
-                    || draft.cfg.nvd != if spec.fp8_weights { spec.vocab } else { 0 }
-                {
+                if (draft.cfg.fp8, draft.cfg.fp8_head, draft.cfg.nvd) != (dc.fp8, dc.fp8_head, dc.nvd) {
                     return Err("incompatible drafter precisions".into());
                 }
                 if self.verbose {
@@ -240,7 +240,7 @@ impl Weights<'_> {
             None => None,
         };
         let scales = if spec.fp8_weights {
-            crate::fp8::load_act_scales(self.act)?
+            crate::fp8::load_act_sites(self.act)?.0
         } else {
             BTreeMap::new()
         };

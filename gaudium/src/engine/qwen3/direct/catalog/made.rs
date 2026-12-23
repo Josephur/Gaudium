@@ -72,6 +72,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     const OB: Operand = Output(Bf16);
     const OF: Operand = Output(F32);
     const OI: Operand = Output(I32);
+    const O8: Operand = Output(Fp8_143);
     let shape = |file, text, ops, scalars: &[u32], space: Option<IndexSpace>| {
         Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space? })
     };
@@ -101,6 +102,31 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         ("gaudium_fused_add_norm", [t] | [t, 1], [&[h, a], x, &[w], y, z]) if whole(h) && a == *t && w == h && [x, y, z].iter().all(|d| **d == [h, *t]) => {
             let (file, text) = if params.len() == 1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
             shape(file, text, ops![B, B, B, OB, OB], &[*t], line(*t))
+        }
+        // the same sum and norm with the norm in FP8, and in BF16 too where a drafter reads it
+        ("gaudium_fused_add_norm_fp8", [t], [&[h, a], x, &[w], &[1], y, z @ ..])
+            if h > 0 && h <= 6144 && h.is_multiple_of(256) && a == *t && w == h && matches!(z.len(), 1 | 2)
+                && [*x, *y].iter().chain(z).all(|d| **d == [h, *t]) =>
+        {
+            if z.len() == 1 {
+                shape("add_norm_fp8_gaudi2.o", ADD_NORM_FP8_PIN, ops![B, B, B, F, OB, O8], &[*t], line(*t))
+            } else {
+                shape("add_norm_fp8y_gaudi2.o", ADD_NORM_FP8Y_PIN, ops![B, B, B, F, OB, OB, O8], &[*t], line(*t))
+            }
+        }
+        // the gated product of two raw projections, their scales and the FP8 cast (one value,
+        // repeated over at least the vector the kernel reads): a point is 256 channels of a row
+        ("direct_scaled_swiglu", [], [&[n, t], &[a, b], &[gs], &[us], &[s], &[c, d]])
+            if n > 0 && n.is_multiple_of(256) && whole(s) && [a, gs, us, c] == [n; 4] && [b, d] == [t; 2] =>
+        {
+            let columns = n / 256;
+            let bx = match t {
+                1 => [columns.div_ceil(24), 1],
+                8 => [columns.div_ceil(3), 1],
+                t if t >= 16 && t.is_multiple_of(4) => [columns.div_ceil(6), t / 4],
+                _ => return None,
+            };
+            shape("direct_swiglu_gaudi2.o", DIRECT_SWI_PIN, ops![B, B, B, B, B, O8], &[], Some(space([columns, t, 1, 1, 1], [bx[0], bx[1], 1, 1, 1])))
         }
         // `n` pages of `keys` rows (one, or the four of a group of paged attention), or the one page
         // `origin` rows after the cursor's
@@ -233,9 +259,9 @@ mod tests {
             assert!((1..=24).contains(&boxes), "{what}: {:?}", made.space);
             seen.insert(e.guid);
         }
-        let want = "add_fwd_bf16 argmax_fwd_bf16 concat gather_fwd_bf16 gaudium_attn_softmax_chunk gaudium_df_ids gaudium_df_topk1 \
+        let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_softmax_chunk gaudium_df_ids gaudium_df_topk1 \
             gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_fused_add_norm \
-            gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
+            gaudium_fused_add_norm_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
     }

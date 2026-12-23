@@ -1710,9 +1710,10 @@ pub(super) fn run(
             live: &live,
             model: &cfg.model_dir,
             draft: match &load.proposals {
-                super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
+                super::engine::Proposals::DSpine { draft, dc } => Some((draft.as_path(), dc)),
                 _ => None,
             },
+            draft_act: cfg.step.draft_fp8_act.as_deref(),
             act: &act,
             quant: quant.as_deref(),
             cache: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),

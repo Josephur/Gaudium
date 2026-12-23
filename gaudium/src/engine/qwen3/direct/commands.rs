@@ -351,8 +351,8 @@ impl Profile {
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
-        if self.counted.is_some() && (self.kv8 || self.fp8) {
-            return Err("only BF16 weights with BF16 K/V are counted".into());
+        if self.counted.is_some() && self.kv8 {
+            return Err("only BF16 K/V is counted".into());
         }
         if self.kv8 && groups == 0 {
             return Err("FP8 K/V has no programs for a single page".into());

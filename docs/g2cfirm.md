@@ -8,7 +8,7 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B in BF16 on one lane), K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, on one lane), K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports on-card or host vision and up to 1048576 positions on one lane, and is what `--precision fp8` and `hybrid-moe-fp8` need: they convert the same BF16 checkpoint. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
@@ -548,6 +548,9 @@ The target keeps a BF16 readout and KV, with recurrent state in FP32.
 The FP8 target selects the FP8 drafter and draft readout. Supply the
 per-model activation scales and the corresponding packed weight cache.
 The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
+An FP8 Qwen3-8B runs its drafter in FP8 when the drafter has an activation
+table, else in BF16. The load log says so. The layers its own table marks
+`bf16` keep their feed-forward block in BF16.
 Choose `--max-ctx 262144` for the full checkpoint or `--max-ctx 4096`
 for a smaller allocation. The server reserves 128 positions for verification.
 The prompt and reply together can use 262,016 or 3,968 tokens respectively.

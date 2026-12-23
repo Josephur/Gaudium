@@ -295,6 +295,9 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
+    /// [fp8] The layers of an FP8 load whose feed-forward block runs in BF16, as the activation
+    /// table says.
+    pub bf16_mlp: std::collections::BTreeSet<usize>,
     /// [fp8] Routed MoE experts run as per-output-channel `fp8_143` (Wave MME or `moe_hf8`).
     /// Set under `--precision fp8` (alongside `fp8_weights = true`) and under
     /// `--precision hybrid-moe-fp8` (`fp8_weights = false`, dense projections stay BF16).
@@ -1019,6 +1022,7 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
+            bf16_mlp: Default::default(),
             fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
@@ -1285,6 +1289,12 @@ impl ModelSpec {
     /// `--precision hybrid-moe-fp8`).
     pub fn has_fp8_moe(&self) -> bool {
         self.fp8_weights || self.fp8_moe_experts
+    }
+
+    /// Whether an FP8 load runs the feed-forward block of the layer named by `prefix` (`L6_`) in
+    /// BF16.
+    pub fn mlp_in_bf16(&self, prefix: &str) -> bool {
+        matches!(crate::engine::fp8_graph::split_layer_name(prefix), Some((Some(l), _)) if self.bf16_mlp.contains(&l))
     }
 
     /// Whether the load runs hybrid MoE precision: BF16 dense projections/MLP with FP8 routed
