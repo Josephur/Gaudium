@@ -983,6 +983,16 @@ impl Disk {
         ])
     }
 
+    /// The weight format of a load of `cfg`, for the key of a store: FP8 weights round as their
+    /// activation table says.
+    pub(super) fn weights(cfg: &super::EngineConfig, fp8: bool) -> String {
+        if !fp8 {
+            return "BF16".into();
+        }
+        let table = std::fs::read(super::fp8_pack::act_path_of(cfg));
+        format!("FP8, activation table {}", table.map_or("none".into(), |b| crate::synapse::recipe_cache::sha256_hex(&b)[..16].to_string()))
+    }
+
     /// The layout of the files, for the key of a store.
     pub(super) fn layout(live: &[Span], rows: &Rows) -> Result<String> {
         let mut h = crate::synapse::recipe_cache::Sha256::new();
@@ -1304,6 +1314,42 @@ impl Snapshots {
         }
         let restored = self.unpark(session, prompt, images, wanted, true, guard)?;
         self.begin_from(session, prompt, images, wanted, restored, guard)
+    }
+
+    /// [`Self::begin`] of a load that may keep prompts on `disk`: a saved prompt comes back when it
+    /// covers more than the card holds, and this one is planned to be saved. Prompts with images
+    /// do neither. `whole`: the request leaves a state any later one can go on from. `host`: the
+    /// engine's own bytes in a file ([`Disk::save`]). The plan's resume position is on the card
+    /// again, but not yet saved where it is the one to save.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_with(
+        &mut self,
+        session: &mut DagSession,
+        disk: Option<&mut Disk>,
+        prompt: &[i32],
+        images: &[ImageId],
+        wanted: bool,
+        whole: bool,
+        host: usize,
+        guard: Guard,
+    ) -> Result<(Plan, Option<Restored>)> {
+        let Some(disk) = disk else {
+            return Ok((self.begin(session, prompt, images, wanted, guard)?, None));
+        };
+        disk.forget();
+        let parked = self.unpark(session, prompt, images, wanted, true, guard)?;
+        if !wanted || !images.is_empty() {
+            return Ok((self.begin_from(session, prompt, images, wanted, parked, guard)?, None));
+        }
+        let own = match parked {
+            Some(_) => self.table.kept_rows(),
+            None => self.table.peek(prompt, images, true, false).resume,
+        };
+        let saved = self.restore_saved(session, disk, 0, prompt, images, own, host, guard)?;
+        let restored = saved.as_ref().map(|s| s.plan).or(parked);
+        let plan = self.begin_from(session, prompt, images, wanted, restored, guard)?;
+        disk.plan(0, prompt, plan.resume, self.table.tile(), whole)?;
+        Ok((plan, saved))
     }
 
     /// [`Self::begin`] after what came back from a parking slot or the disk (`restored`).

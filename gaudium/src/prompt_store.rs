@@ -74,6 +74,30 @@ pub struct Config {
     pub any_build: bool,
 }
 
+/// [`Config`] in the frame that opens a worker: the directory (empty: off), where to save, the
+/// size limit and whether files of any build are taken.
+pub type Frame = (PathBuf, u64, u64, bool);
+
+// TODO(rusty-bends-overhaul): the worker keeps prompts on disk where and as its parent was asked.
+pub fn to_frame(cfg: Option<&Config>) -> Frame {
+    let Some(cfg) = cfg else { return Frame::default() };
+    let save = match cfg.save {
+        None => 0,
+        Some(SaveAt::Last) => u64::MAX,
+        Some(SaveAt::Row(n)) => n,
+    };
+    (cfg.dir.clone(), save, cfg.limit, cfg.any_build)
+}
+
+pub fn from_frame((dir, save, limit, any_build): Frame) -> Option<Config> {
+    let save = match save {
+        0 => None,
+        u64::MAX => Some(SaveAt::Last),
+        n => Some(SaveAt::Row(n)),
+    };
+    (!dir.as_os_str().is_empty()).then_some(Config { dir, save, limit, any_build })
+}
+
 /// The front options as they are taken (any order, before the mode).
 #[derive(Default, Debug)]
 pub struct FrontOptions {
@@ -691,6 +715,15 @@ mod tests {
         let mut card = Fake { state: vec![], at: 0 };
         s.find(prompt, 0, 4).ok_or(Fault::File("none".into()))?.read(body, &mut card)?;
         Ok(card.state)
+    }
+
+    #[test]
+    fn a_worker_is_told_the_options_its_parent_took() {
+        assert_eq!(from_frame(to_frame(None)), None);
+        for (save, any_build) in [(None, false), (Some(SaveAt::Last), true), (Some(SaveAt::Row(4096)), false)] {
+            let cfg = Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build };
+            assert_eq!(from_frame(to_frame(Some(&cfg))), Some(cfg));
+        }
     }
 
     #[test]

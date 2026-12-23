@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     engine::{
-        direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS},
+        direct_prefix::{park_from, slot_bytes, Disk, Linear, Rows, Snapshots, MAX_SLOTS},
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
             prefix_cache::{Plan, PrefixCache},
@@ -18,7 +18,8 @@ use crate::{
     },
     live_report::LiveReporter,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::prompt_store::{Config, Key, Store};
+use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 
 /// Rows between two positions a request can resume at: two prompt tiles, so a resumed prompt
 /// runs the same tile pairs as a cold one.
@@ -27,7 +28,11 @@ const TILE: usize = 2 * PREFILL_ROWS as usize;
 /// Prompt positions a load of `cfg` keeps.
 pub(super) fn slots(cfg: &EngineConfig) -> u64 {
     // calibration writes rows of its own behind the table's back
-    if cfg.lanes == 1 && !cfg.fp8_calibrate { cfg.prefix_slots.min(MAX_SLOTS) } else { 0 }
+    if cfg.lanes != 1 || cfg.fp8_calibrate {
+        return 0;
+    }
+    // (a prompt on disk is a kept position)
+    cfg.prefix_slots.clamp(u64::from(cfg.prompt_store.is_some()), MAX_SLOTS)
 }
 
 /// HBM of `slots` kept positions.
@@ -87,6 +92,24 @@ pub(super) fn snapshots(
     }
 }
 
+/// The kept positions of a load, and its prompts on disk.
+pub(super) type Reuse<'a> = (&'a mut Snapshots, Option<&'a mut Disk>);
+
+/// Prompts of this load on disk (`--prompt-store`), keyed by all that decides the bytes behind a
+/// prompt tile but the tokens. `weights`: the formats of the target's and the drafter's.
+// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// same prompt.
+pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, target: &Path, draft: Option<&Path>, weights: String) -> Result<Disk> {
+    let (live, rows) = (resident.layout.rings.clone(), rows(&resident.layout));
+    let mut key = Disk::identity("Muse Glimmer Direct 1", kernels, &["GAUDIUM_DIRECT_"], target, draft)?;
+    key.extend([
+        ("prompt tiles", if resident.has_prefill_pair() { "pairs of 512 rows" } else { "512 rows" }.into()),
+        ("weights", weights),
+        ("layout", Disk::layout(&live, &rows)?),
+    ]);
+    Disk::new(vec![Store::new(cfg, Key(key))], vec![resident.hbm], live, rows)
+}
+
 pub(super) struct Prompt<'a> {
     pub(super) ids: &'a [u32],
     pub(super) embeds: &'a EmbedRows,
@@ -116,10 +139,11 @@ pub(super) struct Ran {
     pub(super) park: Option<ParkReport>,
 }
 
-/// Run the prompt, from the furthest kept position it shares with the last one if `reuse`.
+/// Run the prompt, from the furthest kept position it shares with the last one, or with one on
+/// `disk`, if `reuse`.
 pub(super) fn run(
     resident: &mut ResidentModel,
-    kept: &mut Snapshots,
+    (kept, mut disk): Reuse,
     p: &Prompt,
     reuse: bool,
     live: &LiveReporter,
@@ -127,10 +151,20 @@ pub(super) fn run(
 ) -> Result<Ran> {
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
     let images = &p.embeds.images;
-    let plan = kept.begin(&mut resident.session, &ids, images, reuse, guard)?;
+    // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
+    let (plan, _) = kept.begin_with(&mut resident.session, disk.as_deref_mut(), &ids, images, reuse, true, 0, guard)?;
+    let mut save = |resident: &mut ResidentModel, rows: u64| match disk.as_mut() {
+        Some(disk) => disk.save(&mut resident.session, rows, Some(Vec::new()), guard),
+        None => Ok(()),
+    };
+    if plan.resume > 0 {
+        // (the state it starts from may be the one to save)
+        save(resident, plan.resume)?;
+    }
     live.set_cached(plan.resume);
     let (first, rows) = pass(resident, p, plan.resume as usize, live, |resident, rows| {
-        kept.capture(&mut resident.session, &plan, rows as u64, guard)
+        kept.capture(&mut resident.session, &plan, rows as u64, guard)?;
+        save(resident, rows as u64)
     })?;
     if rows < ids.len() {
         kept.stopped(&mut resident.session, &ids, images, rows as u64, true, guard)?;

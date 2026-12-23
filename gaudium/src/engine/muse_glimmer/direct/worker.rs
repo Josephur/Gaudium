@@ -121,7 +121,7 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERC");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERD");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -510,6 +510,11 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(cfg.prefix_slots)?;
         proxy.link.send_u64(park.map_or(0, |p| p.slots))?;
         proxy.link.send_u64(park.map_or(0, |p| p.slot_rows()))?;
+        let (dir, save, limit, any_build) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+        proxy.link.send_path(&dir)?;
+        proxy.link.send_u64(save)?;
+        proxy.link.send_u64(limit)?;
+        proxy.link.send_u64(u64::from(any_build))?;
         proxy.link.tag(mode.code())?;
         proxy.link.send_u64(u64::from(drafter == Drafter::Fp8))?;
         match &draft_dir {
@@ -923,6 +928,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         };
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
+        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? != 0);
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_fp8 = match link.recv_u64()? {
@@ -947,6 +953,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.prefix_slots = prefix_slots;
         // (what the parent planned and admitted: nothing else is parked here)
         cfg.park_told = Some(park);
+        cfg.prompt_store = crate::prompt_store::from_frame(store);
         cfg.step.draft_fp8 = Some(draft_fp8);
         cfg.spec = match (mode, draft_dir.is_empty()) {
             (Mode::Plain, true) => None,

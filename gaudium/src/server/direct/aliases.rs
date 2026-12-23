@@ -111,7 +111,8 @@ impl Route {
         if self.batch_only() {
             validate_batch(cfg)?;
         }
-        if !matches!(self, Self::DSpine { .. } | Self::Qwen4 { dflash: true, .. }) {
+        let one_lane = matches!(self, Self::Glimmer { .. }) && cfg.lanes == 1;
+        if !one_lane && !matches!(self, Self::DSpine { .. } | Self::Qwen4 { dflash: true, .. }) {
             crate::engine::option_support::check_direct(cfg, "this Direct engine")?;
         }
         match self {
