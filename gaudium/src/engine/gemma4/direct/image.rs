@@ -24,7 +24,7 @@ use std::sync::Arc;
 /// The embedder's sizes on a load with the image input `geo`.
 pub(super) fn sizes(geo: &G4vGeo) -> std::result::Result<Soft, String> {
     if geo.d.kind != G4vKind::Unified {
-        return Err("Gemma 4 Direct runs the image input of the unified sizes; a vision tower comes with the sizes that have one".into());
+        return Err("Gemma 4 Direct runs the image input of the unified sizes; this one's vision tower is not there yet, so load it text only (--no-vision when serving)".into());
     }
     let word = |n: u64| u32::try_from(n).map_err(|_| "Gemma 4 Direct image sizes past 32 bits".to_string());
     let soft = Soft { budget: word(geo.budget)?, values: word(geo.d.row_len())?, hid: word(geo.d.hid)? };
