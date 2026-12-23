@@ -1135,8 +1135,9 @@ Engine environment variables:
                         Overrides the inherited SCAL patch and clears the private
                         image path in those children only.
   GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels
-                        (mg_*_gaudi2.o). Overrides the default build/mg-kernels
-                        lookup beside the binary.
+                        (mg_*_gaudi2.o). Without it they come from --kernels
+                        where it holds them, else from mg-kernels beside the
+                        binary or build/mg-kernels.
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/target token comparisons to stderr.
   GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
@@ -1459,7 +1460,8 @@ Generate options:
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
                         lm_head and K/V stay BF16. Kernels come from
-                        GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.
+                        GAUDIUM_MG_KERNELS, else --kernels, else mg-kernels beside
+                        the binary.
                         In --serve, one lane keeps the last prompt in HBM: --prefix-cache
                         positions (at most 16, about 0.15 GiB each with a drafter,
                         less without) of its sliding-window K/V are copied. A follow-up
@@ -1987,14 +1989,21 @@ and a `# texts:` line that says how the prompts were framed):
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
-                        message in the model's chat template
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a
+                        conversation in the model's chat template: a user message,
+                        the model's answer and another user message
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache
   --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
                         16-row passes, every layer's operands read back (no recipes)
+  --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the
+                        ordinary BF16 prompt programs, the same operands read back
+  --check <table>       Measure only: how many values of the prompts each scale of this
+                        table would clip. Fails when one clips or a site has no scale.
+                        (Without it the table at --out, where there is one, is held
+                        against the prompts before it is replaced.)
   --verbose             Print HBM, recipe compile, and per-site diagnostics
 
 K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`
@@ -2002,8 +2011,9 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --model <dir>         Model directory (or GAUDIUM_MODEL)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
-  --prompt-file <path>  Calibration prompt as text (repeatable), read as a user
-                        message in the model's chat template
+  --prompt-file <path>  Calibration prompt as text (repeatable), read as a
+                        conversation in the model's chat template: a user message,
+                        the model's answer and another user message
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)

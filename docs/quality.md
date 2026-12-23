@@ -44,12 +44,21 @@ and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct
 against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
 there.
 
-A calibration reads each `--prompt-file` as a request arrives: as a user message in the model's chat
-template, or after the begin token where the model has no template. The begin token and the turn
-markers carry a model's largest activations, and a table measured without them can clip there. The
-table's `# texts:` line says how its texts were framed (`chat template`, `begin token`, `raw`,
-`token ids`). A table without the line still loads, with one notice in the log. Do not calibrate on
-the suite's own texts.
+A calibration reads each `--prompt-file` as a conversation in the model's chat template: its first
+third is a user message, its second the model's answer and its last another user message. Where the
+model has no template it is read after the begin token. The begin token and the turn markers carry a
+model's largest activations, and a table measured without them can clip there. The table's
+`# texts:` line says how its texts were framed (`chat template, user and assistant turns`,
+`chat template` for a text too short to split, `begin token`, `raw`, `token ids`). A table without
+the line still loads, with one notice in the log. Do not calibrate on the suite's own texts.
+
+`--fp8-calibrate --check <table>` writes nothing. It counts, site by site, how many values of the
+given texts the table's scales push past the FP8 range, and fails when any do or when a site has no
+scale. A calibration does the same with the table it is about to replace.
+
+Muse Glimmer (`--mg-direct`) and the dense Qwen3 models (`--q3-direct`: Qwen3.8-27B and Qwen3-8B)
+calibrate on their Direct engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it
+where a program leaves the inputs of the quantised products (`Site`) and reads one tile of a prompt.
 
 ## Long context
 

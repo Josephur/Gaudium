@@ -370,7 +370,7 @@ impl SelectTexts {
     pub(crate) fn load(dir: &Path) -> Result<Self, Error> {
         let mut files: [Vec<u8>; COUNT] = Default::default();
         for (def, slot) in DEFS.iter().zip(&mut files) {
-            let bytes = std::fs::read(dir.join(def.file)).map_err(|e| format!("load {}: {e}", def.file))?;
+            let bytes = std::fs::read(dir.join(def.file)).map_err(|e| format!("load {}: {e}", dir.join(def.file).display()))?;
             if bytes.is_empty() || bytes.len() > 2 << 20 {
                 return Err(format!("invalid kernel size of {}", def.file).into());
             }
