@@ -1422,8 +1422,7 @@ fn print_usage() {
          \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
          \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
          \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
-         \x20                       BF16's (experts only: 0.7 %). FP8 reads prompts slower:\n\
-         \x20                       it has no wide prompt tiles yet.\n\
+         \x20                       BF16's (experts only: 0.7 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\

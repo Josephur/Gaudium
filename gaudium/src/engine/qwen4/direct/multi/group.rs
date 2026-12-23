@@ -117,6 +117,10 @@ fn validate_swiglu(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resu
     rows::dense(count, &[64], 4)?;
     rows::dense(act, &[512, gu.size[1], 64], 2)
 }
+/// Slot rows of all lists of a grouped pass of `t` rows.
+fn pooled_rows(t: u32) -> u32 {
+    (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32
+}
 fn row_grid(t: u32) -> IndexSpace {
     abi::grid([t, 1], t.div_ceil(16))
 }
@@ -132,7 +136,7 @@ fn check(
         return Err(PacketError::Job);
     }
     let row = |v: &Tensor| rows::dense(v, &[2048, t], 2);
-    let pooled = (route_batches(u64::from(t)) * 64 * grouped_slot_rows(u64::from(t))) as u32;
+    let pooled = pooled_rows(t);
     let pool = |v: &Tensor| rows::dense(v, &[2048, pooled], 2);
     let positions = |v: &Tensor| rows::dense(v, &[8, t], 4);
     match (a, combine) {
@@ -231,7 +235,7 @@ fn validate_gather_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::
     if *g != row_grid(t) {
         return Err(PacketError::Job);
     }
-    let pooled = route_batches(u64::from(t)) as u32 * 64 * 8;
+    let pooled = pooled_rows(t);
     rows::dense(x, &[2048, t], 2)?;
     rows::dense(pos, &[8, t], 4)?;
     rows::dense(xg, &[2048, pooled], 1)?;
@@ -247,7 +251,7 @@ fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
     if *g != comb_space(t) {
         return Err(PacketError::Job);
     }
-    let pooled = route_batches(u64::from(t)) as u32 * 64 * 8;
+    let pooled = pooled_rows(t);
     rows::dense(yb, &[2048, pooled], 2)?;
     rows::dense(s3, &[2048, 256], 4)?;
     rows::dense(scale, &[1, pooled], 4)?;
@@ -258,11 +262,22 @@ fn validate_comb_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
     rows::dense(out, &[2048, t], 2)
 }
 
-/// The FP8 gather, SwiGLU and combine of a grouped pass. Each batch of 64
-/// slots has the shape of the 8-row pass.
+// TODO(rusty-bends-overhaul): one list of 64 slots, each as high as its pass makes them; the
+// kernel reads the height from its tensors. The words start at coordinate 0.
+fn validate_swiglu_fp8(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let height = a.first().ok_or(PacketError::Job)?.size[1];
+    if !matches!(height, 8 | 32) || s != [0] || *g != abi::grid([64, 1], 4) {
+        return Err(PacketError::Job);
+    }
+    rows::swiglu_fp8_views(a, height, 64, 64, 0)
+}
+
+/// The FP8 gather, SwiGLU and combine of a grouped pass, in lists of 64 slots of
+/// [`grouped_slot_rows`] rows.
 fn fp8_programs(t: u32) -> Result<[Program; 3]> {
     width(t)?;
-    let [mut gather, swiglu, mut comb] = rows::fp8_programs(rows::Rows::new(8)?);
+    let [mut gather, mut swiglu, mut comb] = rows::fp8_programs(rows::Rows::new(8)?);
+    swiglu.spec.validate = validate_swiglu_fp8;
     gather.space = row_grid(t);
     gather.spec.validate = validate_gather_fp8;
     comb.space = comb_space(t);
@@ -280,7 +295,10 @@ impl Bound<'_> {
         let [plan, copy, ..] = programs_with_mode(t, false)?;
         let [gather, swiglu, combine] = fp8_programs(t)?;
         let batches = route_batches(self.p.rows);
-        let pooled = 512 * batches;
+        // Rows of one slot, and of one list of 64 slots.
+        let height = grouped_slot_rows(self.p.rows) as u32;
+        let list = 64 * u64::from(height);
+        let pooled = list * batches;
         let (dim, ids) = ([2048, t], [8, t]);
         let slots = [64 * batches as u32];
         let name = |s: &str| format!("L{l}_{s}");
@@ -333,27 +351,27 @@ impl Bound<'_> {
             }
             let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
                 Ok(Work::Routed(
-                    CompactTrain::new(k, n, 8, 64, &[(64, input)], a, b, 256, k * n, c, at(i)?)?,
+                    CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, k * n, c, at(i)?)?,
                     64,
                 ))
             };
             let sub = |s: &str, n: u64| -> Result<Span> {
                 Ok(tensor(&format!("mw_w{batch}_{s}"))?.subspan(0, n)?)
             };
-            let gu = sub("GU", 512 * 2048)?;
-            let act = sub("ACT8", 512 * 512)?;
-            let rows = |s: Span, n: u64| s.subspan(batch * 512 * n, 512 * n);
+            let gu = sub("GU", list * 2048)?;
+            let act = sub("ACT8", list * 512)?;
+            let rows = |s: Span, n: u64| s.subspan(batch * list * n, list * n);
             ops.push(train(2048, 1024, rows(xg, 2048)?, bank("EW12")?, gu, 0)?);
             ops.push(Work::kernel(
                 swiglu,
                 vec![
-                    v(gu, &[1024, 8, 64])?,
+                    v(gu, &[1024, height, 64])?,
                     v(bank("EW12_scale")?, &[1024, 256])?,
-                    v(rows(xs, 4)?, &[1, 8, 64])?,
+                    v(rows(xs, 4)?, &[1, height, 64])?,
                     v(cnt.subspan(batch * 256, 256)?, &[64])?,
                     v(w, &[64])?,
-                    v(act, &[512, 8, 64])?,
-                    v(rows(scale, 4)?, &[1, 8, 64])?,
+                    v(act, &[512, height, 64])?,
+                    v(rows(scale, 4)?, &[1, height, 64])?,
                 ],
                 Some(0),
             )?);
