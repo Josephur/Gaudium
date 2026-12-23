@@ -480,32 +480,38 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         return Ok(cfg.clone());
     }
     let fp8 = proposals(cfg)?.2.fp8_weights;
-    settle(cfg, fp8, super::reuse::usable, |c| largest_plan(c, nic))
+    settle(cfg, fp8, super::reuse::usable, |c| largest_plan(c, nic), |c| Ok(park_told(c, nic)?.0))
 }
 
 /// The context comes first, then the 512-row prompt tiles of BF16 weights, then the default kept
 /// prompt positions (`direct_prefix::fit_kept`). Kept positions and parking that were asked for
-/// come before the tiles, which only make prompts faster. FP8 weights always have the tiles, and
+/// come before the tiles, which only make prompts faster: parking takes what is left, so the
+/// tiles must leave it every slot it has without them. FP8 weights always have the tiles, and
 /// an unknown card gets none with BF16. `plan`: the largest plan of a configuration, HBM bytes,
-/// or why its programs do not fit the command arena.
+/// or why its programs do not fit the command arena. `parked`: the parking slots it gets.
 // TODO(rusty-bends-overhaul): a load that fits without the 512-row tiles is never refused with
-// them, and the tiles are never left out for kept positions nobody asked for.
+// them, they never take a parking slot, and they are never left out for kept positions nobody
+// asked for.
 pub(super) fn settle(
     cfg: &EngineConfig,
     fp8: bool,
     usable: impl Fn() -> Option<u64>,
     plan: impl Fn(&EngineConfig) -> Reply<u64>,
+    parked: impl Fn(&EngineConfig) -> Reply<u64>,
 ) -> Reply<EngineConfig> {
     let with = |tall: bool, prefix_slots: u64| EngineConfig { direct_tall: Some(tall), prefix_slots, ..cfg.clone() };
     let slots = cfg.prefix_slots;
     let may = !fp8 && runtime::may_be_tall(cfg.max_ctx);
     let fits = |card: u64| {
         let least = if cfg.prefix_cache_asked { slots } else { 0 };
-        plan(&with(true, slots)).is_ok() && plan(&with(true, least)).is_ok_and(|n| n <= card)
+        let slots_kept = || matches!((parked(&with(true, slots)), parked(&with(false, slots))), (Ok(a), Ok(b)) if a >= b);
+        plan(&with(true, slots)).is_ok()
+            && plan(&with(true, least)).is_ok_and(|n| n <= card)
+            && (cfg.park.is_none() || slots_kept())
     };
     let tall = fp8 || may && usable().is_some_and(fits);
     if may && !tall {
-        eprintln!("[gaudium] Qwen3.8 Direct: prompts run in 256-row tiles (512-row tiles do not fit beside a context of {} positions)", cfg.max_ctx);
+        eprintln!("[gaudium] Qwen3.8 Direct: prompts run in 256-row tiles (512-row tiles do not fit beside a context of {} positions and what else was asked for)", cfg.max_ctx);
     }
     let kept = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", slots, cfg.prefix_cache_asked, usable, |n| plan(&with(tall, n)))?;
     Ok(with(tall, kept))
