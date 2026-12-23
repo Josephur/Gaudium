@@ -57,6 +57,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             tall: true,
             encoder: None,
             park: 0,
+            lanes: None,
             counted: None,
         }
         .choices()
@@ -123,6 +124,7 @@ fn slab_owns_all_views_in_both_precisions() {
             tall: true,
             encoder: None,
             park: 0,
+            lanes: None,
             counted: None,
         }
         .choices()
@@ -800,7 +802,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         gs.retain(|(t, _)| wide || *t != 512);
         let l = layout::Layout::plan_ctx(&gs, true, context(&d), kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, counted: None }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, counted: None }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -920,7 +922,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, counted: None }
+            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: None }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
@@ -1366,6 +1368,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         tall: l.tall(),
                         encoder: None,
                         park: 0,
+                        lanes: None,
                         counted: None,
                     };
                     for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
@@ -1424,6 +1427,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         tall: false,
         encoder: None,
         park: 0,
+        lanes: None,
         counted: None,
     }
     .choices()

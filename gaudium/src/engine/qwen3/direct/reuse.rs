@@ -1085,7 +1085,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, counted: None };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, lanes: None, counted: None };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");

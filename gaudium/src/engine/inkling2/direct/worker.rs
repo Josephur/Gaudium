@@ -10,7 +10,7 @@
 
 use super::runtime::{describe, Engine, Options};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
-use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile};
+use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply, WorkerProfile};
 use crate::engine::{direct_owner, EngineConfig, GenEngine};
 use std::path::Path;
 use std::time::Instant;
@@ -121,13 +121,7 @@ impl Server {
     }
 }
 
-impl BatchLaneServer for Server {
-    fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let o = options(cfg, h6, parent)?;
-        let m = describe(&o)?;
-        Ok(Self { engine: Engine::open(&o, m)?, lane: None })
-    }
-
+impl LaneServer for Server {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.engine.owner.ledger
     }
@@ -152,6 +146,14 @@ impl BatchLaneServer for Server {
         dones.extend(done.map(|r| (0, r)));
         self.engine.owner.completed();
         Ok(BatchLaneStepResult { tokens, dones })
+    }
+}
+
+impl BatchLaneServer for Server {
+    fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
+        let o = options(cfg, h6, parent)?;
+        let m = describe(&o)?;
+        Ok(Self { engine: Engine::open(&o, m)?, lane: None })
     }
 
     fn close(mut self) -> Reply<()> {

@@ -1377,10 +1377,12 @@ fn print_usage() {
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
          \x20                       Qwen3-8B runs in BF16 or, on one lane, with\n\
          \x20                       --precision fp8 and a table from --fp8-calibrate, with\n\
-         \x20                       FP8 weights over BF16 KV. Its --parallel lanes (BF16, K=0)\n\
-         \x20                       take up to 40960 positions each, the length its rotary table\n\
-         \x20                       states. With lanes, either model reads a prompt one token per\n\
-         \x20                       step, so long prompts are slow. With --serve or --embed it\n\
+         \x20                       FP8 weights over BF16 KV. Its --parallel lanes run BF16 at\n\
+         \x20                       K=0 and take the context one lane takes. With lanes, either\n\
+         \x20                       model reads a prompt in the tiles of one lane, with a decode\n\
+         \x20                       step of the other lanes after each, on caches of their own\n\
+         \x20                       beside the lanes'. A context that does not fit is refused with\n\
+         \x20                       the largest one that does. With --serve or --embed it\n\
          \x20                       also embeds texts, on one lane in BF16: an embedding\n\
          \x20                       checkpoint of this size, or --embeddings. Texts are packed\n\
          \x20                       into tiles of up to 512 tokens and a longer text is read\n\
@@ -1535,7 +1537,8 @@ fn print_usage() {
          \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
          \x20                       Both require --model <dir>, --kernels <dir> and --h6 <file>.\n\
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
-         \x20                       requests and --out <file> for JSONL results. Qwen4 also\n\
+         \x20                       requests and --out <file> for JSONL results. Qwen3 needs at\n\
+         \x20                       least 2 lanes (one runs with --q3-direct). Qwen4 also\n\
          \x20                       accepts --input and --output as aliases. With --lanes 1, Qwen4\n\
          \x20                       processes up to 64 prompt tokens per step, then one token\n\
          \x20                       per decode step. Larger lane counts advance independently.\n\

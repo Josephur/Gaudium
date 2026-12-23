@@ -302,15 +302,87 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
     Ok(guard)
 }
 
+/// What each lane of a batch does, for the live report.
+pub(super) struct LaneViews {
+    lanes: Vec<LaneView>,
+    pending: u64,
+    active: bool,
+}
+
+impl LaneViews {
+    pub fn new(lanes: u32) -> Self {
+        Self { lanes: vec![LaneView::default(); lanes as usize], pending: 0, active: false }
+    }
+
+    pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
+        let alone = !self.lanes.iter().any(|l| l.busy);
+        live.begin_lane(lane, prompt as u64, "Direct batch", alone);
+        self.lanes[lane] = LaneView {
+            busy: true,
+            state: "prefill",
+            prompt_tokens: prompt as u64,
+            ..LaneView::default()
+        };
+        self.active = true;
+    }
+
+    /// Called once per live lane after the collective step completes.
+    pub fn advanced(&mut self, live: &LiveReporter, lane: usize, pos: usize, elapsed: Duration) {
+        let row = &mut self.lanes[lane];
+        if pos as u64 <= row.prompt_tokens {
+            live.select_prefill_lane(lane);
+            live.prefill_progress(pos as u64);
+        }
+        if pos as u64 >= row.prompt_tokens {
+            row.state = "decode";
+            row.generated += 1;
+            if row.generated == 1 {
+                live.lane_first(elapsed.as_secs_f64() * 1000.0);
+            } else {
+                self.pending += 1;
+            }
+        }
+    }
+
+    pub fn retire(&mut self, lane: usize) {
+        self.lanes[lane] = LaneView::default();
+    }
+
+    pub fn completed(&mut self, live: &LiveReporter) {
+        if self.pending > 0 {
+            live.step(std::mem::take(&mut self.pending), 0, 0);
+        }
+        live.lane_view(&self.lanes);
+        if self.active && !self.lanes.iter().any(|l| l.busy) {
+            live.end_request();
+            self.active = false;
+        }
+    }
+
+    pub fn clear(&mut self, live: &LiveReporter) {
+        if self.lanes.iter().any(|l| l.busy) {
+            self.ended(live, "cancelled");
+        }
+        self.lanes.fill(LaneView::default());
+        self.completed(live);
+    }
+
+    /// Close the running request with its real outcome instead of a normal end.
+    // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
+    pub fn ended(&mut self, live: &LiveReporter, status: &str) {
+        if std::mem::take(&mut self.active) {
+            live.end_request_with(status);
+        }
+    }
+}
+
 // TODO(rusty-bends-overhaul): declare the owner after the session so its
 // exclusive grant and reporter outlive the last drain and session drop.
 pub(super) struct Owner {
     pub lease: Lease,
     pub live: LiveReporter,
     pub ledger: [u64; 5],
-    lanes: Vec<LaneView>,
-    pending: u64,
-    active: bool,
+    lanes: LaneViews,
     _exclusive: Exclusive,
 }
 
@@ -329,73 +401,33 @@ impl Owner {
             lease,
             live,
             ledger: report.totals(),
-            lanes: vec![LaneView::default(); lanes as usize],
-            pending: 0,
-            active: false,
+            lanes: LaneViews::new(lanes),
             _exclusive: exclusive,
         })
     }
 
     pub fn admit(&mut self, lane: usize, prompt: usize) {
-        let alone = !self.lanes.iter().any(|l| l.busy);
-        self.live
-            .begin_lane(lane, prompt as u64, "Direct batch", alone);
-        self.lanes[lane] = LaneView {
-            busy: true,
-            state: "prefill",
-            prompt_tokens: prompt as u64,
-            ..LaneView::default()
-        };
-        self.active = true;
+        self.lanes.admit(&self.live, lane, prompt);
     }
 
-    /// Called once per live lane after the collective step completes.
     pub fn advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        let row = &mut self.lanes[lane];
-        if pos as u64 <= row.prompt_tokens {
-            self.live.select_prefill_lane(lane);
-            self.live.prefill_progress(pos as u64);
-        }
-        if pos as u64 >= row.prompt_tokens {
-            row.state = "decode";
-            row.generated += 1;
-            if row.generated == 1 {
-                self.live.lane_first(elapsed.as_secs_f64() * 1000.0);
-            } else {
-                self.pending += 1;
-            }
-        }
+        self.lanes.advanced(&self.live, lane, pos, elapsed);
     }
 
     pub fn retire(&mut self, lane: usize) {
-        self.lanes[lane] = LaneView::default();
+        self.lanes.retire(lane);
     }
 
     pub fn completed(&mut self) {
-        if self.pending > 0 {
-            self.live.step(std::mem::take(&mut self.pending), 0, 0);
-        }
-        self.live.lane_view(&self.lanes);
-        if self.active && !self.lanes.iter().any(|l| l.busy) {
-            self.live.end_request();
-            self.active = false;
-        }
+        self.lanes.completed(&self.live);
     }
 
     pub fn clear(&mut self) {
-        if self.lanes.iter().any(|l| l.busy) {
-            self.ended("cancelled");
-        }
-        self.lanes.fill(LaneView::default());
-        self.completed();
+        self.lanes.clear(&self.live);
     }
 
-    /// Close the running request with its real outcome instead of a normal end.
-    // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
     pub fn ended(&mut self, status: &str) {
-        if std::mem::take(&mut self.active) {
-            self.live.end_request_with(status);
-        }
+        self.lanes.ended(&self.live, status);
     }
 }
 

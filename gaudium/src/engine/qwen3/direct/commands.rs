@@ -207,6 +207,23 @@ impl Choice {
         }
         Ok(())
     }
+
+    /// The optional prompt programs that `full` holds and this plan does not, for a load's log.
+    pub(super) fn left_out(self, full: Self) -> Vec<String> {
+        use Group::*;
+        let mut out: Vec<String> = [Prompt, Pairs, Paired2K, Tail2K]
+            .into_iter()
+            .filter(|g| full.coverage.has(*g) && !self.coverage.has(*g))
+            .map(|g| format!("{g:?}"))
+            .collect();
+        if full.forms.short && !self.forms.short {
+            out.push("64 and 128 rows".into());
+        }
+        if full.forms.tails > self.forms.tails {
+            out.push(format!("the short tails of {} groups", full.forms.tails - self.forms.tails));
+        }
+        out
+    }
 }
 
 /// What a load prepares beyond its required programs, where it fits.
@@ -219,6 +236,13 @@ enum Extra {
     Short,
     /// The 512-row tile's short programs of one more group (`Forms::tails`).
     Tail,
+}
+impl Extra {
+    /// Whether only the decode steps of one lane run it.
+    fn decodes(self) -> bool {
+        use Group::*;
+        matches!(self, Self::One | Self::Eight | Self::Set(Decode | Decode1K | Decode2K | Decode3K))
+    }
 }
 /// The groups whose short programs come before every other optional form.
 const FIRST_TAILS: u64 = 4;
@@ -239,6 +263,9 @@ pub(super) struct Profile {
     pub encoder: Option<[usize; 2]>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
+    /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
+    /// own decode steps are then left out.
+    pub lanes: Option<CommandFootprint>,
     /// The pages counted for a model the sets were not measured with, and those of its prefix
     /// copies.
     pub counted: Option<(super::step::Bill, usize)>,
@@ -386,7 +413,7 @@ impl Profile {
             ])
             .chain(tails(groups - first))
             .collect();
-        Self::select(required, Forms::NONE, &items, u64::MAX).map_err(|e| no_room(&e, groups, required, paged))
+        self.select(required, Forms::NONE, &items, u64::MAX).map_err(|e| no_room(&e, groups, required, paged))
     }
 
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
@@ -519,7 +546,7 @@ impl Profile {
             (Decode3K, three),
             (Tail2K, tail),
         ] }.into_iter().map(|(g, n)| (Extra::Set(g), n)));
-        Self::select(required, first, &items, budget).map_err(|e| no_room(&e, groups, required, paged))
+        self.select(required, first, &items, budget).map_err(|e| no_room(&e, groups, required, paged))
     }
 
     pub(super) fn choices(self) -> Result<Vec<Choice>> {
@@ -532,15 +559,22 @@ impl Profile {
     // is the cheapest skipped group plus the prefix it saw. At that boundary
     // at least one more important group fits and the allocation grows strictly.
     fn choices_with_budget(self, budget: u64) -> Result<Vec<Choice>> {
-        Self::select(self.required(), Forms::NONE, &self.groups().map(|(g, n)| (Extra::Set(g), n)), budget)
+        self.select(self.required(), Forms::NONE, &self.groups().map(|(g, n)| (Extra::Set(g), n)), budget)
     }
 
+    // TODO(rusty-bends-overhaul): with lanes no program of a one-lane decode step is offered, and
+    // the lanes' own are always in.
     fn select(
-        required: CommandFootprint,
+        self,
+        mut required: CommandFootprint,
         forms: Forms,
         items: &[(Extra, usize)],
         budget: u64,
     ) -> Result<Vec<Choice>> {
+        if let Some(lanes) = self.lanes {
+            required.command_pages += lanes.command_pages;
+            required.kernel_windows += lanes.kernel_windows;
+        }
         let base = StockCommandPlan::new(required, budget)?;
         let mut selections = Vec::new();
         let mut available = base.allocation_bytes();
@@ -552,7 +586,7 @@ impl Profile {
             };
             let mut next = None;
             for &(item, pages) in items {
-                if pages == 0 {
+                if pages == 0 || (self.lanes.is_some() && item.decodes()) {
                     continue;
                 }
                 let mut plan = choice.plan;
@@ -599,6 +633,7 @@ mod tests {
             tall: true,
             encoder: None,
             park: 0,
+            lanes: None,
             counted: None,
         })
     }
@@ -622,6 +657,29 @@ mod tests {
         } else {
             full
         }
+    }
+
+    // A load of several lanes holds their programs in place of the decode steps of one lane, and
+    // gives up optional programs of its own, or fails, before it leaves out any of theirs.
+    #[test]
+    fn lanes_replace_the_decode_steps_of_one_lane() -> Result<()> {
+        let bare = Profile { prefix: false, ..load(false, false, true) };
+        let of = |pages| Profile { lanes: Some(CommandFootprint { command_pages: pages, kernel_windows: 14 }), ..bare }.for_context(4);
+        let last = |c: Vec<Choice>| *c.last().unwrap();
+        let (alone, few, many) = (last(bare.for_context(4)?), last(of(2000)?), last(of(12_000)?));
+        for c in [few, many] {
+            assert!(!c.forms.one && !c.forms.eight);
+            assert!([Group::Decode, Group::Decode1K, Group::Decode2K, Group::Decode3K].iter().all(|g| !c.coverage.has(*g)));
+        }
+        assert!(alone.forms.one && alone.coverage.has(Group::Decode));
+        assert!(few.left_out(alone).len() <= many.left_out(alone).len());
+        // (the most the lanes can take: the prompts keep only what every load prepares)
+        let tight = last((12_000..32_000).rev().step_by(50).find_map(|n| of(n).ok()).unwrap());
+        assert!(!tight.left_out(alone).is_empty() && few.left_out(alone).is_empty(), "{tight:?}");
+        assert!(many.plan.footprint().command_pages > 12_000);
+        assert!(many.coverage.mask() & few.coverage.mask() == many.coverage.mask());
+        assert!(of(32_000).is_err());
+        Ok(())
     }
 
     // The paged attention is billed for the layout's own groups and forms: what the card took at

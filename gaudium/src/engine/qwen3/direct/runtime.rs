@@ -1,7 +1,8 @@
 //! A single target owner. No launch can cross a synchronous section
 //! boundary, and a refusal stops the run before launching more work.
 use super::{
-    commands::{self, Attention, Group},
+    batch,
+    commands::{self, Attention, Choice, Group},
     image::{self, Images},
     layout::Layout,
     nic,
@@ -10,6 +11,7 @@ use super::{
     Result,
 };
 use super::{Ask, Event, Load, Prepared, Request};
+use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_load::check_stop;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
@@ -242,7 +244,7 @@ struct DraftHeads {
 
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
-    live: &'a crate::live_report::LiveReporter,
+    pub live: &'a crate::live_report::LiveReporter,
     remote: Option<&'a crate::engine::qwen4::direct::worker::Remote>,
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
@@ -346,6 +348,57 @@ pub(super) fn rope_need(prompt: u64, max_new: u64, widths: &[u64]) -> u64 {
     reply.max(prompt.next_multiple_of(512))
 }
 
+/// The cosine and sine rotary tables at `at` of `buffer`, of `limit` rows each.
+pub(super) struct Tables {
+    pub buffer: ResidentBuffer,
+    pub at: [u64; 2],
+    pub limit: u64,
+}
+
+impl Tables {
+    /// Writes rows `rows` of both in the positions of `rope`, with those of the images.
+    // TODO(rusty-bends-overhaul): the rows written lie inside the two tables.
+    pub(super) fn write(
+        &self,
+        s: &mut DagSession,
+        lease: &Lease,
+        model: &super::ModelSpec,
+        rope: &crate::engine::rope::Rope,
+        sections: Option<[u64; 3]>,
+        images: Option<&Images>,
+        rows: std::ops::Range<usize>,
+    ) -> std::result::Result<(), String> {
+        let at = rows.start as u64 * ROPE_ROW;
+        let (cos, sin) = image::positions(model, rope, sections, images, rows, self.limit).map_err(|e| e.to_string())?;
+        for (table, data) in self.at.into_iter().zip([cos, sin]) {
+            lease.before_program().map_err(|e| e.to_string())?;
+            let data = crate::engine::rope::row_bytes(&data);
+            s.upload_range(self.buffer, table + at, &data).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// The tile a prompt goes on with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextTile {
+    /// One tile of this width.
+    One(usize),
+    /// A pair of 256-row tiles with this many rows.
+    Pair(usize),
+    /// Two full 512-row tiles, one layer apart.
+    Tall,
+}
+
+/// A prompt read up to row `end`.
+pub(super) struct ReadTile {
+    pub end: usize,
+    /// The bank of the recurrent state that what comes next reads.
+    pub odd: bool,
+    /// Where the slab holds the normed last layer of row `end - 1`.
+    pub row: u64,
+}
+
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -353,6 +406,64 @@ impl Runner<'_> {
     /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
     fn image_within(&self, pos: usize) -> bool {
         self.images.as_ref().is_some_and(|v| v.within(pos..pos.saturating_add(2 * ROWS)))
+    }
+
+    /// The tile of a prompt of `prompt` tokens from row `pos` on, whose state is in bank `odd`.
+    // TODO(rusty-bends-overhaul): a 512-row tile is lowered only for a long context and starts
+    // aligned, past the first KV chunk unless early tiles are enabled. Short or unaligned rows of
+    // the first KV page, and every row of it without early tiles, use the paired schedule.
+    fn next_tile(&self, pos: usize, prompt: usize, odd: bool) -> NextTile {
+        let tall = |pos| tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles());
+        if tall(pos) {
+            let two = !odd && self.tall.is_some() && prompt - pos >= 1024 && tall(pos + 512);
+            return if two { NextTile::Tall } else { NextTile::One(512) };
+        }
+        match pair_len(pos, prompt.min(MAX as usize), odd, self.image_within(pos)) {
+            Some(rows) if !self.layout.kv8() => NextTile::Pair(rows),
+            _ => NextTile::One(prompt_width(prompt - pos)),
+        }
+    }
+
+    /// Reads the next tile of a lane's prompt from row `pos` on, as a request without a drafter
+    /// reads it, up to its normed last layer. Two 512-row tiles run together only if `alone`.
+    // TODO(rusty-bends-overhaul): the tiles of a lane's prompt are those one lane reads it with,
+    // whatever other lanes do between them.
+    pub(super) fn read_tile(&mut self, prompt: &[u32], pos: usize, odd: bool, alone: bool) -> Result<ReadTile> {
+        if pos >= prompt.len() {
+            return Err("a tile past the prompt".into());
+        }
+        let (end, w, late) = match self.next_tile(pos, prompt.len(), odd) {
+            NextTile::Pair(rows) => {
+                self.paired_prompt(pos, &prompt[pos..pos + rows], false)?;
+                (pos + rows, ROWS, true)
+            }
+            NextTile::Tall if alone => {
+                self.paired_tall(pos, &prompt[pos..pos + 1024], false)?;
+                (pos + 1024, 512, true)
+            }
+            next => {
+                let w = if let NextTile::One(w) = next { w } else { 512 };
+                let end = prompt.len().min(pos + w);
+                let mut ids = [0u32; 512];
+                ids[..end - pos].copy_from_slice(&prompt[pos..end]);
+                self.tile(&ids[..w], pos as u32, odd, end - pos, end == prompt.len(), false)?;
+                (end, w, false)
+            }
+        };
+        let first = if late { pos + w } else { pos };
+        let row = self.final_row(w as u32, end - first, late)?;
+        Ok(ReadTile { end, odd: !late && !odd, row })
+    }
+
+    /// Where the slab holds the normed last layer of the last of the `rows` valid rows of a tile of
+    /// `w` (`late`: the second one of a pair).
+    fn final_row(&self, w: u32, rows: usize, late: bool) -> Result<u64> {
+        if !(1..=w as usize).contains(&rows) {
+            return Err("invalid prompt readout".into());
+        }
+        let one = self.layout.hidden_row();
+        let from = self.checked(if late { "#late.h_final" } else { "h_final" }, u64::from(w) * one)?;
+        Ok(from + (rows as u64 - 1) * one)
     }
 
     fn measure(&self) -> Option<Instant> {
@@ -367,7 +478,7 @@ impl Runner<'_> {
     /// Returns the rows written.
     // TODO(rusty-bends-overhaul): no launch of a request reads a table row of another form or
     // of another request's images: every row it reads is below `need`.
-    fn install_positions(
+    pub(super) fn install_positions(
         &mut self,
         model: &super::ModelSpec,
         rope: &crate::engine::rope::RopePlan,
@@ -384,26 +495,18 @@ impl Runner<'_> {
             }
             Ok(f.offset)
         };
-        let (cos_at, sin_at) = (field("rope_c")?, field("rope_s")?);
+        let tables = Tables { buffer: self.slab, at: [field("rope_c")?, field("rope_s")?], limit };
         let first = images.as_ref().and_then(|v| v.layout.first_image_slot());
-        let (s, slab, lease) = (&mut *self.s, self.slab, self.lease);
+        let (s, lease) = (&mut *self.s, self.lease);
         let rows = self.rope_rows.update(positions, first, need.min(limit) as usize, |r| {
-            let at = r.start as u64 * ROPE_ROW;
-            let (cos, sin) = image::positions(model, rope.rope(positions), sections, images.as_ref(), r, limit)
-                .map_err(|e| e.to_string())?;
-            for (table, data) in [(cos_at, cos), (sin_at, sin)] {
-                lease.before_program().map_err(|e| e.to_string())?;
-                let data = crate::engine::rope::row_bytes(&data);
-                s.upload_range(slab, table + at, &data).map_err(|e| e.to_string())?;
-            }
-            Ok(())
+            tables.write(s, lease, model, rope.rope(positions), sections, images.as_ref(), r)
         })?;
         self.images = images;
         Ok(rows)
     }
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
-    fn reset(&mut self) -> Result<()> {
+    pub(super) fn reset(&mut self) -> Result<()> {
         self.clear.run(self.s, self.lease)?;
         // Restored or rewritten rows are converted again by the next tile.
         self.values8_done = step::pages::Values8::default();
@@ -836,15 +939,10 @@ impl Runner<'_> {
         if last {
             // TODO(rusty-bends-overhaul): only the final valid target state reaches
             // the ordinary single-row readout, after all its consumers drain.
-            let from = self.checked(
-                if late { "#late.h_final" } else { "h_final" },
-                u64::from(w) * self.layout.hidden_row(),
-            )?;
+            let from = self.final_row(w, rows, late)?;
             let one = self.layout.hidden_row();
             if rows > 1 || late {
-                let row =
-                    self.s
-                        .download_range(self.slab, from + (rows as u64 - 1) * one, one)?;
+                let row = self.s.download_range(self.slab, from, one)?;
                 self.s
                     .upload_range(self.slab, self.checked("h_final", one)?, &row)?;
             }
@@ -1048,6 +1146,7 @@ fn plan(
     extra: u64,
     tower: Option<&Tower>,
     park: Option<&ParkPlan>,
+    lanes: Option<&batch::Plan>,
     plan: StockCommandPlan,
 ) -> Result<crate::engine::mem_report::MemReport> {
     let (_, ledger) = memory(l, extra, plan)?;
@@ -1057,6 +1156,13 @@ fn plan(
         let [weights, scratch] = encoder_split(tower)?;
         report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
         report.add(CatScratch, "vision workspace", "encoder activations", scratch);
+    }
+    if let Some(p) = lanes {
+        use crate::verified::HbmCat::{CatCheckpoints, CatKv, CatScratch};
+        let [kv, state, work] = p.bytes;
+        report.add(CatKv, "lanes", "K/V of every lane, beside the one prompts are read in", kv);
+        report.add(CatCheckpoints, "lanes", "recurrent state of every lane", state);
+        report.add(CatScratch, "lanes", "step workspace and positions", work);
     }
     if let Some(p) = park {
         report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
@@ -1089,7 +1195,22 @@ fn command_profile(
         None if commands::measured(model) => None,
         None => return Err("the command pages of this model are not counted".into()),
     };
-    Ok(commands::Profile { counted, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    Ok(commands::Profile { counted, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None })
+}
+
+/// The command plan of a load that `plans` lanes share, and those of them whose programs it holds:
+/// the first ones that fit, so shorter views of the lanes' attention go before a load is refused.
+/// The programs the prompts can do without go before them.
+// TODO(rusty-bends-overhaul): the one plan offered holds every program the lanes prepare.
+fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>) -> Result<(Choice, batch::Plan)> {
+    let mut last = "no plan of the lanes".into();
+    for lanes in plans {
+        match (commands::Profile { lanes: Some(lanes.commands), ..profile }).for_context(groups) {
+            Ok(choices) => return Ok((choices.last().copied().ok_or("no Direct command plans")?, lanes)),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("the programs of several lanes do not fit: {last}").into())
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1143,11 +1264,16 @@ pub(super) fn memory(
     Ok((cfg, ledger))
 }
 
-pub(super) fn run(
-    load: Load,
-    started: SyncSender<Prepared>,
-    requests: Receiver<Ask>,
-) -> Result<()> {
+/// What a load is for.
+pub(super) enum Work<'a> {
+    /// One request after another.
+    Requests { started: SyncSender<Prepared>, requests: Receiver<Ask> },
+    /// Several lanes (`cfg.lanes`), served by `serve`. `parent`: the process that holds the card's
+    /// queue for this one.
+    Lanes { parent: Option<u32>, serve: Serve<'a> },
+}
+
+pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     use crate::engine::{fp8_pack, insight::direct::DirectPlan};
     let cfg = &load.cfg;
     let mut h = vec![];
@@ -1184,14 +1310,27 @@ pub(super) fn run(
     if let Some(line) = load.rope.extended(cfg.max_ctx) {
         eprintln!("[gaudium] Direct {source}: {line}");
     }
-    let taps = nic::plan(&load.model, cfg.max_ctx, cfg.probes_file.as_deref())?;
+    let taps = taps_of(cfg, &load.model)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
-    let choices = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?
-        .for_context(layout.paged_groups())?;
+    let profile = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?;
+    if matches!(purpose, Work::Lanes { .. }) != (cfg.lanes > 1) {
+        return Err("a load of several lanes needs a server of them".into());
+    }
+    let (choices, lanes) = if cfg.lanes > 1 {
+        let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout)?)?;
+        let alone = profile.for_context(layout.paged_groups())?;
+        let gone = alone.last().map_or(vec![], |full| choice.left_out(*full));
+        if !gone.is_empty() {
+            eprintln!("[gaudium] Direct {source}: beside the lanes' programs the prompts do without these optional ones: {}", gone.join(", "));
+        }
+        (vec![choice], Some(lanes))
+    } else {
+        (profile.for_context(layout.paged_groups())?, None)
+    };
     if park.is_some() {
         let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
             .for_context(layout.paged_groups())?;
@@ -1205,6 +1344,7 @@ pub(super) fn run(
     let (mut config, _) = memory(&layout, extra, largest)?;
     config.hbm_bytes += encoder_split(tower.as_ref())?.iter().sum::<u64>();
     config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
+    config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
     let config = config.validate()?;
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
@@ -1215,7 +1355,10 @@ pub(super) fn run(
         _ => None,
     };
     let mut kept = KeptImages::default();
-    let (_guard, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r| r.queue_member))?;
+    let (_guard, lease) = match &purpose {
+        Work::Lanes { parent, .. } => crate::engine::direct_owner::acquire(*parent)?,
+        Work::Requests { .. } => Lease::acquire_for(load.remote.as_ref().and_then(|r| r.queue_member))?,
+    };
     if let Some(remote) = &load.remote {
         remote.inherit_queue_membership()
     }
@@ -1242,7 +1385,7 @@ pub(super) fn run(
             .copied()
             .ok_or("unrecognized Direct command capacity")?;
         let coverage = choice.coverage;
-        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), choice.plan)?;
+        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), lanes.as_ref(), choice.plan)?;
         let ledger = report.totals();
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
@@ -1316,6 +1459,10 @@ pub(super) fn run(
             check_stop()?;
             // A verify width the load never runs only shapes its layout.
             if matches!(w, 8 | 16) && !load.proposals.verifies(w) {
+                continue;
+            }
+            // (the lanes' steps have programs of their own)
+            if w <= 16 && lanes.is_some() {
                 continue;
             }
             if w == ROWS as u32 && !kv8 {
@@ -1496,6 +1643,10 @@ pub(super) fn run(
                 )
             })
             .transpose()?;
+        let lane_slots = match &lanes {
+            Some(p) => p.kernels(&mut lib.texts, &cfg.kernels_dir)?,
+            None => vec![],
+        };
         let kernels = lib.stage(&mut s)?;
         let pages = long_plan
             .map(|p| p.prepare(&mut s, &kernels, &lease))
@@ -1680,6 +1831,13 @@ pub(super) fn run(
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
         let disk = super::reuse::disk(&load, &layout, slab)?;
         let cache = cache.map(|c| c.with_disk(disk));
+        let lanes = match &lanes {
+            Some(p) => {
+                lease.before_program()?;
+                Some(batch::Lanes::prepare(p, &mut s, &kernels.texts, &lane_slots, &layout, slab.span())?)
+            }
+            None => None,
+        };
         let actual = s.command_footprint();
         choice.verify(actual)?;
         if cfg.verbose {
@@ -1751,6 +1909,16 @@ pub(super) fn run(
         }
         .upload(runner.s, slab, &layout, &load.model, &lease)?;
         lease.before_program()?;
+        let (started, requests) = match (purpose, lanes) {
+            (Work::Lanes { serve, .. }, Some(lanes)) => {
+                let mut server = batch::Server::new(&mut runner, lanes, &load.model, &load.rope, ledger)?;
+                live.set_phase("idle", "ready");
+                serve(&mut server)?;
+                return runner.verify();
+            }
+            (Work::Requests { started, requests }, None) => (started, requests),
+            _ => return Err("a load of several lanes needs a server of them".into()),
+        };
         live.set_phase("idle", "ready");
         started
             .send(Prepared {
@@ -2138,16 +2306,14 @@ impl Runner<'_> {
             } else {
                 None
             };
+            let tile = (prefill && !cached).then(|| self.next_tile(pos, prompt, odd));
             let w = if cached {
                 1
-            } else if prefill {
-                // TODO(rusty-bends-overhaul): a 512-row tile is lowered only
-                // for a long context and starts aligned, past the first KV chunk
-                // unless early tiles are enabled.
-                if tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles()) {
-                    512
-                } else {
-                    prompt_width(prompt - pos)
+            } else if let Some(tile) = tile {
+                match tile {
+                    NextTile::One(w) => w,
+                    NextTile::Pair(_) => ROWS,
+                    NextTile::Tall => 512,
                 }
             } else if let Some(verified) = &drained {
                 verified.len()
@@ -2166,22 +2332,11 @@ impl Runner<'_> {
                 report.stopped_by_cancel = true;
                 break;
             }
-            // Short or unaligned rows of the first KV page, and every row of
-            // it without early tiles, use the original paired schedule. A
-            // 512-row tile never pairs.
-            let pair = if prefill && !cached && w != 512 && !self.layout.kv8() {
-                pair_len(pos, prompt.min(MAX as usize), odd, self.image_within(pos))
-            } else {
-                None
+            let pair = match tile {
+                Some(NextTile::Pair(rows)) => Some(rows),
+                _ => None,
             };
-            // Two full 512-row tiles from an even parity run one layer apart.
-            let tall_pair = prefill
-                && !cached
-                && w == 512
-                && !odd
-                && self.tall.is_some()
-                && prompt - pos >= 1024
-                && tall_tile(self.layout.prompt_rows, pos + 512, prompt, early_tiles());
+            let tall_pair = tile == Some(NextTile::Tall);
             let mut previous_keys = if prefill && !cached && pos != 0 && self.layout.long() {
                 if let Some(tap) = readouts.as_deref_mut() {
                     self.lease.before_program()?;
@@ -2658,6 +2813,14 @@ impl Runner<'_> {
     }
 }
 
+/// The step taps of a load: of one lane, whatever the server's other models are asked for.
+fn taps_of(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec) -> Result<Option<crate::engine::insight::direct::DirectPlan>> {
+    if cfg.lanes > 1 {
+        return Ok(None);
+    }
+    Ok(nic::plan(model, cfg.max_ctx, cfg.probes_file.as_deref())?)
+}
+
 fn require_profile(planned: bool, profile: bool) -> Result<()> {
     Ok(crate::engine::insight::direct::stock::require_profile(planned, profile)?)
 }
@@ -2672,7 +2835,7 @@ pub(super) fn plans(
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
     let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
-    let taps = nic::plan(model, cfg.max_ctx, cfg.probes_file.as_deref())?;
+    let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
@@ -2681,6 +2844,11 @@ pub(super) fn plans(
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let tower = vision_tower(cfg, vs.as_ref())?;
+    if cfg.lanes > 1 {
+        let profile = command_profile(model, &layout, false, false, None, None)?;
+        let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, model, &layout)?)?;
+        return Ok(vec![plan(&layout, extra, None, None, Some(&lanes), choice.plan)?]);
+    }
     let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
         let mut choices = Vec::new();
         for visual in [false, true] {
@@ -2692,7 +2860,7 @@ pub(super) fn plans(
         }
         choices
             .into_iter()
-            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, choice.plan))
+            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, None, choice.plan))
             .collect()
     };
     let park = park_plan(cfg, model, source, profile)?;

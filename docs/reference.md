@@ -1372,10 +1372,12 @@ Generate options:
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
                         Qwen3-8B runs in BF16 or, on one lane, with
                         --precision fp8 and a table from --fp8-calibrate, with
-                        FP8 weights over BF16 KV. Its --parallel lanes (BF16, K=0)
-                        take up to 40960 positions each, the length its rotary table
-                        states. With lanes, either model reads a prompt one token per
-                        step, so long prompts are slow. With --serve or --embed it
+                        FP8 weights over BF16 KV. Its --parallel lanes run BF16 at
+                        K=0 and take the context one lane takes. With lanes, either
+                        model reads a prompt in the tiles of one lane, with a decode
+                        step of the other lanes after each, on caches of their own
+                        beside the lanes'. A context that does not fit is refused with
+                        the largest one that does. With --serve or --embed it
                         also embeds texts, on one lane in BF16: an embedding
                         checkpoint of this size, or --embeddings. Texts are packed
                         into tiles of up to 512 tokens and a longer text is read
@@ -1530,7 +1532,8 @@ Generate options:
   --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
-                        requests and --out <file> for JSONL results. Qwen4 also
+                        requests and --out <file> for JSONL results. Qwen3 needs at
+                        least 2 lanes (one runs with --q3-direct). Qwen4 also
                         accepts --input and --output as aliases. With --lanes 1, Qwen4
                         processes up to 64 prompt tokens per step, then one token
                         per decode step. Larger lane counts advance independently.

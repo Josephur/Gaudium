@@ -210,14 +210,9 @@ impl Client {
         let format = if self.fp8 { crate::engine::fp8_graph::WeightPrecision::Fp8 } else { crate::engine::fp8_graph::WeightPrecision::Bf16 };
         direct_owner::send_weight_files(w, cfg, format)?;
         w.tag(self.kv8 as u8)?;
-        let (kind, factor) = match cfg.rope_scaling {
-            RopeScaling::Auto => (0, 0.0),
-            RopeScaling::Off => (1, 0.0),
-            RopeScaling::Yarn(None) => (2, 0.0),
-            RopeScaling::Yarn(Some(f)) => (3, f),
-        };
-        w.send(kind)?;
-        w.send(f64::to_bits(factor))?;
+        for word in cfg.rope_scaling.words() {
+            w.send(word)?;
+        }
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag((cfg.direct_tall == Some(true)) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
@@ -283,13 +278,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
     cfg.kv_dtype = if w.flag()? { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
     // ... and the positions it planned
-    cfg.rope_scaling = match (w.recv()?, f64::from_bits(w.recv()?)) {
-        (0, _) => RopeScaling::Auto,
-        (1, _) => RopeScaling::Off,
-        (2, _) => RopeScaling::Yarn(None),
-        (3, f) if f.is_finite() && f > 1.0 => RopeScaling::Yarn(Some(f)),
-        _ => return Err(bad("invalid worker positions")),
-    };
+    cfg.rope_scaling = RopeScaling::of_words([w.recv()?, w.recv()?]).ok_or_else(|| bad("invalid worker positions"))?;
     cfg.prefix_slots = u64::from(w.flag()?);
     // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
     cfg.direct_tall = Some(w.flag()?);

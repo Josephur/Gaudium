@@ -187,6 +187,28 @@ pub enum RopeScaling {
 }
 
 impl RopeScaling {
+    /// The setting as two words of a worker's open frame.
+    pub fn words(self) -> [u64; 2] {
+        match self {
+            Self::Auto => [0, 0],
+            Self::Off => [1, 0],
+            Self::Yarn(None) => [2, 0],
+            Self::Yarn(Some(f)) => [3, f.to_bits()],
+        }
+    }
+
+    /// The setting of [`Self::words`] (`None`: no such setting).
+    // TODO(rusty-bends-overhaul): the worker runs exactly the positions its parent planned.
+    pub fn of_words([kind, factor]: [u64; 2]) -> Option<Self> {
+        match (kind, f64::from_bits(factor)) {
+            (0, _) => Some(Self::Auto),
+            (1, _) => Some(Self::Off),
+            (2, _) => Some(Self::Yarn(None)),
+            (3, f) if f.is_finite() && f > 1.0 => Some(Self::Yarn(Some(f))),
+            _ => None,
+        }
+    }
+
     /// `auto`, `off`, `yarn` or `yarn:FACTOR`.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
@@ -552,6 +574,17 @@ pub fn row_bytes(v: &[f32]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker takes the setting its parent sends, and no other word for one.
+    #[test]
+    fn the_setting_survives_a_worker_s_open_frame() {
+        for s in ["auto", "off", "yarn", "yarn:2.5"].map(|s| RopeScaling::parse(s).unwrap()) {
+            assert!(RopeScaling::of_words(s.words()) == Some(s));
+        }
+        for bad in [[4, 0], [3, 0], [3, f64::NAN.to_bits()], [3, 1f64.to_bits()]] {
+            assert!(RopeScaling::of_words(bad).is_none());
+        }
+    }
 
     /// Any sequence of requests (forms, lengths, pictures, writes cut short) leaves every row a
     /// request reads as a table written whole for it would hold it.

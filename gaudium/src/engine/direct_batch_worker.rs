@@ -120,13 +120,7 @@ pub struct BatchLaneStepResult {
 }
 
 /// Model-specific batch server operations executed inside the worker subprocess.
-pub(crate) trait BatchLaneServer: Sized {
-    fn open_with_parent(
-        cfg: &EngineConfig,
-        h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
-    ) -> Reply<Self>;
+pub(crate) trait LaneServer {
     fn hbm_bytes(&self) -> [u64; 5];
     /// Prompt reuse as of the last finished request (`None`: this load keeps no position).
     fn prefix_stats(&self) -> Option<PrefixStats> {
@@ -161,7 +155,38 @@ pub(crate) trait BatchLaneServer: Sized {
         cancels: &[usize],
         host: HostRows<'_>,
     ) -> Reply<BatchLaneStepResult>;
+}
+
+/// A server that a worker opens, serves and closes. (One that borrows its session instead is handed
+/// to the worker by the function that owns it, [`serve_worker_in`].)
+pub(crate) trait BatchLaneServer: LaneServer + Sized {
+    fn open_with_parent(
+        cfg: &EngineConfig,
+        h6: &Path,
+        lanes: u32,
+        parent: Option<u32>,
+    ) -> Reply<Self>;
     fn close(self) -> Reply<()>;
+}
+
+/// What a worker opens: the settings its parent sent, the H6 file, the lanes and the parent's
+/// process where it holds the card's queue.
+pub(crate) struct Opening<'a> {
+    pub cfg: &'a EngineConfig,
+    pub h6: &'a Path,
+    pub lanes: u32,
+    pub parent: Option<u32>,
+}
+
+/// Answers the parent with an open server until it has no more to ask.
+pub(crate) type Serve<'a> = &'a mut dyn FnMut(&mut dyn LaneServer) -> Reply<()>;
+
+fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<'_>) -> Reply<()> {
+    let mut srv = S::open_with_parent(o.cfg, o.h6, o.lanes, o.parent)?;
+    let served = serve(&mut srv);
+    let closed = srv.close();
+    served?;
+    closed.map_err(|e| format!("Direct batch close: {e}"))
 }
 
 use super::direct_batch_pick::{Control, HostRows, ROW};
@@ -169,6 +194,7 @@ use super::direct_audio::{AudioInput, Clip};
 use super::direct_image::ImageLimits;
 use super::gemma4::audio::paired_runs;
 use super::direct_wire::{bad, Link};
+use super::rope::RopeScaling;
 use super::qwen3::spec::readout::SpecInfo;
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
@@ -341,6 +367,9 @@ where
         proxy.link.send_path(&cfg.model_dir)?;
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
+        for word in cfg.rope_scaling.words() {
+            proxy.link.send_u64(word)?;
+        }
         proxy.link.send_u64(lanes)?;
         // The kept and the parked prompt positions the plan holds: a family that keeps none
         // plans none and ignores them.
@@ -928,7 +957,7 @@ fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[Prepar
     link.send_clips(clips)
 }
 
-fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -> io::Result<BatchLaneAdmit> {
+fn recv_request(link: &mut Link, lane: usize, srv: &mut dyn LaneServer) -> io::Result<BatchLaneAdmit> {
     let n = link.recv_u64()? as usize;
     let prompt = (0..n).map(|_| link.recv_i32()).collect::<io::Result<_>>()?;
     let mut params = link.recv_params()?;
@@ -962,13 +991,19 @@ fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -
 }
 
 pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<()> {
+    serve_worker_in(profile, open_serve_close::<S>)
+}
+
+/// [`serve_worker`] for a family whose server lives inside `run`: it opens the card, hands its server
+/// to the closure it is given and closes the card.
+pub(crate) fn serve_worker_in(profile: WorkerProfile, run: impl FnOnce(Opening<'_>, Serve<'_>) -> Reply<()>) -> Reply<()> {
     let fd = unsafe { OwnedFd::from_raw_fd(0) };
     let socket = UnixStream::from(fd);
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let version = link.recv_u64().map_err(|e| e.to_string())?;
-    serve_open::<S>(profile, &mut link, parent, version)
+    serve_open_in(profile, &mut link, parent, version, run)
 }
 
 pub(super) fn serve_open<S: BatchLaneServer>(
@@ -976,6 +1011,16 @@ pub(super) fn serve_open<S: BatchLaneServer>(
     link: &mut Link,
     parent: Option<u32>,
     version: u64,
+) -> Reply<()> {
+    serve_open_in(profile, link, parent, version, open_serve_close::<S>)
+}
+
+fn serve_open_in(
+    profile: WorkerProfile,
+    link: &mut Link,
+    parent: Option<u32>,
+    version: u64,
+    run: impl FnOnce(Opening<'_>, Serve<'_>) -> Reply<()>,
 ) -> Reply<()> {
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
         if version != profile.version {
@@ -987,6 +1032,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         let model_dir = PathBuf::from(link.recv_text()?);
         let kernels_dir = PathBuf::from(link.recv_text()?);
         let max_ctx = link.recv_u64()?;
+        let rope = RopeScaling::of_words([link.recv_u64()?, link.recv_u64()?]).ok_or_else(|| bad("invalid worker positions"))?;
         let lanes = link.recv_u64()?;
         if !(1..=64).contains(&lanes) {
             return Err(bad("invalid batch lane count"));
@@ -1006,6 +1052,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         // The family reads the kind of drafter off its checkpoint.
         cfg.spec = drafter.map(|(draft_model, draft_k)| super::qwen3::spec::SpecConfig { method: super::qwen3::spec::SpecMethod::Assistant { draft_model }, draft_k });
         cfg.max_ctx = max_ctx;
+        cfg.rope_scaling = rope;
         cfg.lanes = lanes;
         cfg.prefix_slots = prefix_slots;
         (cfg.vision_max_patches, cfg.vision_max_tokens) = (patches, tokens);
@@ -1034,22 +1081,28 @@ pub(super) fn serve_open<S: BatchLaneServer>(
     };
     let teardown = Teardown::default();
     cfg.teardown_err = Some(teardown.clone());
-    let srv = match S::open_with_parent(&cfg, &h6, lanes as u32, parent) {
-        Ok(s) => s,
-        Err(e) => {
+    // TODO(rusty-bends-overhaul): a failure before the server is handed over is the load's, which
+    // the parent is told of; one after it is not told twice.
+    let mut loaded = false;
+    let ended = run(Opening { cfg: &cfg, h6: &h6, lanes: lanes as u32, parent }, &mut |srv| {
+        loaded = true;
+        serve_on_link(profile, link, srv)
+    });
+    match ended {
+        Err(e) if !loaded => {
             let _ = link.tag(ERROR);
             let _ = link.send_text(&e);
             let _ = link.flush();
-            return direct_owner::end_of_failed_load(e, &teardown);
+            direct_owner::end_of_failed_load(e, &teardown)
         }
-    };
-    serve_on_link(profile, link, srv)
+        ended => ended,
+    }
 }
 
-fn serve_on_link<S: BatchLaneServer>(
+fn serve_on_link(
     profile: WorkerProfile,
     link: &mut Link,
-    mut srv: S,
+    srv: &mut dyn LaneServer,
 ) -> Reply<()> {
     let ledger = srv.hbm_bytes();
     let ready = (|| -> io::Result<()> {
@@ -1062,7 +1115,6 @@ fn serve_on_link<S: BatchLaneServer>(
         link.flush()
     })();
     if let Err(e) = ready {
-        let _ = srv.close();
         return Err(format!(
             "{} Direct batch worker ready: {e}",
             profile.short_name
@@ -1076,7 +1128,7 @@ fn serve_on_link<S: BatchLaneServer>(
         match code {
             CLOSE => break,
             LANE_SESSION_START => {
-                if let Err(e) = serve_session(profile, link, &mut srv) {
+                if let Err(e) = serve_session(profile, link, srv) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1084,7 +1136,7 @@ fn serve_on_link<S: BatchLaneServer>(
                 }
             }
             GENERATE | HOST_GENERATE => {
-                if let Err(e) = serve_one(link, &mut srv, code == HOST_GENERATE) {
+                if let Err(e) = serve_one(link, srv, code == HOST_GENERATE) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1099,7 +1151,6 @@ fn serve_on_link<S: BatchLaneServer>(
                 }
             }
             _ => {
-                let _ = srv.close();
                 return Err(format!(
                     "unexpected {} Direct batch worker frame",
                     profile.short_name
@@ -1107,13 +1158,13 @@ fn serve_on_link<S: BatchLaneServer>(
             }
         }
     }
-    srv.close().map_err(|e| format!("Direct batch close: {e}"))
+    Ok(())
 }
 
-fn serve_session<S: BatchLaneServer>(
+fn serve_session(
     profile: WorkerProfile,
     link: &mut Link,
-    srv: &mut S,
+    srv: &mut dyn LaneServer,
 ) -> Reply<()> {
     loop {
         match link.code().map_err(|e| e.to_string())? {
@@ -1199,7 +1250,7 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
     Ok(stop)
 }
 
-fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
+fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()> {
     let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
     let tap = first.params.insight.clone();
     srv.clear_all();
@@ -1377,19 +1428,9 @@ mod tests {
     struct FakeServer {
         ledger: [u64; 5],
         clears: usize,
-        closed: Arc<AtomicBool>,
     }
 
-    impl BatchLaneServer for FakeServer {
-        fn open_with_parent(
-            _cfg: &EngineConfig,
-            _h6: &Path,
-            _lanes: u32,
-            _parent: Option<u32>,
-        ) -> Reply<Self> {
-            unreachable!("test injects FakeServer directly")
-        }
-
+    impl LaneServer for FakeServer {
         fn hbm_bytes(&self) -> [u64; 5] {
             self.ledger
         }
@@ -1430,11 +1471,32 @@ mod tests {
             }
             Ok(BatchLaneStepResult { tokens, dones })
         }
+    }
+
+    impl BatchLaneServer for FakeServer {
+        fn open_with_parent(_: &EngineConfig, _: &Path, lanes: u32, _: Option<u32>) -> Reply<Self> {
+            Ok(Self { ledger: [lanes.into(); 5], clears: 0 })
+        }
 
         fn close(self) -> Reply<()> {
-            self.closed.store(true, Ordering::SeqCst);
-            Ok(())
+            Err(format!("closed after {}", self.clears))
         }
+    }
+
+    /// A server is closed however serving it ended, and the first failure is the one reported.
+    #[test]
+    fn an_open_server_is_always_closed() {
+        let cfg = EngineConfig::new("m".into(), "k".into());
+        let run = |end: Reply<()>| {
+            let o = Opening { cfg: &cfg, h6: Path::new("h6"), lanes: 3, parent: None };
+            open_serve_close::<FakeServer>(o, &mut |srv| {
+                assert_eq!(srv.hbm_bytes(), [3; 5]);
+                srv.clear_all();
+                end.clone()
+            })
+        };
+        assert_eq!(run(Ok(())).unwrap_err(), "Direct batch close: closed after 1");
+        assert_eq!(run(Err("link".into())).unwrap_err(), "link");
     }
 
     /// A server whose requests run until they are cancelled or reach their length: `quiet` steps
@@ -1445,16 +1507,15 @@ mod tests {
         steps: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl BatchLaneServer for Counting {
-        fn open_with_parent(_: &EngineConfig, _: &Path, _: u32, _: Option<u32>) -> Reply<Self> {
-            unreachable!("the test injects the server")
-        }
+    impl LaneServer for Counting {
         fn hbm_bytes(&self) -> [u64; 5] {
             [0; 5]
         }
+
         fn clear_all(&mut self) {
             self.lane = None;
         }
+
         fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
             self.steps.fetch_add(1, Ordering::SeqCst);
             for a in admits {
@@ -1487,9 +1548,6 @@ mod tests {
             let dones = if out.len() as u64 >= p.max_new { vec![(0, end(self.lane.take().unwrap().2, false))] } else { vec![] };
             Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
         }
-        fn close(self) -> Reply<()> {
-            Ok(())
-        }
     }
 
     #[test]
@@ -1508,7 +1566,7 @@ mod tests {
         let seen = steps.clone();
         let worker = std::thread::spawn(move || {
             let mut link = Link::new(child).unwrap();
-            serve_on_link(PROFILE, &mut link, Counting { quiet: 3, lane: None, steps: seen })
+            serve_on_link(PROFILE, &mut link, &mut Counting { quiet: 3, lane: None, steps: seen })
         });
         let mut link = Link::new(parent).unwrap();
         assert_eq!(link.code().unwrap(), READY);
@@ -1595,17 +1653,10 @@ mod tests {
             predicted_position: false,
         };
         let (parent_sock, child_sock) = UnixStream::pair()?;
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_child = Arc::clone(&closed);
         let ledger = [10, 20, 30, 40, 50];
         let handle = std::thread::spawn(move || {
             let mut link = Link::new(child_sock).unwrap();
-            let srv = FakeServer {
-                ledger,
-                clears: 0,
-                closed: closed_child,
-            };
-            serve_on_link(PROFILE, &mut link, srv)
+            serve_on_link(PROFILE, &mut link, &mut FakeServer { ledger, clears: 0 })
         });
 
         let mut client = Link::new(parent_sock)?;
@@ -1671,7 +1722,6 @@ mod tests {
         client.tag(CLOSE)?;
         client.flush()?;
         handle.join().unwrap().unwrap();
-        assert!(closed.load(Ordering::SeqCst));
         Ok(())
     }
 }

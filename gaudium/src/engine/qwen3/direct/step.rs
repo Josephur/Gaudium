@@ -43,13 +43,13 @@ use std::{
 use windows::{Bank, Destination, Member};
 
 pub(super) struct Library {
-    texts: Texts,
+    pub(super) texts: Texts,
     visits: Vec<Vec<(Member, u32)>>,
     bank: Bank,
     casts: BTreeMap<u32, (Plan, Vec<u8>)>,
 }
 pub(super) struct Ready<'a> {
-    texts: Bound<'a>,
+    pub(super) texts: Bound<'a>,
     casts: BTreeMap<u32, (Authenticated<'a>, StagedKernel)>,
 }
 impl Library {
