@@ -93,8 +93,8 @@ pub(super) fn check_views(
             return Err(PacketError::Job);
         }
     }
-    // In mode 0 both score and select bind cursor_big to cursor.
-    if matches!(operands, [Input(F32), Input(I32), Input(I32), ..]) && args[1] != args[2] {
+    // In mode 0 both score and select bind cursor_big, one word like the cursor, to cursor.
+    if matches!(operands, [Input(F32), Input(I32), Input(I32), ..]) && dims[1] == dims[2] && args[1] != args[2] {
         return Err(PacketError::Job);
     }
     Ok(())

@@ -1318,10 +1318,8 @@ Qwen prefill environment variables:
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. Long prompts then read in tiles of
-                        512 rows (256 or 128 where 512 do not fit). Where command
-                        pages are left, a second program reads the first quarter
-                        of the context without scoring the rest of it: same
-                        output, sooner. The default is 0.
+                        512 rows (256 or 128 where 512 do not fit). The default
+                        is 0.
                         On a routed server it applies to the one-lane block
                         verifiers, with or without a drafter, at any context, and
                         changes no other alias.
@@ -1330,6 +1328,16 @@ Qwen prefill environment variables:
                         1 = four rows at a time, which is faster and rounds
                         differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1
                         and is the default with it.
+  GAUDIUM_Q4_DIRECT_IN_PLACE  Positions at the front of the context whose K/V rows
+                        the prompt tiles of one-lane Qwen4 Direct (32 rows and
+                        more) read in the cache itself. From there on every query
+                        row gathers its own copy of the rows it picked. The same
+                        rows count either way, added up in another order. Unset =
+                        as far as that is the cheaper way, the same in every load
+                        of a configuration and printed at load. 0 = gather
+                        everywhere. Otherwise a multiple of 4096 that fits. A
+                        load whose command pages do not hold these programs
+                        gathers everywhere and says so.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

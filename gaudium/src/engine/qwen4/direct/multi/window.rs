@@ -80,6 +80,7 @@ fn standalone(name: &str) -> bool {
             | "gdn_f32b_gaudi2.o"
     ) || super::super::fp8::cast_lanes(name).is_some()
         || super::super::wide_prompt::is_wide_build(name)
+        || in_place::is_kernel(name)
 }
 
 pub(super) struct Placement {
@@ -90,7 +91,7 @@ pub(super) struct Placement {
 
 // TODO(rusty-bends-overhaul): authentication is checked against the linked
 // image and the entry preserves the original grid, operands and lookup mode.
-pub(super) fn pack(ops: &[Work], auth: &Auth<'_>) -> Result<Vec<Placement>> {
+pub(super) fn pack<'w>(ops: impl IntoIterator<Item = &'w Work>, auth: &Auth<'_>) -> Result<Vec<Placement>> {
     let names = auth
         .keys()
         .copied()

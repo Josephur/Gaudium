@@ -1323,10 +1323,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. Long prompts then read in tiles of\n\
-         \x20                       512 rows (256 or 128 where 512 do not fit). Where command\n\
-         \x20                       pages are left, a second program reads the first quarter\n\
-         \x20                       of the context without scoring the rest of it: same\n\
-         \x20                       output, sooner. The default is 0.\n\
+         \x20                       512 rows (256 or 128 where 512 do not fit). The default\n\
+         \x20                       is 0.\n\
          \x20                       On a routed server it applies to the one-lane block\n\
          \x20                       verifiers, with or without a drafter, at any context, and\n\
          \x20                       changes no other alias.\n\
@@ -1335,6 +1333,16 @@ fn print_usage() {
          \x20                       1 = four rows at a time, which is faster and rounds\n\
          \x20                       differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1\n\
          \x20                       and is the default with it.\n\
+         \x20 GAUDIUM_Q4_DIRECT_IN_PLACE  Positions at the front of the context whose K/V rows\n\
+         \x20                       the prompt tiles of one-lane Qwen4 Direct (32 rows and\n\
+         \x20                       more) read in the cache itself. From there on every query\n\
+         \x20                       row gathers its own copy of the rows it picked. The same\n\
+         \x20                       rows count either way, added up in another order. Unset =\n\
+         \x20                       as far as that is the cheaper way, the same in every load\n\
+         \x20                       of a configuration and printed at load. 0 = gather\n\
+         \x20                       everywhere. Otherwise a multiple of 4096 that fits. A\n\
+         \x20                       load whose command pages do not hold these programs\n\
+         \x20                       gathers everywhere and says so.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
