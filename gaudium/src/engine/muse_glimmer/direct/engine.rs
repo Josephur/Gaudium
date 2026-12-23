@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_image::{image_ids, image_runs, ImageLimits},
         direct_prefix::Snapshots,
         direct_vit::{DirectVit, Tower},
         fp8_graph::{ActCalibrator, WeightPrecision},
@@ -28,7 +29,7 @@ use crate::{
         lm_head::LmHeadPrecision,
         qwen3::{
             park_tier::ParkPlan,
-            prefix_cache::{pixel_digest, ImageId, PrefixStats},
+            prefix_cache::PrefixStats,
             samp_rt::dev_params, spec::SpecMethod, ForkRecord,
         },
         qwen4::direct::device::Lease,
@@ -406,58 +407,6 @@ pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionS
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ImageLimits {
-    patches: u64,
-    pub tokens: usize,
-}
-
-impl ImageLimits {
-    pub fn new(cfg: &EngineConfig, vision: Option<&VisionSpec>) -> Self {
-        let patches = cfg.vision_max_patches;
-        let merge = vision.map_or(1, |v| v.merge.max(1));
-        let tokens = match cfg.vision_max_tokens {
-            0 => patches / merge / merge,
-            n => n,
-        };
-        Self {
-            patches,
-            tokens: tokens.min(cfg.max_ctx).min(u64::from(MAX_CTX)) as usize,
-        }
-    }
-
-    // TODO(rusty-bends-overhaul): bound each patch grid and the sum of all
-    // merged rows before reading the corresponding pixel payload.
-    pub fn size(
-        &self,
-        vs: Option<&VisionSpec>,
-        image: &PreparedImage,
-        left: &mut usize,
-    ) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind::InvalidData};
-        let vs =
-            vs.ok_or_else(|| Error::new(InvalidData, "Muse Glimmer Direct vision disabled"))?;
-        let count = crate::vision::preprocess::checked_direct_image(vs, image, left)?;
-        if image.n_patches() as u64 > self.patches || count > (1 << 28) {
-            return Err(Error::new(
-                InvalidData,
-                "Muse Glimmer image exceeds patch budget",
-            ));
-        }
-        Ok(count)
-    }
-
-    pub fn validate(&self, vs: Option<&VisionSpec>, images: &[PreparedImage]) -> Reply<()> {
-        let mut left = self.tokens;
-        for img in images {
-            if self.size(vs, img, &mut left).map_err(|e| e.to_string())? != img.pixels.len() {
-                return Err("incomplete Muse Glimmer image".into());
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Engine {
     max_ctx: u64,
     model: ModelSpec,
@@ -634,46 +583,9 @@ fn encode_request_images(
         .muse_glimmer
         .as_ref()
         .ok_or_else(|| Fail::Host("Muse Glimmer spec missing".into()))?;
-    let pads = [mg.image_token_id as u32, mg.video_token_id as u32];
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < prompt.len() {
-        if pads.contains(&prompt[i]) {
-            let start = i;
-            while i < prompt.len() && pads.contains(&prompt[i]) {
-                i += 1;
-            }
-            runs.push((start, i - start));
-        } else {
-            i += 1;
-        }
-    }
-    if runs.len() != images.len() {
-        return Err(Fail::Host(format!(
-            "prompt holds {} image/video placeholder runs for {} tower inputs",
-            runs.len(),
-            images.len()
-        )));
-    }
-    for (img, &(_, len)) in images.iter().zip(&runs) {
-        if img.n_tokens() != len {
-            return Err(Fail::Host(format!(
-                "image placeholder run of {len} tokens does not match its {} encoded tokens",
-                img.n_tokens()
-            )));
-        }
-    }
-    out.images = images
-        .iter()
-        .zip(&runs)
-        .map(|(img, &(start, len))| ImageId {
-            start: start as u64,
-            len: len as u64,
-            rows: img.grid_h as u64,
-            cols: img.grid_w as u64,
-            pixels: pixel_digest(&img.pixels, (img.grid_h, img.grid_w)),
-        })
-        .collect();
+    let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+    let runs = image_runs(&ids, |t| t == mg.image_token_id || t == mg.video_token_id, &images).map_err(Fail::Host)?;
+    out.images = image_ids(&images, &runs);
     let t0 = Instant::now();
     let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
     eprintln!(
@@ -1434,7 +1346,7 @@ pub(super) fn load_owner(
         model: spec,
         mode,
         drafter,
-        limits: ImageLimits::new(cfg, vision_spec.as_ref()),
+        limits: ImageLimits::new("Muse Glimmer", cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         ledger,
@@ -1827,7 +1739,7 @@ mod tests {
         let mut c = cfg(1, None);
         c.max_ctx = 10;
         c.vision_max_patches = vs.merge * vs.merge;
-        let one = ImageLimits::new(&c, Some(&vs));
+        let one = ImageLimits::new("Muse Glimmer", &c, Some(&vs));
         assert_eq!(one.tokens, 1);
         assert!(one.validate(Some(&vs), &[image.clone()]).is_err());
         image.pixels.resize(image.n_patches() * image.row_len, 0);
@@ -1837,7 +1749,7 @@ mod tests {
             .validate(Some(&vs), &[image.clone(), image.clone()])
             .is_err());
         c.vision_max_tokens = 2;
-        let two = ImageLimits::new(&c, Some(&vs));
+        let two = ImageLimits::new("Muse Glimmer", &c, Some(&vs));
         assert!(two
             .validate(Some(&vs), &[image.clone(), image.clone()])
             .is_ok());

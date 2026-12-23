@@ -26,25 +26,26 @@ pub fn validate_targets(targets: &[(bool, bool)]) -> Result<(), String> {
 
 /// Which stock-firmware Direct backends get the staged profile: `--direct-nic`
 /// serves every one that is selected, `--q3-direct-nic` is its older
-/// spelling for Qwen 3.8 alone. Returns the Qwen 3.8 and Muse Glimmer profiles.
+/// spelling for Qwen 3.8 alone. `rest`: whether each of the other such backends
+/// is selected. Returns the Qwen 3.8 profile and those of the rest, in order.
 pub fn stock_profiles(
     shared: Option<std::path::PathBuf>,
     q3_only: Option<std::path::PathBuf>,
     q3: bool,
-    glimmer: bool,
-) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), String> {
+    rest: [bool; 2],
+) -> Result<(Option<std::path::PathBuf>, [Option<std::path::PathBuf>; 2]), String> {
     if shared.is_some() && q3_only.is_some() {
         return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
     }
     if q3_only.is_some() && !q3 {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
-    if shared.is_some() && !q3 && !glimmer {
-        return Err("--direct-nic requires --q3-direct or --mg-direct".into());
+    if shared.is_some() && !q3 && rest == [false; 2] {
+        return Err("--direct-nic requires --q3-direct, --mg-direct or --g4-direct".into());
     }
     Ok((
         q3_only.or_else(|| shared.clone().filter(|_| q3)),
-        shared.filter(|_| glimmer),
+        rest.map(|on| shared.clone().filter(|_| on)),
     ))
 }
 
