@@ -49,7 +49,8 @@ perplexity ratio there is 1.099, against at most 1.03. A second test, texts fram
 chat template, was chosen after that result, because a chat model is used in that form and the plain
 texts are far from it. There the ratio is 1.005
 ([measurements](measurements/gemma4-direct-fp8/README.md)). BF16 stays the default. The tool still
-reports the plain-text miss as a failure.
+reports the plain-text miss as a failure. E2B and E4B meet every bar, 1.001 and 1.011 on the plain
+texts ([measurements](measurements/gemma4-direct-fp8-e/README.md)). 31B has not been scored.
 
 Gemma 4 on its Direct-SCAL engine: pass `--config tools/quality/variants.gemma4-direct.json` and a
 wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` variant needs the

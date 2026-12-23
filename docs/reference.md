@@ -1512,9 +1512,9 @@ Generate options:
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. E2B and
-                        E4B run text in BF16. Their images, audio and FP8 weights,
-                        and block drafters and FP8 K/V on every size, are refused
-                        for now. 31B takes images through
+                        E4B run text only: their images and audio, and block
+                        drafters and FP8 K/V on every size, are refused for now.
+                        31B takes images through
                         its vision tower (1.6 GiB of HBM; --no-vision leaves it
                         out); 12B, which has no towers, takes images and audio
                         clips. In --serve, a follow-up turn resumes at the

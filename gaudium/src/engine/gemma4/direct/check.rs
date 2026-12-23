@@ -299,19 +299,6 @@ pub(super) fn checked(d: &G4Dims) -> Reply<Vec<usize>> {
     Ok(shared.iter().map(|&l| d.kv_source(l)).chain(shared).collect())
 }
 
-/// All of a prompt tile's `layer` over the first `nch` chunks, for a layer the load's tiles leave out.
-fn whole_layer(e: &Emit<'_>, p: &mut Prog, b: Bind<'_, '_>, layer: usize, nch: u32) -> super::runtime::Result<()> {
-    let a = &e.l.tile[0];
-    e.pre(p, b, layer, a, TILE)?;
-    if e.l.d.is_global(layer) {
-        e.chunk_run(p, b, layer, a, TILE, 0, nch)?;
-        e.merge(p, b, layer, a, TILE, nch)?;
-    } else {
-        e.ring(p, b, layer, a, TILE)?;
-    }
-    e.post(p, b, layer, a, a.h, TILE)
-}
-
 /// The check's own programs: a tile and a step of each of `layers` on the embedding of its rows. The
 /// tile of a global layer with keys ends in front of the load's merge and tail programs.
 pub(super) fn probes(layers: &[usize]) -> Vec<(String, Builder<'static>)> {
@@ -324,7 +311,7 @@ pub(super) fn probes(layers: &[usize]) -> Vec<(String, Builder<'static>)> {
                 e.pre(p, b, layer, a, TILE)?;
                 return e.chunk_run(p, b, layer, a, TILE, 0, 1);
             }
-            whole_layer(e, p, b, layer, 1)
+            e.whole_layer(p, b, layer, 1)
         })));
         out.push((format!("check step layer {layer}"), Box::new(move |e, p: &mut Prog, b| {
             let a = &e.l.step[layer];
@@ -353,7 +340,7 @@ pub(super) fn whole_tail(d: &G4Dims, chunks: u32) -> Vec<(String, Builder<'stati
     let mut out: Vec<(String, Builder<'static>)> = Vec::new();
     for nch in 1..=chunks {
         for layer in prompt_layers(d)..d.n_layers {
-            out.push((format!("check whole tile layer {layer} over {nch} chunks"), Box::new(move |e, p: &mut Prog, b| whole_layer(e, p, b, layer, nch))));
+            out.push((format!("check whole tile layer {layer} over {nch} chunks"), Box::new(move |e, p: &mut Prog, b| e.whole_layer(p, b, layer, nch))));
         }
         out.push(("check whole tile readout".into(), Box::new(move |e, p: &mut Prog, b| {
             e.select(p, b, &e.l.tile[0], TILE)?;
