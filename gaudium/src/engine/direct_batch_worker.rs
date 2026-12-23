@@ -126,6 +126,14 @@ use super::direct_batch_pick::{Control, HostRows, ROW};
 use super::direct_wire::{bad, Link};
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
+/// Behind each engine step of a one-request generation that did not end it. The parent answers
+/// with [`GO`] or [`STOP`].
+const STEPPED: u8 = 16;
+const GO: u8 = 0;
+const STOP: u8 = 1;
+/// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
+/// runs none: its answers and picks would share the link.
+const AHEAD: u32 = 1;
 
 struct Proxy {
     profile: WorkerProfile,
@@ -333,12 +341,14 @@ impl GenEngine for Proxy {
             self.link.send_params(p)?;
             self.link.flush()?;
             let mut generated = Vec::new();
+            let mut stopped = false;
             loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    self.broken = true;
-                    return Ok(Err("request cancelled".into()));
-                }
                 match self.link.code()? {
+                    STEPPED => {
+                        stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+                        self.link.tag(if stopped { STOP } else { GO })?;
+                        self.link.flush()?;
+                    }
                     ROW => {
                         if self.link.recv_u64()? != 0 {
                             return Err(bad("invalid single lane"));
@@ -357,7 +367,9 @@ impl GenEngine for Proxy {
                     TOKEN => {
                         let id = self.link.recv_i32()?;
                         generated.push(id);
-                        on_token(id);
+                        if !stopped {
+                            on_token(id);
+                        }
                     }
                     DONE => {
                         let report = self.link.recv_base_report(Some(generated))?;
@@ -376,9 +388,7 @@ impl GenEngine for Proxy {
         match run {
             Ok(Ok(r)) => control.and_then(|c| c.error).map_or(Ok(r), Err),
             Ok(Err(e)) => {
-                if e != "request cancelled" {
-                    self.broken = true;
-                }
+                self.broken = true;
                 Err(e)
             }
             Err(e) => {
@@ -820,6 +830,23 @@ fn serve_session<S: BatchLaneServer>(
     }
 }
 
+/// Reads the parent's answers to all but `keep` of the `owed` steps. Returns whether one of them
+/// stops the request.
+// TODO(rusty-bends-overhaul): every STEPPED frame is answered once and every answer is read
+// before the next request, so no answer is ever taken for a pick or a command.
+fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
+    let mut stop = false;
+    while *owed > keep {
+        match link.code().map_err(|e| e.to_string())? {
+            GO => {}
+            STOP => stop = true,
+            _ => return Err("unexpected answer to a Direct step".into()),
+        }
+        *owed -= 1;
+    }
+    Ok(stop)
+}
+
 fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
     let n = link.recv_u64().map_err(|e| e.to_string())? as usize;
     let mut prompt = Vec::with_capacity(n);
@@ -833,10 +860,12 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
         prompt,
         params,
     }];
+    let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
     loop {
+        stop |= answers(link, &mut owed, ahead)?;
         let step = srv.step_lanes(
             std::mem::take(&mut admits),
-            &[],
+            if stop { &[0] } else { &[] },
             HostRows {
                 mask: u64::from(host),
                 link: Some(link),
@@ -845,7 +874,6 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
         for &(_, tok) in &step.tokens {
             link.tag(TOKEN)
                 .and_then(|_| link.send_i32(tok))
-                .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
         }
         if let Some((_, report)) = step.dones.into_iter().next() {
@@ -853,8 +881,10 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
                 .and_then(|_| link.send_base_report(&report, false))
                 .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
-            return Ok(());
+            return answers(link, &mut owed, 0).map(drop);
         }
+        link.tag(STEPPED).and_then(|_| link.flush()).map_err(|e| e.to_string())?;
+        owed += 1;
     }
 }
 
@@ -1042,6 +1072,127 @@ mod tests {
             self.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// A server whose requests run until they are cancelled or reach their length: `quiet` steps
+    /// without a token (prompt tiles), then a token a step, picked by the parent if it asks.
+    struct Counting {
+        quiet: usize,
+        lane: Option<(GenParams, usize, Vec<i32>)>,
+        steps: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BatchLaneServer for Counting {
+        fn open_with_parent(_: &EngineConfig, _: &Path, _: u32, _: Option<u32>) -> Reply<Self> {
+            unreachable!("the test injects the server")
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn clear_all(&mut self) {
+            self.lane = None;
+        }
+        fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            self.steps.fetch_add(1, Ordering::SeqCst);
+            for a in admits {
+                self.lane = Some((a.params, 0, Vec::new()));
+            }
+            let end = |out: Vec<i32>, cancelled| GenReport { generated_tokens: out, stopped_by_cancel: cancelled, ..Default::default() };
+            if cancels.contains(&0) {
+                let (_, _, out) = self.lane.take().ok_or("no lane to cancel")?;
+                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![(0, end(out, true))] });
+            }
+            let (p, n, out) = self.lane.as_mut().ok_or("no lane")?;
+            *n += 1;
+            if *n <= self.quiet {
+                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![] });
+            }
+            let tok = if host.needs(0) {
+                let row: Vec<u8> = [0.0f32, 2.0, 1.0, 0.5].iter().flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes()).collect();
+                host.pick_strided(0, &row, 4, 4).map_err(|e| e.to_string())?.ok_or("refused")?
+            } else {
+                *n as i32
+            };
+            out.push(tok);
+            let dones = if out.len() as u64 >= p.max_new { vec![(0, end(self.lane.take().unwrap().2, false))] } else { vec![] };
+            Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
+        }
+        fn close(self) -> Reply<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancelled_request_ends_within_two_steps_and_the_worker_serves_the_next_one() {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: 1,
+            worker_arg: "--test-batch-worker",
+            long_name: "Test Direct batch",
+            short_name: "TEST",
+            stock_environment: false,
+            dense_conversion: false,
+            predicted_position: false,
+        };
+        let (parent, child) = UnixStream::pair().unwrap();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = steps.clone();
+        let worker = std::thread::spawn(move || {
+            let mut link = Link::new(child).unwrap();
+            serve_on_link(PROFILE, &mut link, Counting { quiet: 3, lane: None, steps: seen })
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            link.recv_u64().unwrap();
+        }
+        let mut spec = crate::engine::gemma4::tests::b12();
+        spec.vocab = 4;
+        let mut proxy = Proxy {
+            profile: PROFILE,
+            link,
+            // `Drop` waits for a child: one that has already ended.
+            child: Command::new("true").spawn().unwrap(),
+            spec,
+            max_ctx: 4096,
+            lanes: 1,
+            ledger: [0; 5],
+            teardown: Teardown::default(),
+            broken: false,
+        };
+        let plain = |max_new| GenParams { max_new, ..Default::default() };
+        let penal = |max_new| GenParams {
+            logprobs: Some(crate::logprobs::LogprobTap::new(1)),
+            ..plain(max_new)
+        };
+        // Uncancelled, plain and with rows picked by the parent.
+        let mut got = Vec::new();
+        let r = proxy.generate_cancellable(&[1, 2], &plain(4), None, &mut |t| got.push(t)).unwrap();
+        assert_eq!((r.generated_tokens, r.stopped_by_cancel), (vec![4, 5, 6, 7], false));
+        assert_eq!(got, vec![4, 5, 6, 7]);
+        let r = proxy.generate_cancellable(&[1, 2], &penal(3), None, &mut |_| {}).unwrap();
+        assert_eq!((r.generated_tokens, r.stopped_by_cancel), (vec![1, 1, 1], false));
+        // Cancelled before the prompt is read, and after a few tokens; both ways of picking.
+        for p in [plain(1_000_000), penal(1_000_000)] {
+            let stop = AtomicBool::new(true);
+            let before = steps.load(Ordering::SeqCst);
+            let r = proxy.generate_cancellable(&[1, 2], &p, Some(&stop), &mut |_| panic!("a token after the cancel")).unwrap();
+            assert!(r.stopped_by_cancel && r.generated_tokens.is_empty());
+            assert!(steps.load(Ordering::SeqCst) - before <= 3);
+            let stop = AtomicBool::new(false);
+            let mut n = 0;
+            let r = proxy
+                .generate_cancellable(&[1, 2], &p, Some(&stop), &mut |_| {
+                    n += 1;
+                    stop.store(n == 5, Ordering::Relaxed);
+                })
+                .unwrap();
+            assert!(r.stopped_by_cancel && (5..=7).contains(&r.generated_tokens.len()), "{}", r.generated_tokens.len());
+            assert!(!proxy.is_poisoned());
+        }
+        let r = proxy.generate_cancellable(&[1, 2], &plain(2), None, &mut |_| {}).unwrap();
+        assert_eq!(r.generated_tokens, vec![4, 5]);
+        drop(proxy);
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
