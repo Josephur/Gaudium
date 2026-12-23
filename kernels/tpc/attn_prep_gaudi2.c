@@ -43,6 +43,14 @@
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 #define ROPE(x, C, S) ({ float64 _x = (x); float64 _sw = MOVDG_ALL(_x, 1, 0, 2, 3, _x); _x * (C) + _sw * (S); })
+//  -DROWSPACE -DROWKV8 builds (Qwen3.8 on the Direct engine with FP8 K/V): the caches are fp8_143 {256, C, 4*nch}, one byte vector per
+//  row with channel c in byte c. One more input after the cursor: kv8 f32 {32}, the layer's scale table (see KV8 below), of which
+//  [0] (q multiplier), [4] (K multiplier) and [16] (1 / their product, without the attention scale) are read.
+//    K row = K x kv8[4].   V row = V / 2 at row VORD8(position): bit for bit what gaudium_attn_vnat8r makes of the BF16 cache.
+//    q = q x 512 log2 e / 16 / kv8[4], so that q . K is the score in 1/512 octaves, the unit of gaudium_attn_softmax16. It is bf16
+//    for the prompt tiles, whose QK reads K widened to bf16 (gaudium_attn_kexp8), and fp8_143 with -DROWQ8 for the decode widths,
+//    whose QK reads the cache itself.
+#define VORD8(j) (((j) & ~255) + 2 * ((j) & 127) + (((j) >> 7) & 1))
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
 #ifdef K8V4
 #include "wh256.h"
@@ -91,6 +99,9 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #elif defined(KV8)
 void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor kv8,
           tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C, int fmt)
+#elif defined(ROWKV8)
+void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor kv8,
+          tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C)
 #elif defined(FRESH)
 void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor kf_in, tensor vf_in,
           tensor qb, tensor qb_f, tensor kf_out, tensor vf_out, int T, int coff, int nch, int C, int sbase, int NF)
@@ -256,8 +267,34 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #endif
     }
 #elif defined(ROWSPACE)
-#if defined(K8V4) || defined(KV8) || defined(FRESH) || defined(TREE) || defined(PACKED)
-#error "attn_prep -DROWSPACE: plain or PREFILL_QS16 build only"
+#if defined(K8V4) || defined(KV8) || defined(FRESH) || defined(TREE) || defined(PACKED) || (defined(ROWKV8) && defined(PREFILL_QS16))
+#error "attn_prep -DROWSPACE: plain, PREFILL_QS16 or ROWKV8 build only"
+#endif
+#ifdef ROWKV8
+#define RS_F8(c_, t_, a_, b_) { bfloat256 _w; _w.v1 = (a_); _w.v2 = (b_); \
+        v_f8_st_tnsr((c_), t_, v_convert_bf16_to_f8_all_b(_w, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
+    int5 qc8 = {0, 0, 0, 0, 0}, kc8 = {4, 0, 0, 0, 0}, sc8 = {16, 0, 0, 0, 0};
+    const float kmul = s_f32_ld_g(gen_addr(kc8, kv8));
+    const float rqscale = s_f32_ld_g(gen_addr(qc8, kv8)) * s_f32_ld_g(gen_addr(sc8, kv8)) * 738.6598609351492f;
+    (void)qscale;
+#define RS_KSCALE(a_, b_) a_.v1 = a_.v1 * kmul; a_.v2 = a_.v2 * kmul; b_.v1 = b_.v1 * kmul; b_.v2 = b_.v2 * kmul;
+    // a row of the V cache holds V / 2
+#define RS_VHALF(x_) v_bf16_mul_b((x_), (bfloat128)0.5f)
+#define RS_KST(c_, a_, b_) RS_F8(c_, kcache, a_, b_)
+#define RS_VROW(p_) VORD8(p_)
+#define RS_VST(c_, a_, b_) RS_F8(c_, vcache, a_, b_)
+#else
+#define rqscale qscale
+#define RS_KSCALE(a_, b_)
+#define RS_VHALF(x_) (x_)
+#define RS_KST(c_, a_, b_) { v_bf16_st_tnsr(c_, kcache, a_); c_[0] = 128; v_bf16_st_tnsr(c_, kcache, b_); }
+#define RS_VROW(p_) VPERM(p_)
+#define RS_VST(c_, a_, b_) { v_bf16_st_tnsr(c_, vcache, a_); c_[0] = 128; v_bf16_st_tnsr(c_, vcache, b_); }
+#endif
+#ifdef ROWQ8
+#define RS_QST(c_, a_, b_) RS_F8(c_, qb, a_, b_)
+#else
+#define RS_QST(c_, a_, b_) { v_bf16_st_tnsr(c_, qb, a_); c_[0] = 128; v_bf16_st_tnsr(c_, qb, b_); }
 #endif
 #ifdef PREFILL_QS16
     // Then the queries of gaudium_attn_qs16, from the rounded values it reads.
@@ -311,7 +348,7 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
                 for (int u = 0; u < RS_U; ++u) {
                     float128 a, b;
                     RS_NORM(qg, i + u, a, b, qw1, qw2, qw3, qw4)
-                    a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale; b.v1 = b.v1 * qscale; b.v2 = b.v2 * qscale;
+                    a.v1 = a.v1 * rqscale; a.v2 = a.v2 * rqscale; b.v1 = b.v1 * rqscale; b.v2 = b.v2 * rqscale;
                     qa[u] = v_convert_f32_to_bf16_all_b(a); qb2[u] = v_convert_f32_to_bf16_all_b(b);
                     RS_QS(qa[u], qb2[u])
                 }
@@ -319,18 +356,18 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #pragma unroll
                     for (int u = 0; u < RS_U; ++u) {
                         int5 oc = {0, ((i + u) % ATT_GQ) * T + t, ch * ATT_NKV + ((i + u) / ATT_GQ), 0, 0};
-                        v_bf16_st_tnsr(oc, qb, qa[u]); oc[0] = 128; v_bf16_st_tnsr(oc, qb, qb2[u]);
+                        RS_QST(oc, qa[u], qb2[u])
                     }
                 }
             } else {
                 float128 a, b;
                 RS_NORM(qg, i, a, b, qw1, qw2, qw3, qw4)
-                a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale; b.v1 = b.v1 * qscale; b.v2 = b.v2 * qscale;
+                a.v1 = a.v1 * rqscale; a.v2 = a.v2 * rqscale; b.v1 = b.v1 * rqscale; b.v2 = b.v2 * rqscale;
                 bfloat128 qa = v_convert_f32_to_bf16_all_b(a), qb2 = v_convert_f32_to_bf16_all_b(b);
                 RS_QS(qa, qb2)
                 for (int ch = 0; ch < nch; ++ch) {
                     int5 oc = {0, (i % ATT_GQ) * T + t, ch * ATT_NKV + (i / ATT_GQ), 0, 0};
-                    v_bf16_st_tnsr(oc, qb, qa); oc[0] = 128; v_bf16_st_tnsr(oc, qb, qb2);
+                    RS_QST(oc, qa, qb2)
                 }
             }
             i += n;
@@ -344,28 +381,31 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
                     const int h = i + u - ATT_NH;
                     float128 a, b;
                     RS_NORM(k, h, a, b, kw1, kw2, kw3, kw4)
+                    RS_KSCALE(a, b)
                     ka[u] = v_convert_f32_to_bf16_all_b(a); kb[u] = v_convert_f32_to_bf16_all_b(b);
                     int5 vc = {256 * h, t, 0, 0, 0};
-                    va[u] = v_bf16_ld_tnsr_b(vc, v); vc[0] = 256 * h + 128; vb[u] = v_bf16_ld_tnsr_b(vc, v);
+                    va[u] = RS_VHALF(v_bf16_ld_tnsr_b(vc, v)); vc[0] = 256 * h + 128; vb[u] = RS_VHALF(v_bf16_ld_tnsr_b(vc, v));
                 }
 #pragma unroll
                 for (int u = 0; u < RS_U; ++u) {
                     const int h = i + u - ATT_NH;
                     int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0};
-                    v_bf16_st_tnsr(kc, kcache, ka[u]); kc[0] = 128; v_bf16_st_tnsr(kc, kcache, kb[u]);
-                    int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0};
-                    v_bf16_st_tnsr(vo, vcache, va[u]); vo[0] = 128; v_bf16_st_tnsr(vo, vcache, vb[u]);
+                    RS_KST(kc, ka[u], kb[u])
+                    int5 vo = {0, RS_VROW(pin), chk * ATT_NKV + h, 0, 0};
+                    RS_VST(vo, va[u], vb[u])
                 }
             } else {
                 const int h = i - ATT_NH;
                 float128 a, b;
                 RS_NORM(k, h, a, b, kw1, kw2, kw3, kw4)
+                RS_KSCALE(a, b)
                 int5 vc = {256 * h, t, 0, 0, 0};
-                bfloat128 v1 = v_bf16_ld_tnsr_b(vc, v); vc[0] = 256 * h + 128; bfloat128 v2 = v_bf16_ld_tnsr_b(vc, v);
+                bfloat128 v1 = RS_VHALF(v_bf16_ld_tnsr_b(vc, v)); vc[0] = 256 * h + 128; bfloat128 v2 = RS_VHALF(v_bf16_ld_tnsr_b(vc, v));
                 int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0};
-                v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(a)); kc[0] = 128; v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(b));
-                int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0};
-                v_bf16_st_tnsr(vo, vcache, v1); vo[0] = 128; v_bf16_st_tnsr(vo, vcache, v2);
+                const bfloat128 k1 = v_convert_f32_to_bf16_all_b(a), k2 = v_convert_f32_to_bf16_all_b(b);
+                RS_KST(kc, k1, k2)
+                int5 vo = {0, RS_VROW(pin), chk * ATT_NKV + h, 0, 0};
+                RS_VST(vo, v1, v2)
             }
             i += n;
         }

@@ -48,6 +48,8 @@ pub(super) struct Layout {
     served: u64,
     /// The positions the programs reach (their RoPE tables): 4,096, or the long programs'.
     program: u64,
+    /// The target's K/V caches hold FP8 (long layouts only), see [`Self::kv8`].
+    kv8: bool,
 }
 #[derive(Default)]
 struct Declare {
@@ -90,6 +92,9 @@ fn slot(name: &str, t: u32, odd: bool) -> Option<String> {
         u8::from(flip ^ odd)
     ))
 }
+/// Bytes of a layer's FP8 K/V scale table (32 F32).
+pub(super) const KV8_TABLE: u64 = crate::core::kv_cache::KV8_TABLE_LEN * 4;
+
 fn launch_input(name: &str) -> bool {
     matches!(
         name,
@@ -410,34 +415,50 @@ impl Layout {
         }
     }
 
+    /// Whether the target's K/V caches hold FP8: K times the layer's multiplier in the order of
+    /// the BF16 cache, and V as the retained FP8 copy of a BF16 cache holds it (`step::pages`).
+    /// Every position then runs the paged attention.
+    pub(super) fn kv8(&self) -> bool {
+        self.kv8
+    }
+
+    /// Bytes of one row (four heads of 256 channels) of a target K or V cache.
+    pub(super) fn kv_row(&self) -> u64 {
+        if self.kv8 {
+            1024
+        } else {
+            2048
+        }
+    }
+
     /// The layout of `graphs` at all the positions their programs reach.
     #[cfg(test)]
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, None)
+        Self::plan_for(graphs, cache, false, None, false)
     }
 
     /// The layout of `graphs` serving a context of `ctx` positions: no position at or past it is
     /// admitted, written or read, and the K/V caches and the paged attention's workspace hold
-    /// only the groups that cover it.
-    pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, Some(ctx))
+    /// only the groups that cover it. `kv8`: the target's caches hold FP8.
+    pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
+        Self::plan_for(graphs, cache, false, Some(ctx), kv8)
     }
 
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
     // cache, ring or workspace, and every other field keeps its DSpine rule.
     /// The layout of a DFusion seed verifier's target-only graphs.
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, None)
+        Self::plan_for(graphs, cache, true, None, false)
     }
 
     /// [`Self::plan_seed`] serving a context of `ctx` positions (see [`Self::plan_ctx`]).
-    pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, Some(ctx))
+    pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
+        Self::plan_for(graphs, cache, true, Some(ctx), kv8)
     }
 
     // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
     // reach, and the long programs serve exactly the contexts above one page.
-    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>) -> Result<Self> {
+    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>, kv8: bool) -> Result<Self> {
         let mut d = Declare::default();
         for (t, g) in graphs {
             d.inspect(*t, g)?;
@@ -487,6 +508,9 @@ impl Layout {
         {
             return Err(format!("Direct Qwen3.8 programs of {program} positions cannot serve a context of {served}").into());
         }
+        if kv8 && !long {
+            return Err(format!("Direct Qwen3.8 keeps FP8 K/V from {} positions up", 2 * super::KV_CHUNK).into());
+        }
         let kv_rows = if long { served.next_multiple_of(super::step::pages::GROUP_ROWS) } else { super::KV_CHUNK };
         if seed && d.sizes.keys().any(|name| drafter_field(name)) {
             return Err("a DFusion seed layout cannot hold drafter storage".into());
@@ -502,7 +526,13 @@ impl Layout {
                 }
             }
         }
+        if kv8 {
+            for i in (3..LAYERS).step_by(4) {
+                d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
+            }
+        }
         let mut a = d.layout;
+        a.kv8 = kv8;
         a.seed = seed;
         a.served = served;
         a.program = program;
@@ -522,7 +552,7 @@ impl Layout {
             // number of pages. Keep these disjoint, contiguous, after weights
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
-                let extent = kv_rows * 2048;
+                let extent = kv_rows * a.kv_row();
                 for i in (3..LAYERS).step_by(4) {
                     for suffix in ["kcache", "vcache"] {
                         let name = format!("L{i}_{suffix}");
