@@ -263,6 +263,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
@@ -328,6 +329,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
@@ -345,6 +347,14 @@ struct Selection {
     schedule: Option<String>,
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+
+/// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
+pub(in crate::server) fn family_of(id: &str) -> Option<crate::model_spec::ModelFamily> {
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    let sel = SELECTION.get()?;
+    let f = (0..3).find(|&f| sel.families[f].as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id)))?;
+    Some([Qwen35Dense, Qwen4Moe, MuseGlimmer][f])
+}
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
 /// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.

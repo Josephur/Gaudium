@@ -478,7 +478,7 @@ fn config_json_with(g: &Gguf, extra: &str) -> Result<String, String> {
         r#"{{"architectures":["{architecture}"],"model_type":"{model_type}","tie_word_embeddings":{tie},
 "text_config":{{"model_type":"{model_type}_text","hidden_size":{hid},"vocab_size":{vocab},"num_hidden_layers":{n_layers},
 "num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{head_dim},"rms_norm_eps":{eps},
-"rope_parameters":{{"rope_theta":{theta},"partial_rotary_factor":{prf},"mrope_section":[{sections}]}},
+"rope_parameters":{{"rope_theta":{theta},"partial_rotary_factor":{prf},"mrope_section":[{sections}]{scaling}}},
 "layer_types":[{layers}],"linear_num_key_heads":{hk},"linear_num_value_heads":{hv},"linear_key_head_dim":{dk},
 "linear_value_head_dim":{dv},"linear_conv_kernel_dim":{conv},"max_position_embeddings":{ctx},
 "mtp_num_hidden_layers":{mtp},"tie_word_embeddings":{tie},"eos_token_id":[{eos}]{moe}}}{extra}}}"#,
@@ -490,6 +490,10 @@ fn config_json_with(g: &Gguf, extra: &str) -> Result<String, String> {
         theta = f32_text(f("rope.freq_base")?),
         prf = rot as f64 / head_dim as f64,
         sections = list(&sections),
+        scaling = match g.rope_scaling_fields() {
+            s if s.is_empty() => s,
+            s => format!(",{s}"),
+        },
         layers = layer_types
             .iter()
             .map(|t| format!("\"{t}\""))

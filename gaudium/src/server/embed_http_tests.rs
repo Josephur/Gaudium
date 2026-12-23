@@ -204,6 +204,7 @@ pub(super) fn build_embed_harness(
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train,
+            n_ctx_max: n_ctx_train,
             audio: None,
             lanes,
             text,

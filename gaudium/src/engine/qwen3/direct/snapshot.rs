@@ -6,6 +6,7 @@ use super::{
     Result, KV_CHUNK,
 };
 use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::rope::Positions;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
@@ -41,6 +42,9 @@ const FRAME: u64 = GDN_LAYERS as u64 * (RECURRENT + CONV);
 struct Saved {
     long: bool,
     ids: Vec<u32>,
+    /// The form of positions the saved rows were written with: K and V rows hold rotated keys,
+    /// so a request of the other form shares none of them (`rope::positions_id`).
+    positions: Positions,
     odd: bool,
     spine: bool,
     marks: [usize; MARKS],
@@ -98,7 +102,9 @@ impl Saved {
     // TODO(rusty-bends-overhaul): a checkpoint covers only a verified common
     // prefix with the required context. Earlier points have no logits row
     // so at least one fresh row must follow them.
-    fn match_prompt(&self, prompt: &[u32], spine: bool, fp8: bool) -> Resume {
+    // TODO(rusty-bends-overhaul): rows written with one form of positions never resume a
+    // request of the other.
+    fn match_prompt(&self, prompt: &[u32], spine: bool, fp8: bool, positions: Positions) -> Resume {
         let common = self
             .ids
             .iter()
@@ -111,7 +117,7 @@ impl Saved {
             common,
             point: None,
         };
-        if common == 0 || (spine && !self.spine) || prompt.len() > self.limit() {
+        if common == 0 || (spine && !self.spine) || prompt.len() > self.limit() || positions != self.positions {
             return miss;
         }
         // TODO(rusty-bends-overhaul): a restored prefix must have used the
@@ -412,8 +418,9 @@ impl Cache {
         ids: &[u32],
         spine: bool,
         fp8: bool,
+        positions: Positions,
     ) -> Result<Resume> {
-        let r = self.saved.match_prompt(ids, spine, fp8);
+        let r = self.saved.match_prompt(ids, spine, fp8, positions);
         if r.rows > 0 {
             let entry = match r.point {
                 Some(i) => &self.points[i],
@@ -447,6 +454,7 @@ impl Cache {
         ids: &[u32],
         odd: bool,
         spine: bool,
+        positions: Positions,
     ) -> Result<()> {
         self.saved = Saved {
             long: self.saved.long,
@@ -457,6 +465,7 @@ impl Cache {
         self.saved = Saved {
             long: self.saved.long,
             ids: ids.into(),
+            positions,
             odd,
             spine,
             marks: self.pending,
@@ -482,20 +491,29 @@ impl Cache {
 mod tests {
     use super::*;
     #[test]
+    fn rows_of_one_form_of_positions_never_resume_the_other() {
+        for (saved, asked) in [(Positions::Native, Positions::Long), (Positions::Long, Positions::Native)] {
+            let x = Saved { long: true, ids: vec![5; 4096], positions: saved, ..Saved::default() };
+            assert_eq!(x.match_prompt(&[5; 4096], false, false, asked).rows, 0);
+            assert_eq!(x.match_prompt(&[5; 4096], false, false, saved).rows, 4096);
+        }
+    }
+    #[test]
     fn long_kv_survives_repeated_hits_until_the_first_overwrite() {
         let mut x = Saved {
             long: true,
             ids: vec![42; 20_619],
+            positions: Positions::Native,
             odd: false,
             spine: true,
             marks: [19_456, 19_968, 20_480],
         };
         for spine in [true, false, true] {
-            let hit = x.match_prompt(&vec![42; 20_619], spine, false);
+            let hit = x.match_prompt(&vec![42; 20_619], spine, false, Positions::Native);
             assert_eq!(hit.rows, 20_619);
             x.retain_before(hit.rows);
         }
-        let shorter = x.match_prompt(&vec![42; 20_618], true, false);
+        let shorter = x.match_prompt(&vec![42; 20_618], true, false, Positions::Native);
         assert_eq!(shorter.rows, 20_480);
         x.retain_before(shorter.rows);
         assert!(x.ids.is_empty());
@@ -507,6 +525,7 @@ mod tests {
     fn interrupted_write_never_relabels_the_old_entry() {
         let mut saved = Saved {
             ids: vec![77; 1800],
+            positions: Positions::Native,
             spine: true,
             marks: [512, 1024, 1536],
             ..Default::default()
@@ -518,8 +537,8 @@ mod tests {
         assert_eq!(saved.marks, [512, 1024, 1536]);
         // Simulate cancellation after reclaiming the 1,536-row frame.
         assert_eq!(saved.claim_frame(3072, true), Some(2));
-        assert_eq!(saved.match_prompt(&vec![77; 1600], true, true).rows, 1024);
-        assert_eq!(saved.match_prompt(&saved.ids, true, true).rows, 1800);
+        assert_eq!(saved.match_prompt(&vec![77; 1600], true, true, Positions::Native).rows, 1024);
+        assert_eq!(saved.match_prompt(&saved.ids, true, true, Positions::Native).rows, 1800);
         assert_eq!(saved.marks, [512, 1024, 0]);
     }
 
@@ -528,20 +547,21 @@ mod tests {
         let mut x = Saved {
             long: false,
             ids: vec![17; 385],
+            positions: Positions::Native,
             odd: true,
             spine: false,
             marks: [0; MARKS],
         };
-        assert_eq!(x.match_prompt(&[17; 385], true, true).rows, 0);
-        assert_eq!(x.match_prompt(&[17; 385], false, true).rows, 385);
-        assert_eq!(x.match_prompt(&[17; 384], false, true).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 385], true, true, Positions::Native).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 385], false, true, Positions::Native).rows, 385);
+        assert_eq!(x.match_prompt(&[17; 384], false, true, Positions::Native).rows, 0);
         x.spine = true;
-        assert_eq!(x.match_prompt(&[17; 416], true, true).rows, 385);
-        assert_eq!(x.match_prompt(&[17; 640], true, true).rows, 0);
-        assert_eq!(x.match_prompt(&[17; 4095], false, true).rows, 0);
-        assert!(x.match_prompt(&[17; 416], false, true).odd);
+        assert_eq!(x.match_prompt(&[17; 416], true, true, Positions::Native).rows, 385);
+        assert_eq!(x.match_prompt(&[17; 640], true, true, Positions::Native).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 4095], false, true, Positions::Native).rows, 0);
+        assert!(x.match_prompt(&[17; 416], false, true, Positions::Native).odd);
         x.ids[300] = 18;
-        let m = x.match_prompt(&[17; 500], false, true);
+        let m = x.match_prompt(&[17; 500], false, true, Positions::Native);
         assert_eq!((m.common, m.rows), (300, 0));
     }
 
@@ -559,14 +579,15 @@ mod tests {
             let saved = Saved {
                 long: false,
                 ids: vec![7; n],
+                positions: Positions::Native,
                 odd: n != 256,
                 spine: true,
                 marks: [if n > INTERVAL { INTERVAL } else { 0 }, 0, 0],
             };
             for spine in [false, true] {
-                let hit = saved.match_prompt(&vec![7; total], spine, false);
+                let hit = saved.match_prompt(&vec![7; total], spine, false, Positions::Native);
                 assert_eq!(hit.rows, want, "BF16 extension {n} to {total}");
-                assert_eq!(saved.match_prompt(&saved.ids, spine, false).rows, n);
+                assert_eq!(saved.match_prompt(&saved.ids, spine, false, Positions::Native).rows, n);
             }
         }
     }
@@ -590,6 +611,7 @@ mod tests {
             let mut s = Saved {
                 long: false,
                 ids: vec![7; length],
+                positions: Positions::Native,
                 odd: length % INTERVAL == 0 || length % INTERVAL > stagger::ROWS,
                 spine: true,
                 marks: [0; MARKS],
@@ -598,10 +620,10 @@ mod tests {
                 s.marks[0] = (length - 1) / INTERVAL * INTERVAL;
             }
             for spine in [false, true] {
-                let hit = s.match_prompt(&vec![7; total], spine, true);
+                let hit = s.match_prompt(&vec![7; total], spine, true, Positions::Native);
                 assert_eq!(hit.rows, want, "extension {length} to {total}");
                 assert_eq!(hit.common, length);
-                assert_eq!(s.match_prompt(&s.ids, spine, true).rows, length);
+                assert_eq!(s.match_prompt(&s.ids, spine, true, Positions::Native).rows, length);
             }
         }
     }
@@ -611,6 +633,7 @@ mod tests {
         let mut x = Saved {
             long: false,
             ids: vec![3; 2121],
+            positions: Positions::Native,
             odd: false,
             spine: true,
             marks: [2048, 1024, 1536],
@@ -628,7 +651,7 @@ mod tests {
         ] {
             let mut r = vec![3; 2387];
             r[common] = 4;
-            let a = x.match_prompt(&r, true, true);
+            let a = x.match_prompt(&r, true, true, Positions::Native);
             assert_eq!(a.rows, expected);
             assert_eq!(a.common, common);
             assert_eq!(a.odd, expected > 0 && expected != 2121);
@@ -641,11 +664,11 @@ mod tests {
             (2121, 2121),
             (4097, 0),
         ] {
-            assert_eq!(x.match_prompt(&vec![3; n], false, true).rows, want);
+            assert_eq!(x.match_prompt(&vec![3; n], false, true, Positions::Native).rows, want);
         }
         x.spine = false;
-        assert_eq!(x.match_prompt(&vec![3; 2100], true, true).rows, 0);
-        assert_eq!(x.match_prompt(&vec![3; 2100], false, true).rows, 2048);
+        assert_eq!(x.match_prompt(&vec![3; 2100], true, true, Positions::Native).rows, 0);
+        assert_eq!(x.match_prompt(&vec![3; 2100], false, true, Positions::Native).rows, 2048);
     }
     #[test]
     fn distinct_prefix_frames_fit_inside_the_existing_backup() -> Result<()> {
@@ -800,11 +823,12 @@ mod tests {
         let x = Saved {
             long: false,
             ids: vec![3; 600],
+            positions: Positions::Native,
             odd: true,
             spine: false,
             marks: [0; MARKS],
         };
-        assert_eq!(x.match_prompt(&vec![3; 600], false, false).rows, 600);
-        assert_eq!(x.match_prompt(&vec![3; 600], true, false).rows, 0);
+        assert_eq!(x.match_prompt(&vec![3; 600], false, false, Positions::Native).rows, 600);
+        assert_eq!(x.match_prompt(&vec![3; 600], true, false, Positions::Native).rows, 0);
     }
 }
