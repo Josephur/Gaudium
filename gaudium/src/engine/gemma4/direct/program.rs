@@ -530,29 +530,29 @@ impl<'a> Emit<'a> {
         self.combine(p, b, layer, a, [pt, st], [dh, gq, n, nkv, nch])
     }
 
-    /// One unit of a prompt tile on the buffers `a`. The first unit embeds the tile's ids, unless
-    /// `placed`: then the pass input is in `a.x[0]`, image rows among it.
-    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts, placed: bool) -> Result<()> {
+    /// One unit of a prompt tile of `n` rows on the buffers `a`. The first unit embeds the tile's ids,
+    /// unless `placed`: then the pass input is in `a.x[0]`, image rows among it.
+    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts, placed: bool, n: u32) -> Result<()> {
         let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
         if layer == 0 && !matches!(u, Unit::Tail { .. }) {
             if placed {
-                self.per_layer(p, b, a, a.flow.ids, 1, TILE)?;
-                self.first_norm(p, b, 0, a, TILE)?;
+                self.per_layer(p, b, a, a.flow.ids, 1, n)?;
+                self.first_norm(p, b, 0, a, n)?;
             } else {
-                self.embed(p, b, 0, a, TILE)?;
+                self.embed(p, b, 0, a, n)?;
             }
         }
         match u {
             Unit::Sliding { .. } => {
-                self.pre(p, b, layer, a, TILE)?;
-                self.ring(p, b, layer, a, TILE)?;
-                self.post(p, b, layer, a, a.h, TILE)
+                self.pre(p, b, layer, a, n)?;
+                self.ring(p, b, layer, a, n)?;
+                self.post(p, b, layer, a, a.h, n)
             }
             Unit::Front { .. } => {
-                self.pre(p, b, layer, a, TILE)?;
-                self.chunk_run(p, b, layer, a, TILE, 0, 1)
+                self.pre(p, b, layer, a, n)?;
+                self.chunk_run(p, b, layer, a, n, 0, 1)
             }
-            Unit::Tail { .. } => self.post(p, b, layer, a, a.h, TILE),
+            Unit::Tail { .. } => self.post(p, b, layer, a, a.h, n),
         }
     }
 
@@ -634,37 +634,37 @@ impl<'a> Emit<'a> {
         self.project(p, b, e.n, w, e.out, e.size.rows())
     }
 
-    /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's
-    /// input.
-    pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {
+    /// The normed row `sel` of a tile of `n` rows (the last layer leaves them in `a.h`) as the
+    /// readout's input.
+    pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
         p.mark("select");
         let l = self.l;
-        let (h, sel, fin) = (self.hidden(a.h, TILE)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
-        let op = self.k.embed(b, h, sel, fin, self.hp(), TILE, 1)?;
+        let (h, sel, fin) = (self.hidden(a.h, n)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
+        let op = self.k.embed(b, h, sel, fin, self.hp(), n, 1)?;
         p.push(op, &[h, sel], &[fin]);
         Ok(())
     }
 
-    /// The row `sel` of a tile as the input of the layers its units leave out ([`Tail`]): the
+    /// The row `sel` of a tile of `n` rows as the input of the layers its units leave out ([`Tail`]): the
     /// residual stream in front of them, its norm and the row's per-layer inputs.
     ///
     /// [`Tail`]: super::plan::Tail
     // TODO(rusty-bends-overhaul): the layers behind a tile's units read, for its last row, what
     // units that ran every layer would have left them.
-    pub(crate) fn resume(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {
+    pub(crate) fn resume(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32) -> Result<()> {
         p.mark("last row");
         let l = self.l;
         let tail = l.tail.ok_or("a model whose tiles run every layer")?;
         let to = &l.step[tail.from];
-        let (x, sel, row) = (self.hidden(a.x[1], TILE)?, lead(l.sel, 4)?, self.hidden(to.x[0], STEP_ROWS)?);
-        let op = self.k.embed(b, x, sel, row, self.hp(), TILE, STEP_ROWS)?;
+        let (x, sel, row) = (self.hidden(a.x[1], n)?, lead(l.sel, 4)?, self.hidden(to.x[0], STEP_ROWS)?);
+        let op = self.k.embed(b, x, sel, row, self.hp(), n, STEP_ROWS)?;
         p.push(op, &[x, sel], &[row]);
         self.first_norm(p, b, tail.from, to, STEP_ROWS)?;
         if let (Some(from), Some(own)) = (a.flow.ple, to.flow.ple) {
-            // one row of every layer's block: row `sel` of layer 0 is row `sel + TILE` of layer 1
+            // one row of every layer's block: row `sel` of layer 0 is row `sel + n` of layer 1
             let (ple, layers) = (l.d.ple as u32, l.d.n_layers as u32);
             let (sel, own) = (lead(tail.sel, u64::from(layers) * 4)?, lead(own, u64::from(layers * ple) * 2)?);
-            let op = self.k.embed(b, from, sel, own, ple, TILE * layers, layers)?;
+            let op = self.k.embed(b, from, sel, own, ple, n * layers, layers)?;
             p.push(op, &[from, sel], &[own]);
         }
         Ok(())
