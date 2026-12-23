@@ -197,6 +197,8 @@ pub(crate) struct Layout {
     pub(crate) layers: Vec<LayerWeights>,
     /// Keys and values of the layers that own them.
     pub(crate) kv: Vec<Option<LayerKv>>,
+    /// Every sliding ring: the state later rows overwrite.
+    pub(crate) rings: Span,
     /// The buffers of the two prompt tiles in flight, each shared by its tile's layers (one
     /// program per layer).
     pub(crate) tile: [Acts; 2],
@@ -394,27 +396,26 @@ impl Layout {
         bytes.rope = r;
 
         let chunks = lpos / u64::from(CHUNK);
-        let mut kv = Vec::with_capacity(d.n_layers);
-        for l in 0..d.n_layers {
-            if d.is_shared(l) {
-                kv.push(None);
-                continue;
-            }
+        // The rings lie in one allocation: prompt reuse copies them with one transfer.
+        // TODO(rusty-bends-overhaul): the rings of the layers that own one tile this span, once each.
+        let cache = |l: usize| {
             let glob = d.is_global(l);
             let (nkv, dh) = d.heads(glob);
-            let rows = if glob { chunks * u64::from(CHUNK) } else { d.ring };
-            let each = nkv * rows * dh * bf;
-            let (counter, k, v) = if glob {
-                let k = a.take(each)?;
-                let v = a.take(each)?;
-                (&mut bytes.kv_global, k, v)
-            } else {
-                let k = a.take(each)?;
-                let v = a.take(each)?;
-                (&mut bytes.kv_ring, k, v)
-            };
-            *counter += k.bytes() + v.bytes();
-            kv.push(Some(LayerKv { k, v }));
+            nkv * if glob { chunks * u64::from(CHUNK) } else { d.ring } * dh * bf
+        };
+        let own = |glob: bool| (0..d.n_layers).filter(move |&l| !d.is_shared(l) && d.is_global(l) == glob);
+        let rings = a.take(own(false).map(|l| 2 * cache(l)).sum())?;
+        bytes.kv_ring = rings.bytes();
+        let mut kv = vec![None; d.n_layers];
+        for (i, l) in own(false).enumerate() {
+            let (each, i) = (cache(l), i as u64);
+            let part = |n: u64| rings.subspan(n * each, each).map_err(|e| format!("Gemma 4 Direct rings: {e}"));
+            kv[l] = Some(LayerKv { k: part(2 * i)?, v: part(2 * i + 1)? });
+        }
+        for l in own(true) {
+            let (k, v) = (a.take(cache(l))?, a.take(cache(l))?);
+            bytes.kv_global += k.bytes() + v.bytes();
+            kv[l] = Some(LayerKv { k, v });
         }
 
         // Activations: shared by the layers of a tile, one set per layer in a step.
@@ -477,6 +478,7 @@ impl Layout {
             ple,
             layers,
             kv,
+            rings,
             tile,
             step,
             glob,

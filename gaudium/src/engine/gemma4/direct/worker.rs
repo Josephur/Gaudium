@@ -173,7 +173,7 @@ impl BatchLaneServer for Server {
                     // Keep what was read for the request that asks again.
                     let lease = &self.owner.lease;
                     let ids = &lane.auxiliary.ids;
-                    let kept = self.kept.stopped(&mut self.resident.session, ids, &[], lane.pos as u64, &|| lease.verify());
+                    let kept = self.kept.stopped(&mut self.resident.session, ids, &[], lane.pos as u64, true, &|| lease.verify());
                     kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
                 }
                 let report = self.finish(lane, false, true)?;
