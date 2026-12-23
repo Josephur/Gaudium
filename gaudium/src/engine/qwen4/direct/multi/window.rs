@@ -69,8 +69,7 @@ fn standalone(name: &str) -> bool {
     matches!(
         name,
         group::GROUP
-            | group::GROUP128
-            | group::GROUP256
+            | group::GROUP_WIDE
             | group::GROUP_TRIM
             | group::COMB_PAD
             | replay::GDN_F32RC_FILE

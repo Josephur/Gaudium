@@ -1501,8 +1501,8 @@ fn print_usage() {
          \x20                       On Qwen4 with --lanes 1, add --q4-prompt-128 to process\n\
          \x20                       128 real prompt rows at a time, or --q4-prompt-256 for\n\
          \x20                       256 real prompt rows at a time (up to 49,152 context).\n\
-         \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
-         \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
+         \x20                       Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a\n\
+         \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\

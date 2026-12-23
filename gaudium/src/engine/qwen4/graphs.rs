@@ -290,6 +290,11 @@ pub(super) enum QsaPlan {
     // TODO(rusty-bends-overhaul): an Unsplit gathered-QSA core is built only when
     // q4_qsa_gather_subtile(t, row_bytes(ctx), budget) >= t.
     Unsplit,
+    /// A Direct wide prompt step, any width: Direct plans the step's scratch from this very graph
+    /// and admits it against the card's HBM, so no Synapse workspace budget splits its rows.
+    // TODO(rusty-bends-overhaul): a whole core is built only for a graph no Synapse recipe is
+    // compiled from, and its gather and score planes are inside the planned scratch.
+    Whole,
 }
 
 /// One slot (lane) inside a batched Qwen4 decode or speculative verify step.
@@ -1937,6 +1942,7 @@ fn append_q4_qsa_core_pre_wo_cal(
             }
             sub_t
         }
+        QsaPlan::Whole => t,
     };
     if sub_t >= t {
         return append_q4_qsa_core_block(
@@ -3048,13 +3054,7 @@ fn append_q4_decoder_trunk_slots_mode(
     gdn_fast: bool,
     direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
 ) -> (Vec<TensorId>, Option<TensorId>) {
-    // The Direct wide prompt step is the graph its Direct scratch is planned from
-    // (`planner::rows`), so its own context is the plan; every other step graph stays unsplit.
-    let qsa_plan = if direct_prompt.is_some() {
-        QsaPlan::Planned(q4_active_ctx(nch, lmax))
-    } else {
-        QsaPlan::Unsplit
-    };
+    let qsa_plan = if direct_prompt.is_some() { QsaPlan::Whole } else { QsaPlan::Unsplit };
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
@@ -3141,8 +3141,7 @@ fn append_q4_decoder_trunk_slots_mode(
 /// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
-/// exact gathered Top-512 QSA, and grouped routed MoE (`C = 8`: `6` lists / `S = 384`
-/// for `T = 128`, `8` lists / `S = 512` for `T = 256`).
+/// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
 /// Never alters replay/decode/speculative/Synapse graphs. Any other width, precision or
 /// expert layout is an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(
