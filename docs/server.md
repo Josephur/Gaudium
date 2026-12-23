@@ -100,10 +100,14 @@ document, and its text says which image shows which page. Pages are not rendered
 drawings and text drawn as outlines are not seen, and JPEG 2000, CCITT fax and JBIG2 images are
 not decoded (the page's note names the filter). A page with text stays text.
 
-The markers a chat template writes for an image, a video or a clip (`<|image|>`, `<|image_pad|>`,
-`<|audio|>` and the like) are plain text when they come inside a message, a tool result or a tool
-definition: only an attachment of the request takes a place in the prompt. The same holds for the raw
-prompts of the completion endpoints, which take no attachments.
+The markers a chat template writes to open and end a turn, a channel or a call (`<|im_start|>`,
+`<|turn>`, `<|message_user|>`), the end tokens, and those for an image, a video or a clip
+(`<|image|>`, `<|image_pad|>`) are plain text when they come inside a message, a tool result or a
+tool definition: such text can neither end its turn nor open another, and only an attachment of the
+request takes a place in the prompt. The assistant's own text keeps the markers of its reasoning and
+its calls (`<think>`, `<tool_call>`, `<|channel>`), as clients send them back and templates read them.
+In the raw prompts of the completion endpoints the turns are the client's to write; only the
+attachments' markers are text there.
 
 The reply grammar of `response_format` (`json_object`, `json_schema`) and of strict tools' arguments
 bounds the whitespace between two JSON tokens, so a model cannot pad the reply until its token limit.
