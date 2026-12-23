@@ -51,8 +51,9 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>) -> Reply<Admitted> {
         return Err("Gemma 4 Direct has no calibration, weight patches, steering or probes yet".into());
     }
     crate::nic::options::untapped_reason("Gemma 4 Direct", "radar, observatory and mind reader come in a later step of this backend")?;
-    if cfg.prefix_slots > 1 {
-        return Err("Gemma 4 Direct keeps no prompt prefix yet".into());
+    // The server's default keeps positions where an engine can: only an explicit wish is refused.
+    if (cfg.prefix_cache_asked && cfg.prefix_slots > 0) || cfg.park.is_some() {
+        return Err("Gemma 4 Direct keeps no prompt prefix yet (--prefix-cache, --prefix-park-gb)".into());
     }
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
