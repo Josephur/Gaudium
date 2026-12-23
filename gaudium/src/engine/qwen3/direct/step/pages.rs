@@ -111,7 +111,7 @@ pub(in super::super) fn qk_ahead() -> bool {
 /// HBM for the retained FP8 values of a layout (zero without 512-row tiles, and with FP8 K/V,
 /// whose V cache holds those values itself).
 pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
-    if l.long() && l.prompt_rows > 256 && fp8_values() && !l.kv8() {
+    if l.long() && l.tall() && fp8_values() && l.copies_values() {
         16 * values8_layer(l.kv_rows())
     } else {
         0
@@ -829,7 +829,6 @@ impl Plan {
         if !l.long()
             || field.offset < l.state_end
             || field.bytes != bytes(l.prompt_rows, l.kv_rows())
-            || (l.prompt_rows > 256 && !fp8)
         {
             return Err("invalid long context slab".into());
         }
@@ -847,7 +846,7 @@ impl Plan {
             }
             let mut x = Scratch::new(area, t, sram, groups)?;
             // The queries of FP8 K/V come from their prep already scaled.
-            let half = (fp8 || kv8) && t >= 64;
+            let half = l.half_attention() && t >= 64;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
@@ -887,7 +886,7 @@ impl Plan {
             // A paired tile's diagonal page goes to the fold's last slot,
             // which no page in place of any tile reaches: page N - 1 of the
             // last group is only ever a diagonal page.
-            if x.compact && diagonal_pages(kv8) && crate::engine::qwen3::direct::layout::pair512() {
+            if x.compact && diagonal_pages(kv8) && l.paired() {
                 let area = x.sram.ok_or("diagonal pages need the SRAM slots")?;
                 let last = |all: Span| part(part(all, groups, groups - 1)?, N, N - 1);
                 let (partial, stats) = (last(x.values)?, last(x.sums)?);
@@ -937,7 +936,7 @@ impl Plan {
                 jobs.insert(Key::Answer(layer, t), Job::copy(&[(x.answer, ao)])?);
                 // Paired tiles with glue carry their query and fold inside
                 // their own sections.
-                if t == 512 && crate::engine::qwen3::direct::layout::pair512() && !tall_glue() {
+                if t == 512 && l.paired() && !(half && tall_glue()) {
                     let mut late = l.bind(slab, t, true)?;
                     late.pair = true;
                     let name = |key: &str| format!("L{layer}_{key}");

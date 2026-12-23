@@ -57,20 +57,24 @@ impl Proposals {
             Self::DSpine { .. } => "DSpine",
         }
     }
-    /// The programs and their layout for `model` at context `ctx`.
+    /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
+    /// 512-row prompt tiles ([`settle`]); a long FP8 load always does.
     pub fn layout(
         &self,
         model: &ModelSpec,
         ctx: u64,
         cache: bool,
+        tall: bool,
     ) -> super::Result<(
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
         let kv8 = kv8(model.kv_dtype);
+        let keep = |t: u32| t != 512 || tall || model.fp8_weights;
         match self {
             Self::DSpine { dc, .. } => {
-                let gs = super::graphs_at(model, dc, super::program_context(ctx));
+                let mut gs = super::graphs_at(model, dc, super::program_context(ctx));
+                gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
@@ -78,7 +82,8 @@ impl Proposals {
                 if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
-                let gs = super::seed_graphs(model, super::program_context(ctx));
+                let mut gs = super::seed_graphs(model, super::program_context(ctx));
+                gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
@@ -180,7 +185,6 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     }
     if cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
-        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
@@ -193,7 +197,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, extended positions, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, steering or patches".into());
     }
     Ok(())
 }
@@ -250,6 +254,8 @@ pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
 // The qualified dense target at the requested weight and K/V precision.
 fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
+    // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
+    RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
 }
 
@@ -468,16 +474,48 @@ fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
         .ok_or("missing Direct plans")?)
 }
 
-/// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
-/// `--prefix-cache` ask, or the default one given up when it does not fit beside the context.
-/// The worker is told this and plans it as told.
+/// `cfg` with what a load of it has room for beside its context ([`settle`]). The process that
+/// admits the load decides it once; the worker is told this and plans it as told.
 pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
-    let usable = || crate::engine::direct_hbm::limit().ok();
-    let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
-    let slots = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", cfg.prefix_slots, cfg.prefix_cache_asked, usable, |n| {
-        largest_plan(&with(n), nic)
-    })?;
-    Ok(with(slots))
+    if cfg.direct_tall.is_some() {
+        return Ok(cfg.clone());
+    }
+    let fp8 = proposals(cfg)?.2.fp8_weights;
+    settle(cfg, fp8, super::reuse::usable, |c| largest_plan(c, nic), |c| Ok(park_told(c, nic)?.0))
+}
+
+/// The context comes first, then the 512-row prompt tiles of BF16 weights, then the default kept
+/// prompt positions (`direct_prefix::fit_kept`). Kept positions and parking that were asked for
+/// come before the tiles, which only make prompts faster: parking takes what is left, so the
+/// tiles must leave it every slot it has without them. FP8 weights always have the tiles, and
+/// an unknown card gets none with BF16. `plan`: the largest plan of a configuration, HBM bytes,
+/// or why its programs do not fit the command arena. `parked`: the parking slots it gets.
+// TODO(rusty-bends-overhaul): a load that fits without the 512-row tiles is never refused with
+// them, they never take a parking slot, and they are never left out for kept positions nobody
+// asked for.
+pub(super) fn settle(
+    cfg: &EngineConfig,
+    fp8: bool,
+    usable: impl Fn() -> Option<u64>,
+    plan: impl Fn(&EngineConfig) -> Reply<u64>,
+    parked: impl Fn(&EngineConfig) -> Reply<u64>,
+) -> Reply<EngineConfig> {
+    let with = |tall: bool, prefix_slots: u64| EngineConfig { direct_tall: Some(tall), prefix_slots, ..cfg.clone() };
+    let slots = cfg.prefix_slots;
+    let may = !fp8 && runtime::may_be_tall(cfg.max_ctx);
+    let fits = |card: u64| {
+        let least = if cfg.prefix_cache_asked { slots } else { 0 };
+        let slots_kept = || matches!((parked(&with(true, slots)), parked(&with(false, slots))), (Ok(a), Ok(b)) if a >= b);
+        plan(&with(true, slots)).is_ok()
+            && plan(&with(true, least)).is_ok_and(|n| n <= card)
+            && (cfg.park.is_none() || slots_kept())
+    };
+    let tall = fp8 || may && usable().is_some_and(fits);
+    if may && !tall {
+        eprintln!("[gaudium] Qwen3.8 Direct: prompts run in 256-row tiles (512-row tiles do not fit beside a context of {} positions and what else was asked for)", cfg.max_ctx);
+    }
+    let kept = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", slots, cfg.prefix_cache_asked, usable, |n| plan(&with(tall, n)))?;
+    Ok(with(tall, kept))
 }
 
 pub(super) fn publish(report: &MemReport, live: &LiveReporter) {
@@ -499,6 +537,7 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    let cfg = &kept_config(cfg, nic.is_some())?;
     let (source, widths, model) = proposals(cfg)?;
     let seed = source.seed().is_some();
     let vision = images
