@@ -224,6 +224,16 @@ impl<'a> Gemma4Packer<'a> {
         source.pack(Cow::Borrowed(self.raw(&source, false)?))
     }
 
+    /// Asks the kernel to read the checkpoint bytes of `name` now, for a later [`pack_weight`]
+    /// (nothing to do for a weight the checkpoint does not map).
+    ///
+    /// [`pack_weight`]: Self::pack_weight
+    pub fn read_ahead(&self, name: &str) {
+        if let Ok(raw) = self.source(name).and_then(|s| self.raw(&s, false)) {
+            crate::safetensors::advise_willneed(raw);
+        }
+    }
+
     fn source(&self, name: &str) -> Result<Source, String> {
         let d = self.dims;
         let hid = d.hid;

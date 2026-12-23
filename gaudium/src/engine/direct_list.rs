@@ -420,6 +420,24 @@ pub(crate) fn merge_pair(
     reuse: &[Span],
     score: Option<&dyn Fn(&Operation, u32) -> u32>,
 ) -> Result<Vec<Node>> {
+    let infer = |nodes: Vec<Node>| {
+        if reuse.is_empty() {
+            b.with_tiled_dependencies(nodes)
+        } else {
+            b.with_tiled_reuse(nodes, reuse)
+        }
+        .map_err(|e| e.to_string())
+    };
+    merge_pair_by(infer, streams, score)
+}
+
+/// [`merge_pair`] with the dependency inference `infer`: a session's, or the SDK's own over
+/// stand-in buffers on a host.
+pub(crate) fn merge_pair_by(
+    infer: impl Fn(Vec<Node>) -> std::result::Result<Vec<Node>, String>,
+    streams: [(Vec<Node>, Vec<u32>); 2],
+    score: Option<&dyn Fn(&Operation, u32) -> u32>,
+) -> Result<Vec<Node>> {
     let mut input: Vec<Option<(Node, u32)>> = Vec::new();
     let mut work: Vec<MergeJob> = Vec::new();
     let mut queues: [Vec<usize>; 4] = Default::default();
@@ -501,12 +519,7 @@ pub(crate) fn merge_pair(
         return Err("missing paired call".into());
     }
     let edges = out.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
-    let checked = if reuse.is_empty() {
-        b.with_tiled_dependencies(out)
-    } else {
-        b.with_tiled_reuse(out, reuse)
-    }
-    .map_err(|e| format!("paired tiles: {e}"))?;
+    let checked = infer(out).map_err(|e| format!("paired tiles: {e}"))?;
     if checked.len() != edges.len()
         || checked.iter().zip(&edges).any(|(n, e)| {
             let mut got = n.after.clone();

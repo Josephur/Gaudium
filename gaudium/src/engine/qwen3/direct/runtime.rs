@@ -72,6 +72,9 @@ pub(super) fn tall_tile(rows: u32, pos: usize, prompt: usize, early: bool) -> bo
         && prompt.saturating_sub(pos) >= 512
 }
 
+// `images`: the pair's rows hold image rows, which its programs cannot place. The text before
+// and after an image pairs as in a request without one: rows two prompts share are read by the
+// same arithmetic, so either may resume from the other's kept positions.
 // TODO(rusty-bends-overhaul): both padded tiles must fit, with the same
 // per-tile widths and input state parity as the serial prompt path.
 pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Option<usize> {
@@ -281,6 +284,11 @@ fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 impl Runner<'_> {
+    /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
+    fn image_within(&self, pos: usize) -> bool {
+        self.images.as_ref().is_some_and(|v| v.within(pos..pos.saturating_add(2 * ROWS)))
+    }
+
     fn measure(&self) -> Option<Instant> {
         self.reports.as_ref().map(|_| Instant::now())
     }
@@ -376,7 +384,7 @@ impl Runner<'_> {
                 pos,
                 pos.saturating_add(ids.len()),
                 false,
-                self.images.is_some(),
+                self.image_within(pos),
             ) != Some(ids.len())
             || ids.iter().any(|&id| id >= V)
         {
@@ -1567,6 +1575,8 @@ pub(super) fn run(
         let before_cache = s.free_command_pages();
         let cache = super::reuse::Reuse::build(&mut s, &layout, slab.span(), load.model.fp8_weights, park, &lease)
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
+        let disk = super::reuse::disk(&load, &layout, slab)?;
+        let cache = cache.map(|c| c.with_disk(disk));
         let actual = s.command_footprint();
         choice.verify(actual)?;
         if cfg.verbose {
@@ -1896,10 +1906,10 @@ impl Runner<'_> {
         } else {
             self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
         }
-        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
+        let marks = super::reuse::Marks::new(r.positions, self.images.as_ref().map_or(&[], |v| v.ids.as_slice()));
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
-            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed, r.positions)?;
+            cache.before_reset(self.s, self.lease, &r.prompt, p.cache_prompt, &marks)?;
             report.park = cache.park_last();
         }
         self.reset()?;
@@ -1918,12 +1928,16 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed, r.positions)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, p.cache_prompt, spine, self.layout.seed, &marks)?;
             report.prefix_common = found.common as u64;
             report.reused_tokens = found.rows as u64;
             if found.rows > 0 {
                 pos = found.rows.min(prompt - 1);
                 odd = found.odd;
+            }
+            if let Some(row) = cache.save_row() {
+                // a state saved below the prompt's end needs the drafter's rows before it
+                self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
             }
         }
         if let Some(t) = readouts.as_mut() {
@@ -2030,7 +2044,7 @@ impl Runner<'_> {
             // it without early tiles, use the original paired schedule. A
             // 512-row tile never pairs.
             let pair = if prefill && !cached && w != 512 && !self.layout.kv8() {
-                pair_len(pos, prompt.min(MAX as usize), odd, self.images.is_some())
+                pair_len(pos, prompt.min(MAX as usize), odd, self.image_within(pos))
             } else {
                 None
             };
@@ -2113,9 +2127,10 @@ impl Runner<'_> {
                 };
                 if let Some(cache) = self.cache.as_mut() {
                     let end = pos + covered;
-                    // the state a cold read reaches at a boundary: a full pair (any tile of a
-                    // long context), with every drafter context row a resume reads
-                    let pairs = pair.is_some() || tall_pair || self.layout.long();
+                    // the state a cold read reaches at a boundary: a full pair, or two tiles where
+                    // the pair holds image rows (any tile of a long context), with every drafter
+                    // context row a resume reads
+                    let pairs = pair.is_some() || tall_pair || self.layout.long() || self.images.is_some();
                     let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
                     cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
                     if end == prompt {

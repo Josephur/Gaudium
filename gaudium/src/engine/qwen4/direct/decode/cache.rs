@@ -152,7 +152,7 @@ pub(super) fn park(
     let layout = Layout::new(plan, slots)?;
     let model = Arena::hbm(PLAN_BASE, plan.storage.bytes())?.backing();
     let (rows, state) = layout.parts(model, plan.storage.weights)?;
-    park_from(told, ask, &rows, TILE, state.bytes(), slots, base, usable)
+    park_from("Qwen4 Direct", told, ask, &rows, TILE, state.bytes(), slots, base, usable)
 }
 
 pub(super) struct Cache(Snapshots);

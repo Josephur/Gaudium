@@ -30,14 +30,15 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 #[repr(i32)]
-enum FileAdvice {
+pub(crate) enum FileAdvice {
     Random = 1,
     Sequential = 2,
     WillNeed = 3,
+    DontNeed = 4,
 }
 
 #[cfg(target_os = "linux")]
-fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
+pub(crate) fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
     extern "C" {
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     }
@@ -48,7 +49,7 @@ fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
+pub(crate) fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
 
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::hostmem::{Admitted, AnonMap};

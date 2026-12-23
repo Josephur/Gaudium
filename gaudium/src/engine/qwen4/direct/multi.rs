@@ -167,9 +167,17 @@ fn route(t: u64) -> Option<Program> {
         _ => None,
     }
 }
-fn contract(guid: &str, t: u64, prefill_commit: bool) -> Option<Program> {
-    if let Some(p) = replay::contract_with_mode(guid, t, prefill_commit) {
-        return Some(p);
+/// The kernel of a shared node in a step of `t` rows over `ctx` positions. Every shared node
+/// of every plan is bound here, so a mode reaches a kernel at all contexts or at none.
+// TODO(rusty-bends-overhaul): for a given (guid, t, prefill_commit) the kernel's text is the
+// same at every admitted context, batched or not.
+fn contract(guid: &str, t: u64, ctx: u64, batched: bool, prefill_commit: bool) -> Option<Program> {
+    if replay::contract(guid, t).is_some() {
+        return if batched {
+            replay::contract_with_mode(guid, t, prefill_commit)
+        } else {
+            replay::contract_ctx(guid, t, ctx, prefill_commit)
+        };
     }
     if guid == "gaudium_moe_route" {
         return route(t);
@@ -332,6 +340,9 @@ impl Bound<'_> {
         };
         Ok(Tensor::dense(s, &dims)?)
     }
+    fn shared(&self, guid: &str) -> Option<Program> {
+        contract(guid, self.p.rows, self.p.max_ctx, self.p.batched, self.prefill_commit)
+    }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
         let replay = !self.p.prompt_only && !self.p.batched && self.p.slot_spec.is_none()
             && crate::core::lanes::slot_bound(n.name).is_none()
@@ -375,17 +386,12 @@ impl Bound<'_> {
                     )
                     .into());
                 }
-                contract(n.guid, self.p.rows, self.prefill_commit)
+                self.shared(n.guid)
             }
         } else if crate::core::lanes::slot_bound(n.name).is_some() {
             super::sequence::contract_ctx(n.guid, self.p.max_ctx)
-        } else if self.p.max_ctx > crate::engine::qwen4::KV_CHUNK
-            && !self.p.batched
-            && replay::contract(n.guid, self.p.rows).is_some()
-        {
-            replay::contract_ctx(n.guid, self.p.rows, self.p.max_ctx)
         } else {
-            contract(n.guid, self.p.rows, self.prefill_commit)
+            self.shared(n.guid)
         }
         .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
         let args = n
@@ -679,7 +685,21 @@ impl Bound<'_> {
     }
 }
 
+/// Whether these operations store the recurrent state after the step's last real row: read from
+/// the kernels bound, never from the option that asked for them.
+// TODO(rusty-bends-overhaul): true iff every recurrence of the step is the commit build; a step
+// that mixes both builds is refused.
+fn commits(ops: &[Work]) -> Result<bool> {
+    let bound = |file: &str| ops.iter().any(|w| matches!(w, Work::Kernel(p, _, _) if p.file == file));
+    match (bound(replay::GDN_F32RC_FILE), bound(replay::GDN_F32R_FILE)) {
+        (true, true) => Err("a step mixes both builds of the recurrence".into()),
+        (commit, _) => Ok(commit),
+    }
+}
+
 struct Sequence {
+    /// The bound recurrence commits the state after the last real row.
+    commits: bool,
     labels: Vec<String>,
     ops: Vec<Work>,
     stock: u32,
@@ -955,11 +975,16 @@ impl Bound<'_> {
         if labels.len() != ops.len() {
             return Err("node labels".into());
         }
+        let commits = commits(&ops)?;
+        if self.prefill_commit && replay::prefill_commit_width(t) && !commits {
+            return Err(format!("T{t} at context {} has no commit build of the recurrence", self.p.max_ctx).into());
+        }
         Ok(Sequence {
             ops,
             stock,
             published,
             labels,
+            commits,
         })
     }
 }
@@ -1833,15 +1858,20 @@ mod tests {
     #[test]
     fn prefill_commit_lowering_swaps_only_t32_and_t64_gdn_and_preserves_schedule() {
         let spec = crate::engine::qwen4::tests::spec_35b();
-        let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30)
             .unwrap()
             .backing();
-        for t in [1u64, 2, 4, 8, 32, 64] {
-            let p = RowsPlan::build(&spec, t).unwrap();
+        let widths = [1u64, 2, 4, 8, 32, 64];
+        let plans = widths.map(|t| RowsPlan::build(&spec, t)).into_iter().chain(
+            [4096, 8192, 262_144, 1 << 20].into_iter().flat_map(|ctx| widths.map(|t| RowsPlan::build_replay_ctx(&spec, t, ctx))),
+        );
+        for p in plans {
+            let p = p.unwrap();
+            let t = p.rows;
             let model = arena.subspan(0, p.layout.bytes()).unwrap();
-            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
-            let id_lines = arena.subspan(98 << 30, line_bytes(t)).unwrap();
-            let storage = arena.subspan(99 << 30, ROUTES).unwrap();
+            let scratch = arena.subspan(160 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(198 << 30, line_bytes(t)).unwrap();
+            let storage = arena.subspan(199 << 30, ROUTES).unwrap();
             for odd in [false, true] {
                 let classic = Bound {
                     p: &p,
@@ -1878,10 +1908,13 @@ mod tests {
                         .filter(|w| matches!(w, Work::Kernel(pr, _, _) if pr.file == file))
                         .count()
                 };
-                assert_eq!(count_file(&classic, "gdn_f32r_gaudi2.o"), 30);
+                assert_eq!(count_file(&classic, replay::GDN_F32R_FILE), 30);
                 assert_eq!(count_file(&classic, replay::GDN_F32RC_FILE), 0);
+                // The engine's bookkeeping follows the bound text, at every context.
+                assert!(!classic.commits);
+                assert_eq!(fast.commits, matches!(t, 32 | 64), "T{t} at {}", p.max_ctx);
                 if matches!(t, 32 | 64) {
-                    assert_eq!(count_file(&fast, "gdn_f32r_gaudi2.o"), 0);
+                    assert_eq!(count_file(&fast, replay::GDN_F32R_FILE), 0);
                     assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 30);
                     // A truncated object must fail authentication before opening the card.
                     let gdn_prog = fast
@@ -1897,7 +1930,7 @@ mod tests {
                     let lib = Library(map);
                     assert!(lib.authenticate(rows::Rows::new(t.min(8) as u32).unwrap()).is_err());
                 } else {
-                    assert_eq!(count_file(&fast, "gdn_f32r_gaudi2.o"), 30);
+                    assert_eq!(count_file(&fast, replay::GDN_F32R_FILE), 30);
                     assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 0);
                 }
             }

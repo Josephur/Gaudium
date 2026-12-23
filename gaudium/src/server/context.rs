@@ -135,10 +135,11 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
     let hbm = card_hbm();
     let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
     let planned = std::cell::Cell::new(true);
-    let l = limits(cap, |n| {
+    // (what each size it tries would leave out is no news: no load has that size)
+    let l = crate::engine::quietly(|| limits(cap, |n| {
         let (cfg, _) = with(base, &m.id, n)?;
         check_on(&cfg, &m.id, hbm).map(|full| planned.set(planned.get() && full))
-    });
+    }));
     Ok(format!(
         r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"fits":{},"planned":{},"reason":{}}}"#,
         jq(&m.id),

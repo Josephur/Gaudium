@@ -407,6 +407,16 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(src.contains("nic::options::untapped_reason("));
             continue;
         }
+        if module == "gemma4/direct/engine" {
+            // Gemma 4 Direct does not run the shared taps yet (a later milestone of its
+            // backend): it must reject NIC tap flags cleanly at load.
+            assert!(
+                src.contains("nic::options::untapped_reason"),
+                "live engine `{module}` ({}) does not run the shared taps yet and must reject NIC tap flags via nic::options::untapped_reason",
+                src_path.display()
+            );
+            continue;
+        }
         if module == "muse_glimmer/direct/engine" {
             // Muse Glimmer Direct describes its taps but does not run them yet: it must
             // reject NIC tap flags cleanly at load.

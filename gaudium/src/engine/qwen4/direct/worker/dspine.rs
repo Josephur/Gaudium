@@ -14,6 +14,7 @@ use crate::{
             spec::{readout::SpecInfo, SpecConfig, SpecMethod},
         },
     },
+    prompt_store::{self, SaveAt},
     synapse::ffi::SynDataType,
     verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
@@ -222,7 +223,16 @@ impl Client {
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
         w.send(self.park.0)?;
-        w.send(self.park.1)
+        w.send(self.park.1)?;
+        let store = cfg.prompt_store.as_ref();
+        w.path(store.map_or(Path::new(""), |s| &s.dir))?;
+        w.send(match store.and_then(|s| s.save) {
+            None => 0,
+            Some(SaveAt::Last) => u64::MAX,
+            Some(SaveAt::Row(n)) => n,
+        })?;
+        w.send(store.map_or(0, |s| s.limit))?;
+        w.tag(store.is_some_and(|s| s.any_build) as u8)
     }
     pub(super) fn spec_info(&self) -> SpecInfo {
         SpecInfo {
@@ -315,6 +325,18 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     }
     cfg.park_told = Some(park);
     cfg.park = None;
+    // ... and the prompts on disk are the ones it was asked for
+    let (dir, save, limit, any_build) = (w.recv_path()?, w.recv()?, w.recv()?, w.flag()?);
+    cfg.prompt_store = (!dir.as_os_str().is_empty()).then(|| prompt_store::Config {
+        dir,
+        save: match save {
+            0 => None,
+            u64::MAX => Some(SaveAt::Last),
+            n => Some(SaveAt::Row(n)),
+        },
+        limit,
+        any_build,
+    });
     Ok(images)
 }
 
@@ -1643,6 +1665,19 @@ mod tests {
             configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
             assert_eq!(child.direct_tall, Some(asked == Some(true)));
         }
+        // so do the prompts on disk
+        for save in [None, Some(SaveAt::Last), Some(SaveAt::Row(4096))] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.prompt_store = Some(prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: save.is_some() });
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.prompt_store, cfg.prompt_store);
+        }
+        assert_eq!(round(&dspine).unwrap().prompt_store, None);
         // the parent's parking plan reaches the worker, and nothing else is parked there
         let child = round(&dspine).unwrap();
         assert_eq!((child.park_told, child.park), (Some((0, 0)), None));

@@ -41,6 +41,8 @@ pub(super) struct Pair<'a> {
     pub(super) storage: ResidentBuffer,
     pub(super) published: Vec<u32>,
     pub(super) widths: rows::Rows,
+    /// The bound recurrence commits the state after the last real row (`Sequence::commits`).
+    pub(super) commits: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Buffers {
@@ -143,7 +145,7 @@ impl<'a> Pair<'a> {
                     prefill_commit,
                 };
                 let seq = b.lower(storage.span())?;
-                let curr = (seq.stock, seq.published.clone());
+                let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
                 }
@@ -220,10 +222,10 @@ impl<'a> Pair<'a> {
                     s.verify_program(dag)?;
                 }
             }
-            let (_, published) = counts.ok_or("no resident programs")?;
-            Ok((published, bind()?))
+            let (_, published, commits) = counts.ok_or("no resident programs")?;
+            Ok((published, commits, bind()?))
         })();
-        let (published, bindings) = match prepared {
+        let (published, commits, bindings) = match prepared {
             Ok(value) => value,
             Err(e) => {
                 let cleanup = super::cleanup::release_all(
@@ -241,6 +243,7 @@ impl<'a> Pair<'a> {
             storage,
             published,
             widths: width,
+            commits,
         })
     }
     /// Returns every program of the pair to the session (its route storage stays allocated).
@@ -270,7 +273,6 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
-    prefill_commit: bool,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -379,7 +381,7 @@ impl Session<'_, '_> {
         {
             return Err("invalid state cursor or token".into());
         }
-        let commit_capable = self.prefill_commit && replay::prefill_commit_width(t as u64);
+        let commit_capable = pair.commits;
         let effective_commit = match commit_rows {
             Some(n) => {
                 if n == 0 || n > t {
@@ -446,7 +448,7 @@ impl Session<'_, '_> {
         }
         let trimmed = group::t64_route_trim(
             t as u64,
-            self.prefill_commit,
+            pair.commits,
             pair.plan.batched,
             pair.plan.prompt_only,
         );
@@ -651,8 +653,6 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
-            // Set once the prompt widths are in.
-            prefill_commit: false,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -885,7 +885,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// grow with it keeps the widest tiles that fit instead of failing. The GDN prefill commit
     /// runs only with the 64-row width loaded. Returns the widths it loaded.
     // TODO(rusty-bends-overhaul): a prompt width is loaded only if its whole pair prepared; a
-    // failed pair leaves no program behind, and prefill_commit implies the 64-row pair loaded.
+    // failed pair leaves no program behind, and a pair commits only if its own kernels do.
     pub(in crate::engine::qwen4::direct) fn add_prompt_widths(&mut self, setup: &'b Setup) -> Result<Vec<u64>> {
         let vision = self.vision.is_some();
         let s = &mut self.session;
@@ -936,13 +936,12 @@ impl<'a, 'b> Resident<'a, 'b> {
                 commit = false;
             }
         }
-        s.prefill_commit = commit && loaded.contains(&64);
         self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(
             "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
             s.s.free_command_pages()
         );
-        if s.prefill_commit {
+        if s.pairs.iter().any(|p| p.commits) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
                 replay::GDN_F32RC_FILE
