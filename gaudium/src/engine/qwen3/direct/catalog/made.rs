@@ -11,10 +11,19 @@ use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
 
 const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
 const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
+// the same fold two rows at a time (-DROW_PAIR)
+const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
 const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
 const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
 // the taps kernel built for residual streams of 4,096 channels
 const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
+
+/// Whether the kernels that fix a size at their build (attention heads of 128 channels, eight of
+/// keys and values with four of queries each, and the drafter's taps) are built for `m`.
+// TODO(rusty-bends-overhaul): a model that passes has a contract for every node of its graphs.
+pub(in super::super) fn built(m: &crate::model_spec::ModelSpec) -> bool {
+    (m.hidden, m.head_dim, m.n_kv_heads, m.n_heads) == (4096, 128, 8, 32) && m.n_full_attention_layers() == m.n_layers as usize
+}
 
 /// How a kernel runs on one node's shapes.
 pub(in super::super) struct Shape {
@@ -93,17 +102,24 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             let (file, text) = if params.len() == 1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
             shape(file, text, ops![B, B, B, OB, OB], &[*t], line(*t))
         }
-        ("gaudium_attn_softmax_chunk", [t, 1, 0, 0, 1, 0], [&[keys, rows, heads], &[1], out, stats])
-            if whole(keys) && rows.is_multiple_of(*t) && **out == [keys, rows, heads] && **stats == [64, 2, rows, heads] =>
+        // `n` pages of `keys` rows (one, or the four of a group of paged attention), or the one page
+        // `origin` rows after the cursor's
+        ("gaudium_attn_softmax_chunk", [t, n, 0, 0, 1, origin], [&[keys, rows, slots], &[1], out, stats])
+            if whole(keys) && rows.is_multiple_of(*t) && slots.is_multiple_of(*n) && (*n == 1 || *origin == 0)
+                && origin.is_multiple_of(4096) && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
         {
-            shape("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, ops![F, I, OB, OF], &[*t, 1, keys, 0, 0, 0], grid(rows, heads))
+            shape("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, ops![F, I, OB, OF], &[*t, *n, keys, 0, 0, *origin], grid(rows, slots))
         }
-        ("gaudium_attn128_combine", [1, 1], [&[128, rows, heads], stats, out]) if **stats == [64, 2, rows, heads] && **out == [128, rows, heads] => {
-            shape("attn128_combinex_gaudi2.o", ATTN128_COMBINEX_PIN, ops![F, F, OF], &[1], grid(rows, heads))
+        // the fold of `n` pages, one row at a time or (a second parameter of 2) two
+        ("gaudium_attn128_combine", [n, build @ (1 | 2)], [&[128, rows, slots], stats, &[128, r, heads]])
+            if r == rows && heads.checked_mul(*n) == Some(slots) && **stats == [64, 2, rows, slots] =>
+        {
+            let (file, text) = if *build == 1 { ("attn128_combinex_gaudi2.o", ATTN128_COMBINEX_PIN) } else { ("attn128_combine_pair_gaudi2.o", ATTN128_COMBINE_PAIR_PIN) };
+            shape(file, text, ops![F, F, OF], &[*n], grid(rows, heads))
         }
         // heads of 128 channels, eight of keys and values with four of queries each (the build)
-        ("gaudium_attn128_prep", [0], [&[4096, t], &[1024, k], &[1024, v], &[128], &[128], &[128, c], &[128, s], &[1], &[128, rows, 8], &[128, 4096, 8], &[128, 4096, 8]])
-            if [k, v] == [t; 2] && c == s && c >= 4096 && rows == 4 * t =>
+        ("gaudium_attn128_prep", [0], [&[4096, t], &[1024, k], &[1024, v], &[128], &[128], &[128, c], &[128, s], &[1], &[128, rows, 8], &[128, 4096, slots], &[128, 4096, n]])
+            if [k, v] == [t; 2] && c == s && c >= 4096 && rows == 4 * t && n == slots && slots > 0 && slots.is_multiple_of(8) =>
         {
             shape("attn128_prep_g8q4_gaudi2.o", ATTN128_PREP_PIN, ops![B, B, B, F, F, F, F, I, OB, OB, OB], &[t, 0, 1, 4096], line(40))
         }

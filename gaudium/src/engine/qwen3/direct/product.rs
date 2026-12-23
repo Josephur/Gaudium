@@ -146,15 +146,14 @@ impl Dense {
         attention: Attention,
         input: Input,
     ) -> Result<Vec<Operation>> {
+        // TODO(rusty-bends-overhaul): a product off the SRAM bank walks panels, whose weight is read
+        // as the checkpoint has it.
         let local = input == Input::Sram;
         if local
             && !(matches!(self.m,256|512)
                 && self.batches == 1
-                && matches!(
-                    (self.k, self.n),
-                    (17408 | 6144, 5120)
-                        | (5120, 17408 | 16384 | 12288 | 10240 | 6144 | 1024 | 128)
-                ))
+                && self.k.max(self.n) <= 17408
+                && (keeps_rows(self.k, self.n) || (self.k, self.n) == (5120, 128)))
         {
             return Err(format!("unqualified SRAM projection {self:?}").into());
         }

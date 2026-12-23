@@ -452,7 +452,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
                         Gemma 4 Direct (whole 4,096-row chunks) and
-                        Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
                         chunks, copied by eDMA programs prepared at load), and Qwen4
                         Direct one row at a time (4,096 positions, a whole prompt in a
                         219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
@@ -486,7 +486,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-save <last|N>
                         Also save prompts there: at the last position before the end
                         the engine can resume from, or at the last one up to row N.
-                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.
+                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16
+                        (Qwen3-8B: 144).
                         Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the
                         prompt is read and not saved. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
@@ -1354,7 +1355,7 @@ Generate options:
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
-                        Qwen3-8B so far runs in BF16 on one lane at 4096 positions.
+                        Qwen3-8B so far runs in BF16 on one lane.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to

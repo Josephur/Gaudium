@@ -682,7 +682,7 @@ impl Layout {
                 &mut a.fields,
                 &mut a.bytes,
                 "#attention",
-                super::step::pages::bytes(a.prompt_rows, kv_rows),
+                super::step::pages::bytes(a.prompt_rows, kv_rows, geom.heads()),
             )?;
         }
         if cache {
@@ -761,6 +761,8 @@ pub(super) struct Local {
     /// The bank holds every input of a tile, not only those of the attention or recurrence
     /// output and of the MLP.
     all: bool,
+    /// Channels of the attention output, of the model and of the MLP's middle.
+    widths: [u64; 3],
 }
 impl Local {
     /// Bytes of the bank of a load with FP8 or BF16 weights. The bank of BF16 weights holds a
@@ -773,11 +775,11 @@ impl Local {
             (false, true) => 11 << 20,
         }
     }
-    pub(super) fn new(area: Span, fp8: bool, half: bool) -> Result<Self> {
+    pub(super) fn new(area: Span, fp8: bool, half: bool, geom: &Geometry) -> Result<Self> {
         if area.bytes() != Self::bytes(fp8, half) || !area.address().is_multiple_of(128) {
             return Err("invalid prompt SRAM extent".into());
         }
-        Ok(Self { area, fp8, rows: 256, all: fp8 || !half })
+        Ok(Self { area, fp8, rows: 256, all: fp8 || !half, widths: [geom.core(), geom.hidden, geom.inter] })
     }
     // TODO(rusty-bends-overhaul): one writer and a complete last
     // read before the same physical slice is assigned to the next layer.
@@ -808,12 +810,13 @@ impl Local {
             return Ok(None);
         };
         let suffix = name.split_once('_').ok_or("missing activation suffix")?.1;
+        let [core, hidden, inter] = self.widths;
         let (base, width) = match (self.fp8, suffix) {
-            (false, "core") | (true, "core_xq") => (0, 6144),
-            (false, "h2") => (6144, 5120),
+            (false, "core") | (true, "core_xq") => (0, core),
+            (false, "h2") => (core, hidden),
             (false, "h" | "m") if !self.all => return Ok(None),
-            (false, "h") => (28672 + (index as u64 % 2) * 5120, 5120),
-            (false, "m") | (true, "m_xq") => (6144 + 5120, 17408),
+            (false, "h") => (core + hidden + inter + (index as u64 % 2) * hidden, hidden),
+            (false, "m") | (true, "m_xq") => (core + hidden, inter),
             _ => return Ok(None),
         };
         let pitch = self.rows * if self.fp8 {1} else {2};
@@ -1025,13 +1028,15 @@ mod local_tests {
 
     #[test]
     fn local_inputs_are_disjoint_until_their_last_reader() -> Result<()> {
+        let (model, draft) = super::super::tests::model(false);
+        let geom = Geometry::of(&super::super::graphs(&model, &draft)[0].1)?;
         for (fp8, half) in [(false, false), (false, true), (true, true)] {
             let mut a = Arena::sram(48 << 20)?;
             let bytes = Local::bytes(fp8, half);
             let span = a.persistent(bytes + 128, CACHE_LINE)?;
-            let bank = Local::new(span.subspan(0, bytes)?, fp8, half)?;
-            assert!(Local::new(span, fp8, half).is_err());
-            assert!(Local::new(span.subspan(1, bytes)?, fp8, half).is_err());
+            let bank = Local::new(span.subspan(0, bytes)?, fp8, half, &geom)?;
+            assert!(Local::new(span, fp8, half, &geom).is_err());
+            assert!(Local::new(span.subspan(1, bytes)?, fp8, half, &geom).is_err());
             assert!(!bank.area_contains(span.subspan(bytes - 128, 256)?));
             for name in ["L64_h", "L0_w", "L0_kcache", "D1_h", "L0_core_cat"] {
                 assert!(bank.input(name)?.is_none());

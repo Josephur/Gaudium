@@ -286,11 +286,11 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 }
 
 /// Refuses a target Direct Qwen3 has no programs or no memory figures for. The sizes measured on
-/// the card take every format, context and lane count of this engine. A model of other sizes runs
-/// in BF16 on one lane at one page of positions: its programs are counted from the checkpoint, and
-/// the plan refuses a shape no kernel takes, before the card is opened.
-// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 weights and K/V, one
-// lane and one page of positions only.
+/// the card take every format, context and lane count of this engine. A model of the other sizes
+/// kernels are built for runs in BF16 on one lane, at any context: its programs are counted from
+/// the checkpoint.
+// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 weights and K/V and one
+// lane only, and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let fp8 = cfg
         .precision
@@ -303,11 +303,16 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         return Err(format!("Direct {what} needs the drafter in the precision of the target"));
     }
     if !super::commands::measured(&model) {
+        if !super::catalog::made::built(&model) {
+            return Err(format!(
+                "Direct {what} has no kernels for a model of {} channels with {} query and {} key heads of {}",
+                model.hidden, model.n_heads, model.n_kv_heads, model.head_dim
+            ));
+        }
         let missing = [
             (fp8, "FP8 weights"),
             (kv8(cfg.kv_dtype), "FP8 K/V"),
             (cfg.lanes != 1, "several lanes"),
-            (cfg.max_ctx != KV_CHUNK, "a context other than 4096"),
             (cfg.vision_max_patches > 0, "images"),
         ];
         let missing: Vec<_> = missing.iter().filter(|(on, _)| *on).map(|(_, what)| *what).collect();

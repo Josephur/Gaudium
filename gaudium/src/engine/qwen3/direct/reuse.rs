@@ -133,11 +133,14 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
     Ok(out)
 }
 
-/// Bytes of one kept position: the odd bank's frame and the copied K/V.
+/// Bytes of one kept position: the odd bank's frame and the copied K/V. A model that keeps all it
+/// has in pinned caches (attention layers alone, no drafter) copies its hidden row, which the next
+/// tile writes again: the shared table, parking and store hold some state for every position.
 pub(super) fn state_bytes(l: &Layout) -> Result<u64> {
     copied_kv(l)?
         .iter()
         .try_fold(frame_bytes(l), |n, &(_, _, b)| n.checked_add(b))
+        .map(|n| if n == 0 { l.hidden_row() } else { n })
         .ok_or_else(|| "bad Direct prefix extent".into())
 }
 
@@ -181,6 +184,9 @@ pub(super) fn live(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
     let mut spans = frame(l, slab, odd)?;
     for (_, offset, bytes) in copied_kv(l)? {
         spans.push(slab.subspan(offset, bytes)?);
+    }
+    if spans.is_empty() {
+        spans.push(h_final(l, slab)?);
     }
     let sum: u64 = spans.iter().map(|s| s.bytes()).sum();
     if sum != state_bytes(l)? || spans.iter().enumerate().any(|(i, a)| spans[..i].iter().any(|b| a.overlaps(*b))) {

@@ -8,7 +8,7 @@ use super::*;
 use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
 use crate::engine::qwen3::direct::{
     commands::Forms,
-    geometry::Geometry,
+    geometry::{Geometry, Heads},
     layout::{Layout, Views},
     KV_CHUNK,
 };
@@ -19,19 +19,25 @@ use std::sync::OnceLock;
 
 mod half;
 const N: u64 = 4;
+/// The fewest rows of a score product read in blocks of rows (`Fp32Gemm::with_row_block`).
+const ROW_BLOCK: u32 = 96;
+/// K/V heads of the halved pipeline (`half`) and of the paired 512-row tiles, both of 256 channels
+/// with six query heads each. The plain pipeline takes any [`Heads`].
 const HEADS: u64 = 4;
+const WIDE: Heads = Heads { kv: HEADS, queries: 6, width: 256 };
 /// Rows of one group of paged attention: `N` pages of 4,096 keys.
 pub(in super::super) const GROUP_ROWS: u64 = KV_CHUNK * N;
 const ROWS: u64 = GROUP_ROWS;
-const BANK: u64 = ROWS * 2048;
+/// Bytes of one group of a BF16 K or V cache.
+const fn bank16(h: Heads) -> u64 {
+    ROWS * h.kv * h.width * 2
+}
 /// Bytes of one group of a layer's K or V cache.
 fn bank(l: &Layout) -> u64 {
     ROWS * l.kv_row()
 }
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
-/// Six query heads of each of the four K/V heads.
-const QUERY_HEADS: u32 = 24;
 /// The page grid of K/V caches of `kv_rows` rows, whole groups of the served context.
 const fn grid(kv_rows: u64) -> PageGrid {
     PageGrid {
@@ -48,17 +54,27 @@ fn groups_of(l: &Layout) -> u64 {
 // Per active group retain only partial values and statistics.
 // TODO(rusty-bends-overhaul): the workspace of `groups` groups holds every group's cursor line and
 // fold slot once, and the 262,144-position layout keeps its 16-group extent.
-const fn required(t: u64, groups: u64) -> u64 {
-    let out = 256 * 6 * t * HEADS * 4;
-    let score = KV_CHUNK * 6 * t * HEADS * N * 4;
+const fn required(t: u64, groups: u64, h: Heads) -> u64 {
+    let [query, out, score, stats] = extents(t, h);
     (groups + 1) * LINE
-        + BANK * 2
+        + bank16(h) * 2
+        + query
         + out
-        + out / 2
         + score
         + score / 2
-        + (groups + 1) * N * (out + out / 2)
+        + (groups + 1) * N * (out + stats)
 }
+/// Bytes of the queries (BF16), the answer, one group's FP32 scores and one page's statistics (a
+/// maximum and a sum of 64 lanes each) of a tile of `t` rows.
+const fn extents(t: u64, h: Heads) -> [u64; 4] {
+    let rows = h.kv * h.queries * t;
+    [rows * h.width * 2, rows * h.width * 4, rows * KV_CHUNK * N * 4, rows * 2 * 64 * 4]
+}
+const _: () = {
+    // (as the sizes of the 256-channel heads were first written)
+    let [query, out, score, stats] = extents(512, WIDE);
+    assert!(query == out / 2 && stats == out / 2 && out == 256 * 6 * 512 * 4 * 4 && score == 4096 * 6 * 512 * 4 * 4 * 4);
+};
 /// One FP8 probability unit of the 512-row prompt tile: six query heads of
 /// 512 rows by one 4096-key page.
 const PROB_SLOT: u64 = 6 * 512 * KV_CHUNK;
@@ -227,7 +243,7 @@ pub(in super::super) fn query(l: &Layout, slab: Span) -> Result<Span> {
         .fields
         .get("#attention")
         .ok_or("no long attention scratch")?;
-    Ok(Scratch::new(slab.subspan(field.offset, field.bytes)?, 512, None, groups_of(l))?.query)
+    Ok(Scratch::new(slab.subspan(field.offset, field.bytes)?, 512, None, groups_of(l), l.geom.heads())?.query)
 }
 /// The calls one paired 512-row tile adds around an attention layer's
 /// pages, each with its list estimate in tenths of a microsecond.
@@ -257,7 +273,7 @@ pub(in super::super) fn glue(
     sram: Option<Span>,
     values8: Option<Span>,
 ) -> Result<BTreeMap<usize, Glue>> {
-    if v.t != 512 || !v.pair || values8.is_some_and(|x| x.bytes() != values8_bytes(l)) {
+    if v.t != 512 || !v.pair || l.geom.heads() != WIDE || values8.is_some_and(|x| x.bytes() != values8_bytes(l)) {
         return Err("attention glue needs a paired 512-row tile".into());
     }
     let field = l
@@ -268,7 +284,7 @@ pub(in super::super) fn glue(
     let kv8 = l.kv8();
     let compact = compact(sram, values8.is_some(), kv8, groups);
     let bank = bank(l);
-    let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram, groups)?;
+    let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram, groups, WIDE)?;
     // The later tile folds from its own cursor into its own output, and
     // both tiles share every key and value page.
     let first = Views { odd: false, local: None, ..v };
@@ -361,8 +377,8 @@ pub(in super::super) fn glue(
 /// `kv_rows` rows.
 // TODO(rusty-bends-overhaul): only a layout with a 512-row prompt tile
 // reserves its workspace. Every narrower layout keeps the 256-row extent.
-pub(in super::super) const fn bytes(rows: u32, kv_rows: u64) -> u64 {
-    required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS)
+pub(in super::super) const fn bytes(rows: u32, kv_rows: u64, h: Heads) -> u64 {
+    required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS, h)
 }
 
 // FP8 prompt widths whose last group runs only the pages it reaches. A page
@@ -381,19 +397,21 @@ pub(super) fn layer(name: &str) -> Option<usize> {
 // TODO(rusty-bends-overhaul): substitute only the four attention nodes.
 // The preceding group owns KV writes and the following one consumes AO.
 pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()> {
+    // a score and a value product of every K/V head, and the softmax and fold after each kind
+    let heads = geom.kv_heads as usize;
     let mut expected = geom.attention.iter().copied();
     for part in parts {
         if let Some(l) = layer(&part.name) {
             if Some(l) != expected.next()
-                || part.calls.len() != 10
-                || !matches!(part.calls[4], Call::Kernel(..))
-                || !matches!(part.calls[9], Call::Kernel(..))
+                || part.calls.len() != 2 * heads + 2
+                || !matches!(part.calls[heads], Call::Kernel(..))
+                || !matches!(part.calls[2 * heads + 1], Call::Kernel(..))
                 || part
                     .calls
                     .iter()
                     .filter(|c| matches!(c, Call::Project(Operation::Fp32(_))))
                     .count()
-                    != 8
+                    != 2 * heads
                 || !part.edges.is_empty()
             {
                 return Err(format!("invalid target attention section {}", part.name).into());
@@ -407,6 +425,7 @@ pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()>
 }
 
 struct Scratch {
+    heads: Heads,
     // Groups of the K/V caches this workspace serves.
     groups: u64,
     cursors: Span,
@@ -441,13 +460,13 @@ struct Scratch {
 impl Scratch {
     // TODO(rusty-bends-overhaul): all concurrently used spans are disjoint.
     // Different widths share one slab only across synchronous drains.
-    fn new(area: Span, t: u32, sram: Option<Span>, groups: u64) -> Result<Self> {
+    fn new(area: Span, t: u32, sram: Option<Span>, groups: u64, h: Heads) -> Result<Self> {
         let kv_rows = groups * ROWS;
         if !WIDTHS.contains(&t)
             || groups == 0
             || sram.is_some_and(|x| x.bytes() != PROB_SRAM || !x.address().is_multiple_of(LINE))
-            || ![bytes(256, kv_rows), bytes(512, kv_rows)].contains(&area.bytes())
-            || required(t.into(), groups) > area.bytes()
+            || ![bytes(256, kv_rows, h), bytes(512, kv_rows, h)].contains(&area.bytes())
+            || required(t.into(), groups, h) > area.bytes()
             || !area.address().is_multiple_of(LINE)
         {
             return Err("bad Direct paged workspace".into());
@@ -458,22 +477,22 @@ impl Scratch {
             end += n;
             Ok(x)
         };
-        let out = 256 * 6 * u64::from(t) * HEADS * 4;
-        let score = KV_CHUNK * 6 * u64::from(t) * HEADS * N * 4;
+        let [query, out, score, stats] = extents(t.into(), h);
         let view = Self {
+            heads: h,
             groups,
             cursors: take(groups * LINE)?,
             cursor: take(LINE)?,
-            k: take(BANK)?,
-            v: take(BANK)?,
-            query: take(out / 2)?,
+            k: take(bank16(h))?,
+            v: take(bank16(h))?,
+            query: take(query)?,
             answer: take(out)?,
             scores: take(score)?,
             prob: take(score / 2)?,
             partial: take(N * out)?,
-            stats: take(N * out / 2)?,
+            stats: take(N * stats)?,
             values: take(groups * N * out)?,
-            sums: take(groups * N * out / 2)?,
+            sums: take(groups * N * stats)?,
             sram: sram.filter(|_| shrinks(t)),
             values8: None,
             keys8: None,
@@ -482,7 +501,7 @@ impl Scratch {
             split: false,
             compact: false,
         };
-        if end != required(t.into(), groups) {
+        if end != required(t.into(), groups, h) {
             return Err("bad attention high water".into());
         }
         Ok(view)
@@ -521,15 +540,45 @@ impl Scratch {
         Ok(Call::Kernel(slot, p.args(views)?))
     }
 
+    /// The attention kernel `id` over operands of these shapes: the listed contract of exactly
+    /// these shapes, or the one made for them.
+    fn shaped(lib: &mut Library, dir: &Path, id: &str, params: &[u32], args: &[(Operand, &[u32], Span)]) -> Result<Call> {
+        use super::super::catalog::{entries, made::made};
+        let dims = || args.iter().map(|a| a.1);
+        let listed = entries().find(|e| e.guid == id && e.params == params && e.program.sig.dims.iter().copied().eq(dims()));
+        let p = match listed {
+            Some(e) => e.program,
+            None => made(id, params, &args.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>())?
+                .ok_or_else(|| format!("unqualified paged {id} {params:?} {:?}", dims().collect::<Vec<_>>()))?,
+        };
+        let slot = lib.texts.load(p, dir)?;
+        Ok(Call::Kernel(slot, p.args(&args.iter().map(|a| a.2).collect::<Vec<_>>())?))
+    }
+
+    /// The softmax of `n` pages from row `origin` after the group's cursor, for a tile of `t` rows.
+    fn softmax(&self, t: u32, n: u64, origin: u64, views: [Span; 3], lib: &mut Library, dir: &Path) -> Result<Call> {
+        let rows = self.heads.queries as u32 * t;
+        let slots = u32::try_from(self.heads.kv * n)?;
+        let scores = [KV_CHUNK as u32, rows, slots];
+        let [score, prob, stats] = views;
+        Self::shaped(lib, dir, "gaudium_attn_softmax_chunk", &[t, n as u32, 0, 0, 1, origin.try_into()?], &[
+            (Operand::Input(Element::F32), &scores, score),
+            (Operand::Input(Element::I32), &[1], self.cursor.subspan(0, 4)?),
+            (Operand::Output(Element::Bf16), &scores, prob),
+            (Operand::Output(Element::F32), &[64, 2, rows, slots], stats),
+        ])
+    }
+
     fn group(&self, t: u32, lib: &mut Library, dir: &Path) -> Result<Job> {
         if self.keys8.is_some() {
             return self.tight(t, lib, dir);
         }
-        let rows = 6 * t;
+        let Heads { kv: heads, queries, width } = self.heads;
+        let rows = queries as u32 * t;
         let score = Dense {
             kind: Format::Scores,
             m: rows,
-            k: 256,
+            k: width as u32,
             n: 4096,
             batches: 1,
         };
@@ -537,7 +586,7 @@ impl Scratch {
             kind: Format::Values,
             m: rows,
             k: 4096,
-            n: 256,
+            n: width as u32,
             batches: 1,
         };
         let mut calls = vec![];
@@ -555,7 +604,7 @@ impl Scratch {
                 } else {
                     x.with_split_loop(false).ok_or("value rows")?
                 }
-            } else if t < 16 || (t == 16 && dense.kind != Format::Scores) {
+            } else if (dense.kind == Format::Scores && rows < ROW_BLOCK) || (dense.kind != Format::Scores && t < 64) {
                 x
             } else if dense.kind == Format::Scores {
                 x.with_row_block(512).ok_or("score rows")?
@@ -565,57 +614,35 @@ impl Scratch {
             Ok(Call::Project(Operation::Fp32(y)))
         };
         // The same query head attends to each chronological KV page.
-        for i in 0..N * HEADS {
-            let q = part(self.query, HEADS, i % HEADS)?;
+        for i in 0..N * heads {
+            let q = part(self.query, heads, i % heads)?;
             calls.push(project(
                 score,
                 [
                     q,
-                    part(self.k, N * HEADS, i)?,
-                    part(self.scores, N * HEADS, i)?,
+                    part(self.k, N * heads, i)?,
+                    part(self.scores, N * heads, i)?,
                 ],
             )?);
-            // TODO(rusty-bends-overhaul): each page reads four completed
+            // TODO(rusty-bends-overhaul): each page reads its completed
             // heads and writes only their disjoint probabilities and stats.
             // The next QK can issue on the MME while the TPCs process these.
-            if t >= 64 && (i + 1).is_multiple_of(HEADS) {
-                let page = i / HEADS;
-                let origin = u32::try_from(page * KV_CHUNK)?;
-                calls.push(Self::kernel(
-                    lib,
-                    dir,
-                    "gaudium_attn_softmax_chunk",
-                    &[t, 1, 0, 0, 1, origin],
-                    &[
-                        part(self.scores, N, page)?,
-                        self.cursor.subspan(0, 4)?,
-                        part(self.prob, N, page)?,
-                        part(self.stats, N, page)?,
-                    ],
-                )?);
+            if t >= 64 && (i + 1).is_multiple_of(heads) {
+                let page = i / heads;
+                let views = [part(self.scores, N, page)?, part(self.prob, N, page)?, part(self.stats, N, page)?];
+                calls.push(self.softmax(t, 1, page * KV_CHUNK, views, lib, dir)?);
             }
         }
         if t < 64 {
-            calls.push(Self::kernel(
-                lib,
-                dir,
-                "gaudium_attn_softmax_chunk",
-                &[t, 4, 0, 0, 1, 0],
-                &[
-                    self.scores,
-                    self.cursor.subspan(0, 4)?,
-                    self.prob,
-                    self.stats,
-                ],
-            )?);
+            calls.push(self.softmax(t, N, 0, [self.scores, self.prob, self.stats], lib, dir)?);
         }
-        for i in 0..N * HEADS {
+        for i in 0..N * heads {
             calls.push(project(
                 apply,
                 [
-                    part(self.prob, N * HEADS, i)?,
-                    part(self.v, N * HEADS, i)?,
-                    part(self.partial, N * HEADS, i)?,
+                    part(self.prob, N * heads, i)?,
+                    part(self.v, N * heads, i)?,
+                    part(self.partial, N * heads, i)?,
                 ],
             )?);
         }
@@ -641,7 +668,16 @@ impl Scratch {
             self.answer,
         ];
         let n = u32::try_from(chunks)?;
-        let fold = if chunks > super::super::catalog::LISTED_FOLD {
+        let Heads { kv, queries, width } = self.heads;
+        let fold = if width == 128 {
+            let (rows, kv) = (queries as u32 * t, kv as u32);
+            let slots = kv * n;
+            Self::shaped(lib, dir, "gaudium_attn128_combine", &[n, build], &[
+                (Operand::Input(Element::F32), &[128, rows, slots], views[0]),
+                (Operand::Input(Element::F32), &[64, 2, rows, slots], views[1]),
+                (Operand::Output(Element::F32), &[128, rows, kv], views[2]),
+            ])?
+        } else if chunks > super::super::catalog::LISTED_FOLD {
             // past the listed folds: the made fold of these pages (the plain builds only)
             let p = super::super::catalog::fold(t, n, build)?.program;
             Call::Kernel(lib.texts.load(p, dir)?, p.args(&views)?)
@@ -745,9 +781,9 @@ impl Job {
         Ok(Self::Copy(list))
     }
 
-    /// The first `width` bytes of every query head's rows, `pitches` bytes apart.
-    fn heads(src: Span, dst: Span, width: u32, pitches: [u32; 2], kind: Element) -> Result<Self> {
-        Ok(Self::Copy(vec![EdmaTransfer::pitched(src, dst, QUERY_HEADS, width, pitches, kind)?]))
+    /// The first `width` bytes of every one of `heads` query heads' rows, `pitches` bytes apart.
+    fn heads(src: Span, dst: Span, heads: u32, width: u32, pitches: [u32; 2], kind: Element) -> Result<Self> {
+        Ok(Self::Copy(vec![EdmaTransfer::pitched(src, dst, heads, width, pitches, kind)?]))
     }
 
     fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
@@ -787,6 +823,17 @@ pub(in super::super) struct Bank<T> {
 pub(in super::super) struct Plan(Bank<Job>);
 
 impl Plan {
+    /// The command pages of its programs: one of each copy, and of a program its share of the pages
+    /// its calls would take one by one. The windowed programs of the 27B, 67 to 76 such pages
+    /// each, took 3, and twice the calls cannot take more than twice the pages.
+    // TODO(rusty-bends-overhaul): never below what the card takes for the same programs.
+    pub(super) fn pages(&self) -> usize {
+        const SHARE: usize = 25;
+        self.0.jobs.values().map(|j| match j {
+            Job::Copy(list) => list.len(),
+            Job::Compute(s) => s.pages().div_ceil(SHARE),
+        }).sum()
+    }
     /// Every program, for `step::identity`.
     #[cfg(test)]
     pub(super) fn print(&self, lib: &Library, out: &mut impl std::fmt::Write) -> Result<()> {
@@ -838,11 +885,13 @@ impl Plan {
         let area = slab.subspan(field.offset, field.bytes)?;
         if !l.long()
             || field.offset < l.state_end
-            || field.bytes != bytes(l.prompt_rows, l.kv_rows())
+            || field.bytes != bytes(l.prompt_rows, l.kv_rows(), l.geom.heads())
+            || (l.half_attention() || l.paired()) && l.geom.heads() != WIDE
         {
             return Err("invalid long context slab".into());
         }
         let groups = groups_of(l);
+        let heads = l.geom.heads();
         let (kv8, bank) = (l.kv8(), bank(l));
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
@@ -851,10 +900,10 @@ impl Plan {
             }
             let host = forms.host(t);
             if host != t {
-                Self::hosted(l, slab, &Scratch::new(area, host, sram, groups)?, t, host, fp8, lib, dir, &mut jobs)?;
+                Self::hosted(l, slab, &Scratch::new(area, host, sram, groups, heads)?, t, host, fp8, lib, dir, &mut jobs)?;
                 continue;
             }
-            let mut x = Scratch::new(area, t, sram, groups)?;
+            let mut x = Scratch::new(area, t, sram, groups, heads)?;
             // The queries of FP8 K/V come from their prep already scaled.
             let half = l.half_attention() && t >= 64;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
@@ -1071,10 +1120,12 @@ impl Plan {
                 Ok(a)
             };
             // The decode widths' queries are FP8 with FP8 K/V, in the first half of their place.
-            let (row, kind) = if kv8 && t < 64 { (256, Element::Fp8_143) } else { (512, Element::Bf16) };
-            let n = x.query.bytes() / 512 * u64::from(row);
-            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", n / own)?, filled.subspan(0, n)?, t * row, [t * row, host * row], kind)?);
-            jobs.insert(Key::Answer(layer, t), Job::heads(x.answer, span("ao", x.answer.bytes() / own)?, t * 1024, [host * 1024, t * 1024], Element::F32)?);
+            let Heads { kv, queries, width } = x.heads;
+            let (all, wide) = ((kv * queries) as u32, width as u32);
+            let (row, kind) = if kv8 && t < 64 { (wide, Element::Fp8_143) } else { (2 * wide, Element::Bf16) };
+            let n = x.query.bytes() / (2 * width) * u64::from(row);
+            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", n / own)?, filled.subspan(0, n)?, all, t * row, [t * row, host * row], kind)?);
+            jobs.insert(Key::Answer(layer, t), Job::heads(x.answer, span("ao", x.answer.bytes() / own)?, all, t * 4 * wide, [host * 4 * wide, t * 4 * wide], Element::F32)?);
         }
         Ok(())
     }
@@ -1301,8 +1352,8 @@ mod tests {
                     assert_eq!(count(end - t + 1, t)?, group + 1);
                 }
             }
-            assert!(required(t.into(), GROUPS) <= bytes(512, LONG));
-            assert_eq!(required(t.into(), GROUPS) <= bytes(256, LONG), t <= 256);
+            assert!(required(t.into(), GROUPS, WIDE) <= bytes(512, LONG, WIDE));
+            assert_eq!(required(t.into(), GROUPS, WIDE) <= bytes(256, LONG, WIDE), t <= 256);
         }
         assert!(count(0, 2).is_err());
         assert!(count(u32::MAX, 1).is_err());
@@ -1310,8 +1361,8 @@ mod tests {
         let small = grid(2 * ROWS);
         assert_eq!(super::count(small, (2 * ROWS - 1) as u32, 1)?, 2);
         assert!(super::count(small, (2 * ROWS) as u32, 1).is_err());
-        assert!(bytes(512, 2 * ROWS) < bytes(512, LONG));
-        assert_eq!(bytes(512, LONG) - bytes(512, 2 * ROWS), required(512, 16) - required(512, 2));
+        assert!(bytes(512, 2 * ROWS, WIDE) < bytes(512, LONG, WIDE));
+        assert_eq!(bytes(512, LONG, WIDE) - bytes(512, 2 * ROWS, WIDE), required(512, 16, WIDE) - required(512, 2, WIDE));
         Ok(())
     }
 
@@ -1322,16 +1373,16 @@ mod tests {
         use g2cf_exec::arena::Arena;
         for groups in [1, 2, 8, 16] {
             let rows = groups * ROWS;
-            let area = Arena::hbm(0x1001_6000_8000_0000, bytes(512, rows))?.backing();
+            let area = Arena::hbm(0x1001_6000_8000_0000, bytes(512, rows, WIDE))?.backing();
             for t in WIDTHS {
-                let x = Scratch::new(area, t, None, groups)?;
+                let x = Scratch::new(area, t, None, groups, WIDE)?;
                 assert_eq!(x.cursors.bytes(), groups * LINE);
                 assert_eq!(x.cursor.address(), x.cursors.address() + groups * LINE, "the line after the cursors");
                 assert_eq!(x.values.bytes(), groups * x.partial.bytes(), "one fold slot per group");
                 assert_eq!(x.sums.bytes(), groups * x.stats.bytes());
-                assert!(Scratch::new(area, t, None, groups + 1).is_err());
+                assert!(Scratch::new(area, t, None, groups + 1, WIDE).is_err());
             }
-            assert!(Scratch::new(area, 1, None, 0).is_err());
+            assert!(Scratch::new(area, 1, None, 0, WIDE).is_err());
         }
         Ok(())
     }

@@ -30,8 +30,8 @@ saves every text prompt it reads that allows prompt reuse, so use it for tests, 
 
 One lane and text prompts of:
 
-- **Direct Qwen3.8** with a context above 4,096 positions and BF16 or FP8 K/V. Positions are 1,024
-  rows apart with 512-row prompt tiles and 512 rows apart without them.
+- **Direct Qwen3.8 and Qwen3-8B** with a context above 4,096 positions and BF16 or (Qwen3.8)
+  FP8 K/V. Positions are 1,024 rows apart with 512-row prompt tiles and 512 rows apart without them.
 - **Direct Muse Glimmer** with BF16 or FP8 weights, with or without a drafter, at any context.
   Positions are 1,024 rows apart.
 - **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are 64 rows
@@ -80,7 +80,8 @@ in the engine's key when the order or the meaning of the state changes.
 ## Files
 
 - Qwen3.8: a row takes 32 KiB with FP8 K/V and 64 KiB with BF16, in whole chunks of 16,384 rows,
-  and the state behind the rows about 0.35 GiB.
+  and the state behind the rows about 0.35 GiB. Qwen3-8B, all of whose layers keep K/V, takes
+  144 KiB a row.
 - Muse Glimmer: a row takes 13 KiB, in whole chunks of 16,384 rows, and the state behind the rows
   about 0.1 GiB, a little more with a drafter.
 - Qwen4: a row takes 23 KiB, in whole chunks of 4,096 rows, and the state behind the rows about
