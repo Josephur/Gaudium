@@ -220,12 +220,17 @@ the ones a request with `cache_prompt: false` gets.
   where the prompt pass wrote them. A resume reads them there and restores no row. The rows past
   the resume position hold what an earlier request wrote instead of zeros. The readers mask
   them, as they mask the rows a rejected draft leaves behind the cursor.
-- **Where a position is kept:** at the end of a full text block that is not the prompt's last
-  (the widest prompt width the load has: 64, 32 or 8 rows). Every block before it is then the one a cold read of
-  any longer prompt runs, every indexer block entry below it is complete, and the drafter has
-  read it as context. A position the plan keeps that a block goes past is dropped, for example
-  after an image that leaves the blocks off those boundaries. A
-  cancelled prompt pass keeps the position it stops at if its last block was such a block. A request at
+- **Where a position is kept:** on multiples of 64 rows (of the widest prompt width on a load
+  whose widest is 32 or 8), at the end of a full block that is not the prompt's last. Every indexer
+  block entry below it is then complete, and the drafter has read it as context. The state there
+  does not depend on the widths of the blocks before it, so a request may resume at a position
+  that its own cold read would cross inside a 256-row block.
+- **The prompt pass goes by those positions:** no block runs past a position the plan keeps, and
+  after an image, which leaves the pass on a multiple of 8 rows only, 8- and 32-row blocks lead
+  back to a multiple of 64. A prompt with images also keeps the first position behind its last
+  image, so another question on the same image does not read the image again.
+- **Cancelled and K=0 requests:** a
+  cancelled prompt pass keeps the position it stops at if that is a multiple of 64. A request at
   K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
   drafter does not read its prompt.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt

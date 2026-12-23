@@ -163,6 +163,8 @@ pub struct PrefixCache {
     /// A single-row K=0 engine uses the same graph at every input position.
     /// It can re-evaluate just the final prompt row to produce the first token.
     one_row_tail: bool,
+    /// Keep a position right behind the last image too ([`Self::keep_behind_images`]).
+    behind_images: bool,
     slots: Vec<Slot>,
     /// Prompt whose prefill wrote the K/V rows now on the device (and the one row behind them
     /// that a cancelled prefill did not get to: `keep_stop`).
@@ -211,6 +213,13 @@ pub fn image_limit(held_images: &[ImageId], images: &[ImageId]) -> u64 {
     limit
 }
 
+/// The first position (in tiles) at or behind the end of the last image that has one before the
+/// end of a prompt of `prompt_len` rows.
+fn behind_image(images: &[ImageId], prompt_len: u64, tile: u64) -> Option<u64> {
+    let ends = images.iter().rev().filter_map(|im| im.start.checked_add(im.len));
+    ends.map(|end| end.div_ceil(tile.max(1))).find(|&k| pc_boundary(k, tile) < prompt_len)
+}
+
 /// How far a new prompt is a held one: `(common token prefix, rows that count as the same)`,
 /// the second cut at the first image that differs (the verified `pc_cap`). The one rule for a
 /// prompt held on the device and for one kept in host memory.
@@ -239,6 +248,7 @@ impl PrefixCache {
         Self {
             tile,
             one_row_tail: false,
+            behind_images: false,
             slots: vec![
                 Slot {
                     state: PcSlot::PcEmpty,
@@ -273,6 +283,14 @@ impl PrefixCache {
             one_row_tail: true,
             ..Self::new(1, slots, slot_bytes, true, 0)
         }
+    }
+
+    /// A table that also keeps the first position behind the last image that has one: an image is
+    /// the slowest part of a prompt to read again, and the ladder behind the prompt's end need
+    /// not have a position near it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn keep_behind_images(self) -> Self {
+        Self { behind_images: true, ..self }
     }
 
     /// Keeps the first `n` slots of a table nothing is held in yet, or no reuse at all.
@@ -445,12 +463,17 @@ impl PrefixCache {
         } else {
             pc_anchor_tiles(p, tile)
         };
+        let mut keep: Vec<(u64, u64)> = (0..self.slots.len() as u64)
+            .map(|rank| (pc_ladder_tiles(anchor, rank), rank))
+            .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
+            .collect();
+        // TODO(rusty-bends-overhaul): the position behind an image is a table position inside the
+        // prompt, and it never takes the slot of the position nearest the prompt's end.
+        if let Some(k) = behind_image(images, p, tile).filter(|_| self.behind_images) {
+            keep.insert(keep.len().min(1), (k, 0));
+        }
         let mut captures: Vec<(u64, usize)> = Vec::new();
-        for rank in 0..self.slots.len() as u64 {
-            let k = pc_ladder_tiles(anchor, rank);
-            if !pc_capture_ok(k, resume_tiles, p, tile) {
-                break;
-            }
+        for (k, rank) in keep {
             if captures.iter().any(|&(t, _)| t == k) {
                 continue;
             }
@@ -462,6 +485,10 @@ impl PrefixCache {
             {
                 s.seq = self.seq;
                 s.rank = s.rank.min(rank);
+                continue;
+            }
+            // (the position behind an image may lie before the resume point)
+            if !pc_capture_ok(k, resume_tiles, p, tile) {
                 continue;
             }
             // the tile that writes position k is tile k - 1; the resume slot is read by tile
@@ -857,6 +884,42 @@ mod tests {
     /// prompt shares with the source lane's whole held prompt: the request resumes at the copied
     /// rows. Shared rows taken against the copied rows alone end where they do, and the resume
     /// rule (a shared row past the resume point) then resumes nowhere.
+    #[test]
+    fn the_position_behind_an_image_is_kept_and_never_costs_the_one_nearest_the_end() {
+        let im = |start, len| ImageId { start, len, rows: 1, cols: len, pixels: [1, 1] };
+        assert_eq!(behind_image(&[], 1000, 64), None);
+        assert_eq!(behind_image(&[im(10, 54)], 1000, 64), Some(1));
+        assert_eq!(behind_image(&[im(10, 55)], 1000, 64), Some(2));
+        // the last image ends within a tile of the prompt's end: the one before it counts
+        assert_eq!(behind_image(&[im(10, 54), im(900, 80)], 1000, 64), Some(1));
+        assert_eq!(behind_image(&[im(u64::MAX, 2)], 1000, 64), None);
+        let prompt = vec![3; 20_000];
+        let images = [im(100, 1_000)];
+        for slots in 1..=8 {
+            let tiles = |t: PrefixCache| {
+                let mut t = t;
+                t.plan(&prompt, &images, true, false).captures.iter().map(|c| c.0).collect::<Vec<_>>()
+            };
+            let plain = tiles(PrefixCache::new(64, slots, 1, true, 0));
+            let mut want = plain.clone();
+            want.insert(1, 18);
+            want.truncate(slots as usize);
+            assert!(!plain.contains(&18));
+            assert_eq!(tiles(PrefixCache::new(64, slots, 1, true, 0).keep_behind_images()), want);
+        }
+        // later turns of the chat keep it while their own positions come and go
+        let mut t = PrefixCache::new(64, 8, 1, true, 0).keep_behind_images();
+        for turn in 1..30 {
+            let prompt = vec![3; 20_000 + 700 * turn];
+            let plan = t.plan(&prompt, &images, true, false);
+            assert!(turn == 1 || plan.resume > 1_100 && plan.captures.iter().all(|c| c.0 != 18));
+            t.tiles_done(&prompt, &images, prompt.len() as u64 / 64);
+            t.prefill_end(&prompt, &images, prompt.len() as u64);
+            t.request_end(true, prompt.len() as u64);
+            assert!(t.held_boundaries().contains(&(18 * 64)), "turn {turn}");
+        }
+    }
+
     #[test]
     fn a_fork_resumes_at_the_copied_rows_with_the_whole_source_prompt_shared() {
         let src = prompt(3000, 9);
