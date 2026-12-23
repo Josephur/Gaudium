@@ -6440,6 +6440,7 @@ fn main() {
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
+    let mut direct_store_args = 0;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -6536,8 +6537,20 @@ fn main() {
             } else {
                 park.take_one(&mut args)
             }
-        }).and_then(|took| if took { Ok(true) } else { prompts.take_one(&mut args) }) {
+        }) {
             Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match prompts.take_one(&mut args) {
+            Ok(true) => {
+                // (a standalone Direct owner takes these too)
+                direct_store_args += before - args.len();
+                continue;
+            }
             Ok(false) => break,
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -6547,7 +6560,7 @@ fn main() {
     }
     // Direct taps use only the independently authenticated deployment.
     // Reject any other front option before staging a Wave image or controls.
-    let direct_front = args.len() + direct_tap_args == original_count;
+    let direct_front = args.len() + direct_tap_args + direct_store_args == original_count;
     let mode = args.get(1).map(String::as_str);
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
@@ -6560,7 +6573,7 @@ fn main() {
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps");
+            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps and --prompt-store");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {

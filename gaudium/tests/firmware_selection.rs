@@ -5,6 +5,26 @@ use std::process::Command;
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() {
+    let run = |front: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args(front)
+            .args(["--generate", "--model", "/missing", "--kernels", "/missing", "--prompt", "x", "--q3-direct", "/missing"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let store = ["--prompt-store", "/missing", "--prompt-save", "last"];
+    let plain = run(&[]);
+    assert!(plain.contains("/missing"), "{plain}");
+    assert_eq!(run(&store), plain);
+    assert!(run(&["--prefix-park-gb", "1"]).contains("without global runtime options"));
+    assert!(run(&store[2..]).contains("--prompt-save needs --prompt-store"));
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn comparison_servers_reject_incompatible_options_before_model_or_card_access() {
     let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
         .args([
