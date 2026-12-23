@@ -1255,7 +1255,7 @@ impl DeviceShortlist {
             .map_err(|e| format!("stage {STAGE2_FILE}: {e}"))?;
         let mut programs = Vec::with_capacity(logits_by_width.len());
         for &(rows, logits_span) in logits_by_width {
-            lease.verify()?;
+            lease.before_program()?;
             let bound = layout.bind(scratch.span(), rows)?;
             let (progs, [k1, k2]) = objects.authenticate(rows)?;
             let (s1_args, s2_args) = bind_tensors(rows, logits_span, bound, &progs)

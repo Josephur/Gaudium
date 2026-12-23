@@ -32,6 +32,7 @@ use crate::{
     engine::{
         lane_slices::{Slice, SliceDriver, SlicedLanes, Turn},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
+        direct_load::check_stop,
         direct_trace,
         fp8_graph::WeightPrecision,
         fp8_onescale::sidx,
@@ -1628,6 +1629,7 @@ impl BatchEngine {
         let build = Build { texts: &texts, bound: &bound, slots, fp8_slots, single, layout: &layout };
         let mut layer_dags = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
+            check_stop()?;
             let paged = match (&row_kernels, &row_slots, layout.attn) {
                 (Some(rk), Some(rs), LaneAttn::Paged { chunks }) => Some((rk, rs, chunks)),
                 _ => None,

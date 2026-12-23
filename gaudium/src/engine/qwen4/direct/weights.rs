@@ -44,7 +44,7 @@ pub(super) fn upload(
                 hbm
             };
             let offset = part.address() - buffer.address();
-            lease.verify()?;
+            lease.before_program()?;
             session
                 .upload_range(buffer, offset, data)
                 .map_err(|e| format!("upload {name} at byte {offset}: {e}"))?;

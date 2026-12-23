@@ -235,7 +235,7 @@ impl Plans {
                         return Err("drafter load would overwrite state".into());
                     }
                     for (i, part) in bytes.chunks(8 << 20).enumerate() {
-                        s.lease.verify()?;
+                        s.lease.before_program()?;
                         let at = base + ((i as u64) << 23);
                         s.s.upload_range(dev.areas[0], at, part)?;
                         for off in [0, part.len().saturating_sub(128)] {

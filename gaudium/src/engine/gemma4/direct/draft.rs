@@ -115,7 +115,7 @@ pub(super) fn load(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, a: &G4As
     }
     put(s, hbm, base, dr.dec.w_final, &w("gd_w_final")?)?;
     for (i, lw) in dr.dec.layers.iter().enumerate() {
-        lease.verify()?;
+        lease.before_program()?;
         let name = |x: &str| format!("gd{i}_{x}");
         for (span, x) in [(lw.w_in, "w_in"), (lw.w_pa, "w_pa"), (lw.w_post, "w_post"), (lw.w_pf, "w_pf"), (lw.qn, "qn_w")] {
             put(s, hbm, base, span, &w(&name(x))?)?;

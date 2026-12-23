@@ -12,7 +12,7 @@ use super::reuse::Kept;
 use super::program::{chunk_runs, coarse, units, widths, ByWidth, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
-use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::{check_stop, load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
 use crate::engine::fp8_onescale::Fp8Files;
@@ -312,6 +312,7 @@ impl Prepare for OnCard<'_, '_> {
     type P = PreparedDag;
 
     fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
+        check_stop()?;
         let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
         self.made += 1;
         Ok(p)
@@ -486,6 +487,7 @@ pub(super) fn put_mat(s: &mut DagSession, hbm: ResidentBuffer, base: u64, m: Mat
     for r0 in (0..np).step_by(rows) {
         let rn = rows.min(np - r0);
         let out = &mut buf[..rn * row];
+        check_stop()?;
         padded_rows(out, raw, r0, n, k * el, row);
         s.upload_range(hbm, at + (r0 * row) as u64, out)?;
     }
@@ -539,7 +541,7 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
     put(s, hbm, base, l.w_final, &w("w_final")?)?;
     let n = l.layers.len();
     for (i, lw) in l.layers.iter().enumerate() {
-        lease.verify()?;
+        lease.before_program()?;
         live.set_phase("loading", format!("uploading Gemma 4 Direct layer {} of {n}", i + 1));
         ahead(i + READ_AHEAD);
         let name = |x: &str| format!("L{i}_{x}");

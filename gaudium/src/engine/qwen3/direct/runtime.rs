@@ -10,6 +10,7 @@ use super::{
     Result,
 };
 use super::{Event, Load, Prepared, Request};
+use crate::engine::direct_load::check_stop;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
     Step, Taps, VerifiedArcs,
@@ -1293,6 +1294,7 @@ pub(super) fn run(
         // a BF16 cache, and are not prepared.
         let kv8 = layout.kv8();
         for (w, g) in gs {
+            check_stop()?;
             // A verify width the load never runs only shapes its layout.
             if matches!(w, 8 | 16) && !load.proposals.verifies(w) {
                 continue;
@@ -1390,6 +1392,7 @@ pub(super) fn run(
                     if (w == 512 || kv8) && view != Attention::Full {
                         continue;
                     }
+                    check_stop()?;
                     let keep = coverage.includes(w, view);
                     let original = matches!(view, Attention::Full | Attention::Early);
                     if !keep && !original {

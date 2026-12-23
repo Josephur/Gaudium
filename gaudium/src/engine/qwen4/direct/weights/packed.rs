@@ -205,7 +205,7 @@ pub(in super::super) fn upload_with(
                 super::super::finite(&[piece]).map_err(|e| format!("{name}: {e}"))?;
             }
             let off = part.address() - hbm.address();
-            lease.verify()?;
+            lease.before_program()?;
             session
                 .upload_range(hbm, off, piece)
                 .map_err(|e| format!("upload {name} at {off}: {e}"))?;
