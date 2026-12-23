@@ -348,27 +348,13 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
     Ok(())
 }
 
-/// Default wide prompt section count (`T = 128`: 4 ten-layer sections).
-pub(in crate::engine::qwen4::direct) const PROMPT_SECTIONS: usize = 4;
-
-/// Sections of a replay step past the indexer's completion window: one attention layer each. At
-/// 1,048,576 positions a 64-row step holds about 592 MiB of scores and gathered rows a layer, so
-/// two layers of them at once would not fit beside the KV cache.
-// TODO(rusty-bends-overhaul): a section holds exactly one attention layer.
-pub(in crate::engine::qwen4::direct) const REPLAY_SECTIONS: usize = 10;
-
-/// Synchronous drain section count for committed wide prompt steps:
-/// - `T = 128`: 4 ten-layer sections (max 2,385 nodes/section, 131 Compact runs/section);
-/// - `T = 256`: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping every
-///   section well below `MAX_WINDOWED_NODES = 4096` and bounding live QSA gather scratch
-///   to one attention layer per drain).
-// TODO(rusty-bends-overhaul): every section covers whole layers and keeps logical nodes <= 4096.
-pub(in crate::engine::qwen4::direct) const fn prompt_sections(rows: u64) -> usize {
-    match rows {
-        256 => 10,
-        _ => PROMPT_SECTIONS,
-    }
-}
+/// Sections of a step that reuses scratch between its layers, drained one after the other: every
+/// wide prompt step, and a replay step past the indexer's completion window. Each holds three
+/// recurrent layers and one attention layer, whose scores and gathered rows are the largest
+/// buffers of a step (about 592 MiB at 64 rows and 1,048,576 positions).
+// TODO(rusty-bends-overhaul): every section covers whole layers, exactly one of them attention,
+// and keeps logical nodes <= 4096.
+pub(in crate::engine::qwen4::direct) const DRAINED_SECTIONS: usize = 10;
 
 // TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
 // section accessing any of its views. Every use outside a named layer, and
@@ -470,13 +456,7 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): a plan placed with prompt_lifetimes(n) is
     // lowered into exactly n synchronous sections of whole layers.
     pub(in crate::engine::qwen4::direct) fn drained_sections(&self) -> Option<usize> {
-        if self.prompt_only {
-            Some(prompt_sections(self.rows))
-        } else if self.striped_indexer {
-            Some(REPLAY_SECTIONS)
-        } else {
-            None
-        }
+        (self.prompt_only || self.striped_indexer).then_some(DRAINED_SECTIONS)
     }
 
     /// Plan the target rows of one step. The widths share every model region.
@@ -570,7 +550,7 @@ impl RowsPlan {
             kept.push(b);
         }
         grouped_workspace(&mut kept, rows)?;
-        prompt_lifetimes(&nodes, &mut kept, prompt_sections(rows))?;
+        prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {
@@ -786,7 +766,7 @@ impl RowsPlan {
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
-            prompt_lifetimes(&nodes, &mut kept, REPLAY_SECTIONS)?;
+            prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();

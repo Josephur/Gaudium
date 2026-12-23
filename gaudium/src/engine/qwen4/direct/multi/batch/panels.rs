@@ -61,7 +61,7 @@ impl WidePrompt {
 // panels fits within SDK COMPACT_TABLE_PAGES (128) even without table sharing.
 pub(super) fn compact_table_pages_per_parity(rows: u64, prompt_only: bool) -> usize {
     let sections: usize = if prompt_only {
-        super::super::super::planner::prompt_sections(rows)
+        super::super::super::planner::DRAINED_SECTIONS
     } else if rows == 64 {
         2
     } else {
@@ -738,16 +738,16 @@ mod tests {
                 .iter()
                 .map(|s| compact_table_pages_per_parity(s.rows, s.prompt_only))
                 .sum();
-            assert_eq!(pages_per_parity, 12);
+            assert_eq!(pages_per_parity, 14);
             assert!(pages_per_parity * 2 <= COMPACT_TABLE_PAGE_LIMIT);
             let (report, total) = ledger(&plans);
             assert!(report.matches_plan(total));
             assert!(report.unclassified().is_empty());
         }
-        // The card's own budget holds the 128-row prompt panel at 1M (it did not fit 93 GiB).
+        // The 128-row prompt panel fits at 1M.
         let p = Plans::build_with_wide_prompt(&spec, 1, 1_048_576, WidePrompt::Rows128).unwrap();
         assert_eq!(p.steps.last().map(|s| (s.rows, s.prompt_only)), Some((128, true)));
-        assert!(p.reserved() <= hbm_limit().unwrap() && p.reserved() > 93 << 30);
+        assert!(p.reserved() <= hbm_limit().unwrap());
     }
 
     #[test]
