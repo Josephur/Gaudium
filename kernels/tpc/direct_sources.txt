@@ -106,6 +106,7 @@ object gdn_batch_post_fp8_gaudi2.o gdn_post_gaudi2.c
 object gdn_batch_post_gaudi2.o gdn_post_gaudi2.c
 object gdn_batch_prep_gaudi2.o gdn_prep_dec_gaudi2.c
 object gdn_coeffkh_gaudi2.o gdn_batch_coeff_gaudi2.c
+object gdn_f32b_gaudi2.o gdn_f32b_gaudi2.c
 object gdn_f32r_gaudi2.o gdn_f32r_gaudi2.c
 object gdn_f32s_gaudi2.o gdn_f32_gaudi2.c
 object gdn_f32v_gaudi2.o gdn_f32v_gaudi2.c
@@ -212,6 +213,7 @@ object vit_residual_gaudi2.o vit_residual_gaudi2.c
 object vit_softmax_gaudi2.o vit_softmax_gaudi2.c
 source 00ec93c6b8347deda4074f305bc4bb2368df648c4efe9ad38f4ca7755d431c0d moe_act_gaudi2.c
 source 01ebafe61879c3d893a73d3f8b0633ead6d32a037ec019c0e1cacdd6ebc55bcc ik_norm_gaudi2.c
+source 01ff93efecc3f1fe80fd2527c060b26a32762db0dbb918e5933973e8e5a96b43 gdn_f32b_gaudi2.c
 source 023414e91e97fa39f37dea434305555f116a02b19958977c7e3165b568357bb7 direct_f32_add_gaudi2.c
 source 04a103d5e78a34895166ea03bedfb285b2c726306770a081433667d2f0fa1e7f attn_post_f32_gaudi2.c
 source 059db06eeefb593039902854a2bc194c75876a3cbd9c1cd2440e652dcadaf418 vit_softmax_gaudi2.c

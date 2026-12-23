@@ -5,8 +5,10 @@
 //! Only the stateful kernels require the committed-state layouts below.
 //!
 //! State updates are committed (`flags = 0`):
-//! - `gaudium_gdn_f32v` runs exact FP32 GDN recurrence with zero replay overhead
-//!   and stores final `S_out` directly to the opposite parity;
+//! - `gaudium_gdn_f32v` runs the FP32 GDN recurrence with zero replay overhead
+//!   and stores final `S_out` directly to the opposite parity. Its object is
+//!   the block form (`gdn_f32b_gaudi2.o`), which reads and writes the state
+//!   once per four rows. Its FP32 roundings differ from the row form's;
 //! - `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`) store
 //!   final `cs_out` / `ps_out` directly to slot 0 of the opposite parity;
 //! - `gaudium_gdn_post` uses the pinned prompt object `gdn_postdp_k16r2s_gaudi2.o`
@@ -23,6 +25,7 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{
         Element::{Bf16, F32, I32},
+        IndexSpace,
         Operand::{Input, Output},
         Tensor,
     },
@@ -33,6 +36,17 @@ use g2cf_exec::{
 pub(super) const fn is_wide_rows(rows: u64) -> bool {
     matches!(rows, 128 | 256)
 }
+
+/// The block recurrence takes four rows a pass over the state, one point per
+/// half head. 22 boxes: no core takes more than a head and a half, where the
+/// row form gives some of them two heads.
+// TODO(rusty-bends-overhaul): the 64 points write disjoint columns of the state and
+// of the rows, and every admitted width is a multiple of the four rows of a block.
+const GDN_F32B_SPACE: IndexSpace = IndexSpace {
+    grid: [64, 1, 1, 1, 1],
+    box_size: [3, 1, 1, 1, 1],
+    ..super::experts::ONE
+};
 
 macro_rules! base_contracts {
     ($rows:literal) => {
@@ -54,12 +68,12 @@ macro_rules! base_contracts {
                     Output(F32) => [8192, 3],
                     Output(F32) => [8192, 3, 1],
                 ),
-                // Committed exact FP32 GDN recurrence: flags = 0 loads S_in[0], runs $rows rows
-                // with zero replay work, and stores committed S_out to opposite parity.
+                // Committed FP32 GDN recurrence: loads S_in[0], runs $rows rows with zero
+                // replay work, and stores committed S_out to opposite parity.
                 "gaudium_gdn_f32v" => program!(
-                    "gdn_f32v_gaudi2.o",
-                    "962fb6d8ddf1122c8217d73aa7b32667763477a6fc63c0bfd2d6a01f05cb930b398d1f0d80c956377159ac3b3a9d024c",
-                    boxes([32, 1], [2, 1]), [$rows, 0],
+                    "gdn_f32b_gaudi2.o",
+                    "765f2a44d9baedf2d1911f8e94b3a884dab3d837fee3685d46e03d7571da5c0f4bbdcedc279aa649473638fd6d29d601",
+                    GDN_F32B_SPACE, [$rows, 0],
                     Input(F32) => [64, 256, 32, 1],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
@@ -275,10 +289,11 @@ mod tests {
                     prog.file
                 );
             }
-            assert_eq!(
-                contract("gaudium_gdn_f32v", rows, 4096).unwrap().scalars,
-                &[rows as u32, 0]
-            );
+            let rec = contract("gaudium_gdn_f32v", rows, 4096).unwrap();
+            assert_eq!((rec.file, rec.scalars), ("gdn_f32b_gaudi2.o", &[rows as u32, 0][..]));
+            // Two half-head points a head, and whole blocks of four rows.
+            assert_eq!(rec.space.grid, [2 * 32, 1, 1, 1, 1]);
+            assert!(rows.is_multiple_of(4));
             assert_eq!(
                 contract("gaudium_gdn_prep", rows, 4096).unwrap().scalars,
                 &[rows as u32, 0]

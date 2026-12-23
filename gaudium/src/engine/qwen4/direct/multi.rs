@@ -1752,7 +1752,7 @@ mod tests {
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
             // Check kernel inventory and every MME tile eligibility for SDK prepare_tiled_mixed_pipeline.
-            let mut gdn_f32v = 0usize;
+            let mut gdn_f32b = 0usize;
             let mut gdn_postdp = 0usize;
             let mut group128 = 0usize;
             let mut qsa_scores = 0usize;
@@ -1795,7 +1795,7 @@ mod tests {
                         if ctx == 32768
                             && matches!(
                                 k.file,
-                                "gdn_f32v_gaudi2.o"
+                                "gdn_f32b_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
                                     | "direct_rows_group128_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
@@ -1814,9 +1814,9 @@ mod tests {
                         }
                         match k.file {
                             "gdn_f32r_gaudi2.o" => panic!("T=128 prompt_only must not use replay gdn_f32r"),
-                            "gdn_f32v_gaudi2.o" => {
+                            "gdn_f32b_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[128, 0]);
-                                gdn_f32v += 1;
+                                gdn_f32b += 1;
                             }
                             "gdn_postdp_k16r2s_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[128, 1 << 10]);
@@ -1831,7 +1831,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!((gdn_f32v, gdn_postdp, group128, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
+            assert_eq!((gdn_f32b, gdn_postdp, group128, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
 
             // Check 4 sections against every SDK DAG / Compact limit.
             let sections = first.sections(&p).unwrap();
@@ -2009,7 +2009,7 @@ mod tests {
             assert!(u64::from(total_wds) * 4 <= route_bytes(256));
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
-            let mut gdn_f32v = 0usize;
+            let mut gdn_f32b = 0usize;
             let mut gdn_postdp = 0usize;
             let mut group256 = 0usize;
             let mut qsa_scores = 0usize;
@@ -2049,7 +2049,7 @@ mod tests {
                         if ctx == 36_864
                             && matches!(
                                 k.file,
-                                "gdn_f32v_gaudi2.o"
+                                "gdn_f32b_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
                                     | "direct_rows_group256_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
@@ -2069,9 +2069,9 @@ mod tests {
                         match k.file {
                             "gdn_f32r_gaudi2.o" => panic!("T=256 prompt_only must not use replay gdn_f32r"),
                             "direct_embed_gaudi2.o" => embeds += 1,
-                            "gdn_f32v_gaudi2.o" => {
+                            "gdn_f32b_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[256, 0]);
-                                gdn_f32v += 1;
+                                gdn_f32b += 1;
                             }
                             "gdn_postdp_k16r2s_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[256, 1 << 10]);
@@ -2087,7 +2087,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                (embeds, gdn_f32v, gdn_postdp, group256, qsa_scores, hc_comb, lm_heads),
+                (embeds, gdn_f32b, gdn_postdp, group256, qsa_scores, hc_comb, lm_heads),
                 (256, 30, 30, 40, 10, 80, 8)
             );
 

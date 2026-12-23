@@ -14,6 +14,8 @@
 //
 // Inputs / outputs: those of gdn_f32v_gaudi2.c. S blob vector n = (p * 8 + vb) * 2 + half, lane 16 g + i holds S[c][v] with
 // c = 64 half + 16 g + p and v = 16 vb + i. Half x of a head owns vb 4x..4x+3. T is a multiple of four; S_ckpt is not written.
+// slot {2} = [slot, valid rows]: a row past the valid ones is taken with g = 1 and beta = 0, which leaves the state as it is, so a
+// padded tile stores the state after its last valid row. The o of such a row is not the prompt's.
 // Index space {2 HV}: point 2 h + x.
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
@@ -93,6 +95,8 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, ten
     const uchar256 P0 = PAT(0);
     const int5 zc = {0, 0, 0, 0, 0};
     const int slot_in = s_i32_ld_g(gen_addr(zc, slot));
+    int Te = T;
+    if (get_dim_size(slot, 0) >= 2) { const int5 c1 = {1, 0, 0, 0, 0}; const int nv = s_i32_ld_g(gen_addr(c1, slot)); if (nv < Te) Te = nv; }
     const uint64 lane = read_lane_id_4b_b();
     const uint64 b3 = lane & 8, b2 = lane & 4, b1 = lane & 2, b0 = lane & 1;
     const uchar256 l16 = (uchar256)(lane & 15 | (lane & 15) << 8 | (lane & 15) << 16 | (lane & 15) << 24);
@@ -108,7 +112,7 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, ten
 #pragma unroll
             for (int j = 0; j < 8; ++j) { sc[1] = (p * 8 + 4 * vh + (j & 3)) * 2 + (j >> 2); S[p * 8 + j] = v_f32_ld_tnsr_b(sc, S_in); }
         }
-        for (int t0 = 0; t0 < T; t0 += 4) {
+        for (int t0 = 0; t0 < Te; t0 += 4) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int5 c = {0, h, t0 + i, 0, 0};
@@ -142,6 +146,8 @@ void main(tensor S_in, tensor q, tensor k, tensor v, tensor eg, tensor beta, ten
                 const int5 c = {64 * vh, h, t0 + i, 0, 0}, hc = {h, t0 + i, 0, 0, 0};
                 vv[i] = v_f32_ld_tnsr_b(c, v);
                 g[i] = BC0(v_f32_ld_tnsr_b(hc, eg)); b[i] = BC0(v_f32_ld_tnsr_b(hc, beta));
+                const bool past = t0 + i >= Te;
+                g[i] = v_f32_mov_b(1.f, 0, g[i], past); b[i] = v_f32_mov_b(0.f, 0, b[i], past);
             }
             const float64 G0 = g[0], G1 = G0 * g[1], G2 = G1 * g[2], G3 = G2 * g[3];
             const float64 w01 = g[1], w02 = g[1] * g[2], w12 = g[2], w03 = w02 * g[3], w13 = g[2] * g[3], w23 = g[3];

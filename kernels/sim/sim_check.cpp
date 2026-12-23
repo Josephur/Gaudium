@@ -291,6 +291,46 @@ static std::string case_direct_gdn_commit(Glue& g) {
     return "";
 }
 
+// The block form of the committed recurrence against the row form: another order of FP32 sums, so equal to rounding and not to
+// the bit. `valid` below the tile's rows checks that a padded row leaves the state alone, inside a block of four and past it.
+static std::string case_direct_gdn_block(Glue& g) {
+    constexpr unsigned heads = 2;
+    std::mt19937 rng(561);
+    std::string note;
+    for (const auto& [t, valid] : {std::pair<unsigned, unsigned>{128, 128}, {256, 256}, {64, 61}, {64, 62}, {64, 40}, {64, 1}}) {
+        Buf s(DATA_F32, {64, 256, heads, 1}), q(DATA_F32, {128, heads, t}), eg(DATA_F32, {64, t}), beta = eg, slot(DATA_I32, {2});
+        Buf k = q, v = q;
+        auto fill = [&](Buf& b, float mid, float span) {
+            for (size_t i = 0; i < b.count(); ++i) b.f32()[i] = mid + span * float(int(rng() % 20001) - 10000) * 1e-4f;
+        };
+        fill(s, 0.f, 0.2f); fill(q, 0.f, 0.15f); fill(k, 0.f, 0.15f); fill(v, 0.f, 1.5f); fill(eg, 0.9f, 0.1f); fill(beta, 0.45f, 0.45f);
+        const uint32_t words[2] = {0, valid};
+        memcpy(slot.bytes.data(), words, sizeof(words));
+        Buf o[2] = {q, q}, state[2] = {Buf(DATA_F32, {64, 256, heads}), Buf(DATA_F32, {64, 256, heads})}, unused = s;
+        size_t cycles[2];
+        for (int form = 0; form < 2; ++form) {
+            memset(o[form].bytes.data(), 0x7f, o[form].bytes.size());
+            memset(state[form].bytes.data(), 0x7f, state[form].bytes.size());
+            auto err = simulate(g, form ? "gdn_f32b" : "gdn_f32v", {&s, &q, &k, &v, &eg, &beta, &slot}, {&o[form], &state[form], &unused},
+                                {t, 0}, nullptr, false, form ? 2 * heads : heads);
+            if (!err.empty()) return err;
+            cycles[form] = g_cycles;
+        }
+        auto off = [](Buf& a, Buf& b, size_t n) {
+            double d = 0, r = 0;
+            for (size_t i = 0; i < n; ++i) { const double x = a.f32()[i], y = b.f32()[i]; d += (x - y) * (x - y); r += x * x; }
+            return std::sqrt(d / r);
+        };
+        const double rows = off(o[0], o[1], size_t(128) * heads * valid), left = off(state[0], state[1], state[0].count());
+        char line[160];
+        snprintf(line, sizeof(line), "T=%u valid=%u: rows %.1e state %.1e, %zu cycles for %zu; ", t, valid, rows, left, cycles[1], cycles[0]);
+        if (!(rows < 5e-7) || !(left < 5e-7)) return std::string("beyond rounding: ") + line;
+        note += line;
+    }
+    g_note = note;
+    return "";
+}
+
 // A prompt's last prefill tile runs padded up the width ladder: W rows of which the first Te are the prompt's. The chunked DeltaNet
 // form's prep (gdn_prepa + gdn_prepb, the row-parallel gdn_prep2s, the slotted gdn_prep) and its gate (gdn_gatecv) read the valid
 // count from the slot pair [slot, Te] and must leave exactly what an unpadded Te-row tile leaves: the same bits in every row of its
@@ -2017,6 +2057,7 @@ static std::string case_mg_sigmoid(Glue& g) {
 static const Case CASES[] = {
     {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_commit", case_direct_gdn_commit},
+    {"direct_gdn_block", case_direct_gdn_block},
     {"direct_silu", case_direct_silu},
     {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},

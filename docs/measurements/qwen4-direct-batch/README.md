@@ -302,6 +302,21 @@ BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
 Perplexity ratio was 1, KL and mean negative log likelihood change
 were zero. The check uses a short input in a larger allocation.
 
+### Block recurrence, not yet run on the card
+
+The 128-row and 256-row numbers above were taken with the row form of the
+DeltaNet recurrence. Both widths now use `gdn_f32b_gaudi2.o`, which reads
+and writes the state once per four rows and spreads the 32 heads over 64
+half-head points. Its FP32 sums run in another order, so the bit-exact
+match with the single-row reference above does not carry over.
+
+On the TPC simulator the busiest core needs 435,000 cycles for 256 rows
+instead of 878,000, about 0.24 ms instead of 0.49 ms per layer at 1.8 GHz.
+Against a double-precision reference the relative error of the rows is
+1.3e-7 (row form 1.4e-7). `sim_check direct_gdn_block` compares the two
+forms, also for partly filled tiles. Speed, tokens and perplexity on the
+card are not measured.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the

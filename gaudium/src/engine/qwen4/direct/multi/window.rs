@@ -69,6 +69,7 @@ fn standalone(name: &str) -> bool {
             | group::COPY
             | "gdn_postdp_k16r2s_gaudi2.o"
             | "gdn_f32v_gaudi2.o"
+            | "gdn_f32b_gaudi2.o"
     )
 }
 
