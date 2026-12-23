@@ -1048,7 +1048,7 @@ mod setup_tests {
             }
         }
         // A served load also holds a card vision tower and the NIC observatory buffers: at 1M
-        // its prompt tile narrows to what fits beside them instead of the load failing.
+        // every prompt width still fits beside them.
         let vs = crate::vision::VisionSpec::from_model_dir(&model).unwrap();
         let tower = crate::engine::direct_vit::Tower {
             routed: true,
@@ -1061,6 +1061,6 @@ mod setup_tests {
         let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
         let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site), 0).unwrap().planned();
         eprintln!("served ctx={ctx} widths={widths:?} planned={:.2}GiB", planned as f64 / (1u64 << 30) as f64);
-        assert!(planned <= hbm_limit().unwrap() && widths.len() < 6);
+        assert!(planned <= hbm_limit().unwrap() && widths == WIDTHS);
     }
 }

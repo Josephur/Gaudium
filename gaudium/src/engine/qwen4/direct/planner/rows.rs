@@ -350,6 +350,12 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
 /// Default wide prompt section count (`T = 128`: 4 ten-layer sections).
 pub(in crate::engine::qwen4::direct) const PROMPT_SECTIONS: usize = 4;
 
+/// Sections of a replay step past the indexer's completion window: one attention layer each. At
+/// 1,048,576 positions a 64-row step holds about 592 MiB of scores and gathered rows a layer, so
+/// two layers of them at once would not fit beside the KV cache.
+// TODO(rusty-bends-overhaul): a section holds exactly one attention layer.
+pub(in crate::engine::qwen4::direct) const REPLAY_SECTIONS: usize = 10;
+
 /// Synchronous drain section count for committed wide prompt steps:
 /// - `T = 128`: 4 ten-layer sections (max 2,385 nodes/section, 131 Compact runs/section);
 /// - `T = 256`: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping every
@@ -466,7 +472,7 @@ impl RowsPlan {
         if self.prompt_only {
             Some(prompt_sections(self.rows))
         } else if self.striped_indexer {
-            Some(PROMPT_SECTIONS)
+            Some(REPLAY_SECTIONS)
         } else {
             None
         }
@@ -779,7 +785,7 @@ impl RowsPlan {
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
-            prompt_lifetimes(&nodes, &mut kept, PROMPT_SECTIONS)?;
+            prompt_lifetimes(&nodes, &mut kept, REPLAY_SECTIONS)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
