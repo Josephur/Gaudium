@@ -1032,9 +1032,9 @@ mod setup_tests {
         let site = Site::Card(tower);
         let ctx = 1_048_576;
         let taps = DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
-        let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site)).unwrap();
+        let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 0).unwrap();
         let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
-        let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site)).unwrap().planned();
+        let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site), 0).unwrap().planned();
         eprintln!("served ctx={ctx} widths={widths:?} planned={:.2}GiB", planned as f64 / (1u64 << 30) as f64);
         assert!(planned <= hbm_limit().unwrap() && widths.len() < 6);
     }
