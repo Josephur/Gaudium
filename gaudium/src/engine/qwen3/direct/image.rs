@@ -148,8 +148,8 @@ pub(super) fn positions(
     if !super::whole_pages(limit)
         || rows.start > rows.end
         || rows.end as u64 > limit
-        || s.rotary_dim != 64
-        || s.head_dim != 256
+        || !(1..=128).contains(&s.rotary_dim)
+        || s.rotary_dim > s.head_dim
         || rope.inv.len() as u64 != s.rotary_dim / 2
         || sections.is_some_and(|v| v.iter().sum::<u64>() != s.rotary_dim / 2)
         || (images.is_some() && sections.is_none())

@@ -436,7 +436,7 @@ pub fn run_dspine_server(
         return Err(format!("--serve --q3-direct does not support {flag}"))
     }
     let [model]=cfg.models.as_slice() else{
-        return Err("--serve --q3-direct needs one Qwen3.8-27B model".into())
+        return Err("--serve --q3-direct needs one Qwen3 or Qwen3.8 model".into())
     };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
         cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{

@@ -10,15 +10,15 @@ use g2cf_exec::tpc::{
     Operand::{Input, Output},
 };
 
-pub(super) fn graph(rows: u32) -> GraphBuilder {
+pub(super) fn graph(rows: u32, vocab: u64) -> GraphBuilder {
     use crate::engine::sampler::{append_sampler, SamplerAt, SAMP_POS0};
     let mut g = GraphBuilder::new(&format!("g_direct_sample_T{rows}"));
-    let logits = g.add_persistent_tensor("logits", SynDataType::Bf16, &[248320, rows as u64]);
+    let logits = g.add_persistent_tensor("logits", SynDataType::Bf16, &[vocab, rows as u64]);
     let base = g.add_persistent_tensor(SAMP_POS0, SynDataType::Int32, &[1]);
     append_sampler(
         &mut g,
         logits,
-        248320,
+        vocab,
         rows as u64,
         &SamplerAt {
             base,
@@ -119,6 +119,40 @@ static READOUTS: &[&[Entry]] = &[
     sampler_passes!(8, 81, 1, [0, 1, 2, 3, 4, 5, 6, 7]),
     sampler_passes!(16, 81, 2, [0, 1, 2, 3, 4, 5, 6, 7]),
 ];
+/// The contract of a sampler node over another vocabulary: the listed one's text, operands and
+/// scalars, with one step per 1,024 tokens (and row).
+// TODO(rusty-bends-overhaul): the blocks of a contract made here cover the whole vocabulary, the
+// last one stopping at its end.
+pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super::catalog::made::Shape> {
+    let listed = READOUTS[0].iter().find(|e| e.guid == guid && e.params == params)?.program;
+    // the vocabulary and the rows, from the first operand that has them
+    let (blocks, rows) = match (guid, dims) {
+        ("gaudium_samp_bmax" | "gaudium_samp_part" | "gaudium_samp_gumbel", [&[v, r], ..]) if v > 0 && v.is_multiple_of(128) => (v.div_ceil(1024), r),
+        ("gaudium_samp_init" | "gaudium_samp_red", [&[64, b, r], ..]) | ("gaudium_samp_final", [&[64, 2, b, r], ..]) => (b, r),
+        _ => return None,
+    };
+    if !matches!(rows, 1..=24) || blocks == 0 || dims.len() != listed.sig.dims.len() {
+        return None;
+    }
+    // every other operand is the listed one's with these blocks and rows
+    let own = |want: &[u32], at: usize| -> Vec<u32> {
+        let mut out: Vec<u32> = want.iter().map(|&d| if d == LISTED_BLOCKS { blocks } else { d }).collect();
+        if at > 0 && want.len() > 1 {
+            *out.last_mut().unwrap() = rows;
+        }
+        out
+    };
+    let same = listed.sig.dims.iter().zip(dims).enumerate().skip(1).all(|(i, (want, d))| own(want, i) == *d);
+    let space = if listed.sig.space.grid[0] == LISTED_BLOCKS {
+        let by = if rows < 8 { 1 } else { rows.div_ceil(8) };
+        space([blocks, rows, 1, 1, 1], [blocks.div_ceil(24 / rows.div_ceil(by)), by, 1, 1, 1])
+    } else {
+        space([rows, 1, 1, 1, 1], [1, 1, 1, 1, 1])
+    };
+    same.then(|| super::catalog::made::Shape { file: listed.file, text: listed.spec.text_sha384, ops: listed.sig.ops, scalars: listed.sig.scalars.to_vec(), space })
+}
+/// The blocks of 1,024 tokens of the listed vocabulary.
+const LISTED_BLOCKS: u32 = 243;
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
     READOUTS.iter().flat_map(|items| items.iter())
 }

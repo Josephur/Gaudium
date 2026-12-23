@@ -1353,7 +1353,9 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
+  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
+                        Qwen3-8B so far runs in BF16 on one lane at 4096 positions.
+                        For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
                         262144; above 4096 it runs the 262144-position programs,
@@ -1361,12 +1363,13 @@ Generate options:
                         Images are encoded on
                         the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
-                        with --dfusion-file to learn a seed (K=7 or 15).
+                        to run the target alone (K=0), or with
+                        --dfusion-file to learn a seed (K=7 or 15).
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
-  --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.
-                        Repeat for BF16 and FP8. Use --draft-model id=path for
-                        DSpine and --model-vision id=<N>, host or off. A staged
+  --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by
+                        ID. Repeat for BF16 and FP8. Use --draft-model id=path
+                        for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged
                         --direct-nic profile is needed for NIC taps only.
   --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --direct-nic-profile preflight <dir>    Verify a staged profile offline.
@@ -1461,11 +1464,12 @@ Generate options:
                         not hold is refused with the plan's byte counts. Per-layer
                         inputs and shared-key layers, block drafters, drafters with
                         ordered embeddings (the E sizes), FP8, audio and vision
-                        towers are refused for now; 12B, which has no tower, takes
+                        towers are refused for now: 31B serves text with
+                        --no-vision; 12B, which has no tower, takes
                         images. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
-                        sliding-window K/V, 0.63 GiB on 12B).
+                        sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).
                         With a staged --direct-nic profile it runs the NIC taps
                         (the radar where a global layer has at most 1,024 key
                         elements a position: 12B, not 31B).

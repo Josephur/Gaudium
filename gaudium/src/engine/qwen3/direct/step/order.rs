@@ -116,6 +116,7 @@ pub(super) fn schedule_gates(
     packed: bool,
     native: bool,
     halves: bool,
+    recurrent: usize,
 ) -> Result<()> {
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
@@ -210,8 +211,8 @@ pub(super) fn schedule_gates(
         sections[*p].order.runs.push((first.start, perm));
         sections[*p].order.halves = halves;
     }
-    if layers != 48 {
-        return Err(format!("expected 48 DeltaNet layers, got {layers}").into());
+    if layers != recurrent {
+        return Err(format!("expected {recurrent} DeltaNet layers, got {layers}").into());
     }
     for part in sections.iter() {
         part.order.inverse(part.len())?;

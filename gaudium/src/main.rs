@@ -1358,7 +1358,9 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
-         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
+         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
+         \x20                       Qwen3-8B so far runs in BF16 on one lane at 4096 positions.\n\
+         \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
          \x20                       262144; above 4096 it runs the 262144-position programs,\n\
@@ -1366,12 +1368,13 @@ fn print_usage() {
          \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
-         \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
+         \x20                       to run the target alone (K=0), or with\n\
+         \x20                       --dfusion-file to learn a seed (K=7 or 15).\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
-         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
-         \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
-         \x20                       DSpine and --model-vision id=<N>, host or off. A staged\n\
+         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by\n\
+         \x20                       ID. Repeat for BF16 and FP8. Use --draft-model id=path\n\
+         \x20                       for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged\n\
          \x20                       --direct-nic profile is needed for NIC taps only.\n\
          \x20 --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --direct-nic-profile preflight <dir>    Verify a staged profile offline.\n\
@@ -1466,11 +1469,12 @@ fn print_usage() {
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
          \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
-         \x20                       towers are refused for now; 12B, which has no tower, takes\n\
+         \x20                       towers are refused for now: 31B serves text with\n\
+         \x20                       --no-vision; 12B, which has no tower, takes\n\
          \x20                       images. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
          \x20                       at most 16, as many as fit behind the context; each holds the\n\
-         \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
+         \x20                       sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).\n\
          \x20                       With a staged --direct-nic profile it runs the NIC taps\n\
          \x20                       (the radar where a global layer has at most 1,024 key\n\
          \x20                       elements a position: 12B, not 31B).\n\

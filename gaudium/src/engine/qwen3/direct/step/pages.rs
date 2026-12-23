@@ -8,6 +8,7 @@ use super::*;
 use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
 use crate::engine::qwen3::direct::{
     commands::Forms,
+    geometry::Geometry,
     layout::{Layout, Views},
     KV_CHUNK,
 };
@@ -281,7 +282,7 @@ pub(in super::super) fn glue(
     let cursor = private("cursor", 4)?;
     let mut out = BTreeMap::new();
     let tail_params = [512, 12, DIAGONAL_LIMIT];
-    for layer in (3..64).step_by(4) {
+    for &layer in &l.geom.attention {
         let name = |key: &str| format!("L{layer}_{key}");
         let qb = private(&name("qb"), x.query.bytes())?;
         let ao = private(&name("ao"), x.answer.bytes())?;
@@ -373,18 +374,14 @@ const fn shrinks(t: u32) -> bool {
 }
 
 pub(super) fn layer(name: &str) -> Option<usize> {
-    let l = name
-        .strip_prefix('L')?
-        .strip_suffix("_qk")?
-        .parse::<usize>()
-        .ok()?;
-    (l < 64 && l % 4 == 3).then_some(l)
+    // (only an attention layer has such a node)
+    name.strip_suffix("_qk").and_then(|_| super::super::layout::layer(name))
 }
 
 // TODO(rusty-bends-overhaul): substitute only the four attention nodes.
 // The preceding group owns KV writes and the following one consumes AO.
-pub(super) fn check_boundaries(parts: &[Section]) -> Result<()> {
-    let mut expected = (3..64).step_by(4);
+pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()> {
+    let mut expected = geom.attention.iter().copied();
     for part in parts {
         if let Some(l) = layer(&part.name) {
             if Some(l) != expected.next()
@@ -790,6 +787,19 @@ pub(in super::super) struct Bank<T> {
 pub(in super::super) struct Plan(Bank<Job>);
 
 impl Plan {
+    /// Every program, for `step::identity`.
+    #[cfg(test)]
+    pub(super) fn print(&self, lib: &Library, out: &mut impl std::fmt::Write) -> Result<()> {
+        write!(out, "{} {:?}", self.0.offset, self.0.forms)?;
+        for (k, j) in &self.0.jobs {
+            write!(out, "{k:?}")?;
+            match j {
+                Job::Copy(list) => write!(out, "{list:?}")?,
+                Job::Compute(s) => s.print(lib, out)?,
+            }
+        }
+        Ok(())
+    }
     /// The B operands of every FP32-output product in the resident
     /// programs of `t`-row tiles: the value pages those programs read.
     #[cfg(test)]
@@ -898,7 +908,7 @@ impl Plan {
             }
             let view = l.bind(slab, t, false)?;
             let other = l.bind(slab, t, true)?;
-            for layer in (3..64).step_by(4) {
+            for &layer in &l.geom.attention {
                 let span = |key: &str, n: u64| -> Result<Span> {
                     let name = format!("L{layer}_{key}");
                     let a = view.part(&name, n)?;
@@ -1051,7 +1061,7 @@ impl Plan {
         }
         let own = u64::from(host / t);
         let (view, other) = (l.bind(slab, t, false)?, l.bind(slab, t, true)?);
-        for layer in (3..64).step_by(4) {
+        for &layer in &l.geom.attention {
             let span = |key: &str, n: u64| -> Result<Span> {
                 let name = format!("L{layer}_{key}");
                 let a = view.part(&name, n)?;

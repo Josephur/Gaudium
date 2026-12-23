@@ -16,6 +16,7 @@ fn width(family: ModelFamily, seed: bool, widths: &[u64]) -> Result<u64, String>
         (MuseGlimmer, _, [] | [15]) => Ok(15),
         (Qwen35Dense, true, []) => Ok(7),
         (Qwen35Dense, true, [k @ (7 | 15)]) => Ok(*k),
+        (Qwen3, ..) => Err("DFusion does not learn on Direct Qwen3 yet. Use a DSpine drafter or none".into()),
         _ => Err(format!(
             "DFusion: unsupported Direct {} width {widths:?} for {family:?}",
             if seed { "seed" } else { "block drafter" }

@@ -13,8 +13,8 @@
 //!   prompt.
 //!
 //! The block verifiers (Qwen4 DFlash2 and DFusion) read their prompt in blocks and keep a position
-//! only at the end of a full text block ([`block_captures`]), so every row and indexer block below
-//! it is what a cold read writes; they park nothing.
+//! only at the end of a full block ([`block_captures`]), so every row and indexer block below it
+//! is what a cold read writes; they park nothing.
 //!
 //! - **On disk** ([`Disk`], `--prompt-store`): the live state of a kept position and the rows below
 //!   it go to a file, and a later process copies them back and holds them like a prompt it read.
@@ -929,6 +929,13 @@ pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligibl
     (keep, skip)
 }
 
+/// The next position behind row `pos` that `plan` keeps in tiles of `tile` rows: a prompt block
+/// that ends past it loses it ([`block_captures`]).
+// TODO(rusty-bends-overhaul): no position of the plan lies strictly between `pos` and the result.
+pub(super) fn next_capture(plan: &Plan, tile: u64, pos: u64) -> Option<u64> {
+    plan.captures.iter().filter_map(|&(k, _)| k.checked_mul(tile.max(1))).filter(|&at| at > pos).min()
+}
+
 /// Prompts of an engine kept on disk (`crate::prompt_store`): the live state behind a kept
 /// position and the chunks of [`Rows`] below it, moved through the session's staging buffer.
 pub(super) struct Disk {
@@ -1051,7 +1058,7 @@ fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
 /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows (`None`: it has none).
 // TODO(rusty-bends-overhaul): the row is a whole number of tiles, above 0 and below the last
 // token of the prompt.
-fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
+pub(super) fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
     let last = crate::verified::pc_anchor_tiles(len, tile) * tile;
     let row = match at {
         SaveAt::Last => last,
@@ -1309,6 +1316,10 @@ impl Snapshots {
             run_checked(session, program, guard)?;
         }
         Ok(())
+    }
+
+    pub(super) fn table_ref(&self) -> &PrefixCache {
+        &self.table
     }
 
     /// The table of kept positions, for an engine that plans its requests itself.
@@ -2096,7 +2107,8 @@ mod tests {
                 (self.dev.live, self.dev.draft) = (0, 0);
             } else {
                 // what the request takes over is what a cold pass of this prompt writes there:
-                // the rows, their indexer entries, the state and the drafter's context
+                // the rows, their indexer entries, the state and the drafter's context, whatever
+                // blocks either pass runs
                 let cold = cold_blocks(self.dev.shape, prompt, resume);
                 assert_eq!(&self.dev.rows[..resume], &cold.rows[..resume], "rows below {resume}");
                 let entries = resume / INDEX_ROWS;
@@ -2105,24 +2117,23 @@ mod tests {
                 assert_eq!(self.dev.draft, cold.draft, "drafter context at {resume}");
             }
             let mut pos = resume;
-            // the live state is the one a cold read of any longer prompt reaches at `pos`
+            // the live state is one a later request can go on from
             let mut consistent = true;
             while pos < n {
                 if cancel_at.is_some_and(|c| c <= pos) {
                     return self.stop_blocks(prompt, plan, pos, consistent);
                 }
-                let (w, image) = next_block(prompt, pos, block as usize);
+                let keep = next_capture(plan, tile, pos as u64).map(|at| at as usize);
+                let w = next_block(prompt, pos, block as usize, keep);
                 let last = pos + w == n;
-                target_block(&mut self.dev.rows, &mut self.dev.index, &mut self.dev.live, prompt, pos, w, image);
+                target_block(&mut self.dev.rows, &mut self.dev.index, &mut self.dev.live, prompt, pos, w);
                 if cancel_at.is_some_and(|c| c < pos + w) {
                     return self.stop_blocks(prompt, plan, pos, false);
                 }
                 draft_block(&mut self.dev.draft, &self.dev.rows, pos, w, last);
-                let eligible = !image && w == block as usize && !last;
+                let eligible = (pos + w).is_multiple_of(tile as usize) && !last;
                 let (keep, skip) = block_captures(plan, tile, pos as u64, (pos + w) as u64, eligible);
-                for slot in skip {
-                    self.table.skip_capture(slot);
-                }
+                assert!(skip.is_empty(), "a block of {w} rows from {pos} went past a position to keep");
                 if let Some(slot) = keep {
                     self.dev.keep(slot);
                 }
@@ -2158,31 +2169,32 @@ mod tests {
         }
     }
 
-    /// The block a block verifier runs at `pos`, `(rows, image)`: a block that would reach an
-    /// image token is an image block of [`IMAGE_ROWS`] rows (the blocks after it are off the tile
-    /// boundaries); a text block is `block` rows while that many are left, then a narrower one
-    /// (not the last when more than half a block is left), then the tail of the prompt.
-    fn next_block(prompt: &[i32], pos: usize, block: usize) -> (usize, bool) {
+    /// Rows of the block a block verifier runs at `pos`: one that would reach an image token is an
+    /// image block of [`IMAGE_ROWS`] rows. Before the next position to keep (`keep`) a text block
+    /// is the widest of `block`, half of it and [`IMAGE_ROWS`] rows that starts on a multiple of
+    /// its rows and does not run past it; behind the last one it is `block` rows while that many
+    /// are left, then a narrower one (not the last when more than half a block is left), then the
+    /// tail of the prompt.
+    fn next_block(prompt: &[i32], pos: usize, block: usize, keep: Option<usize>) -> usize {
         let left = prompt.len() - pos;
-        let w = if left < block && left > block / 2 { block / 2 } else { left.min(block) };
-        if prompt[pos..pos + w].contains(&IMAGE) {
-            (IMAGE_ROWS.min(left), true)
-        } else {
-            (w, false)
-        }
+        let image = |w: usize| prompt[pos..pos + w].contains(&IMAGE);
+        let w = match keep {
+            Some(at) => [block, block / 2].into_iter().find(|&w| pos.is_multiple_of(w) && pos + w <= at && !image(w)).unwrap_or(IMAGE_ROWS),
+            None if left < block && left > block / 2 => block / 2,
+            None => left.min(block),
+        };
+        if image(w) { IMAGE_ROWS.min(left) } else { w }
     }
 
     fn index_entry(rows: &[u64], entry: usize) -> u64 {
         rows[entry * INDEX_ROWS..(entry + 1) * INDEX_ROWS].iter().fold(0, |h, &r| mix(h, r))
     }
 
-    /// The target's pass over a block: each row's arithmetic depends on the block it runs in, an
+    /// The target's pass over a block: a row is the same in every block (measured on the card), an
     /// indexer entry is written with its last row, and the state reads every row.
-    #[allow(clippy::too_many_arguments)]
-    fn target_block(rows: &mut [u64], index: &mut [u64], live: &mut u64, prompt: &[i32], pos: usize, w: usize, image: bool) {
-        let arithmetic = mix(mix(pos as u64, w as u64), image as u64);
+    fn target_block(rows: &mut [u64], index: &mut [u64], live: &mut u64, prompt: &[i32], pos: usize, w: usize) {
         for p in pos..pos + w {
-            rows[p] = mix(row(prompt, p), arithmetic);
+            rows[p] = row(prompt, p);
             *live = mix(*live, rows[p]);
             if p % INDEX_ROWS == INDEX_ROWS - 1 {
                 index[p / INDEX_ROWS] = index_entry(rows, p / INDEX_ROWS);
@@ -2192,7 +2204,10 @@ mod tests {
 
     /// The drafter reads a block: a context pass, or behind the prompt's last block a proposal.
     fn draft_block(draft: &mut u64, rows: &[u64], pos: usize, w: usize, last: bool) {
-        *draft = rows[pos..pos + w].iter().fold(mix(*draft, 1 + last as u64), |h, &r| mix(h, r));
+        *draft = rows[pos..pos + w].iter().fold(*draft, |h, &r| mix(h, r));
+        if last {
+            *draft = mix(*draft, 1);
+        }
     }
 
     struct Cold {
@@ -2202,17 +2217,16 @@ mod tests {
         draft: u64,
     }
 
-    /// A cold block pass of `prompt` up to `upto` rows, which must be the end of one of its blocks.
+    /// A cold block pass of `prompt` that ends a block at `upto` rows.
     fn cold_blocks(shape: Shape, prompt: &[i32], upto: usize) -> Cold {
         let mut c = Cold { rows: vec![0; shape.rows as usize], index: vec![0; shape.rows as usize / INDEX_ROWS], live: 0, draft: 0 };
         let mut pos = 0;
         while pos < upto {
-            let (w, image) = next_block(prompt, pos, shape.block as usize);
-            target_block(&mut c.rows, &mut c.index, &mut c.live, prompt, pos, w, image);
-            draft_block(&mut c.draft, &c.rows, pos, w, pos + w == prompt.len());
+            let w = next_block(prompt, pos, shape.block as usize, Some(upto));
+            target_block(&mut c.rows, &mut c.index, &mut c.live, prompt, pos, w);
+            draft_block(&mut c.draft, &c.rows, pos, w, false);
             pos += w;
         }
-        assert_eq!(pos, upto, "a resume at {upto} inside a block of a cold pass");
         c
     }
 
@@ -2392,11 +2406,11 @@ mod tests {
         assert!(e.tier.last().restored);
     }
 
-    // A block verifier keeps a position only at the end of a full text block that is not the
-    // prompt's last: a next turn resumes there with the rows, the indexer entries below it, the
+    // A block verifier keeps a position only on its grid, at the end of a full block that is not
+    // the prompt's last: a next turn resumes there with the rows, the indexer entries below it, the
     // state and the drafter's context of a cold read (`Engine::blocks` checks each of them).
     #[test]
-    fn a_block_verifier_resumes_only_at_the_full_blocks_of_a_cold_read() {
+    fn a_block_verifier_resumes_on_its_grid_with_or_without_an_image_before() {
         let main: Vec<i32> = (1..=60).collect();
         let turn = |p: &[i32], more: std::ops::Range<i32>| [p, &more.collect::<Vec<_>>()].concat();
         // blocks 0..56 by 8 and a tail of 4: the anchor (48) and the ladder behind it are kept
@@ -2411,27 +2425,26 @@ mod tests {
         e.request(&odd, true, 7, None);
         let next = turn(&odd, 900..930);
         assert_eq!(e.request(&next, true, 3, None), Some(48));
-        // an image at row 20: the blocks behind it end off the tile boundaries, so the positions
-        // the plan keeps there are dropped, and the next turn reads its prompt again
+        // an image at row 20: the blocks behind it go back to the tile boundaries, so the next
+        // turn does not read the image again
         let mut pic = main.clone();
         pic[20] = IMAGE;
         let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
         e.request(&pic, true, 5, None);
-        assert_eq!(e.table.stats().held_positions, 0);
-        assert_eq!(e.request(&turn(&pic, 500..520), true, 5, None), Some(0));
-        // an image block that ends at a planned position (14..16, run because of the image at
-        // row 19) is no place to keep either: a next turn without that image runs 12..20 cold
+        assert_eq!(e.table.held_boundaries(), vec![24, 40, 48]);
+        assert_eq!(e.request(&turn(&pic, 500..520), true, 5, None), Some(48));
+        // a position between two images serves a next turn without the second one
         let mut two: Vec<i32> = (1..=36).collect();
         (two[2], two[19]) = (IMAGE, IMAGE);
         let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
         e.request(&two, true, 5, None);
-        assert_eq!(e.request(&turn(&two[..19], 500..531), true, 5, None), Some(0));
-        // with the image at row 60 every block before it is a full text block
+        assert_eq!(e.request(&turn(&two[..19], 500..531), true, 5, None), Some(16));
+        // an image at row 60, with a block of text behind it
         let mut late = turn(&main, 61..90);
         late[60] = IMAGE;
         let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
         e.request(&late, true, 5, None);
-        assert_eq!(e.request(&turn(&late, 500..520), true, 5, None), Some(56));
+        assert_eq!(e.request(&turn(&late, 500..520), true, 5, None), Some(80));
     }
 
     // A cancelled block pass keeps the state behind its last full block when it stops between
@@ -2448,16 +2461,15 @@ mod tests {
         assert_eq!(e.request(&main, true, 5, Some(21)), Some(0));
         assert_eq!(e.table.stats().held_positions, 0);
         assert_eq!(e.request(&main, true, 5, None), Some(0));
-        // two image blocks, two full blocks, a narrower block 20..24 that is not the last, and a
-        // tail: a cancel at 24 stops behind the narrower block, which a cold read of a longer
-        // prompt does not run, so nothing is kept there (a longer prompt resumes nowhere)
+        // an image at row 2 and a cancel at 24, behind the last position the plan keeps: the pass
+        // stops on the grid, so a longer prompt goes on from there
         let mut short: Vec<i32> = (1..=26).collect();
         short[2] = IMAGE;
         let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
         e.request(&short, true, 5, Some(24));
-        assert_eq!(e.table.stats().held_positions, 0);
+        assert_eq!(e.table.held_boundaries(), vec![8, 16, 24]);
         let longer = [short.clone(), (100..120).collect()].concat();
-        assert_eq!(e.request(&longer, true, 5, None), Some(0));
+        assert_eq!(e.request(&longer, true, 5, None), Some(24));
     }
 
     #[test]

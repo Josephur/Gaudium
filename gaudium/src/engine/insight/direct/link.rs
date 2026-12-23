@@ -90,7 +90,7 @@ impl Ask {
             None
         };
         Ok(Self {
-            observatory: o.observatory,
+            observatory: plan.is_some_and(|p| p.observe),
             radar,
             radar_layer: o.radar_layer.filter(|_| radar),
             probes,

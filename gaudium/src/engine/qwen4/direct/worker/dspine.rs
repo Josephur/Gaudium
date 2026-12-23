@@ -6,7 +6,6 @@ use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{
         direct_owner,
-        insight::direct::DirectPlan,
         mem_report::MemReport,
         rope::RopeScaling,
         qwen3::{
@@ -67,10 +66,13 @@ impl Kind {
 
 pub(super) struct Client {
     pub(super) kind: Kind,
+    /// The served model's family, for the live report.
+    family: crate::model_spec::ModelFamily,
     pub(super) max_ctx: u64,
     fp8: bool,
     /// FP8 K/V caches (`--kv-cache fp8`).
     kv8: bool,
+    /// The verify widths of the load (none without a drafter: every reply is K=0).
     widths: Vec<u64>,
     draft: PathBuf,
     // A DFusion seed verifier: no drafter checkpoint and one fixed width.
@@ -120,6 +122,8 @@ pub(crate) fn start_dspine(
     let (draft, widths, model) = if seed {
         let (width, model) = ds::seed_descriptor(cfg)?;
         (PathBuf::new(), vec![width], model)
+    } else if cfg.spec.is_none() {
+        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?)
     } else {
         let (draft, widths, model, _) = ds::descriptor(cfg)?;
         (draft.to_owned(), widths, model)
@@ -127,12 +131,7 @@ pub(crate) fn start_dspine(
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let plan = DirectPlan::new(
-        qwen3::tap_model(&model, cfg.kv_dtype),
-        cfg.max_ctx,
-        1,
-        cfg.probes_file.as_deref(),
-    )?;
+    let plan = ds::plan_taps(&model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     // The plans below refuse taps without a profile, and an idle profile
     // while a tap option is set.
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
@@ -143,6 +142,7 @@ pub(crate) fn start_dspine(
     let park = ds::park_told(cfg, profile.is_some())?;
     let client = Client {
         kind: Kind::DSpine,
+        family: model.family,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
         kv8: matches!(model.kv_dtype, KvDtype::KvFp8),
@@ -182,6 +182,7 @@ impl Client {
         };
         Ok(Self {
             kind: Kind::DFlash2,
+            family: crate::model_spec::ModelFamily::Qwen4Moe,
             max_ctx: cfg.max_ctx,
             fp8: false,
             kv8: false,
@@ -225,8 +226,8 @@ impl Client {
         w.send(self.park.1)?;
         fusion::send_store(w, cfg)
     }
-    pub(super) fn spec_info(&self) -> SpecInfo {
-        SpecInfo {
+    pub(super) fn spec_info(&self) -> Option<SpecInfo> {
+        (!self.widths.is_empty()).then(|| SpecInfo {
             method: if self.seed {
                 "dfusion"
             } else if self.kind == Kind::DFlash2 {
@@ -243,7 +244,7 @@ impl Client {
             } else {
                 SynDataType::Bf16
             }),
-        }
+        })
     }
     pub(super) fn set_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
         self.pending.clear();
@@ -292,12 +293,15 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
-    if !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
+    let seed = w.flag()?;
+    // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
+    let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
         return Err(bad("invalid worker draft widths"));
     }
     // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
     // no drafter path, and can never load a drafter checkpoint.
-    let method = if w.flag()? {
+    let method = if seed {
         if ks.len() != 1 || !draft_model.as_os_str().is_empty() {
             return Err(bad("invalid worker seed verifier"));
         }
@@ -305,7 +309,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     } else {
         SpecMethod::DSpine { draft_model }
     };
-    cfg.spec = Some(SpecConfig {
+    cfg.spec = (!plain).then(|| SpecConfig {
         method,
         draft_k: ks.into_iter().map(|x| x as u64).collect(),
     });
@@ -469,7 +473,7 @@ fn request_seed(w: &mut Link, rows: usize) -> io::Result<Option<Vec<i32>>> {
     match w.code()? {
         SEED => {
             let ids = w.recv_ids(MAX_WIDTH)?;
-            if ids.len() != rows || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB) {
+            if ids.len() != rows || ids.iter().any(|&id| id < 0 || id as usize >= w.vocab()) {
                 return Err(bad("invalid DFusion seed chain"));
             }
             Ok(Some(ids))
@@ -502,13 +506,14 @@ impl Remote {
         }
         w.flush()?;
         let adjusted = w.recv_words(MAX_WIDTH)?;
+        let vocab = w.vocab();
         // TODO(rusty-bends-overhaul): the parent may choose only members of
         // the corresponding candidate set and cannot replace the anchor.
         if adjusted[0] != ids[0]
             || adjusted[1..]
                 .iter()
                 .zip(candidates.as_chunks::<MAX_WIDTH>().0.iter().skip(1))
-                .any(|(id, row)| *id as usize >= VOCAB || !row.contains(id))
+                .any(|(id, row)| *id as usize >= vocab || !row.contains(id))
         {
             return Err(bad("invalid DFusion proposal"));
         }
@@ -584,7 +589,8 @@ impl Remote {
             let prompt = w.recv_ids(engine.max_ctx() as usize)?;
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
-            let extra_eos_ids = w.recv_ids(VOCAB)?;
+            let vocab = w.vocab();
+            let extra_eos_ids = w.recv_ids(vocab)?;
             let cache_prompt = w.flag()?;
             let rows = w.flag()?;
             let shortlist = w.flag()?;
@@ -688,7 +694,7 @@ impl Client {
             || prompt
                 .iter()
                 .chain(p.force_tokens.iter().flatten())
-                .any(|&id| id < 0 || id as usize >= VOCAB)
+                .any(|&id| id < 0 || id as usize >= w.vocab())
         {
             return Err("Direct worker needs a nonempty prompt and valid token IDs".into());
         }
@@ -727,7 +733,7 @@ impl Client {
             if self.kind == Kind::DFlash2 {
                 "Qwen4 Direct-SCAL"
             } else {
-                "Qwen3.8 Direct-SCAL"
+                ds::label(self.family)
             },
             if pin == 0 {
                 "K=0"
@@ -778,7 +784,7 @@ impl Client {
     ) -> io::Result<(Result<GenReport, String>, State)> {
         let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p);
         let mut reader =
-            (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), VOCAB as u64));
+            (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), w.vocab() as u64));
         let mut q4 = (self.kind == Kind::DFlash2).then(|| Picker::begin(p, prompt.len()));
         let rows = reader
             .as_ref()
@@ -1440,6 +1446,7 @@ mod tests {
             );
         });
         let mut client = Client {
+            family: crate::model_spec::ModelFamily::Qwen35Dense,
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: true,
@@ -1553,6 +1560,7 @@ mod tests {
 
     fn seed_client() -> Client {
         Client {
+            family: crate::model_spec::ModelFamily::Qwen35Dense,
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: false,
@@ -1606,7 +1614,7 @@ mod tests {
         let spec = round(&seed_client()).unwrap().spec.unwrap();
         assert!(matches!(spec.method, SpecMethod::DFusion));
         assert_eq!(spec.draft_k, [7]);
-        let info = seed_client().spec_info();
+        let info = seed_client().spec_info().unwrap();
         assert_eq!(
             (info.method, info.draft_k, info.drafter_matrix),
             ("dfusion", vec![7], None)
@@ -1621,8 +1629,16 @@ mod tests {
             matches!(&spec.method, SpecMethod::DSpine { draft_model } if draft_model == Path::new("draft"))
         );
         assert_eq!(spec.draft_k, [15, 7]);
-        assert_eq!(dspine.spec_info().method, "dspine");
-        assert!(dspine.spec_info().drafter_matrix.is_some());
+        assert_eq!(dspine.spec_info().unwrap().method, "dspine");
+        assert!(dspine.spec_info().unwrap().drafter_matrix.is_some());
+        // Without a drafter: no width, no path, no speculation in the child or the properties.
+        let mut plain = seed_client();
+        (plain.seed, plain.widths) = (false, vec![]);
+        assert!(round(&plain).unwrap().spec.is_none() && plain.spec_info().is_none());
+        plain.draft = "draft".into();
+        assert!(round(&plain).is_err());
+        (plain.seed, plain.draft) = (true, PathBuf::new());
+        assert!(round(&plain).is_err());
         // A seed never carries two widths or a drafter checkpoint.
         let mut wrong = seed_client();
         wrong.widths = vec![15, 7];

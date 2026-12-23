@@ -31,6 +31,9 @@ use super::{
     DIRECT_REACH as REACH,
 };
 const RING: u64 = 10_496;
+/// The positions behind a proposal the drafter reads, and its ring holds. A drafter trained
+/// without a window looks back this far too; the target itself always reads its whole context.
+const LOOK_BACK: u64 = 8192;
 
 /// The positions the programs of a served context `n` are built for: one K/V page at 4,096,
 /// the long programs above it, at least the native positions and above them the context itself.
@@ -52,8 +55,9 @@ fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
     }
     let n = program_context(n);
     let long = n > KV_CHUNK;
+    dc.window = dc.window.min(LOOK_BACK);
     dc.plan_context(n, if long { 3 * 512 + 512 } else { 16 }, true);
-    if (long && (dc.window != 8192 || dc.ring != RING)) || (!long && dc.ring != 0) {
+    if (long && (dc.window != LOOK_BACK || dc.ring != RING)) || (!long && dc.ring != 0) {
         return Err("incompatible Direct DSpine window".into());
     }
     Ok(())
@@ -160,17 +164,19 @@ fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> Gr
 use crate::engine::direct_fp8::CastShape;
 
 mod engine;
+mod geometry;
 mod runtime;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
-    descriptor, kept_config, load_with_transport, park_told, request_widths, seed_descriptor,
+    label,
+    descriptor, kept_config, load_with_transport, park_told, plain_descriptor, request_widths, seed_descriptor,
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;
-pub(crate) use nic::preflight;
+pub(crate) use nic::{plan as plan_taps, preflight};
 pub(crate) use readout::Readout;
 #[cfg(test)]
 mod tests;
