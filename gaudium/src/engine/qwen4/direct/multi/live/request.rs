@@ -476,9 +476,11 @@ impl Resident<'_, '_> {
             }
             let from = lane.pos;
             // A tile above 64 rows that would reach an image gives way to the narrower text tiles.
-            let clear = |t: usize| self.vision.as_ref().is_none_or(|v| !v.overlaps(from, t));
-            let fits: Vec<usize> = wide.iter().copied().filter(|&t| t <= 64 || clear(t)).collect();
-            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, &fits, lane.settled())?;
+            let fits = |from: usize| -> Vec<usize> {
+                let clear = |t: usize| self.vision.as_ref().is_none_or(|v| !v.overlaps(from, t));
+                wide.iter().copied().filter(|&t| t <= 64 || clear(t)).collect()
+            };
+            let (mut input, mut n) = prompt_block(prompt, from, lane.limit, &fits(from), lane.settled())?;
             let mut residual = None;
             let mut image = false;
             if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
@@ -491,7 +493,11 @@ impl Resident<'_, '_> {
                 }
             }
             let last = lane.pos + n == prompt.len();
-            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n))?;
+            // The tile this one leads to when it settles the lane. Another one reads its own rows.
+            let next = if last { None } else {
+                prompt_block(prompt, from + n, lane.limit, &fits(from + n), true).ok().map(|(tile, _)| tile)
+            };
+            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?;
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);

@@ -908,6 +908,33 @@ impl Qwen4Ple {
     }
 }
 
+/// The embedding rows of a prompt tile, read while the card runs the tile before it.
+pub(super) struct PleAhead {
+    ctx: PleContext,
+    tokens: Vec<i32>,
+    rows: Vec<u8>,
+}
+
+impl PleAhead {
+    /// Workers of one read ahead. It has a whole step's time, so it leaves the other cores alone.
+    const WORKERS: usize = 8;
+
+    /// The rows of `tokens` behind `ctx`. `None` when they cannot be read: the step that needs
+    /// them reads them itself and reports the fault.
+    pub(super) fn read(table: &Qwen4Ple, ctx: PleContext, tokens: Vec<i32>) -> Option<Self> {
+        let mut rows = vec![0; tokens.len() * table.config().ple_embed_dim as usize * 2];
+        table.lookup_with_worker_limit(&ctx, &tokens, &mut rows, Self::WORKERS).ok()?;
+        Some(Self { ctx, tokens, rows })
+    }
+
+    /// The rows, when they are those of exactly `tokens` behind `ctx`.
+    // TODO(rusty-bends-overhaul): a row depends on nothing but the context and the tokens, so
+    // rows read ahead for equal ones are the rows a lookup returns now.
+    pub(super) fn matching(self, ctx: &PleContext, tokens: &[i32]) -> Option<Vec<u8>> {
+        (self.ctx == *ctx && self.tokens == tokens).then_some(self.rows)
+    }
+}
+
 fn f32_row_to_bf16(src: &[u8], dst: &mut [u8]) {
     for (d, c) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
         d.copy_from_slice(&f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes());
@@ -1559,6 +1586,34 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn rows_read_ahead_serve_only_the_tile_they_were_read_for() {
+        let cfg = tiny_cfg();
+        let dir = temp_dir("ahead-ple");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
+        let table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let prompt = stream(96, 41);
+        let (first, next) = prompt.split_at(32);
+        let mut ctx = PleContext::new(&cfg);
+        ctx.advance(first);
+        let mut expected = vec![0; next.len() * cfg.ple_embed_dim as usize * 2];
+        table.lookup_bf16_bytes(&ctx, next, &mut expected).unwrap();
+        let read = || PleAhead::read(&table, ctx.clone(), next.to_vec()).unwrap();
+        assert_eq!(read().matching(&ctx, next).unwrap(), expected);
+        // Another context, another token or another width reads its own rows.
+        assert!(read().matching(&PleContext::new(&cfg), next).is_none());
+        let mut other = next.to_vec();
+        other[7] += 1;
+        assert!(read().matching(&ctx, &other).is_none());
+        assert!(read().matching(&ctx, &next[..32]).is_none());
+        // A table that cannot be read gives nothing here. The step's own lookup fails.
+        for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors")) {
+            std::fs::OpenOptions::new().write(true).open(f).unwrap().set_len(16).unwrap();
+        }
+        assert!(PleAhead::read(&table, ctx.clone(), next.to_vec()).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

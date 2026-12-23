@@ -14,7 +14,7 @@ use crate::{
     engine::{
         mem_report::MemReport,
         qwen4::HostPle,
-        qwen4_ple::PleContext,
+        qwen4_ple::{PleAhead, PleContext},
         ModelSpec,
     },
     live_report::LiveReporter,
@@ -279,6 +279,8 @@ struct Session<'s, 'p> {
     counters: Option<(Reports, Reports)>,
     /// Set when the prompt widths hold only their even programs.
     settle: Option<settle::Settle>,
+    /// Embedding rows of the next prompt tile, read during the last one.
+    ahead: Option<PleAhead>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -384,9 +386,11 @@ impl Session<'_, '_> {
         }
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
-        self.step_with(l, input, None, None).map(|(r, _)| r)
+        self.step_with(l, input, None, None, None).map(|(r, _)| r)
     }
-    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, commit_rows: Option<usize>) -> Result<(Reply, bool)> {
+    /// One step of `input`. A prompt tile commits `commit_rows` of its rows, and `next` is the
+    /// tile expected after it: its embedding rows are read while the card works.
+    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, commit_rows: Option<usize>, next: Option<Vec<i32>>) -> Result<(Reply, bool)> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
@@ -430,14 +434,21 @@ impl Session<'_, '_> {
         let rp_word = replay::encode_rp_control(l.rp_first, effective_commit, t, commit_capable)?;
         let span = |n: &str| pair.bindings.tensor(n, l.odd);
         let start = self.counters.map(|_| Instant::now());
-        let mut ple = vec![0; 4096 * t];
         let table = &self.ple.tables[0].1;
-        if cfg!(feature = "q4-direct-single") && commit_rows.is_some() && t <= 64 {
-            // Avoid spawning a worker per group of 16 embedding rows on short prompts.
-            table.lookup_with_worker_limit(&l.ctx, input, &mut ple, 8)?;
-        } else {
-            table.lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
-        }
+        let ahead = self.ahead.take().and_then(|a| a.matching(&l.ctx, input));
+        let ple = match ahead {
+            Some(rows) => rows,
+            None => {
+                let mut rows = vec![0; 4096 * t];
+                if cfg!(feature = "q4-direct-single") && commit_rows.is_some() && t <= 64 {
+                    // Avoid spawning a worker per group of 16 embedding rows on short prompts.
+                    table.lookup_with_worker_limit(&l.ctx, input, &mut rows, 8)?;
+                } else {
+                    table.lookup_bf16_bytes(&l.ctx, input, &mut rows)?;
+                }
+                rows
+            }
+        };
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
@@ -491,43 +502,59 @@ impl Session<'_, '_> {
         } else {
             t
         };
-        for part in &pair.programs[parity] {
-            let r = self.s.run(&part.program)?;
-            let routed_ok = if trimmed {
-                let batches_per_layer = route_batches(t as u64) as u32;
-                let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
-                    part.batches / batches_per_layer
-                } else {
-                    0
-                };
-                rows::trimmed_t64_counters(
-                    section_layers,
-                    active_rows,
-                    r.mme_patched.into(),
-                    r.mme_skipped.into(),
-                )
-            } else {
-                rows::counters(
-                    pair.widths,
-                    part.batches,
-                    r.mme_patched.into(),
-                    r.mme_skipped.into(),
-                )
-            };
-            if r.mme_passthrough != part.stock || !routed_ok {
-                return Err(format!(
-                    "T{t} step routing {}/{}/{} expected stock={}",
-                    r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
-                )
-                .into());
-            }
-            if let Some((stats, _)) = &mut self.counters {
-                stats.add(&r);
-            }
-            self.lease.verify()?;
-        }
+        // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
+        let (done, ahead) = std::thread::scope(|scope| {
+            let reader = next.map(|tokens| {
+                let mut ctx = l.ctx.clone();
+                ctx.advance(&input[..commit_rows.unwrap_or(t)]);
+                scope.spawn(move || PleAhead::read(table, ctx, tokens))
+            });
+            let done = (|| -> Result<()> {
+                for part in &pair.programs[parity] {
+                    let r = self.s.run(&part.program)?;
+                    let routed_ok = if trimmed {
+                        let batches_per_layer = route_batches(t as u64) as u32;
+                        let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
+                            part.batches / batches_per_layer
+                        } else {
+                            0
+                        };
+                        rows::trimmed_t64_counters(
+                            section_layers,
+                            active_rows,
+                            r.mme_patched.into(),
+                            r.mme_skipped.into(),
+                        )
+                    } else {
+                        rows::counters(
+                            pair.widths,
+                            part.batches,
+                            r.mme_patched.into(),
+                            r.mme_skipped.into(),
+                        )
+                    };
+                    if r.mme_passthrough != part.stock || !routed_ok {
+                        return Err(format!(
+                            "T{t} step routing {}/{}/{} expected stock={}",
+                            r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
+                        )
+                        .into());
+                    }
+                    if let Some((stats, _)) = &mut self.counters {
+                        stats.add(&r);
+                    }
+                    self.lease.verify()?;
+                }
+                Ok(())
+            })();
+            (done, reader.and_then(|r| r.join().ok()).flatten())
+        });
+        done?;
+        self.ahead = ahead;
         let readback = uploaded.map(|_| Instant::now());
-        let tokens = words(&self.buf.read(self.s, span("tokens")?)?)?;
+        // TODO(rusty-bends-overhaul): a tile without a vocabulary product never holds the prompt's
+        // last row, so no caller uses its tokens.
+        let tokens = if wide { vec![0; t] } else { words(&self.buf.read(self.s, span("tokens")?)?)? };
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
             return Err(format!("invalid row readout {tokens:?}").into());
         }
@@ -693,6 +720,7 @@ impl Setup {
             counters: None,
             // Set once the prompt widths are in.
             settle: None,
+            ahead: None,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -798,7 +826,7 @@ impl Memory {
         let layout = &plans.first().ok_or("missing target widths")?.layout;
         let banks = packed::catalog(&plans[0])?;
         for p in &plans[1..] {
-            if p.layout != *layout || p.max_ctx != plans[0].max_ctx || packed::catalog(p)? != banks {
+            if p.layout != *layout || p.max_ctx != plans[0].max_ctx || !packed::uses_only(p, &banks)? {
                 return Err("incompatible target layouts".into());
             }
         }
