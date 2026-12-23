@@ -790,6 +790,19 @@ pub(in super::super) struct Bank<T> {
 pub(in super::super) struct Plan(Bank<Job>);
 
 impl Plan {
+    /// Every program, for `step::identity`.
+    #[cfg(test)]
+    pub(super) fn print(&self, lib: &Library, out: &mut impl std::fmt::Write) -> Result<()> {
+        write!(out, "{} {:?}", self.0.offset, self.0.forms)?;
+        for (k, j) in &self.0.jobs {
+            write!(out, "{k:?}")?;
+            match j {
+                Job::Copy(list) => write!(out, "{list:?}")?,
+                Job::Compute(s) => s.print(lib, out)?,
+            }
+        }
+        Ok(())
+    }
     /// The B operands of every FP32-output product in the resident
     /// programs of `t`-row tiles: the value pages those programs read.
     #[cfg(test)]

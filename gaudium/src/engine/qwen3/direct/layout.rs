@@ -953,6 +953,27 @@ impl Layout {
 }
 
 #[cfg(test)]
+impl std::fmt::Debug for Layout {
+    /// Every address and size of the layout, for `step::identity`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} {:?} {:?} {:?}", self.fields, self.prompt, self.pool, self.constants)?;
+        write!(
+            f,
+            " {} {} {} {} {} {} {} {} {}",
+            self.weight_bytes,
+            self.pinned_kv,
+            self.kv_bytes,
+            self.state_end,
+            self.bytes,
+            self.prompt_rows,
+            self.served,
+            self.program,
+            u8::from(self.seed) * 4 + u8::from(self.kv8) * 2 + u8::from(self.fp8),
+        )
+    }
+}
+
+#[cfg(test)]
 mod local_tests {
     use super::*;
     use g2cf_exec::arena::Arena;

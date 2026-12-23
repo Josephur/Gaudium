@@ -291,6 +291,9 @@ pub(crate) struct Texts {
     pub(crate) files: BTreeMap<&'static str, Vec<u8>>,
     slots: BTreeMap<(&'static str, usize), Slot>,
     packed: PackedWindows,
+    /// Take the programs without reading their objects: a lowering to compare, never to stage.
+    #[cfg(test)]
+    pub(crate) unread: bool,
 }
 
 pub(crate) struct Bound<'k> {
@@ -306,6 +309,8 @@ impl Texts {
             files: BTreeMap::new(),
             slots: BTreeMap::new(),
             packed: PackedWindows::default(),
+            #[cfg(test)]
+            unread: false,
         }
     }
 
@@ -317,6 +322,12 @@ impl Texts {
                 return Err("conflicting static signatures".into());
             }
             return Ok(slot);
+        }
+        #[cfg(test)]
+        if self.unread {
+            self.programs.push(p);
+            self.slots.insert(key, self.programs.len() - 1);
+            return Ok(self.programs.len() - 1);
         }
         let file = match self.files.entry(p.file) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),

@@ -1,6 +1,8 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
 pub(super) mod chunk;
+#[cfg(test)]
+mod identity;
 mod list;
 mod order;
 pub(super) mod pages;
