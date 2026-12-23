@@ -606,7 +606,7 @@ fn form(p: Positions) -> usize {
 // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
 // same prompt.
 pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
-    use crate::{prompt_store::{kernels_id, switches, Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
+    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
     let Some(cfg) = &load.cfg.prompt_store else {
         return Ok(None);
     };
@@ -617,11 +617,6 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
             return Ok(None);
         }
     };
-    let identity = |dir: &std::path::Path, target: bool| -> Result<String> {
-        let mut h = Sha256::new();
-        crate::dfusion::checkpoint_fingerprint(dir, &mut h, target).map_err(|e| format!("{FLAG_DIR}: {}: {e}", dir.display()))?;
-        Ok(h.finalize_hex())
-    };
     let weights = if load.model.fp8_weights {
         let table = crate::engine::fp8_pack::act_path_of(&load.cfg);
         let table = std::fs::read(table).map_or("none".into(), |b| sha256_hex(&b)[..16].to_string());
@@ -630,40 +625,34 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
         "BF16".into()
     };
     let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
-    let drafter = match &load.proposals {
-        super::engine::Proposals::DSpine { draft, .. } => identity(draft, false)?,
-        _ => "none".into(),
+    let draft = match &load.proposals {
+        super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
+        _ => None,
     };
-    let kernels = kernels_id(&load.cfg.kernels_dir).map_err(|e| format!("{FLAG_DIR}: {e}"))?;
     let tiles = match (l.tall(), super::runtime::early_tiles()) {
         (false, _) => "256 rows",
         (true, true) => "512 rows",
         (true, false) => "512 rows, 256 below row 4096",
     }
     .to_string();
-    let target = identity(&load.cfg.model_dir, true)?;
+    let identity = Disk::identity("Qwen3.8 Direct 1", &load.cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &load.cfg.model_dir, draft)?;
     let live = live(l, slab.span(), true)?;
     let stores = [Positions::Native, Positions::Long].map(|p| {
         let rope = load.rope.rope(p);
         let mut h = Sha256::new();
         rope.inv.iter().for_each(|f| h.update_u64(f.to_bits()));
-        Ok(Store::new(cfg, Key(vec![
-            // (raise it when the order or meaning of the bytes changes)
-            ("engine", "Qwen3.8 Direct 1".into()),
-            ("gaudium", env!("CARGO_PKG_VERSION").into()),
-            ("kernels", kernels.clone()),
+        let mut key = identity.clone();
+        key.extend([
             ("prompt tiles", tiles.clone()),
-            ("switches", switches(&["GAUDIUM_DIRECT_"])),
-            ("target", target.clone()),
             ("weights", weights.clone()),
             ("K/V", kv.clone()),
-            ("drafter", drafter.clone()),
             ("positions", format!("{} frequencies {}, magnitude {}", rope.inv.len(), &h.finalize_hex()[..16], rope.magnitude)),
             ("layout", Disk::layout(&live, &rows)?),
-        ])))
+        ]);
+        Ok(Store::new(cfg, Key(key)))
     });
     let stores = stores.into_iter().collect::<Result<Vec<_>>>()?;
-    Ok(Some(Disk::new(stores, slab, live, rows)?))
+    Ok(Some(Disk::new(stores, vec![slab], live, rows)?))
 }
 
 /// Prompt reuse of the load's requests. The table counts only its kept positions: a request may
@@ -774,7 +763,7 @@ impl Reuse {
             } else {
                 0
             };
-            let saved = self.kept.restore_saved(s, disk, form(marks.positions), &ids, images, own, &guard(lease))?;
+            let saved = self.kept.restore_saved(s, disk, form(marks.positions), &ids, images, own, 0, &guard(lease))?.map(|r| r.plan);
             if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
                 // (the rows below the exact end may be another prompt's now)
                 self.book.end_lost();
@@ -822,7 +811,7 @@ impl Reuse {
             disk.plan(form(marks.positions), &ids, start.rows as u64, tile, self.book.may_park())?;
             // the state it starts from is the one to save
             let saved = match start.from {
-                From::Slot(_) => disk.save(s, start.rows as u64, &guard(lease)),
+                From::Slot(_) => disk.save(s, start.rows as u64, Some(Vec::new()), &guard(lease)),
                 _ => Ok(()),
             };
             if let Err(e) = saved {
@@ -836,7 +825,7 @@ impl Reuse {
     /// A prompt tile drained at `end` rows in bank `odd`; keep the state there if planned.
     pub(super) fn part_done(&mut self, s: &mut DagSession, lease: &Lease, end: usize, odd: bool, eligible: bool) -> Result<()> {
         if let Some(disk) = self.disk.as_mut().filter(|d| odd && eligible || d.due().is_some_and(|row| row < end as u64)) {
-            if let Err(e) = disk.save(s, end as u64, &guard(lease)) {
+            if let Err(e) = disk.save(s, end as u64, Some(Vec::new()), &guard(lease)) {
                 self.book.close(self.kept.table_mut(), false);
                 return Err(e);
             }

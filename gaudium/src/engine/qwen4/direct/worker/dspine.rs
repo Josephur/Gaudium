@@ -14,7 +14,6 @@ use crate::{
             spec::{readout::SpecInfo, SpecConfig, SpecMethod},
         },
     },
-    prompt_store::{self, SaveAt},
     synapse::ffi::SynDataType,
     verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
@@ -230,15 +229,7 @@ impl Client {
         w.tag(self.seed as u8)?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
-        let store = cfg.prompt_store.as_ref();
-        w.path(store.map_or(Path::new(""), |s| &s.dir))?;
-        w.send(match store.and_then(|s| s.save) {
-            None => 0,
-            Some(SaveAt::Last) => u64::MAX,
-            Some(SaveAt::Row(n)) => n,
-        })?;
-        w.send(store.map_or(0, |s| s.limit))?;
-        w.tag(store.is_some_and(|s| s.any_build) as u8)
+        fusion::send_store(w, cfg)
     }
     pub(super) fn spec_info(&self) -> Option<SpecInfo> {
         (!self.widths.is_empty()).then(|| SpecInfo {
@@ -335,17 +326,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     cfg.park_told = Some(park);
     cfg.park = None;
     // ... and the prompts on disk are the ones it was asked for
-    let (dir, save, limit, any_build) = (w.recv_path()?, w.recv()?, w.recv()?, w.flag()?);
-    cfg.prompt_store = (!dir.as_os_str().is_empty()).then(|| prompt_store::Config {
-        dir,
-        save: match save {
-            0 => None,
-            u64::MAX => Some(SaveAt::Last),
-            n => Some(SaveAt::Row(n)),
-        },
-        limit,
-        any_build,
-    });
+    fusion::recv_store(w, cfg)?;
     Ok(images)
 }
 
@@ -1275,6 +1256,7 @@ fn dflash_widths_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt_store::{self, SaveAt};
 
     #[test]
     fn memory_search_skips_smaller_pools_and_checks_the_full_ledger() {
