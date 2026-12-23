@@ -305,6 +305,9 @@ pub struct Qwen3Config {
     /// [Direct] The prefix parking a worker process was told to plan, `(slots, rows per slot)`:
     /// the process that plans the HBM decides it from `--prefix-park-gb` (`None` there).
     pub park_told: Option<(u64, u64)>,
+    /// [Direct Qwen3.8] Whether a long BF16 load runs 512-row prompt tiles, once the process that
+    /// plans the HBM has settled it (`direct::kept_config`); its worker is told. `None`: not settled.
+    pub direct_tall: Option<bool>,
     /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
     /// park): its own values, else the plain ones (`prefix_park::config_for`).
     pub park: Option<crate::prefix_park::Config>,
@@ -384,6 +387,7 @@ impl Qwen3Config {
             prefix_slots: 0,
             prefix_cache_asked: false,
             park_told: None,
+            direct_tall: None,
             park: crate::prefix_park::config_for(None),
             host_cache: None,
             cache_ram_asked: false,

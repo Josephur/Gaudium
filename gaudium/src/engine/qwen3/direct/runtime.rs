@@ -222,8 +222,8 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
 
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-pub(super) fn tall_pairs(long: bool, fp8: bool) -> bool {
-    long && fp8 && super::layout::pair512() && step::list_order() && step::row_split()
+pub(super) fn tall_pairs(layout: &Layout) -> bool {
+    layout.paired() && step::list_order() && step::row_split()
 }
 
 // Whether a program gathers a tile's embeddings: alone for a single tile or
@@ -998,7 +998,7 @@ fn command_profile(
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
         _ => 0,
     };
-    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1072,7 +1072,7 @@ pub(super) fn run(
     }
     let (gs, mut layout) =
         load.proposals
-            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
@@ -1164,7 +1164,7 @@ pub(super) fn run(
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
         let local = if layout.long() {
-            let bytes = super::layout::Local::bytes(load.model.fp8_weights);
+            let bytes = super::layout::Local::bytes(load.model.fp8_weights, layout.half_attention());
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct prompt and zero tile exceed SRAM".into());
             }
@@ -1175,12 +1175,17 @@ pub(super) fn run(
             Some(super::layout::Local::new(
                 buf.span(),
                 load.model.fp8_weights,
+                layout.half_attention(),
             )?)
         } else {
             None
         };
         // Probability slots of the 512-row attention pipeline.
-        let prob_sram = if layout.long() && layout.prompt_rows > 256 && step::pages::sram_prob() {
+        let prob_sram = if layout.long()
+            && layout.tall()
+            && layout.half_attention()
+            && step::pages::sram_prob()
+        {
             let bytes = step::pages::PROB_SRAM;
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct attention probabilities and zero tile exceed SRAM".into());
@@ -1244,7 +1249,7 @@ pub(super) fn run(
                     prompt_stages.push((kind, full, early, middle));
                 }
             }
-            if w == 512 && tall_pairs(layout.long(), load.model.fp8_weights) {
+            if w == 512 && tall_pairs(&layout) {
                 // Both tiles repeat the full-view 512-row lowering. The later
                 // one keeps private activations and reads its projection
                 // inputs from memory, since one bank of SRAM holds one tile.
@@ -1265,7 +1270,7 @@ pub(super) fn run(
                 let mut second = lib.alternative(|lib| {
                     step::lower(&g, b, lib, &cfg.kernels_dir, load.vision.is_some())
                 })?;
-                if step::pages::tall_glue() {
+                if step::pages::tall_glue() && layout.half_attention() {
                     for (parts, v) in [(&mut first, a), (&mut second, b)] {
                         let calls = step::pages::glue(
                             &layout,
@@ -1997,7 +2002,7 @@ impl Runner<'_> {
                 1
             } else if prefill {
                 // TODO(rusty-bends-overhaul): a 512-row tile is lowered only
-                // for long FP8 and starts aligned, past the first KV chunk
+                // for a long context and starts aligned, past the first KV chunk
                 // unless early tiles are enabled.
                 if tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles()) {
                     512
@@ -2525,7 +2530,7 @@ pub(super) fn plans(
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -2553,6 +2558,16 @@ pub(super) fn plans(
     base(park.as_ref())
 }
 
+/// Whether a settled load of `cfg` runs 512-row prompt tiles (one that is not settled does not).
+fn tall(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.direct_tall == Some(true)
+}
+
+/// Whether a BF16 load of `ctx` positions has 512-row prompt tiles at all.
+pub(super) fn may_be_tall(ctx: u64) -> bool {
+    ctx > super::KV_CHUNK && step::row_split()
+}
+
 /// The load asks for prefix parking, or was told what to park.
 fn parks(cfg: &crate::engine::EngineConfig) -> bool {
     cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)
@@ -2569,16 +2584,16 @@ pub(super) fn park_plan(
     if !parks(cfg) {
         return Ok(None);
     }
-    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
     if cfg.park_told.is_some() {
-        return super::reuse::park_for(cfg, &layout, model.fp8_weights, 0);
+        return super::reuse::park_for(cfg, &layout, 0);
     }
     let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
         .iter()
         .map(|r| r.total_bytes())
         .max()
         .unwrap_or(0);
-    super::reuse::park_for(cfg, &layout, model.fp8_weights, rest)
+    super::reuse::park_for(cfg, &layout, rest)
 }
 
 #[cfg(test)]

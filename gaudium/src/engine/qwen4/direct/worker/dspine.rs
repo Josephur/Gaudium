@@ -137,7 +137,7 @@ pub(crate) fn start_dspine(
     // while a tap option is set.
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
-    // (the kept positions are decided here, once, and the worker plans them as told)
+    // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
     let cfg = &ds::kept_config(cfg, profile.is_some())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
@@ -215,6 +215,7 @@ impl Client {
         w.send(kind)?;
         w.send(f64::to_bits(factor))?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
+        w.tag((cfg.direct_tall == Some(true)) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
@@ -284,6 +285,8 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         _ => return Err(bad("invalid worker positions")),
     };
     cfg.prefix_slots = u64::from(w.flag()?);
+    // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
+    cfg.direct_tall = Some(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
@@ -1626,6 +1629,18 @@ mod tests {
         for (kv8, name) in [(true, "fp8"), (false, "bf16")] {
             dspine.kv8 = kv8;
             assert_eq!(crate::core::kv_cache::kv_dtype_name(round(&dspine).unwrap().kv_dtype), name);
+        }
+        // so do the prompt tiles it settled on, as a settled choice
+        for asked in [None, Some(false), Some(true)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.direct_tall = asked;
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.direct_tall, Some(asked == Some(true)));
         }
         // the parent's parking plan reaches the worker, and nothing else is parked there
         let child = round(&dspine).unwrap();
