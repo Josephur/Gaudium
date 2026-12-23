@@ -669,6 +669,91 @@ static float e4m3_to_f32(uint8_t c) {
     return (c & 0x80) ? -v : v;
 }
 
+// The Direct attention preps with FP8 K/V: K is the BF16 prep's row times the table's K multiplier, V the retained FP8 copy
+// (gaudium_attn_vnat8) of the BF16 prep's row, and the queries give scores in 1/512 octaves against those keys. The decode
+// widths' FP8 queries are the prompt tiles' BF16 ones, rounded. Widening the keys and staging a page keep every value.
+static std::string case_attn_prep_kv8(Glue& g) {
+    constexpr uint64_t C = 512;
+    constexpr int32_t pos = 250;   // crosses a 256-row block of the V order
+    const float kmul = 8.0f, qmul = 32.0f;
+    auto fp8 = [](float x, uint8_t got) {   // `got` is x rounded to the nearest FP8 value, saturating at 240
+        const float y = e4m3_to_f32(got), clipped = std::max(-240.0f, std::min(240.0f, x));
+        if (std::signbit(y) != std::signbit(x) && y != 0.0f) return false;
+        for (unsigned c = 0; c < 256; ++c) {
+            const float z = e4m3_to_f32(static_cast<uint8_t>(c));
+            if (std::isfinite(z) && std::fabs(z) <= 240.0f && std::fabs(z - clipped) < std::fabs(y - clipped)) return false;
+        }
+        return true;
+    };
+    for (uint64_t T : {1u, 16u}) {
+        Buf qg(DATA_BF16, {12288, T}), k(DATA_BF16, {1024, T}), v(DATA_BF16, {1024, T}), qw(DATA_F32, {256}), kw(DATA_F32, {256});
+        Buf rc(DATA_F32, {128, C}), rs(DATA_F32, {128, C}), cur(DATA_I32, {1}), table(DATA_F32, {32});
+        std::mt19937 rng(2612);
+        std::normal_distribution<float> dist(0.0f, 3.0f);
+        for (Buf* z : {&qg, &k, &v})
+            for (size_t i = 0; i < z->count(); ++i) z->bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < 256; ++i) { qw.f32()[i] = 0.3f + 0.002f * i; kw.f32()[i] = 0.9f - 0.002f * i; }
+        for (size_t r = 0; r < C; ++r)
+            for (size_t l = 0; l < 128; ++l) {   // the lanes of the tables: {cos, cos, 1, 1} and {-sin, sin, 0, 0} per 64
+                const size_t part = (l & 63) >> 4;
+                const float a = float(r) / float(1 + (l & 15) + (l >> 6));
+                rc.f32()[128 * r + l] = part < 2 ? std::cos(a) : 1.0f;
+                rs.f32()[128 * r + l] = part == 0 ? -std::sin(a) : part == 1 ? std::sin(a) : 0.0f;
+            }
+        std::memcpy(cur.bytes.data(), &pos, 4);
+        for (unsigned h = 0; h < 4; ++h) { table.f32()[h] = qmul / 16.0f; table.f32()[4 + h] = kmul; }
+        table.f32()[16] = 1.0f / (qmul * kmul);
+        Buf q(DATA_BF16, {256, 6 * T, 4}), kc(DATA_BF16, {256, C, 4}), vc(DATA_BF16, {256, C, 4}), v8(DATA_F8_143, {256, C, 4});
+        Buf qp(DATA_BF16, q.sizes), qd(DATA_F8_143, q.sizes), kp(DATA_F8_143, kc.sizes), vp(DATA_F8_143, kc.sizes);
+        Buf kd(DATA_F8_143, kc.sizes), vd(DATA_F8_143, kc.sizes), wide(DATA_BF16, kc.sizes);
+        std::vector<Buf*> ins{&qg, &k, &v, &qw, &kw, &rc, &rs, &cur};
+        const std::vector<uint32_t> scalars{uint32_t(T), 0, 1, uint32_t(C)};
+        std::string e = simulate(g, "attn_prepr", ins, {&q, &kc, &vc}, scalars, nullptr, false, 28, T);
+        if (!e.empty()) return "bf16 prep: " + e;
+        e = simulate(g, "gaudium_attn_vnat8", {&vc}, {&v8}, {}, "GAUDIUM_AVNAT8_ELF");
+        if (!e.empty()) return "vnat8: " + e;
+        ins.push_back(&table);
+        e = simulate(g, "attn_preprk8", ins, {&qp, &kp, &vp}, scalars, nullptr, false, 28, T);
+        if (!e.empty()) return "prompt prep: " + e;
+        e = simulate(g, "attn_preprk8q", ins, {&qd, &kd, &vd}, scalars, nullptr, false, 28, T);
+        if (!e.empty()) return "decode prep: " + e;
+        e = simulate(g, "attn_kexp8", {&kp}, {&wide}, {}, nullptr, false, C / 16, 4);
+        if (!e.empty()) return "kexp8: " + e;
+        if (kp.bytes != kd.bytes || vp.bytes != vd.bytes) return "the two preps store different K/V";
+        if (vp.bytes != v8.bytes) return "V differs from the retained copy";
+        for (size_t i = 0; i < kc.count(); ++i) {
+            if (!fp8(bf16_to_f32(kc.bf16()[i]) * kmul, kp.bytes[i])) return "K at element " + std::to_string(i);
+            if (bf16_to_f32(wide.bf16()[i]) != e4m3_to_f32(kp.bytes[i])) return "widened K at element " + std::to_string(i);
+        }
+        int32_t worst = 0;
+        for (size_t i = 0; i < q.count(); ++i) {
+            // the BF16 prep rounds q / 16 once more before this multiply
+            const float expect = bf16_to_f32(q.bf16()[i]) * 738.6598609351492f / kmul;
+            worst = std::max(worst, bf16_ulps(f32_to_bf16(expect), qp.bf16()[i]));
+            if (!fp8(bf16_to_f32(qp.bf16()[i]), qd.bytes[i])) return "FP8 q at element " + std::to_string(i);
+        }
+        if (worst > 1) return "q is " + std::to_string(worst) + " bf16 units off";
+        g_note = "q within " + std::to_string(worst) + " bf16 unit";
+    }
+    // staging a page of FP8 keys: the visible rows of every head, widened
+    constexpr uint64_t rows = 4096, tile = 512;
+    const int32_t at = 4096 + 1024;
+    Buf cur(DATA_I32, {1}), keys(DATA_F8_143, {256, rows, 8}), values(DATA_F8_143, keys.sizes);
+    Buf sk(DATA_BF16, {256, rows, 4}), sv(DATA_F8_143, {256, rows, 4}), line(DATA_I32, {32});
+    std::memcpy(cur.bytes.data(), &at, 4);
+    std::mt19937 rng(77);
+    for (size_t i = 0; i < keys.count(); ++i) { keys.bytes[i] = uint8_t(rng() % 0x78); values.bytes[i] = uint8_t(rng() % 0x78); }
+    std::string e = simulate(g, "attn_stagek8", {&cur, &keys, &values}, {&sk, &sv, &line}, {uint32_t(tile), 24, 2048}, nullptr, false, 24);
+    if (!e.empty()) return "stage: " + e;
+    for (size_t h = 0; h < 4; ++h)
+        for (size_t i = 0; i < 256 * (1024 + tile); ++i) {
+            const size_t from = (4 + h) * rows * 256 + i, to = h * rows * 256 + i;
+            if (bf16_to_f32(sk.bf16()[to]) != e4m3_to_f32(keys.bytes[from]) || sv.bytes[to] != values.bytes[from])
+                return "staged row " + std::to_string(i / 256) + " of head " + std::to_string(h);
+        }
+    return "";
+}
+
 // The packed experts' expansion: bf16_rne(code * scale of the code's 128 x 128 block), every code against every block's own
 // scale, bit for bit; an entry with source -1 keeps what it held. The codes and the scales of an entry have their own indices
 // (codes in slots), and the form with two code tensors reads the second one past the first one's end.
@@ -1959,6 +2044,7 @@ static const Case CASES[] = {
     {"gdn_valid_rows", case_gdn_valid_rows},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
+    {"attn_prep_kv8", case_attn_prep_kv8},
     {"attn_combine_pair", case_attn_combine_pair},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
     {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},

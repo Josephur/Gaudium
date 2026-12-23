@@ -32,6 +32,12 @@ projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_h
 stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
 --mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
 
+Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
+and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to
+`--generate` commands (a DFusion seed without a learned head decodes at K = 0). It scores FP8
+against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
+there.
+
 ## Long context
 
 `--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's
