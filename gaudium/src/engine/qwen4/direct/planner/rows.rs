@@ -31,6 +31,8 @@ pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
 pub const MAX_CTX: u64 = 1_048_576;
 // The selection kernel ranks every four-token block of the context in one row.
 const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
+/// Residual rows a DFlash2 drafter reads of a finished target step.
+const TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
 /// MME tiles of one launched product: a single descriptor list.
 pub(in super::super) const LIST_TILES: u32 = 64;
 /// Independent lanes in the two-slot speculative replay layout.
@@ -82,6 +84,79 @@ impl Layout {
         self.pairs.len()
     }
 
+    /// `(offset, bytes)` of every cache whose rows are only appended: K, V and the indexer's key
+    /// rows and block entries of each attention layer. Each is one piece per 4,096-row chunk of
+    /// the context, in order.
+    // TODO(rusty-bends-overhaul): the caches are the regions between the weights and the state
+    // pairs, all of them.
+    pub(in super::super) fn row_caches(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<_> = self
+            .fixed
+            .values()
+            .filter(|r| r.offset >= self.weights && r.offset < self.weights + self.kv)
+            .map(|r| (r.offset, r.bytes))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// One region each for side 0 and side 1 of every state pair, laid out alike (`None`: this
+    /// layout does not keep the sides apart).
+    // TODO(rusty-bends-overhaul): both regions hold every pair at the same offset and nothing else.
+    pub(in super::super) fn sides(&self) -> Option<[(u64, u64); 2]> {
+        let side = |i: usize| {
+            let start = self.pairs.values().map(|p| p[i].offset).min()?;
+            let end = self.pairs.values().map(|p| p[i].offset + p[i].bytes).max()?;
+            Some((start, end.next_multiple_of(CACHE_LINE) - start))
+        };
+        let [even, odd] = [side(0)?, side(1)?];
+        let alike = self.pairs.values().all(|[a, b]| a.bytes == b.bytes && a.offset - even.0 == b.offset.wrapping_sub(odd.0));
+        (alike && even.1 == odd.1 && even.0 + even.1 <= odd.0).then_some([even, odd])
+    }
+
+    /// The state a prompt step that commits leaves on side 1, as copies onto side 0 that make it
+    /// the input of an even step at slot 0: the whole recurrent state, and row `slot` of the two
+    /// convolution states, moved to their row 0. `[from, to]` offsets with rows, row bytes and
+    /// pitch.
+    // TODO(rusty-bends-overhaul): the copies read committed side 1 rows only, write side 0 only,
+    // and cover the recurrent state and one row of each convolution state of every layer once.
+    pub(in super::super) fn commits(&self, slot: u64) -> Result<Vec<Commit>> {
+        const CONV: u64 = 8192 * 4;
+        if slot >= RING || self.sides().is_none() {
+            return Err("no committed state rows".into());
+        }
+        let mut out: Vec<Commit> = Vec::new();
+        for (kind, row) in [("S", None), ("cs", Some(3 * CONV)), ("ps", Some(9 * CONV))] {
+            let mut last: Option<(u64, u64)> = None;
+            let mut pairs: Vec<_> = self.pairs.iter().collect();
+            pairs.sort_by_key(|(_, p)| p[0].offset);
+            for (name, [even, odd]) in pairs {
+                if split_layer(name).is_none_or(|(_, k)| k != kind) {
+                    continue;
+                }
+                let bytes = row.unwrap_or(even.bytes);
+                if row.is_some_and(|r| r * RING != even.bytes) {
+                    return Err(format!("unexpected convolution state {name}"));
+                }
+                let from = odd.offset + row.map_or(0, |r| r * slot);
+                // Layers of one kind sit at one pitch: they join into one transfer.
+                match (&mut last, out.last_mut()) {
+                    (Some((at, pitch)), Some(c)) if even.offset > *at && (c.rows == 1 || even.offset - *at == *pitch) => {
+                        *pitch = even.offset - *at;
+                        *at = even.offset;
+                        c.pitch = *pitch;
+                        c.rows += 1;
+                    }
+                    _ => {
+                        out.push(Commit { from, to: even.offset, rows: 1, bytes, pitch: bytes });
+                        last = Some((even.offset, bytes));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // TODO(rusty-bends-overhaul): Every region is nonempty, cache-line aligned and disjoint from all earlier ones.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {
@@ -105,6 +180,16 @@ impl Layout {
         }
         Ok(self.bytes - start)
     }
+}
+
+/// One row-pitched copy of [`Layout::commits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) struct Commit {
+    pub from: u64,
+    pub to: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub pitch: u64,
 }
 
 /// A BF16 product with a fixed weight. Routed expert products are not here.
@@ -221,13 +306,14 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
             && split_layer(rest).is_some_and(|(_, field)| product.contains(&field))
 }
 
-// A grouped Direct pass publishes 64 slots of eight rows per list,
+// A grouped Direct pass publishes 64 slots of `grouped_slot_rows` rows per list,
 // independently of the (larger) graph's per-expert capacity. Only the
 // views consumed by multi::group::grouped reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
 fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
     let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
+    let list = 64 * crate::engine::mme_moe::grouped_slot_rows(rows);
     let mut reduced = Vec::new();
     let mut active = 0;
     for mut b in blocks.drain(..) {
@@ -241,7 +327,7 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
             let want = match field {
                 "mw_pos" => 32 * rows,
                 "mw_scnt" => 256 * lists,
-                "mw_xg2" | "mw_yb2" => 4096 * 512 * lists,
+                "mw_xg2" | "mw_yb2" => 4096 * list * lists,
                 _ => {
                     let Some((n, field)) =
                         field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
@@ -252,8 +338,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
                         continue;
                     }
                     match field {
-                        "GU" => 512 * 2048,
-                        "ACT" => 512 * 1024,
+                        "GU" => list * 2048,
+                        "ACT" => list * 1024,
                         _ => continue,
                     }
                 }
@@ -280,21 +366,13 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Resul
     Ok(())
 }
 
-/// Default wide prompt section count (`T = 128`: 4 ten-layer sections).
-pub(in crate::engine::qwen4::direct) const PROMPT_SECTIONS: usize = 4;
-
-/// Synchronous drain section count for committed wide prompt steps:
-/// - `T = 128`: 4 ten-layer sections (max 2,385 nodes/section, 131 Compact runs/section);
-/// - `T = 256`: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping every
-///   section well below `MAX_WINDOWED_NODES = 4096` and bounding live QSA gather scratch
-///   to one attention layer per drain).
-// TODO(rusty-bends-overhaul): every section covers whole layers and keeps logical nodes <= 4096.
-pub(in crate::engine::qwen4::direct) const fn prompt_sections(rows: u64) -> usize {
-    match rows {
-        256 => 10,
-        _ => PROMPT_SECTIONS,
-    }
-}
+/// Sections of a step that reuses scratch between its layers, drained one after the other: every
+/// wide prompt step, and a replay step past the indexer's completion window. Each holds three
+/// recurrent layers and one attention layer, whose scores and gathered rows are the largest
+/// buffers of a step (about 592 MiB at 64 rows and 1,048,576 positions).
+// TODO(rusty-bends-overhaul): every section covers whole layers, exactly one of them attention,
+// and keeps logical nodes <= 4096.
+pub(in crate::engine::qwen4::direct) const DRAINED_SECTIONS: usize = 10;
 
 // TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
 // section accessing any of its views. Every use outside a named layer, and
@@ -396,13 +474,7 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): a plan placed with prompt_lifetimes(n) is
     // lowered into exactly n synchronous sections of whole layers.
     pub(in crate::engine::qwen4::direct) fn drained_sections(&self) -> Option<usize> {
-        if self.prompt_only {
-            Some(prompt_sections(self.rows))
-        } else if self.striped_indexer {
-            Some(PROMPT_SECTIONS)
-        } else {
-            None
-        }
+        (self.prompt_only || self.striped_indexer).then_some(DRAINED_SECTIONS)
     }
 
     /// Plan the target rows of one step. The widths share every model region.
@@ -437,7 +509,7 @@ impl RowsPlan {
     ) -> Result<Self> {
         if !super::super::wide_prompt::is_wide_rows(rows) {
             return Err(format!(
-                "unsupported wide prompt width {rows} (only 128 and 256 are supported)"
+                "unsupported wide prompt width {rows} (supported: {:?})", super::super::wide_prompt::WIDE_ROWS
             ));
         }
         if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
@@ -461,7 +533,7 @@ impl RowsPlan {
             }
         }
         let order = schedule(&g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): each T=128/256 gathered plane and indexer score
+        // TODO(rusty-bends-overhaul): each wide tile's gathered plane and indexer score
         // fits the checked HBM scratch bound throughout its live sections.
         let mut blocks = lifetimes(
             &nodes,
@@ -496,7 +568,13 @@ impl RowsPlan {
             kept.push(b);
         }
         grouped_workspace(&mut kept, rows)?;
-        prompt_lifetimes(&nodes, &mut kept, prompt_sections(rows))?;
+        prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+        // The drafter reads its residual taps after the whole step.
+        for b in &mut kept {
+            if b.members.iter().any(|(name, _, _)| TAPS.contains(name)) {
+                b.last = DRAINED_SECTIONS - 1;
+            }
+        }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {
@@ -712,7 +790,7 @@ impl RowsPlan {
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
-            prompt_lifetimes(&nodes, &mut kept, PROMPT_SECTIONS)?;
+            prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -734,8 +812,13 @@ impl RowsPlan {
         layout.weights = layout.fixed(src.weights)?;
         layout.kv = layout.fixed(src.kv)?;
         let start = layout.bytes;
-        for (name, bytes) in src.pairs {
-            let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
+        // Side 0 of every pair, then side 1 in the same order, layers of one kind together: a
+        // prompt step's commit goes back to side 0 in a few long copies ([`Layout::commits`]).
+        let mut pairs: Vec<_> = src.pairs.into_iter().collect();
+        pairs.sort_by_cached_key(|(name, _)| split_layer(name).map(|(l, kind)| (kind.to_owned(), l)));
+        let even = pairs.iter().map(|(_, bytes)| layout.reserve(*bytes)).collect::<Result<Vec<_>>>()?;
+        for ((name, bytes), even) in pairs.into_iter().zip(even) {
+            let pair = [even, layout.reserve(bytes)?];
             layout.pairs.insert(name, pair);
         }
         layout.fixed(src.ckpts)?;

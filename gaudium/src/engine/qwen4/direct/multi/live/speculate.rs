@@ -26,9 +26,14 @@ pub(super) struct Device {
     clear: Span,
     areas: [ResidentBuffer; 3],
     widths: Vec<Width>,
+    /// The context programs of a prompt tile wider than the drafter's own widths, one per
+    /// [`SLICE`] of its rows.
+    wide: Vec<(usize, Vec<ProgramSet>)>,
     reset: reset::Reset,
     handles: Handles,
 }
+/// Rows of one drafter context program of a wider prompt tile.
+const SLICE: u64 = 64;
 impl Plans {
     pub(super) fn create(
         dir: &Path,
@@ -53,14 +58,22 @@ impl Plans {
         }
         let mut networks = Vec::new();
         let mut images = Images::default();
-        for target in targets.iter().filter(|v| v.rows > 1) {
+        for target in targets.iter().filter(|v| v.rows > 1 && !v.prompt_only) {
             if target.max_ctx != lmax {
                 return Err("draft and verifier contexts differ".into());
             }
             let p = ckpt.plan(spec, target.rows)?;
-            images.audit(&p, target, Mode::Full, pins)?;
-            images.audit(&p, target, Mode::Context, pins)?;
+            images.audit(&p, target, None, Mode::Full, pins)?;
+            images.audit(&p, target, None, Mode::Context, pins)?;
             networks.push(p);
+        }
+        // A wider prompt tile is read in slices by the 64-row network.
+        for wide in targets.iter().filter(|v| v.prompt_only) {
+            let own = targets.iter().find(|v| v.rows == SLICE).ok_or("a wide prompt tile without the 64-row width")?;
+            let p = networks.iter().find(|p| p.geometry.rows == SLICE).ok_or("missing 64-row drafter")?;
+            for row in (0..wide.rows).step_by(SLICE as usize) {
+                images.audit(p, own, Some((wide, row)), Mode::Context, pins)?;
+            }
         }
         let slab = networks.first().ok_or("no draft widths")?.storage.bytes();
         if networks.iter().any(|p| p.storage != networks[0].storage) {
@@ -120,6 +133,7 @@ impl Plans {
             mem,
             clear,
             widths,
+            wide: Vec::new(),
             reset,
             handles,
         };
@@ -136,10 +150,10 @@ impl Plans {
             .ok_or("width drift")?
             .bindings;
         let free = s.s.free_command_pages();
-        let all = drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Full)
+        let all = drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Full)
             .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?;
         let free = s.s.free_command_pages();
-        let context = match drafter::prepare(s.s, &self.images, handles, p, v, mem, Mode::Context) {
+        let context = match drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Context) {
             Ok(c) => c,
             Err(e) => {
                 let e = format!("context T{} ({free} pages available): {e}", p.geometry.rows);
@@ -157,6 +171,9 @@ impl Plans {
 
     /// Adds the drafter's programs for a target width loaded after [`Self::prepare`].
     pub(super) fn add_width(&self, s: &mut Session<'_, '_>, dev: &mut Device, rows: u64) -> Result<()> {
+        if rows > SLICE {
+            return self.add_wide(s, dev, rows);
+        }
         let Some(p) = self.networks.iter().find(|p| p.geometry.rows == rows) else {
             return Ok(());
         };
@@ -166,6 +183,29 @@ impl Plans {
         dev.widths.push(w);
         Ok(())
     }
+
+    /// The context programs of a wide prompt tile: all of its slices, or none stays prepared.
+    fn add_wide(&self, s: &mut Session<'_, '_>, dev: &mut Device, rows: u64) -> Result<()> {
+        let p = self.networks.iter().find(|p| p.geometry.rows == SLICE).ok_or("missing 64-row drafter")?;
+        let find = |t: u64| s.pairs.iter().find(|v| v.plan.rows == t).ok_or("width drift");
+        let (own, wide) = (&find(SLICE)?.bindings, &find(rows)?.bindings);
+        let mut slices = Vec::new();
+        for row in (0..rows).step_by(SLICE as usize) {
+            let free = s.s.free_command_pages();
+            let slice = Some(drafter::Slice { bindings: wide, row });
+            match drafter::prepare(s.s, &self.images, &mut dev.handles, p, own, slice, dev.mem, Mode::Context) {
+                Ok(c) => slices.push(c),
+                Err(e) => {
+                    let e = format!("context T{rows} row {row} ({free} pages available): {e}");
+                    let cleanup = super::super::cleanup::release_all(slices, |c| s.s.release(c.dag));
+                    return super::super::cleanup::finish(Err(e.into()), "release draft slices", cleanup);
+                }
+            }
+        }
+        dev.wide.push((rows as usize, slices));
+        Ok(())
+    }
+
     pub(super) fn load(
         &self,
         s: &mut Session<'_, '_>,
@@ -254,6 +294,25 @@ impl Device {
             s.s.verify_program(&v.all.dag)?;
             s.s.verify_program(&v.context.dag)?;
         }
+        for c in self.wide.iter().flat_map(|(_, slices)| slices) {
+            s.s.verify_program(&c.dag)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a full prompt tile wider than the drafter's widths as context, slice by slice.
+    // TODO(rusty-bends-overhaul): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
+    // the slices cover the tile once, in order.
+    fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, rows: usize) -> Result<()> {
+        let (_, slices) = self.wide.iter().find(|(t, _)| *t == rows).ok_or("missing wide draft context")?;
+        if slices.len() * SLICE as usize != rows || l.pos.checked_add(rows).is_none_or(|end| end > l.limit) {
+            return Err("invalid wide draft tile".into());
+        }
+        let cursor = self.width(SLICE as usize)?.at("cursor")?;
+        for (i, c) in slices.iter().enumerate() {
+            s.buf.put(s.s, cursor, &control(l.pos + i * SLICE as usize)?)?;
+            self.run(s, c)?;
+        }
         Ok(())
     }
     fn get(&self, s: &mut Session<'_, '_>, x: Span) -> Result<Vec<u8>> {
@@ -269,6 +328,10 @@ impl Device {
     /// What a kept prompt position holds of the drafter: everything a request reset clears.
     pub(super) fn kept(&self) -> [Span; 3] {
         [self.clear, self.mem.whole, self.mem.taps]
+    }
+    /// The allocations [`Self::kept`] lies in.
+    pub(super) fn areas(&self) -> [ResidentBuffer; 3] {
+        self.areas
     }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.run(s)?;
@@ -338,7 +401,15 @@ impl Device {
         prime: bool,
         context_only: bool,
     ) -> Result<Vec<i32>> {
-        let v = self.width(r.tokens.len())?;
+        let t = r.tokens.len();
+        if t > SLICE as usize {
+            if n != t || !prime || !context_only {
+                return Err("a wide prompt tile is context only".into());
+            }
+            self.read_wide(s, l, t)?;
+            return Ok(Vec::new());
+        }
+        let v = self.width(t)?;
         self.before(s, v, l, r, n, prime)?;
         if context_only {
             self.run(s, &v.context)?;

@@ -376,28 +376,32 @@ macro_rules! width {
     };
 }
 
-/// These programs have no dependency on the 64-entry replay ring.
-/// TODO(rusty-bends-overhaul): never admit acceptance or per-row state writes here.
-pub(super) fn wide_prompt_kernel(guid: &str, rows: u64) -> Option<Program> {
-    match guid {
-        "gaudium_gdn_gate"
-        | "gaudium_gdn_post"
-        | "gaudium_ple_gate"
-        | "gaudium_attn_prep"
-        | "gaudium_qsa_prep"
-        | "gaudium_qsa_score"
-        | "gaudium_qsa_select"
-        | "gaudium_qsa_gather"
-        | "gaudium_qsa_sp_softmax"
-        | "gaudium_qsa_sp_out"
-        | "gaudium_attn_post_f32" => match rows {
-            128 => width!(128, 64)(guid),
-            256 => width!(256, 64)(guid),
-            _ => None,
-        },
-        _ => None,
-    }
+macro_rules! wide_kernels {
+    ($($rows:literal),+) => {
+        /// These programs have no dependency on the 64-entry replay ring.
+        /// TODO(rusty-bends-overhaul): never admit acceptance or per-row state writes here.
+        pub(super) fn wide_prompt_kernel(guid: &str, rows: u64) -> Option<Program> {
+            match guid {
+                "gaudium_gdn_gate"
+                | "gaudium_gdn_post"
+                | "gaudium_ple_gate"
+                | "gaudium_attn_prep"
+                | "gaudium_qsa_prep"
+                | "gaudium_qsa_score"
+                | "gaudium_qsa_select"
+                | "gaudium_qsa_gather"
+                | "gaudium_qsa_sp_softmax"
+                | "gaudium_qsa_sp_out"
+                | "gaudium_attn_post_f32" => match rows {
+                    $($rows => width!($rows, 64)(guid),)+
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    };
 }
+super::wide_prompt::wide_widths!(wide_kernels);
 
 /// The pinned program of a sequence node in a step of `rows` packed rows
 /// (64-row single-lane replay ring).

@@ -129,6 +129,12 @@ the rest of the plan in the card's HBM. The parent decides and tells the worker 
 plan over the worker protocol; a worker that cannot rebuild it from its own layout fails its
 load. `--prefix-park-copy` does not apply: the response reports `copy: "edma"`.
 
+The context comes first. The kept positions (`--prefix-cache`, or the default) shrink to as many
+as fit beside it, down to none, and parking takes what is then left. The copies are prepared after
+the engine's own programs: when the card's command space has no room for those of a slot, the
+load goes on with the slots before it, down to none, and logs the count and the pages. The memory
+of the slots left out stays reserved, as planned.
+
 A request that is about to overwrite the held prompt parks it (rows, then rings); a later
 request whose prompt starts like a parked one gets it back (rows, then rings, then the kept
 position slot) before the table plans its prefill. A failed copy fails the request and frees
@@ -177,8 +183,9 @@ as it does from the card.
 | 0.2 GiB | none: it holds no slot of 0.21 GiB, and the load log says so |
 
 Each slot adds four eDMA programs prepared at load (rows out and back: three copies of at most
-32 MiB each way; state out and back: one copy each way). This engine has one command set, so
-there is nothing slower to fall back to: if the programs do not fit, the load fails. Without
+32 MiB each way; state out and back: one copy each way). They are prepared after the engine's own
+programs, in the command space those leave: when it has no room for the copies of a slot, the
+load goes on with the slots before it, down to none, and logs the count and the pages. Without
 `--prefix-park-gb` for the model the memory plan, the programs and the speed are unchanged.
 
 The parent plans the slots and tells the worker their count and rows over the worker protocol;
@@ -213,19 +220,26 @@ the ones a request with `cache_prompt: false` gets.
   where the prompt pass wrote them. A resume reads them there and restores no row. The rows past
   the resume position hold what an earlier request wrote instead of zeros. The readers mask
   them, as they mask the rows a rejected draft leaves behind the cursor.
-- **Where a position is kept:** at the end of a full text block that is not the prompt's last
-  (the widest prompt width the load has: 64, 32 or 8 rows). Every block before it is then the one a cold read of
-  any longer prompt runs, every indexer block entry below it is complete, and the drafter has
-  read it as context. A position the plan keeps that a block goes past is dropped, for example
-  after an image that leaves the blocks off those boundaries. A
-  cancelled prompt pass keeps the position it stops at if its last block was such a block. A request at
+- **Where a position is kept:** on multiples of 64 rows (of the widest prompt width on a load
+  whose widest is 32 or 8), at the end of a full block that is not the prompt's last. Every indexer
+  block entry below it is then complete, and the drafter has read it as context. The state there
+  does not depend on the widths of the blocks before it, so a request may resume at a position
+  that its own cold read would cross inside a 256-row block.
+- **The prompt pass goes by those positions:** no block runs past a position the plan keeps, and
+  after an image, which leaves the pass on a multiple of 8 rows only, 8- and 32-row blocks lead
+  back to a multiple of 64. A prompt with images also keeps the last position up to the end of
+  its last image, so another question on the same image reads less than 64 rows of it again.
+- **Cancelled and K=0 requests:** a
+  cancelled prompt pass keeps the position it stops at if that is a multiple of 64. A request at
   K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
   drafter does not read its prompt.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
   positions`). The context comes first: the count, given with `--prefix-cache`
   or the default, shrinks to as many as fit beside the rest of the plan, down to none, and the
-  load logs how many it keeps and why. Each position adds two eDMA programs, prepared at load; the start log
-  gives their command pages and the pages still free.
+  load logs how many it keeps and why. Each position adds two eDMA programs, prepared at load
+  after every other program, the wide prompt widths included: where the command space is short, a
+  position is left out, not a width that speeds up every prompt. The start log gives their command
+  pages and the pages still free.
 
 ## Qwen3.8 Direct
 

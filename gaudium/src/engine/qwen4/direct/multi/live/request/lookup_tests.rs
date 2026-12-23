@@ -328,7 +328,7 @@ fn simulate_generate(
 
     // ---- Prefill ----
     while lane.pos < prompt.len() {
-        let (input, n) = prompt_block(prompt, lane.pos, lane.limit, &[32, 64])?;
+        let (input, n) = prompt_block(prompt, lane.pos, lane.limit, &[32, 64], lane.settled(), None)?;
         let last = lane.pos + n == prompt.len();
         let mut r = target_step(&lane, &input, &committed_stream)?;
         let committed = lane.pos + n;

@@ -163,6 +163,8 @@ pub struct PrefixCache {
     /// A single-row K=0 engine uses the same graph at every input position.
     /// It can re-evaluate just the final prompt row to produce the first token.
     one_row_tail: bool,
+    /// Keep the position at the end of the last image too ([`Self::keep_behind_images`]).
+    behind_images: bool,
     slots: Vec<Slot>,
     /// Prompt whose prefill wrote the K/V rows now on the device (and the one row behind them
     /// that a cancelled prefill did not get to: `keep_stop`).
@@ -239,6 +241,7 @@ impl PrefixCache {
         Self {
             tile,
             one_row_tail: false,
+            behind_images: false,
             slots: vec![
                 Slot {
                     state: PcSlot::PcEmpty,
@@ -273,6 +276,23 @@ impl PrefixCache {
             one_row_tail: true,
             ..Self::new(1, slots, slot_bytes, true, 0)
         }
+    }
+
+    /// A table that also keeps the last position up to the end of a prompt's last image: an image
+    /// is the slowest part of a prompt to read again, and the ladder behind the prompt's end need
+    /// not have a position near it. The text behind the image may then change from its first
+    /// token; less than a tile of the image is read again.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn keep_behind_images(self) -> Self {
+        Self { behind_images: true, ..self }
+    }
+
+    /// Keeps the first `n` slots of a table nothing is held in yet, or no reuse at all.
+    // TODO(rusty-bends-overhaul): afterwards the table names no slot past `n`.
+    pub(crate) fn keep_first(&mut self, n: u64) {
+        self.slots.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+        self.stats.slots = self.slots.len() as u64;
+        self.supported &= !self.slots.is_empty();
     }
 
     pub fn enabled(&self) -> bool {
@@ -437,12 +457,18 @@ impl PrefixCache {
         } else {
             pc_anchor_tiles(p, tile)
         };
+        let mut keep: Vec<(u64, u64)> = (0..self.slots.len() as u64)
+            .map(|rank| (pc_ladder_tiles(anchor, rank), rank))
+            .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
+            .collect();
+        // TODO(rusty-bends-overhaul): the position at an image's end is a table position no row of
+        // the text behind the image lies below, and it never takes the slot of the position
+        // nearest the prompt's end.
+        if let Some(im) = images.last().filter(|_| self.behind_images) {
+            keep.insert(keep.len().min(1), (im.start.saturating_add(im.len) / tile, 0));
+        }
         let mut captures: Vec<(u64, usize)> = Vec::new();
-        for rank in 0..self.slots.len() as u64 {
-            let k = pc_ladder_tiles(anchor, rank);
-            if !pc_capture_ok(k, resume_tiles, p, tile) {
-                break;
-            }
+        for (k, rank) in keep {
             if captures.iter().any(|&(t, _)| t == k) {
                 continue;
             }
@@ -454,6 +480,10 @@ impl PrefixCache {
             {
                 s.seq = self.seq;
                 s.rank = s.rank.min(rank);
+                continue;
+            }
+            // (the position at an image's end may lie before the resume point, or be row 0)
+            if !pc_capture_ok(k, resume_tiles, p, tile) {
                 continue;
             }
             // the tile that writes position k is tile k - 1; the resume slot is read by tile
@@ -850,6 +880,42 @@ mod tests {
     /// rows. Shared rows taken against the copied rows alone end where they do, and the resume
     /// rule (a shared row past the resume point) then resumes nowhere.
     #[test]
+    fn the_position_at_an_images_end_is_kept_and_never_costs_the_one_nearest_the_end() {
+        let im = |start, len| ImageId { start, len, rows: 1, cols: len, pixels: [1, 1] };
+        // an image that ends in the first tile has no position, one that ends on a tile has it there
+        for (len, first) in [(53, None), (54, Some(1)), (55, Some(1)), (118, Some(2))] {
+            let mut t = PrefixCache::new(64, 8, 1, true, 0).keep_behind_images();
+            let plan = t.plan(&vec![3; 9_000], &[im(10, len)], true, false);
+            assert_eq!(plan.captures.iter().map(|c| c.0).min().filter(|&k| k < 5), first, "{len}");
+        }
+        let prompt = vec![3; 20_000];
+        let images = [im(100, 1_000)];
+        for slots in 1..=8 {
+            let tiles = |t: PrefixCache| {
+                let mut t = t;
+                t.plan(&prompt, &images, true, false).captures.iter().map(|c| c.0).collect::<Vec<_>>()
+            };
+            let plain = tiles(PrefixCache::new(64, slots, 1, true, 0));
+            let mut want = plain.clone();
+            want.insert(1, 17);
+            want.truncate(slots as usize);
+            assert!(!plain.contains(&17));
+            assert_eq!(tiles(PrefixCache::new(64, slots, 1, true, 0).keep_behind_images()), want);
+        }
+        // later turns of the chat keep it while their own positions come and go
+        let mut t = PrefixCache::new(64, 8, 1, true, 0).keep_behind_images();
+        for turn in 1..30 {
+            let prompt = vec![3; 20_000 + 700 * turn];
+            let plan = t.plan(&prompt, &images, true, false);
+            assert!(turn == 1 || plan.resume > 1_100 && plan.captures.iter().all(|c| c.0 != 17));
+            t.tiles_done(&prompt, &images, prompt.len() as u64 / 64);
+            t.prefill_end(&prompt, &images, prompt.len() as u64);
+            t.request_end(true, prompt.len() as u64);
+            assert!(t.held_boundaries().contains(&(17 * 64)), "turn {turn}");
+        }
+    }
+
+    #[test]
     fn a_fork_resumes_at_the_copied_rows_with_the_whole_source_prompt_shared() {
         let src = prompt(3000, 9);
         let (tiles, rows) = (5u64, 5 * T);
@@ -1194,6 +1260,17 @@ mod tests {
         assert_ne!(pixel_digest(&a, (2, 2)), pixel_digest(&b, (2, 2)));
         assert_ne!(pixel_digest(&a, (2, 2)), pixel_digest(&a, (1, 4)));
         assert_ne!(pixel_digest(&a[..4093], (2, 2)), pixel_digest(&a[..4094], (2, 2)));
+    }
+
+    #[test]
+    fn a_table_keeps_the_slots_that_could_be_prepared() {
+        let mut t = PrefixCache::new(512, 4, 100, true, 0);
+        t.keep_first(2);
+        assert_eq!((t.slot_count(), t.stats().slots, t.enabled()), (2, 2, true));
+        let ids: Vec<i32> = (0..9000).collect();
+        assert!(t.plan(&ids, &[], true, true).captures.iter().all(|&(_, slot)| slot < 2));
+        t.keep_first(0);
+        assert_eq!((t.slot_count(), t.stats().slots, t.enabled()), (0, 0, false));
     }
 
     #[test]
