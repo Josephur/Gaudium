@@ -733,7 +733,7 @@ $(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GL
 # Their glue is libgaudium_ik.so, a plugin of its own beside the other glue libraries.
 IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_gin_gaudi2.c: ik_mgate:ik_mgate_gaudi2.c: ik_mgatef:ik_mgate_gaudi2.c:-DFG_F32 \
   ik_norm:ik_norm_gaudi2.c: ik_save:ik_save_gaudi2.c: ik_conva:ik_conv_gaudi2.c: ik_convm:ik_conv_gaudi2.c:-DMLP ik_qprep:ik_qprep_gaudi2.c: \
-  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: \
+  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: ik_moe_act_b:ik_moe_act_gaudi2.c:-DBLOCKS \
   ik_argmax:ik_argmax_gaudi2.c: ik_qprep8:ik_qprep_gaudi2.c:-DKV8 ik_kvprep8:ik_kvprep_gaudi2.c:-DKV8 ik_softmax8:ik_softmax_gaudi2.c:-DKV8 ik_combine8:ik_combine_gaudi2.c:-DKV8
 # $(1) object stem, $(2) source, $(3) variant flags
 define IK_RULE
@@ -760,7 +760,9 @@ IK_FAST_KERNELS := ik_route_r:ik_route_r_gaudi2.c: ik_w4_plan:ik_w4_plan_gaudi2.
   ik_w8_gu:ik_w4_mv_gaudi2.c:-DGU+-DW8 ik_w8_dn:ik_w4_mv_gaudi2.c:-DW8 \
   ik_w4_comb:ik_w4_comb_gaudi2.c: ik_softcap:ik_softcap_gaudi2.c: ik_mcap:ik_mcap_gaudi2.c: \
   ik_deq_w4_gu:ik_deq_gaudi2.c:-DGU ik_deq_w4_dn:ik_deq_gaudi2.c: \
-  ik_deq_w8_gu:ik_deq_gaudi2.c:-DGU+-DW8 ik_deq_w8_dn:ik_deq_gaudi2.c:-DW8
+  ik_deq_w8_gu:ik_deq_gaudi2.c:-DGU+-DW8 ik_deq_w8_dn:ik_deq_gaudi2.c:-DW8 \
+  ik_deq_w4_gu_b:ik_deq_gaudi2.c:-DGU+-DBLOCKS ik_deq_w8_gu_b:ik_deq_gaudi2.c:-DGU+-DW8+-DBLOCKS \
+  ik_w4_gu_d:ik_w4_mv_gaudi2.c:-DGU+-DIK_MV_MAXN=2 ik_w8_gu_d:ik_w4_mv_gaudi2.c:-DGU+-DW8+-DIK_MV_MAXN=2
 define IK_FAST_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(IK_MV_DEPS) | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
@@ -874,7 +876,7 @@ $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
 $(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
-$(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum,$(eval $(call Q4X_RULE,$(k))))
 $(KDIR)/direct_rows_group128_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP128 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_group128_gaudi2.o
@@ -891,7 +893,7 @@ $(KDIR)/direct_mcomb_pad_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | 
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPAD_ZERO -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_mcomb_pad_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_mcomb_pad_gaudi2.asm
-$(KDIR)/direct_df_cast_gaudi2.o $(KDIR)/direct_df_fold_sum_gaudi2.o: $(TPC_SRC)/direct_df_lanes.h
+$(KDIR)/direct_df_cast_gaudi2.o $(KDIR)/direct_df_fold_sum_gaudi2.o $(KDIR)/direct_f32_sum_gaudi2.o: $(TPC_SRC)/direct_df_lanes.h
 # Direct-SCAL exact BF16 top-64 logit shortlist (stage 1 per-chunk + stage 2 merge, no SFU LUTs).
 $(KDIR)/direct_shortlist1_gaudi2.o: $(TPC_SRC)/direct_shortlist_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -x c++ -c $(notdir $<) -o $@
