@@ -518,6 +518,12 @@ impl Q4BatchLaneServer {
         let mut argmax = Vec::new();
         let mut any_active = false;
 
+        if b > 1 {
+            self.ple.tables[0].1.request(self.slots.iter().flatten().filter_map(|st| {
+                let next = st.prompt.get(st.pos..st.pos + 1).or_else(|| st.generated.last().map(std::slice::from_ref))?;
+                Some((&st.auxiliary.ple, next))
+            }));
+        }
         for i in 0..b {
             if let Some(st) = self.slots[i].as_mut() {
                 any_active = true;

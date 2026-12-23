@@ -64,6 +64,9 @@ impl Tier {
                 host: vec![0; bytes],
                 ..Batch::default()
             };
+            if inputs.len() > 1 {
+                table.request(inputs.iter().filter(|(ids, _)| ids.len() <= 8).map(|&(ids, ctx)| (ctx, ids)));
+            }
             let mut slices = out.host.as_mut_slice();
             for &(ids, ctx) in inputs {
                 let (dst, next) =

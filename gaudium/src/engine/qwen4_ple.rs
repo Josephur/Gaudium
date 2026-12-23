@@ -51,6 +51,7 @@ pub(crate) fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
 
+use super::file_awake::FileAwake;
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::hostmem::{Admitted, AnonMap};
 use crate::json::JsonValue;
@@ -332,6 +333,8 @@ pub struct Qwen4Ple {
     shard_rows: u64,
     shards: Vec<ShardRef>,
     files: Vec<File>,
+    /// Its reads run while rows are looked up in the files.
+    awake: FileAwake,
     resident: Option<AnonMap>,
     conv_state_len: u64,
 }
@@ -488,6 +491,7 @@ impl Qwen4Ple {
             ));
         }
         let mut files: Vec<File> = Vec::new();
+        let mut paths = Vec::new();
         let mut file_of: HashMap<String, usize> = HashMap::new();
         let mut shards = Vec::with_capacity(metas.len());
         for (name, m) in &metas {
@@ -505,10 +509,12 @@ impl Qwen4Ple {
             let file = match file_of.get(&m.shard_name) {
                 Some(&i) => i,
                 None => {
-                    let f = File::open(dir.join(&m.shard_name))
+                    let path = dir.join(&m.shard_name);
+                    let f = File::open(&path)
                         .map_err(|e| format!("{}: {e}", m.shard_name))?;
                     advise(&f, 0, 0, FileAdvice::Random);
                     files.push(f);
+                    paths.push(path);
                     file_of.insert(m.shard_name.clone(), files.len() - 1);
                     files.len() - 1
                 }
@@ -530,6 +536,7 @@ impl Qwen4Ple {
             shard_rows,
             shards,
             files,
+            awake: FileAwake::new(paths),
             resident: None,
             conv_state_len,
         })
@@ -599,6 +606,7 @@ impl Qwen4Ple {
     /// authoritative, including on filesystems that ignore the advice.
     pub(super) fn prefetch_cached_row(&self, row: u32) {
         if let Ok((_, file, at, width)) = self.cached_span(row) {
+            self.awake.touch();
             advise(&self.files[file], at, width as u64, FileAdvice::WillNeed);
         }
     }
@@ -649,6 +657,7 @@ impl Qwen4Ple {
 
     pub(super) fn close_backing(&mut self) {
         self.files.clear();
+        self.awake = FileAwake::default();
     }
 
     pub(super) fn resident_bytes(&self) -> Option<u64> {
@@ -682,6 +691,7 @@ impl Qwen4Ple {
             })?;
         }
         self.resident = Some(table);
+        self.awake = FileAwake::default();
         Ok(())
     }
 
@@ -703,6 +713,21 @@ impl Qwen4Ple {
             ctx,
             tokens,
         )
+    }
+
+    /// Asks for the rows of several sequences before the first is waited for, `inputs` being each
+    /// one's context and tokens. Lookups still read every row themselves and report its faults.
+    pub(super) fn request<'a>(&self, inputs: impl Iterator<Item = (&'a PleContext, &'a [i32])>) {
+        if self.resident.is_some() {
+            return;
+        }
+        for (ctx, tokens) in inputs {
+            for row in self.ngram_rows(ctx, tokens) {
+                if let Ok(row) = u32::try_from(row) {
+                    self.prefetch_cached_row(row);
+                }
+            }
+        }
     }
 
     /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the
@@ -746,6 +771,7 @@ impl Qwen4Ple {
             }
             return Ok(());
         }
+        self.awake.touch();
         if tokens.len() <= 8 || rows.len() <= 32 {
             // Keep short verify blocks on the decode thread. Issue readahead first so the kernel
             // queues their page reads concurrently, then read each row.
@@ -1435,6 +1461,29 @@ mod tests {
             assert!(table.read_cached_row(0, &mut [0; 256]).is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn rows_asked_for_ahead_are_the_rows_looked_up() {
+        let cfg = tiny_cfg();
+        let dir = temp_dir("request");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
+        let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let mut ctx = PleContext::new(&cfg);
+        let lookup = |table: &Qwen4Ple, ctx: &PleContext, id: i32| {
+            let mut out = vec![0; cfg.ple_embed_dim as usize * 2];
+            table.lookup_bf16_bytes(ctx, &[id], &mut out).map(|()| out)
+        };
+        let plain = lookup(&table, &ctx, 3).unwrap();
+        ctx.advance(&[3]);
+        let (first, second) = (PleContext::new(&cfg), ctx);
+        table.request([(&first, &[3][..]), (&second, &[4][..])].into_iter());
+        assert_eq!(lookup(&table, &first, 3).unwrap(), plain);
+        assert!(lookup(&table, &second, 4).is_ok());
+        // a table that has moved to the card has no files to ask
+        table.close_backing();
+        table.request([(&first, &[3][..])].into_iter());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
