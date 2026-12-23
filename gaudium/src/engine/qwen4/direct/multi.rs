@@ -63,9 +63,11 @@ pub(super) const fn route_batches(t: u64) -> u64 {
     }
 }
 
-/// HBM a single-card Direct load may plan, SDK reservations included (of the 95 GiB a device
-/// open leaves free).
-pub(super) const HBM_LIMIT: u64 = 93 << 30;
+/// HBM a single-card Direct load may plan, SDK reservations included: the card's own HBM less
+/// SCAL's fixed pools ([`crate::engine::direct_hbm`]).
+pub(super) fn hbm_limit() -> std::result::Result<u64, String> {
+    crate::engine::direct_hbm::limit()
+}
 
 /// Adds single-lane prompt widths to `taken` (whose first plan sets the model layout): from each
 /// tier, widest first, the first width whose replay plan shares that layout and packed weights

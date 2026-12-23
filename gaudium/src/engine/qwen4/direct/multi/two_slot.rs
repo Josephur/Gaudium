@@ -42,6 +42,7 @@ use g2cf_exec::{
         Tensor,
     },
 };
+use crate::engine::direct_hbm::gib;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use {super::Sequence, std::collections::BTreeSet};
@@ -66,8 +67,6 @@ pub const HIDDEN: usize = 2048;
 pub const TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
 /// Device reserve matching `multi::batch::panels`.
 pub const RESERVE_BYTES: u64 = 160 << 20;
-/// Device HBM budget matching `multi::batch::panels`.
-pub const HBM_LIMIT_BYTES: u64 = 93 << 30;
 
 const TAPS_FILE: &str = "direct_q4_taps_gaudi2.o";
 const TAPS_PIN: &str = "46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae";
@@ -234,7 +233,7 @@ impl TwoSlotPlans {
     /// Build guarded two-slot (`B = 2, K = 3`, context `4096`) plans with optional
     /// five-tap capture (`TAP_LAYERS = [19, 23, 27, 31, 35]`).
     // TODO(rusty-bends-overhaul): prove `verify` and `single` own identical persistent
-    // regions and weight catalogs, and that total HBM plus reserve stays within `HBM_LIMIT_BYTES`.
+    // regions and weight catalogs, and that total HBM plus reserve stays within the card's budget (`super::hbm_limit`).
     pub fn build_with_taps(spec: &ModelSpec, capture_taps: bool) -> Result<Self> {
         // The paired steps have BF16 programs only so far.
         if spec.fp8_weights || spec.fp8_moe_experts || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
@@ -269,11 +268,12 @@ impl TwoSlotPlans {
             capture_taps,
         };
         let reserved = plans.reserved_bytes()?;
-        if reserved > HBM_LIMIT_BYTES {
+        let limit = super::hbm_limit()?;
+        if reserved > limit {
             return Err(format!(
-                "q4 direct two-slot replay needs {:.2} GiB including reserve, exceeds {:.2} GiB budget",
-                reserved as f64 / (1u64 << 30) as f64,
-                HBM_LIMIT_BYTES as f64 / (1u64 << 30) as f64,
+                "q4 direct two-slot replay needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
+                gib(reserved),
+                gib(limit),
             )
             .into());
         }

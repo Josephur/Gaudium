@@ -33,6 +33,7 @@ mod direct_vit;
 mod direct_sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_select;
+pub(crate) mod direct_hbm;
 mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_fp8;
