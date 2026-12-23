@@ -988,9 +988,10 @@ $(eval $(call ATTN_COLS_RULE,finish,finish,))
 KERNEL_OBJS += $(ATTN_COLS_OBJS)
 
 # ---- shared vision encoder (engine/direct_vit)
-VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu normheads sandwich softmax_held)
+VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu normheads sandwich softmax_held join_wide)
 $(VIT_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/vit_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/vit_join_wide_gaudi2.o: $(TPC_SRC)/wh256.h
 KERNEL_OBJS += $(VIT_OBJS)
 
 # ---- Muse Glimmer 1.5 Direct-SCAL TPC kernels (Direct-SCAL only, no Synapse glue)

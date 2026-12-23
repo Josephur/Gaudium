@@ -288,13 +288,12 @@ const COUNTED_SPARE: usize = 1024;
 // TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
 pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
 
-/// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
-/// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
-const ENCODER_PAGES: [usize; 2] = [2026, 8142];
-/// Command pages of one layer's weight copy.
-const ENCODER_LAYER_PAGES: usize = 11;
+/// Command pages of the encoder's programs for images of up to 4,096 and up to 8,192 patches, every
+/// smaller size and the weight copies of its layers included, as measured with [`ENCODER_LAYERS`].
+const ENCODER_PAGES: [usize; 2] = [204, 6551];
+const ENCODER_LAYERS: usize = 27;
 /// Code windows of the encoder's kernels.
-const ENCODER_WINDOWS: usize = 5;
+const ENCODER_WINDOWS: usize = 7;
 
 /// Why the programs of `groups` groups of paged attention have no command memory.
 fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, paged: usize) -> Box<dyn std::error::Error> {
@@ -309,11 +308,11 @@ fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, p
 }
 
 impl Profile {
-    // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slot count or a
-    // larger one, never a smaller one.
+    // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slots and layers or
+    // of more, never of fewer.
     fn encoder_pages(self) -> CommandFootprint {
         self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |[layers, slots]| CommandFootprint {
-            command_pages: ENCODER_PAGES[usize::from(slots > 4096)] + layers * ENCODER_LAYER_PAGES,
+            command_pages: ENCODER_PAGES[usize::from(slots > 4096)] * layers.div_ceil(ENCODER_LAYERS),
             kernel_windows: ENCODER_WINDOWS,
         })
     }
@@ -818,21 +817,17 @@ mod tests {
     #[test]
     fn an_encoder_is_billed_and_its_load_still_fits() -> Result<()> {
         for p in profiles().filter(|p| p.images) {
-            for (slots, pages) in [(4096, 2323), (8192, 8439)] {
+            for (slots, pages) in [(4096, 204), (8192, 6551)] {
                 let with = Profile { encoder: Some([27, slots]), ..p };
                 // It takes the room of optional short views only, never leaving more of them (a
-                // smaller one may fit where a larger one no longer does). The FP8 programs of a long
-                // context leave none for the larger encoder: that load is refused up front.
+                // smaller one may fit where a larger one no longer does).
                 for long in [false, true] {
                     let groups = if long { 16 } else { 0 };
-                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask().count_ones();
-                    match with.for_context(groups) {
-                        Ok(all) => assert!(all.last().unwrap().coverage.mask().count_ones() <= bare),
-                        Err(_) => assert!(long && p.fp8 && slots == 8192),
-                    }
+                    let views = |p: Profile| -> Result<u32> { Ok(p.for_context(groups)?.last().unwrap().coverage.mask().count_ones()) };
+                    assert!(views(with)? <= views(p)?);
                 }
                 assert_eq!(with.required().command_pages, p.required().command_pages + pages);
-                assert_eq!(with.required().kernel_windows, p.required().kernel_windows + 5);
+                assert_eq!(with.required().kernel_windows, p.required().kernel_windows + 7);
             }
         }
         Ok(())

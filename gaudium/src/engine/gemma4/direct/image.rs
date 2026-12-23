@@ -16,6 +16,7 @@ use super::plan::{Embedder, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
 use crate::engine::direct_audio::Clip;
+use crate::engine::direct_vit::rows::par_rows;
 use crate::engine::direct_vit::{DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_tensor, G4vGeo};
 use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, G4vDims, G4vKind};
@@ -67,13 +68,12 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         whole: vec![true; d.layers as usize],
         eps: d.eps,
         gelu_tanh: true,
-        slots: Tower::loop_slots(patches),
+        slots: Tower::slots_for(patches, 1, false),
         merge: word(d.ppt())?,
         adapter: vec![],
         adapter_tanh: false,
         activations: 0,
         routed: false,
-        loops: true,
     }))
 }
 
@@ -193,8 +193,13 @@ impl Encoder {
     fn patches(&self, patch: &PackedLinear, im: &PreparedImage) -> Reply<Patches> {
         let (n, d) = (im.n_patches(), &self.d);
         let at = tower_positions(&self.positions, d.npos as usize, d.hid as usize, im.grid_h, im.grid_w, d.pool as usize)?;
-        let pixels: Vec<f32> = im.pixels.iter().map(|&v| bf16_to_f32(v)).collect();
-        let mut rows: Vec<f32> = at.into_iter().map(bf16_to_f32).collect();
+        let wide = |v: &[u16], per: usize| {
+            let mut out = vec![0f32; v.len()];
+            par_rows(&mut out, per, |i, to| to.iter_mut().zip(&v[i * per..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
+            out
+        };
+        let pixels = wide(&im.pixels, d.row_len() as usize);
+        let mut rows = wide(&at, d.hid as usize);
         gemm_bf16_linear(&pixels, patch, &mut rows, n, true, host_vision_threads().min(16), &|| false);
         let [cos, sin] = tower_pairs(d, im.grid_h, im.grid_w);
         Ok(Patches { rows, cos, sin, windows: vec![n] })
@@ -215,14 +220,17 @@ fn layer_norm(ln: &LayerNormWeights, x: &[u16]) -> Vec<u16> {
 // TODO(rusty-bends-overhaul): row i of the result is a function of rows i ppt .. (i + 1) ppt.
 fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>) -> Vec<u16> {
     let root = (hid as f32).sqrt();
-    let mut out = Vec::with_capacity(rows.len() / ppt);
-    for block in rows.chunks_exact(hid * ppt) {
-        for c in 0..hid {
-            let sum: f32 = block[c..].iter().step_by(hid).map(|&v| bf16_to_f32(v)).sum();
-            let x = bf16_to_f32(f32_to_bf16_rne(sum / ppt as f32)) * root;
-            out.push(f32_to_bf16_rne(standard.map_or(x, |[bias, scale]| (x - bias[c]) * scale[c])));
+    let mut out = vec![0u16; rows.len() / (hid * ppt) * hid];
+    par_rows(&mut out, hid, |i, to| {
+        let mut sum = vec![0f32; hid];
+        for row in rows[i * hid * ppt..][..hid * ppt].chunks_exact(hid) {
+            sum.iter_mut().zip(row).for_each(|(sum, &v)| *sum += bf16_to_f32(v));
         }
-    }
+        for (c, (to, sum)) in to.iter_mut().zip(sum).enumerate() {
+            let x = bf16_to_f32(f32_to_bf16_rne(sum / ppt as f32)) * root;
+            *to = f32_to_bf16_rne(standard.map_or(x, |[bias, scale]| (x - bias[c]) * scale[c]));
+        }
+    });
     out
 }
 
@@ -253,13 +261,14 @@ fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
 /// `bf16(x rsqrt(mean(x^2) + eps))` of each row of `width`, at a pitch of `pitch`, zero between.
 fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Vec<u16> {
     let mut out = vec![0u16; x.len() / width * pitch];
-    for (row, dst) in x.chunks_exact(width).zip(out.chunks_exact_mut(pitch)) {
+    par_rows(&mut out, pitch, |i, dst| {
+        let row = &x[i * width..][..width];
         let mean = row.iter().map(|&v| f64::from(bf16_to_f32(v)).powi(2)).sum::<f64>() / width as f64;
         let r = 1.0 / (mean + f64::from(eps)).sqrt();
         for (y, &v) in dst.iter_mut().zip(row) {
             *y = f32_to_bf16_rne((f64::from(bf16_to_f32(v)) * r) as f32);
         }
-    }
+    });
     out
 }
 

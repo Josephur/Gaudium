@@ -23,7 +23,7 @@ use crate::{
     synapse::profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
-use crate::engine::direct_vit::{qwen_vl::{self, Site}, Tower};
+use crate::engine::direct_vit::qwen_vl::{self, Site};
 use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::verified::VisDevice;
 use g2cf_exec::{
@@ -130,7 +130,7 @@ pub(super) fn vision_site(cfg: &EngineConfig) -> Reply<Option<(VisionSpec, Site)
     }
     let site = match cfg.vision_device {
         // Qwen4 Direct always runs routed matrix-engine firmware.
-        VisDevice::VisCard => Site::Card(Tower { routed: true, ..qwen_vl::tower(&vs, cfg.vision_max_patches)? }),
+        VisDevice::VisCard => Site::Card(qwen_vl::tower(&vs, cfg.vision_max_patches, true)?),
         VisDevice::VisHost => Site::Host(cfg.vision_host_budget_bytes),
     };
     Ok(Some((vs, site)))

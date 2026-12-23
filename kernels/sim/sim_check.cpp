@@ -2309,6 +2309,30 @@ static std::string case_vit_sandwich(Glue& g) {
     return vit_near(h, want, "normed rows");
 }
 
+// The heads' f32 outputs side by side, each value rounded to the nearest bf16, ties to even.
+static std::string case_vit_join_wide(Glue& g) {
+    constexpr size_t N = 48, H = 5;
+    std::mt19937 rng(13);
+    Buf a(DATA_F32, {128, N, H}), o(DATA_BF16, {128 * H, N});
+    for (size_t i = 0; i < 128 * N * H; ++i) {
+        // every third value lies half way between two bf16 values
+        const uint32_t bits = (rng() & 0x80000000u) | ((0x70 + rng() % 0x20) << 23) | (rng() & 0x7fffffu);
+        const uint32_t v = i % 3 ? bits : (bits & 0xffff0000u) | 0x8000u;
+        memcpy(&a.f32()[i], &v, 4);
+    }
+    const std::string err = simulate(g, "vit_join_wide", {&a}, {&o}, {}, nullptr, false, N);
+    if (!err.empty()) return err;
+    for (size_t h = 0; h < H; ++h)
+        for (size_t n = 0; n < N; ++n)
+            for (size_t c = 0; c < 128; ++c) {
+                uint32_t v;
+                memcpy(&v, &a.f32()[(h * N + n) * 128 + c], 4);
+                const uint16_t want = uint16_t((v + 0x7fffu + ((v >> 16) & 1u)) >> 16), got = o.bf16()[(n * H + h) * 128 + c];
+                if (got != want) return "channel " + std::to_string(c) + " of head " + std::to_string(h) + ", row " + std::to_string(n) + ": " + std::to_string(got) + ", not " + std::to_string(want);
+            }
+    return "";
+}
+
 // Both forms of the encoder's softmax on the same scores: the formula, zero outside a row's range, and the same bits.
 static std::string case_vit_softmax(Glue& g) {
     constexpr size_t K = 2560, N = 24;
@@ -2347,6 +2371,7 @@ static std::string case_vit_softmax(Glue& g) {
 
 static const Case CASES[] = {
     {"vit_softmax", case_vit_softmax},
+    {"vit_join_wide", case_vit_join_wide},
     {"vit_normheads", case_vit_normheads},
     {"vit_sandwich", case_vit_sandwich},
     {"direct_shortlist", case_direct_shortlist},

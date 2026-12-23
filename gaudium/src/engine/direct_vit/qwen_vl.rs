@@ -10,8 +10,9 @@ use crate::vision::{
 use g2cf_exec::runtime::dag::DagSession;
 use std::path::Path;
 
-/// The tower of `vs` for images of up to `max_patches`.
-pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> {
+/// The tower of `vs` for images of up to `max_patches`, for the matrix-engine firmware of the session
+/// ([`Tower::routed`]).
+pub(crate) fn tower(vs: &VisionSpec, max_patches: u64, routed: bool) -> Result<Tower, String> {
     Tower::check_patches(max_patches)?;
     let n = |v: u64| u32::try_from(v).map_err(|_| "vision tower is too wide".to_string());
     Ok(Tower {
@@ -24,13 +25,12 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         whole: vec![true; vs.depth as usize],
         eps: LAYER_NORM_EPS,
         gelu_tanh: vs.gelu_tanh,
-        slots: Tower::slots_for(max_patches),
+        slots: Tower::slots_for(max_patches, n(vs.merge * vs.merge)?, routed),
         merge: n(vs.merge * vs.merge)?,
         adapter: vec![n(vs.merged_width())?, n(vs.merged_width())?, n(vs.out_hidden)?],
         adapter_tanh: false,
         activations: 1,
-        routed: false,
-        loops: false,
+        routed,
     })
 }
 
@@ -97,6 +97,12 @@ impl QwenVision {
             && img.pixels.len() == img.n_patches() * img.row_len
     }
 
+    /// The rows in front of the first layer.
+    fn patches(&self, img: &PreparedImage, stop: &(dyn Fn() -> bool + Sync)) -> Patches {
+        let [rows, cos, sin] = self.front.rows(img, stop);
+        Patches { rows, cos, sin, windows: vec![img.n_patches()] }
+    }
+
     /// BF16 embedding rows of every image, or `None` when the request was cancelled.
     pub(crate) fn encode(
         &self,
@@ -108,10 +114,7 @@ impl QwenVision {
         let rows = self.vit.run(
             session,
             &sizes,
-            |i| {
-                let [rows, cos, sin] = self.front.rows(images[i], stop);
-                Patches { rows, cos, sin, windows: vec![sizes[i]] }
-            },
+            |i| self.patches(images[i], stop),
             // the patches of one token are neighbours already
             |_, rows| rows.to_vec(),
             stop,
@@ -215,54 +218,50 @@ mod tests {
     use super::*;
     use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
     use crate::vision::{preprocess::prepare_image, RgbImage};
-    use std::time::Instant;
+    use std::{path::PathBuf, time::Instant};
 
-    /// The on-card encoder against the host one. Needs `GAUDIUM_VIT_MODEL` (a checkpoint with a
-    /// Qwen-VL tower), `GAUDIUM_VIT_IMAGE` (PPM), `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
-    #[test]
-    #[ignore]
-    fn card_encoder_matches_the_host() {
-        let (model, kernels) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
+    /// The test model's spec, its tower for images of up to `patches`, and one image of up to
+    /// each of `sizes` patches. `GAUDIUM_VIT_MODEL` is a checkpoint with a Qwen-VL tower,
+    /// `GAUDIUM_VIT_IMAGE` a PPM file.
+    fn input(patches: u64, sizes: &[u64]) -> (PathBuf, VisionSpec, Tower, Vec<PreparedImage>) {
+        let model = path("GAUDIUM_VIT_MODEL");
         let mut vs = VisionSpec::from_model_dir(&model).unwrap();
         let img = RgbImage::load_ppm(&path("GAUDIUM_VIT_IMAGE")).unwrap();
-        let area = vs.patch * vs.patch;
-        vs.max_pixels = 4096 * area;
-        let full = prepare_image(&img, &vs).unwrap();
-        vs.max_pixels = 1800 * area;
-        let small = prepare_image(&img, &vs).unwrap();
-        let store = SafetensorsStore::open(&model).unwrap();
-        let sized = |patches| tower(&vs, patches).unwrap();
-        let (tower, others) = (sized(4096), [sized(1024), sized(8192)]);
+        let images = sizes.iter().map(|n| {
+            vs.max_pixels = n * vs.patch * vs.patch;
+            let t0 = Instant::now();
+            let ready = prepare_image(&img, &vs).unwrap();
+            eprintln!("TIME {} patches: resized in {:.1} ms", ready.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
+            ready
+        });
+        let images = images.collect();
+        // the routed experts of this family need their own matrix-engine firmware
+        let routed = crate::engine::model_spec(&model).unwrap().family == crate::model_spec::ModelFamily::Qwen4Moe;
+        let tower = tower(&vs, patches, routed).unwrap();
+        (model, vs, tower, images)
+    }
+
+    /// The on-card encoder against the host one. Needs the variables of [`input`], `GAUDIUM_KERNELS`,
+    /// `GAUDIUM_H6` and the card.
+    #[test]
+    #[ignore = "needs the card"]
+    fn card_encoder_matches_the_host() {
+        let (model, vs, tower, images) = input(4096, &[1800, 4096]);
+        let (kernels, store) = (path("GAUDIUM_KERNELS"), SafetensorsStore::open(&model).unwrap());
         let width = vs.out_hidden as usize;
         let mut worst = Vec::new();
-        on_card(&model, &[&others[..], &[tower.clone()]].concat(), |session, live| {
-            let t0 = Instant::now();
-            let mut card = Encoder::Card(QwenVision::load(session, &kernels, &store, &vs, tower).unwrap());
-            eprintln!("loaded in {:.1} s, {:?}", t0.elapsed().as_secs_f64(), session.command_footprint());
+        on_card(&model, &[tower.clone()], |session, live| {
             live.set_phase("prefill", "encoding images");
-            for _ in 0..2 {
-                let t0 = Instant::now();
-                card.encode(session, &[&full], &|| false).unwrap();
-                eprintln!("{} patches in {:.0} ms", full.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
-            }
-            let images = [&small, &full, &small];
-            let got = card.encode(session, &images, &|| false).unwrap();
+            let run = [&images[0], &images[1], &images[0]];
+            let card = QwenVision::load(session, &kernels, &store, &vs, tower).unwrap();
+            let got = card.encode(session, &run, &|| false).unwrap().unwrap();
+            card.release(session);
             let mut host = Encoder::Host(Box::new(HostVision::load(&store, &vs, 0).unwrap()));
-            let t0 = Instant::now();
-            let want = host.encode(session, &images[..2], &|| false).unwrap();
-            eprintln!("the host encoded two images in {:.1} s", t0.elapsed().as_secs_f64());
+            let want = host.encode(session, &run[..2], &|| false).unwrap();
             for (i, got) in got.iter().enumerate() {
                 let c = cosines(got, &want[i % 2], width);
                 eprintln!("image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
                 worst.push(c[0]);
-            }
-            card.release(session);
-            // what a load bills for it (`ENCODER_PAGES`)
-            for other in others {
-                let before = session.command_footprint();
-                let slots = other.slots;
-                QwenVision::load(session, &kernels, &store, &vs, other).unwrap();
-                eprintln!("{slots} slots: {before:?} -> {:?}", session.command_footprint());
             }
         });
         assert!(worst.iter().all(|&c| c > 0.99), "{worst:?}");

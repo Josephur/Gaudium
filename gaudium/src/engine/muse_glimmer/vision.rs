@@ -692,13 +692,12 @@ pub(super) mod card {
             whole: (0..V_LAYERS).map(whole_frame).collect(),
             eps: EPS,
             gelu_tanh: false,
-            slots: Tower::slots_for(max_patches),
+            slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32, false),
             merge: (MERGE * MERGE) as u32,
             adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
             adapter_tanh: false,
             activations: 2,
             routed: false,
-            loops: false,
         })
     }
 
@@ -712,6 +711,11 @@ pub(super) mod card {
     fn card_norm(store: &SafetensorsStore, name: &str) -> Result<Norm, String> {
         let n = norm(store, name)?;
         Ok(Norm { weight: n.w, bias: n.b })
+    }
+
+    fn merged(img: &PreparedImage, rows: &[u16]) -> Vec<u16> {
+        let grid = [img.grid_h, img.grid_w];
+        merge_rows(rows, &window_index(grid[0], grid[1]).0, grid)
     }
 
     pub(in super::super) struct CardVision {
@@ -750,6 +754,16 @@ pub(super) mod card {
             Ok(Self { front: Front::load(&store)?, vit })
         }
 
+        /// The rows in front of the first layer, in window order.
+        fn patches(&self, img: &PreparedImage, run: Run<'_>) -> Patches {
+            let (order, windows) = window_index(img.grid_h, img.grid_w);
+            let (cos, sin) = rope_tables(img.grid_h, img.grid_w);
+            let pairs = |t: &[f32]| -> Vec<f32> {
+                order.iter().flat_map(|&at| &t[at * V_HEAD_DIM..][..V_HEAD_DIM / 2]).copied().collect()
+            };
+            Patches { rows: self.front.rows(img, &order, run), cos: pairs(&cos), sin: pairs(&sin), windows }
+        }
+
         /// BF16 decoder embedding rows of every tower input, as [`GlimmerVision::encode`] returns
         /// them. `None` when the request was cancelled. The inputs passed [`Front::check`].
         pub(in super::super) fn encode(
@@ -763,18 +777,8 @@ pub(super) mod card {
             let rows = self.vit.run(
                 session,
                 &sizes,
-                |i| {
-                    let (order, windows) = window_index(images[i].grid_h, images[i].grid_w);
-                    let (cos, sin) = rope_tables(images[i].grid_h, images[i].grid_w);
-                    let pairs = |t: &[f32]| -> Vec<f32> {
-                        order.iter().flat_map(|&at| &t[at * V_HEAD_DIM..][..V_HEAD_DIM / 2]).copied().collect()
-                    };
-                    Patches { rows: self.front.rows(images[i], &order, run), cos: pairs(&cos), sin: pairs(&sin), windows }
-                },
-                |i, rows| {
-                    let grid = [images[i].grid_h, images[i].grid_w];
-                    merge_rows(rows, &window_index(grid[0], grid[1]).0, grid)
-                },
+                |i| self.patches(images[i], run),
+                |i, rows| merged(images[i], rows),
                 stop,
             )?;
             Ok(rows.map(|rows| {
@@ -845,19 +849,30 @@ mod tests {
         assert!(cos > 0.99, "cos {cos}");
     }
 
+    /// The images of the card tests: up to `tokens` merged patches of `GAUDIUM_VIT_IMAGE` (PPM).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn card_images(tokens: &[u64]) -> Vec<PreparedImage> {
+        let img = RgbImage::load_ppm(&crate::engine::direct_vit::card_tests::path("GAUDIUM_VIT_IMAGE")).unwrap();
+        let resize = |n: &u64| {
+            let t0 = std::time::Instant::now();
+            let ready = glimmer_prepare_image(&img, n * 28 * 28).unwrap();
+            eprintln!("TIME {} patches: resized in {:.1} ms", ready.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
+            ready
+        };
+        tokens.iter().map(resize).collect()
+    }
+
     /// The on-card encoder against the host encoder, for a growing number of layers: the first
-    /// count that differs names the layer kind at fault. Needs `GAUDIUM_MG_MODEL`,
-    /// `GAUDIUM_MG_TEST_IMAGE` (PPM), `GAUDIUM_KERNELS` and `GAUDIUM_H6`, and the card.
+    /// count that differs names the layer kind at fault. Needs `GAUDIUM_VIT_MODEL`,
+    /// `GAUDIUM_VIT_IMAGE`, `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    #[ignore]
+    #[ignore = "needs the card"]
     fn card_encoder_matches_the_host() {
         use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
-        use std::time::Instant;
-        let (model, kernels) = (path("GAUDIUM_MG_MODEL"), path("GAUDIUM_KERNELS"));
-        let img = RgbImage::load_ppm(&path("GAUDIUM_MG_TEST_IMAGE")).unwrap();
-        let full = glimmer_prepare_image(&img, 1024 * 28 * 28).unwrap();
-        let small = glimmer_prepare_image(&img, 600 * 28 * 28).unwrap();
+        let (model, kernels) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
+        let images = card_images(&[600, 1024]);
+        let run = [&images[0], &images[1], &images[0]];
         let mut host = GlimmerVision::load(&model).unwrap();
         let towers = [1, V_LAYERS].map(|n| {
             let mut t = card::tower(4096).unwrap();
@@ -867,31 +882,22 @@ mod tests {
         let all_layers = std::mem::take(&mut host.layers);
         let mut layers = all_layers.into_iter();
         let mut worst = Vec::new();
-        on_card(&model, &towers.clone(), |session, live| {
-            for tower in towers {
-                let n = tower.whole.len();
-                let t0 = Instant::now();
-                let vit = card::CardVision::load(session, &kernels, &model, tower).unwrap();
-                eprintln!("{n} layers: loaded in {:.1} s, {:?}", t0.elapsed().as_secs_f64(), session.command_footprint());
-                live.set_phase("prefill", "encoding images");
-                for _ in 0..2 {
-                    let t0 = Instant::now();
-                    vit.encode(session, &[&full], &|| false).unwrap().unwrap();
-                    eprintln!("{n} layers: {} patches in {:.0} ms", full.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
-                }
-                let got = vit.encode(session, &[&small, &full, &small], &|| false).unwrap().unwrap();
+        on_card(&model, &towers, |session, live| {
+            live.set_phase("prefill", "encoding images");
+            for t in &towers {
+                let n = t.whole.len();
+                let vit = card::CardVision::load(session, &kernels, &model, t.clone()).unwrap();
+                let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
+                vit.release(session);
                 while host.layers.len() < n {
                     host.layers.push(layers.next().unwrap());
                 }
-                let t0 = Instant::now();
-                let want = [&small, &full].map(|i| host.encode(i, &|| false).unwrap());
-                eprintln!("{n} layers: the host encoded two images in {:.1} s", t0.elapsed().as_secs_f64());
+                let want = [run[0], run[1]].map(|i| host.encode(i, &|| false).unwrap());
                 for (i, got) in got.iter().enumerate() {
                     let c = cosines(got, &want[i % 2], TEXT_HIDDEN);
                     eprintln!("{n} layers, image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
                     worst.push(c[0]);
                 }
-                vit.release(session);
             }
         });
         assert!(worst.iter().all(|&c| c > 0.99), "{worst:?}");
