@@ -31,6 +31,7 @@ mod direct_owner;
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_prefix;
+pub(crate) use direct_prefix::quietly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

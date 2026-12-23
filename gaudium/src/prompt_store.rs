@@ -1,0 +1,918 @@
+//! `--prompt-store <dir>` and `--prompt-save <last|N>`: prompts already read, kept on disk, off by
+//! default.
+//!
+//! With `--prompt-save` an engine writes what the first rows of a prompt left on the card (the
+//! K/V rows and the running state after them) to a private file in the directory
+//! `--prompt-store` names. A later process that is sent a prompt that starts the same way copies
+//! the file back to the card and reads only the rest. It is meant for tests of long contexts.
+//! **A restored prompt skips the code that reads prompts, so it must never be used to qualify a
+//! change of that code.**
+//!
+//! This file knows options and files. What an engine puts in one, and when, is its own part
+//! (`engine/direct_prefix.rs`).
+//!
+//! A file is a header (what the state belongs to, [`Key`], and the token ids it covers), then the
+//! state in blocks of at most [`BLOCK`] bytes. The header and every block carry a CRC-32C, made
+//! when they are written and checked before anything read goes to the card. The files together stay
+//! under a size limit ([`FLAG_LIMIT`]) and leave [`RESERVE`] bytes of the disk free: the oldest
+//! make room for a new one.
+use crate::engine::qwen4_ple::{advise, FileAdvice};
+use crate::synapse::recipe_cache::Sha256;
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
+
+pub const FLAG_DIR: &str = "--prompt-store";
+pub const FLAG_SAVE: &str = "--prompt-save";
+pub const FLAG_LIMIT: &str = "--prompt-store-gb";
+pub const FLAG_ANY: &str = "--prompt-store-any-build";
+/// The size limit of a directory when none is given.
+pub const DEFAULT_LIMIT: u64 = 64 << 30;
+/// Bytes of the disk a save always leaves free.
+pub const RESERVE: u64 = 5 << 30;
+/// Bytes of one block: what the card's pinned staging buffer moves at once. No more of a file
+/// than this is ever held in memory.
+pub const BLOCK: usize = 8 << 20;
+/// Bytes written before they are flushed and dropped from the page cache.
+const FLUSH: u64 = 256 << 20;
+/// Age after which an unfinished file belongs to no process that still saves.
+const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+const MAGIC: &[u8; 8] = b"GDPROMPT";
+const FORMAT: u64 = 1;
+const EXTENSION: &str = "prompt";
+/// Largest header taken: 1,048,576 token ids and the key.
+const MAX_HEADER: u64 = (4 << 20) + (64 << 10);
+
+/// Where a prompt is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveAt {
+    /// The last position before its end that the engine can resume from.
+    Last,
+    /// The last such position at or before this row.
+    Row(u64),
+}
+
+/// What the options ask for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub dir: PathBuf,
+    /// `None`: saved prompts are restored and none is written.
+    pub save: Option<SaveAt>,
+    /// Bytes the files of the directory may take together.
+    pub limit: u64,
+    /// Files another build of this program wrote are taken too.
+    pub any_build: bool,
+}
+
+/// The front options as they are taken (any order, before the mode).
+#[derive(Default, Debug)]
+pub struct FrontOptions {
+    dir: Option<PathBuf>,
+    save: Option<SaveAt>,
+    limit: Option<u64>,
+    any_build: bool,
+}
+
+impl FrontOptions {
+    /// Takes one option and its value, if it has one, from `args[1..]`, and returns whether it
+    /// took one.
+    pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
+        if args.get(1).is_some_and(|a| a == FLAG_ANY) {
+            self.any_build = true;
+            args.remove(1);
+            return Ok(true);
+        }
+        let Some(name) = args.get(1).filter(|a| [FLAG_DIR, FLAG_SAVE, FLAG_LIMIT].contains(&a.as_str())).cloned() else {
+            return Ok(false);
+        };
+        let value = args.get(2).cloned().ok_or_else(|| format!("{name} needs a value"))?;
+        if name == FLAG_DIR {
+            let dir = PathBuf::from(&value);
+            if !dir.is_absolute() {
+                return Err(format!("{FLAG_DIR} needs an absolute directory, got '{value}'"));
+            }
+            self.dir = Some(dir);
+        } else if name == FLAG_LIMIT {
+            let gib = value.parse::<f64>().ok().filter(|g| *g > 0.0 && *g <= 1e6);
+            self.limit = Some((gib.ok_or_else(|| format!("{FLAG_LIMIT} expects GiB above 0, got '{value}'"))? * (1u64 << 30) as f64) as u64);
+        } else {
+            self.save = Some(match value.as_str() {
+                "last" => SaveAt::Last,
+                n => SaveAt::Row(
+                    n.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("{FLAG_SAVE} expects last or a row above 0, got '{value}'"))?,
+                ),
+            });
+        }
+        args.drain(1..3);
+        Ok(true)
+    }
+
+    pub fn finish(self) -> Result<Option<Config>, String> {
+        match (self.dir, self.save, self.limit) {
+            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT), any_build: self.any_build })),
+            (None, Some(_), _) => Err(format!("{FLAG_SAVE} needs {FLAG_DIR} <dir>")),
+            (None, _, Some(_)) => Err(format!("{FLAG_LIMIT} needs {FLAG_DIR} <dir>")),
+            (None, None, None) if self.any_build => Err(format!("{FLAG_ANY} needs {FLAG_DIR} <dir>")),
+            (None, None, None) => Ok(None),
+        }
+    }
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+/// Turns saved prompts on for the engines of this process that can use them. Called once from
+/// `main`.
+pub fn configure(cfg: Config) {
+    let _ = CONFIG.set(cfg);
+}
+
+/// What `main` configured (`None`: off). An engine reads `EngineConfig::prompt_store`, which this
+/// fills.
+pub fn config() -> Option<Config> {
+    CONFIG.get().cloned()
+}
+
+/// Everything besides the token ids that decides the bytes of a saved state, by name. Two loads
+/// with equal keys can take each other's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key(pub Vec<(&'static str, String)>);
+
+impl Key {
+    fn text(&self) -> String {
+        self.0.iter().map(|(name, value)| format!("{name}: {}\n", value.replace('\n', " "))).collect()
+    }
+
+    fn id(&self) -> String {
+        digest(self.text().as_bytes())
+    }
+
+    /// What `other` (the key text of a file) says differently.
+    fn differences(&self, other: &str) -> String {
+        let theirs: HashMap<&str, &str> = other.lines().filter_map(|l| l.split_once(": ")).collect();
+        let text = self.text();
+        let parts: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(name, value)| theirs.get(name) != Some(value))
+            .map(|(name, value)| format!("{name} is '{}' in the file and '{value}' here", theirs.get(name).unwrap_or(&"not stated")))
+            .collect();
+        if parts.is_empty() {
+            "it states more than this load knows".into()
+        } else {
+            parts.join("; ")
+        }
+    }
+}
+
+/// The card side of a save or restore.
+pub trait Card {
+    /// The next `bytes` of the state, in the order of the file.
+    fn read(&mut self, bytes: usize) -> Result<Vec<u8>, String>;
+    fn write(&mut self, data: &[u8]) -> Result<(), String>;
+}
+
+/// Why a file was not written or read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The card failed: so does the request.
+    Card(String),
+    /// The file did: the request goes on without it.
+    File(String),
+}
+
+fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
+    let text = format!("{what} {}", path.display());
+    move |e| Fault::File(format!("{text}: {e}"))
+}
+
+/// The directory of saved prompts, for the loads one key describes.
+#[derive(Debug)]
+pub struct Store {
+    dir: PathBuf,
+    save: Option<SaveAt>,
+    limit: u64,
+    /// Bytes of the disk to leave free ([`RESERVE`]).
+    reserve: u64,
+    /// This program ([`build_id`]).
+    build: String,
+    any_build: bool,
+    key: Key,
+}
+
+/// A file whose header and token ids match a request.
+pub struct Saved {
+    path: PathBuf,
+    file: File,
+    /// Rows of the prompt its state covers; it holds one token id more (see [`Store::find`]).
+    pub rows: u64,
+    /// Another build of this program wrote it.
+    pub other_build: bool,
+}
+
+impl Store {
+    /// Opens the directory, and makes it (for its user only) when it is not there. Checked before
+    /// the card is opened.
+    pub fn check_dir(cfg: &Config) -> Result<(), String> {
+        let dir = &cfg.dir;
+        let fail = |e: std::io::Error| format!("{FLAG_DIR} {}: {e}", dir.display());
+        if !dir.exists() {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(fail)?;
+        }
+        let mut unfinished = 0;
+        for item in fs::read_dir(dir).map_err(fail)? {
+            let item = item.map_err(fail)?;
+            if !item.file_name().to_string_lossy().starts_with(".saving-") {
+                continue;
+            }
+            let age = item.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_none_or(|a| a < ABANDONED) || fs::remove_file(item.path()).is_err() {
+                unfinished += 1;
+            }
+        }
+        if unfinished > 0 {
+            eprintln!("[gaudium] saved prompts: {unfinished} unfinished file(s) named .saving-* in {}; delete them if no other process is saving", dir.display());
+        }
+        if cfg.save.is_some() {
+            free_bytes(dir)?;
+            let probe = dir.join(format!(".saving-{}-check", std::process::id()));
+            private(&probe).map_err(fail)?;
+            fs::remove_file(&probe).map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    pub fn new(cfg: &Config, key: Key) -> Self {
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key }
+    }
+
+    pub fn save_at(&self) -> Option<SaveAt> {
+        self.save
+    }
+
+    fn path(&self, ids: &[i32]) -> PathBuf {
+        self.dir.join(format!("{}-{}-{}.{EXTENSION}", ids.len().saturating_sub(1), ids_digest(ids), self.key.id()))
+    }
+
+    /// The longest saved state of a prompt that `prompt` starts like, past `above` rows and at a
+    /// multiple of `tile` rows. A file covers `rows` rows and names the `rows + 1` token ids it
+    /// was read with, as the prefix table asks of a position it resumes from. A file with those
+    /// ids that another load wrote is refused with a message that says what differs.
+    // TODO(rusty-bends-overhaul): a returned file states this load's key and, unless any build is
+    // asked for, this build; and its token ids are a
+    // prefix of the prompt with at least one row of the prompt left to read.
+    pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
+        let mut digests: HashMap<usize, String> = HashMap::new();
+        let mut offers: Vec<(u64, PathBuf)> = Vec::new();
+        for item in fs::read_dir(&self.dir).ok()?.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let mut parts = stem.split('-');
+            let (Some(rows), Some(ids)) = (parts.next().and_then(|r| r.parse::<u64>().ok()), parts.next()) else { continue };
+            if rows <= above || rows >= prompt.len() as u64 {
+                continue;
+            }
+            let n = rows as usize + 1;
+            if *digests.entry(n).or_insert_with(|| ids_digest(&prompt[..n])) == ids {
+                offers.push((rows, path));
+            }
+        }
+        offers.sort_by(|a, b| b.cmp(a));
+        for (rows, path) in offers {
+            if !rows.is_multiple_of(tile.max(1)) {
+                eprintln!("[gaudium] saved prompt {} not used: it ends at row {rows}, and this load resumes at multiples of {tile} rows", path.display());
+                continue;
+            }
+            match self.open(&path, &prompt[..rows as usize + 1]) {
+                Ok((_, build)) if !self.takes(&build) => {
+                    eprintln!("[gaudium] saved prompt {} not used: another build of this program wrote it ({build}, this is {}); {FLAG_ANY} takes it", path.display(), self.build)
+                }
+                Ok((file, build)) => return Some(Saved { path, file, rows, other_build: build != self.build }),
+                Err(why) => eprintln!("[gaudium] saved prompt {} not used: {why}", path.display()),
+            }
+        }
+        None
+    }
+
+    /// Whether a file `build` wrote may be used.
+    fn takes(&self, build: &str) -> bool {
+        self.any_build || build == self.build
+    }
+
+    /// Opens a file and checks all of it but its blocks. Returns the build that wrote it too.
+    fn open(&self, path: &Path, ids: &[i32]) -> Result<(File, String), String> {
+        let text = |e: std::io::Error| e.to_string();
+        let mut f = File::open(path).map_err(text)?;
+        let meta = f.metadata().map_err(text)?;
+        let own = fs::metadata("/proc/self").map_err(text)?.uid();
+        if !meta.is_file() || meta.uid() != own || meta.mode() & 0o022 != 0 {
+            return Err("it is not a file only this user can write".into());
+        }
+        let mut lead = [0; 24];
+        f.read_exact(&mut lead).map_err(text)?;
+        let word = |i: usize| u64::from_le_bytes(lead[i..i + 8].try_into().unwrap());
+        if &lead[..8] != MAGIC || word(8) != FORMAT {
+            return Err(format!("it is not a saved prompt of format {FORMAT}"));
+        }
+        if word(16) > MAX_HEADER {
+            return Err("its header is damaged".into());
+        }
+        let mut head = vec![0; word(16) as usize];
+        f.read_exact(&mut head).map_err(text)?;
+        let mut sum = [0; 4];
+        f.read_exact(&mut sum).map_err(text)?;
+        if u32::from_le_bytes(sum) != crc32c(crc32c(0, &lead), &head) {
+            return Err("its header is damaged (checksum)".into());
+        }
+        let (body, rest) = head.split_first_chunk::<8>().ok_or("its header is damaged")?;
+        let (build, rest) = rest.split_first_chunk::<BUILD>().ok_or("its header is damaged")?;
+        let (n, rest) = rest.split_first_chunk::<8>().ok_or("its header is damaged")?;
+        let (key, tokens) = rest.split_at_checked(u64::from_le_bytes(*n) as usize).ok_or("its header is damaged")?;
+        let key = std::str::from_utf8(key).map_err(|_| "its header is damaged")?;
+        if key != self.key.text() {
+            return Err(format!("another kind of load wrote it ({})", self.key.differences(key)));
+        }
+        if tokens != id_bytes(ids) {
+            return Err("it holds another prompt".into());
+        }
+        let size = 24 + head.len() as u64 + 4 + with_sums(u64::from_le_bytes(*body));
+        if meta.len() != size {
+            return Err(format!("it has {} bytes and needs {size}", meta.len()));
+        }
+        Ok((f, String::from_utf8_lossy(build).into_owned()))
+    }
+
+    /// Whether a state of `body` bytes behind the prompt `ids` can be written: `Ok(false)` when it
+    /// is there already (a file this load may not use is replaced), and an error with the numbers when there is no room for it even without
+    /// the other files.
+    pub fn room(&self, ids: &[i32], body: u64) -> Result<bool, String> {
+        let path = self.path(ids);
+        if path.exists() && self.open(&path, ids).is_ok_and(|(_, build)| self.takes(&build)) {
+            return Ok(false);
+        }
+        self.to_drop(ids, body).map(|_| true)
+    }
+
+    /// The oldest files that must go before a state of `body` bytes behind `ids` is written.
+    // TODO(rusty-bends-overhaul): without the returned files the new one stays under the size
+    // limit and leaves the reserve free; when that cannot be, nothing is returned to drop.
+    fn to_drop(&self, ids: &[i32], body: u64) -> Result<Vec<PathBuf>, String> {
+        let need = with_sums(body).saturating_add(4 * ids.len() as u64 + self.key.text().len() as u64 + 128);
+        if need > self.limit {
+            return Err(format!("the file needs {:.2} GiB and {FLAG_LIMIT} allows {:.2}", gib(need), gib(self.limit)));
+        }
+        let mut files = self.files().map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        files.sort();
+        let free = free_bytes(&self.dir)?;
+        let held: u64 = files.iter().map(|f| f.2).sum();
+        let short = (held + need).saturating_sub(self.limit).max((need + self.reserve).saturating_sub(free));
+        if short > held {
+            return Err(format!(
+                "{} has {:.2} GiB free and {:.2} in saved prompts, and the file needs {:.2} with {:.2} left free",
+                self.dir.display(), gib(free), gib(held), gib(need), gib(self.reserve)
+            ));
+        }
+        let mut gone = 0;
+        Ok(files.into_iter().take_while(|f| gone < short && { gone += f.2; true }).map(|f| f.1).collect())
+    }
+
+    /// The saved prompts of this user in the directory: when each was written, its path and size.
+    fn files(&self) -> std::io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+        let own = fs::metadata("/proc/self")?.uid();
+        let mut out = Vec::new();
+        for item in fs::read_dir(&self.dir)?.flatten() {
+            // (another process may delete one meanwhile; a link is not followed)
+            let Ok(meta) = item.metadata() else { continue };
+            if meta.is_file() && meta.uid() == own && is_name(&item.path()) {
+                out.push((meta.modified()?, item.path(), meta.len()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the state of `body` bytes behind the prompt `ids` (one id past the rows it covers).
+    /// The oldest files are deleted first where they leave no room. The file appears under its name
+    /// only when it is whole and on the disk.
+    pub fn write(&self, ids: &[i32], body: u64, card: &mut dyn Card) -> Result<PathBuf, Fault> {
+        let path = self.path(ids);
+        for old in self.to_drop(ids, body).map_err(Fault::File)? {
+            fs::remove_file(&old).map_err(file_fault("delete", &old))?;
+            eprintln!("[gaudium] saved prompts: deleted {}, the oldest, to make room", old.display());
+        }
+        let temp = Unfinished(self.dir.join(format!(".saving-{}-{}", std::process::id(), ids.len())));
+        let fault = file_fault("write", &temp.0);
+        let mut f = private(&temp.0).map_err(&fault)?;
+        let key = self.key.text();
+        let mut head = Vec::with_capacity(16 + BUILD + key.len() + 4 * ids.len());
+        head.extend_from_slice(&body.to_le_bytes());
+        head.extend_from_slice(self.build.as_bytes());
+        head.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        head.extend_from_slice(key.as_bytes());
+        head.extend_from_slice(&id_bytes(ids));
+        let mut lead = MAGIC.to_vec();
+        lead.extend_from_slice(&FORMAT.to_le_bytes());
+        lead.extend_from_slice(&(head.len() as u64).to_le_bytes());
+        let sum = crc32c(crc32c(0, &lead), &head);
+        for part in [&lead[..], &head, &sum.to_le_bytes()] {
+            f.write_all(part).map_err(&fault)?;
+        }
+        let (mut left, mut dirty) = (body, 0);
+        while left > 0 {
+            let n = left.min(BLOCK as u64) as usize;
+            let data = card.read(n).map_err(Fault::Card)?;
+            if data.len() != n {
+                return Err(Fault::Card(format!("{} of {n} bytes came from the card", data.len())));
+            }
+            let sum = crc32c(0, &data);
+            f.write_all(&data).and_then(|()| f.write_all(&sum.to_le_bytes())).map_err(&fault)?;
+            left -= n as u64;
+            dirty += n as u64;
+            if dirty >= FLUSH || left == 0 {
+                f.sync_all().map_err(&fault)?;
+                advise(&f, 0, 0, FileAdvice::DontNeed);
+                dirty = 0;
+                // (another program may have taken the room there was)
+                let free = free_bytes(&self.dir).map_err(Fault::File)?;
+                if free < self.reserve {
+                    return Err(Fault::File(format!("{} has {:.2} GiB left, less than the {:.2} it leaves free", self.dir.display(), gib(free), gib(self.reserve))));
+                }
+            }
+        }
+        fs::rename(&temp.0, &path).map_err(&fault)?;
+        File::open(&self.dir).and_then(|d| d.sync_all()).map_err(&fault)?;
+        Ok(path)
+    }
+}
+
+impl Saved {
+    /// Copies the state to the card, each block after its checksum. After an error the card holds
+    /// a part of it.
+    // TODO(rusty-bends-overhaul): no byte reaches the card before the checksum of its block held.
+    pub fn read(mut self, body: u64, card: &mut dyn Card) -> Result<PathBuf, Fault> {
+        let fault = file_fault("read", &self.path);
+        let have = self.file.metadata().map_err(&fault)?.len();
+        let at = std::io::Seek::stream_position(&mut self.file).map_err(&fault)?;
+        if at + with_sums(body) != have {
+            return Err(Fault::File(format!("{} holds a state of another size", self.path.display())));
+        }
+        advise(&self.file, 0, 0, FileAdvice::Sequential);
+        let mut buf = vec![0; body.min(BLOCK as u64) as usize];
+        let (mut left, mut seen) = (body, 0);
+        while left > 0 {
+            let n = left.min(BLOCK as u64) as usize;
+            let mut sum = [0; 4];
+            self.file.read_exact(&mut buf[..n]).and_then(|()| self.file.read_exact(&mut sum)).map_err(&fault)?;
+            if crc32c(0, &buf[..n]) != u32::from_le_bytes(sum) {
+                // (so that the next save of this prompt writes it again)
+                let _ = fs::remove_file(&self.path);
+                return Err(Fault::File(format!("{} is damaged: the checksum of block {} does not match; it is deleted", self.path.display(), (body - left) / BLOCK as u64)));
+            }
+            card.write(&buf[..n]).map_err(Fault::Card)?;
+            left -= n as u64;
+            seen += n as u64;
+            if seen >= FLUSH || left == 0 {
+                advise(&self.file, 0, 0, FileAdvice::DontNeed);
+                seen = 0;
+            }
+        }
+        Ok(self.path)
+    }
+}
+
+/// Removes a file that was not finished (a finished one has another name by then).
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// Whether `path` is named as [`Store::path`] names a file.
+fn is_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".prompt")) else { return false };
+    let parts: Vec<&str> = name.split('-').collect();
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    matches!(parts[..], [rows, ids, key] if rows.parse::<u64>().is_ok() && hex(ids) && hex(key))
+}
+
+/// Characters of [`build_id`].
+const BUILD: usize = 16;
+
+/// This program file: its size and checksum.
+// TODO(rusty-bends-overhaul): a program that cannot read its file matches no other process.
+fn build_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let sum = || -> std::io::Result<(u64, u32)> {
+            let mut f = File::open("/proc/self/exe")?;
+            let (mut buf, mut size, mut crc) = (vec![0; 1 << 20], 0, 0);
+            loop {
+                match f.read(&mut buf)? {
+                    0 => return Ok((size, crc)),
+                    n => (size, crc) = (size + n as u64, crc32c(crc, &buf[..n])),
+                }
+            }
+        };
+        match sum() {
+            Ok((size, crc)) => format!("{:08x}{crc:08x}", size as u32),
+            Err(_) => {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                format!("{:016x}", now ^ u64::from(std::process::id()) << 48)
+            }
+        }
+    })
+}
+
+/// A digest of the kernel files of `dir`, whatever path they were built in.
+pub fn kernels_id(dir: &Path) -> Result<String, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir).map_err(fail)? {
+        let path = item.map_err(fail)?.path();
+        if path.extension().is_some_and(|e| e == "o") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut all = String::new();
+    for path in files {
+        let hash = crate::synapse::recipe_cache::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
+        all += &format!("{} {hash}\n", path.file_name().unwrap_or_default().to_string_lossy());
+    }
+    Ok(digest(all.as_bytes()))
+}
+
+/// The switches of a Direct engine that are set: the environment variables that start with one of
+/// `prefixes`, which may change the rounding of a prompt pass (not paths and what only measures).
+pub fn switches(prefixes: &[&str]) -> String {
+    let mut set: Vec<String> = std::env::vars()
+        .filter(|(k, v)| prefixes.iter().any(|p| k.starts_with(p)) && !v.starts_with('/') && !["GAUDIUM_DIRECT_STEP_PROF", "GAUDIUM_DIRECT_SOB_AUDIT"].contains(&k.as_str()))
+        .map(|(k, v)| format!("{}={}", &k["GAUDIUM_".len()..], v.trim()))
+        .collect();
+    set.sort();
+    if set.is_empty() { "none".into() } else { set.join(" ") }
+}
+
+fn private(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// `body` bytes with a checksum behind every block.
+fn with_sums(body: u64) -> u64 {
+    body.saturating_add(4 * body.div_ceil(BLOCK as u64))
+}
+
+fn id_bytes(ids: &[i32]) -> Vec<u8> {
+    ids.iter().flat_map(|t| t.to_le_bytes()).collect()
+}
+
+fn ids_digest(ids: &[i32]) -> String {
+    digest(&id_bytes(ids))
+}
+
+/// The first 16 hex digits of a SHA-256.
+fn digest(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()[..16].into()
+}
+
+/// Bytes this user may still write in the filesystem of `dir`.
+fn free_bytes(dir: &Path) -> Result<u64, String> {
+    // `struct statvfs` of 64-bit Linux
+    #[repr(C)]
+    #[derive(Default)]
+    struct Statvfs {
+        bsize: u64,
+        frsize: u64,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [u64; 16],
+    }
+    extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut Statvfs) -> i32;
+    }
+    let path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| "a directory name with a zero byte")?;
+    let mut s = Statvfs::default();
+    // SAFETY: the path ends in a zero byte, and the buffer is longer than the C structure.
+    if unsafe { statvfs(path.as_ptr(), &mut s) } != 0 {
+        return Err(format!("{}: {}", dir.display(), std::io::Error::last_os_error()));
+    }
+    Ok(s.bavail.saturating_mul(s.frsize))
+}
+
+/// CRC-32C (Castagnoli) of `data`, going on from `crc`.
+fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: the processor has the instruction.
+        return unsafe { crc32c_sse(crc, data) };
+    }
+    crc32c_bytes(crc, data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let (words, tail) = data.as_chunks::<8>();
+    let mut c = u64::from(!crc);
+    for w in words {
+        c = _mm_crc32_u64(c, u64::from_le_bytes(*w));
+    }
+    let mut c = c as u32;
+    for &b in tail {
+        c = _mm_crc32_u8(c, b);
+    }
+    !c
+}
+
+fn crc32c_bytes(crc: u32, data: &[u8]) -> u32 {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| (c >> 1) ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 }))
+    });
+    !data.iter().fold(!crc, |c, &b| (c >> 8) ^ table[((c ^ u32::from(b)) & 255) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card whose state is a run of bytes.
+    struct Fake {
+        state: Vec<u8>,
+        at: usize,
+    }
+    impl Card for Fake {
+        fn read(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+            self.at += bytes;
+            Ok(self.state[self.at - bytes..self.at].to_vec())
+        }
+        fn write(&mut self, data: &[u8]) -> Result<(), String> {
+            self.state.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gaudium-prompt-store-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+    fn key(kv: &str) -> Key {
+        Key(vec![("target", "abc".into()), ("K/V", kv.into())])
+    }
+    fn store(d: &Path, kv: &str) -> Store {
+        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT, any_build: false };
+        Store::check_dir(&cfg).unwrap();
+        // (the disk of the tests may be nearly full)
+        Store { reserve: 0, ..Store::new(&cfg, key(kv)) }
+    }
+    fn restore(s: &Store, prompt: &[i32], body: u64) -> Result<Vec<u8>, Fault> {
+        let mut card = Fake { state: vec![], at: 0 };
+        s.find(prompt, 0, 4).ok_or(Fault::File("none".into()))?.read(body, &mut card)?;
+        Ok(card.state)
+    }
+
+    #[test]
+    fn a_saved_state_comes_back_only_whole_and_to_the_load_and_prompt_it_belongs_to() {
+        let d = dir("whole");
+        let s = store(&d, "FP8");
+        // two whole blocks and a part
+        let state: Vec<u8> = (0..2 * BLOCK + 4096).map(|i| (i * 7 + i / BLOCK) as u8).collect();
+        let body = state.len() as u64;
+        let prompt: Vec<i32> = (0..40).collect();
+        assert_eq!(s.room(&prompt[..33], body), Ok(true));
+        let path = s.write(&prompt[..33], body, &mut Fake { state: state.clone(), at: 0 }).unwrap();
+        assert_eq!(s.room(&prompt[..33], body), Ok(false));
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing but the file is left");
+        assert_eq!(restore(&s, &prompt, body).unwrap(), state);
+
+        // one row of the prompt is always left, and the card may hold more already
+        assert!(s.find(&prompt[..33], 0, 4).is_some() && s.find(&prompt[..32], 0, 4).is_none());
+        assert!(s.find(&prompt, 31, 4).is_some() && s.find(&prompt, 32, 4).is_none());
+        // a load that resumes elsewhere, another prompt, another kind of load, another size
+        assert!(s.find(&prompt, 0, 5).is_none());
+        let mut other = prompt.clone();
+        other[32] = 7;
+        assert!(s.find(&other, 0, 4).is_none());
+        assert!(store(&d, "BF16").find(&prompt, 0, 4).is_none());
+        assert!(matches!(restore(&s, &prompt, body - 128), Err(Fault::File(_))));
+        let why = store(&d, "BF16").open(&path, &prompt[..33]).unwrap_err();
+        assert!(why.contains("K/V is 'FP8' in the file and 'BF16' here") && !why.contains("target"), "{why}");
+
+        // the longest one wins
+        s.write(&prompt[..13], body, &mut Fake { state: state.clone(), at: 0 }).unwrap();
+        assert_eq!(s.find(&prompt, 0, 4).unwrap().rows, 32);
+        assert_eq!(s.find(&prompt[..20], 0, 4).unwrap().rows, 12);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn one_changed_bit_anywhere_is_found_before_its_block_reaches_the_card() {
+        let d = dir("bit");
+        let s = store(&d, "FP8");
+        let body = BLOCK as u64 + 512;
+        let state = vec![5u8; body as usize];
+        let prompt: Vec<i32> = (0..40).collect();
+        let path = s.write(&prompt[..33], body, &mut Fake { state, at: 0 }).unwrap();
+        let good = fs::read(&path).unwrap();
+        let first = good.len() - with_sums(body) as usize;
+        // the magic, the key, a token, the first and the last block, the last checksum; and a cut
+        for at in [3, 45, first - 6, first + 9, good.len() - 100, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 16;
+            // (a damaged block had the file deleted)
+            let _ = fs::remove_file(&path);
+            private(&path).unwrap().write_all(&bad).unwrap();
+            let mut card = Fake { state: vec![], at: 0 };
+            let found = s.find(&prompt, 0, 4);
+            assert_eq!(found.is_some(), at >= first, "byte {at}");
+            if let Some(f) = found {
+                assert!(matches!(f.read(body, &mut card), Err(Fault::File(_))), "byte {at}");
+                assert!(card.state.iter().all(|&b| b == 5) && card.state.len() < body as usize, "byte {at}");
+            }
+        }
+        assert!(!path.exists());
+        private(&path).unwrap().write_all(&good[..good.len() - 1]).unwrap();
+        assert!(s.find(&prompt, 0, 4).is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_fails_or_has_no_room_leaves_no_file() {
+        struct Broken;
+        impl Card for Broken {
+            fn read(&mut self, _: usize) -> Result<Vec<u8>, String> {
+                Err("gone".into())
+            }
+            fn write(&mut self, _: &[u8]) -> Result<(), String> {
+                Err("gone".into())
+            }
+        }
+        let d = dir("fails");
+        let s = store(&d, "FP8");
+        assert_eq!(s.write(&[1, 2, 3], 4096, &mut Broken), Err(Fault::Card("gone".into())));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        let why = s.room(&[1, 2, 3], 1 << 60).unwrap_err();
+        assert!(why.contains("--prompt-store-gb allows 64.00"), "{why}");
+        let wide = Store { limit: u64::MAX / 2, ..store(&d, "FP8") };
+        let why = wide.room(&[1, 2, 3], 1 << 60).unwrap_err();
+        assert!(why.contains("GiB free") && why.contains("needs 10737"), "{why}");
+        // the disk fills while the file is written: no file, and no error of the card
+        let state = vec![1u8; 4096];
+        let full = Store { reserve: u64::MAX / 2, ..store(&d, "FP8") };
+        assert!(full.room(&[1, 2, 3], 4096).is_err());
+        assert!(matches!(full.write(&[1, 2, 3], 4096, &mut Fake { state, at: 0 }), Err(Fault::File(_))));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_oldest_files_make_room_and_nothing_else_is_deleted() {
+        let d = dir("limit");
+        let body = 4096u64;
+        let mut s = store(&d, "FP8");
+        let prompt = |t: i32| [t; 9];
+        let save = |s: &Store, t: i32| s.write(&prompt(t), body, &mut Fake { state: vec![t as u8; body as usize], at: 0 });
+        let at = |p: &Path, secs: u64| {
+            let f = OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        let paths: Vec<PathBuf> = (1..=3).map(|t| save(&s, t).unwrap()).collect();
+        for (p, secs) in paths.iter().zip([30, 10, 20]) {
+            at(p, secs);
+        }
+        // files that are not the store's, however old
+        for name in ["notes.txt", "8-mine.prompt"] {
+            fs::write(d.join(name), vec![0; 4096]).unwrap();
+            at(&d.join(name), 1);
+        }
+        let one = fs::metadata(&paths[0]).unwrap().len();
+        // room for three and a bit: the oldest goes, then the next
+        s.limit = 3 * one + one / 2;
+        assert_eq!(s.room(&prompt(4), body), Ok(true));
+        assert!(paths.iter().all(|p| p.exists()), "asking deletes nothing");
+        save(&s, 4).unwrap();
+        assert_eq!(paths.iter().map(|p| p.exists()).collect::<Vec<_>>(), [true, false, true]);
+        save(&s, 5).unwrap();
+        assert_eq!(paths.iter().map(|p| p.exists()).collect::<Vec<_>>(), [true, false, false]);
+        // a state larger than the limit deletes nothing
+        assert!(s.room(&prompt(6), 4 * body).is_err());
+        assert!(matches!(s.write(&prompt(6), 4 * body, &mut Fake { state: vec![0; 4 * body as usize], at: 0 }), Err(Fault::File(_))));
+        assert!(paths[0].exists());
+        // a disk that cannot keep the reserve free even without them
+        s.reserve = u64::MAX / 2;
+        assert!(s.room(&prompt(6), body).is_err() && paths[0].exists());
+        assert!(d.join("notes.txt").exists() && d.join("8-mine.prompt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_written_again() {
+        let d = dir("again");
+        let s = store(&d, "FP8");
+        let prompt: Vec<i32> = (0..40).collect();
+        let save = |s: &Store| s.write(&prompt[..33], 4096, &mut Fake { state: vec![5; 4096], at: 0 }).unwrap();
+        let path = save(&s);
+        assert!(!s.find(&prompt, 0, 4).unwrap().other_build);
+        let good = fs::read(&path).unwrap();
+        // in the header, and in the state
+        for at in [40, good.len() - 100] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            fs::write(&path, &bad).unwrap();
+            assert!(restore(&s, &prompt, 4096).is_err());
+            assert_eq!(s.room(&prompt[..33], 4096), Ok(true), "byte {at}");
+            assert_eq!(save(&s), path);
+            assert_eq!(restore(&s, &prompt, 4096).unwrap(), [5; 4096]);
+        }
+        // what a killed save left is never read, and goes after a day
+        let left = d.join(".saving-1-33");
+        fs::write(&left, &good[..100]).unwrap();
+        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT, any_build: false };
+        Store::check_dir(&cfg).unwrap();
+        assert!(left.exists());
+        OpenOptions::new().write(true).open(&left).unwrap().set_modified(SystemTime::now() - 2 * ABANDONED).unwrap();
+        Store::check_dir(&cfg).unwrap();
+        assert!(!left.exists() && path.exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_another_build_is_taken_only_when_asked_for() {
+        let d = dir("build");
+        let old = store(&d, "FP8");
+        let new = |any_build| Store { build: "0123456789abcdef".into(), any_build, ..store(&d, "FP8") };
+        let prompt: Vec<i32> = (0..40).collect();
+        let save = |s: &Store, rows: usize, v: u8| s.write(&prompt[..rows + 1], 4096, &mut Fake { state: vec![v; 4096], at: 0 }).unwrap();
+        save(&old, 32, 1);
+        // skipped, also when the file is the longest and this build has a shorter one
+        assert!(new(false).find(&prompt, 0, 4).is_none());
+        save(&new(false), 12, 2);
+        let found = new(false).find(&prompt, 0, 4).unwrap();
+        assert_eq!((found.rows, found.other_build), (12, false));
+        // taken when asked for, and named as another build's
+        let found = new(true).find(&prompt, 0, 4).unwrap();
+        assert_eq!((found.rows, found.other_build), (32, true));
+        assert_eq!(restore(&new(true), &prompt, 4096).unwrap(), [1; 4096]);
+        assert_eq!(new(true).room(&prompt[..33], 4096), Ok(false));
+        // a build that may not use it writes its own in its place
+        assert_eq!(new(false).room(&prompt[..33], 4096), Ok(true));
+        save(&new(false), 32, 3);
+        assert_eq!(restore(&new(false), &prompt, 4096).unwrap(), [3; 4096]);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        assert!(old.find(&prompt, 0, 4).is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn both_checksums_are_crc32c() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
+        assert_eq!(crc32c(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_bytes(0, b"123456789"), 0xE306_9283);
+        for n in [0, 1, 7, 8, 9, 999] {
+            assert_eq!(crc32c(crc32c(0, &data[..n]), &data[n..]), crc32c_bytes(0, &data));
+        }
+    }
+
+    #[test]
+    fn options_are_off_unless_given_and_checked() {
+        let take = |a: &[&str]| {
+            let mut args: Vec<String> = ["gaudium"].iter().chain(a).map(|s| s.to_string()).collect();
+            let mut f = FrontOptions::default();
+            while f.take_one(&mut args)? {}
+            f.finish().map(|c| (c, args.len()))
+        };
+        assert_eq!(take(&["--serve", FLAG_DIR, "/x"]), Ok((None, 4)));
+        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT, any_build: false }), 1)));
+        assert_eq!(take(&[FLAG_SAVE, "last", FLAG_DIR, "/x"]).unwrap().0.unwrap().save, Some(SaveAt::Last));
+        assert_eq!(take(&[FLAG_DIR, "/x", FLAG_SAVE, "4096"]).unwrap().0.unwrap().save, Some(SaveAt::Row(4096)));
+        assert_eq!(take(&[FLAG_DIR, "/x", FLAG_LIMIT, "1.5"]).unwrap().0.unwrap().limit, 3 << 29);
+        assert!(take(&[FLAG_ANY, FLAG_DIR, "/x"]).unwrap().0.unwrap().any_build);
+        for bad in [&[FLAG_DIR][..], &[FLAG_ANY], &[FLAG_LIMIT, "9"], &[FLAG_DIR, "/x", FLAG_LIMIT, "0"], &[FLAG_DIR, "/x", FLAG_LIMIT, "all"], &[FLAG_DIR, "x"], &[FLAG_SAVE, "last"], &[FLAG_DIR, "/x", FLAG_SAVE, "0"], &[FLAG_DIR, "/x", FLAG_SAVE, "end"]] {
+            assert!(take(bad).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -238,8 +238,8 @@ pub struct ServerConfig {
     /// Prefix reuse across requests: positions of the previous prompt whose recurrent state an
     /// engine keeps on the card (0 = off; a load keeps as many as fit beside the context).
     pub prefix_slots: u64,
-    /// `prefix_slots` was given with `--prefix-cache` (the default is not): a Direct load keeps
-    /// an explicit count as asked, or is refused, where it shrinks the default to what fits.
+    /// `prefix_slots` was given with `--prefix-cache` (the default is not): Direct Qwen3.8 keeps it
+    /// before its faster prompt tiles. The context comes before both.
     pub prefix_cache_asked: bool,
     /// The MCP proxy (`--mcp-proxy` and its options).
     pub mcp_proxy: ProxyOptions,

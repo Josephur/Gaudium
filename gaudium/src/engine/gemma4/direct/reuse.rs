@@ -47,24 +47,23 @@ fn rows(l: &Layout) -> Rows {
 }
 
 /// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
-/// bytes (`None`: what is asked). The default positions give way to the context
-/// (`direct_prefix::fit_kept`); positions or parking asked for outright refuse a load they do not
-/// fit.
+/// bytes (`None`: what is asked). Kept positions and parking give way to the context, asked for or
+/// not (`direct_prefix::fit_kept`, `park_from`); a load is refused only when the rest of its plan
+/// does not fit.
 // TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
 // a worker told its parent's counts plans the same bytes.
 pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
     let each = l.rings.bytes();
     let asked = cfg.prefix_slots.min(MAX_SLOTS);
     let usable = || card;
-    let slots = fit_kept("Gemma 4 Direct", asked, cfg.prefix_cache_asked, usable, |n| Ok(base + n * each))?;
+    let slots = fit_kept("Gemma 4 Direct", asked, usable, |n| Ok(base + n * each))?;
     let slots_bytes = slots * each;
     if let Some(card) = card {
-        let need = base + slots_bytes;
-        check_hbm_fit(need, card).map_err(|_| format!("Gemma 4 Direct with {slots} kept prompt positions of {each} bytes needs {need} bytes of HBM, {card} usable"))?;
+        check_hbm_fit(base, card).map_err(|_| format!("Gemma 4 Direct needs {base} bytes of HBM without kept prompt positions, {card} usable"))?;
     }
     let ask = cfg.park.as_ref();
     let park = if slots > 0 {
-        park_from(cfg.park_told, ask, &rows(l), INTERVAL, each, slots, base + slots_bytes, card).map_err(|e| format!("Gemma 4 Direct prefix park: {e}"))?
+        park_from("Gemma 4 Direct", cfg.park_told, ask, &rows(l), INTERVAL, each, slots, base + slots_bytes, card).map_err(|e| format!("Gemma 4 Direct prefix park: {e}"))?
     } else {
         if ask.is_some() {
             eprintln!("[g4-direct] prefix park: off (it parks the positions prompt reuse keeps, and this load keeps none)");
@@ -134,11 +133,15 @@ mod tests {
         assert_eq!(slots(8, Some(base + 8 * each - 1)), 7);
         assert_eq!(slots(8, Some(base)), 0);
         assert_eq!(plan_kept(&cfg(0), &l, base, None).unwrap().bytes(), 0);
-        // an explicit count is kept or refused, never lowered
+        // a count asked for on the command line gives way like the default one
         let mut c = cfg(8);
         c.prefix_cache_asked = true;
-        assert_eq!(plan_kept(&c, &l, base, Some(base + 8 * each)).unwrap().slots, 8);
-        assert!(plan_kept(&c, &l, base, Some(base + 8 * each - 1)).is_err());
+        for (room, want) in [(8 * each, 8), (8 * each - 1, 7), (0, 0)] {
+            assert_eq!(plan_kept(&c, &l, base, Some(base + room)).unwrap().slots, want);
+        }
+        // only the rest of the plan refuses a load
+        let e = plan_kept(&c, &l, base, Some(base - 1)).unwrap_err();
+        assert!(e.contains(&base.to_string()), "{e}");
     }
 
     #[test]
@@ -154,7 +157,8 @@ mod tests {
         let mut child = cfg(parent.slots);
         child.park_told = Some((p.slots, p.slot_rows()));
         assert_eq!(plan_kept(&child, &l, 30 * GIB, Some(90 * GIB)).unwrap().bytes(), parent.bytes());
-        // asked and no room for one slot: refused
-        assert!(plan_kept(&c, &l, 30 * GIB, Some(30 * GIB + parent.slots_bytes)).is_err());
+        // asked and no room for one slot: nothing is parked, and the load goes on
+        let k = plan_kept(&c, &l, 30 * GIB, Some(30 * GIB + parent.slots_bytes)).unwrap();
+        assert_eq!((k.slots, k.park), (parent.slots, None));
     }
 }

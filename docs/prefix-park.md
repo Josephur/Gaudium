@@ -174,7 +174,7 @@ as it does from the card.
 |---|---|
 | 0.5 GiB | 2 |
 | 1 GiB | 4 |
-| 0.2 GiB | refused at load: holds no slot of 0.21 GiB |
+| 0.2 GiB | none: it holds no slot of 0.21 GiB, and the load log says so |
 
 Each slot adds four eDMA programs prepared at load (rows out and back: three copies of at most
 32 MiB each way; state out and back: one copy each way). This engine has one command set, so
@@ -222,10 +222,9 @@ the ones a request with `cache_prompt: false` gets.
   K=0 on a load with a drafter resumes from kept positions and keeps no new one, because the
   drafter does not read its prompt.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
-  positions`). The context comes first: without `--prefix-cache` the default count shrinks
-  to as many as fit beside the rest of the plan, down to none, and the load logs how many it
-  keeps and why. An explicit `--prefix-cache N` is kept as asked, and an alias it does not
-  fit is refused with the numbers and the count that would fit. Each position adds two eDMA programs, prepared at load; the start log
+  positions`). The context comes first: the count, given with `--prefix-cache`
+  or the default, shrinks to as many as fit beside the rest of the plan, down to none, and the
+  load logs how many it keeps and why. Each position adds two eDMA programs, prepared at load; the start log
   gives their command pages and the pages still free.
 
 ## Qwen3.8 Direct
@@ -242,6 +241,12 @@ A parked conversation is:
 - the state at its deepest kept position inside the slot's rows: the recurrent state of the 48 Gated
   DeltaNet layers in the bank a full pair of tiles wrote, the drafter's rings and its K/V
   blocks (374,472,704 bytes).
+
+Images count as part of the prompt: a next turn takes over the rows up to the first image that
+is not the same picture at the same place, on the card and from a parking slot, and a text
+prompt with the same tokens shares nothing from the first image on. Every request writes the
+position rows it reads, so nothing about an image has to come back with a kept position. The
+text before an image is read by the same tiles as in a prompt without one.
 
 At 262,144 positions the engine keeps three positions of the last prompt (the table's anchor,
 at least 9 rows before the prompt's end, and one and three steps behind it) and its exact end:
@@ -265,11 +270,12 @@ What `--prefix-park-gb` holds beside the live plan (BF16 with the vision tower: 
 | 40 GiB, 100,000 rows | 2 of 114,688 rows (what fits) |
 | 2.7 GiB, 2,048 rows (the plain value) | 2 of 16,384 rows (prompts up to 16,384 tokens) |
 | 40 GiB, 262,144 rows | 1 of 262,144 rows, 16.35 GiB |
-| 5 GiB, 100,000 rows | refused at load: holds no slot of 7.35 GiB |
+| 5 GiB, 100,000 rows | none: it holds no slot of 7.35 GiB, and the load log says so |
 
 `--prefix-park-rows` is rounded up to whole chunks. When parking is asked and not one slot
-fits (in the size asked, or beside the rest of the plan), the load is refused with the numbers,
-for example `no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB
+fits (in the size asked, or beside the rest of the plan), the load parks nothing and logs the
+numbers: a context the card can hold is never refused for the sake of reuse. The line says for
+example `no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB
 usable)`. One slot that holds the long conversation is enough for it to survive short side
 requests: a side request parks the long prompt, and when the long one comes back it is restored
 from its slot (a request never evicts the slot it restores from). A second slot keeps a second
