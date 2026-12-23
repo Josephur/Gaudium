@@ -32,8 +32,8 @@ One lane and text prompts of:
 
 - **Direct Qwen3.8** with a context above 4,096 positions and BF16 or FP8 K/V. Positions are 1,024
   rows apart with 512-row prompt tiles and 512 rows apart without them.
-- **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are as far apart as
-  the widest prompt tile the load has room for: 256, 128, 64, 32 or 8 rows. One row at a time
+- **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are 64 rows
+  apart, or 32 or 8 on a load whose widest prompt tile is that. One row at a time
   (`--q4-direct` without a drafter) is not covered.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
