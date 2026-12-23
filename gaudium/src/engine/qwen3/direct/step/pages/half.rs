@@ -16,22 +16,26 @@ impl Scratch {
         let prob = self.prob.subspan(0, self.prob.bytes() / 2)?;
         let fp = |b: Span, p| Fp8Matrix::new(b.address(), b.bytes(), p, 7);
         let packed = self.scores.subspan(scores.bytes(), BANK / 2)?;
+        if self.keys8.is_some() && self.values8.is_none() {
+            return Err("FP8 keys without FP8 values".into());
+        }
         if shrinks(t) {
             return self.streamed(t, pages, scores, prob, packed, lib, dir);
         }
-        let mut calls = vec![Self::kernel(
-            lib,
-            dir,
-            "gaudium_attn_vnat8",
-            &[],
-            &[
-                self.v.subspan(0, self.v.bytes() / N * pages)?,
-                packed.subspan(0, packed.bytes() / N * pages)?,
-            ],
-        )?];
+        let mut calls = vec![];
+        // an FP8 value cache holds the converted values itself
+        let packed = match self.values8 {
+            Some(v) => v,
+            None => {
+                let n = |x: Span| x.subspan(0, x.bytes() / N * pages);
+                calls.push(Self::kernel(lib, dir, "gaudium_attn_vnat8", &[], &[n(self.v)?, n(packed)?])?);
+                packed
+            }
+        };
         // TODO(rusty-bends-overhaul): every score, probability and value
         // covers the same page and head in the interleaved V cache.
         for page in 0..pages {
+            self.widen(page, pages, &mut calls, lib, dir)?;
             for h in 0..HEADS {
                 let i = page * HEADS + h;
                 let a = part(self.query, HEADS, h)?;
@@ -67,6 +71,71 @@ impl Scratch {
             calls.push(Call::Project(Operation::Fp32(pv)));
         }
         Job::compute(format!("half T{t} P{pages}"), calls, lib)
+    }
+
+    /// With FP8 keys, the widening of the pages a program's score products read from `k`: the
+    /// first two pages before the first page's products, and each later one a page ahead of its
+    /// own, so that the TPCs widen a page while the MME scores the one before it.
+    // TODO(rusty-bends-overhaul): every page a program scores is widened exactly once in it,
+    // before its first score product.
+    fn widen(&self, page: u64, pages: u64, calls: &mut Vec<Call>, lib: &mut Library, dir: &Path) -> Result<()> {
+        let Some(keys) = self.keys8 else { return Ok(()) };
+        for p in if page == 0 { 0..pages.min(2) } else { (page + 1).min(pages)..(page + 2).min(pages) } {
+            calls.push(Self::kernel(lib, dir, "gaudium_attn_kexp8", &[], &[part(keys, N, p)?, part(self.k, N, p)?])?);
+        }
+        Ok(())
+    }
+
+    /// One group for a decode width with FP8 K/V: FP8 queries by the FP8 keys of the cache give
+    /// BF16 scores in 1/512 octaves, and FP8 probabilities by the values of the cache the partial
+    /// values, as the FP8 prompt programs compute them.
+    pub(super) fn tight(&self, t: u32, lib: &mut Library, dir: &Path) -> Result<Job> {
+        let (Some(keys), Some(values)) = (self.keys8, self.values8) else {
+            return Err("FP8 attention without FP8 K/V".into());
+        };
+        if t > 16 {
+            return Err("FP8 queries belong to the decode widths".into());
+        }
+        let m = 6 * t;
+        let query = part(self.query, 2, 0)?;
+        let scores = part(self.scores, 2, 0)?;
+        let prob = part(self.prob, 2, 0)?;
+        let fp = |b: Span, p| Fp8Matrix::new(b.address(), b.bytes(), p, 7);
+        let mut calls = vec![];
+        // An FP8 product of more than 64 rows takes one tile of 64 and one of the rest, which no
+        // command loop covers: the 96 rows of the widest tile are two products of 48.
+        let halves = if m > 64 { 2 } else { 1 };
+        for i in 0..N * HEADS {
+            let (a, c) = (part(query, HEADS, i % HEADS)?, part(scores, N * HEADS, i)?);
+            for h in 0..halves {
+                let qk = Gemm::fp8_143(
+                    m / halves as u32,
+                    256,
+                    4096,
+                    BLayout::Nk,
+                    fp(part(a, halves, h)?, 256),
+                    fp(part(keys, N * HEADS, i)?, 256),
+                    bf(part(c, halves, h)?, 4096),
+                )?;
+                calls.push(Call::Project(Operation::Gemm(qk)));
+            }
+        }
+        calls.push(Self::kernel(
+            lib,
+            dir,
+            "gaudium_attn_softmax16",
+            &[t, 4, 0, 0, 1],
+            &[scores, self.cursor.subspan(0, 4)?, prob, self.stats],
+        )?);
+        for i in 0..N * HEADS {
+            let y = part(self.partial, N * HEADS, i)?;
+            let c = Fp32Matrix::new(y.address(), y.bytes(), 256);
+            let p = fp(part(prob, N * HEADS, i)?, 4096);
+            let pv = Fp32Gemm::fp8_143(m, 4096, 256, BLayout::Kn, p, fp(part(values, N * HEADS, i)?, 256), c)?;
+            let pv = if m > 64 { pv.with_split_rows().ok_or("value rows")? } else { pv };
+            calls.push(Call::Project(Operation::Fp32(pv)));
+        }
+        Job::compute(format!("tight T{t}"), calls, lib)
     }
 
     /// The same products and kernels per head, issued as a pipeline for a
@@ -151,6 +220,9 @@ impl Scratch {
         let mut pv_at = vec![vec![]; units as usize];
         for i in 0..units {
             let page = i / HEADS;
+            if i % HEADS == 0 {
+                self.widen(page, pages, &mut calls, lib, dir)?;
+            }
             if convert && i % HEADS == 0 {
                 calls.push(Self::kernel(
                     lib,
@@ -269,6 +341,9 @@ impl Scratch {
         let mut qk_at = vec![usize::MAX; halves as usize];
         let mut sm_at = vec![usize::MAX; halves as usize];
         for i in 0..units {
+            if i % HEADS == 0 {
+                self.widen(i / HEADS, pages, &mut calls, lib, dir)?;
+            }
             for j in [2 * i, 2 * i + 1] {
                 if !(ahead && j == 0) {
                     qk_at[j as usize] = calls.len();

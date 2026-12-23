@@ -183,7 +183,8 @@ pub struct ChatPrompt {
     pub reasoning_open: bool,
     /// The tool list the reply is parsed against; `None`: tool blocks are plain content.
     pub tools: Option<JsonValue>,
-    /// The opening of a forced tool call, already at the end of `text`; fed to the output parser
+    /// The opening of a forced tool call or of an answer without reasoning, already at the end of
+    /// `text`; fed to the output parser
     /// before the generated text.
     pub forced_prefix: String,
     /// `parallel_tool_calls` false: the reply ends after its first call.
@@ -666,6 +667,21 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
     {
         set(&mut kwargs, "reasoning_effort", JsonValue::Str(OFF.into()));
     }
+    // a template that cannot switch reasoning off: its lowest level, and the answer opened for
+    // the model where nothing but an answer can follow (a forced call opens the reply itself,
+    // and keeps the rest of the prompt as the turns before it had it)
+    let no_switch = (effort_off || wants_thinking == Some(false))
+        && !t.effort_form.reads_flag
+        && !t.effort_form.off_level;
+    if no_switch && kwargs.get("reasoning_effort").is_none() {
+        if let Some(level) = t.effort.advertised().first() {
+            set(&mut kwargs, "reasoning_effort", JsonValue::Str((*level).into()));
+        }
+    }
+    let open_answer = no_switch
+        && add_generation_prompt
+        && !(tools.is_some() && policy.offers)
+        && !holds_json(body);
 
     let mut ctx: Vec<(String, Value)> = vec![(
         "messages".into(),
@@ -741,6 +757,10 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         ),
         ForcePlace::FpNone => {}
     }
+    if open_answer && forced_prefix.is_empty() && !in_reasoning {
+        forced_prefix = t.format.answer_prefix().into();
+        text.push_str(&forced_prefix);
+    }
 
     Ok(ChatPrompt {
         reasoning_open: reasoning_open(&text),
@@ -753,6 +773,14 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         media,
         segments: None,
     })
+}
+
+/// The request holds its reply to a JSON form, whose grammar starts at the reply's first byte.
+fn holds_json(body: &JsonValue) -> bool {
+    body.get("response_format")
+        .and_then(|f| f.get("type"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(|k| k != "text")
 }
 
 /// The request's tool list (`None`: none, or empty), the function a named `tool_choice` forces,
@@ -1147,6 +1175,44 @@ mod tests {
         // no effort setting at all: only the flag is left to ask with
         let plain = ChatTemplate::from_parts("{%- for m in messages %}{{- m.content }}{%- endfor %}", None).unwrap().0;
         assert_eq!(plain.least_effort(), "none");
+    }
+
+    /// A template with effort levels only, whose replies name their recipient: reasoning asked
+    /// off is the lowest level, and a plain answer is opened for the model.
+    #[test]
+    fn reasoning_off_reaches_a_template_that_has_no_switch_for_it() {
+        const RECIPIENTS: &str = r#"{%- set level = reasoning_effort | default('xhigh', true) -%}
+{%- if level not in ['low', 'high', 'xhigh'] -%}{{ raise_exception('No effort ' ~ level) }}{%- endif -%}
+<|start|>system<|message|>{{ level }}{% if tools %} <atem:function_calls>{% endif %}<|eot|>
+{%- for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endfor -%}
+{%- if add_generation_prompt %}<|start|>assistant{% endif %}"#;
+        const OPEN: &str = "<|start|>assistant to=user<|message|>";
+        let t = ChatTemplate::from_parts(RECIPIENTS, None).unwrap().0;
+        assert_eq!(t.format.style, CallStyle::MuseGlimmer);
+        assert_eq!(t.effort_form, EffortForm::default());
+        let of = |extra: &str| block_prompt(&t, extra).unwrap();
+        const FLAG: &str = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+        for off in [FLAG, ",\"reasoning_effort\":\"none\""] {
+            let p = of(off);
+            assert!(p.text.contains("<|message|>low<|eot|>") && p.text.ends_with(OPEN), "{}", p.text);
+            assert_eq!(p.forced_prefix, " to=user<|message|>");
+            assert!(!p.reasoning_open);
+            // the parser reads the opening first, so the reply is content from its first byte
+            let mut parser = crate::server::outparse::OutputParser::new(false, true, None, Vec::new(), t.format.clone());
+            assert!(parser.feed(&p.forced_prefix).is_empty());
+            assert_eq!(parser.feed("391").content, "391");
+            // a call or a held JSON answer may follow: the lowest level only
+            for extra in [format!("{off},{TOOLS}"), format!("{off},\"response_format\":{{\"type\":\"json_object\"}}")] {
+                let p = of(&extra);
+                assert!(p.text.contains("<|message|>low") && p.text.ends_with("<|start|>assistant"), "{}", p.text);
+                assert!(p.forced_prefix.is_empty());
+            }
+        }
+        // a level the request names wins, and reasoning left alone keeps the template's default
+        let named = of(",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}");
+        assert!(named.text.contains("<|message|>high"));
+        let plain = of("");
+        assert!(plain.text.contains("<|message|>xhigh") && plain.forced_prefix.is_empty());
     }
 
     #[test]
