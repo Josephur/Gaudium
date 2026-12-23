@@ -3594,43 +3594,20 @@ impl Gemma4Engine {
             .as_ref()
             .and_then(|_| self.spec.gemma4.as_ref())
             .map(|g| g.audio_token_id);
-        let runs = audio::media_runs(prompt_ids, image_pad, audio_pad);
-        if runs.is_empty() && images.is_empty() && clips.is_empty() {
+        let tokens = |n: &mut dyn Iterator<Item = usize>| n.map(|t| t as u64).collect::<Vec<u64>>();
+        let sizes = (tokens(&mut images.iter().map(|i| i.n_tokens())), tokens(&mut clips.iter().map(|c| c.tokens)));
+        let runs = audio::paired_runs(prompt_ids, image_pad, audio_pad, &sizes.0, &sizes.1)?;
+        if runs.is_empty() {
             return Ok(Vec::new());
-        }
-        let n_img = runs.iter().filter(|r| r.kind == audio::MediaKind::Image).count();
-        let n_aud = runs.len() - n_img;
-        if !crate::verified::ikv_rows_match(n_img as u64, images.len() as u64)
-            || !crate::verified::ikv_rows_match(n_aud as u64, clips.len() as u64)
-        {
-            return Err(format!(
-                "the prompt has {n_img} image and {n_aud} audio placeholder runs for {} images and {} audio clips",
-                images.len(),
-                clips.len()
-            ));
         }
         let (mut images, mut clips) = (images.into_iter(), clips.into_iter());
         let mut items = Vec::with_capacity(runs.len());
-        for (k, r) in runs.iter().enumerate() {
-            let (item, tokens) = match r.kind {
-                audio::MediaKind::Image => {
-                    let im = images.next().expect("counted");
-                    let t = im.n_tokens() as u64;
-                    (MediaItem::Image(im), t)
-                }
-                audio::MediaKind::Audio => {
-                    let c = clips.next().expect("counted");
-                    let t = c.tokens as u64;
-                    (MediaItem::Audio(c), t)
-                }
+        for r in &runs {
+            let item = match r.kind {
+                audio::MediaKind::Image => images.next().map(MediaItem::Image),
+                audio::MediaKind::Audio => clips.next().map(MediaItem::Audio),
             };
-            if !crate::verified::ikv_rows_match(r.len as u64, tokens) {
-                return Err(format!(
-                    "placeholder run {k} ({:?} at row {}): {} rows for {tokens} soft tokens",
-                    r.kind, r.start, r.len
-                ));
-            }
-            items.push((item, r.col));
+            items.push((item.ok_or("a placeholder run without its input")?, r.col));
         }
         let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.len)).collect();
         // only images attend their block both ways (the sizes that do); audio rows are causal

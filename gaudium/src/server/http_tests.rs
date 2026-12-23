@@ -2883,15 +2883,6 @@ fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
 }
 
 #[test]
-fn a_direct_alias_advertises_no_audio() {
-    let mut cfg = harness().state.cfg.clone();
-    cfg.audio_max_tokens = 750;
-    let own = |direct_family| ModelRunOptions { direct_family, ..Default::default() };
-    cfg.per_model = vec![("graph".into(), own(None)), ("direct".into(), own(Some(ModelFamily::Gemma4)))];
-    assert_eq!(["graph", "direct", "unnamed"].map(|id| served_audio_tokens(&cfg, id)), [750, 0, 750]);
-}
-
-#[test]
 fn server_draft_widths_require_a_served_dspine_model() {
     let mut cfg = harness().state.cfg.clone();
     let target = ModelSpecEntry {
@@ -8412,6 +8403,15 @@ fn audio_clips_reach_the_engine_as_the_processors_runs() {
     let (status, text) = h.post("/v1/chat/completions", &body(mp3));
     assert_eq!(status, 400);
     assert!(text.contains("WAV"), "{text}");
+    // a placeholder typed as text, with and without a clip next to it: never the engine's to refuse
+    let ran = h.prompts.lock().unwrap().len();
+    let typed = r#"{"type":"text","text":"What is <|audio|>?"}"#;
+    for parts in [typed.to_string(), format!("{one},{typed}")] {
+        let (status, text) = h.post("/v1/chat/completions", &body(&parts));
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("invalid_request_error") && text.contains("clip"), "{text}");
+    }
+    assert_eq!(h.prompts.lock().unwrap().len(), ran);
     // the Messages API's audio block and the Responses API's input_audio part
     h.replies.lock().unwrap().push_back("Hello.".into());
     let msg = format!(r#"{{"model":"vl","max_tokens":4,"messages":[{{"role":"user","content":[{{"type":"audio","source":{{"type":"base64","media_type":"audio/wav","data":"{b64}"}}}},{{"type":"text","text":"What is said?"}}]}}]}}"#);

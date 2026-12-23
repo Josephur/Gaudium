@@ -570,6 +570,12 @@ impl<'a> Emit<'a> {
         self.project(p, b, e.n, e.proj, e.out, e.size.rows())
     }
 
+    /// The projection `w` of a clip's normed rows to the decoder's width, through the same buffers.
+    pub(crate) fn clip_project(&self, p: &mut Prog, b: Bind<'_, '_>, e: &Embedder, w: super::plan::Mat) -> Result<()> {
+        p.mark("audio projection");
+        self.project(p, b, e.n, w, e.out, e.size.rows())
+    }
+
     /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's
     /// input.
     pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {

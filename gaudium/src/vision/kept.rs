@@ -1,17 +1,23 @@
-//! Encoded images kept from one request to the next.
+//! Encoded images and audio clips kept from one request to the next.
 use super::PreparedImage;
 use std::sync::Arc;
 
 /// An encoder input with its embedding rows (BF16).
-pub(crate) type Encoded = (PreparedImage, Arc<Vec<u16>>);
+pub(crate) type Encoded<T = PreparedImage> = (T, Arc<Vec<u16>>);
 
-/// The encoder inputs of the last request with images and their embedding rows. A conversation
-/// sends its earlier images again with every turn; an input with the same pixels is not encoded
-/// again.
-#[derive(Default)]
-pub(crate) struct KeptImages(Vec<Encoded>);
+/// The encoder inputs of the last request that had some, and their embedding rows. A conversation
+/// sends its earlier images and clips again with every turn; an equal input is not encoded again.
+pub(crate) struct Kept<T>(Vec<Encoded<T>>);
 
-impl KeptImages {
+pub(crate) type KeptImages = Kept<PreparedImage>;
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: PartialEq> Kept<T> {
     /// The rows of every input, and how many of them were not encoded now. `encode` gets the
     /// inputs the last request did not hold, each once, and returns the rows of each. The inputs of
     /// this request (bounded by its image-token budget) replace the kept ones.
@@ -19,10 +25,10 @@ impl KeptImages {
     // request's inputs are kept.
     pub(crate) fn rows<E: From<String>>(
         &mut self,
-        images: Vec<PreparedImage>,
-        encode: impl FnOnce(&[&PreparedImage]) -> Result<Vec<Vec<u16>>, E>,
-    ) -> Result<(&[Encoded], usize), E> {
-        let mut missing: Vec<&PreparedImage> = Vec::new();
+        images: Vec<T>,
+        encode: impl FnOnce(&[&T]) -> Result<Vec<Vec<u16>>, E>,
+    ) -> Result<(&[Encoded<T>], usize), E> {
+        let mut missing: Vec<&T> = Vec::new();
         for img in &images {
             if !self.0.iter().any(|(k, _)| k == img) && !missing.contains(&img) {
                 missing.push(img);

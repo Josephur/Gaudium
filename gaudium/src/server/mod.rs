@@ -2772,13 +2772,6 @@ fn engine_supports_host_vision(family: ModelFamily) -> bool {
     )
 }
 
-/// The audio soft tokens a clip of a request to `id` may take; no Direct owner takes audio.
-// TODO(rusty-bends-overhaul): a Direct alias advertises no audio input.
-fn served_audio_tokens(cfg: &ServerConfig, id: &str) -> u64 {
-    let direct = cfg.per_model.iter().any(|(k, o)| k == id && o.direct_family.is_some());
-    if direct { 0 } else { cfg.audio_max_tokens }
-}
-
 /// Resolved `(largest image in patches, image tokens per request, execution device)` for a served
 /// model, or `None` for text only.
 fn vision_plan_of(
@@ -2993,7 +2986,7 @@ fn engine_config_of(
         }
         // audio input (the encoder's soft tokens land in the image path's feature buffer): the
         // registration's rule, so a load plans what the server advertises
-        if let Ok(Some(_)) = audio_in::audio_serve_of(dir, served_audio_tokens(cfg, id), true) {
+        if let Ok(Some(_)) = audio_in::audio_serve_of(dir, cfg.audio_max_tokens, true) {
             qcfg.audio_max_tokens = cfg.audio_max_tokens;
         }
     }
@@ -3471,7 +3464,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 v.max_tokens,
             );
         }
-        let audio = audio_in::audio_serve_of(&entry.dir, served_audio_tokens(&cfg, &entry.id), vision.is_some())
+        let audio = audio_in::audio_serve_of(&entry.dir, cfg.audio_max_tokens, vision.is_some())
             .map_err(|e| format!("audio input of '{}': {e}", entry.id))?;
         if let Some(a) = &audio {
             eprintln!(
@@ -5967,6 +5960,9 @@ fn tokenize_prompt_with_media(
         return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
     }
     let (clips, text) = if audio_refs.is_empty() {
+        if m.audio.is_some() {
+            audio_in::no_placeholder(&prompt.text)?;
+        }
         (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
     } else {
         let Some(serve) = &m.audio else {

@@ -167,6 +167,8 @@ pub(crate) struct Soft {
     /// Values of one input row, and the embedder's width.
     pub(crate) values: u32,
     pub(crate) hid: u32,
+    /// Samples of a clip's soft token, on a load that takes audio.
+    pub(crate) samples: Option<u32>,
 }
 
 impl Soft {
@@ -176,13 +178,15 @@ impl Soft {
     }
 }
 
-/// The image embedder's two matrices and the rows between them.
+/// The image embedder's two matrices and the rows between them. A clip's rows go through the same
+/// buffers of the last product, with a matrix of their own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Embedder {
     pub(crate) size: Soft,
     /// Dense `[hid][values]` and the projection to the decoder's width.
     pub(crate) dense: Mat,
     pub(crate) proj: Mat,
+    pub(crate) audio: Option<Mat>,
     /// Normed input rows bf16 `[rows][values]` and their dense product f32 `[rows][hid]`.
     pub(crate) x: Span,
     pub(crate) sum: Span,
@@ -561,7 +565,12 @@ impl Layout {
             Some(z) if z.budget > 0 && z.budget <= TILE => {
                 let (n, k) = (u64::from(z.hid), u64::from(z.values));
                 let dense = Mat { span: vec(&mut a, n * k * bf, &mut w)?, n: z.hid, k: z.values, src: [z.hid, z.values], fp8: false };
-                Some((z, dense, mat(&mut a, hid, n, &mut w)?))
+                let proj = mat(&mut a, hid, n, &mut w)?;
+                let audio = z.samples.map(|s| mat(&mut a, hid, u64::from(s), &mut w)).transpose()?;
+                if let Some(m) = audio.filter(|m| m.k > proj.k) {
+                    return Err(format!("Gemma 4 Direct projects audio rows of up to {} values, not {}", proj.k, m.k));
+                }
+                Some((z, dense, proj, audio))
             }
             Some(z) => return Err(format!("Gemma 4 Direct takes images of 1 to {TILE} soft tokens, not {}", z.budget)),
             None => None,
@@ -645,10 +654,10 @@ impl Layout {
             step.push(acts(&mut a, d, rows, hp, flows[0], [input, out], q, &mut ab)?);
         }
         let soft = soft_w
-            .map(|(size, dense, proj)| -> Result<Embedder, String> {
+            .map(|(size, dense, proj, audio)| -> Result<Embedder, String> {
                 let r = u64::from(size.rows());
                 let mut rows = |w: u32, el: u64| vec(&mut a, r * u64::from(w) * el, &mut ab);
-                Ok(Embedder { size, dense, proj, x: rows(size.values, bf)?, sum: rows(size.hid, 4)?, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
+                Ok(Embedder { size, dense, proj, audio, x: rows(size.values, bf)?, sum: rows(size.hid, 4)?, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
             })
             .transpose()?;
         // A draft pass runs alone, one row on the first tile's flow, with buffers by layer.

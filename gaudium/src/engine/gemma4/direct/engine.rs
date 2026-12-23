@@ -6,6 +6,7 @@ use super::plan::{check_context, dims, Draft, Extra, Soft};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report};
 use super::taps;
+use crate::engine::direct_audio::AudioInput;
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
 use crate::engine::insight::direct::DirectPlan;
@@ -28,6 +29,8 @@ pub(crate) struct Admitted {
     pub(crate) tap_bytes: u64,
     /// The image input, and the embedder's sizes in the layout.
     pub(crate) images: Option<(G4vGeo, Soft)>,
+    /// The audio input (its matrix is in the image embedder's sizes).
+    pub(crate) audio: Option<AudioInput>,
     /// The drafter, and its sizes in the layout.
     pub(crate) draft: Option<(G4SpecCfg, Draft)>,
     /// The activation scales and the cache of a load with FP8 matrices.
@@ -39,7 +42,7 @@ pub(crate) struct Admitted {
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 K/V and readout and BF16 or FP8 matrices, no
-// block drafter, audio, vision tower, calibration, steering or patches, at a context the model and the card hold.
+// block drafter, audio encoder, vision tower, calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -63,10 +66,11 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16) || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps K/V and the readout in BF16".into());
     }
-    if cfg.audio_max_tokens != 0 {
-        return Err("Gemma 4 Direct does not take audio yet".into());
+    let audio = AudioInput::of("Gemma 4", cfg, spec.gemma4.as_ref().map_or(-1, |g| g.audio_token_id))?;
+    let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo, audio.map(|a| a.dims.spt)).map(|z| (geo, z))).transpose()?;
+    if audio.is_some() && images.is_none() {
+        return Err("Gemma 4 Direct takes audio on a load with its image input (--vision-max-patches)".into());
     }
-    let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo).map(|z| (geo, z))).transpose()?;
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() {
         return Err("Gemma 4 Direct has no K/V calibration or scales, weight patches or steering yet, and measures activation scales with --fp8-calibrate alone".into());
     }
@@ -99,7 +103,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, draft, fp8, suppress, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, audio, draft, fp8, suppress, report, total })
 }
 
 /// Refuses a layout that leaves the step taps no room.
