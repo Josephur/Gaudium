@@ -1,4 +1,4 @@
-//! Worker subprocess for routed multi-lane Qwen 3.8 27B Direct-SCAL serving (`--parallel 2..=64`).
+//! Worker subprocess for routed multi-lane dense Qwen3 Direct-SCAL serving (`--parallel 2..=64`).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::batch::Q3BatchLaneServer;
@@ -68,7 +68,7 @@ pub(crate) fn start_with_grant(
     direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, lanes| {
         let spec = crate::engine::model_spec(&cfg.model_dir)?;
         let (mem_report, planned_total) =
-            super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?;
+            super::batch::plan_report_batch(&spec, lanes as u32, cfg.max_ctx as u32)?;
         Ok((spec, mem_report, planned_total))
     })
 }

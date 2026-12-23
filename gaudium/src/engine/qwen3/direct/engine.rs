@@ -372,7 +372,6 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         }
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
-            (cfg.lanes != 1, "several lanes"),
             (cfg.vision_max_patches > 0, "images"),
         ];
         let missing: Vec<_> = missing.iter().filter(|(on, _)| *on).map(|(_, what)| *what).collect();

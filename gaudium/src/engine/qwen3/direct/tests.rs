@@ -1163,11 +1163,14 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
         engine::qualify(other(), &cfg, "seed").map(|m| m.fp8_weights)
     };
     assert_eq!(asked(&|_| ()), Ok(false));
+    assert_eq!(asked(&|c| c.lanes = 2), Ok(false));
+    // (the same model asked for embeddings stays on one lane)
+    let e = asked(&|c| (c.lanes, c.embed_mode) = (2, true)).unwrap_err();
+    assert!(e.contains("embeddings do not support several lanes"), "{e}");
     assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
     assert_eq!(asked(&|c| (c.max_ctx, c.precision) = (32 * KV_CHUNK, WeightPrecision::Fp8)), Ok(true));
-    let refused: [(&dyn Fn(&mut EngineConfig), &str); 3] = [
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 2] = [
         (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
-        (&|c| c.lanes = 2, "several lanes"),
         (&|c| c.vision_max_patches = 4096, "images"),
     ];
     for (change, why) in refused {

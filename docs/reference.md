@@ -1370,13 +1370,16 @@ Generate options:
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
-                        Qwen3-8B so far runs on one lane, in BF16 or, with
+                        Qwen3-8B runs in BF16 or, on one lane, with
                         --precision fp8 and a table from --fp8-calibrate, with
-                        FP8 weights over BF16 KV. With --serve or --embed it also
-                        embeds texts, on one lane in BF16: an embedding checkpoint
-                        of this size, or --embeddings. Texts are packed into tiles
-                        of up to 512 tokens and a longer text is read alone, at
-                        every --embed-batch; NIC taps do not apply.
+                        FP8 weights over BF16 KV. Its --parallel lanes (BF16, K=0)
+                        take up to 40960 positions each, the length its rotary table
+                        states. With lanes, either model reads a prompt one token per
+                        step, so long prompts are slow. With --serve or --embed it
+                        also embeds texts, on one lane in BF16: an embedding
+                        checkpoint of this size, or --embeddings. Texts are packed
+                        into tiles of up to 512 tokens and a longer text is read
+                        alone, at every --embed-batch; NIC taps do not apply.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -1523,7 +1526,7 @@ Generate options:
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).
-  --q3-direct-batch     Run standalone Qwen3.8 Direct-SCAL batched generation.
+  --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.
   --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
