@@ -1092,14 +1092,14 @@ impl<'a, 'b> Resident<'a, 'b> {
                 group::COMB_PAD
             );
         }
-        self.keep_positions(setup, kept::grid(loaded.iter().copied()))?;
+        self.keep_positions(setup, &loaded)?;
         Ok(loaded)
     }
 
-    /// Prepares the kept prompt positions, on multiples of `tile` rows ([`kept::grid`]).
+    /// Prepares the kept prompt positions for the prompt `widths` that loaded ([`kept::table`]).
     /// Last: a prompt width speeds up every request, so where the command space is short
     /// it is a position that is left out.
-    fn keep_positions(&mut self, setup: &Setup, tile: u64) -> Result<()> {
+    fn keep_positions(&mut self, setup: &Setup, widths: &[u64]) -> Result<()> {
         let [slots, bytes] = setup.kept;
         if slots == 0 {
             return Ok(());
@@ -1113,7 +1113,7 @@ impl<'a, 'b> Resident<'a, 'b> {
         if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
             return Err("a Direct prefix slot differs from its plan".into());
         }
-        self.kept = kept::Kept::prepare(s, slots, &live, tile)?;
+        self.kept = kept::Kept::prepare(s, slots, &live, widths)?;
         Ok(())
     }
 }

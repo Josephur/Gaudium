@@ -122,8 +122,16 @@ pub(super) fn rows(model: Span, layout: &Layout, max_ctx: u64) -> Result<Rows> {
 /// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
 /// no more than 64 rows. A wider tile covers several of them.
 // TODO(rusty-bends-overhaul): every loaded prompt width divides the grid or is a multiple of it.
-pub(super) fn grid(widths: impl Iterator<Item = u64>) -> u64 {
+fn grid(widths: impl Iterator<Item = u64>) -> u64 {
     widths.max().unwrap_or(8).min(RING)
+}
+
+/// The table of a load with these prompt widths: positions on the [`grid`], those well behind the
+/// prompt's end on whole blocks of the widest width.
+pub(super) fn table(widths: &[u64], slots: u64, slot_bytes: u64) -> PrefixCache {
+    let tile = grid(widths.iter().copied());
+    let wide = widths.iter().max().map_or(1, |w| w / tile);
+    PrefixCache::new(tile, slots, slot_bytes, true, 0).keep_behind_images().wide_blocks(wide)
 }
 
 /// The kept positions of a block verifier, and the host side of each: its lane.
@@ -142,13 +150,13 @@ impl Kept {
     }
 
     /// `slots` positions, each a copy of `live`, or as many as the command space has room for.
-    /// They fall on multiples of `tile` rows, the load's [`grid`].
-    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], tile: u64) -> Result<Self> {
+    /// Where they fall follows from the prompt `widths` that loaded ([`table`]).
+    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], widths: &[u64]) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = PrefixCache::new(tile, slots, bytes, true, 0).keep_behind_images();
+        let table = table(widths, slots, bytes);
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;

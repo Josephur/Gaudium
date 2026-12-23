@@ -918,7 +918,7 @@ mod tests {
     }
 
     fn table(wide: &[usize]) -> PrefixCache {
-        PrefixCache::new(kept::grid(wide.iter().map(|&w| w as u64)), 8, 1, true, 0).keep_behind_images()
+        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), 8, 1)
     }
 
     // The state at a row does not depend on the widths that led there (measured on the card: 8-,
@@ -1011,14 +1011,18 @@ mod tests {
         }
     }
 
-    /// What the kept positions cost a cold text read: the tiles it adds to a pass without a table.
+    /// What the kept positions cost a cold text read: from the first row of its last two wide
+    /// blocks on it goes in narrow tiles, before that in none, whatever its length.
     #[test]
     fn a_kept_position_costs_a_long_prompt_few_extra_tiles() {
-        let wide = [32, 64, 256];
-        for len in 28_000..28_300 {
-            let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
-            let narrow = blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>();
-            assert!(narrow <= 8 * 256, "{narrow} rows in narrow tiles, {len} rows");
+        for top in [256, 512] {
+            let wide = [32, 64, top];
+            for len in (1..5_000).step_by(7).chain(28_000..28_600) {
+                let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
+                let narrow = blocks.iter().find(|b| b.1 <= 64).map_or(len, |b| b.0);
+                assert!(narrow.is_multiple_of(top) && narrow + 2 * top >= len, "{len} rows, narrow tiles from {narrow}");
+                assert!(blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>() < 3 * top / 2 + 64, "{len} rows");
+            }
         }
     }
 

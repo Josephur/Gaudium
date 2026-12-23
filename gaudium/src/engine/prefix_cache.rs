@@ -165,6 +165,9 @@ pub struct PrefixCache {
     one_row_tail: bool,
     /// Keep the position at the end of the last image too ([`Self::keep_behind_images`]).
     behind_images: bool,
+    /// Table positions a wide prompt block covers ([`Self::wide_blocks`]); 1: every block ends on
+    /// each of them.
+    wide: u64,
     slots: Vec<Slot>,
     /// Prompt whose prefill wrote the K/V rows now on the device (and the one row behind them
     /// that a cancelled prefill did not get to: `keep_stop`).
@@ -226,6 +229,14 @@ pub fn shared_rows(
     (lcp, pc_cap(lcp, image_limit(held_images, images)))
 }
 
+/// Where the ladder position `k` of a request with this `anchor` is kept: at `k`, or at the multiple
+/// of `wide` below it when it lies half a wide block or more behind the anchor.
+// TODO(rusty-bends-overhaul): the result is at most k, less than `wide` below it, k itself for the
+// anchor, and never falls as k grows.
+fn wide_position(k: u64, anchor: u64, wide: u64) -> u64 {
+    if wide > 1 && anchor.saturating_sub(k) >= wide.div_ceil(2) { k / wide * wide } else { k }
+}
+
 /// What the device alone gives a request, without changing the table ([`PrefixCache::peek`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Peek {
@@ -242,6 +253,7 @@ impl PrefixCache {
             tile,
             one_row_tail: false,
             behind_images: false,
+            wide: 1,
             slots: vec![
                 Slot {
                     state: PcSlot::PcEmpty,
@@ -285,6 +297,15 @@ impl PrefixCache {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn keep_behind_images(self) -> Self {
         Self { behind_images: true, ..self }
+    }
+
+    /// A table for a prompt pass whose widest block covers `wide` positions. No block runs past a
+    /// position to keep, so one between two multiples of the wide block is paid for in narrow
+    /// blocks. Only the positions nearest the prompt's end are worth that: those half a wide block
+    /// or more behind the last one move down to a multiple of `wide`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn wide_blocks(self, wide: u64) -> Self {
+        Self { wide: wide.max(1), ..self }
     }
 
     /// Keeps the first `n` slots of a table nothing is held in yet, or no reuse at all.
@@ -460,6 +481,7 @@ impl PrefixCache {
         let mut keep: Vec<(u64, u64)> = (0..self.slots.len() as u64)
             .map(|rank| (pc_ladder_tiles(anchor, rank), rank))
             .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
+            .map(|(k, rank)| (wide_position(k, anchor, self.wide), rank))
             .collect();
         // TODO(rusty-bends-overhaul): the position at an image's end is a table position no row of
         // the text behind the image lies below, and it never takes the slot of the position
@@ -482,7 +504,8 @@ impl PrefixCache {
                 s.rank = s.rank.min(rank);
                 continue;
             }
-            // (the position at an image's end may lie before the resume point, or be row 0)
+            // (the position at an image's end, or one moved down, may lie before the resume point
+            // or be row 0)
             if !pc_capture_ok(k, resume_tiles, p, tile) {
                 continue;
             }
@@ -875,10 +898,6 @@ mod tests {
         plan
     }
 
-    /// A lane fork (`lanes_rt::fork_prompt`) adopts the copied rows and plans with the rows the
-    /// prompt shares with the source lane's whole held prompt: the request resumes at the copied
-    /// rows. Shared rows taken against the copied rows alone end where they do, and the resume
-    /// rule (a shared row past the resume point) then resumes nowhere.
     #[test]
     fn the_position_at_an_images_end_is_kept_and_never_costs_the_one_nearest_the_end() {
         let im = |start, len| ImageId { start, len, rows: 1, cols: len, pixels: [1, 1] };
@@ -915,6 +934,42 @@ mod tests {
         }
     }
 
+    /// Positions well behind the prompt's end fall on multiples of the wide block, those nearest it
+    /// stay, and a growing chat goes on from its last position as before.
+    #[test]
+    fn positions_far_behind_the_end_fall_on_whole_wide_blocks() {
+        for wide in [1, 2, 4, 8] {
+            for anchor in 0..200 {
+                assert_eq!(wide_position(anchor, anchor, wide), anchor);
+                for k in 0..anchor {
+                    let at = wide_position(k, anchor, wide);
+                    assert!(at <= k && k - at < wide && at <= wide_position(k + 1, anchor, wide));
+                    assert!(if anchor - k < wide.div_ceil(2) { at == k } else { at % wide == 0 });
+                }
+            }
+        }
+        let table = |wide| PrefixCache::new(64, 8, 1, true, 0).wide_blocks(wide);
+        let at = |wide, n: usize| table(wide).plan(&vec![3; n], &[], true, false).captures.iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(at(1, 1_280), [19, 18, 16, 12, 4]);
+        // (12 moves to 8, and 4 to row 0, which is no position)
+        assert_eq!(at(8, 1_280), [19, 18, 16, 8]);
+        assert_eq!(at(8, 29_538), [461, 460, 458, 448, 440, 424, 392, 328]);
+        let mut t = table(8);
+        for turn in 1..40 {
+            let prompt = vec![3; 5_000 + 330 * turn];
+            let plan = t.plan(&prompt, &[], true, false);
+            let last = pc_anchor_tiles(prompt.len() as u64 - 330, 64) * 64;
+            assert_eq!(plan.resume, if turn == 1 { 0 } else { last }, "turn {turn}");
+            t.tiles_done(&prompt, &[], prompt.len() as u64 / 64);
+            t.prefill_end(&prompt, &[], prompt.len() as u64);
+            t.request_end(true, prompt.len() as u64);
+        }
+    }
+
+    /// A lane fork (`lanes_rt::fork_prompt`) adopts the copied rows and plans with the rows the
+    /// prompt shares with the source lane's whole held prompt: the request resumes at the copied
+    /// rows. Shared rows taken against the copied rows alone end where they do, and the resume
+    /// rule (a shared row past the resume point) then resumes nowhere.
     #[test]
     fn a_fork_resumes_at_the_copied_rows_with_the_whole_source_prompt_shared() {
         let src = prompt(3000, 9);
