@@ -8,13 +8,14 @@
 //! read only of bytes written through the same view or through dense ones (the row norm writes
 //! whole padded rows for that: `ga_rmsnorm_pad`).
 use crate::engine::direct_abi::{pin, TableKernel, TableKernels};
+use crate::engine::fp8_onescale::sidx;
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{dag::Operation, PacketError},
     runtime::dag::DagBinder,
     tpc::{
         Authenticated, Cache, Element,
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, F32, Fp8_143, I32},
         IndexSpace,
         Operand::{Input, Output},
         Tensor,
@@ -51,9 +52,25 @@ pub(crate) enum K {
     ResNormS,
     /// [`K::SoftRing`] with the rest of a row's image in its window.
     SoftRingX,
+    /// The producers of the matrix engine's FP8 operands: the kernels above with the last output
+    /// in FP8, cast by the layer's factors ([`Cast`]).
+    Norm8,
+    Core4x8,
+    Core8x8,
+    Gelu8,
+    ResNorm8,
+    ResNormS8,
 }
 
-pub(crate) static KERNELS: [TableKernel; 16] = [
+/// The factor a kernel casts its output to FP8 by: a slot ([`sidx`]) of a layer's scale table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cast {
+    /// f32 `[64]`.
+    pub(crate) table: Span,
+    pub(crate) slot: u32,
+}
+
+pub(crate) static KERNELS: [TableKernel; 22] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -189,6 +206,48 @@ pub(crate) static KERNELS: [TableKernel; 16] = [
         scalars: 4,
         validate: soft_ringx,
     },
+    TableKernel {
+        file: "ga_rmsnorm_fp8_gaudi2.o",
+        pin: pin("6082b560694f65351317eaf844a10b876a61fb518fb76b1f4ce539b248a365c850bcd1930ffb8c424f5af6d8406b5b6b"),
+        operands: &[Input(Bf16), Input(Bf16), Input(F32), Output(Fp8_143)],
+        scalars: 2,
+        validate: norm8,
+    },
+    TableKernel {
+        file: "ga_core4_fp8_gaudi2.o",
+        pin: pin("4ca49b7b21ac1611720d6dc1d83bfc15c08fa1d485e6b4960d3065167682d6bd2e2d569fd4e9ec34d57fcb0eb8170697"),
+        operands: &[Input(F32), Input(F32), Input(F32), Output(Fp8_143)],
+        scalars: 5,
+        validate: core4_8,
+    },
+    TableKernel {
+        file: "ga_core8_fp8_gaudi2.o",
+        pin: pin("617efa5cb35899e725476d9022cfda10ae08c92cef4fc49053b9e82f2dd75133a64ee499ae8705412dc5691436673f22"),
+        operands: &[Input(F32), Input(F32), Input(F32), Output(Fp8_143)],
+        scalars: 5,
+        validate: core8_8,
+    },
+    TableKernel {
+        file: "ga_gelu_fp8_gaudi2.o",
+        pin: pin("4058f95fc5fa3fae8974e35c08ff4004738f23acda30f63ce39d6b1d6bae67462cec850c1a3fe8ebd5997602bdc100ce"),
+        operands: &[Input(Bf16), Input(Bf16), Input(F32), Output(Fp8_143)],
+        scalars: 2,
+        validate: gelu8,
+    },
+    TableKernel {
+        file: "ga_resnorm_fp8_gaudi2.o",
+        pin: pin("acbe934f092b57fbdbccbe6f62fea99ec4a7c50aa7eb832d1517ab26ca6ea64bf7419d6a60084920dd06dfc26830a0af"),
+        operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Output(Bf16), Output(Fp8_143)],
+        scalars: 2,
+        validate: resnorm8,
+    },
+    TableKernel {
+        file: "ga_resnorms_fp8_gaudi2.o",
+        pin: pin("a6dc4936b556b09db2cf9e07e27e95d716ddce5a44051146ae20bcaad6fa68647630f5d686628136ce42f65ecd808c81"),
+        operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Output(Bf16), Output(Fp8_143)],
+        scalars: 2,
+        validate: resnorms8,
+    },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -269,6 +328,52 @@ fn apart(t: &[Tensor], first_output: usize) -> bool {
 
 fn grid(sp: &IndexSpace, g: [u32; 2]) -> bool {
     sp.base == [0; 5] && sp.grid == [g[0], g[1], 1, 1, 1]
+}
+
+// TODO(rusty-bends-overhaul): an FP8 producer reads slots below 64 of a table of 64 factors and
+// stores whole 256-channel vectors.
+/// The operands of an FP8 producer without its scale table (at `at`), when the table and the
+/// slots are in range and the rows are whole vectors.
+fn uncast(t: &[Tensor], at: usize, slots: &[u32]) -> Option<Vec<Tensor>> {
+    let table = t.get(at)?;
+    let rows = t.last()?.size[0].is_multiple_of(256);
+    let ok = rows && slots.iter().all(|&s| s < 64) && shaped(table, &[64], false) && !t[at + 1..].iter().any(|o| o.buffer.overlaps(table.buffer));
+    ok.then(|| t.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, x)| *x).collect())
+}
+
+fn norm8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let [eps, slot] = s else { return Err(PacketError::Job) };
+    let plain = uncast(t, 2, &[*slot]).filter(|p| p[1].size[0].is_multiple_of(256)).ok_or(PacketError::Job)?;
+    norm(&plain, &[*eps], sp)
+}
+
+fn core4_8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let (slot, s) = s.split_last().ok_or(PacketError::Job)?;
+    core(&uncast(t, 2, &[*slot]).ok_or(PacketError::Job)?, s, sp, 256)
+}
+
+fn core8_8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let (slot, s) = s.split_last().ok_or(PacketError::Job)?;
+    core(&uncast(t, 2, &[*slot]).ok_or(PacketError::Job)?, s, sp, 512)
+}
+
+fn gelu8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(s.len() == 2)?;
+    gelu(&uncast(t, 2, s).ok_or(PacketError::Job)?, &[], sp)
+}
+
+fn resnorm_cast(t: &[Tensor], s: &[u32], sp: &IndexSpace, scaled: bool) -> std::result::Result<(), PacketError> {
+    let [eps, slot] = s else { return Err(PacketError::Job) };
+    let plain = uncast(t, 4 + usize::from(scaled), &[*slot]).filter(|p| p[1].size[0].is_multiple_of(256)).ok_or(PacketError::Job)?;
+    ok(resnorm_common(&plain, &[*eps], sp, scaled))
+}
+
+fn resnorm8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    resnorm_cast(t, s, sp, false)
+}
+
+fn resnorms8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    resnorm_cast(t, s, sp, true)
 }
 
 fn heads(dh: u32) -> bool {
@@ -687,10 +792,25 @@ impl<'k> Kernels<'k> {
     }
 
     /// `y = rmsnorm(x) w` over the first `c` channels of `n` dense rows of `pitch` channels; the
-    /// rest of each row of `y` is written zero.
-    pub(crate) fn norm(&self, b: Bind<'_, '_>, x: Span, w: Span, y: Span, c: u32, n: u32, pitch: u32) -> Result<Operation> {
-        let t = [dense(x, Bf16, &[pitch, n])?, dense(w, Bf16, &[c])?, dense(y, Bf16, &[pitch, n])?];
-        self.go(b, K::Norm, &t, &[EPS_BITS], [n, 1])
+    /// rest of each row of `y` is written zero. With `cast`, `y` is FP8.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn norm(&self, b: Bind<'_, '_>, x: Span, w: Span, y: Span, c: u32, n: u32, pitch: u32, cast: Option<Cast>) -> Result<Operation> {
+        let (x, w) = (dense(x, Bf16, &[pitch, n])?, dense(w, Bf16, &[c])?);
+        self.cast(b, [K::Norm, K::Norm8], &[x, w], &[], (y, &[pitch, n]), &[EPS_BITS], cast, [n, 1])
+    }
+
+    /// Launches `k[0]`, or `k[1]` whose last output `out` is FP8 cast by `cast`: `ins`, the scale
+    /// table if any, `mid`, `out`; the slot follows the other scalars.
+    #[allow(clippy::too_many_arguments)]
+    fn cast(&self, b: Bind<'_, '_>, k: [K; 2], ins: &[Tensor], mid: &[Tensor], (out, dims): (Span, &[u32]), s: &[u32], cast: Option<Cast>, g: [u32; 2]) -> Result<Operation> {
+        let (mut t, mut s) = (ins.to_vec(), s.to_vec());
+        if let Some(c) = cast {
+            t.push(dense(c.table, F32, &[64])?);
+            s.push(c.slot);
+        }
+        t.extend(mid);
+        t.push(dense(out, if cast.is_some() { Fp8_143 } else { Bf16 }, dims)?);
+        self.go(b, k[usize::from(cast.is_some())], &t, &s, g)
     }
 
     /// The attention front end of `n` rows at positions `cursor + coff + row`.
@@ -753,30 +873,36 @@ impl<'k> Kernels<'k> {
     }
 
     /// The merge of `nch` chunk-major partials of `g` groups of `gq n` rows of width `dh` into
-    /// `n` rows of `gq g dh` channels.
+    /// `n` rows of `gq g dh` channels (FP8 with `cast`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn core(&self, b: Bind<'_, '_>, part: Span, st: Span, core: Span, dh: u32, gq: u32, n: u32, g: u32, nch: u32) -> Result<Operation> {
+    pub(crate) fn core(&self, b: Bind<'_, '_>, part: Span, st: Span, core: Span, dh: u32, gq: u32, n: u32, g: u32, nch: u32, cast: Option<Cast>) -> Result<Operation> {
         let r = gq * n;
-        let t = [dense(part, F32, &[dh, r, g * nch])?, dense(st, F32, &[64, 2, r, g * nch])?, dense(core, Bf16, &[dh * gq * g, n])?];
-        let k = if dh == 512 { K::Core8 } else { K::Core4 };
-        self.go(b, k, &t, &[nch, n, gq, g], [r, g])
+        let t = [dense(part, F32, &[dh, r, g * nch])?, dense(st, F32, &[64, 2, r, g * nch])?];
+        let k = if dh == 512 { [K::Core8, K::Core8x8] } else { [K::Core4, K::Core4x8] };
+        self.cast(b, k, &t, &[], (core, &[dh * gq * g, n]), &[nch, n, gq, g], cast, [r, g])
     }
 
     /// The end of a sublayer and the next one's input norm, over the first `c` channels of `n`
-    /// rows of `pitch`: `sum = (res + rmsnorm(x) w1) [ls]`, `y = rmsnorm(sum) w2`.
-    pub(crate) fn resnorm(&self, b: Bind<'_, '_>, [x, w1, res, w2]: [Span; 4], ls: Option<Span>, [sum, y]: [Span; 2], [c, n, pitch]: [u32; 3]) -> Result<Operation> {
+    /// rows of `pitch`: `sum = (res + rmsnorm(x) w1) [ls]`, `y = rmsnorm(sum) w2` (FP8 with `cast`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resnorm(&self, b: Bind<'_, '_>, [x, w1, res, w2]: [Span; 4], ls: Option<Span>, [sum, y]: [Span; 2], [c, n, pitch]: [u32; 3], cast: Option<Cast>) -> Result<Operation> {
         let (rows, w) = (|s| dense(s, Bf16, &[pitch, n]), |s| dense(s, Bf16, &[c]));
         let mut t = vec![rows(x)?, w(w1)?, rows(res)?];
         if let Some(ls) = ls {
             t.push(dense(ls, Bf16, &[pitch])?);
         }
-        t.extend([w(w2)?, rows(sum)?, rows(y)?]);
-        self.go(b, if ls.is_some() { K::ResNormS } else { K::ResNorm }, &t, &[EPS_BITS], [n, 1])
+        t.push(w(w2)?);
+        let k = if ls.is_some() { [K::ResNormS, K::ResNormS8] } else { [K::ResNorm, K::ResNorm8] };
+        self.cast(b, k, &t, &[rows(sum)?], (y, &[pitch, n]), &[EPS_BITS], cast, [n, 1])
     }
 
-    pub(crate) fn gelu(&self, b: Bind<'_, '_>, g: Span, u: Span, m: Span, f: u32, n: u32) -> Result<Operation> {
-        let t = [dense(g, Bf16, &[f, n])?, dense(u, Bf16, &[f, n])?, dense(m, Bf16, &[f, n])?];
-        self.go(b, K::Gelu, &t, &[], [f / 256, n])
+    /// `m = gelu(g) u`. With a scale `table` the factors on `g` and `u` cancel and `m` is FP8.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gelu(&self, b: Bind<'_, '_>, g: Span, u: Span, m: Span, f: u32, n: u32, table: Option<Span>) -> Result<Operation> {
+        let t = [dense(g, Bf16, &[f, n])?, dense(u, Bf16, &[f, n])?];
+        let s = if table.is_some() { &[sidx::MLP_GATE][..] } else { &[] };
+        let cast = table.map(|table| Cast { table, slot: sidx::ACT });
+        self.cast(b, [K::Gelu, K::Gelu8], &t, &[], (m, &[f, n]), s, cast, [f / 256, n])
     }
 
     pub(crate) fn softcap(&self, b: Bind<'_, '_>, x: Span, y: Span, v: u32, n: u32, cap: f32) -> Result<Operation> {
@@ -840,6 +966,24 @@ mod tests {
         assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_pad_gaudi2.o");
         assert_eq!(KERNELS[K::Core8 as usize].file, "ga_core8_gaudi2.o");
         assert_eq!(KERNELS[K::ResNormS as usize].file, "ga_resnorms_gaudi2.o");
+        assert_eq!(KERNELS[K::Norm8 as usize].file, "ga_rmsnorm_fp8_gaudi2.o");
+        assert_eq!(KERNELS[K::ResNormS8 as usize].file, "ga_resnorms_fp8_gaudi2.o");
+    }
+
+    #[test]
+    fn an_fp8_producer_needs_its_table_a_slot_of_it_and_whole_vectors() {
+        let mut m = Slab::new();
+        let (g, u, y) = (m.take(1536 * 2), m.take(1536 * 2), m.take(1536));
+        let table = m.take(256);
+        let bf = |s, c: u32| dense(s, Bf16, &[c, 1]).unwrap();
+        let t = [bf(g, 1536), bf(u, 1536), dense(table, F32, &[64]).unwrap(), dense(y, Fp8_143, &[1536, 1]).unwrap()];
+        assert_eq!(check(K::Gelu8, &t, &[sidx::MLP_GATE, sidx::ACT], [6, 1]), Ok(()));
+        assert!(check(K::Gelu8, &t, &[sidx::MLP_GATE, 64], [6, 1]).is_err(), "a slot past the table");
+        assert!(check(K::Gelu8, &t[..3], &[sidx::MLP_GATE, sidx::ACT], [6, 1]).is_err());
+        let t = [t[0], dense(u, Bf16, &[1536]).unwrap(), t[2], t[3]];
+        assert_eq!(check(K::Norm8, &t, &[EPS_BITS, sidx::ATTN_IN], [1, 1]), Ok(()));
+        let odd = [bf(g, 1408), dense(u, Bf16, &[1408]).unwrap(), t[2], dense(y, Fp8_143, &[1408, 1]).unwrap()];
+        assert!(check(K::Norm8, &odd, &[EPS_BITS, sidx::ATTN_IN], [1, 1]).is_err(), "half a vector");
     }
 
     #[test]

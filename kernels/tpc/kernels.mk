@@ -603,7 +603,9 @@ GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_soft
   ga_prepv:ga_prep_gaudi2.c:-DVRAW ga_kv:ga_kv_gaudi2.c: ga_softmax_ringx:ga_softmax_ring_gaudi2.c:-DEXT ga_copy:ga_copy_gaudi2.c: ga_clamp:ga_clamp_gaudi2.c: \
   ga_relattn:ga_relattn_gaudi2.c: ga_act:ga_act_gaudi2.c: ga_dwconv:ga_dwconv_gaudi2.c: ga_lnrelu:ga_lnrelu_gaudi2.c: ga_argmax:ga_argmax_gaudi2.c: ga_lnorm:ga_lnorm_gaudi2.c: ga_rmsnorm:ga_rmsnorm_gaudi2.c: \
   ga_rmsnorm_pad:ga_rmsnorm_gaudi2.c:-DPADDED ga_core4:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE ga_core8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE \
-  ga_resnorm:ga_resnorm_gaudi2.c: ga_resnorms:ga_resnorm_gaudi2.c:-DSCALE
+  ga_resnorm:ga_resnorm_gaudi2.c: ga_resnorms:ga_resnorm_gaudi2.c:-DSCALE \
+  ga_rmsnorm_fp8:ga_rmsnorm_gaudi2.c:-DPADDED+-DFP8 ga_core4_fp8:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE+-DFP8 ga_core8_fp8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8 \
+  ga_gelu_fp8:ga_gelu_gaudi2.c:-DFP8 ga_resnorm_fp8:ga_resnorm_gaudi2.c:-DFP8 ga_resnorms_fp8:ga_resnorm_gaudi2.c:-DSCALE+-DFP8
 $(foreach k,$(GA_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 # W4L / W8 routed experts (feature/flash-next-moe): no FMA contraction
 W4_DEPS := $(TPC_SRC)/moe_w4_common.h $(TPC_SRC)/moe_w4_mv_body.h

@@ -8,7 +8,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
@@ -46,12 +46,6 @@ fn size(x: u32, y: u32, elem: u32) -> Result<u64> {
 
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
-}
-
-/// FP8-143 view at the standard exponent bias 7: the only bias the repeated-N and panel
-/// walks are qualified with. The scales live in the TPC producers and consumers instead.
-fn fp(b: Span, pitch: u32) -> Fp8Matrix {
-    Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
 }
 
 impl Dense {
@@ -310,31 +304,9 @@ impl Dense {
                     out.push(Operation::Gemm(g));
                 }
                 Format::Fp8Nk | Format::DraftFp8Nk => {
-                    // Every qualified shape has K in 4096..=32768 (multiple of 128) and N a
-                    // multiple of 512: the packed long-NK walk (one full-K reduction per
-                    // output, so a row's result does not depend on M) or the 512-row panel.
-                    let g = if self.m == PREFILL_ROWS {
-                        let panel = Gemm::fp8_143_panel_nk(
-                            self.m,
-                            self.k,
-                            self.n,
-                            fp(a, self.k),
-                            fp(b, self.k),
-                            bf(c, self.n),
-                        )?;
-                        let width = self.n.clamp(512, 32768);
-                        panel.with_panel_walk(PREFILL_ROWS, width, false).unwrap_or(panel)
-                    } else {
-                        let g = Gemm::fp8_143_long_nk(
-                            self.m,
-                            self.k,
-                            self.n,
-                            fp(a, self.k),
-                            fp(b, self.k),
-                            bf(c, self.n),
-                        )?;
-                        g.with_repeated_nk(32768).unwrap_or(g)
-                    };
+                    // The shared walk of the BF16 products, over FP8 operands. A row's result does
+                    // not depend on M.
+                    let g = crate::engine::direct_dense::fp8_nk(self.m, self.k, self.n, [a, b, c])?;
                     if g.tile_count() > 64 {
                         return Err(format!(
                             "Muse Glimmer FP8 GEMM {self:?} exceeded 64 tiles ({})",

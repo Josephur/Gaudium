@@ -17,9 +17,10 @@
 //! [`Prog`] records what each operation reads and writes; the shared [`predecessors`] orders it
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
-use super::kernels::{rows, Bind, Front, Kernels, Query, Sight};
+use super::kernels::{rows, Bind, Cast, Front, Kernels, Query, Sight};
 use super::plan::{Acts, Decoder, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
-use crate::engine::direct_dense::{bf16_nk, f32_rows};
+use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_nk};
+use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_order::{predecessors, Access};
 use g2cf_exec::{
@@ -63,7 +64,11 @@ fn estimate(op: &Operation, reads: &[Span], writes: &[Span]) -> u32 {
         // C[n][m] = A[n][k] B[k][m] takes n k m products, the root of the three element counts'
         // product. An f32 result has half the elements per byte.
         _ => {
-            let wide = if matches!(op, Operation::Gemm(_)) { 8.0 } else { 16.0 };
+            let wide = match op {
+                Operation::Gemm(g) if matches!(g.input(), g2cf_mme_desc::Input::Fp8_143 { .. }) => 2.0,
+                Operation::Gemm(_) => 8.0,
+                _ => 16.0,
+            };
             (reads.iter().chain(writes).map(|s| s.bytes() as f64).product::<f64>() / wide).sqrt() / MME_PRODUCTS
         }
     };
@@ -202,11 +207,25 @@ impl<'a> Emit<'a> {
         v
     }
 
-    /// `c = a W^T` over `n` rows: `a [n][w.k]`, `c [n][w.n]`.
+    /// The cast of a dense product's input to FP8, by factor `slot` of `layer`: none for a layer
+    /// with BF16 matrices, and none behind the last layer, whose output the readout reads.
+    // TODO(rusty-bends-overhaul): the rows a layer's FP8 matrices multiply are FP8, cast by that
+    // layer's own factor, and every other row is bf16.
+    fn cast(&self, layer: usize, slot: u32) -> Option<Cast> {
+        self.m.layers.get(layer)?.scales.map(|table| Cast { table, slot })
+    }
+
+    /// `n` rows of a hidden-width buffer that kernels write with `cast`.
+    fn normed(&self, s: Span, n: u32, cast: Option<Cast>) -> Result<Span> {
+        lead(s, u64::from(n) * u64::from(self.hp()) * if cast.is_some() { 1 } else { 2 })
+    }
+
+    /// `c = a W^T` over `n` rows: `a [n][w.k]` in the matrix's format, `c [n][w.n]` bf16.
     fn project(&self, p: &mut Prog, _b: Bind<'_, '_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
-        let a = lead(a, u64::from(n) * u64::from(w.k) * 2)?;
+        let a = lead(a, u64::from(n) * u64::from(w.k) * w.el())?;
         let c = lead(c, u64::from(n) * u64::from(w.n) * 2)?;
-        let g = bf16_nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
+        let nk = if w.fp8 { fp8_nk } else { bf16_nk };
+        let g = nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
         p.push(Operation::Gemm(g), &[a, w.span], &[c]);
         Ok(())
     }
@@ -233,9 +252,12 @@ impl<'a> Emit<'a> {
     /// `layer`'s norm of the pass input.
     fn first_norm(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark("first norm");
-        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.hidden(a.h, n)?);
-        let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp())?;
-        p.push(op, &[x0, w], &[h]);
+        let cast = self.cast(layer, sidx::ATTN_IN);
+        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.normed(a.h, n, cast)?);
+        let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp(), cast)?;
+        let mut reads = vec![x0, w];
+        reads.extend(cast.map(|c| c.table));
+        p.push(op, &reads, &[h]);
         Ok(())
     }
 
@@ -334,10 +356,8 @@ impl<'a> Emit<'a> {
             let (pg, v, o) = (part(rg.probs, g * rs * 2, rs * 2)?, part(kv.v, g * rk * 2, rk * 2)?, part(rg.part, g * rq * 4, rq * 4)?);
             p.extend(f32_rows(r, ring, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
         }
-        let (pt, core) = (lead(rg.part, rq * u64::from(nkv) * 4)?, lead(a.core, rq * u64::from(nkv) * 2)?);
-        let op = self.k.core(b, pt, st, core, dh, gq, n, nkv, 1)?;
-        p.push(op, &[pt, st], &[core]);
-        Ok(())
+        let pt = lead(rg.part, rq * u64::from(nkv) * 4)?;
+        self.combine(p, b, layer, a, [pt, st], [dh, gq, n, nkv, 1])
     }
 
     /// `nch` chunks of a global layer's attention from chunk `first`: scores, weights, and each
@@ -426,9 +446,22 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    /// The merge of the first `nch` chunks of a global layer's attention into `a.core`.
-    pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, nch: u32) -> Result<()> {
-        p.mark(format!("merge {nch}"));
+    /// The attention output `a.core` of `layer` from the partials and statistics of its chunks, for
+    /// `[dh, gq, n, nkv, chunks]`.
+    fn combine(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, [pt, st]: [Span; 2], [dh, gq, n, nkv, nch]: [u32; 5]) -> Result<()> {
+        let cast = self.cast(layer, sidx::AO);
+        let el = if cast.is_some() { 1 } else { 2 };
+        let core = lead(a.core, u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * el)?;
+        let op = self.k.core(b, pt, st, core, dh, gq, n, nkv, nch, cast)?;
+        let mut reads = vec![pt, st];
+        reads.extend(cast.map(|c| c.table));
+        p.push(op, &reads, &[core]);
+        Ok(())
+    }
+
+    /// The merge of the first `nch` chunks of global layer `layer`'s attention into `a.core`.
+    pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, nch: u32) -> Result<()> {
+        p.mark(format!("layer {layer} merge {nch}"));
         let d = &self.m.d;
         let (nkv, dh) = d.heads(true);
         let (nkv, dh) = (nkv as u32, dh as u32);
@@ -437,10 +470,7 @@ impl<'a> Emit<'a> {
         let gl = self.m.glob;
         let pt = lead(gl.part, rows * u64::from(dh) * u64::from(nch) * 4)?;
         let st = lead(gl.stats, rows * u64::from(nch) * 512)?;
-        let core = lead(a.core, rows * u64::from(dh) * 2)?;
-        let op = self.k.core(b, pt, st, core, dh, gq, n, nkv, nch)?;
-        p.push(op, &[pt, st], &[core]);
-        Ok(())
+        self.combine(p, b, layer, a, [pt, st], [dh, gq, n, nkv, nch])
     }
 
     /// One unit of a prompt tile on the buffers `a`. The first unit embeds the tile's ids, unless
@@ -482,21 +512,29 @@ impl<'a> Emit<'a> {
         }
         let shape = [self.hid(), n, self.hp()];
         self.project(p, b, a.core, w.o, a.o, n)?;
-        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
-        let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape)?;
-        p.push(op, &[o, w.w_pa, x0, w.w_post], &[x1, h2]);
+        let cast = self.cast(layer, sidx::MLP_IN);
+        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.normed(a.h2, n, cast)?);
+        let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape, cast)?;
+        let mut reads = vec![o, w.w_pa, x0, w.w_post];
+        reads.extend(w.scales);
+        p.push(op, &reads, &[x1, h2]);
         self.project(p, b, a.h2, w.gate, a.gate, n)?;
         self.project(p, b, a.h2, w.up, a.up, n)?;
         let f = w.gate.n;
         let fb = u64::from(n) * u64::from(f) * 2;
-        let (g, u, m) = (lead(a.gate, fb)?, lead(a.up, fb)?, lead(a.m, fb)?);
-        let op = self.k.gelu(b, g, u, m, f, n)?;
-        p.push(op, &[g, u], &[m]);
+        let (g, u, m) = (lead(a.gate, fb)?, lead(a.up, fb)?, lead(a.m, fb / 2 * w.down.el())?);
+        let op = self.k.gelu(b, g, u, m, f, n, w.scales)?;
+        let mut reads = vec![g, u];
+        reads.extend(w.scales);
+        p.push(op, &reads, &[m]);
         self.project(p, b, a.m, w.down, a.mo, n)?;
         let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
-        let (mo, y, out) = (self.hidden(a.mo, n)?, self.hidden(next, n)?, self.hidden(a.x[1], n)?);
-        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape)?;
-        p.push(op, &[mo, w.w_pf, x1, w.ls, w_next], &[out, y]);
+        let cast = self.cast(layer + 1, sidx::ATTN_IN);
+        let (mo, y, out) = (self.hidden(a.mo, n)?, self.normed(next, n, cast)?, self.hidden(a.x[1], n)?);
+        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape, cast)?;
+        let mut reads = vec![mo, w.w_pf, x1, w.ls, w_next];
+        reads.extend(cast.map(|c| c.table));
+        p.push(op, &reads, &[out, y]);
         Ok(())
     }
 
@@ -597,7 +635,7 @@ impl<'a> Emit<'a> {
             e.pre(p, b, layer, a, n)?;
             if d.is_global(layer) {
                 e.chunks(p, b, layer, a, n, 0, nch)?;
-                e.merge(p, b, a, n, nch)?;
+                e.merge(p, b, layer, a, n, nch)?;
             } else {
                 e.ring(p, b, layer, a, n)?;
             }

@@ -27,7 +27,7 @@ use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
 use crate::engine::{
     direct_trace,
     fp8_graph::{site_widths, ActCalibrator},
-    fp8_onescale, fp8_pack,
+    fp8_onescale::{self, Fp8Files}, fp8_pack,
 };
 use g2cf_exec::{
     arena::Span,
@@ -49,15 +49,6 @@ const MG_GRID: PageGrid = PageGrid {
 /// Maximum chunks (up to 327,680 tokens) compiled as direct in-place per-layer DAGs (zero eDMA staging).
 /// Contexts beyond this (up to 1,048,576) stream chunks >= INPLACE_CHUNKS via 3-node eDMA stage + shared DAGs.
 const INPLACE_CHUNKS: usize = 20;
-
-/// What an FP8 weight upload needs beyond the checkpoint.
-pub(super) struct Fp8Files {
-    /// The model's activation-scale table (`L<l>_{h, core, h2, m}`).
-    pub(super) act: std::collections::BTreeMap<String, crate::fp8::ActScale>,
-    /// Optional directory of quantised matrices (`--fp8-cache`).
-    pub(super) cache: Option<std::path::PathBuf>,
-}
-
 
 pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
     if v.is_nan() {
@@ -190,24 +181,7 @@ pub(super) fn load_fp8_files(
     cfg: &crate::engine::EngineConfig,
     spec: &ModelSpec,
 ) -> std::result::Result<Option<Fp8Files>, String> {
-    if !spec.fp8_weights {
-        return Ok(None);
-    }
-    let path = fp8_pack::act_path_of(cfg);
-    let act = fp8_pack::load_act_table(&path, spec).map_err(|e| {
-        format!("{e} (Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`)")
-    })?;
-    if cfg.verbose {
-        eprintln!(
-            "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
-            act.len(),
-            path.display()
-        );
-    }
-    Ok(Some(Fp8Files {
-        act,
-        cache: fp8_pack::cache_dir_of(cfg),
-    }))
+    Fp8Files::of(cfg, spec, "Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`")
 }
 
 /// Permute each KV head's 128 output rows of `v_proj` (`[N_KV_HEADS * 128, K]`) into
@@ -270,7 +244,7 @@ pub(super) fn upload_layer<S>(
             advise_sequential(bytes);
             let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
             let (n, k) = (shape[0] as usize, shape[1] as usize);
-            let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, bytes)?;
+            let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, || Ok(bytes.into()))?;
             advise_dontneed(bytes);
             if permute_v {
                 let perm = permute_v_proj_lanes(w8.as_bytes(), 1, k)?;
@@ -372,7 +346,7 @@ pub(super) fn upload_all_weights(
             "draft_lm_head",
             VOCAB,
             HIDDEN as usize,
-            lm,
+            || Ok(lm.into()),
         )?;
         let raw_len = w8.as_bytes().len() as u64;
         upload_chunked(

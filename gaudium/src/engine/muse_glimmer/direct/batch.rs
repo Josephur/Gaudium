@@ -19,12 +19,13 @@ use super::{
     runtime::{
         attn_prep_vp_nope_args, build_rope_tables_len, load_fp8_files, load_h6, place_sram,
         prepare_prefill_dags, require_bf16, run_prefill_tile, upload_all_weights, upload_chunked,
-        upload_padded_vocab, zero_spans, Fp8Files, PrefillDags, ZERO_TILE,
+        upload_padded_vocab, zero_spans, PrefillDags, ZERO_TILE,
     },
     Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
     N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW,
     SOFTCAP, SWA_RING, VOCAB, VOCAB_PAD,
 };
+use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     core::lanes::LaneTable,
     dfusion::BatchTeacher,

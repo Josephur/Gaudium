@@ -282,7 +282,7 @@ struct Load {
     probes: Option<PathBuf>,
     nic: Option<PathBuf>,
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
-    fp8: Option<super::runtime::Fp8Files>,
+    fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
     /// FP8 calibration load: the running activation statistics.
     calib: Option<Arc<Mutex<ActCalibrator>>>,
 }

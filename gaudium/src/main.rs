@@ -1425,14 +1425,16 @@ fn print_usage() {
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
-         \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
+         \x20                       (--generate first). One lane, BF16 K/V and readout, BF16\n\
+         \x20                       weights or, with --precision fp8, FP8 projections and MLP\n\
+         \x20                       (needs a table by --fp8-calibrate --g4-direct),\n\
          \x20                       greedy or sampled, alone or with the size's own -assistant\n\
          \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
-         \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
+         \x20                       ordered embeddings (the E sizes), FP8 K/V, audio and vision\n\
          \x20                       towers are refused for now; 12B, which has no tower, takes\n\
          \x20                       images. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
@@ -1948,6 +1950,8 @@ fn print_usage() {
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
+         \x20 --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine\n\
+         \x20                       (no recipes; the table serves both engines)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-site diagnostics\n\
          \n\
          K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`\n\
@@ -4353,6 +4357,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut verbose = false;
+    let mut g4_h6: Option<PathBuf> = None;
     let mut mg_h6: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -4366,6 +4371,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
+            "--g4-direct" => g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?)),
             "--mg-direct" => mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?)),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -4387,7 +4393,10 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     // Direct-SCAL loads take their kernels from the engine's own directory.
-    let kernels_dir = match (kernels_dir, &mg_h6) {
+    if mg_h6.is_some() && g4_h6.is_some() {
+        return Err("--mg-direct and --g4-direct name one engine each: give one".into());
+    }
+    let kernels_dir = match (kernels_dir, mg_h6.as_ref().or(g4_h6.as_ref())) {
         (Some(d), _) => d,
         (None, Some(_)) => PathBuf::new(),
         (None, None) => {
@@ -4432,42 +4441,51 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
+    let rows: usize = prompts.iter().map(|(_, ids)| ids.len()).sum();
+    let table = if let Some(h6) = g4_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
+        {
+            let ids: Vec<Vec<i32>> = prompts.iter().map(|(_, ids)| ids.clone()).collect();
+            gaudium::engine::gemma4::direct::calibrate(&cfg, h6, &ids)?
+        }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
-        None => load_engine(&cfg)?,
-    };
-    let params = Qwen3GenParams {
-        max_new: 1,
-        stop_on_eos: false,
-        ..Qwen3GenParams::default()
-    };
-    let mut rows = 0usize;
-    for (name, ids) in &prompts {
-        if gaudium::signals::term_requested() {
-            return Err("cancelled before every prompt was measured: no table written".into());
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    } else {
+        let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
+            None => load_engine(&cfg)?,
+        };
+        let params = Qwen3GenParams {
+            max_new: 1,
+            stop_on_eos: false,
+            ..Qwen3GenParams::default()
+        };
+        for (name, ids) in &prompts {
+            if gaudium::signals::term_requested() {
+                return Err("cancelled before every prompt was measured: no table written".into());
+            }
+            let report = engine.generate_cancellable(
+                ids,
+                &params,
+                Some(gaudium::signals::term_flag()),
+                &mut |_| {},
+            )?;
+            if report.stopped_by_cancel {
+                return Err("cancelled before every prompt was measured: no table written".into());
+            }
+            eprintln!(
+                "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
+                ids.len(),
+                report.ttft_ms
+            );
         }
-        let report = engine.generate_cancellable(
-            ids,
-            &params,
-            Some(gaudium::signals::term_flag()),
-            &mut |_| {},
-        )?;
-        if report.stopped_by_cancel {
-            return Err("cancelled before every prompt was measured: no table written".into());
-        }
-        rows += ids.len();
-        eprintln!(
-            "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-            ids.len(),
-            report.ttft_ms
-        );
-    }
-    let table = engine
-        .fp8_calibration()
-        .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
+        engine
+            .fp8_calibration()
+            .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?
+    };
     if table.is_empty() {
         return Err("calibration measured no site (prompts of one token run no prefill)".into());
     }
