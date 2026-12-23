@@ -26,7 +26,10 @@ use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite
 use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
-    packets::dag::{EdmaTransfer, Node, Operation},
+    packets::{
+        dag::{EdmaTransfer, Node, Operation},
+        PacketError,
+    },
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::Element,
 };
@@ -65,7 +68,7 @@ impl LiveState for Linear<'_> {
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
         let parts = pieces(self.0, place, 1)?;
-        Ok([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?])
+        both_ways(session, |s, save| copy(s, &parts[0], save))
     }
 }
 
@@ -84,7 +87,70 @@ impl LiveState for Compact<'_> {
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
         let t = transfers(&moves(self.live, place)?, [self.within, place])?;
-        Ok([programs(session, &t, true)?, programs(session, &t, false)?])
+        both_ways(session, |s, save| programs(s, &t, save))
+    }
+}
+
+/// What `make` prepares in `space` of each of `items`, in order.
+// TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it.
+fn each<S, I, T>(
+    space: &mut S,
+    items: impl IntoIterator<Item = I>,
+    mut make: impl FnMut(&mut S, I) -> Result<T>,
+    undo: impl Fn(&mut S, T) -> Result<()>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for item in items {
+        match make(space, item) {
+            Ok(made) => out.push(made),
+            Err(e) => {
+                out.into_iter().try_for_each(|made| undo(space, made))?;
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
+/// how the first one that has no place there failed. `make` gives back what a slot it cannot
+/// finish took.
+// TODO(rusty-bends-overhaul): the slots are the first ones, all whole; a want of command space
+// never fails the load, and any other failure does.
+fn as_many<S, T>(
+    space: &mut S,
+    ask: u64,
+    mut make: impl FnMut(&mut S, usize) -> Result<T>,
+) -> Result<(Vec<T>, Option<PacketError>)> {
+    let mut out = Vec::new();
+    for i in 0..ask as usize {
+        match make(space, i) {
+            Ok(slot) => out.push(slot),
+            Err(e) => match e.downcast_ref() {
+                Some(full @ PacketError::CommandSpace) => return Ok((out, Some(*full))),
+                _ => return Err(e),
+            },
+        }
+    }
+    Ok((out, None))
+}
+
+fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
+    programs.into_iter().try_for_each(|p| session.release(p))
+}
+
+/// The `[save, restore]` programs `make` prepares.
+fn both_ways(
+    session: &mut DagSession,
+    mut make: impl FnMut(&mut DagSession, bool) -> Result<Vec<PreparedDag>>,
+) -> Result<[Vec<PreparedDag>; 2]> {
+    let save = make(session, true)?;
+    match make(session, false) {
+        Ok(restore) => Ok([save, restore]),
+        Err(e) => {
+            release(session, save)?;
+            Err(e)
+        }
     }
 }
 
@@ -223,18 +289,21 @@ pub(super) fn pages(transfers: &[Transfer]) -> usize {
 
 fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
     let starts = program_starts(transfers);
-    let mut out = Vec::with_capacity(starts.len());
-    for (k, &first) in starts.iter().enumerate() {
-        let end = starts.get(k + 1).copied().unwrap_or(transfers.len());
-        let nodes = transfers[first..end]
-            .iter()
-            .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
-            .collect::<Result<Vec<_>>>()?;
-        let program = session.prepare(|_| Ok(nodes))?;
-        session.verify_program(&program)?;
-        out.push(program);
-    }
-    Ok(out)
+    let ends = starts.iter().skip(1).copied().chain([transfers.len()]);
+    each(
+        session,
+        starts.iter().zip(ends),
+        |session, (&first, end)| {
+            let nodes = transfers[first..end]
+                .iter()
+                .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
+                .collect::<Result<Vec<_>>>()?;
+            let program = session.prepare(|_| Ok(nodes))?;
+            session.verify_program(&program)?;
+            Ok(program)
+        },
+        |s, p| release(s, [p]),
+    )
 }
 
 pub(super) struct Snapshots {
@@ -475,9 +544,10 @@ fn split_copies(pieces: &[[Span; 2]], save: bool) -> Result<Vec<(Span, Span)>> {
 
 /// Programs that run [`split_copies`], [`COPIES_PER_PROGRAM`] to a program.
 fn chunk_copies(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
-    split_copies(pieces, save)?
-        .chunks(COPIES_PER_PROGRAM)
-        .map(|batch| {
+    each(
+        session,
+        split_copies(pieces, save)?.chunks(COPIES_PER_PROGRAM),
+        |session, batch| {
             let nodes = batch
                 .iter()
                 .map(|&(a, b)| {
@@ -488,8 +558,9 @@ fn chunk_copies(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> R
             let program = session.prepare(|_| Ok(nodes))?;
             session.verify_program(&program)?;
             Ok(program)
-        })
-        .collect()
+        },
+        |s, p| release(s, [p]),
+    )
 }
 
 fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) -> Result<()> {
@@ -502,7 +573,9 @@ fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) ->
 }
 
 impl Parking {
-    fn prepare(session: &mut DagSession, rows: Rows, live: &dyn LiveState, plan: ParkPlan, guard: Guard) -> Result<Self> {
+    /// The parking slots of `plan`, as many as the command space has room for (`None`: not one);
+    /// the memory of all of them stays what was planned.
+    fn prepare(session: &mut DagSession, rows: Rows, live: &dyn LiveState, plan: ParkPlan, guard: Guard) -> Result<Option<Self>> {
         let (chunk_bytes, _) = rows.chunk_bytes()?;
         let state_bytes = live.bytes();
         let tiles = rows.chunk_rows / plan.tile.max(1);
@@ -517,30 +590,56 @@ impl Parking {
         guard()?;
         let arena = session.alloc_hbm(plan.bytes())?.span();
         let at = SlotLayout { base: arena.address(), plan };
-        let mut chunks = Vec::with_capacity(plan.slots as usize);
-        let mut state = Vec::with_capacity(plan.slots as usize);
-        for i in 0..plan.slots as usize {
-            let mut per = Vec::new();
-            for c in 0..plan.cap_tiles / tiles {
-                guard()?;
-                let parts = chunk_pieces(&at, arena, &rows, i, c)?;
-                per.push(if rows.compact.is_some() {
-                    let t = chunk_transfers(&parts, &rows, arena)?;
-                    [programs(session, &t, true)?, programs(session, &t, false)?]
-                } else {
-                    [chunk_copies(session, &parts, true)?, chunk_copies(session, &parts, false)?]
-                });
-            }
-            chunks.push(per);
+        let give = |s: &mut DagSession, both: [Vec<PreparedDag>; 2]| release(s, both.into_iter().flatten());
+        let (slots, full) = as_many(session, plan.slots, |session, i| {
+            let per = each(
+                session,
+                0..plan.cap_tiles / tiles,
+                |session, c| {
+                    guard()?;
+                    let parts = chunk_pieces(&at, arena, &rows, i, c)?;
+                    if rows.compact.is_some() {
+                        let t = chunk_transfers(&parts, &rows, arena)?;
+                        both_ways(session, |s, save| programs(s, &t, save))
+                    } else {
+                        both_ways(session, |s, save| chunk_copies(s, &parts, save))
+                    }
+                },
+                give,
+            )?;
             let slot = at.slot_addr(i)? - arena.address();
-            state.push(live.copies(session, arena.subspan(slot + at.state_off(), state_bytes)?)?);
+            match live.copies(session, arena.subspan(slot + at.state_off(), state_bytes)?) {
+                Ok(state) => Ok((per, state)),
+                Err(e) => {
+                    per.into_iter().try_for_each(|both| give(session, both))?;
+                    Err(e)
+                }
+            }
+        })?;
+        if let Some(full) = full {
+            note(fewer("prefix park", "parking slot", slots.len(), plan.slots, full, session));
         }
-        Ok(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes })
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        let plan = ParkPlan { slots: slots.len() as u64, ..plan };
+        let (chunks, state) = slots.into_iter().unzip();
+        Ok(Some(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes }))
     }
 
     fn programs(&self) -> impl Iterator<Item = &PreparedDag> {
         self.chunks.iter().flatten().flatten().flatten().chain(self.state.iter().flatten().flatten())
     }
+}
+
+/// The log line of a load that keeps `n` of `ask` slots because the programs of their copies find
+/// the command space `full`.
+fn fewer(what: &str, slot: &str, n: usize, ask: u64, full: PacketError, session: &DagSession) -> String {
+    format!(
+        "[gaudium] {what}: {n} of {ask} {slot}(s): the copies of the next one do not fit beside the engine's own programs ({full}: {} of {} pages free)",
+        session.free_command_pages(),
+        session.total_command_pages(),
+    )
 }
 
 /// A Direct engine as a parking site: its table, its kept slots and the parking copies.
@@ -711,17 +810,19 @@ fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
 }
 
 fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
-    copy_nodes(pieces, save)?
-        .into_iter()
-        .map(|nodes| {
+    each(
+        session,
+        copy_nodes(pieces, save)?,
+        |session, nodes| {
             let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
             if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
                 return Err("invalid Direct prefix transfer".into());
             }
             session.verify_program(&program)?;
             Ok(program)
-        })
-        .collect()
+        },
+        |s, p| release(s, [p]),
+    )
 }
 
 thread_local! {
@@ -1120,7 +1221,7 @@ impl Snapshots {
     /// slot of `live.bytes()` after another, nothing else.
     pub(super) fn prepare_in(
         session: &mut DagSession,
-        table: PrefixCache,
+        mut table: PrefixCache,
         live: &dyn LiveState,
         pool: Span,
         guard: Guard,
@@ -1133,11 +1234,14 @@ impl Snapshots {
         if bytes == 0 || bytes.checked_mul(count) != Some(pool.bytes()) {
             return Err("invalid Direct prefix allocation".into());
         }
-        let mut slots = Vec::with_capacity(count as usize);
-        for i in 0..count {
+        let (slots, full) = as_many(session, count, |session, i| {
             guard()?;
-            let [save, restore] = live.copies(session, pool.subspan(i * bytes, bytes)?)?;
-            slots.push(Slot { save, restore });
+            let [save, restore] = live.copies(session, pool.subspan(i as u64 * bytes, bytes)?)?;
+            Ok(Slot { save, restore })
+        })?;
+        if let Some(full) = full {
+            note(fewer("prefix cache", "kept prompt position", slots.len(), count, full, session));
+            table.keep_first(slots.len() as u64);
         }
         Ok(Self { table, slots, park: None })
     }
@@ -1152,10 +1256,16 @@ impl Snapshots {
         plan: ParkPlan,
         guard: Guard,
     ) -> Result<Self> {
-        if self.slots.is_empty() || plan.tile != self.table.tile() || live.bytes() != plan.state_bytes {
+        if self.slots.is_empty() {
+            // (the kept positions found no command space, which the log has said)
+            return Ok(self);
+        }
+        if plan.tile != self.table.tile() || live.bytes() != plan.state_bytes {
             return Err("prefix parking needs the kept positions it was planned with".into());
         }
-        self.park = Some(Parking::prepare(session, rows, live, plan, guard)?);
+        self.park = Parking::prepare(session, rows, live, plan, guard)?;
+        let Some(park) = &self.park else { return Ok(self) };
+        let plan = park.tier.layout().plan;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         eprintln!(
             "[gaudium] prefix park: {} slot(s) of {} rows ({:.2} GiB each: rows {:.2}, state {:.2}), copies by eDMA programs prepared at load",
@@ -1453,8 +1563,27 @@ impl Snapshots {
 mod tests {
     use super::*;
 
-    // The default count gives way to the context, down to none; an explicit count, a plan that
-    // fits, a card that is not known and a plan that fits no way are left as asked.
+    #[test]
+    fn slots_the_command_space_cannot_hold_are_left_out_and_take_nothing() {
+        // a command space of `free` pages; a slot is three programs of two pages
+        struct Pages(u64);
+        fn program(space: &mut Pages, pages: u64) -> Result<u64> {
+            space.0 = space.0.checked_sub(pages).ok_or(PacketError::CommandSpace)?;
+            Ok(pages)
+        }
+        let slot = |space: &mut Pages, _| each(space, [2, 2, 2], program, |s, pages| { s.0 += pages; Ok(()) });
+        for (free, ask, kept, left) in [(100, 4, 4, 76), (24, 4, 4, 0), (23, 4, 3, 5), (6, 4, 1, 0), (5, 4, 0, 5), (0, 4, 0, 0)] {
+            let mut space = Pages(free);
+            let (slots, full) = as_many(&mut space, ask, slot).unwrap();
+            assert_eq!((slots.len(), space.0), (kept, left), "{free} pages");
+            assert_eq!(full, (kept < 4).then_some(PacketError::CommandSpace));
+        }
+        // any other failure is the load's
+        let broken = |_: &mut Pages, i| if i == 2 { Err("the card is lost".into()) } else { Ok(()) };
+        assert!(as_many(&mut Pages(9), 4, broken).is_err());
+        assert!(as_many(&mut Pages(9), 2, broken).is_ok());
+    }
+
     #[test]
     fn a_saved_prompt_is_the_live_state_and_the_whole_chunks_below_its_row() {
         let place = Arena::hbm(0x1001_6000_8000_0000, 1 << 24).unwrap().backing();
@@ -1514,6 +1643,8 @@ mod tests {
         }
     }
 
+    // The count, asked or default, gives way to the context, down to none; a plan that
+    // fits, a card that is not known and a plan that fits no way are left as asked.
     #[test]
     fn kept_positions_give_way_to_the_context() {
         // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count

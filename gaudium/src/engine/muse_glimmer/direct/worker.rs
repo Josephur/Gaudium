@@ -439,6 +439,7 @@ pub(crate) fn start_with_grant(
             Ok((spec, report, total))
         });
     }
+    let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
     let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;

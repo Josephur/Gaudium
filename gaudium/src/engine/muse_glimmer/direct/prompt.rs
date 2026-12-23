@@ -28,11 +28,7 @@ const TILE: usize = 2 * PREFILL_ROWS as usize;
 /// Prompt positions a load of `cfg` keeps.
 pub(super) fn slots(cfg: &EngineConfig) -> u64 {
     // calibration writes rows of its own behind the table's back
-    if cfg.lanes != 1 || cfg.fp8_calibrate {
-        return 0;
-    }
-    // (a prompt on disk is a kept position)
-    cfg.prefix_slots.clamp(u64::from(cfg.prompt_store.is_some()), MAX_SLOTS)
+    if cfg.lanes == 1 && !cfg.fp8_calibrate { cfg.prefix_slots.min(MAX_SLOTS) } else { 0 }
 }
 
 /// HBM of `slots` kept positions.

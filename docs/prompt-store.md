@@ -39,8 +39,7 @@ One lane and text prompts of:
   (`--q4-direct` without a drafter) is not covered.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
-room for one runs without saved prompts, and the log says so (Muse Glimmer refuses such a context
-with the numbers). Any other engine refuses the options when it is served alone; beside other
+room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
 models it is served without them, and `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
 
 ## When a file is used

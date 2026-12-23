@@ -927,14 +927,6 @@ fn run(
         let hbm = session
             .alloc_hbm(plan.storage.bytes())
             .map_err(|e| format!("allocate model HBM: {e}"))?;
-        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
-        if let Some(stats) = cache.stats() {
-            eprintln!(
-                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
-                stats.slots, stats.slot_bytes
-            );
-            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
-        }
         let sram = session
             .alloc_sram(SRAM_BYTES)
             .map_err(|e| format!("allocate model SRAM: {e}"))?;
@@ -987,6 +979,15 @@ fn run(
             }
             None => None,
         };
+        // The copies of prompt reuse get the command space the engine's own programs leave.
+        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
+        if let Some(stats) = cache.stats() {
+            eprintln!(
+                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
+                stats.slots, stats.slot_bytes
+            );
+            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        }
         cache.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
