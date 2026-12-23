@@ -216,12 +216,14 @@ impl Taps {
         s: &mut Session<'_, '_>,
         prompt: usize,
         p: &crate::engine::GenParams,
+        retained: usize,
     ) -> Result<()> {
         if let Some(obs) = self.active.observer() {
             obs.begin(prompt);
             s.counters = Some(Default::default());
         }
-        self.active.begin(0, p.insight.clone(), 0)?;
+        // the rows below a resume position are the held prompt's, in place
+        self.active.begin(0, p.insight.clone(), retained as u64)?;
         Ok(())
     }
 

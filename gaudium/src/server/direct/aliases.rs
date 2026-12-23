@@ -35,6 +35,8 @@ pub(in crate::server) enum Route {
         h6: PathBuf,
         profile: Option<PathBuf>,
         bytes: u64,
+        /// Prompt positions a block verifier keeps, and the bytes of each (part of `bytes`).
+        kept: [u64; 2],
     },
     Q4Batch {
         h6: PathBuf,
@@ -66,9 +68,22 @@ impl Route {
             Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } => *bytes,
         };
         if let Some(cap) = capacity.filter(|&n| n < bytes) {
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            // what to change: the kept prompt positions, when the plan fits without some of them
+            let remedy = match self {
+                Self::Qwen4 { kept: [n, each], .. } if *n > 0 => match bytes.checked_sub(n * each).filter(|&rest| rest <= cap) {
+                    Some(rest) => format!(
+                        "Its {n} kept prompt positions take {:.2} GiB each: --prefix-cache {} fits.",
+                        gib(*each),
+                        (cap - rest) / each.max(&1)
+                    ),
+                    None => "Choose a smaller context: it does not fit with --prefix-cache 0 either.".into(),
+                },
+                _ => "Choose a smaller context.".into(),
+            };
             return Err(format!(
-                "{id} needs {:.2} GiB of card memory with these settings, and the card has {:.2} GiB. Choose a smaller context.",
-                bytes as f64 / (1u64 << 30) as f64, cap as f64 / (1u64 << 30) as f64
+                "{id} needs {:.2} GiB of card memory with these settings, and the card has {:.2} GiB. {remedy}",
+                gib(bytes), gib(cap)
             ));
         }
         Ok(bytes)
@@ -241,9 +256,9 @@ fn select_families<'a>(
     Ok(())
 }
 
+// A block verifier keeps --prefix-cache positions on the card (each holds the drafter's
+// context with the rest of the state); it keeps none in host memory.
 fn configure_dflash(cfg: &mut Qwen3Config) {
-    // The token-only snapshots do not contain the draft context ring.
-    cfg.prefix_slots = 0;
     cfg.prefix_ram_reservation = Some(0);
     cfg.host_cache = None;
 }
@@ -354,7 +369,10 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
-        return Err("Direct DSpine requires one lane and a context that is a multiple of 4096 up to 262144".into());
+        return Err(format!(
+            "Direct DSpine requires one lane and a context that is a multiple of 4096 up to {}",
+            crate::engine::qwen3::DIRECT_REACH
+        ));
     }
     Ok(())
 }
@@ -545,7 +563,8 @@ fn routes_of(
                 || own.parallel.unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
-                    "Direct alias {id} requires a context that is a multiple of 4096 up to 262144 and one lane"
+                    "Direct alias {id} requires a context that is a multiple of 4096 up to {} and one lane",
+                    crate::engine::qwen3::DIRECT_REACH
                 ));
             }
             if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {
@@ -665,12 +684,12 @@ fn routes_of(
             if requested != qcfg.spec.is_some() {
                 return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
             }
-            let bytes = if requested {
+            let (bytes, kept) = if requested {
                 configure_dflash(&mut qcfg);
                 options.dflash_bytes(&spec, &qcfg, profile.is_some())?
             } else {
                 let park = options.park_plan(&spec, &qcfg, profile.is_some())?;
-                options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?
+                (options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?, [0; 2])
             };
             routes.insert(
                 id.clone(),
@@ -679,6 +698,7 @@ fn routes_of(
                     h6: h6.clone(),
                     profile,
                     bytes,
+                    kept,
                 },
             );
         }
@@ -856,6 +876,7 @@ mod tests {
                 h6: "unused-h6".into(),
                 profile: Some("unused-profile".into()),
                 bytes: 1,
+                kept: [0; 2],
             },
         )]));
         assert!(routes.direct_alias("q4-direct"));
@@ -931,6 +952,7 @@ mod tests {
             h6: "h".into(),
             profile: Some("nic".into()),
             bytes: 16,
+            kept: [0; 2],
         };
         q4.configure(&mut c);
         assert_eq!(c.prefix_slots, 3);
@@ -939,6 +961,7 @@ mod tests {
             h6: "h".into(),
             profile: Some("nic".into()),
             bytes: 16,
+            kept: [0; 2],
         };
         c.spec = Some(SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -948,7 +971,7 @@ mod tests {
         });
         validate_options(&c).unwrap();
         q4.configure(&mut c);
-        assert_eq!(c.prefix_slots, 0);
+        assert_eq!(c.prefix_slots, 3, "a block verifier keeps --prefix-cache positions on the card");
         assert_eq!(c.prefix_ram_reservation, Some(0));
         c.spec.as_mut().unwrap().draft_k = vec![7];
         assert!(validate_options(&c).is_err());
@@ -1029,6 +1052,7 @@ mod tests {
             h6: "h6".into(),
             profile: Some("q4".into()),
             bytes: 9,
+            kept: [0; 2],
         };
         let q3 = Route::DSpine {
             h6: "h6".into(),
@@ -1038,6 +1062,14 @@ mod tests {
         };
         assert!(q3.check_memory("bf", Some(10)).is_err());
         assert!(q3.check_memory("bf", Some(11)).is_ok());
+        // a block verifier that does not fit says what its kept positions take, and how many fit
+        const G: u64 = 1 << 30;
+        let kept = |bytes| Route::Qwen4 { dflash: true, h6: "h6".into(), profile: None, bytes, kept: [8, 10 * G] };
+        let e = kept(100 * G).check_memory("df", Some(75 * G)).unwrap_err();
+        assert_eq!(e, "df needs 100.00 GiB of card memory with these settings, and the card has 75.00 GiB. Its 8 kept prompt positions take 10.00 GiB each: --prefix-cache 5 fits.");
+        let e = kept(100 * G).check_memory("df", Some(15 * G)).unwrap_err();
+        assert!(e.ends_with("Choose a smaller context: it does not fit with --prefix-cache 0 either."), "{e}");
+        assert!(kept(100 * G).check_memory("df", Some(100 * G)).is_ok());
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let mut c = Qwen3Config::new("model".into(), "kernels".into());
             c.precision = precision;
