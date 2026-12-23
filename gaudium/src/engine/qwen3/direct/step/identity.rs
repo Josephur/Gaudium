@@ -161,7 +161,10 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
         let value = print(|p| {
             for v in views {
                 // (images only cut the embedding off, the same in every view)
-                match lower(g, v, &mut lib, dir, v.odd) {
+                let parts = lower(g, v, &mut lib, dir, v.odd);
+                // only a recurrence of 512 rows without its workspace has no program
+                assert_eq!(parts.is_ok(), t < 512 || v.native.is_some(), "{name} T{t} {:?}: {:?}", v.attention, parts.as_ref().err());
+                match parts {
                     Ok(parts) => sections(p, &lib, &parts)?,
                     Err(e) => write!(p, "{e}")?,
                 }

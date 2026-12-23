@@ -205,7 +205,7 @@ pub(crate) use engine::{
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;
-pub(crate) use nic::preflight;
+pub(crate) use nic::{plan as plan_taps, preflight};
 pub(crate) use readout::Readout;
 #[cfg(test)]
 mod tests;

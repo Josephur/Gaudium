@@ -1525,6 +1525,35 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
     })?;
     Ok(())
 }
+/// A model whose command pages are counted loads with prompt reuse off, as the command line does
+/// by default, and then neither keeps a prompt nor bills one.
+#[test]
+fn the_8b_plans_with_and_without_prompt_reuse() -> Result<()> {
+    let (s, dc) = model_8b();
+    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        (cfg.max_ctx, cfg.vision_max_patches) = (KV_CHUNK, 0);
+        let mut plan = |slots: u64| -> Result<Vec<(u64, u64)>> {
+            cfg.prefix_slots = slots;
+            let plans = runtime::plans(&cfg, &s, &source, false, Some(false))?;
+            Ok(plans.iter().map(|r| (r.total_bytes(), r.part_bytes("resident prefix"))).collect())
+        };
+        let (without, with) = (plan(0)?, plan(1)?);
+        assert!(!without.is_empty() && without.iter().all(|p| p.1 == 0) && with.iter().all(|p| p.1 > 0), "{}", source.name());
+        assert!(without[0].0 < with[0].0);
+        // a card with room for the load alone drops the kept position
+        let total = |c: &EngineConfig| -> std::result::Result<u64, String> {
+            Ok(runtime::plans(c, &s, &source, false, Some(false)).map_err(|e| e.to_string())?.iter().map(|r| r.total_bytes()).max().unwrap())
+        };
+        cfg.prefix_slots = 0;
+        let room = total(&cfg)?;
+        cfg.prefix_slots = 1;
+        let kept = engine::settle(&cfg, false, || Some(room), total, |_| Ok(0))?;
+        assert_eq!((kept.prefix_slots, total(&kept)?), (0, room));
+    }
+    Ok(())
+}
+
 // The largest context of BF16 weights with FP8 K/V fits the card alone. Parking and a kept position
 // asked for on the command line must not take it away.
 #[test]

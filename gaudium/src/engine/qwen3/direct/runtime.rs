@@ -1017,6 +1017,8 @@ const PARK_PART: &str = "kv-park";
 
 /// The command profile of a load (`images`: its text-and-image programs), with the pages of
 /// the parking copies of `park`.
+// TODO(rusty-bends-overhaul): the pages of prompt reuse are billed exactly when the layout keeps
+// a prompt.
 fn command_profile(
     model: &super::ModelSpec,
     l: &Layout,
@@ -1030,7 +1032,8 @@ fn command_profile(
         _ => 0,
     };
     let counted = match l.bill {
-        Some(bill) => Some((bill, super::reuse::pages(l, None)?[0])),
+        Some(bill) if prefix => Some((bill, super::reuse::pages(l, None)?[0])),
+        Some(bill) => Some((bill, 0)),
         None if commands::measured(model) => None,
         None => return Err("the command pages of this model are not counted".into()),
     };
@@ -1123,7 +1126,7 @@ pub(super) fn run(
         eprintln!("[gaudium] Direct {source}: {line}");
     }
     layout.split_k0 = crate::nic::options::get().observatory;
-    let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
+    let taps = nic::plan(&load.model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
@@ -2575,7 +2578,7 @@ pub(super) fn plans(
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
     let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
-    let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
+    let taps = nic::plan(model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
