@@ -116,7 +116,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower_front(storage.span(), until)?;
+        .lower_paired(storage.span(), until)?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut slots = BTreeMap::new();
@@ -151,7 +151,7 @@ impl<'a> Pair<'a> {
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower_front(storage.span(), until)?;
+                let seq = b.lower_paired(storage.span(), until)?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -184,27 +184,31 @@ impl<'a> Pair<'a> {
                 }
 
                     let mandatory = section.controls();
-                    let dag = s
-                        .prepare_tiled_mixed_pipeline(|binder| {
-                            let operations = section
-                                .ops
-                                .iter()
-                                .zip(mandatory)
-                                .enumerate()
-                                .map(|(i, (op, after))| {
-                                    Ok(Node {
-                                        op: op
-                                            .bind(binder, &set)
-                                            .map_err(|e| format!("node {i}: {e}"))?,
-                                        after,
-                                    })
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            let nodes = binder
-                                .with_tiled_dependencies(operations)
-                                .map_err(|e| format!("dependencies: {e}"))?;
-                            Ok(nodes)
+                    let nodes = |binder: &DagBinder<'_>| {
+                        section
+                            .ops
+                            .iter()
+                            .zip(mandatory)
+                            .enumerate()
+                            .map(|(i, (op, after))| {
+                                let op = op.bind(binder, &set).map_err(|e| format!("node {i}: {e}"))?;
+                                Ok(Node { op, after })
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    };
+                    let companions = section.pairs.clone();
+                    let dag = if companions.is_empty() {
+                        s.prepare_tiled_mixed_pipeline(|binder| {
+                            Ok(binder.with_tiled_dependencies(nodes(binder)?).map_err(|e| format!("dependencies: {e}"))?)
                         })
+                    } else {
+                        s.prepare_parallel_gemms(|binder| {
+                            let nodes = binder
+                                .with_parallel_dependencies(nodes(binder)?, &companions)
+                                .map_err(|e| format!("dependencies: {e}"))?;
+                            Ok((nodes, companions))
+                        })
+                    }
                         .map_err(|e| {
                             format!(
                                 "prepare T{t} odd={odd} part {} ({} nodes, {} pages available): {e}",

@@ -17,11 +17,11 @@ use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
-    packets::dag::{CompactTrain, Node, Operation},
+    packets::dag::{CompactTrain, Node, Operation, ParallelGemm},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
     tpc::{Authenticated, Cache, Tensor},
 };
-use g2cf_mme_desc::{Bf16Matrix, Gemm, PairedReduction};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Gemm, Input, PairedReduction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -666,6 +666,8 @@ struct Sequence {
     commits: bool,
     labels: Vec<String>,
     ops: Vec<Work>,
+    /// Products that run beside an operation of `ops` ([`pairs`]).
+    pairs: Vec<ParallelGemm>,
     stock: u32,
     published: Vec<u32>,
 }
@@ -678,16 +680,21 @@ impl Bound<'_> {
 
     /// The step for a tile that ends inside the first `front` positions.
     fn lower_front(&self, storage: Span, front: u64) -> Result<Sequence> {
-        self.lower_scan(storage, None, front)
+        self.lower_scan(storage, None, front, false)
+    }
+
+    /// [`Self::lower_front`] with narrow products in pairs where that pays ([`pairs`]).
+    fn lower_paired(&self, storage: Span, front: u64) -> Result<Sequence> {
+        self.lower_scan(storage, None, front, pairs::pays(self.p))
     }
 
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
     // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
     fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
-        self.lower_scan(storage, taps, self.p.max_ctx)
+        self.lower_scan(storage, taps, self.p.max_ctx, false)
     }
 
-    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64) -> Result<Sequence> {
+    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64, join: bool) -> Result<Sequence> {
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         if storage.bytes() > ROUTE_ARENA
@@ -701,6 +708,7 @@ impl Bound<'_> {
             return Err("unaligned or overlapping row plan".into());
         }
         let mut ops = vec![];
+        let mut pairs = vec![];
         let mut labels = vec![];
         let mut cursor = 0u32;
         let mut published = vec![];
@@ -877,6 +885,9 @@ impl Bound<'_> {
                 }
             } else if let Some(d) = dense.remove(n.name) {
                 expected_split = self.dense_ops(d, &mut ops)?;
+                if join {
+                    pairs::join(&mut ops, &mut pairs, start)?;
+                }
             } else if attn.remove(n.name) {
                 for m in self.b.attention_front(n.name, positions)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
@@ -944,6 +955,7 @@ impl Bound<'_> {
         }
         Ok(Sequence {
             ops,
+            pairs,
             stock,
             published,
             labels,
@@ -966,6 +978,8 @@ fn edges(ops: &[Work]) -> Vec<Vec<usize>> {
 }
 struct Section<'a> {
     ops: &'a [Work],
+    /// The pairs of these operations, by their place in `ops`.
+    pairs: Vec<ParallelGemm>,
     labels: &'a [String],
     layers: u32,
 }
@@ -1048,6 +1062,7 @@ impl Sequence {
             }
             groups.push(Section {
                 ops,
+                pairs: self.pairs.iter().filter(|p| (start..end).contains(&p.node)).map(|p| ParallelGemm { node: p.node - start, ..*p }).collect(),
                 labels: &self.labels[start..end],
                 layers: layers as u32,
             });
@@ -3360,6 +3375,7 @@ mod tests {
 pub mod batch;
 mod cleanup;
 mod drafter;
+mod pairs;
 pub(super) mod live;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;
