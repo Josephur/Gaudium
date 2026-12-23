@@ -42,9 +42,7 @@ impl Section {
 // TODO(rusty-bends-overhaul): every program `runtime::run` prepares from these graphs is in
 // `required` or in its own group.
 pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<Bill> {
-    let mut lib = Library::new();
-    lib.texts.unread = true;
-    count(gs, l, verifies, &mut lib, Path::new(""))
+    count(gs, l, verifies, &mut Library::unread(), Path::new(""))
 }
 
 fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool, lib: &mut Library, dir: &Path) -> Result<Bill> {

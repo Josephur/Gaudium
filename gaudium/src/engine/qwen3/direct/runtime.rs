@@ -40,6 +40,26 @@ use std::{
 
 const MAX: u32 = 4096;
 const ROWS: usize = stagger::ROWS;
+/// What only the recurrences read: the cursor of the first step they do not replay, the accepted
+/// proposals a step replays, and the valid rows of a prompt tile and of the second of a pair.
+const REPLAY: &str = "sp_rp_first";
+const REPLAYED: &str = "a_in";
+const TILE_ROWS: &str = "pf_rows";
+const LATE_ROWS: &str = "#late.pf_rows";
+
+/// How many sections at the end of a program of `w` rows are the drafter's, without the draft
+/// head: its context pass at every width but the first, and its proposal block at a verify width.
+fn draft_parts(l: &Layout, w: u32) -> Result<usize> {
+    let block = if l.long() { 6 } else { 1 };
+    Ok(match w {
+        1 => 0,
+        8 | 16 | 64 | 128 | 256 | 512 if l.seed => 0,
+        8 => block,
+        16 => block + 1,
+        64 | 128 | 256 | 512 => 1,
+        _ => return Err("unsupported program".into()),
+    })
+}
 
 /// 512-row paged prompt tiles from the first prompt row (on by default).
 /// `GAUDIUM_DIRECT_EARLY_TILES=0` keeps the 256-row pairs and the one-page
@@ -378,7 +398,7 @@ impl Runner<'_> {
                     .map(|i: u32| i.wrapping_sub(1))
                     .collect::<Vec<_>>(),
             )?;
-            self.put("sp_rp_first", &[0])?;
+            self.recur(REPLAY, &[0])?;
         }
         Ok(())
     }
@@ -404,13 +424,13 @@ impl Runner<'_> {
         self.lease.before_program()?;
         self.put("ids", &ids[..ROWS])?;
         self.put("cursor", &[pos as u32])?;
-        self.put("pf_rows", &[0, ROWS as u32])?;
+        self.recur(TILE_ROWS, &[0, ROWS as u32])?;
         let mut tail = [0; ROWS];
         let valid = ids.len() - ROWS;
         tail[..valid].copy_from_slice(&ids[ROWS..]);
         self.put("#late.ids", &tail)?;
         self.put("#late.cursor", &[(pos + ROWS) as u32])?;
-        self.put("#late.pf_rows", &[0, valid as u32])?;
+        self.recur(LATE_ROWS, &[0, valid as u32])?;
 
         let count = if spine { stages } else { target };
         let short = short_pair(pos);
@@ -467,10 +487,10 @@ impl Runner<'_> {
         self.lease.before_program()?;
         self.put("ids", &ids[..T])?;
         self.put("cursor", &[pos as u32])?;
-        self.put("pf_rows", &[0, T as u32])?;
+        self.recur(TILE_ROWS, &[0, T as u32])?;
         self.put("#late.ids", &ids[T..])?;
         self.put("#late.cursor", &[(pos + T) as u32])?;
-        self.put("#late.pf_rows", &[0, T as u32])?;
+        self.recur(LATE_ROWS, &[0, T as u32])?;
         let values8 = step::pages::values8_bytes(self.layout) > 0;
         let draft_skip = self.draft_skip;
         let Self {
@@ -586,6 +606,11 @@ impl Runner<'_> {
         let off = self.checked(name, 4 * v.len() as u64)?;
         self.s.upload_range(self.slab, off, &raw(v))
     }
+    /// Writes an input that only the recurrences read. A model without one has no such buffer.
+    // TODO(rusty-bends-overhaul): exactly the layouts with a recurrence have these inputs.
+    fn recur(&mut self, name: &str, v: &[u32]) -> Result<()> {
+        if self.layout.geom.recurrent().next().is_some() { self.put(name, v) } else { Ok(()) }
+    }
     fn read(&mut self, name: &str, bytes: u64) -> Result<Vec<u8>> {
         // Every program behind this result has had its full counter check.
         self.s.audit_sobs()?;
@@ -645,18 +670,9 @@ impl Runner<'_> {
         {
             return Err("a DFusion seed has no drafter program".into());
         }
-        let block_sections = if self.layout.long() { 6 } else { 1 };
-        let draft_parts = match w {
-            1 | 8 | 16 | 64 | 128 | 256 | 512 if seed => 0,
-            1 => 0,
-            8 => block_sections,
-            16 => block_sections + 1,
-            64 | 128 | 256 | 512 => 1,
-            _ => return Err("unsupported program".into()),
-        };
         let count = program
             .len()
-            .checked_sub(draft_parts)
+            .checked_sub(draft_parts(self.layout, w)?)
             .ok_or("missing sections")?;
         let parts = match (which, w) {
             (RunPart::Target, 1 | 8 | 16) => &program[..count],
@@ -746,7 +762,7 @@ impl Runner<'_> {
         }
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
-        self.put("pf_rows", &[0, rows as u32])?;
+        self.recur(TILE_ROWS, &[0, rows as u32])?;
         let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
         self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
@@ -805,7 +821,7 @@ impl Runner<'_> {
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         if w > 1 {
-            self.put("a_in", &[previous])?;
+            self.recur(REPLAYED, &[previous])?;
         }
         if let (Some(start), Some(stats)) = (uploading, &mut self.reports) {
             stats[0].upload += start.elapsed();
@@ -2416,7 +2432,7 @@ impl Runner<'_> {
                     owner.put("tokens", &[anchor])?;
                     owner.put("a_out", &[0])?;
                     owner.put("cursor_out", &[pos as u32])?;
-                    owner.put("sp_rp_first", &[pos as u32])?;
+                    owner.recur(REPLAY, &[pos as u32])?;
                     owner.next(None, odd, anchor, shortlist)
                 } else if plain {
                     Ok(vec![anchor])
@@ -2514,7 +2530,7 @@ impl Runner<'_> {
                 if !replay && next.len() > 1 {
                     // Skip replay exactly once at this cursor, even if the
                     // reply started with one or more target-only steps.
-                    self.put("sp_rp_first", &[pos as u32])?;
+                    self.recur(REPLAY, &[pos as u32])?;
                 }
             } else {
                 next = advance(self)?;
@@ -2626,8 +2642,66 @@ pub(super) fn park_plan(
 
 #[cfg(test)]
 mod prompt_tests {
-    use super::super::graphs;
+    use super::super::{graphs, seed_graphs, tests};
     use super::*;
+
+    /// Every buffer the runtime names is in the layouts it runs, for a target with a recurrence
+    /// and for one without. The drafter's buffers are only in a drafter's layout.
+    #[test]
+    fn the_buffers_a_request_names_are_in_the_layout() -> Result<()> {
+        let source = include_str!("runtime.rs");
+        let source = &source[..source.find("mod prompt_tests").unwrap()];
+        let named: std::collections::BTreeSet<&str> = [".put(\"", ".get(\"", ".checked(\""]
+            .iter()
+            .flat_map(|call| source.split(call).skip(1).filter_map(|s| Some(s.split_once('"')?.0)))
+            .collect();
+        assert!(named.contains("a_out") && named.contains("next_ids") && !named.contains(REPLAY));
+        for (s, d) in [tests::model(false), tests::model(true), tests::model_8b()] {
+            let gs = graphs(&s, &d);
+            let l = Layout::plan(&gs, true)?;
+            for name in [REPLAY, REPLAYED, TILE_ROWS, LATE_ROWS] {
+                assert_eq!(l.fields.contains_key(name), l.geom.recurrent().next().is_some(), "{name}");
+            }
+            // (the sampler's inputs are its own graph's)
+            let missing: Vec<_> = named.iter().filter(|n| **n != "samp_pos0" && !l.fields.contains_key(**n)).collect();
+            assert!(missing.is_empty(), "{missing:?}");
+            let l = Layout::plan_seed(&seed_graphs(&s, u64::from(MAX)), true)?;
+            for name in ["ids", "cursor", "tokens", "h_final", "sp_depth", "sp_parent"] {
+                assert!(l.fields.contains_key(name), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The runtime finds the drafter's sections and the one-row readout by their place.
+    #[test]
+    fn a_program_ends_with_the_drafters_sections() -> Result<()> {
+        for (s, d) in [tests::model(false), tests::model_8b()] {
+            for seed in [false, true] {
+                let gs = if seed { seed_graphs(&s, u64::from(MAX)) } else { graphs(&s, &d) };
+                let l = if seed { Layout::plan_seed(&gs, true)? } else { Layout::plan(&gs, true)? };
+                let slab = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let mut lib = step::Library::unread();
+                for (t, g) in gs.iter().filter(|(t, _)| *t != 512) {
+                    let mut parts = step::lower(g, l.bind(slab, *t, false)?, &mut lib, "".as_ref(), false)?;
+                    if matches!(t, 8 | 16) && !seed {
+                        assert!(parts.pop().unwrap().is_readout());
+                    }
+                    let names: Vec<_> = parts.iter().map(|p| p.name()).collect();
+                    assert_eq!(names[0], "embed");
+                    let own = draft_parts(&l, *t)?;
+                    let expected = &["ctx_concat", "df_ids"][..own];
+                    assert_eq!(&names[names.len() - own..], expected, "{} seed={seed} {t}", s.hidden);
+                    assert!(!names[..names.len() - own].iter().any(|n| matches!(*n, "ctx_concat" | "df_ids")));
+                    if *t == 1 {
+                        assert_eq!(names[1..], ["logits_gemm"]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_programs_that_gather_embeddings_take_image_rows() {
         // A single tile and the first of two gather alone. The second

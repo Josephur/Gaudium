@@ -59,6 +59,12 @@ impl Library {
             casts: BTreeMap::new(),
         }
     }
+    /// Lowers without kernel objects: a program is taken as its contract states it.
+    pub(super) fn unread() -> Self {
+        let mut lib = Self::new();
+        lib.texts.unread = true;
+        lib
+    }
     // Keep the packing profile of the original full and early programs.
     // Alternative context lengths reuse those kernels. Giving every
     // alternative another vote changes window layout for all requests.
