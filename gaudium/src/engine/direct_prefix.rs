@@ -724,9 +724,24 @@ fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Ve
         .collect()
 }
 
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with nothing logged by [`note`]: a plan that is only weighed against another one.
+pub(super) fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    let before = QUIET.replace(true);
+    let out = f();
+    QUIET.set(before);
+    out
+}
+
 /// Logs why a load goes without a part of the prompt reuse it was asked for. One load is planned
 /// several times on its way, so a line repeated within a minute is logged once.
-fn note(line: String) {
+pub(super) fn note(line: String) {
+    if QUIET.get() {
+        return;
+    }
     static LAST: std::sync::Mutex<Vec<(Instant, String)>> = std::sync::Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     last.retain(|(t, _)| t.elapsed().as_secs() < 60);
@@ -754,20 +769,23 @@ pub(crate) fn fit_kept(
         return Ok(ask);
     }
     let Some(usable) = usable() else { return Ok(ask) };
-    if plan(ask)? <= usable {
+    // (a plan whose programs leave the copies no command pages is one that does not fit)
+    let rest = plan(0);
+    let plan = |n: u64| plan(n).unwrap_or(u64::MAX);
+    if plan(ask) <= usable {
         return Ok(ask);
     }
-    let rest = plan(0)?;
+    let rest = rest?;
     if rest > usable {
         return Ok(ask);
     }
-    let each = plan(1)?.saturating_sub(rest);
+    let each = plan(1).saturating_sub(rest);
     let mut n = crate::core::hbm::grant_prefix_slots(ask, each, rest, usable).min(ask - 1);
     // (the estimate assumes equal positions: a plan that pads them is checked whole)
-    while n > 0 && plan(n)? > usable {
+    while n > 0 && plan(n) > usable {
         n -= 1;
     }
-    while n + 1 < ask && plan(n + 1)? <= usable {
+    while n + 1 < ask && plan(n + 1) <= usable {
         n += 1;
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -1360,6 +1378,8 @@ mod tests {
         assert_eq!(fit(8, 105), 0, "down to none");
         assert_eq!(fit(8, 99), 8, "a plan that fits no way is the caller's refusal");
         assert_eq!(fit_kept("test", 8, || None, plan).unwrap(), 8, "an unknown card");
+        let pages = |n: u64| if n > 3 { Err("no command pages".into()) } else { plan(n) };
+        assert_eq!(fit_kept("test", 8, card(1000), pages).unwrap(), 3, "programs that do not fit");
         // the card is asked only when a count could have to give way
         let never = || -> Option<u64> { panic!("the card was asked") };
         assert_eq!(fit_kept("test", 0, never, plan).unwrap(), 0);

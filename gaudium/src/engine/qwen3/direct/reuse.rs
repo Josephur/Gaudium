@@ -243,11 +243,11 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
         return Ok(None);
     }
     if !l.fields.contains_key(BACKUP) {
-        eprintln!("[gaudium] Qwen3.8 Direct prefix park: off (it parks the positions prefix reuse keeps, and this load keeps none)");
+        direct_prefix::note("[gaudium] Qwen3.8 Direct prefix park: off (it parks the positions prefix reuse keeps, and this load keeps none)".into());
         return Ok(None);
     }
     let Some(rows) = rows(l, plan_slab(l)?)? else {
-        eprintln!("[gaudium] Qwen3.8 Direct prefix park: off at 4,096 positions (a kept position holds all of a prompt's K/V there)");
+        direct_prefix::note("[gaudium] Qwen3.8 Direct prefix park: off at 4,096 positions (a kept position holds all of a prompt's K/V there)".into());
         return Ok(None);
     };
     let usable = match cfg.park_told {
@@ -1042,12 +1042,16 @@ mod tests {
         // to 16,384 rows
         let p = plan(&ask(2.7, 2048), base)?.unwrap();
         assert_eq!((p.slots, p.slot_rows()), (2, 16_384));
-        // refused with the numbers: a size that holds no slot, and a slot that does not fit
-        let e = plan(&ask(5.0, 100_000), base).unwrap_err().to_string();
+        // nothing is parked, and the numbers say why: a size that holds no slot, and a slot that
+        // does not fit
+        assert_eq!(plan(&ask(5.0, 100_000), base)?, None);
+        assert_eq!(plan(&ask(40.0, 262_144), gib(80.0))?, None);
+        let why = |a: &crate::prefix_park::Config, base: u64| direct_prefix::park_plan(a, &rows, INTERVAL as u64, sb, slots(true), base, usable).unwrap_err().to_string();
+        let e = why(&ask(5.0, 100_000), base);
         assert!(e.contains("holds no slot of 7.35 GiB") && e.contains("114688 rows in whole chunks of 16384"), "{e}");
         let p = plan(&ask(40.0, 262_144), base)?.unwrap();
         assert_eq!((p.slots, p.slot_rows()), (1, 262_144), "one whole context: 16.35 GiB");
-        let e = plan(&ask(40.0, 262_144), gib(80.0)).unwrap_err().to_string();
+        let e = why(&ask(40.0, 262_144), gib(80.0));
         assert!(e.contains("no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB usable)"), "{e}");
         // a worker plans what it was told
         let p = plan(&ask(15.0, 100_000), base)?.unwrap();

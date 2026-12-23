@@ -446,9 +446,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         value is for every model without its own. The value is a
                         ceiling: parking is planned after the context and everything
                         else and takes what is left (the start log says how many slots
-                        a load got); the graph engine parks nothing when nothing is
-                        left, a Direct engine refuses the load with the numbers when not
-                        even one slot fits. More than 0, at most 64. Needs prefix reuse
+                        a load got). When not even one slot fits, nothing is parked and
+                        the log says why with the numbers: a context is never refused
+                        for parking. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
                         and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
@@ -578,10 +578,9 @@ Serve options:
                         a time, 913 MiB each with DFlash2 at 4,096 positions (the
                         recurrent state with its replay copies and the drafter's
                         context; the attention rows stay in place). On Qwen4 and
-                        Qwen3.8 Direct the context comes first: without this flag the
-                        default count shrinks to what fits beside the context, down
-                        to 0 (logged); an explicit N that does not fit is refused
-                        with the numbers and the count that fits
+                        Qwen3.8 Direct the context comes first: the count, given or
+                        default, shrinks to what fits beside the context, down to 0
+                        (logged with the numbers)
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
