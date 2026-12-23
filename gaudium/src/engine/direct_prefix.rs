@@ -340,9 +340,13 @@ pub(super) fn park_plan(
 /// The parking plan of a Direct load: the one a worker was `told` (`(parking slots, rows per
 /// slot)`, as its parent planned and admitted it), or what `ask` (`--prefix-park-gb`) gets
 /// beside `base` bytes of the rest of the plan in `usable` HBM (`None`: what is asked). `None`:
-/// nothing is parked.
+/// nothing is parked. Parking gives way to the context: when not even one slot fits, the load of
+/// `what` parks nothing and the log has the numbers.
+// TODO(rusty-bends-overhaul): an ask never refuses a load; only a plan a worker was told and
+// cannot build does.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn park_from(
+    what: &str,
     told: Option<(u64, u64)>,
     ask: Option<&crate::prefix_park::Config>,
     rows: &Rows,
@@ -362,7 +366,13 @@ pub(super) fn park_from(
             }
             Some(ParkPlan { slots: n, ..p })
         }
-        (None, Some(ask)) => Some(park_plan(ask, rows, tile, state_bytes, kept, base, usable)?),
+        (None, Some(ask)) => match park_plan(ask, rows, tile, state_bytes, kept, base, usable) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                note(format!("[gaudium] {what} prefix park: off: {e}"));
+                None
+            }
+        },
     })
 }
 
@@ -714,23 +724,33 @@ fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Ve
         .collect()
 }
 
-/// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
-/// (`asked`) is kept as asked: a plan it does not fit is refused by its caller with the numbers.
-/// The default count gives way to the context: it shrinks to as many as fit beside the rest of
-/// the plan in the `usable` bytes a session may plan (`direct_hbm::limit`, asked for only then), down to none, and logs how many
-/// it kept and why. A plan that does not fit even without them is left to its caller's refusal,
-/// which then names what the positions take. `plan(n)`: the plan's bytes with `n` positions.
-// TODO(rusty-bends-overhaul): the result is the ask when it was explicit, the plan fits, the
-// card is unknown or even no position fits; otherwise it is the most positions, at most the
-// ask, whose plan fits the usable bytes.
+/// Logs why a load goes without a part of the prompt reuse it was asked for. One load is planned
+/// several times on its way, so a line repeated within a minute is logged once.
+fn note(line: String) {
+    static LAST: std::sync::Mutex<Vec<(Instant, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.retain(|(t, _)| t.elapsed().as_secs() < 60);
+    if !last.iter().any(|(_, l)| *l == line) {
+        eprintln!("{line}");
+        last.push((Instant::now(), line));
+    }
+}
+
+/// The kept positions a Direct load plans beside its context (`--prefix-cache`, or the default).
+/// They give way to the context: a count that does not fit beside the rest of the plan in the
+/// `usable` bytes a session may plan (`direct_hbm::limit`, asked for only then) shrinks to as many
+/// as do, down to none, and the log says how many and why. A plan that does not fit even without
+/// them is left to its caller's refusal. `plan(n)`: the plan's bytes with `n` positions.
+// TODO(rusty-bends-overhaul): the result is the ask when its plan fits, the card is unknown or
+// even no position fits; otherwise it is the most positions, at most the ask, whose plan fits the
+// usable bytes. A context that fits without kept positions is never refused for them.
 pub(crate) fn fit_kept(
     what: &str,
     ask: u64,
-    asked: bool,
     usable: impl FnOnce() -> Option<u64>,
     plan: impl Fn(u64) -> std::result::Result<u64, String>,
 ) -> std::result::Result<u64, String> {
-    if ask == 0 || asked {
+    if ask == 0 {
         return Ok(ask);
     }
     let Some(usable) = usable() else { return Ok(ask) };
@@ -751,13 +771,13 @@ pub(crate) fn fit_kept(
         n += 1;
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    eprintln!(
-        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB a load may plan){}; --prefix-cache N asks for an exact count",
+    note(format!(
+        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB a load may plan){}",
         gib(each),
         gib(rest),
         gib(usable),
         if n == 0 { ", so every request reads its whole prompt" } else { "" },
-    );
+    ));
     Ok(n)
 }
 
@@ -1329,23 +1349,21 @@ mod tests {
     }
 
     #[test]
-    fn the_default_kept_positions_give_way_to_the_context() {
+    fn kept_positions_give_way_to_the_context() {
         // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count
         let plan = |n: u64| Ok(100 + 10 * n + (n % 2) * 4);
         let card = |b: u64| move || Some(b);
-        let fit = |ask, asked, usable| fit_kept("test", ask, asked, card(usable), plan).unwrap();
-        assert_eq!(fit(8, false, 1000), 8, "a plan that fits keeps the ask");
-        assert_eq!(fit(8, false, 160), 6, "the default shrinks to what fits");
-        assert_eq!(fit(8, false, 153), 4, "a padded count is checked whole");
-        assert_eq!(fit(8, false, 105), 0, "down to none");
-        assert_eq!(fit(8, false, 99), 8, "a plan that fits no way is the caller's refusal");
-        assert_eq!(fit(8, true, 160), 8, "an explicit count is kept as asked");
-        assert_eq!(fit_kept("test", 8, false, || None, plan).unwrap(), 8, "an unknown card");
-        // the card is asked only when the default count could have to give way
+        let fit = |ask, usable| fit_kept("test", ask, card(usable), plan).unwrap();
+        assert_eq!(fit(8, 1000), 8, "a plan that fits keeps the ask");
+        assert_eq!(fit(8, 160), 6, "it shrinks to what fits");
+        assert_eq!(fit(8, 153), 4, "a padded count is checked whole");
+        assert_eq!(fit(8, 105), 0, "down to none");
+        assert_eq!(fit(8, 99), 8, "a plan that fits no way is the caller's refusal");
+        assert_eq!(fit_kept("test", 8, || None, plan).unwrap(), 8, "an unknown card");
+        // the card is asked only when a count could have to give way
         let never = || -> Option<u64> { panic!("the card was asked") };
-        assert_eq!(fit_kept("test", 8, true, never, plan).unwrap(), 8);
-        assert_eq!(fit_kept("test", 0, false, never, plan).unwrap(), 0);
-        assert!(fit_kept("test", 8, false, card(160), |_| Err("no plan".into())).is_err());
+        assert_eq!(fit_kept("test", 0, never, plan).unwrap(), 0);
+        assert!(fit_kept("test", 8, card(160), |_| Err("no plan".into())).is_err());
     }
     use g2cf_exec::arena::Arena;
 

@@ -542,7 +542,7 @@ impl super::Options {
     }
 
     /// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
-    /// `--prefix-cache` count as asked, or the default count shrunk to what fits beside the
+    /// `--prefix-cache` count, or the default, shrunk to what fits beside the
     /// context in the card's HBM. The worker is told this count and plans it as told.
     /// `profile`: whether the load was given a staged NIC profile.
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
@@ -552,7 +552,7 @@ impl super::Options {
         let taps = taps.as_ref();
         let usable = || crate::engine::direct_hbm::limit().ok();
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
-        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), cfg.prefix_cache_asked, usable, |n| {
+        let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
             match &cfg.spec {
                 Some(_) => plan_total(&dflash_plan(self, &with(n), spec, taps)?.1),
                 None => plan_total(&self.serving_plan(spec, n, None, taps)?),
@@ -607,9 +607,9 @@ impl super::Options {
 
     /// Prefix parking of a T=1 load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`): what
     /// its parent told a worker, or what is asked beside the rest of the plan in the card's HBM
-    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Refuses
-    /// the load, with the numbers, when not even one slot fits; parks nothing, with a log line,
-    /// when the load keeps no prompt position.
+    /// (what is asked when no card is visible). `profile`: the load has a NIC profile. Parks
+    /// nothing, with a log line, when not even one slot fits or the load keeps no prompt
+    /// position.
     pub(crate) fn park_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPlan>> {
         let block = cfg.spec.is_some();
         self.park_with(spec, prefix_slots(cfg), cfg.park.as_ref(), cfg.park_told, block, cfg.probes_file.as_deref(), profile)

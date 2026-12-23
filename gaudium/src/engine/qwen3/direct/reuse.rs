@@ -235,9 +235,8 @@ pub(super) fn usable() -> Option<u64> {
 }
 
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or
-/// what was asked beside `base` bytes of the rest of the plan in the card's HBM. It refuses the
-/// load, with the numbers, when not even one slot fits, and parks nothing, with a log line,
-/// where it does not apply.
+/// what was asked beside `base` bytes of the rest of the plan in the card's HBM. It parks
+/// nothing, with a log line, when not even one slot fits and where it does not apply.
 pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64) -> Result<Option<ParkPlan>> {
     let ask = cfg.park.as_ref();
     if cfg.park_told.is_none() && ask.is_none() {
@@ -255,7 +254,7 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
         Some(_) => None,
         None => usable(),
     };
-    park_from(cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
+    park_from("Qwen3.8 Direct", cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())
 }
 
@@ -1031,7 +1030,7 @@ mod tests {
         // the live BF16 plan with the vision tower: 77.2 GiB with the earlier copies' 856 MiB,
         // 77.76 GiB with three kept positions and the end
         let (base, usable) = (gib(77.2) - (856 << 20) + size(&l)?, Some(gib(95.06)));
-        let plan = |a: &crate::prefix_park::Config, base: u64| park_from(None, Some(a), &rows, INTERVAL as u64, sb, slots(true), base, usable);
+        let plan = |a: &crate::prefix_park::Config, base: u64| park_from("test", None, Some(a), &rows, INTERVAL as u64, sb, slots(true), base, usable);
         // one 100,000-token conversation: 7 chunks of 16,384 rows of 32 caches, 64 KiB a row,
         // and the kept state: 7.35 GiB; two fit beside the plan
         let p = plan(&ask(15.0, 100_000), base)?.unwrap();
@@ -1052,9 +1051,9 @@ mod tests {
         assert!(e.contains("no slot of 16.35 GiB fits beside the rest of the plan (80.00 of 95.06 GiB usable)"), "{e}");
         // a worker plans what it was told
         let p = plan(&ask(15.0, 100_000), base)?.unwrap();
-        assert_eq!(park_from(Some((2, 114_688)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None)?, Some(p));
-        assert_eq!(park_from(Some((0, 0)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None)?, None);
-        assert!(park_from(Some((2, 100_000)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None).is_err());
+        assert_eq!(park_from("test", Some((2, 114_688)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None)?, Some(p));
+        assert_eq!(park_from("test", Some((0, 0)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None)?, None);
+        assert!(park_from("test", Some((2, 100_000)), None, &rows, INTERVAL as u64, sb, slots(true), 0, None).is_err());
         // its copies: four commands a chunk each way, and the state's six
         let [_, pages] = pages(&l, Some(&p))?;
         assert_eq!(pages, 2 * 2 * (7 * 4 + 6));
