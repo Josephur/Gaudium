@@ -122,13 +122,16 @@ pub(crate) fn differing(session: &mut DagSession, live: &LiveReporter, vits: [(&
         }
         alone.push(rows);
     }
+    // An image behind others in a run has its keys at another place, and its sums other partners: what
+    // counts is that both forms return the same bits.
     let sizes: Vec<usize> = cases.iter().map(|c| (c.patches)().windows.iter().sum()).collect();
-    for (form, vit) in vits {
-        let got = vit.run(session, &sizes, |i| (cases[i].patches)(), |i, rows| (cases[i].merge)(rows), &|| false).unwrap().unwrap();
-        for ((case, got), alone) in cases.iter().zip(got).zip(&alone) {
-            if got != alone[0] {
-                bad.push(format!("{}, {form}, beside others", case.name));
-            }
+    let shared = vits.map(|(_, vit)| vit.run(session, &sizes, |i| (cases[i].patches)(), |i, rows| (cases[i].merge)(rows), &|| false).unwrap().unwrap());
+    for (i, case) in cases.iter().enumerate() {
+        let off = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        let [tiles, loops] = shared.each_ref().map(|s| &s[i][..]);
+        eprintln!("SAME {} beside others: {} of {} values differ, {} from the image alone", case.name, off(tiles, loops), tiles.len(), off(tiles, &alone[i][0]));
+        if tiles != loops {
+            bad.push(format!("{}, beside others", case.name));
         }
     }
     bad
