@@ -535,7 +535,15 @@ impl GenEngine for Proxy {
             }
         })();
         match run {
-            Ok(Ok(r)) => control.and_then(|c| c.error).map_or(Ok(r), Err),
+            Ok(Ok(mut r)) => {
+                if let Some(c) = control {
+                    if let Some(e) = c.error {
+                        return Err(e);
+                    }
+                    r.forks = c.forks;
+                }
+                Ok(r)
+            }
             Ok(Err(e)) => {
                 self.broken = true;
                 unread(p);
