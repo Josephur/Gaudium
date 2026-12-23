@@ -5960,6 +5960,9 @@ fn tokenize_prompt_with_media(
         return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
     }
     let (clips, text) = if audio_refs.is_empty() {
+        if m.audio.is_some() {
+            audio_in::no_placeholder(&prompt.text)?;
+        }
         (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
     } else {
         let Some(serve) = &m.audio else {

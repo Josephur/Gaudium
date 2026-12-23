@@ -70,6 +70,16 @@ pub fn expand_text(text: &str, clips: &[ClipFeatures]) -> Result<String, String>
     Ok(crate::audio::with_placeholders(text, &tokens))
 }
 
+/// Refuses a request without clips whose text holds the placeholder: the tokenizer reads it as the
+/// place of a clip, and a model that takes audio cannot run that row without one.
+// TODO(rusty-bends-overhaul): a prompt that passes has as many audio placeholder runs as clips.
+pub fn no_placeholder(text: &str) -> Result<(), String> {
+    if text.contains(AUDIO_TOKEN) {
+        return Err(format!("the text of the request holds {AUDIO_TOKEN}, which marks the place of an audio clip, but the request has no clip"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -123,5 +123,35 @@ and 1.3e-5 (11 s). Text and image streams (three text prompts and the photo, gre
 with the 12B's audio loaded equal the base binary's. The server's prompt ids for the reference
 conversations equal the model's own processor's on both the 12B and the E4B.
 
+### The 12B on Direct-SCAL (2026-12-23)
+
+Context 32,768, the K/V in BF16, the model's own drafter, one BF16 load of the server and one FP8 load
+of the CLI. The clip is the one above, and "22 s" is that clip twice.
+
+| what | result |
+|---|---|
+| soft tokens on the card against the reference, 22 s (550 rows of 3,840) | 99.991 % of the values equal, the others at most 2 BF16 steps apart |
+| encoding a clip | 88 soft tokens 2.5 to 5.8 ms, 275 in 3.6 to 4.9 ms, 550 in 5.1 to 8.7 ms; one the last request held, 0.1 ms |
+| words of 11 s, and of 22 s | all of them, in order; the 22 s clip twice |
+| a picture and a clip, in either order | the text of the picture and the words of the clip |
+| drafted = K = 0 | on every prompt with a clip that ran both ways: 5 greedy and 1 sampled (BF16), 1 greedy (FP8) |
+| kept prompt that ends inside a clip (row 2,048) | the reply of a full read, and so has the follow-up question |
+| decode, 22 s clip, FP8 | K = 0 121.4 tok/s, drafted 396.6 tok/s (120 tokens) |
+| card memory planned (images, clips, drafter) | BF16 27.35 GiB, FP8 15.33 GiB |
+
+- Against the replies of the table above: the 11 s reply has the same words. The 3.5 s reply is the
+  same for 28 tokens and then takes " a" where the stored one has " designed": the reference model
+  gives both the same score there, and its own first choice is " a".
+- Two clips (3.5 s and 7.5 s, "write the words of each on its own line"): the reply leaves out the
+  first clip's "And so, my fellow Americans" and gives the rest. That is the model's own reply: a
+  separate forward pass on the CPU over the same prompt and the reference's soft tokens has each of
+  its 19 tokens as first choice, and starts with another word when the second clip's rows are put in
+  the first one's place.
+- A clip over the limit, an MP3, a file that is no WAV and a mu-law WAV each get a 400 that says why,
+  and the conversation goes on.
+- Not measured: two clips of one length in place of each other in a kept prompt (the two replies
+  were about the text around the clip, so they prove nothing; a host test covers the comparison),
+  and contexts above 32,768 with a clip.
+
 ## Not yet
 - `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.
