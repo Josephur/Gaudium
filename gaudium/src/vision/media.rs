@@ -1098,11 +1098,7 @@ impl RequestMedia {
             } else {
                 ""
             },
-            video_block: if serve.spec.processor == crate::vision::ImageProcessor::Glimmer {
-                "<|video|>".to_string()
-            } else {
-                String::new()
-            },
+            video_block: serve.spec.placeholders()[1].to_string(),
             glimmer_video: serve.spec.processor == crate::vision::ImageProcessor::Glimmer,
             host_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };

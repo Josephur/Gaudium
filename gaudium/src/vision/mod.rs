@@ -224,6 +224,12 @@ pub fn model_with_tower(path: &Path) -> Option<crate::model_spec::ModelSpec> {
 }
 
 impl VisionSpec {
+    /// The texts a rendered prompt holds in the place of an image and of a video.
+    pub fn placeholders(&self) -> [&str; 2] {
+        let image = if self.image_block.is_empty() { media::IMAGE_BLOCK } else { &self.image_block };
+        [image, if self.processor == ImageProcessor::Glimmer { "<|video|>" } else { media::VIDEO_BLOCK }]
+    }
+
     /// Reads `config.json` (required), `preprocessor_config.json` (optional) and
     /// `video_preprocessor_config.json` (optional: without it, or without a video pad token,
     /// the checkpoint takes no video) of a model dir.

@@ -749,19 +749,43 @@ impl Tokenizer {
     /// Encodes `text` into token IDs. When `parse_special` is true, added tokens (such as
     /// `<|im_start|>`, `<|im_end|>`) are matched greedily (leftmost-longest) before BPE.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<i32> {
+        if !parse_special {
+            let mut out = Vec::with_capacity(text.len() / 3 + 4);
+            self.encode_plain(text, &mut out);
+            return out;
+        }
+        self.encode_around(text, &[])
+    }
+
+    /// [`Self::encode`] with special tokens, except in the byte ranges `plain` (in order,
+    /// disjoint): no added token is read there or across their edge, and their characters join the
+    /// ordinary text around them.
+    // TODO(rusty-bends-overhaul): no emitted added token covers a byte of a plain range, and with
+    // no range every id is that of `encode`.
+    pub fn encode_around(&self, text: &str, plain: &[std::ops::Range<usize>]) -> Vec<i32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
-        if !parse_special || self.added.is_empty() {
+        if self.added.is_empty() {
             self.encode_plain(text, &mut out);
             return out;
         }
         let bytes = text.as_bytes();
         let mut seg = 0usize;
         let mut i = 0usize;
+        let mut plain = plain.iter().peekable();
         while i < bytes.len() {
+            let mut end = bytes.len();
+            if let Some(r) = plain.peek() {
+                if i >= r.start {
+                    i = i.max(r.end);
+                    plain.next();
+                    continue;
+                }
+                end = r.start;
+            }
             if self.added_first_byte[bytes[i] as usize] {
                 let mut hit: Option<&AddedToken> = None;
                 for tok in &self.added {
-                    if text[i..].starts_with(&tok.content) {
+                    if bytes[i..end].starts_with(tok.content.as_bytes()) {
                         hit = Some(tok);
                         break;
                     }
@@ -782,6 +806,14 @@ impl Tokenizer {
             self.encode_plain(&text[seg..], &mut out);
         }
         out
+    }
+
+    /// The added tokens that stand for an attachment or mark its ends: one word of the token's
+    /// name is a kind of medium. A model may name others in its configuration.
+    pub fn media_tokens(&self) -> impl Iterator<Item = &str> {
+        const KINDS: [&str; 6] = ["image", "video", "vid", "audio", "vision", "patch"];
+        let names = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| KINDS.contains(&w));
+        self.added.iter().map(|t| t.content.as_str()).filter(move |t| names(t))
     }
 
     /// Encodes one chat-protocol segment. `allow_special`: the segment is protocol scaffolding,
@@ -1235,6 +1267,21 @@ pub(crate) fn test_tokenizer_json(added: &[(&str, bool)]) -> String {
 mod tests {
     use super::*;
     use crate::json::JsonValue;
+
+    #[test]
+    fn a_plain_range_holds_no_added_token_and_the_rest_encodes_as_before() {
+        let tok = test_tokenizer(&[("<|a|>", true), ("<|b|>", true), ("<|a|><|b|>", true)]);
+        let text = "x<|a|><|b|>y<|b|>";
+        assert_eq!(tok.encode_around(text, &[]), tok.encode(text, true));
+        let ids = |parts: &[(&str, bool)]| parts.iter().flat_map(|&(t, special)| tok.encode(t, special)).collect::<Vec<_>>();
+        // a longer token does not reach into the range, and the next one is read again
+        assert_eq!(tok.encode_around(text, &[6..11]), ids(&[("x", false), ("<|a|>", true), ("<|b|>y", false), ("<|b|>", true)]));
+        assert_eq!(tok.encode_around(text, &[1..6, 6..11]), ids(&[("x<|a|><|b|>y", false), ("<|b|>", true)]));
+        assert_eq!(tok.encode_around(text, &[0..text.len()]), tok.encode(text, false));
+        assert_eq!(tok.media_tokens().count(), 0);
+        let tok = test_tokenizer(&[("<|vid_start|>", true), ("<image|>", true), ("<|video_pad|>", true), ("<|im_start|>", true), ("<divide>", true)]);
+        assert_eq!(tok.media_tokens().collect::<Vec<_>>(), ["<|vid_start|>", "<|video_pad|>", "<image|>"]);
+    }
 
     fn synthetic_byte_level_tokenizer() -> Tokenizer {
         Tokenizer::from_json_str(&synthetic_json()).unwrap()

@@ -248,6 +248,7 @@ mod tests {
             ignored: Vec::new(),
             media: Vec::new(),
             segments: None,
+            typed: None,
         }
     }
 

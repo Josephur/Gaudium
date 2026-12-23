@@ -92,6 +92,7 @@ mod mcp_client;
 mod multipart;
 mod outparse;
 mod turn_prefill;
+mod typed_markers;
 mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
@@ -5896,9 +5897,15 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
     if m.qwen4_protocol {
         return chat::render_qwen4_chat(&m.format, body);
     }
-    if let Some(t) = &m.chat {
-        return chat::render_chat(t, body);
-    }
+    // a marker someone typed is text: only the template's own are an attachment's place
+    typed_markers::Markers::of(m).render(body, |body| match &m.chat {
+        Some(t) => chat::render_chat(t, body),
+        None => render_builtin(m, body),
+    })
+}
+
+/// The prompt of a model without a chat template of its own.
+fn render_builtin(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, String> {
     if chat::has_media_parts(body) {
         return Err(
             "this model has no chat template, and the built-in text template takes no images or videos".into(),
@@ -5931,6 +5938,7 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
         ignored,
         media: Vec::new(),
         segments: None,
+        typed: None,
     })
 }
 
@@ -5960,10 +5968,7 @@ fn tokenize_prompt_with_media(
         return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
     }
     let (clips, text) = if audio_refs.is_empty() {
-        if m.audio.is_some() {
-            audio_in::no_placeholder(&prompt.text)?;
-        }
-        (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
+        (Vec::new(), std::borrow::Cow::Borrowed(prompt.to_expand()))
     } else {
         let Some(serve) = &m.audio else {
             return Err(if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
@@ -5974,11 +5979,11 @@ fn tokenize_prompt_with_media(
         };
         let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
         let clips = audio_in::prepare_clips(&audio_refs, serve, &limits)?;
-        let text = audio_in::expand_text(&prompt.text, &clips)?;
+        let text = audio_in::expand_text(prompt.to_expand(), &clips)?;
         (clips, std::borrow::Cow::Owned(text))
     };
     if visual.is_empty() {
-        return Ok((m.tokenizer.encode(&text, true), None, clips));
+        return Ok((prompt.encode(&m.tokenizer, &text), None, clips));
     }
     let Some(serve) = &m.vision else {
         return Err(if m.spec.has_vision {
@@ -5989,7 +5994,7 @@ fn tokenize_prompt_with_media(
     };
     let media = RequestMedia::prepare_pass(&visual, serve, with_pixels, media_rt)?;
     let text = media.expand_text(&text)?;
-    let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
+    let ids = media.expand_ids(&prompt.encode(&m.tokenizer, &text), &serve.spec)?;
     Ok((ids, Some(media), clips))
 }
 
@@ -6764,7 +6769,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         return;
     }
     let (text, ids) = match &creq.prompt {
-        completion::CompletionPrompt::Text(t) => (t.clone(), Ok(m.tokenizer.encode(t, true))),
+        completion::CompletionPrompt::Text(t) => (t.clone(), Ok(typed_markers::Markers::of(m).encode(&m.tokenizer, t))),
         completion::CompletionPrompt::Ids(ids) => (
             String::new(),
             completion::prompt_ids(ids, m.spec.vocab, m.tokenizer.vocab_size() as u64),
@@ -6788,6 +6793,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         ignored: Vec::new(),
         media: Vec::new(),
         segments: None,
+        typed: None,
     };
     run_prompt(
         state,
