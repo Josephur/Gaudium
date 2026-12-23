@@ -8,6 +8,9 @@
 // that is a whole FP8 step: the K = 0 stream and the drafter's streams parted.
 //  in0 x bf16 {C, P}   in1 w bf16 {C} (the checkpoint's order)   out0 y bf16 {C, P}.   index space {P}.
 //  scalar: eps (f32 bits)
+//  -DPADDED (ga_rmsnorm_pad): x and y are rows of C padded channels and w holds the N real ones (N <= C, a multiple of 128).
+//  The mean and the stores take the first N channels exactly as above; channels N..C of y are written zero, so a reader of the
+//  whole padded row (a matrix product over a padded K) sees one dense writer.
 //  The weight is converted like the row (v_convert_bf16_to_f32_all_b puts the even channels of a block of 128 in v1 and the odd ones
 //  in v2), so its lanes meet the row's by construction.
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
@@ -26,30 +29,39 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int C = get_dim_size(x, 0);
-    const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
+#ifdef PADDED
+    const int N = get_dim_size(w, 0);
+#else
+    const int N = C;
+#endif
+    const float eps = *(float*)&eps_bits, invc = 1.0f / (float)N;
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         int5 c = {0, p, 0, 0, 0};
         // the sum of squares: two accumulators (the even and the odd channels of each block), block after block from channel 0
         // (four blocks' loads in flight per iteration: the kernel is bound by the load latency. The order of the additions is the
         // plain loop's, block after block, so the unrolled and the tail iterations give one result.)
         float64 a1 = 0.f, a2 = 0.f; int k = 0;
-        for (; k + 512 <= C; k += 512) {
+        for (; k + 512 <= N; k += 512) {
             c[0] = k; const bfloat128 x0 = v_bf16_ld_tnsr_b(c, x); c[0] = k + 128; const bfloat128 x1 = v_bf16_ld_tnsr_b(c, x);
             c[0] = k + 256; const bfloat128 x2 = v_bf16_ld_tnsr_b(c, x); c[0] = k + 384; const bfloat128 x3 = v_bf16_ld_tnsr_b(c, x);
             const float128 f0 = v_convert_bf16_to_f32_all_b(x0), f1 = v_convert_bf16_to_f32_all_b(x1), f2 = v_convert_bf16_to_f32_all_b(x2), f3 = v_convert_bf16_to_f32_all_b(x3);
             a1 = a1 + f0.v1 * f0.v1; a2 = a2 + f0.v2 * f0.v2; a1 = a1 + f1.v1 * f1.v1; a2 = a2 + f1.v2 * f1.v2;
             a1 = a1 + f2.v1 * f2.v1; a2 = a2 + f2.v2 * f2.v2; a1 = a1 + f3.v1 * f3.v1; a2 = a2 + f3.v2 * f3.v2; }
-        for (; k < C; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); a1 = a1 + a.v1 * a.v1; a2 = a2 + a.v2 * a.v2; }
+        for (; k < N; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); a1 = a1 + a.v1 * a.v1; a2 = a2 + a.v2 * a.v2; }
         const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps);
         int5 wc = {0, 0, 0, 0, 0};
-        for (k = 0; k + 256 <= C; k += 256) {
+        for (k = 0; k + 256 <= N; k += 256) {
             c[0] = k; wc[0] = k; const bfloat128 x0 = v_bf16_ld_tnsr_b(c, x), w0 = v_bf16_ld_tnsr_b(wc, w);
             c[0] = k + 128; wc[0] = k + 128; const bfloat128 x1 = v_bf16_ld_tnsr_b(c, x), w1 = v_bf16_ld_tnsr_b(wc, w);
             const float128 f0 = v_convert_bf16_to_f32_all_b(x0), g0 = v_convert_bf16_to_f32_all_b(w0), f1 = v_convert_bf16_to_f32_all_b(x1), g1 = v_convert_bf16_to_f32_all_b(w1);
             float128 o0, o1; o0.v1 = f0.v1 * s * g0.v1; o0.v2 = f0.v2 * s * g0.v2; o1.v1 = f1.v1 * s * g1.v1; o1.v2 = f1.v2 * s * g1.v2;
             c[0] = k; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o0)); c[0] = k + 128; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o1)); }
-        for (; k < C; k += 128) { c[0] = k; wc[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)), g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
+        for (; k < N; k += 128) { c[0] = k; wc[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)), g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
             float128 oo; oo.v1 = a.v1 * s * g.v1; oo.v2 = a.v2 * s * g.v2;
             v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo)); }
+#ifdef PADDED
+        const bfloat128 zero = 0;
+        for (; k < C; k += 128) { c[0] = k; v_bf16_st_tnsr(c, y, zero); }
+#endif
     }
 }
