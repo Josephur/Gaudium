@@ -9424,14 +9424,22 @@ impl OneTurnTemplate {
 /// The prompt text a chat-completions request body renders to with the chat template of the
 /// model at `model_dir`, a checkpoint directory or a GGUF file (`gaudium --apply-template`).
 pub fn apply_chat_template(model_dir: &Path, body_json: &str) -> Result<String, String> {
+    render_body(model_dir, &json::parse_json(body_json).map_err(|e| e.to_string())?)
+}
+
+/// [`apply_chat_template`] of a conversation.
+pub(crate) fn render_messages(model_dir: &Path, messages: Vec<JsonValue>) -> Result<String, String> {
+    render_body(model_dir, &JsonValue::Object([("messages".to_string(), JsonValue::Array(messages))].into()))
+}
+
+fn render_body(model_dir: &Path, body: &JsonValue) -> Result<String, String> {
     let Some((template, note)) = chat::ChatTemplate::load(model_dir)? else {
         return Err(format!("{} has no chat template", model_dir.display()));
     };
     if let Some(note) = note {
         eprintln!("[template] {note}");
     }
-    let body = json::parse_json(body_json).map_err(|e| e.to_string())?;
-    chat::render_chat(&template, &body).map(|p| p.text)
+    chat::render_chat(&template, body).map(|p| p.text)
 }
 
 /// Parses `--model` spec: either `/path/to/ModelDir` (alias = basename) or `alias=/path/to/ModelDir`.

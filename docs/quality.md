@@ -44,6 +44,13 @@ activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-a
 config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
 context the needles need.
 
+A calibration reads each `--prompt-file` as a request arrives: as a user message in the model's chat
+template, or after the begin token where the model has no template. The begin token and the turn
+markers carry a model's largest activations, and a table measured without them can clip there. The
+table's `# texts:` line says how its texts were framed (`chat template`, `begin token`, `raw`,
+`token ids`). A table without the line still loads, with one notice in the log. Do not calibrate on
+the suite's own texts.
+
 ## Long context
 
 `--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's
