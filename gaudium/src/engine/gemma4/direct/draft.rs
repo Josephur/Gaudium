@@ -18,16 +18,14 @@ use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag, ResidentBuffer};
 
-/// The drafter a load runs, checked against the target.
+/// The drafter a load runs, checked against the target. One with ordered embeddings is read out over
+/// its whole table, like the others: its clusters only narrow the search for the same token.
 // TODO(rusty-bends-overhaul): an admitted drafter reads caches of the target's own head shapes, and
 // has one global layer at most, whose partials no other layer of its pass writes.
 pub(super) fn admit(cfg: &G4SpecCfg, d: &G4Dims) -> std::result::Result<Draft, String> {
     let G4Drafter::Assist(a) = &cfg.drafter else {
         return Err("Gemma 4 Direct drafts with the size's -assistant checkpoint; block drafters come in a later step".into());
     };
-    if a.ordered.is_some() {
-        return Err("Gemma 4 Direct does not run a drafter with ordered embeddings yet (the E sizes)".into());
-    }
     if a.glob.iter().filter(|&&g| g).count() > 1 {
         return Err("Gemma 4 Direct runs a drafter with one global layer at most".into());
     }
@@ -157,7 +155,7 @@ impl Resident {
         }
         self.put_words(first, &[token])?;
         self.put_words(sel, &[state])?;
-        self.put_words(self.layout.tile[0].flow.cursor, &[pos])?;
+        self.put_words(self.layout.step[0].flow.cursor, &[pos])?;
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
         if let Some(taps) = &taps {
@@ -187,22 +185,22 @@ pub(super) mod tests {
     use super::*;
     use crate::engine::gemma4::tests::b12;
 
-    /// The own drafter of a size without per-layer inputs: four layers with the target's heads.
+    /// The own drafter of a size: four layers that read the target's keys.
     pub(in super::super) fn assist(target: &G4Dims) -> G4Assist {
         let ((skv, sdh), (gkv, gdh)) = (target.heads(false), target.heads(true));
+        let (own, inter, nh) = if target.ple > 0 { (256, 2048, 4) } else { (1024, 8192, target.nh) };
         let text = format!(
             r#"{{
             "model_type": "gemma4_assistant", "backbone_hidden_size": {hid}, "use_ordered_embeddings": false,
             "text_config": {{
-                "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": {nh}, "vocab_size": 262144,
+                "hidden_size": {own}, "intermediate_size": {inter}, "num_attention_heads": {nh}, "vocab_size": 262144,
                 "num_hidden_layers": 4, "num_kv_shared_layers": 4, "hidden_size_per_layer_input": 0,
                 "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
                 "num_key_value_heads": {skv}, "head_dim": {sdh}, "num_global_key_value_heads": {gkv}, "global_head_dim": {gdh},
                 "sliding_window": 1024, "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": null
             }}
         }}"#,
-            hid = target.hid,
-            nh = target.nh
+            hid = target.hid
         );
         G4Assist::from_config_json(std::path::Path::new("/assist"), &text).unwrap()
     }
@@ -253,10 +251,6 @@ pub(super) mod tests {
     fn drafters_this_backend_does_not_run_are_refused() {
         let d = dims(&b12()).unwrap();
         assert!(load(&[u64::from(MAX_ROWS)]).is_err());
-        let mut ordered = assist12();
-        ordered.ordered = Some((2048, 32, 128));
-        let cfg = G4SpecCfg::new(G4Drafter::Assist(ordered), &[4]).unwrap();
-        assert!(admit(&cfg, &d).unwrap_err().contains("ordered"));
         let mut two = assist12();
         two.glob = vec![false, true, false, true];
         let cfg = G4SpecCfg::new(G4Drafter::Assist(two), &[4]).unwrap();

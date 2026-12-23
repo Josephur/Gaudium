@@ -36,8 +36,7 @@ pub(crate) enum K {
     Norm = 0,
     Prep,
     PrepK,
-    /// The query-only front end of shared-key layers (the E sizes, not run yet).
-    #[allow(dead_code)]
+    /// The query-only front end of shared-key layers.
     QPrep,
     SoftRing,
     SoftChunk,
@@ -62,6 +61,8 @@ pub(crate) enum K {
     Gelu8,
     ResNorm8,
     ResNormS8,
+    /// The per-layer inputs of a pass, for every layer at once (the E sizes).
+    Ple,
 }
 
 /// The factor a kernel casts its output to FP8 by: a slot ([`sidx`]) of a layer's scale table.
@@ -85,7 +86,7 @@ pub(crate) const GATED_GELU: TableKernel = TableKernel {
     validate: gelu,
 };
 
-pub(crate) static KERNELS: [TableKernel; 23] = [
+pub(crate) static KERNELS: [TableKernel; 24] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -263,6 +264,13 @@ pub(crate) static KERNELS: [TableKernel; 23] = [
         operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Output(Bf16), Output(Fp8_143)],
         scalars: 2,
         validate: resnorms8,
+    },
+    TableKernel {
+        file: "ga_ple_gaudi2.o",
+        pin: pin("e5b5a66b1c4a6022cc7f587bd418e27d1f21373f88bd7b04696e55a9fb29fc611c06fbe15d0a3124e313ed8e19e6e6be"),
+        operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(I32), Output(Bf16)],
+        scalars: 4,
+        validate: ple,
     },
 ];
 
@@ -698,6 +706,27 @@ fn embed(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
         && grid(sp, [n, 1]))
 }
 
+// TODO(rusty-bends-overhaul): ga_ple writes row t < T of layer l < L of out {D, T, L} once, from
+// block l of row t of proj {D L, T} and of row ids[t] of the table, whose halves {D L, V0} and
+// {D L, V1} follow each other; an id outside the table loads nothing of it.
+fn ple(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let [proj, w, lo, hi, ids, out] = t else { return Err(PacketError::Job) };
+    let ([d, ..], [_, n, layers, ..]) = (w.size, out.size);
+    let width = d.checked_mul(layers).ok_or(PacketError::Job)?;
+    ok(s.len() == 4
+        && s[1..].iter().all(|&x| x <= 0xffff)
+        && d.is_multiple_of(128)
+        && shaped(proj, &[width, n], false)
+        && shaped(w, &[d], false)
+        && [lo, hi].iter().all(|x| shaped(x, &[width, x.size[1]], false))
+        && hi.buffer.address() == lo.buffer.address() + lo.buffer.bytes()
+        && lo.size[1].checked_add(hi.size[1]).is_some_and(|v| v <= i32::MAX as u32)
+        && shaped(ids, &[1, n], true)
+        && shaped(out, &[d, n, layers], false)
+        && apart(t, 5)
+        && grid(sp, [n, layers]))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Launches
 // ---------------------------------------------------------------------------------------------
@@ -829,6 +858,13 @@ impl<'k> Kernels<'k> {
             let def = &KERNELS[k as usize];
             if (t.len(), s.len()) != (def.operands.len(), def.scalars) {
                 return Err(format!("{}: {} operands, {} scalars", def.file, t.len(), s.len()).into());
+            }
+            // (the session's binding refuses a longer view)
+            let elements = |t: &Tensor, o| match o {
+                &(Input(el) | Output(el)) => t.buffer.bytes() / el.bytes(),
+            };
+            if t.iter().zip(def.operands).any(|(t, o)| elements(t, o) > i32::MAX as u64) {
+                return Err(format!("{}: a view of 2^31 elements or more", def.file).into());
             }
             (def.validate)(t, s, &space(g)).map_err(|e| format!("{}: {e}", def.file))?;
             all.borrow_mut().push(format!("{} {t:?} {s:?} {g:?}", def.file));
@@ -986,6 +1022,27 @@ impl<'k> Kernels<'k> {
     pub(crate) fn chscale(&self, b: Bind<'_, '_>, x: Span, s: Span, y: Span, c: u32, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[c, n])?, dense(s, Bf16, &[c])?, dense(y, Bf16, &[c, n])?];
         self.go(b, K::ChScale, &t, &[n], [c / 128, 1])
+    }
+
+    /// The per-layer inputs `[layers][n][d]` of `n` rows: each layer's block of the projection
+    /// `proj [n][layers d]`, normed by `w`, and of the token's row of `table [v][layers d]`. `ids`:
+    /// the tokens, `pitch` words apart. `scales`: bf16 factors of the projection, the table and the
+    /// sum ([`crate::engine::gemma4_packer::ple_scales`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ple(&self, b: Bind<'_, '_>, [proj, w, table, ids, out]: [Span; 5], [d, layers, v, n]: [u32; 4], pitch: u32, scales: [u16; 3]) -> Result<Operation> {
+        // A view holds less than 2^31 elements: the table goes in as its two halves.
+        let (half, row) = (v / 2, u64::from(d * layers) * 2);
+        let from = |first: u32, n: u32| -> Result<Tensor> { dense(table.subspan(u64::from(first) * row, u64::from(n) * row)?, Bf16, &[d * layers, n]) };
+        let t = [
+            dense(proj, Bf16, &[d * layers, n])?,
+            dense(w, Bf16, &[d])?,
+            from(0, half)?,
+            from(half, v - half)?,
+            rows(ids, I32, 1, n, pitch)?,
+            dense(out, Bf16, &[d, n, layers])?,
+        ];
+        let [ps, ts, mix] = scales.map(u32::from);
+        self.go(b, K::Ple, &t, &[EPS_BITS, ps, ts, mix], [n, layers])
     }
 
     /// Row `ids[r]` of `table {c, v}` to row `r < n` of `rows`.

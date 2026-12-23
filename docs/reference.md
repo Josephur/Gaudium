@@ -1498,10 +1498,10 @@ Generate options:
                         drafter (--spec assistant --draft-model <dir>, --draft-k; in
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
-                        not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, block drafters, drafters with
-                        ordered embeddings (the E sizes), FP8 K/V and audio
-                        encoders are refused for now. 31B takes images through
+                        not hold is refused with the plan's byte counts. E2B and
+                        E4B run text in BF16. Their images, audio and FP8 weights,
+                        and block drafters and FP8 K/V on every size, are refused
+                        for now. 31B takes images through
                         its vision tower (1.6 GiB of HBM; --no-vision leaves it
                         out); 12B, which has no towers, takes images and audio
                         clips. In --serve, a follow-up turn resumes at the
@@ -1515,10 +1515,13 @@ Generate options:
                         With --serve, --g4-direct-model <id> selects a Gemma 4
                         alias it serves (repeatable). --g4-direct-worker is an
                         internal socket entry point.
-  --g4-direct-check     With --g4-direct: run the first sliding and the first global
-                        layer on the prompt's embedding (up to 40 rows, then 4 steps)
-                        against a host reference from the checkpoint, print the
-                        error of each, then generate --max-new tokens greedily.
+  --g4-direct-check     With --g4-direct: run a sliding and a global layer, and on E2B
+                        and E4B one of each without keys of its own, on the prompt's
+                        embedding (up to 40 rows, then 4 steps) against a host
+                        reference from the checkpoint and print the error of each. On
+                        E2B and E4B compare the logits that prompts of several lengths
+                        end with to those of tiles that leave no layer out. Then
+                        generate --max-new tokens greedily.
   --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant
                         at K=15. With --dfusion-file, --draft-model is also
                         accepted. Omit both to learn a seed with DFusion.

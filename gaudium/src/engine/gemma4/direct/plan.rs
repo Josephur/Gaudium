@@ -74,9 +74,30 @@ pub(crate) struct LayerWeights {
     pub(crate) gate: Mat,
     pub(crate) up: Mat,
     pub(crate) down: Mat,
-    /// Per-layer input: gate, projection and its norm (laid out; not run yet).
-    #[allow(dead_code)]
+    /// Per-layer input: gate, projection and its norm.
     pub(crate) ple: Option<(Mat, Mat, Span)>,
+}
+
+/// What the per-layer inputs of a pass are made from (the E sizes).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PerLayer {
+    /// Every token's own rows bf16 `[vocab][layers ple]`.
+    pub(crate) table: Span,
+    /// The projection of the pass input `[layers ple][hid]` and the norm of each layer's block.
+    pub(crate) proj: Mat,
+    pub(crate) norm: Span,
+    /// The projection's rows bf16 `[TILE][layers ple]`, in use inside one program.
+    pub(crate) rows: Span,
+}
+
+/// How a prompt ends on a model whose last layers have no keys of their own: its tiles stop in
+/// front of them, and its last row alone runs them with a step's programs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tail {
+    /// The first layer the tiles leave out.
+    pub(crate) from: usize,
+    /// By layer, the last row's place in the tile's per-layer inputs (i32 `[layers]`).
+    pub(crate) sel: Span,
 }
 
 /// The keys and values a layer writes: a ring `[kv][ring][dh]` (sliding) or a chunk-major
@@ -157,6 +178,20 @@ pub(crate) struct Flow {
     /// On a load that takes images: by row, how many positions after its own it attends in the
     /// sliding layers (`[TILE]` i32; the rest of its image, 0 for text).
     pub(crate) ext: Option<Span>,
+    /// The per-layer inputs of the pass's rows bf16 `[layers][rows][ple]`.
+    pub(crate) ple: Option<Span>,
+}
+
+/// The rows of one layer's per-layer input block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PleActs {
+    /// The residual stream behind the MLP (`[rows][hp]`), and its norm, which nothing reads.
+    pub(crate) x: Span,
+    pub(crate) y: Span,
+    /// Gate and gated input (`[rows][ple]`), and their projection (`[rows][hp]`).
+    pub(crate) gate: Span,
+    pub(crate) m: Span,
+    pub(crate) o: Span,
 }
 
 /// The sizes of the image embedder a load holds.
@@ -232,6 +267,7 @@ pub(crate) struct Acts {
     pub(crate) up: Span,
     pub(crate) m: Span,
     pub(crate) mo: Span,
+    pub(crate) ple: Option<PleActs>,
     pub(crate) ring: Ring,
 }
 
@@ -326,6 +362,11 @@ impl Drafter {
         self.tok.subspan(u64::from(i) * LINE, LINE).map_err(|e| format!("draft token {i}: {e}"))
     }
 
+    /// The lines of the first `n` tokens, whose first words are the tokens.
+    pub(crate) fn tokens(&self, n: u32) -> Result<Span, String> {
+        self.tok.subspan(0, u64::from(n) * LINE).map_err(|e| format!("{n} draft tokens: {e}"))
+    }
+
     /// The target's choices of a step of `n` rows.
     pub(crate) fn picks(&self, n: u32) -> Result<Span, String> {
         self.tok.subspan(u64::from(self.k + 1) * LINE, u64::from(n) * 4).map_err(|e| format!("{n} choices: {e}"))
@@ -347,9 +388,8 @@ pub(crate) struct Layout {
     pub(crate) embed: Mat,
     /// `sqrt(hid)` repeated over `hp` (bf16).
     pub(crate) embed_scale: Span,
-    /// Per-layer input table and projection (`ple > 0`; laid out, not run yet).
-    #[allow(dead_code)]
-    pub(crate) ple: Option<(Span, Mat, Span)>,
+    pub(crate) ple: Option<PerLayer>,
+    pub(crate) tail: Option<Tail>,
     /// Every sliding ring: the state later rows overwrite.
     pub(crate) rings: Span,
     /// The buffers of the two prompt tiles in flight, each shared by its tile's layers (one
@@ -384,6 +424,13 @@ impl std::ops::Deref for Layout {
     fn deref(&self) -> &Decoder {
         &self.dec
     }
+}
+
+/// The layers a prompt tile runs: those that write keys. The ones behind them only read keys, so a
+/// prompt needs them for the row whose logits it ends with, and for no other.
+// TODO(rusty-bends-overhaul): every layer whose keys a later pass reads is below the count.
+pub(crate) fn prompt_layers(d: &G4Dims) -> usize {
+    d.first_shared.min(d.n_layers)
 }
 
 /// Derives the family's dims for a Direct load (row norm everywhere, rings that hold a window
@@ -460,6 +507,9 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
         up: take(r * pad(inter) * bf)?,
         m: take(r * pad(inter) * bf)?,
         mo: take(r * hp * bf)?,
+        ple: (d.ple > 0)
+            .then(|| Ok::<_, String>(PleActs { x: take(r * hp * bf)?, y: take(r * hp * bf)?, gate: take(r * d.ple * bf)?, m: take(r * d.ple * bf)?, o: take(r * hp * bf)? }))
+            .transpose()?,
         ring: Ring {
             qb: take(s_dh * rows_s * s_nkv * bf)?,
             scores: take(d.ring * rows_s * s_nkv * 4)?,
@@ -639,6 +689,8 @@ impl Layout {
         let t = u64::from(TILE);
         let mut ab = 0u64;
         let mut io = 0u64;
+        let pw = d.n_layers as u64 * d.ple;
+        let ple = ple.map(|(table, proj, norm)| Ok::<_, String>(PerLayer { table, proj, norm, rows: vec(&mut a, t * pw * bf, &mut ab)? })).transpose()?;
         let mut flow = || -> Result<Flow, String> {
             Ok(Flow {
                 x: [vec(&mut a, t * hp * bf, &mut ab)?, vec(&mut a, t * hp * bf, &mut ab)?],
@@ -646,6 +698,7 @@ impl Layout {
                 ids: vec(&mut a, t * 4, &mut io)?,
                 cursor: vec(&mut a, LINE, &mut io)?,
                 ext: soft.map(|_| vec(&mut a, t * 4, &mut io)).transpose()?,
+                ple: ple.map(|_| vec(&mut a, t * pw * bf, &mut ab)).transpose()?,
             })
         };
         let flows = [flow()?, flow()?];
@@ -656,11 +709,24 @@ impl Layout {
         let tile = [tile(flows[0])?, tile(flows[1])?];
         let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
         let s = u64::from(rows);
+        // A step runs on the first tile's flow. What a tile and the step programs behind it hold at
+        // once is the step's own.
+        // TODO(rusty-bends-overhaul): behind a prompt tile, no step program from the tail's first
+        // layer on writes a byte the tile's selection still reads.
+        let mut on = flows[0];
+        on.ple = ple.map(|_| vec(&mut a, s * pw * bf, &mut ab)).transpose()?;
+        let from = prompt_layers(d);
+        let tail = if from < d.n_layers {
+            on.cursor = vec(&mut a, LINE, &mut io)?;
+            Some(Tail { from, sel: vec(&mut a, d.n_layers as u64 * 4, &mut io)? })
+        } else {
+            None
+        };
         for l in 0..d.n_layers {
             let input = step.last().map_or(flows[0].x[0], |p| p.x[1]);
             let out = vec(&mut a, s * hp * bf, &mut ab)?;
             let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
-            step.push(acts(&mut a, d, rows, hp, flows[0], [input, out], q, &mut ab)?);
+            step.push(acts(&mut a, d, rows, hp, on, [input, out], q, &mut ab)?);
         }
         let soft = soft_w
             .map(|(size, dense, proj, audio)| -> Result<Embedder, String> {
@@ -670,14 +736,14 @@ impl Layout {
                 Ok(Embedder { size, dense, proj, audio, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
             })
             .transpose()?;
-        // A draft pass runs alone, one row on the first tile's flow, with buffers by layer.
+        // A draft pass runs alone, one row on the step's flow, with buffers by layer.
         let mut draft_acts = Vec::new();
         if let Some((x, ..)) = &drafter {
             let n = padded_hidden(&x.d);
             for _ in 0..x.d.n_layers {
                 let input = draft_acts.last().map_or(flows[0].x[0], |p: &Acts| p.x[1]);
                 let out = vec(&mut a, n * bf, &mut ab)?;
-                draft_acts.push(acts(&mut a, &x.d, STEP_ROWS, n, flows[0], [input, out], q, &mut ab)?);
+                draft_acts.push(acts(&mut a, &x.d, STEP_ROWS, n, on, [input, out], q, &mut ab)?);
             }
         }
         bytes.acts = ab;
@@ -727,6 +793,7 @@ impl Layout {
             embed,
             embed_scale,
             ple,
+            tail,
             rings,
             tile,
             rows,
@@ -821,9 +888,13 @@ mod tests {
         let own = l.draft.iter();
         v.extend(own.clone().flat_map(|d| [d.pre.span, d.post.span, d.table.span, d.dec.w_final, d.cat, d.y, d.tok, d.sel]));
         v.extend(own.clone().flat_map(|d| d.acts.iter().map(|a| a.x[1])));
-        if let Some((t, p, n)) = l.ple {
-            v.extend([t, p.span, n]);
+        if let Some(x) = l.ple {
+            v.extend([x.table, x.proj.span, x.norm, x.rows]);
         }
+        if let Some(x) = l.tail {
+            v.extend([x.sel, l.step[0].flow.cursor]);
+        }
+        v.extend(l.step[0].flow.ple);
         for w in l.layers.iter().chain(own.clone().flat_map(|d| &d.dec.layers)) {
             v.extend([w.w_in, w.w_pa, w.w_post, w.w_pf, w.ls, w.q.span, w.qn, w.o.span, w.gate.span, w.up.span, w.down.span]);
             v.extend(w.k.map(|m| m.span));
@@ -840,9 +911,11 @@ mod tests {
         for a in &l.tile {
             v.extend(a.flow.x);
             v.extend([a.flow.emb, a.flow.ids, a.flow.cursor]);
+            v.extend(a.flow.ple);
         }
         for a in l.tile.iter().chain(&l.step).chain(own.flat_map(|d| &d.acts)) {
             v.extend([a.h, a.h2, a.q, a.k, a.v, a.core, a.o, a.gate, a.up, a.m, a.mo]);
+            v.extend(a.ple.iter().flat_map(|x| [x.x, x.y, x.gate, x.m, x.o]));
             let r = a.ring;
             v.extend([r.qb, r.scores, r.probs, r.part, r.stats]);
         }
@@ -858,10 +931,10 @@ mod tests {
     #[test]
     fn every_context_of_every_size_is_laid_out_without_overlap() {
         let plain = sizes().into_iter().map(|(name, d, limit)| (name, d, limit, Extra::default()));
-        let drafting = [("12B drafting", b12()), ("31B drafting", b31())].map(|(name, spec)| {
+        let drafting = [("E4B drafting", e4b(), 131_072), ("12B drafting", b12(), 262_144), ("31B drafting", b31(), 262_144)].map(|(name, spec, limit)| {
             let d = dims(&spec).unwrap();
             let extra = drafting(&d);
-            (name, d, 262_144, extra)
+            (name, d, limit, extra)
         });
         let codes = ("12B FP8", G4Dims { fp8: true, ..dims(&b12()).unwrap() }, 262_144, Extra::default());
         for (name, d, limit, extra) in plain.chain(drafting).chain([codes]) {

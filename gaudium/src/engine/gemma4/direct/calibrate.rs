@@ -2,7 +2,7 @@
 //! with the BF16 matrices ([`crate::engine::direct_calibrate`]). The sites and the table are those
 //! of the graph path, so a table made by either serves both.
 use super::engine::{admit, card_bytes};
-use super::plan::TILE;
+use super::plan::{prompt_layers, TILE};
 use super::runtime::{Beside, Builder, Resident};
 use crate::engine::direct_calibrate::Calibration;
 use crate::engine::direct_owner::Owner;
@@ -34,6 +34,9 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let mut cfg = cfg.clone();
     (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
     let adm = admit(&cfg, card_bytes(), false)?;
+    if prompt_layers(&adm.d) < adm.d.n_layers {
+        return Err("Gemma 4 Direct does not measure the activation scales of a model with shared-key layers (the E sizes) yet: its prompt tiles leave them out".into());
+    }
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
     let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };

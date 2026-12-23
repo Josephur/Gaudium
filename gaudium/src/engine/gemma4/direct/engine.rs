@@ -2,7 +2,7 @@
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
 use super::codes::CALIBRATE;
 use super::image::{sizes, tower};
-use super::plan::{check_context, dims, Draft, Extra, Soft};
+use super::plan::{check_context, dims, prompt_layers, Draft, Extra, Soft};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report};
 use super::taps;
@@ -61,9 +61,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         return Err("Gemma 4 Direct reads FP8 activation scales and cached FP8 matrices with --precision fp8".into());
     }
     let d = dims(&spec)?;
-    if d.ple > 0 || d.first_shared < d.n_layers {
-        return Err("Gemma 4 Direct does not run per-layer inputs or shared-key layers yet (the E sizes)".into());
-    }
+    check_shape(&d)?;
     if cfg.lanes != 1 {
         return Err(format!("Gemma 4 Direct runs one lane, not {}", cfg.lanes));
     }
@@ -110,6 +108,19 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         }
     }
     Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, tower_bytes, audio, draft, fp8, suppress, report, total })
+}
+
+/// Refuses a decoder whose passes this backend does not have.
+// TODO(rusty-bends-overhaul): an admitted decoder has a layer with keys of its own, a per-layer input of
+// whole 256-channel vectors or none, and BF16 matrices where its prompt tiles leave layers out.
+fn check_shape(d: &G4Dims) -> Reply<()> {
+    if prompt_layers(d) == 0 || !d.ple.is_multiple_of(256) {
+        return Err(format!("Gemma 4 Direct runs decoders with keys of their own and per-layer inputs in multiples of 256, not {} own layers and {}", prompt_layers(d), d.ple));
+    }
+    if d.fp8 && prompt_layers(d) < d.n_layers {
+        return Err("Gemma 4 Direct runs a model with shared-key layers (the E sizes) in BF16 only, so far: --precision bf16".into());
+    }
+    Ok(())
 }
 
 impl Admitted {

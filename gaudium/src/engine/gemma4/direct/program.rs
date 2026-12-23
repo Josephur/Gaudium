@@ -18,11 +18,13 @@
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Cast, Front, Kernels, Query, Sight};
-use super::plan::{Acts, Decoder, Dense, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
+use super::plan::{prompt_layers, Acts, Decoder, Dense, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_nk};
 use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_order::{chains, predecessors, Access};
+use crate::engine::gemma4_packer::ple_scales;
+use crate::fp8::f32_to_bf16_rne;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Dag, Node, Operation},
@@ -253,10 +255,28 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
-    /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, and `layer`'s norm of it.
+    /// The pass input for `n` rows: `a.x[0] = embed[id] * sqrt(hid)`, the per-layer inputs, and
+    /// `layer`'s norm of it.
     pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         self.gather_rows(p, b, a, n)?;
+        self.per_layer(p, b, a, a.flow.ids, 1, n)?;
         self.first_norm(p, b, layer, a, n)
+    }
+
+    /// The per-layer inputs of the `n` rows of the pass input `a.x[0]`, for every layer, on a model
+    /// that has them. `ids`: the rows' tokens, `pitch` words apart.
+    fn per_layer(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, ids: Span, pitch: u32, n: u32) -> Result<()> {
+        let (l, d) = (self.l, &self.l.d);
+        let (Some(w), Some(out)) = (&l.ple, a.flow.ple) else { return Ok(()) };
+        p.mark("per-layer inputs");
+        self.project(p, b, a.x[0], w.proj, w.rows, n)?;
+        let all = u64::from(n) * u64::from(w.proj.n) * 2;
+        let (proj, out) = (lead(w.rows, all)?, lead(out, all)?);
+        let ids = lead(ids, (u64::from(n - 1) * u64::from(pitch) + 1) * 4)?;
+        let shape = [d.ple as u32, d.n_layers as u32, l.embed.n, n];
+        let op = self.k.ple(b, [proj, w.norm, w.table, ids, out], shape, pitch, ple_scales(d).map(f32_to_bf16_rne))?;
+        p.push(op, &[proj, w.norm, w.table, ids], &[out]);
+        Ok(())
     }
 
     /// `a.x[0] = embed[id] * sqrt(hid)`.
@@ -294,9 +314,6 @@ impl<'a> Emit<'a> {
         let (nkv, dh) = d.heads(glob);
         let (nkv, dh, nh) = (nkv as u32, dh as u32, d.nh as u32);
         let gq = nh / nkv;
-        if d.ple > 0 {
-            return Err("Gemma 4 Direct: per-layer inputs come with the E sizes".into());
-        }
         let qb_bytes = u64::from(dh) * u64::from(gq * n) * u64::from(nkv) * 2;
         let qb = lead(if glob { a.gqb } else { a.ring.qb }, qb_bytes)?;
         let qrows = lead(a.q, u64::from(n) * u64::from(w.q.n) * 2)?;
@@ -513,6 +530,7 @@ impl<'a> Emit<'a> {
         let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
         if layer == 0 && !matches!(u, Unit::Tail { .. }) {
             if placed {
+                self.per_layer(p, b, a, a.flow.ids, 1, TILE)?;
                 self.first_norm(p, b, 0, a, TILE)?;
             } else {
                 self.embed(p, b, 0, a, TILE)?;
@@ -562,11 +580,30 @@ impl<'a> Emit<'a> {
         reads.extend(w.scales);
         p.push(op, &reads, &[m]);
         self.project(p, b, a.m, w.down, a.mo, n)?;
+        let mo = self.hidden(a.mo, n)?;
+        // The sublayer the layer ends with: its output, that output's norm and the stream it joins.
+        let [x, wx, res] = match (&w.ple, &a.ple, a.flow.ple) {
+            (Some((pg, pp, w_pl)), Some(pa), Some(rows)) => {
+                p.mark(format!("layer {layer} per-layer input"));
+                let (xs, unread) = (self.hidden(pa.x, n)?, self.hidden(pa.y, n)?);
+                let op = self.k.resnorm(b, [mo, w.w_pf, x1, w.w_pf], None, [xs, unread], shape, None)?;
+                p.push(op, &[mo, w.w_pf, x1], &[xs, unread]);
+                self.project(p, b, pa.x, *pg, pa.gate, n)?;
+                let bytes = u64::from(n) * u64::from(pg.n) * 2;
+                let (g, own, m) = (lead(pa.gate, bytes)?, part(rows, layer as u64 * bytes, bytes)?, lead(pa.m, bytes)?);
+                let op = self.k.gelu(b, g, own, m, pg.n, n, None)?;
+                p.push(op, &[g, own], &[m]);
+                self.project(p, b, pa.m, *pp, pa.o, n)?;
+                [self.hidden(pa.o, n)?, *w_pl, xs]
+            }
+            (None, None, _) => [mo, w.w_pf, x1],
+            _ => return Err(format!("layer {layer}: a per-layer input without its buffers").into()),
+        };
         let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
         let cast = self.cast(layer + 1, sidx::ATTN_IN);
-        let (mo, y, out) = (self.hidden(a.mo, n)?, self.normed(next, n, cast)?, self.hidden(a.x[1], n)?);
-        let op = self.k.resnorm(b, [mo, w.w_pf, x1, w_next], Some(w.ls), [out, y], shape, cast)?;
-        let mut reads = vec![mo, w.w_pf, x1, w.ls, w_next];
+        let (y, out) = (self.normed(next, n, cast)?, self.hidden(a.x[1], n)?);
+        let op = self.k.resnorm(b, [x, wx, res, w_next], Some(w.ls), [out, y], shape, cast)?;
+        let mut reads = vec![x, wx, res, w.ls, w_next];
         reads.extend(cast.map(|c| c.table));
         p.push(op, &reads, &[out, y]);
         Ok(())
@@ -599,6 +636,31 @@ impl<'a> Emit<'a> {
         let (h, sel, fin) = (self.hidden(a.h, TILE)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
         let op = self.k.embed(b, h, sel, fin, self.hp(), TILE, 1)?;
         p.push(op, &[h, sel], &[fin]);
+        Ok(())
+    }
+
+    /// The row `sel` of a tile as the input of the layers its units leave out ([`Tail`]): the
+    /// residual stream in front of them, its norm and the row's per-layer inputs.
+    ///
+    /// [`Tail`]: super::plan::Tail
+    // TODO(rusty-bends-overhaul): the layers behind a tile's units read, for its last row, what
+    // units that ran every layer would have left them.
+    pub(crate) fn resume(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {
+        p.mark("last row");
+        let l = self.l;
+        let tail = l.tail.ok_or("a model whose tiles run every layer")?;
+        let to = &l.step[tail.from];
+        let (x, sel, row) = (self.hidden(a.x[1], TILE)?, lead(l.sel, 4)?, self.hidden(to.x[0], STEP_ROWS)?);
+        let op = self.k.embed(b, x, sel, row, self.hp(), TILE, STEP_ROWS)?;
+        p.push(op, &[x, sel], &[row]);
+        self.first_norm(p, b, tail.from, to, STEP_ROWS)?;
+        if let (Some(from), Some(own)) = (a.flow.ple, to.flow.ple) {
+            // one row of every layer's block: row `sel` of layer 0 is row `sel + TILE` of layer 1
+            let (ple, layers) = (l.d.ple as u32, l.d.n_layers as u32);
+            let (sel, own) = (lead(tail.sel, u64::from(layers) * 4)?, lead(own, u64::from(layers * ple) * 2)?);
+            let op = self.k.embed(b, from, sel, own, ple, TILE * layers, layers)?;
+            p.push(op, &[from, sel], &[own]);
+        }
         Ok(())
     }
 
@@ -635,6 +697,8 @@ impl<'a> Emit<'a> {
         let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
         let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
         p.push(op, &[emb, l.embed_scale], &[x0]);
+        let pitch = (dr.token(0)?.bytes() / 4) as u32;
+        self.per_layer(p, b, a, dr.tokens(n)?, pitch, n)?;
         self.first_norm(p, b, 0, a, n)
     }
 
@@ -697,14 +761,17 @@ impl<'a> Emit<'a> {
 }
 
 /// The layers of each of a step's programs, in order: a run of sliding layers and the global
-/// layer after them. The programs of one step share the global buffers one layer at a time.
+/// layer after them. The programs of one step share the global buffers one layer at a time. No
+/// program holds layers on both sides of a prompt's [`Tail`].
+///
+/// [`Tail`]: super::plan::Tail
 // TODO(rusty-bends-overhaul): the groups cover every layer exactly once, in order, and none holds
 // two global layers.
 pub(crate) fn groups(d: &crate::engine::gemma4::G4Dims) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     for l in 0..d.n_layers {
-        if d.is_global(l) || l + 1 == d.n_layers {
+        if d.is_global(l) || l + 1 == d.n_layers || l + 1 == prompt_layers(d) {
             out.push(start..l + 1);
             start = l + 1;
         }
@@ -715,7 +782,7 @@ pub(crate) fn groups(d: &crate::engine::gemma4::G4Dims) -> Vec<std::ops::Range<u
 /// The chunks one prompt program covers after a global layer's first.
 pub(crate) const RUN: u32 = 4;
 
-/// A prompt tile's programs, in order. Between a global layer's front, which ends with chunk 0 of
+/// A prompt tile's programs, in order, over the layers it runs ([`prompt_layers`]). Between a global layer's front, which ends with chunk 0 of
 /// its cache, and its tail run the programs of its other chunks and their merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unit {
@@ -732,7 +799,7 @@ pub(crate) enum Unit {
 pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
     let mut global = 0;
     let mut out = Vec::new();
-    for layer in 0..d.n_layers {
+    for layer in 0..prompt_layers(d) {
         if d.is_global(layer) {
             out.extend([Unit::Front { layer, global }, Unit::Tail { layer }]);
             global += 1;
@@ -816,13 +883,14 @@ pub(crate) fn chunk_runs<T>(by_first: &[ByWidth<T>], nch: u32) -> Option<Vec<&T>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::gemma4::tests::{b12, b31};
+    use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
     #[test]
     fn groups_cover_every_layer_once_in_order_with_one_global_layer_at_most() {
-        for spec in [b12(), b31()] {
+        for spec in [e2b(), e4b(), b12(), b31()] {
             let d = super::super::plan::dims(&spec).unwrap();
             let g = groups(&d);
+            assert!(prompt_layers(&d) == d.n_layers || g.iter().any(|r| r.start == prompt_layers(&d)));
             assert_eq!(g.iter().cloned().flatten().collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
             assert!(g.iter().all(|r| r.clone().filter(|&l| d.is_global(l)).count() <= 1));
         }
@@ -830,13 +898,15 @@ mod tests {
 
     #[test]
     fn two_tiles_one_unit_apart_never_share_the_global_buffers_and_read_written_keys() {
-        for spec in [b12(), b31()] {
+        for spec in [e2b(), e4b(), b12(), b31()] {
             let d = super::super::plan::dims(&spec).unwrap();
             let u = units(&d);
             let layer = |u: Unit| match u {
                 Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer } => layer,
             };
-            assert_eq!(u.iter().filter(|x| !matches!(x, Unit::Tail { .. })).map(|&x| layer(x)).collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
+            assert_eq!(u.iter().filter(|x| !matches!(x, Unit::Tail { .. })).map(|&x| layer(x)).collect::<Vec<_>>(), (0..prompt_layers(&d)).collect::<Vec<_>>());
+            // the tiles write every key a later pass reads
+            assert!((0..d.n_layers).all(|l| d.kv_source(l) < prompt_layers(&d)));
             for w in u.windows(2) {
                 // The first tile runs w[1] beside the second tile's w[0]: never two fronts, and
                 // the first tile wrote the keys of w[0]'s layer in an earlier program.

@@ -78,7 +78,8 @@ on audio prompts as on text and image prompts (measured below).
   go into the prompt's tiles as an image's do, but a tile may end inside a clip, because its rows
   attend backwards only. A follow-up turn may start inside a clip it sends again; kept prompts tell
   two clips of one length apart by a digest of their samples. The K/V, the readout and both
-  embedders stay BF16 with FP8 weights. E2B and E4B do not run on Direct yet, nor does their encoder.
+  embedders stay BF16 with FP8 weights. On Direct, E2B and E4B
+  take text only: their audio encoder does not run there yet.
 - Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
   size, a request's admission, the 12B's token count) are in `gaudium/verified/gemma4_audio.bend`.
 

@@ -1503,10 +1503,10 @@ fn print_usage() {
          \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
-         \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
-         \x20                       inputs and shared-key layers, block drafters, drafters with\n\
-         \x20                       ordered embeddings (the E sizes), FP8 K/V and audio\n\
-         \x20                       encoders are refused for now. 31B takes images through\n\
+         \x20                       not hold is refused with the plan's byte counts. E2B and\n\
+         \x20                       E4B run text in BF16. Their images, audio and FP8 weights,\n\
+         \x20                       and block drafters and FP8 K/V on every size, are refused\n\
+         \x20                       for now. 31B takes images through\n\
          \x20                       its vision tower (1.6 GiB of HBM; --no-vision leaves it\n\
          \x20                       out); 12B, which has no towers, takes images and audio\n\
          \x20                       clips. In --serve, a follow-up turn resumes at the\n\
@@ -1520,10 +1520,13 @@ fn print_usage() {
          \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
          \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
          \x20                       internal socket entry point.\n\
-         \x20 --g4-direct-check     With --g4-direct: run the first sliding and the first global\n\
-         \x20                       layer on the prompt's embedding (up to 40 rows, then 4 steps)\n\
-         \x20                       against a host reference from the checkpoint, print the\n\
-         \x20                       error of each, then generate --max-new tokens greedily.\n\
+         \x20 --g4-direct-check     With --g4-direct: run a sliding and a global layer, and on E2B\n\
+         \x20                       and E4B one of each without keys of its own, on the prompt's\n\
+         \x20                       embedding (up to 40 rows, then 4 steps) against a host\n\
+         \x20                       reference from the checkpoint and print the error of each. On\n\
+         \x20                       E2B and E4B compare the logits that prompts of several lengths\n\
+         \x20                       end with to those of tiles that leave no layer out. Then\n\
+         \x20                       generate --max-new tokens greedily.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
