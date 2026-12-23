@@ -46,6 +46,29 @@ pub(crate) struct Plan {
     pub buffers: BTreeMap<String, u64>,
 }
 
+/// The most matrix launches the K/V products of one global application aim for: past this the
+/// step's dispatch, not its HBM traffic, sets the decode rate.
+pub(crate) const APP_LAUNCHES: u64 = 2048;
+
+/// Rows of one K/V chunk at `max_ctx` positions: the graph's own chunk, doubled while the two
+/// products per K/V head and chunk exceed [`APP_LAUNCHES`] and the chunk stays within what one
+/// product reduces over and one launch of the softmax holds.
+// TODO(rusty-bends-overhaul): the result is IK_CHUNK * 2^k <= super::kernels::MAX_CHUNK, and
+// either its products fit APP_LAUNCHES or twice it exceeds MAX_CHUNK.
+pub(crate) fn chunk_rows(d: &IkDims, max_ctx: u64) -> u64 {
+    let mut c = IK_CHUNK;
+    while 2 * d.nkv * max_ctx.div_ceil(c) > APP_LAUNCHES && 2 * c <= super::kernels::MAX_CHUNK {
+        c *= 2;
+    }
+    c
+}
+
+/// K/V chunks that hold `max_ctx` positions.
+// TODO(rusty-bends-overhaul): chunks(d, n) * d.chunk >= n and (chunks(d, n) - 1) * d.chunk < n.
+pub(crate) fn chunks(d: &IkDims, max_ctx: u64) -> u64 {
+    max_ctx.div_ceil(d.chunk)
+}
+
 fn add(a: u64, b: u64) -> Result<u64, String> {
     a.checked_add(b).ok_or_else(|| "Inkling 2 Direct plan overflows u64".to_string())
 }
@@ -94,14 +117,41 @@ impl Plan {
     }
 }
 
-/// The prompt graphs of a tile: embedding, every application kind, the final mix and the head.
-fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
-    let nch = max_ctx / IK_CHUNK;
-    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
-    for kind in d.kinds() {
-        g.push(try_build_app_graph(d, kind, tile, max_ctx, nch, &[])?);
+/// The most K/V chunks a prompt tile of `rows` rows may read at `max_ctx` positions: a kernel
+/// addresses a tensor's elements with a signed 32-bit offset, and the scores of a global
+/// application hold one element per query row and head and position.
+// TODO(rusty-bends-overhaul): n = tile_chunks(..) => n * (gq * rows * nkv * chunk) <= i32::MAX
+// and n <= chunks(d, max_ctx).
+pub(crate) fn tile_chunks(d: &IkDims, rows: u64, max_ctx: u64) -> u64 {
+    (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(chunks(d, max_ctx))
+}
+
+/// The widest prompt tile at position `pos`: the plan's `tile`, halved until the chunks it reads
+/// (`bucket` of the position after it) are within [`tile_chunks`].
+pub(crate) fn tile_rows(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, bucket: &dyn Fn(u64) -> u64) -> u64 {
+    let mut t = tile;
+    while t > 1 && bucket(pos + t) > tile_chunks(d, t, max_ctx) {
+        t /= 2;
     }
-    Ok(g)
+    t
+}
+
+/// The prompt graphs of a tile: embedding, every application kind at the widest context the tile
+/// reads, the final mix and the head; then the applications of the narrower tiles that read the
+/// rest of the context.
+fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
+    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
+    let mut t = tile;
+    loop {
+        let nch = tile_chunks(d, t, max_ctx);
+        for kind in d.kinds() {
+            g.push(try_build_app_graph(d, kind, t, max_ctx, nch.max(1), &[])?);
+        }
+        if t == 1 || nch >= chunks(d, max_ctx) {
+            return Ok(g);
+        }
+        t /= 2;
+    }
 }
 
 /// A named tensor of a prompt graph that no other graph reads: the application's attention
@@ -131,7 +181,7 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
         return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
     }
-    let nch = max_ctx / IK_CHUNK;
+    let nch = chunks(d, max_ctx);
     let mut p = Plan { max_ctx, tile, ..Default::default() };
     let step = try_build_step_graph(d, max_ctx, nch, 1, &[])?;
     let mut texts = std::collections::BTreeSet::new();
@@ -253,6 +303,26 @@ mod tests {
         let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
         assert!(b.persistent);
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
+    }
+
+    /// Every position of a context reads its prompt in tiles whose scores a kernel can address and
+    /// whose application graph the plan's scratch counted; short contexts keep the full tile.
+    #[test]
+    fn prompt_tiles_narrow_only_where_the_scores_would_not_be_addressable() {
+        for max_ctx in [IK_CHUNK, 64 * IK_CHUNK, 256 * IK_CHUNK] {
+            let mut d = mini_routed(MAX_TILE);
+            d.chunk = chunk_rows(&d, max_ctx);
+            let bucket = |end: u64| crate::engine::inkling2::step_bucket(end.div_ceil(d.chunk), chunks(&d, max_ctx));
+            let mut last = MAX_TILE;
+            for pos in (0..max_ctx).step_by(1024) {
+                let t = tile_rows(&d, MAX_TILE, max_ctx, pos, &bucket);
+                assert!(t >= MIN_TILE && t <= last, "{t} rows at {pos}");
+                assert!(d.gq * t * d.nkv * d.chunk * bucket(pos + t) <= i32::MAX as u64);
+                last = t;
+            }
+            assert_eq!(tile_rows(&d, MAX_TILE, max_ctx, 0, &bucket), MAX_TILE);
+            assert_eq!(last, if max_ctx <= 64 * IK_CHUNK { MAX_TILE } else { 64 });
+        }
     }
 
     #[test]

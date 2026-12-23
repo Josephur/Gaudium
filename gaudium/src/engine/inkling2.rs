@@ -292,6 +292,8 @@ pub struct IkDims {
     /// Slots of a sliding layer's K / V ring; rows of a convolution's history ring.
     pub ring: u64,
     pub hist: u64,
+    /// Rows of one chunk of a global layer's K / V cache ([`IK_CHUNK`] unless the backend sets it).
+    pub chunk: u64,
     /// Channels of the query-side projection, of one head's bias table, and the table's offset.
     pub qw: u64,
     pub bw: u64,
@@ -365,6 +367,7 @@ impl IkDims {
             n_msg_states: msg_states(ik),
             ring: ring_slots(ik, rows)?,
             hist: hist_rows(ik, rows)?,
+            chunk: IK_CHUNK,
             qw: ik_qx_width(spec.n_heads, ik.d_rel),
             bw: ik_bias_width(ik.rel_extent),
             boff: ik_bias_off(ik.rel_extent),
@@ -432,7 +435,7 @@ impl IkDims {
         if !crate::verified::ikf_kv_shape_ok(
             self.head_dim,
             self.ring,
-            IK_CHUNK,
+            self.chunk,
             crate::core::inkling2::IK_MAX_RING_SLOTS,
             kv_fp8,
         ) {
@@ -440,7 +443,7 @@ impl IkDims {
                 "Inkling 2 KV geometry (head_dim={}, ring={}, chunk={}, max_slots={}, kv_fp8={kv_fp8}) fails ikf_kv_shape_ok",
                 self.head_dim,
                 self.ring,
-                IK_CHUNK,
+                self.chunk,
                 crate::core::inkling2::IK_MAX_RING_SLOTS,
             ));
         }
@@ -906,7 +909,7 @@ fn append_ik_app(
 
     // queries and relative states
     let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
-    let (c, nchx) = if sliding { (d.ring, 1) } else { (IK_CHUNK, nch) };
+    let (c, nchx) = if sliding { (d.ring, 1) } else { (d.chunk, nch) };
     let b = d.nkv * nchx;
     let r = d.gq * t;
     let ng = d.nh / 8;

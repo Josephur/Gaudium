@@ -97,19 +97,8 @@ pub(crate) fn describe(o: &Options) -> Result<Model> {
     if let Some(n) = std::env::var("GAUDIUM_IK_APPS").ok().and_then(|v| v.parse::<usize>().ok()) {
         d.n_apps = n.clamp(1, d.apps.len());
     }
+    d.chunk = plan::chunk_rows(&d, o.max_ctx);
     let plan = plan::fit(&d, o.max_ctx, o.hbm_budget)?;
-    // The widest step's launches per application stay within the budget.
-    let widest = lower::lower(&try_build_step_graph(&d, o.max_ctx, o.max_ctx / IK_CHUNK, 1, &[])?)?;
-    if let Some((a, n)) = program::launches_per_application(&widest)?.into_iter().max_by_key(|&(_, n)| n) {
-        if n > program::MAX_APP_LAUNCHES {
-            return Err(format!(
-                "Inkling 2 Direct: at a context of {} the decode step launches {n} operations in application {a}, at most {}: \
-                 contexts this long need paged global attention (#425)",
-                o.max_ctx,
-                program::MAX_APP_LAUNCHES
-            ));
-        }
-    }
     Ok(Model { spec, d, plan, eos })
 }
 
@@ -129,7 +118,7 @@ pub(crate) struct Weights {
 /// hands it to `put`. No device: `--plan-only` runs it alone.
 pub(crate) fn weights(model_dir: &Path, m: &Model, put: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Weights> {
     let p = &m.plan;
-    let widest = try_build_step_graph(&m.d, p.max_ctx, p.max_ctx / IK_CHUNK, 1, &[])?;
+    let widest = try_build_step_graph(&m.d, p.max_ctx, plan::chunks(&m.d, p.max_ctx), 1, &[])?;
     let lw = lower::lower(&widest)?;
     let mut dtypes = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -467,7 +456,7 @@ impl Engine {
             }
         };
         let mut e = Engine {
-            max_chunks: model.plan.max_ctx / IK_CHUNK,
+            max_chunks: plan::chunks(&model.d, model.plan.max_ctx),
             model,
             session: Some(session),
             kernels,
@@ -577,7 +566,7 @@ impl Engine {
 
     /// The bucket a step at position `pos` runs in.
     pub(crate) fn bucket(&self, pos: u64) -> u64 {
-        step_bucket((pos + 1).div_ceil(IK_CHUNK), self.max_chunks)
+        step_bucket((pos + 1).div_ceil(self.model.d.chunk), self.max_chunks)
     }
 
     /// Prepares the step's programs for `bucket` context chunks (once).
@@ -595,6 +584,13 @@ impl Engine {
                 Ok(step) => break step,
                 // Prompt programs make room for a step: the prompt is over when one is needed.
                 Err(e) if no_room(&e) && self.evict(&[], 0, 0)? => {}
+                // Then the step programs of other buckets: a longer context leaves them behind.
+                Err(e) if no_room(&e) && !self.steps.is_empty() => {
+                    let session = self.session.as_mut().expect("an open engine has a session");
+                    for (_, old) in std::mem::take(&mut self.steps) {
+                        old.release(session)?;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -724,7 +720,10 @@ impl Engine {
             ));
         }
         let (tile, n_apps) = (self.model.plan.tile, self.model.d.n_apps);
-        let (tv, t, nch) = ik_tile_at(pos, len - pos, tile, self.model.plan.max_ctx, self.max_chunks);
+        let max_ctx = self.model.plan.max_ctx;
+        let widest = plan::tile_rows(&self.model.d, tile, max_ctx, pos, &|end| self.bucket(end - 1));
+        let (tv, t, _) = ik_tile_at(pos, len - pos, widest, max_ctx, self.max_chunks);
+        let nch = self.bucket(pos + t - 1);
         let last = pos + tv >= len;
         let mut keys = vec![PromptKey::Embed(t)];
         for a in 0..n_apps {

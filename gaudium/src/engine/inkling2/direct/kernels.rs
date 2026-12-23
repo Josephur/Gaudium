@@ -77,6 +77,12 @@ const fn def(file: &'static str, pin: [u8; 48], operands: &'static [Operand], sc
 }
 
 /// Pinned `.text` SHA-384 of every text (`tpc-clang -O2`, the flags of `kernels/tpc/kernels.mk`).
+/// The most keys of one softmax row: the text keeps a row's logits (4 bytes each) in vector
+/// memory and addresses them from its start, so the bound is the memory (32 KiB here), and one
+/// value product reduces over at most [`super::lower::MAX_K`] keys. The graph compiler's glue
+/// declares half of it.
+pub(crate) const MAX_CHUNK: u64 = 8192;
+
 pub(crate) const DEFS: [TableKernel; 36] = [
     def("ik_mix_gaudi2.o", pin("168dca44a24db946c6a74d907c565e2ecce75106d5b4ade355dbe6ea940636ab3cb0e169c89fec195e5017474cee3124"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
@@ -458,7 +464,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 u64::from(p[6]),
             );
             want(
-                sc.rank() == 3 && c > 0 && c % 128 == 0 && c <= 4096 && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
+                sc.rank() == 3 && c > 0 && c % 128 == 0 && c <= MAX_CHUNK && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
                 guid,
                 "scores",
             )?;
