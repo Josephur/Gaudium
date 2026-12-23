@@ -8,6 +8,7 @@ use crate::{
         direct_owner,
         insight::direct::DirectPlan,
         mem_report::MemReport,
+        rope::RopeScaling,
         qwen3::{
             self, direct as ds,
             spec::{readout::SpecInfo, SpecConfig, SpecMethod},
@@ -203,6 +204,14 @@ impl Client {
         w.send(self.max_ctx)?;
         direct_owner::send_weight_files(w, cfg, self.fp8)?;
         w.tag(self.kv8 as u8)?;
+        let (kind, factor) = match cfg.rope_scaling {
+            RopeScaling::Auto => (0, 0.0),
+            RopeScaling::Off => (1, 0.0),
+            RopeScaling::Yarn(None) => (2, 0.0),
+            RopeScaling::Yarn(Some(f)) => (3, f),
+        };
+        w.send(kind)?;
+        w.send(f64::to_bits(factor))?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         fusion::send_vision(w, cfg)?;
@@ -264,6 +273,14 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     direct_owner::recv_weight_files(w, cfg)?;
     // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
     cfg.kv_dtype = if w.flag()? { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
+    // ... and the positions it planned
+    cfg.rope_scaling = match (w.recv()?, f64::from_bits(w.recv()?)) {
+        (0, _) => RopeScaling::Auto,
+        (1, _) => RopeScaling::Off,
+        (2, _) => RopeScaling::Yarn(None),
+        (3, f) if f.is_finite() && f > 1.0 => RopeScaling::Yarn(Some(f)),
+        _ => return Err(bad("invalid worker positions")),
+    };
     cfg.prefix_slots = u64::from(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
@@ -1560,16 +1577,22 @@ mod tests {
 
     #[test]
     fn a_seed_owner_opens_with_one_width_and_no_drafter() {
-        let round = |client: &Client| -> io::Result<EngineConfig> {
+        let scaled = |client: &Client, rope: RopeScaling| -> io::Result<EngineConfig> {
             let (a, b) = UnixStream::pair().unwrap();
             let mut w = Link::new(a).unwrap();
-            let cfg = EngineConfig::new("model".into(), "kernels".into());
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.rope_scaling = rope;
             client.open(&mut w, &cfg).unwrap();
             w.flush().unwrap();
             let mut child = EngineConfig::new("model".into(), "kernels".into());
             configure(&mut Link::new(b).unwrap(), &mut child)?;
             Ok(child)
         };
+        let round = |client: &Client| scaled(client, RopeScaling::Auto);
+        // the positions the parent planned reach the worker
+        for rope in [RopeScaling::Auto, RopeScaling::Off, RopeScaling::Yarn(None), RopeScaling::Yarn(Some(2.5))] {
+            assert_eq!(scaled(&seed_client(), rope).unwrap().rope_scaling, rope);
+        }
         let spec = round(&seed_client()).unwrap().spec.unwrap();
         assert!(matches!(spec.method, SpecMethod::DFusion));
         assert_eq!(spec.draft_k, [7]);

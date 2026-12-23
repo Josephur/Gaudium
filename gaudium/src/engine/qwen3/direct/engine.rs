@@ -180,7 +180,6 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     }
     if cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
-        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
@@ -193,7 +192,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, extended positions, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without calibration, a K/V scale table, steering or patches".into());
     }
     Ok(())
 }
@@ -250,6 +249,8 @@ pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
 // The qualified dense target at the requested weight and K/V precision.
 fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
+    // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
+    RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
 }
 
