@@ -18,6 +18,10 @@ pub(crate) mod direct_batch_worker;
 mod graph_shared;
 mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_load;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_order;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
