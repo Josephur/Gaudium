@@ -75,7 +75,7 @@ pub(super) fn cast(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<(
     Ok((p, args))
 }
 
-const ROWS: [u32; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+const ROWS: [u32; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
 
 // TODO(rusty-bends-overhaul): one table entry per output column; the raw
 // product and the scaled output are disjoint spans of the same extent.
@@ -129,7 +129,7 @@ mod tests {
     fn casts_and_scales_validate_their_own_views() -> Result<()> {
         let mut a = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).map_err(|e| format!("{e:?}"))?;
         let mut take = |b| a.persistent(b, CACHE_LINE).map_err(|e| format!("{e:?}"));
-        for rows in [1, 2, 4, 8, 64] {
+        for rows in [1, 2, 4, 8, 64, 512] {
             let (x, t, y) = (take(2 * 2048 * rows)?, take(2 * 2048)?, take(2048 * rows)?);
             let (p, args) = cast(rows as u32, 2048, x, t, y)?;
             assert_eq!(cast_lanes(p.file), Some(2048));

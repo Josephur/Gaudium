@@ -17,7 +17,7 @@ use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
 use gaudium::engine::{load_engine, GenEngine};
-use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, store_act_scales};
+use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_scales, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
 use gaudium::server::{
@@ -1142,8 +1142,9 @@ fn print_usage() {
          \x20                       Overrides the inherited SCAL patch and clears the private\n\
          \x20                       image path in those children only.\n\
          \x20 GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels\n\
-         \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
-         \x20                       lookup beside the binary.\n\
+         \x20                       (mg_*_gaudi2.o). Without it they come from --kernels\n\
+         \x20                       where it holds them, else from mg-kernels beside the\n\
+         \x20                       binary or build/mg-kernels.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/target token comparisons to stderr.\n\
          \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
@@ -1427,8 +1428,7 @@ fn print_usage() {
          \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
          \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
          \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
-         \x20                       BF16's (experts only: 0.7 %). FP8 reads prompts slower:\n\
-         \x20                       it has no wide prompt tiles yet.\n\
+         \x20                       BF16's (experts only: 0.7 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\
@@ -1465,7 +1465,8 @@ fn print_usage() {
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
-         \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
+         \x20                       GAUDIUM_MG_KERNELS, else --kernels, else mg-kernels beside\n\
+         \x20                       the binary.\n\
          \x20                       In --serve, one lane keeps the last prompt in HBM: --prefix-cache\n\
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
@@ -1993,14 +1994,21 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
-         \x20                       message in the model's chat template\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a\n\
+         \x20                       conversation in the model's chat template: a user message,\n\
+         \x20                       the model's answer and another user message\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
+         \x20 --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the\n\
+         \x20                       ordinary BF16 prompt programs, the same operands read back\n\
+         \x20 --check <table>       Measure only: how many values of the prompts each scale of this\n\
+         \x20                       table would clip. Fails when one clips or a site has no scale.\n\
+         \x20                       (Without it the table at --out, where there is one, is held\n\
+         \x20                       against the prompts before it is replaced.)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-site diagnostics\n\
          \n\
          K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`\n\
@@ -2008,8 +2016,9 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
-         \x20                       message in the model's chat template\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a\n\
+         \x20                       conversation in the model's chat template: a user message,\n\
+         \x20                       the model's answer and another user message\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
@@ -4435,7 +4444,9 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut verbose = false;
-    let mut mg_h6: Option<PathBuf> = None;
+    // the Direct engine that measures, and its coefficients
+    let mut direct: Option<(bool, PathBuf)> = None;
+    let mut check: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -4448,7 +4459,12 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
-            "--mg-direct" => mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?)),
+            "--mg-direct" | "--q3-direct" => {
+                if direct.replace((flag == "--mg-direct", next_val(&mut i, flag)?.into())).is_some() {
+                    return Err("name one Direct engine, once".into());
+                }
+            }
+            "--check" => check = Some(next_val(&mut i, "--check")?.into()),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
             "--prompt-ids-file" => id_files.push(next_val(&mut i, "--prompt-ids-file")?),
@@ -4468,15 +4484,26 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    // Direct-SCAL loads take their kernels from the engine's own directory.
-    let kernels_dir = match (kernels_dir, &mg_h6) {
+    // Direct Muse Glimmer has a place of its own to look when no directory is named.
+    let kernels_dir = match (kernels_dir, &direct) {
         (Some(d), _) => d,
-        (None, Some(_)) => PathBuf::new(),
-        (None, None) => {
+        (None, Some((true, _))) => PathBuf::new(),
+        (None, _) => {
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
+    if check.is_some() && out.is_some() {
+        return Err("--check measures a table and writes none: leave --out away".into());
+    }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
+    // the table the new measurement is held against: read before any card time
+    let known = match &check {
+        Some(path) => Some((path.clone(), load_act_scales(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
+        None => load_act_scales(&out).ok().map(|t| (out.clone(), t)),
+    };
+    if check.is_some() && known.as_ref().is_some_and(|(_, t)| t.is_empty()) {
+        return Err("the --check table has no scales".into());
+    }
 
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
@@ -4492,11 +4519,13 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
+    let mut engine: Box<dyn GenEngine> = match &direct {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
+        Some((true, h6)) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Some((false, h6)) => gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
+        Some(_) => return Err("the Direct engines require Linux x86-64".into()),
         None => load_engine(&cfg)?,
     };
     let params = Qwen3GenParams {
@@ -4525,11 +4554,23 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
             report.ttft_ms
         );
     }
-    let table = engine
+    let measured = engine
         .fp8_calibration()
         .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
+    let table = measured.table();
     if table.is_empty() {
         return Err("calibration measured no site (prompts of one token run no prefill)".into());
+    }
+    if let Some((path, known)) = &known {
+        let (clips, missing) = measured.against(known);
+        let lost = clips.iter().filter(|c| c.any()).count();
+        for c in clips.iter().filter(|c| verbose || c.any()) {
+            println!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+        }
+        println!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale", path.display(), clips.len(), missing.len());
+        if check.is_some() {
+            return if lost == 0 && missing.is_empty() { Ok(()) } else { Err("the table does not fit these texts: calibrate again with texts like them".into()) };
+        }
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;

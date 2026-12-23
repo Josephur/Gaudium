@@ -12,7 +12,7 @@ use super::super::vision::{
 use super::layout::Drafter;
 use super::runtime::EmbedRows;
 use super::{
-    default_kernels_dir,
+    kernels_dir,
     prompt::{self, Prompt, Ran, Reuse},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_calibrate::Calibration,
         direct_image::{image_ids, image_runs, ImageLimits},
         direct_prefix::{Disk, Snapshots},
         direct_vit::{DirectVit, Tower},
@@ -310,7 +311,7 @@ struct Load {
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
     fp8: Option<super::runtime::Fp8Files>,
     /// FP8 calibration load: the running activation statistics.
-    calib: Option<Arc<Mutex<ActCalibrator>>>,
+    calib: Option<Calibration>,
 }
 
 // None answers a seed request with a one-row step. A failed or
@@ -429,7 +430,7 @@ pub(super) struct Engine {
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
-    calib: Option<Arc<Mutex<ActCalibrator>>>,
+    calib: Option<Calibration>,
 }
 
 fn record_failure(teardown: &Teardown, why: &str) {
@@ -495,9 +496,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     let fp8 = cfg.precision.dense_fp8(false).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8",
     )?;
-    if cfg.fp8_calibrate && (fp8 || cfg.lanes > 1 || cfg.spec.is_some()) {
-        return Err("a Direct Muse Glimmer FP8 calibration pass runs the BF16 weights on 1 lane without speculation".into());
-    }
+    Calibration::of(cfg, fp8)?;
     let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     if model.family != ModelFamily::MuseGlimmer || model.fp8_quantized
@@ -655,38 +654,18 @@ fn calibrate_request(
     req: &Request,
     embeds: &EmbedRows,
     spec: &ModelSpec,
-    cal: &Mutex<ActCalibrator>,
+    cal: &Calibration,
     live: &crate::live_report::LiveReporter,
 ) -> Reply<GenReport> {
-    let prompt = &req.prompt;
-    live.begin_request(prompt.len() as u64, "Muse Glimmer Direct-SCAL", "FP8 calibration");
-    let t0 = Instant::now();
-    let mut acc = cal.lock().unwrap_or_else(|e| e.into_inner());
-    let rows = BLOCK;
-    let mut pos = 0usize;
-    while pos < prompt.len() {
-        if req.stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let n = (prompt.len() - pos).min(rows);
+    live.begin_request(req.prompt.len() as u64, "Muse Glimmer Direct-SCAL", "FP8 calibration");
+    cal.run(&req.prompt, BLOCK, &req.stop, |t, pos| {
         let mut tokens = [0u32; BLOCK];
-        tokens[..n].copy_from_slice(&prompt[pos..pos + n]);
-        let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
-        for r in 0..n {
-            if let Some(row) = embeds.at((pos + r) as u32) {
-                chunk_embeds.push((r as u32, row));
-            }
-        }
+        tokens[..t.len()].copy_from_slice(t);
+        let rows = (0..t.len()).filter_map(|r| Some((r as u32, embeds.at((pos + r) as u32)?)));
         resident
-            .block_pass_calibrate(&tokens, pos as u32, n, &chunk_embeds, spec, &mut acc)
-            .map_err(|e| format!("Muse Glimmer FP8 calibration at {pos}: {e}"))?;
-        pos += n;
-    }
-    let mut report = GenReport::default();
-    report.prompt_tokens = prompt.len();
-    report.ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
-    report.stopped_by_cancel = pos < prompt.len();
-    Ok(report)
+            .block_pass_calibrate(&tokens, pos as u32, t.len(), &rows.collect::<Vec<_>>(), spec, cal)
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// One request on the plain `K = 0` loop. An error is a device failure.
@@ -1318,13 +1297,11 @@ pub(super) fn load_owner(
     tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
     let drafter = drafter_of(cfg, mode, spec.fp8_weights);
-    let kernels_dir = default_kernels_dir();
+    let kernels_dir = kernels_dir(&cfg.kernels_dir);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
-    let calib = cfg
-        .fp8_calibrate
-        .then(|| Arc::new(Mutex::new(ActCalibrator::new())));
+    let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let prefix_stats = Stats::default();
     let load = Load {
         model_dir: cfg.model_dir.clone(),
@@ -1631,9 +1608,8 @@ impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.model
     }
-    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
-        let cal = self.calib.as_ref()?;
-        Some(cal.lock().unwrap_or_else(|e| e.into_inner()).table())
+    fn fp8_calibration(&self) -> Option<ActCalibrator> {
+        self.calib.as_ref().map(Calibration::measured)
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
         self.mode.info(self.drafter)

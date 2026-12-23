@@ -1705,3 +1705,28 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
     assert_eq!(seen, [true; 2], "both outcomes");
     Ok(())
 }
+
+/// Every input of every layer's products is still there after the section that writes it, for a
+/// model with recurrent layers and one without, on one page of positions and on several.
+#[test]
+fn the_prompt_programs_leave_every_calibration_site() -> Result<()> {
+    for (s, _) in [model(false), model_8b()] {
+        for ctx in [KV_CHUNK, 2 * KV_CHUNK] {
+            let gs = seed_graphs(&s, program_context(ctx));
+            let l = layout::Layout::plan_seed_ctx(&gs, false, ctx, false)?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            for (t, g) in gs.iter().filter(|(t, _)| matches!(t, 64 | 128)) {
+                let v = l.bind(slab, *t, false)?;
+                let parts = step::lower(g, v, &mut step::Library::unread(), "".as_ref(), false)?;
+                let sites = step::sites::sites(g, v, &parts, &s)?;
+                assert_eq!(sites.len(), parts.len());
+                let names: std::collections::BTreeSet<_> = sites.iter().flatten().map(|x| x.name.as_str()).collect();
+                assert_eq!((names.len(), sites.iter().flatten().count()), (4 * s.n_layers as usize, 4 * s.n_layers as usize));
+                // one section for the whole prompt would have written over the early layers
+                let whole = &parts[..1];
+                assert!(step::sites::sites(g, v, whole, &s).err().unwrap().to_string().contains("writes over"));
+            }
+        }
+    }
+    Ok(())
+}

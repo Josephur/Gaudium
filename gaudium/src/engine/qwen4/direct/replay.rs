@@ -432,6 +432,7 @@ macro_rules! wide_kernels {
             match guid {
                 "gaudium_gdn_gate"
                 | "gaudium_gdn_post"
+                | "gaudium_gdn_post_fp8"
                 | "gaudium_ple_gate"
                 | "gaudium_attn_prep"
                 | "gaudium_qsa_prep"
@@ -440,7 +441,8 @@ macro_rules! wide_kernels {
                 | "gaudium_qsa_gather"
                 | "gaudium_qsa_sp_softmax"
                 | "gaudium_qsa_sp_out"
-                | "gaudium_attn_post_f32" => match rows {
+                | "gaudium_attn_post_f32"
+                | "gaudium_attn_post_f32_fp8" => match rows {
                     $($rows => width!($rows, 64)(guid),)+
                     _ => None,
                 },

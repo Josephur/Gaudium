@@ -94,17 +94,34 @@ pub(super) const DG_KP: u32 = 1664;
 pub(super) const DG_MASK_TOKEN: u32 = 201_818;
 pub(super) const SELECTOR_RANK: u32 = 256;
 
-pub(super) fn default_kernels_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("GAUDIUM_MG_KERNELS") {
-        return std::path::PathBuf::from(dir);
+/// The directory of this engine's kernels: `GAUDIUM_MG_KERNELS`, else `asked` (`--kernels`) where it
+/// holds them, else `mg-kernels` beside the binary, else `build/mg-kernels`.
+pub(super) fn kernels_dir(asked: &std::path::Path) -> std::path::PathBuf {
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("mg-kernels")));
+    pick_kernels(std::env::var_os("GAUDIUM_MG_KERNELS").filter(|v| !v.is_empty()).map(Into::into), asked, beside)
+}
+
+fn pick_kernels(named: Option<std::path::PathBuf>, asked: &std::path::Path, beside: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    named
+        .or_else(|| asked.join("mg_embed_gaudi2.o").is_file().then(|| asked.to_path_buf()))
+        .or_else(|| beside.filter(|d| d.is_dir()))
+        .unwrap_or_else(|| "build/mg-kernels".into())
+}
+
+#[test]
+fn the_kernels_come_from_the_variable_then_the_option_then_beside_the_binary() {
+    let root = std::env::temp_dir().join(format!("gaudium-mg-kernels-{}", std::process::id()));
+    let (asked, beside, bare) = (root.join("asked"), root.join("beside"), root.join("bare"));
+    for d in [&asked, &beside, &bare] {
+        std::fs::create_dir_all(d).unwrap();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("mg-kernels");
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-    }
-    std::path::PathBuf::from("build/mg-kernels")
+    std::fs::write(asked.join("mg_embed_gaudi2.o"), "").unwrap();
+    let pick = |named: Option<&str>, asked: &std::path::Path, beside: &std::path::Path| pick_kernels(named.map(Into::into), asked, Some(beside.into()));
+    assert_eq!(pick(Some("named"), &asked, &beside), std::path::PathBuf::from("named"));
+    assert_eq!(pick(None, &asked, &beside), asked);
+    // a directory without this engine's kernels, or none, changes nothing
+    assert_eq!(pick(None, &bare, &beside), beside);
+    assert_eq!(pick(None, "".as_ref(), &beside), beside);
+    assert_eq!(pick(None, &bare, &root.join("none")), std::path::PathBuf::from("build/mg-kernels"));
+    std::fs::remove_dir_all(root).unwrap();
 }
