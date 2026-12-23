@@ -163,7 +163,7 @@ mod tests {
         let d = dims(&b31()).unwrap();
         let geo = super::super::tests::geo(G4vKind::Tower, 280);
         let tower = image::tower(&geo).unwrap().unwrap();
-        assert_eq!((tower.slots, tower.merge, tower.turns), (4096, 9, 2));
+        assert_eq!((tower.slots, tower.merge, tower.turns), (2560, 9, 2));
         let split = DirectVit::hbm_split(&tower).unwrap();
         let of = |soft| {
             let draft = Draft { d: assist(&d).decoder_dims(&d), k: 4 };

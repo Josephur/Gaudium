@@ -29,6 +29,10 @@ pub(super) const SOFTMAX: usize = 1;
 pub(super) const JOIN: usize = 2;
 pub(super) const RESIDUAL: usize = 3;
 pub(super) const GELU: usize = 4;
+/// The softmax for up to [`HELD_KEYS`] keys, of the layer forms whose table has it.
+pub(super) const HELD_SOFTMAX: usize = 5;
+/// Keys of a row whose exponentials fit the local memory of `vit_softmax_held`.
+pub(super) const HELD_KEYS: u32 = 4096;
 
 /// The kernels of a tower's layers. Both tables name the same step in the same place.
 pub(super) fn table(form: Form) -> &'static [TableKernel] {
@@ -54,7 +58,7 @@ const JOIN_KERNEL: TableKernel = TableKernel {
     validate: join,
 };
 
-static SANDWICH: [TableKernel; 5] = [
+static SANDWICH: [TableKernel; 6] = [
     TableKernel {
         file: "vit_normheads_gaudi2.o",
         pin: pin("d871be9016be401046f7b50806d1be25c069805d653bbdfd136203a650689cd3fb648ec85bc5d36a68087bbed4d2d519"),
@@ -72,6 +76,12 @@ static SANDWICH: [TableKernel; 5] = [
         validate: sandwich,
     },
     GATED_GELU,
+    TableKernel {
+        file: "vit_softmax_held_gaudi2.o",
+        pin: pin("4bab1f4838659683eb812d1a2139df719842ab81284074998e916f3dccfec28275e131ad044892f696943ec9d723082c"),
+        validate: held_softmax,
+        ..SOFTMAX_KERNEL
+    },
 ];
 
 static KERNELS: [TableKernel; 5] = [
@@ -191,6 +201,13 @@ fn softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> 
     exact(t, &[(F32, &[k, r]), (I32, &[2, r]), (Bf16, &[k, r])], 1, [r, 1], sp)
 }
 
+// TODO(rusty-bends-overhaul): vit_softmax_held touches what vit_softmax does and holds the
+// exponentials of one row of K <= HELD_KEYS keys in its local memory (64 vectors).
+fn held_softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    check(t.first().is_some_and(|t| t.size[0] <= HELD_KEYS))?;
+    softmax(t, s, sp)
+}
+
 // TODO(rusty-bends-overhaul): vit_join copies every vector of a {128, N, H} once.
 fn join(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [_, n, h, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -258,6 +275,10 @@ mod tests {
         let (s, r, p) = (view(0, F32, &[4096, 2048]), view(1, I32, &[2, 2048]), view(2, Bf16, &[4096, 2048]));
         assert_eq!(softmax(&[s, r, p], &[], &rows_space(2048)), Ok(()));
         assert!(softmax(&[s, view(1, I32, &[2, 1024]), p], &[], &rows_space(2048)).is_err());
+        assert_eq!(held_softmax(&[s, r, p], &[], &rows_space(2048)), Ok(()));
+        let more = [view(0, F32, &[4224, 2048]), r, view(2, Bf16, &[4224, 2048])];
+        assert_eq!(softmax(&more, &[], &rows_space(2048)), Ok(()));
+        assert!(held_softmax(&more, &[], &rows_space(2048)).is_err());
         assert!(softmax(&[view(0, F32, &[4000, 2048]), r, view(2, Bf16, &[4000, 2048])], &[], &rows_space(2048)).is_err());
 
         let (x, y, w) = (view(0, F32, &[1536, 4096]), view(1, Bf16, &[1536, 4096]), view(2, F32, &[1536]));

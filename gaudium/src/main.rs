@@ -1507,7 +1507,7 @@ fn print_usage() {
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
          \x20                       ordered embeddings (the E sizes), FP8 K/V and audio\n\
          \x20                       encoders are refused for now. 31B takes images through\n\
-         \x20                       its vision tower (1.8 GiB of HBM; --no-vision leaves it\n\
+         \x20                       its vision tower (1.6 GiB of HBM; --no-vision leaves it\n\
          \x20                       out); 12B, which has no towers, takes images and audio\n\
          \x20                       clips. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\

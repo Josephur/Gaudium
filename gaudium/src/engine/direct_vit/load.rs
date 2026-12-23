@@ -1,7 +1,7 @@
 //! Checkpoint weights in the layouts the encoder's programs read.
 use super::kernels::LANES;
 use super::plan::Tower;
-use super::{is_panel, Result};
+use super::Result;
 use crate::fp8::f32_to_bf16_rne;
 
 /// A norm's weight, and its bias (empty where the tower's norms have none).
@@ -126,8 +126,8 @@ pub(super) fn head_bias(bias: &[f32], t: &Tower) -> Result<Vec<u8>> {
 
 /// Where the program reads `weight[output][input]`: `[inputs][outputs]` for a short reduction,
 /// `[outputs][inputs]` for a panel.
-fn place(p: &Projection, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-    let panel = is_panel(k, n);
+fn place(p: &Projection, t: &Tower, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
+    let panel = t.is_panel(k, n);
     let (k, n) = (k as usize, n as usize);
     if p.inputs > k || p.outputs() > n {
         return Err("vision weight does not fit its product".into());
@@ -150,7 +150,7 @@ pub(super) fn to_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.outputs() != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, [t.width, t.heads * LANES], |i| i, |c| column(c, t))
+    place(p, t, [t.width, t.heads * LANES], |i| i, |c| column(c, t))
 }
 
 /// The projection from the joined heads.
@@ -159,10 +159,10 @@ pub(super) fn from_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.inputs != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, [t.heads * LANES, t.width], |c| column(c, t), |o| o)
+    place(p, t, [t.heads * LANES, t.width], |c| column(c, t), |o| o)
 }
 
 /// A projection padded with zeros to `[k, n]`.
-pub(super) fn stored(p: &Projection, k: u32, n: u32) -> Result<Vec<u8>> {
-    place(p, [k, n], |i| i, |o| o)
+pub(super) fn stored(p: &Projection, t: &Tower, [k, n]: [u32; 2]) -> Result<Vec<u8>> {
+    place(p, t, [k, n], |i| i, |o| o)
 }

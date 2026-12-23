@@ -30,6 +30,7 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         adapter_tanh: false,
         activations: 1,
         routed: false,
+        loops: false,
     })
 }
 

@@ -12,8 +12,14 @@ pub(super) const BLOCK_ROWS: u32 = 1024;
 /// Slots of one run come in steps of this many; the attention product takes at most 8,192 keys.
 const SLOT_STEP: u32 = 4096;
 const MAX_SLOTS: u32 = 8192;
+/// The same of a [`Tower::loops`] encoder: a row loop takes 512 rows a step and at least two of them, and covers a product
+/// of up to 4,096 keys whole.
+const LOOP_STEP: u32 = 512;
+const LOOP_KEYS: u32 = 4096;
 /// Outputs of a dense product step.
 const OUTPUT_STEP: u32 = super::PANEL_OUTPUTS;
+/// Two vectors, what the gated activation takes at once.
+const GATED_STEP: u32 = 256;
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 
 /// What the layers of a tower are made of.
@@ -60,12 +66,30 @@ pub(crate) struct Tower {
     /// For a session with routed matrix-engine firmware. It takes no tiled windows and holds fewer
     /// commands, so programs over one block of rows and one head serve the whole layer.
     pub(crate) routed: bool,
+    /// The products run as hardware loops over whole panels of rows, their weights stored
+    /// `[outputs, inputs]`, instead of one command for every 64 rows and 128 outputs. For towers
+    /// without an adapter, on the stock matrix-engine firmware.
+    // The towers with an adapter were qualified on tiles and keep them until they are measured again.
+    pub(crate) loops: bool,
 }
 
 impl Tower {
     /// The slots a run needs for images of up to `patches`.
     pub(crate) fn slots_for(patches: u64) -> u32 {
         patches.next_multiple_of(u64::from(SLOT_STEP)).clamp(u64::from(SLOT_STEP), u64::from(MAX_SLOTS)) as u32
+    }
+
+    /// [`Self::slots_for`] of a [`Self::loops`] encoder.
+    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them, is a multiple of
+    // LOOP_STEP and at least two steps.
+    pub(crate) fn loop_slots(patches: u64) -> u32 {
+        patches.next_multiple_of(u64::from(LOOP_STEP)).clamp(u64::from(2 * LOOP_STEP), u64::from(MAX_SLOTS)) as u32
+    }
+
+    /// Whether a product of `k` inputs and `n` outputs runs as a panel, over a weight stored
+    /// `[n, k]`. Otherwise the weight is stored `[k, n]`.
+    pub(super) fn is_panel(&self, k: u32, n: u32) -> bool {
+        self.loops || k >= PANEL_INPUTS && n.is_multiple_of(OUTPUT_STEP)
     }
 
     /// Whether one run holds an image of `patches`.
@@ -86,7 +110,11 @@ impl Tower {
     /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so
     /// the matrix and vector engines still work on different ones.
     pub(super) fn score_rows(&self) -> u32 {
-        if self.routed { SCORE_ROWS / 2 } else { SCORE_ROWS }
+        match (self.routed, self.loops) {
+            (true, _) => SCORE_ROWS / 2,
+            (_, true) if self.slots <= LOOP_KEYS => self.slots,
+            _ => SCORE_ROWS,
+        }
     }
 
     pub(super) fn layers(&self) -> usize {
@@ -95,7 +123,7 @@ impl Tower {
 
     /// The MLP's inner width as stored: padded with zero channels to a product step.
     pub(super) fn inner(&self) -> u32 {
-        self.mlp.next_multiple_of(OUTPUT_STEP)
+        self.mlp.next_multiple_of(if self.loops { GATED_STEP } else { OUTPUT_STEP })
     }
 
     pub(crate) fn tokens(&self) -> u32 {
@@ -120,10 +148,11 @@ impl Tower {
             && self.mlp > 0
             && !self.whole.is_empty()
             && self.eps > 0.0
-            && self.slots.is_multiple_of(SLOT_STEP)
-            && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots)
+            && match self.loops {
+                true => !self.routed && steps == 0 && self.slots.is_multiple_of(LOOP_STEP) && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots),
+                false => self.slots.is_multiple_of(SLOT_STEP) && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots) && self.slots.is_multiple_of(BLOCK_ROWS),
+            }
             && self.merge > 0
-            && self.slots.is_multiple_of(BLOCK_ROWS)
             // the gated activation has the tanh form alone
             && (self.form == Form::PreNorm || self.gelu_tanh)
             && (steps == 0

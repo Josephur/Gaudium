@@ -2263,8 +2263,44 @@ static std::string case_vit_sandwich(Glue& g) {
     return vit_near(h, want, "normed rows");
 }
 
+// Both forms of the encoder's softmax on the same scores: the formula, zero outside a row's range, and the same bits.
+static std::string case_vit_softmax(Glue& g) {
+    constexpr size_t K = 2560, N = 24;
+    std::mt19937 rng(12);
+    std::normal_distribution<float> normal(0.f, 6.f);
+    Buf s(DATA_F32, {K, N}), r(DATA_I32, {2, N}), p(DATA_BF16, {K, N}), q(DATA_BF16, {K, N});
+    for (size_t i = 0; i < K * N; ++i) s.f32()[i] = normal(rng);
+    const int ranges[][2] = {{0, 2304}, {0, 1}, {1000, 1129}, {0, 2560}, {2559, 2560}, {64, 128}};
+    for (size_t n = 0; n < N; ++n)
+        for (int e = 0; e < 2; ++e) reinterpret_cast<int32_t*>(r.f32())[2 * n + e] = ranges[n % 6][e];
+    std::string err = simulate(g, "vit_softmax", {&s, &r}, {&p}, {}, nullptr, false, N);
+    if (err.empty()) err = simulate(g, "vit_softmax_held", {&s, &r}, {&q}, {}, nullptr, false, N);
+    if (!err.empty()) return err;
+    for (size_t n = 0; n < N; ++n) {
+        const size_t lo = ranges[n % 6][0], hi = ranges[n % 6][1];
+        double top = -1e30, sum = 0;
+        for (size_t k = lo; k < hi; ++k) top = std::max(top, double(s.f32()[n * K + k]));
+        for (size_t k = lo; k < hi; ++k) sum += std::exp(s.f32()[n * K + k] - top);
+        for (size_t k = 0; k < K; ++k) {
+            const size_t j = k % 128, at = n * K + k - j + (j < 64 ? 2 * j : 2 * j - 127);
+            const double want = k < lo || k >= hi ? 0 : std::exp(s.f32()[n * K + k] - top) / sum, got = bf16_to_f32(p.bf16()[at]);
+            if (p.bf16()[at] != q.bf16()[at]) return "the forms differ at key " + std::to_string(k) + " of row " + std::to_string(n);
+            if (std::fabs(got - want) > want * 0.0045 + 1e-30) return "key " + std::to_string(k) + " of row " + std::to_string(n) + " is " + std::to_string(got) + ", not " + std::to_string(want);
+        }
+    }
+    // the rows of one image alone, for the count
+    for (size_t n = 0; n < N; ++n) { reinterpret_cast<int32_t*>(r.f32())[2 * n] = 0; reinterpret_cast<int32_t*>(r.f32())[2 * n + 1] = 2304; }
+    err = simulate(g, "vit_softmax", {&s, &r}, {&p}, {}, nullptr, false, N);
+    const auto twice = g_cycles;
+    if (err.empty()) err = simulate(g, "vit_softmax_held", {&s, &r}, {&q}, {}, nullptr, false, N);
+    if (!err.empty()) return err;
+    if (p.bytes != q.bytes) return "the forms differ on whole blocks";
+    g_note = "24 rows of 2304 keys: " + std::to_string(g_cycles) + " cycles with the exponentials held, " + std::to_string(twice) + " without";
+    return "";
+}
 
 static const Case CASES[] = {
+    {"vit_softmax", case_vit_softmax},
     {"vit_normheads", case_vit_normheads},
     {"vit_sandwich", case_vit_sandwich},
     {"direct_shortlist", case_direct_shortlist},

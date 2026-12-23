@@ -20,7 +20,9 @@ pub(crate) use load::{AdapterWeights, LayerWeights, Norm, Projection, SandwichWe
 pub(crate) use plan::{Form, Tower};
 
 use crate::engine::direct_abi::{TableKernels, TableTexts};
+use crate::engine::direct_dense;
 use crate::engine::direct_load::{self, check_stop};
+use crate::engine::direct_trace::run_marked;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
@@ -28,7 +30,7 @@ use g2cf_exec::{
     tpc::{Element, IndexSpace},
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
-use kernels::{rows_space, space, CORES, GELU, HEADS, JOIN, LANES, RESIDUAL, SOFTMAX};
+use kernels::{rows_space, space, CORES, GELU, HEADS, HELD_KEYS, HELD_SOFTMAX, JOIN, LANES, RESIDUAL, SOFTMAX};
 use plan::{Activation, Layout, Rows, BLOCK_ROWS, SCORE_SLOTS};
 use std::path::Path;
 
@@ -44,12 +46,6 @@ const PANEL_INPUTS: u32 = 4096;
 const COPY_BYTES: u64 = 8 << 20;
 /// Outputs of a panel come in steps of this many.
 const PANEL_OUTPUTS: u32 = 512;
-
-/// Whether a product of `k` inputs and `n` outputs runs as a panel, over a weight stored `[n, k]`.
-/// Otherwise the weight is stored `[k, n]`.
-fn is_panel(k: u32, n: u32) -> bool {
-    k >= PANEL_INPUTS && n.is_multiple_of(PANEL_OUTPUTS)
-}
 
 fn bf(s: Span, stride: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), stride)
@@ -179,16 +175,18 @@ impl Graph {
         false
     }
 
-    /// `c [m, n] = a [m, k] x w`, in as many products as the rows need. [`is_panel`] names the
-    /// weight's layout.
-    fn project(&mut self, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Result<()> {
-        let panel = is_panel(k, n);
+    /// `c [m, n] = a [m, k] x w`, in as many products as the rows need. [`Tower::is_panel`] names
+    /// the weight's layout.
+    fn project(&mut self, t: &Tower, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Result<()> {
+        let panel = t.is_panel(k, n);
         // One step of a program holds at most 127 tiles, of 64 rows by 256 outputs without a panel.
         let step = if panel { PANEL_ROWS } else { PRODUCT_ROWS / n.div_ceil(2048).next_power_of_two() };
         for at in (0..m).step_by(step as usize) {
             let rows = step.min(m - at);
             let (a, c) = (rows_of(a, k, 2, at, rows)?, rows_of(c, n, 2, at, rows)?);
-            let op = if panel {
+            let op = if t.loops {
+                direct_dense::bf16_nk(rows, k, n, [a, w, c])?
+            } else if panel {
                 let g = Gemm::bf16_panel_nk(rows, k, n, bf(a, k), bf(w, k), bf(c, n))?;
                 match self.mode {
                     Mode::Windows => g.with_panel_walk(512, n, false).unwrap_or(g),
@@ -373,14 +371,14 @@ impl DirectVit {
                 self.put(session, *beside, &bytes)?;
             }
             self.put(session, to.out.0, &load::from_heads(&w.out, t)?)?;
-            self.put(session, to.up, &load::stored(&w.up, t.width, t.inner())?)?;
-            self.put(session, to.down.0, &load::stored(&w.down, t.inner(), t.width)?)?;
+            self.put(session, to.up, &load::stored(&w.up, t, [t.width, t.inner()])?)?;
+            self.put(session, to.down.0, &load::stored(&w.down, t, [t.inner(), t.width])?)?;
             let [out, down] = w.sandwich.as_ref().map_or([&w.out.bias, &w.down.bias], |s| [&s.attended, &s.down]);
             self.put(session, to.out.1, &load::lane_bytes(out, t.width)?)?;
             self.put(session, to.down.1, &load::lane_bytes(down, t.width)?)?;
             match (to.act, &w.sandwich) {
                 (Activation::Bias(to), _) => self.put(session, to, &load::lane_bytes(&w.up.bias, t.inner())?)?,
-                (Activation::Gate(to), Some(s)) => self.put(session, to, &load::stored(&s.gate, t.width, t.inner())?)?,
+                (Activation::Gate(to), Some(s)) => self.put(session, to, &load::stored(&s.gate, t, [t.width, t.inner()])?)?,
                 (Activation::Gate(_), None) => return Err("a gated vision layer without its gate".into()),
             }
         }
@@ -395,7 +393,7 @@ impl DirectVit {
         }
         for (i, w) in adapter.iter().enumerate() {
             let [k, n] = t.adapter_step(i);
-            self.put(session, self.layout.adapter[i].weight, &load::stored(&w.projection, k, n)?)?;
+            self.put(session, self.layout.adapter[i].weight, &load::stored(&w.projection, t, [k, n])?)?;
             self.put(session, self.layout.adapter[i].bias, &load::lane_bytes(&w.projection.bias, n)?)?;
         }
         for zero in [self.layout.zero_rows, self.layout.zero_bias, self.layout.input].into_iter().chain(self.layout.merged) {
@@ -503,7 +501,8 @@ impl DirectVit {
         let layer: Vec<&PreparedDag> = self.layer.iter().flat_map(|s| s.sequence(total)).collect();
         let layers = self.fetch.iter().flat_map(|fetch| std::iter::once(fetch).chain(layer.iter().copied()));
         let programs: Vec<&PreparedDag> = self.start.iter().chain(layers).collect();
-        session.run_sequence(&programs)?;
+        // Row loops do without a wait on the host after every window of a program.
+        run_marked(session, &programs, t.loops, "vision layers")?;
         let used = u32::try_from(total)?;
         let out = match t.form {
             Form::PreNorm => self.get(session, rows_of(self.layout.h, t.width, 2, 0, used)?)?,
@@ -761,7 +760,7 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
     let (n, wide) = (r.n, t.heads * LANES);
     let elements = t.head_dim as f32;
     for (j, (weight, beside)) in l.live.qkv.iter().enumerate() {
-        g.project([n, t.width, wide], r.h, *weight, r.flat[j])?;
+        g.project(t, [n, t.width, wide], r.h, *weight, r.flat[j])?;
         let turn = if j == 2 { r.no_turn } else { r.turn };
         // The softmax keeps the keys of 128 rows in the lane order of its weights.
         let rows = u32::from(j == 2);
@@ -777,6 +776,11 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
         g.push(op, &[r.flat[j], *beside, turn], &[r.heads[j]]);
     }
     Ok(())
+}
+
+/// The kernel that turns a tower's scores into weights.
+fn softmax(t: &Tower) -> usize {
+    if t.loops && t.slots <= HELD_KEYS { HELD_SOFTMAX } else { SOFTMAX }
 }
 
 /// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
@@ -799,12 +803,28 @@ fn attend(
         let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
         let (q, out) = (rows_of(q, LANES, 2, at, rows)?, rows_of(out, LANES, 2, at, rows)?);
         let range = rows_of(l.ranges, 2, 4, at, rows)?;
-        let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
-        let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
-        g.push(Operation::Fp32(op), &[q, keys], &[scores]);
-        let op = b.launch(SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
+        if t.loops {
+            for op in direct_dense::f32_rows(rows, LANES, n, BLayout::Nk, [q, keys, scores])? {
+                g.push(op, &[q, keys], &[scores]);
+            }
+        } else {
+            let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
+            let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
+            g.push(Operation::Fp32(op), &[q, keys], &[scores]);
+        }
+        let op = b.launch(softmax(t), &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
         g.push(op, &[scores, range], &[weights]);
-        let op = Gemm::bf16(rows, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
+        weigh(g, [rows, n], weights, values, out)?;
+    }
+    Ok(())
+}
+
+/// `out [rows, LANES] = weights [rows, n] x values [n, LANES]`, 2,048 rows a product.
+fn weigh(g: &mut Graph, [rows, n]: [u32; 2], weights: Span, values: Span, out: Span) -> Result<()> {
+    for at in (0..rows).step_by(PRODUCT_ROWS as usize) {
+        let some = PRODUCT_ROWS.min(rows - at);
+        let (weights, out) = (rows_of(weights, n, 2, at, some)?, rows_of(out, LANES, 2, at, some)?);
+        let op = Gemm::bf16(some, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
         g.push(Operation::Gemm(op), &[weights, values], &[out]);
     }
     Ok(())
@@ -817,13 +837,13 @@ fn finish_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result
     let (n, wide, inner) = (r.n, t.heads * LANES, t.inner());
     let op = b.launch(JOIN, &[(r.mixed, &[LANES, n, t.heads]), (r.joined, &[wide, n])], &[], rows_space(n))?;
     g.push(op, &[r.mixed], &[r.joined]);
-    g.project([n, wide, t.width], r.joined, w.out.0, r.attended)?;
+    g.project(t, [n, wide, t.width], r.joined, w.out.0, r.attended)?;
     residual(b, g, t, n, r.stream[0], r.attended, w.out.1, &w.norm2, [r.stream[1], r.h2])?;
-    g.project([n, t.width, inner], r.h2, w.up, r.up)?;
+    g.project(t, [n, t.width, inner], r.h2, w.up, r.up)?;
     match (w.act, r.gate) {
         (Activation::Bias(bias), _) => gelu(b, g, t.gelu_tanh, [inner, n], [r.up, bias, r.active])?,
         (Activation::Gate(weight), Some(gate)) => {
-            g.project([n, t.width, inner], r.h2, weight, gate)?;
+            g.project(t, [n, t.width, inner], r.h2, weight, gate)?;
             let views = [gate, r.up, r.active].map(|s| (s, [inner, n]));
             let views: Vec<(Span, &[u32])> = views.iter().map(|(s, d)| (*s, &d[..])).collect();
             let op = b.launch(GELU, &views, &[], space([inner / 256, n], [inner / 256, n.div_ceil(CORES)]))?;
@@ -831,7 +851,7 @@ fn finish_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result
         }
         (Activation::Gate(_), None) => return Err("a gated vision layer without its buffer".into()),
     }
-    g.project([n, inner, t.width], r.active, w.down.0, r.down)?;
+    g.project(t, [n, inner, t.width], r.active, w.down.0, r.down)?;
     // Without blocks this rewrites `h` and the first stream: every reader ran before this node.
     residual(b, g, t, n, r.stream[1], r.down, w.down.1, &w.next, [r.stream[2], r.next_h])
 }
@@ -840,7 +860,7 @@ fn adapter(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout, merged: Span)
     let mut from = merged;
     for (i, step) in l.adapter.iter().enumerate() {
         let [inputs, outputs] = t.adapter_step(i);
-        g.project([t.tokens(), inputs, outputs], from, step.weight, step.out)?;
+        g.project(t, [t.tokens(), inputs, outputs], from, step.weight, step.out)?;
         if i < t.activations {
             gelu(b, g, t.adapter_tanh, [outputs, t.tokens()], [step.out, step.bias, step.active])?;
             from = step.active;

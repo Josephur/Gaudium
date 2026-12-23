@@ -67,12 +67,13 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         whole: vec![true; d.layers as usize],
         eps: d.eps,
         gelu_tanh: true,
-        slots: Tower::slots_for(patches),
+        slots: Tower::loop_slots(patches),
         merge: word(d.ppt())?,
         adapter: vec![],
         adapter_tanh: false,
         activations: 0,
         routed: false,
+        loops: true,
     }))
 }
 
@@ -475,7 +476,10 @@ mod tests {
                 let mut runs = (0..2).map(|_| {
                     let t0 = std::time::Instant::now();
                     let rows = encoder.tower_rows(session, &vit, &im).unwrap();
-                    eprintln!("{} patches in {:.1} ms", im.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
+                    let (all, Share::Tower { patch, .. }) = (t0.elapsed(), &encoder.share) else { panic!("no tower") };
+                    let t0 = std::time::Instant::now();
+                    encoder.patches(patch, &im).unwrap();
+                    eprintln!("{} patches in {:.1} ms, of which the host's rows for the first layer {:.1}", im.n_patches(), all.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
                     rows
                 });
                 let (first, again) = (runs.next().unwrap(), runs.next().unwrap());

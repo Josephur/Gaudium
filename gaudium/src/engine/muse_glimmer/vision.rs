@@ -698,6 +698,7 @@ pub(super) mod card {
             adapter_tanh: false,
             activations: 2,
             routed: false,
+            loops: false,
         })
     }
 
