@@ -119,12 +119,9 @@ impl Forms {
 // Command pages of the paired 512-row prompt stages: 1807 to 1867 measured
 // with attention glue, depending on where the fold list places each fold.
 const TALL_PAGES: usize = 2350;
-/// The same stages with BF16 weights over BF16 and over FP8 K/V (2,441 and 2,919 counted without
-/// a card).
-const BF16_TALL_PAGES: [usize; 2] = [2550, 3050];
-/// Command pages of the 512-row BF16 prompt tile, 848 of paged attention at 16 groups and 1,124
+/// Command pages of the 512-row BF16 prompt tile, 816 of paged attention at 16 groups and 1,124
 /// of its other programs, and its kernels' code windows.
-const BF16_TILE: (usize, usize) = (848 + 1124, 6);
+const BF16_TILE: (usize, usize) = (816 + 1124, 6);
 // Command pages of the staged diagonal attention programs: at most eight
 // one-page programs of three pages each.
 const DIAGONAL_PAGES: usize = 32;
@@ -162,13 +159,13 @@ fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<us
         n += LAYERS * g + if forms.short { 2 } else { 0 };
     }
     if tall && !fp8 && !kv8 {
-        // the 512-row tile over BF16 K/V: its programs of every group, their folds and, for both
-        // tiles of a pair, the query and answer copies
-        n += own + ends;
+        // the 512-row tile over BF16 K/V: its programs of every group, their folds, and the query
+        // and answer copies
+        n += own;
     }
     if tall && (fp8 || kv8) {
         n += LAYERS * (10 * g - usize::from(g > 0 && !kv8)) + g + ends + tails * TAIL_PAGES;
-        n += if compact { STAGED_PAGES } else { 0 };
+        n += if compact && fp8 { STAGED_PAGES } else { 0 };
     }
     Ok(n)
 }
@@ -349,12 +346,8 @@ impl Profile {
             windows += BF16_TILE.1;
         }
         let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
-        // Paired 512-row tiles add their own joint programs.
-        let tall = match (self.tall && super::layout::pair512(), self.fp8) {
-            (false, _) => 0,
-            (true, true) => TALL_PAGES,
-            (true, false) => BF16_TALL_PAGES[usize::from(self.kv8)],
-        };
+        // Paired 512-row tiles, which FP8 weights have, add their own joint programs.
+        let tall = if self.fp8 && super::layout::pair512() { TALL_PAGES } else { 0 };
         // Per-key-head products add their prep and coeff kernels.
         let kh = if self.fp8 && super::step::chunk::kh_grams() { 2 } else { 0 };
         // Retained FP8 attention values add their page conversion kernel.
@@ -579,7 +572,7 @@ mod tests {
             paged_bill(p, compacts(p, g), g, Forms::all(g)).unwrap() - PAGED_SPARE
         };
         assert_eq!([3, 8, 16].map(|g| all(false, false, g)), [955, 2205, 4205]);
-        assert_eq!([3, 8, 16].map(|g| all(false, true, g)), [1166, 2661, 5053]);
+        assert_eq!([3, 8, 16].map(|g| all(false, true, g)), [1134, 2629, 5021]);
         assert_eq!([3, 8, 16].map(|g| all(true, true, g)), [2243, 5593, 10953]);
         for (fp8, tall) in [(false, false), (false, true), (true, true)] {
             for g in [17, 61, 64] {
@@ -600,17 +593,16 @@ mod tests {
     // read a BF16 cache.
     #[test]
     fn fp8_kv_is_billed_by_its_own_programs() -> Result<()> {
-        let bill = |tall, g, forms| {
-            let [a, b] = [false, true].map(|fp8| {
-                let p = load(fp8, true, tall || fp8);
-                paged_bill(p, compacts(p, g), g, forms).unwrap() - PAGED_SPARE
-            });
-            assert!(!tall || a == b);
-            a
+        let bill = |fp8, tall, g, forms| {
+            let p = load(fp8, true, tall);
+            paged_bill(p, compacts(p, g), g, forms).unwrap() - PAGED_SPARE
         };
-        assert_eq!([4, 16].map(|g| bill(true, g, Forms::all(g))), [2995, 11227]);
-        assert_eq!(bill(true, 62, Forms { tails: 6, ..Forms::NONE }), 18828);
-        assert_eq!(bill(false, 16, Forms::all(16)), 4463);
+        assert_eq!([4, 16].map(|g| bill(true, true, g, Forms::all(g))), [2995, 11227]);
+        assert_eq!([3, 16].map(|g| bill(false, true, g, Forms::all(g))), [2297, 11215]);
+        for fp8 in [false, true] {
+            assert_eq!(bill(fp8, true, 62, Forms { tails: 6, ..Forms::NONE }), 18828);
+        }
+        assert_eq!(bill(false, false, 16, Forms::all(16)), 4463);
         for p in long_profiles().map(|p| Profile { kv8: true, ..p }) {
             assert!(p.for_context(0).is_err());
             for g in [2, 16, 61, 62] {
@@ -659,7 +651,7 @@ mod tests {
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
-                (false, prefix, _) if p.tall => (31613 - if prefix { 0 } else { 64 }, 0x5b),
+                (false, prefix, _) if p.tall => (30485 - if prefix { 0 } else { 64 }, 0x1f),
                 (true, false, false) => (31884, 0x43),
                 (true, true, false) => (31844, 0x0b),
                 (true, false, true) => (31872, 0x43),
@@ -667,8 +659,7 @@ mod tests {
                 (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
             };
             let last = all.last().unwrap();
-            assert_eq!(last.plan.footprint().command_pages, pages);
-            assert_eq!(last.coverage.mask(), mask);
+            assert_eq!((last.plan.footprint().command_pages, last.coverage.mask()), (pages, mask), "{p:?}");
             assert!(last.coverage.includes(256, Attention::Early));
             assert!(all
                 .windows(2)
@@ -689,13 +680,14 @@ mod tests {
         for p in profiles().filter(|p| p.images) {
             for (slots, pages) in [(4096, 2323), (8192, 8439)] {
                 let with = Profile { encoder: Some([27, slots]), ..p };
-                // It takes the room of optional short views only. The FP8 programs of a long
+                // It takes the room of optional short views only, never leaving more of them (a
+                // smaller one may fit where a larger one no longer does). The FP8 programs of a long
                 // context leave none for the larger encoder: that load is refused up front.
                 for long in [false, true] {
                     let groups = if long { 16 } else { 0 };
-                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask();
+                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask().count_ones();
                     match with.for_context(groups) {
-                        Ok(all) => assert_eq!(all.last().unwrap().coverage.mask() & !bare, 0),
+                        Ok(all) => assert!(all.last().unwrap().coverage.mask().count_ones() <= bare),
                         Err(_) => assert!(long && p.fp8 && slots == 8192),
                     }
                 }

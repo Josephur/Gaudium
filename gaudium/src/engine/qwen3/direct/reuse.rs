@@ -49,13 +49,13 @@ const HIDDEN: u64 = 5120 * 2;
 /// Rows of one full pair of 256-row tiles.
 pub(super) const INTERVAL: usize = 2 * stagger::ROWS;
 
-/// Rows between two kept positions: a full pair of 256-row tiles, or, where a prompt part is two
-/// 512-row tiles run one layer apart (`tall_pairs`), a pair of those: every kept position is then
-/// the end of a part, and so is a resume position.
+/// Rows between two kept positions: a full pair of 256-row tiles, or two 512-row tiles, whether
+/// they run one layer apart (`tall_pairs`) or one after the other: every kept position is then
+/// the end of a part that wrote the odd bank, and so is a resume position.
 // TODO(rusty-bends-overhaul): every multiple of this below the last full pair of a prompt is
 // the end of a prompt part, in the odd bank, for a pass that starts at another multiple.
 pub(super) fn kept_rows(tall: bool) -> usize {
-    if super::runtime::tall_pairs(tall) {
+    if tall {
         2 * INTERVAL
     } else {
         INTERVAL
@@ -1020,15 +1020,15 @@ mod tests {
 
     /// The prompt parts of an `n`-row prompt from `pos`: `(from, to, pair)`. A long FP8 load
     /// runs two 512-row tiles as one part (`tall_pairs`): its parts end on every other
-    /// boundary, and a lone 512-row tile left over writes the even bank.
+    /// boundary, and a lone 512-row tile left over writes the even bank. A long BF16 load runs
+    /// every 512-row tile alone, into each bank in turn.
     fn tiles(n: usize, mut pos: usize, fp8: bool, long: bool) -> Vec<(usize, usize, bool)> {
         let (full, bp) = (n / INTERVAL * INTERVAL, super::super::runtime::batched_prefix(n, fp8));
-        let tall = super::super::runtime::tall_pairs(long);
         let mut out = Vec::new();
         while pos < n {
-            if tall && pos < full {
+            if long && pos < full {
                 assert!(pos.is_multiple_of(INTERVAL), "a resume inside a full pair at {pos} of {n}");
-                let pair = full - pos >= 2 * INTERVAL;
+                let pair = fp8 && full - pos >= 2 * INTERVAL;
                 let to = pos + if pair { 2 * INTERVAL } else { INTERVAL };
                 out.push((pos, to, pair));
                 pos = to;

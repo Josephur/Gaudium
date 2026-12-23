@@ -220,10 +220,10 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
     long && matches!(width,256|512) && view == Attention::Full
 }
 
-// Two full 512-row prompt tiles run one layer apart. Both tiles use
+// Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-pub(super) fn tall_pairs(tall: bool) -> bool {
-    tall && super::layout::pair512() && step::list_order() && step::row_split()
+pub(super) fn tall_pairs(layout: &Layout) -> bool {
+    layout.paired() && step::list_order() && step::row_split()
 }
 
 // Whether a program gathers a tile's embeddings: alone for a single tile or
@@ -1245,7 +1245,7 @@ pub(super) fn run(
                     prompt_stages.push((kind, full, early, middle));
                 }
             }
-            if w == 512 && tall_pairs(layout.tall()) {
+            if w == 512 && tall_pairs(&layout) {
                 // Both tiles repeat the full-view 512-row lowering. The later
                 // one keeps private activations and reads its projection
                 // inputs from memory, since one bank of SRAM holds one tile.

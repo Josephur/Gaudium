@@ -886,7 +886,7 @@ impl Plan {
             // A paired tile's diagonal page goes to the fold's last slot,
             // which no page in place of any tile reaches: page N - 1 of the
             // last group is only ever a diagonal page.
-            if x.compact && diagonal_pages(kv8) && crate::engine::qwen3::direct::layout::pair512() {
+            if x.compact && diagonal_pages(kv8) && l.paired() {
                 let area = x.sram.ok_or("diagonal pages need the SRAM slots")?;
                 let last = |all: Span| part(part(all, groups, groups - 1)?, N, N - 1);
                 let (partial, stats) = (last(x.values)?, last(x.sums)?);
@@ -936,7 +936,7 @@ impl Plan {
                 jobs.insert(Key::Answer(layer, t), Job::copy(&[(x.answer, ao)])?);
                 // Paired tiles with glue carry their query and fold inside
                 // their own sections.
-                if t == 512 && crate::engine::qwen3::direct::layout::pair512() && !(half && tall_glue()) {
+                if t == 512 && l.paired() && !(half && tall_glue()) {
                     let mut late = l.bind(slab, t, true)?;
                     late.pair = true;
                     let name = |key: &str| format!("L{layer}_{key}");

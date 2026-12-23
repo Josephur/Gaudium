@@ -719,9 +719,9 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
         assert_eq!(l.pinned_kv, 16 << 30);
         assert!(l.fields[reuse::BACKUP].bytes < 2 << 30);
         // three kept positions and the exact end at 1,428.5 MiB: the layout of a 262,144-position
-        // load, 77.58 GiB (BF16, 2.1 of them for its 512-row tile) and 55.10 GiB (FP8)
+        // load, 77.08 GiB (BF16, 1.6 of them for its 512-row tile) and 55.10 GiB (FP8)
         assert_eq!(l.fields[reuse::BACKUP].bytes, 1_497_901_056);
-        assert_eq!(l.bytes, if fp8 { 59_158_978_560 } else { 83_303_972_864 });
+        assert_eq!(l.bytes, if fp8 { 59_158_978_560 } else { 82_761_854_976 });
         if !fp8 {
             let narrow: Vec<_> = graphs(&s, &d).into_iter().filter(|(t, _)| *t != 512).collect();
             assert_eq!(layout::Layout::plan(&narrow, true)?.bytes, 81_044_156_416);
@@ -799,7 +799,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                     }
                 }
             }
-            if w == 512 {
+            if w == 512 && l.paired() {
                 let mut a = l.bind(slab, w, false)?;
                 a.pair = true;
                 a.local = local.map(|l| l.rows(w)).transpose()?;
@@ -891,7 +891,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             for forms in [all, few] {
                 step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, forms)?;
             }
-            if l.half_attention() && l.prompt_rows == 512 {
+            if l.half_attention() && l.paired() {
                 let mut a = l.bind(slab, 512, false)?;
                 a.pair = true;
                 for v in [a, layout::Views { odd: true, local: None, ..a }] {
@@ -1006,9 +1006,9 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                     .count();
                 assert_eq!(drafter == 0, seed || t == 1, "T{t}");
             }
-            // Two paired 512-row tiles with their attention glue, as the
+            // Two paired 512-row FP8 tiles with their attention glue, as the
             // runtime prepares them.
-            if t == 512 && layout::pair512() {
+            if t == 512 && l.paired() {
                 let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
                 let mut a = l.bind(slab, t, false)?;
                 a.pair = true;
