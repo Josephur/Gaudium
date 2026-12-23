@@ -338,6 +338,11 @@ pub struct KvCalibration {
 }
 
 impl KvCalibration {
+    /// Notes how the texts of the calibration were framed.
+    pub fn note_texts(&mut self, framing: &str) {
+        self.notes.push(crate::fp8::texts_line(framing).trim_start_matches("# ").to_string());
+    }
+
     /// Folds one more measurement of layer `l` in (per-head maxima).
     pub fn observe(&mut self, l: usize, k: &[f32], v: &[f32]) {
         let e = self.layers.entry(l).or_insert_with(|| LayerAmax {
@@ -433,6 +438,7 @@ impl KvCalibration {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("read K/V scale table {}: {e}", path.display()))?;
+        crate::fp8::note_unmarked_table(path, &text);
         Self::parse(&text).map_err(|e| format!("K/V scale table {}: {e}", path.display()))
     }
 

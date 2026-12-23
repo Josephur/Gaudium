@@ -346,6 +346,34 @@ impl ModelText {
         }
     }
 
+    /// The token a text without a chat template starts with: the begin token of a model that names
+    /// one and does not say it adds none.
+    pub fn begin_id(&self, tok: &Tokenizer) -> Option<i32> {
+        let cfg = self.chat_template().1?;
+        let from_file = self.gguf.as_deref().and_then(|g| g.kv("tokenizer.ggml.add_bos_token")).and_then(|v| v.as_bool());
+        if from_file.or_else(|| cfg.get("add_bos_token").and_then(JsonValue::as_bool)) == Some(false) {
+            return None;
+        }
+        let name = cfg.get("bos_token")?;
+        tok.token_id(name.as_str().or_else(|| name.get("content")?.as_str())?)
+    }
+
+    /// The tokens a model reads when it is sent `text`: one user message in its chat template, or
+    /// the begin token and the text where it has no template. The begin token and the turn markers
+    /// carry a model's largest activations, so a calibration has to see them. The second value names
+    /// the framing for the table the calibration writes.
+    // TODO(rusty-bends-overhaul): the ids hold the text's own tokens and every marker a request adds.
+    pub fn request_ids(&self, tok: &Tokenizer, text: &str) -> Result<(Vec<i32>, &'static str), String> {
+        if self.chat_template_source().is_some() {
+            let turn = [("role", "user"), ("content", text)].map(|(k, v)| (k.to_string(), JsonValue::Str(v.into())));
+            let asked = crate::server::render_messages(&self.path, vec![JsonValue::Object(turn.into())])?;
+            return Ok((tok.encode(&asked, true), "chat template"));
+        }
+        let begin = self.begin_id(tok);
+        let framing = if begin.is_some() { "begin token" } else { "raw" };
+        Ok((begin.into_iter().chain(tok.encode(text, true)).collect(), framing))
+    }
+
     /// Automatic BOS/EOS token IDs appended or prepended when tokenizing embedding inputs.
     pub fn embedding_special_tokens(&self, tok: &Tokenizer) -> EmbedSpecialTokens {
         let valid_id = |id: i32| (id >= 0 && (id as usize) < tok.vocab_size()).then_some(id);
@@ -789,6 +817,33 @@ mod tests {
         assert_eq!(mt.encode_embedding_text(&tok, ""), vec![eos_id]);
         let with_eos = mt.encode_embedding_text(&tok, "<|endoftext|>");
         assert_eq!(with_eos, vec![eos_id, eos_id]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_calibration_text_is_read_as_a_request() {
+        let d = scratch("request_ids");
+        let specials = [("<bos>", true), ("<turn>", true)];
+        std::fs::write(d.join("tokenizer.json"), crate::tokenizer::test_tokenizer_json(&specials)).unwrap();
+        let ids = |config: &str| {
+            std::fs::write(d.join("tokenizer_config.json"), config).unwrap();
+            let mt = ModelText::open(&d).unwrap();
+            let tok = mt.tokenizer().unwrap();
+            let named = specials.map(|(t, _)| tok.token_id(t).unwrap());
+            (mt.request_ids(&tok, "<turn>").unwrap(), named)
+        };
+        // no template: the begin token, as text or as an object, unless the model says it adds none
+        for config in [r#"{"bos_token":"<bos>"}"#, r#"{"bos_token":{"content":"<bos>"},"add_bos_token":true}"#] {
+            let (got, [bos, turn]) = ids(config);
+            assert_eq!(got, (vec![bos, turn], "begin token"));
+        }
+        for config in [r#"{"bos_token":"<bos>","add_bos_token":false}"#, r#"{"bos_token":null}"#, "{}"] {
+            let (got, [_, turn]) = ids(config);
+            assert_eq!(got, (vec![turn], "raw"), "{config}");
+        }
+        // a template says where the markers go, and nothing is added to it
+        let (got, [bos, turn]) = ids(r#"{"bos_token":"<bos>","chat_template":"{{ bos_token }}<turn>{{ messages[0].content }}<turn>"}"#);
+        assert_eq!(got, (vec![bos, turn, turn, turn], "chat template"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
