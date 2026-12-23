@@ -14,6 +14,8 @@ mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_audio;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_abi;
@@ -495,8 +497,8 @@ pub trait GenEngine: Send {
             Err("this model has no audio input".into())
         }
     }
-    /// Audio embeddings of the last request's clips read back from HBM (`tokens x hidden` BF16).
-    fn read_audio_embeddings(&self) -> Result<Vec<u8>, String> {
+    /// Audio embeddings of the last request's clips (`tokens x hidden` BF16).
+    fn read_audio_embeddings(&mut self) -> Result<Vec<u8>, String> {
         Err("this engine has no audio input".into())
     }
     /// Turns the loaded drafter off (`false`) or on again for the requests that follow, so one
@@ -744,7 +746,7 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
         gemma4::Gemma4Engine::set_request_audio(self, clips)
     }
-    fn read_audio_embeddings(&self) -> Result<Vec<u8>, String> {
+    fn read_audio_embeddings(&mut self) -> Result<Vec<u8>, String> {
         gemma4::Gemma4Engine::read_audio_embeddings(self)
     }
 }

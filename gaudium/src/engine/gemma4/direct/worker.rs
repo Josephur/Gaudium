@@ -16,21 +16,24 @@ use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
     self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Features, Reply, WorkerProfile,
 };
-use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
+use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
+use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_prefix::Snapshots;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
+use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
 use crate::engine::gemma4::spec::G4Widths;
 use crate::engine::insight::direct::link::Ask;
 use crate::engine::qwen3::spec::SpecStats;
 use crate::engine::{EngineConfig, GenEngine, GenReport};
-use crate::vision::{kept::KeptImages, PreparedImage, VisionReport, VisionSpec};
+use crate::vision::{kept::{Kept, KeptImages}, PreparedImage, VisionReport, VisionSpec};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW03"),
+    version: u64::from_le_bytes(*b"G4DRAW04"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -45,7 +48,7 @@ const METHODS: [&str; 2] = ["k0", "assistant"];
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
-    let Admitted { spec, report, total, kept, taps, images, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let Admitted { spec, report, total, kept, taps, images, audio, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
     if let Some(note) = super::codes::quality_note(spec.fp8_weights) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
     }
@@ -59,7 +62,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         cfg.vision_max_tokens = geo.max_tokens;
         geo.spec
     });
-    let features = Features { staged: nic, taps: ask, vision, drafter: draft.map(|(own, _)| own.info()) };
+    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()) };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
@@ -85,6 +88,7 @@ struct Server {
     /// The positions of earlier prompts a request can start from.
     kept: Snapshots,
     vision: Option<Vision>,
+    audio: Option<Audio>,
     /// The draft counts of the load (empty: it has no drafter).
     widths: Vec<u64>,
 }
@@ -100,11 +104,51 @@ struct Vision {
     report: Option<VisionReport>,
 }
 
-/// A request's side of prompt reuse: its tokens and images as the table compares them, its plan,
-/// and where its images are.
+/// The audio input of a load.
+struct Audio {
+    input: AudioInput,
+    /// The soft tokens of the last request's clips.
+    encoded: Kept<Clip>,
+    /// The next request's clips.
+    next: Vec<Clip>,
+    /// The soft tokens of the last request's clips; none if a kept prompt held one's rows.
+    last: Vec<Arc<Vec<u16>>>,
+}
+
+/// The soft tokens of a request's images or clips, which take `runs` of its prompt (`None`: the
+/// caches hold all its rows, it ends at or before row `resume`), and how many of them `encode`
+/// did not run for.
+// TODO(rusty-bends-overhaul): input i has rows unless its run ends at or before `resume`.
+fn soft_rows<T: PartialEq>(kept: &mut Kept<T>, inputs: Vec<T>, runs: &[(usize, usize)], resume: usize, mut encode: impl FnMut(&T) -> Reply<Vec<u16>>) -> Reply<(Vec<Option<Arc<Vec<u16>>>>, usize)> {
+    // (the runs are in prompt order, so the inputs to encode are the last ones)
+    let held = runs.iter().take_while(|&&(first, n)| first + n <= resume).count();
+    let rest: Vec<T> = inputs.into_iter().skip(held).collect();
+    let mut rows = vec![None; held];
+    if rest.is_empty() {
+        return Ok((rows, held));
+    }
+    let (soft, reused) = kept.rows(rest, |missing| missing.iter().map(|x| encode(x)).collect::<Reply<Vec<_>>>())?;
+    rows.extend(soft.iter().map(|(_, rows)| Some(rows.clone())));
+    Ok((rows, held + reused))
+}
+
+/// The `(first row, rows)` of the runs of one kind.
+fn spans(runs: &[MediaRun], kind: MediaKind) -> Vec<(usize, usize)> {
+    runs.iter().filter(|r| r.kind == kind).map(|r| (r.start, r.len)).collect()
+}
+
+/// What each run holds, in prompt order, from what the images and the clips hold in theirs.
+fn in_order<T>(runs: &[MediaRun], images: Vec<T>, clips: Vec<T>) -> Reply<Vec<T>> {
+    let (mut images, mut clips) = (images.into_iter(), clips.into_iter());
+    let next = |r: &MediaRun| if r.kind == MediaKind::Image { images.next() } else { clips.next() };
+    runs.iter().map(next).collect::<Option<_>>().ok_or_else(|| "a placeholder run without its input".into())
+}
+
+/// A request's side of prompt reuse: its tokens, images and clips as the table compares them, its
+/// plan, and where its images and clips are.
 struct Reuse {
     ids: Vec<i32>,
-    images: Vec<ImageId>,
+    media: Vec<ImageId>,
     plan: Plan,
     placed: Placed,
     drafting: Drafting,
@@ -169,30 +213,34 @@ impl Server {
         Ok(r)
     }
 
-    /// The soft tokens of a request's images and the rows they take. An image that ends at or
-    /// before row `resume` is in the caches already.
-    fn encode(&mut self, images: Vec<PreparedImage>, blocks: Vec<(usize, usize)>, resume: usize) -> Reply<Placed> {
-        let Some(v) = self.vision.as_mut().filter(|_| !images.is_empty()) else { return Ok(Placed::default()) };
-        let started = Instant::now();
-        let mut report = VisionReport { images: images.len(), ..Default::default() };
-        report.patches = images.iter().map(|i| i.n_patches() as u64).sum();
-        report.image_tokens = images.iter().map(|i| i.n_tokens() as u64).sum();
-        // (the blocks are in prompt order, so the images to encode are the last ones)
-        let held = blocks.iter().take_while(|&&(first, n)| first + n <= resume).count();
-        let rest = images.into_iter().skip(held).collect::<Vec<_>>();
+    /// The soft tokens of a request's images and clips, and the rows they take (`runs`), for a
+    /// prompt that starts from the kept row `resume`.
+    fn encode(&mut self, images: Vec<PreparedImage>, clips: Vec<Clip>, runs: &[MediaRun], resume: usize) -> Reply<Placed> {
         let (r, lease) = (&mut self.resident, &self.owner.lease);
-        let mut rows = vec![None; held];
-        if !rest.is_empty() {
-            let encode = |missing: &[&PreparedImage]| missing.iter().map(|im| r.encode_image(im, lease).map_err(|e| format!("encode an image: {e}"))).collect::<Reply<Vec<_>>>();
-            let (soft, reused) = v.encoded.rows(rest, encode)?;
-            report.reused_images = held + reused;
-            rows.extend(soft.iter().map(|(_, rows)| Some(rows.clone())));
-        } else {
-            report.reused_images = held;
+        let blocks = spans(runs, MediaKind::Image);
+        let mut of_images = Vec::new();
+        if let Some(v) = self.vision.as_mut().filter(|_| !images.is_empty()) {
+            let started = Instant::now();
+            let mut report = VisionReport { images: images.len(), ..Default::default() };
+            report.patches = images.iter().map(|i| i.n_patches() as u64).sum();
+            report.image_tokens = images.iter().map(|i| i.n_tokens() as u64).sum();
+            (of_images, report.reused_images) = soft_rows(&mut v.encoded, images, &blocks, resume, |im| r.encode_image(im, lease).map_err(|e| format!("encode an image: {e}")))?;
+            report.encode_ms = started.elapsed().as_secs_f64() * 1e3;
+            v.report = Some(report);
         }
-        report.encode_ms = started.elapsed().as_secs_f64() * 1e3;
-        v.report = Some(report);
-        Ok(Placed { blocks, rows })
+        let mut of_clips = Vec::new();
+        if let Some(x) = &mut self.audio {
+            x.last.clear();
+            if !clips.is_empty() {
+                let (started, n, tokens) = (Instant::now(), clips.len(), clips.iter().map(|c| c.tokens).sum::<usize>());
+                let eps = x.input.dims.eps;
+                let reused;
+                (of_clips, reused) = soft_rows(&mut x.encoded, clips, &spans(runs, MediaKind::Audio), resume, |c| r.encode_clip(eps, c, lease).map_err(|e| format!("encode an audio clip: {e}")))?;
+                x.last = of_clips.iter().cloned().collect::<Option<_>>().unwrap_or_default();
+                eprintln!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        Ok(Placed { spans: runs.iter().map(|r| (r.start, r.len)).collect(), rows: in_order(runs, of_images, of_clips)?, blocks })
     }
 
     /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
@@ -210,7 +258,7 @@ impl Server {
         }
         if lane.pos == lane.prompt.len() {
             // Generation writes behind the prompt only, and never a kept position.
-            self.kept.finished(&lane.auxiliary.ids, &lane.auxiliary.images, lane.pos as u64);
+            self.kept.finished(&lane.auxiliary.ids, &lane.auxiliary.media, lane.pos as u64);
         }
         Ok(())
     }
@@ -260,7 +308,8 @@ impl BatchLaneServer for Server {
             next: Vec::new(),
             report: None,
         });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
+        let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
     }
 
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
@@ -271,6 +320,20 @@ impl BatchLaneServer for Server {
         if let Some(v) = &mut self.vision {
             v.next = images;
         }
+    }
+
+    fn audio_input(&self) -> Option<AudioInput> {
+        self.audio.as_ref().map(|x| x.input)
+    }
+
+    fn set_clips(&mut self, _lane: usize, clips: Vec<Clip>) {
+        if let Some(x) = &mut self.audio {
+            x.next = clips;
+        }
+    }
+
+    fn clip_rows(&self) -> Vec<u16> {
+        self.audio.iter().flat_map(|x| &x.last).flat_map(|rows| rows.iter().copied()).collect()
     }
 
     fn vision_report(&mut self) -> Option<VisionReport> {
@@ -303,8 +366,8 @@ impl BatchLaneServer for Server {
                 if lane.pos < lane.prompt.len() {
                     // Keep what was read for the request that asks again.
                     let lease = &self.owner.lease;
-                    let Reuse { ids, images, .. } = &lane.auxiliary;
-                    let kept = self.kept.stopped(&mut self.resident.session, ids, images, lane.pos as u64, true, &|| lease.verify());
+                    let Reuse { ids, media, .. } = &lane.auxiliary;
+                    let kept = self.kept.stopped(&mut self.resident.session, ids, media, lane.pos as u64, true, &|| lease.verify());
                     kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
                 }
                 let report = self.finish(lane, false, true)?;
@@ -316,16 +379,16 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct runs one request at a time".into());
             }
             let prompt = check_prompt(&a.prompt, self.ctx, self.vocab)?;
-            let (images, blocks) = match &mut self.vision {
-                Some(v) => {
-                    v.report = None;
-                    let images = std::mem::take(&mut v.next);
-                    let blocks = image_runs(&a.prompt, |t| t == v.spec.image_token_id, &images)?;
-                    (images, blocks)
-                }
-                None => Default::default(),
-            };
-            let ids = image_ids(&images, &blocks);
+            let images = self.vision.as_mut().map(|v| {
+                v.report = None;
+                std::mem::take(&mut v.next)
+            });
+            let images = images.unwrap_or_default();
+            let clips = self.audio.as_mut().map(|x| std::mem::take(&mut x.next)).unwrap_or_default();
+            let pads = (self.vision.as_ref().map(|v| v.spec.image_token_id), self.audio.as_ref().map(|x| x.input.pad));
+            let sizes: (Vec<u64>, Vec<u64>) = (images.iter().map(|i| i.n_tokens() as u64).collect(), clips.iter().map(|c| c.tokens as u64).collect());
+            let runs = paired_runs(&a.prompt, pads.0, pads.1, &sizes.0, &sizes.1)?;
+            let ids = in_order(&runs, image_ids(&images, &spans(&runs, MediaKind::Image)), clip_ids(&clips, &spans(&runs, MediaKind::Audio)))?;
             let mut params = a.params;
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
@@ -341,10 +404,10 @@ impl BatchLaneServer for Server {
                 format!("start from a kept prompt: {e}")
             })?;
             self.owner.live.set_cached(plan.resume);
-            let placed = self.encode(images, blocks, plan.resume as usize)?;
+            let placed = self.encode(images, clips, &runs, plan.resume as usize)?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             let at = plan.resume as usize;
-            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, images: ids, plan, placed, drafting });
+            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, media: ids, plan, placed, drafting });
             (lane.pos, lane.started) = (at, started);
             self.lane = Some(lane);
         }
@@ -465,8 +528,37 @@ mod tests {
     }
 
     #[test]
+    fn images_and_clips_keep_their_order_and_a_cached_one_is_not_encoded() {
+        // image, clip, clip of the same length, image
+        let prompt = [5, 9, 9, 6, 7, 7, 7, 8, 7, 7, 7, 8, 5, 9, 6];
+        let runs = paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3, 3]).unwrap();
+        assert_eq!((spans(&runs, MediaKind::Image), spans(&runs, MediaKind::Audio)), (vec![(1, 2), (13, 1)], vec![(4, 3), (8, 3)]));
+        assert_eq!(in_order(&runs, vec!["i0", "i1"], vec!["c0", "c1"]).unwrap(), vec!["i0", "c0", "c1", "i1"]);
+        assert!(in_order(&runs, vec!["i0"], vec!["c0", "c1"]).is_err());
+        assert!(paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3]).is_err(), "a clip short");
+        assert!(paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3, 4]).is_err(), "a clip of another length");
+        assert!(paired_runs(&[1, 7, 2], Some(9), Some(7), &[], &[]).is_err(), "a typed placeholder without a clip");
+
+        let clip = |v: u16| Clip { tokens: 3, values: vec![v; 4] };
+        let (mut kept, mut ran) = (Kept::default(), Vec::new());
+        let mut turn = |clips: Vec<Clip>, resume: usize| {
+            let r = soft_rows(&mut kept, clips, &[(4, 3), (8, 3)], resume, |c| {
+                ran.push(c.values[0]);
+                Ok(vec![c.values[0]])
+            });
+            let (rows, reused) = r.unwrap();
+            (rows.iter().map(|r| r.as_ref().map(|r| r[0])).collect::<Vec<_>>(), reused, std::mem::take(&mut ran))
+        };
+        assert_eq!(turn(vec![clip(1), clip(2)], 0), (vec![Some(1), Some(2)], 0, vec![1, 2]));
+        // the next turn starts inside the second clip: the first is in the caches, the second kept
+        assert_eq!(turn(vec![clip(1), clip(2)], 9), (vec![None, Some(2)], 2, vec![]));
+        assert_eq!(turn(vec![clip(1), clip(3)], 11), (vec![None, None], 2, vec![]));
+        assert_eq!(turn(vec![clip(1), clip(3)], 7), (vec![None, Some(3)], 1, vec![3]));
+    }
+
+    #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW03"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW04"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }

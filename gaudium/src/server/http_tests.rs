@@ -2883,15 +2883,6 @@ fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
 }
 
 #[test]
-fn a_direct_alias_advertises_no_audio() {
-    let mut cfg = harness().state.cfg.clone();
-    cfg.audio_max_tokens = 750;
-    let own = |direct_family| ModelRunOptions { direct_family, ..Default::default() };
-    cfg.per_model = vec![("graph".into(), own(None)), ("direct".into(), own(Some(ModelFamily::Gemma4)))];
-    assert_eq!(["graph", "direct", "unnamed"].map(|id| served_audio_tokens(&cfg, id)), [750, 0, 750]);
-}
-
-#[test]
 fn server_draft_widths_require_a_served_dspine_model() {
     let mut cfg = harness().state.cfg.clone();
     let target = ModelSpecEntry {

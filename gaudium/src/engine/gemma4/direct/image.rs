@@ -1,17 +1,19 @@
-//! Image input of Gemma 4 Direct: the embedder that turns an image into soft tokens, and where the
-//! prompt's tiles are cut so that they hold its images.
+//! Image and audio input of Gemma 4 Direct: the embedders that turn an image or a clip into soft
+//! tokens, and where the prompt's tiles are cut so that they hold its images.
 //!
 //! The unified sizes (12B) have no vision tower: a soft token is a function of its own 48 x 48
 //! pixels. Its two matrix products run on the card, the norms and the position rows between them
-//! on the host, rounded where the reference rounds.
+//! on the host, rounded where the reference rounds. A soft token of a clip is a frame of its samples,
+//! through the same norm and one product.
 //!
 //! In the sliding layers the rows of an image attend each other both ways. A tile whose rows
 //! include an image holds all of it, so its keys are in the ring when the tile's softmax reads
 //! them, and `ext` tells the softmax how far past its own position each row sees. Tiles run in
-//! pairs as for text.
+//! pairs as for text. A clip's rows attend backwards only, like text: a tile may end inside it.
 use super::plan::{Embedder, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
+use crate::engine::direct_audio::Clip;
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, G4vGeo};
 use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, G4vDims, G4vKind};
 use crate::engine::qwen4::direct::device::Lease;
@@ -21,13 +23,13 @@ use crate::vision::host_vit::{host_vision_threads, layer_norm_rows, LayerNormWei
 use crate::vision::PreparedImage;
 use std::sync::Arc;
 
-/// The embedder's sizes on a load with the image input `geo`.
-pub(super) fn sizes(geo: &G4vGeo) -> std::result::Result<Soft, String> {
+/// The embedder's sizes on a load with the image input `geo`, and clips of `samples` a soft token.
+pub(super) fn sizes(geo: &G4vGeo, samples: Option<u64>) -> std::result::Result<Soft, String> {
     if geo.d.kind != G4vKind::Unified {
         return Err("Gemma 4 Direct runs the image input of the unified sizes; this one's vision tower is not there yet, so load it text only (--no-vision when serving)".into());
     }
     let word = |n: u64| u32::try_from(n).map_err(|_| "Gemma 4 Direct image sizes past 32 bits".to_string());
-    let soft = Soft { budget: word(geo.budget)?, values: word(geo.d.row_len())?, hid: word(geo.d.hid)? };
+    let soft = Soft { budget: word(geo.budget)?, values: word(geo.d.row_len())?, hid: word(geo.d.hid)?, samples: samples.map(word).transpose()? };
     if soft.budget > TILE {
         return Err(format!(
             "Gemma 4 Direct reads an image inside one prompt tile of {TILE} rows; --vision-max-patches {} lets one take {} (at most {})",
@@ -83,11 +85,32 @@ impl Encoder {
         let normed = rms_norm(&self.norm(2, &placed), hid, self.d.eps, e.proj.k as usize);
         let mut out = r.soft_project(&normed, lease)?;
         out.truncate(rows * e.proj.n as usize);
-        if out.iter().any(|v| v & 0x7f80 == 0x7f80) {
-            return Err("the image embedder produced a value that is not finite".into());
-        }
-        Ok(out)
+        finite(out)
     }
+}
+
+/// The soft tokens of `clip`, as [`Encoder::encode`] gives an image's; `eps` is the norm's.
+// TODO(rusty-bends-overhaul): row i of the result is the product of frame i alone, whichever run
+// of the program it falls in.
+pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip, lease: &Lease) -> Result<Vec<u16>> {
+    let w = e.audio.ok_or("this load takes no audio")?;
+    let (width, k, n) = (w.src[1] as usize, w.k as usize, w.n as usize);
+    if clip.tokens == 0 || clip.values.len() != clip.tokens * width {
+        return Err(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len()).into());
+    }
+    let mut out = Vec::with_capacity(clip.tokens * n);
+    for part in clip.values.chunks(e.size.rows() as usize * width) {
+        let rows = r.clip_project(&rms_norm(part, width, eps, k), lease)?;
+        out.extend_from_slice(rows.get(..part.len() / width * n).ok_or("a clip's product is shorter than the clip")?);
+    }
+    finite(out)
+}
+
+fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
+    if rows.iter().any(|v| v & 0x7f80 == 0x7f80) {
+        return Err("the image and audio embedder produced a value that is not finite".into());
+    }
+    Ok(rows)
 }
 
 /// `bf16(x rsqrt(mean(x^2) + eps))` of each row of `width`, at a pitch of `pitch`, zero between.
@@ -103,12 +126,15 @@ fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Vec<u16> {
     out
 }
 
-/// The images of a request: the rows `(first, count)` each takes in the prompt, in order, and
-/// their soft tokens (absent for an image whose rows all came from a kept prompt).
+/// The images and clips of a request: the rows `(first, count)` each takes in the prompt, in order,
+/// and their soft tokens (absent for one whose rows all came from a kept prompt).
 #[derive(Default)]
 pub(super) struct Placed {
-    pub(super) blocks: Vec<(usize, usize)>,
+    pub(super) spans: Vec<(usize, usize)>,
     pub(super) rows: Vec<Option<Arc<Vec<u16>>>>,
+    /// The spans of the images alone: their rows attend each other both ways, so a tile holds an
+    /// image whole.
+    pub(super) blocks: Vec<(usize, usize)>,
 }
 
 /// One prompt tile: it runs the rows `start .. start + TILE`, computes the prompt's rows up to
@@ -153,13 +179,13 @@ impl Cut {
         v
     }
 
-    /// The image rows of the tile: `(row of the tile, image, row of the image, rows)`.
-    pub(super) fn images(&self, blocks: &[(usize, usize)]) -> Vec<[usize; 4]> {
+    /// The rows of the tile that `spans` cover: `(row of the tile, span, row of the span, rows)`.
+    pub(super) fn parts(&self, spans: &[(usize, usize)]) -> Vec<[usize; 4]> {
         let part = |(i, &(first, n)): (usize, &(usize, usize))| {
             let (a, b) = (first.max(self.start), (first + n).min(self.end));
             (a < b).then(|| [a - self.start, i, a - first, b - a])
         };
-        blocks.iter().enumerate().filter_map(part).collect()
+        spans.iter().enumerate().filter_map(part).collect()
     }
 }
 
@@ -214,11 +240,27 @@ mod tests {
         let ext = c.ext(&blocks);
         assert_eq!((&ext[9..15], &ext[99..103]), (&[0, 3, 2, 1, 0, 0][..], &[0, 1, 0, 0][..]));
         assert_eq!(ext.iter().sum::<u32>(), 7);
-        assert_eq!(c.images(&blocks), vec![[10, 0, 0, 4], [100, 1, 0, 2]]);
+        assert_eq!(c.parts(&blocks), vec![[10, 0, 0, 4], [100, 1, 0, 2]]);
         // a tile that starts inside an image it already read once
         let late = Cut { start: 12, end: 300 };
-        assert_eq!(late.images(&blocks)[0], [0, 0, 2, 2]);
+        assert_eq!(late.parts(&blocks)[0], [0, 0, 2, 2]);
         assert_eq!(&late.ext(&blocks)[..3], &[1, 0, 0]);
+    }
+
+    #[test]
+    fn a_clip_may_cross_a_tile_that_an_image_may_not() {
+        // a clip across the first tile's end, an image behind it, a clip to the prompt's end
+        let p = Placed { spans: vec![(300, 750), (1052, 256), (1310, 90)], rows: vec![], blocks: vec![(1052, 256)] };
+        let c = cuts(0, 1400, 4096, &p.blocks);
+        assert_eq!(c.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(), vec![(0, 512), (512, 1024), (1024, 1400)]);
+        let parts: Vec<_> = c.iter().map(|c| c.parts(&p.spans)).collect();
+        assert_eq!(parts, vec![vec![[300, 0, 0, 212]], vec![[0, 0, 212, 512]], vec![[0, 0, 724, 26], [28, 1, 0, 256], [286, 2, 0, 90]]]);
+        // every soft token lands once, and only the image's rows see past themselves
+        assert_eq!(parts.iter().flatten().map(|p| p[3]).sum::<usize>(), 750 + 256 + 90);
+        assert!(c[0].ext(&p.blocks).iter().chain(&c[1].ext(&p.blocks)).all(|&n| n == 0));
+        assert_eq!(c[2].ext(&p.blocks).iter().sum::<u32>(), 255 * 256 / 2);
+        // clips alone leave the tiles of a text prompt as they are
+        assert_eq!(cuts(0, 1300, 4096, &[]).len(), 3);
     }
 
     #[test]
@@ -229,11 +271,35 @@ mod tests {
         assert_eq!(y[2..], [0.0; 4]);
     }
 
+    /// The reader, the frames, the norm and the checkpoint's matrix together, without a card, against
+    /// the rows of `tests/data/audio/make_raw_refs.py`.
+    #[test]
+    #[ignore = "needs GAUDIUM_G4A_MODEL, GAUDIUM_G4A_CLIP and GAUDIUM_G4A_ROWS"]
+    fn a_clips_soft_tokens_match_a_reference() {
+        let path = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name}")));
+        let model = path("GAUDIUM_G4A_MODEL");
+        let (d, budget) = crate::engine::gemma4::audio::audio_model(&model, 750).unwrap().unwrap();
+        let clip: Clip = crate::engine::gemma4::audio::clip_from_wav(&d, &budget, &std::fs::read(path("GAUDIUM_G4A_CLIP")).unwrap()).unwrap().into();
+        let (k, n) = (d.spt as usize, d.dec_hid as usize);
+        let store = SafetensorsStore::open(&model).unwrap();
+        let w: Vec<f64> = bf16_vals(&bf16_of(&store, "model.embed_audio.embedding_projection.weight", d.spt * d.dec_hid).unwrap()).map(|v| f64::from(bf16_to_f32(v))).collect();
+        let want: Vec<u16> = std::fs::read(path("GAUDIUM_G4A_ROWS")).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(want.len(), clip.tokens * n);
+        let normed: Vec<f64> = rms_norm(&clip.values, k, d.eps, k).into_iter().map(|v| f64::from(bf16_to_f32(v))).collect();
+        let mut differ = 0;
+        for (x, want) in normed.chunks_exact(k).zip(want.chunks_exact(n)) {
+            let got = w.chunks_exact(k).map(|w| f32_to_bf16_rne(x.iter().zip(w).map(|(x, w)| x * w).sum::<f64>() as f32));
+            differ += got.zip(want).filter(|(got, want)| got != *want).count();
+        }
+        assert!(differ * 1000 <= want.len(), "{differ} of {} values differ", want.len());
+        eprintln!("{} soft tokens, {differ} of {} values differ", clip.tokens, want.len());
+    }
+
     #[test]
     fn a_tower_or_an_image_wider_than_a_tile_is_refused() {
-        let one = |kind| -> std::result::Result<Soft, String> { sizes(&super::super::tests::geo(kind, 280)) };
-        assert_eq!(one(G4vKind::Unified).unwrap(), Soft { budget: 280, values: 6912, hid: 3840 });
+        let one = |kind| -> std::result::Result<Soft, String> { sizes(&super::super::tests::geo(kind, 280), Some(640)) };
+        assert_eq!(one(G4vKind::Unified).unwrap(), Soft { budget: 280, values: 6912, hid: 3840, samples: Some(640) });
         assert!(one(G4vKind::Tower).unwrap_err().contains("tower"));
-        assert!(sizes(&super::super::tests::geo(G4vKind::Unified, 1120)).unwrap_err().contains("--vision-max-patches"));
+        assert!(sizes(&super::super::tests::geo(G4vKind::Unified, 1120), None).unwrap_err().contains("--vision-max-patches"));
     }
 }

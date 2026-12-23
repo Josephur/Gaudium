@@ -58,20 +58,20 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
     super::option_support::pinned_widths(loaded, p)
 }
 
-/// Why a batched lane refuses a request before it takes a lane: images, an empty prompt, a
+/// Why a batched lane refuses a request before it takes a lane: images or audio, an empty prompt, a
 /// prompt that leaves no row for a reply, or a setting the link cannot carry.
-// TODO(rusty-bends-overhaul): an admitted request has no images and 1 <= prompt length < max_ctx.
+// TODO(rusty-bends-overhaul): an admitted request has no media and 1 <= prompt length < max_ctx.
 pub(crate) fn lane_refusal(
     short: &str,
-    has_images: bool,
+    has_media: bool,
     prompt_len: usize,
     max_ctx: u64,
     params: &GenParams,
 ) -> Option<String> {
     if let Some(what) = untransmitted(params, false, false) {
         Some(format!("batched {short} Direct does not support {what}"))
-    } else if has_images || prompt_len == 0 || prompt_len as u64 >= max_ctx {
-        Some(format!("invalid prompt or vision request for batched {short} Direct"))
+    } else if has_media || prompt_len == 0 || prompt_len as u64 >= max_ctx {
+        Some(format!("invalid prompt, or images or audio, for batched {short} Direct"))
     } else {
         None
     }
@@ -138,6 +138,18 @@ pub(crate) trait BatchLaneServer: Sized {
     }
     /// The images of the request that `lane` admits next, in prompt order, inside the load's limits.
     fn set_images(&mut self, _lane: usize, _images: Vec<PreparedImage>) {}
+    /// The audio input of this load (`None`: it takes none).
+    fn audio_input(&self) -> Option<AudioInput> {
+        None
+    }
+    /// The audio clips of the request that `lane` admits next, in prompt order, inside the load's
+    /// limits.
+    fn set_clips(&mut self, _lane: usize, _clips: Vec<Clip>) {}
+    /// The soft tokens of the last request's clips (BF16 rows of the decoder's width); empty when it
+    /// had no clips or did not need the rows of all of them.
+    fn clip_rows(&self) -> Vec<u16> {
+        Vec::new()
+    }
     /// What the encoder did for the last finished request, if it had images.
     fn vision_report(&mut self) -> Option<VisionReport> {
         None
@@ -153,7 +165,9 @@ pub(crate) trait BatchLaneServer: Sized {
 }
 
 use super::direct_batch_pick::{Control, HostRows, ROW};
+use super::direct_audio::{AudioInput, Clip};
 use super::direct_image::ImageLimits;
+use super::gemma4::audio::paired_runs;
 use super::direct_wire::{bad, Link};
 use super::qwen3::spec::readout::SpecInfo;
 const HOST_GENERATE: u8 = 13;
@@ -168,6 +182,8 @@ const OBSERVATION: u8 = 17;
 const READOUT: u8 = 18;
 const RADAR: u8 = 19;
 const PROBES: u8 = 20;
+/// Asks for the soft tokens of the last request's clips; the answer has the same tag.
+const CLIP_ROWS: u8 = 21;
 const GO: u8 = 0;
 const STOP: u8 = 1;
 /// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
@@ -188,6 +204,9 @@ struct Proxy {
     /// The drafter it loaded.
     drafter: Option<SpecInfo>,
     images: Images,
+    /// The audio input, and the clips of the next request.
+    audio: Option<AudioInput>,
+    clips: Vec<Clip>,
     teardown: Teardown,
     broken: bool,
 }
@@ -210,6 +229,8 @@ pub(crate) struct Features<'a> {
     pub taps: Option<taps::Ask>,
     /// The image input it takes.
     pub vision: Option<VisionSpec>,
+    /// The audio input it takes.
+    pub audio: Option<AudioInput>,
     /// What it runs with the drafter of `cfg.spec`: a request may pin one of its widths, or ask
     /// for none.
     pub drafter: Option<SpecInfo>,
@@ -243,7 +264,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    let Features { staged, taps: ask, vision, drafter } = features;
+    let Features { staged, taps: ask, vision, audio, drafter } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
@@ -251,8 +272,8 @@ where
     if lanes > 1 && ask.is_some() {
         return Err(format!("{} runs its taps on one lane", profile.long_name));
     }
-    if lanes > 1 && vision.is_some() {
-        return Err(format!("{} takes images on one lane", profile.long_name));
+    if lanes > 1 && (vision.is_some() || audio.is_some()) {
+        return Err(format!("{} takes images and audio on one lane", profile.long_name));
     }
     if lanes > 1 && drafter.is_some() {
         return Err(format!("{} drafts on one lane", profile.long_name));
@@ -309,6 +330,8 @@ where
         tapped: ask.is_some(),
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
+        audio,
+        clips: Vec::new(),
         teardown,
         broken: false,
     };
@@ -328,6 +351,7 @@ where
         let images = proxy.images.spec.is_some();
         proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
+        proxy.link.send_u64(if proxy.audio.is_some() { cfg.audio_max_tokens } else { 0 })?;
         ask.unwrap_or_default().write(&mut proxy.link.write)?;
         proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (*dir, ks.as_slice())))?;
         if profile.dense_conversion {
@@ -452,6 +476,42 @@ impl GenEngine for Proxy {
     fn last_vision_report(&self) -> Option<VisionReport> {
         self.images.report.clone()
     }
+    fn audio_budget(&self) -> Option<super::gemma4::audio::AudioBudget> {
+        self.audio.map(|a| a.budget)
+    }
+    fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Reply<()> {
+        self.clips.clear();
+        if clips.is_empty() {
+            return Ok(());
+        }
+        let input = self.audio.as_ref().ok_or_else(|| format!("{} was loaded without audio input", self.profile.long_name))?;
+        let clips: Vec<Clip> = clips.into_iter().map(Clip::from).collect();
+        input.validate(&clips)?;
+        self.clips = clips;
+        Ok(())
+    }
+    fn read_audio_embeddings(&mut self) -> Reply<Vec<u8>> {
+        if self.audio.is_none() || self.broken {
+            return Err(format!("{} holds no audio input", self.profile.long_name));
+        }
+        let read = (|| -> io::Result<Vec<u8>> {
+            self.link.tag(CLIP_ROWS)?;
+            self.link.flush()?;
+            if self.link.code()? != CLIP_ROWS {
+                return Err(bad("unexpected answer for audio embeddings"));
+            }
+            let n = self.link.recv_u64()?;
+            if n > self.max_ctx * self.spec.hidden {
+                return Err(bad("more audio embeddings than the context has rows"));
+            }
+            Ok(self.link.recv_bf16(n as usize)?.into_iter().flat_map(u16::to_le_bytes).collect())
+        })();
+        self.broken |= read.is_err();
+        match read {
+            Ok(rows) if rows.is_empty() => Err("the last request had no audio, or read a clip from a kept prompt".into()),
+            read => read.map_err(|e| format!("read the audio embeddings: {e}")),
+        }
+    }
 
     fn generate_cancellable(
         &mut self,
@@ -460,8 +520,9 @@ impl GenEngine for Proxy {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
-        // (a refused request takes its images with it)
+        // (a refused request takes its images and clips with it)
         let images = std::mem::take(&mut self.images.next);
+        let clips = std::mem::take(&mut self.clips);
         self.images.report = None;
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
@@ -471,6 +532,10 @@ impl GenEngine for Proxy {
         }
         // A width the load does not have is refused here: the worker takes only what it can run.
         request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?;
+        // So is a prompt whose placeholder rows are not its media's: a user can type a placeholder.
+        let rows = |n: usize| n as u64;
+        let (of_images, of_clips): (Vec<u64>, Vec<u64>) = (images.iter().map(|i| rows(i.n_tokens())).collect(), clips.iter().map(|c| rows(c.tokens)).collect());
+        paired_runs(prompt, self.images.spec.as_ref().map(|s| s.image_token_id), self.audio.map(|a| a.pad), &of_images, &of_clips)?;
         let mut control = Control::new(p, prompt.len());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
@@ -478,7 +543,7 @@ impl GenEngine for Proxy {
             } else {
                 GENERATE
             })?;
-            send_request(&mut self.link, prompt, p, &images)?;
+            send_request(&mut self.link, prompt, p, &images, &clips)?;
             self.link.flush()?;
             let mut generated = Vec::new();
             let mut stopped = false;
@@ -632,7 +697,7 @@ impl GenEngine for Proxy {
                             let Some(mut job) = feed.take() else { break };
                             if let Some(err) = lane_refusal(
                                 short,
-                                job.has_images(),
+                                job.has_images() || job.has_audio(),
                                 job.prompt.len(),
                                 self.max_ctx,
                                 &job.params,
@@ -692,7 +757,7 @@ impl GenEngine for Proxy {
                     for &idx in &admit_indices {
                         let job = active[idx].as_ref().unwrap();
                         self.link.send_u64(idx as u64)?;
-                        send_request(&mut self.link, &job.prompt, &job.params, &[])?;
+                        send_request(&mut self.link, &job.prompt, &job.params, &[], &[])?;
                     }
                     self.link.send_u64(cancels.len() as u64)?;
                     for &idx in &cancels {
@@ -846,8 +911,8 @@ fn send_readouts(link: &mut Link, tap: Option<&InsightTap>) -> io::Result<()> {
 }
 
 /// A request as the worker reads it: the prompt, the sampler settings, whether it may start from
-/// a kept position, whether it wants readouts (behind how many reply tokens), and its images.
-fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[PreparedImage]) -> io::Result<()> {
+/// a kept position, whether it wants readouts (behind how many reply tokens), and its images and clips.
+fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[PreparedImage], clips: &[Clip]) -> io::Result<()> {
     link.send_u64(prompt.len() as u64)?;
     for &t in prompt {
         link.send_i32(t)?;
@@ -859,7 +924,8 @@ fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[Prepar
     link.tag(u8::from(p.cache_prompt))?;
     link.tag(u8::from(p.insight.is_some()))?;
     link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
-    link.send_images(images)
+    link.send_images(images)?;
+    link.send_clips(clips)
 }
 
 fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -> io::Result<BatchLaneAdmit> {
@@ -890,6 +956,8 @@ fn recv_request<S: BatchLaneServer>(link: &mut Link, lane: usize, srv: &mut S) -
         None if link.recv_u64()? == 0 => {}
         None => return Err(bad("a text load received images")),
     }
+    let clips = link.recv_clips(srv.audio_input().as_ref())?;
+    srv.set_clips(lane, clips);
     Ok(BatchLaneAdmit { lane, prompt, params })
 }
 
@@ -926,6 +994,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
         let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
+        let audio_tokens = link.recv_u64()?;
         let ask = taps::Ask::read(&mut link.read)?;
         let drafter = link.recv_drafter()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
@@ -940,6 +1009,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         cfg.lanes = lanes;
         cfg.prefix_slots = prefix_slots;
         (cfg.vision_max_patches, cfg.vision_max_tokens) = (patches, tokens);
+        cfg.audio_max_tokens = audio_tokens;
         // What the parent planned and admitted: nothing else is parked here.
         cfg.park_told = Some(park);
         if profile.dense_conversion {
@@ -1018,6 +1088,13 @@ fn serve_on_link<S: BatchLaneServer>(
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
+                    break;
+                }
+            }
+            CLIP_ROWS => {
+                let rows = srv.clip_rows();
+                let sent = link.tag(CLIP_ROWS).and_then(|_| link.send_u64(rows.len() as u64)).and_then(|_| link.send_bf16(&rows)).and_then(|_| link.flush());
+                if sent.is_err() {
                     break;
                 }
             }
@@ -1454,6 +1531,8 @@ mod tests {
             tapped: true,
             drafter: None,
             images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
+            audio: None,
+            clips: vec![],
             teardown: Teardown::default(),
             broken: false,
         };
@@ -1542,7 +1621,7 @@ mod tests {
 
         // Single-shot GENERATE round trip.
         client.tag(GENERATE)?;
-        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() }, &[])?;
+        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() }, &[], &[])?;
         client.flush()?;
         assert_eq!(client.code()?, TOKEN);
         let tok = client.recv_i32()?;
@@ -1562,7 +1641,7 @@ mod tests {
         client.tag(LANE_STEP)?;
         client.send_u64(1)?;
         client.send_u64(1)?;
-        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() }, &[])?;
+        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() }, &[], &[])?;
         client.send_u64(1)?;
         client.send_u64(0)?;
         client.flush()?;

@@ -4,7 +4,7 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::image::{cut, Encoder, Placed};
+use super::image::{cut, encode_clip, Encoder, Placed};
 use super::codes;
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
@@ -136,6 +136,8 @@ struct ImagePrograms<P> {
     /// The two products of the embedder.
     dense: P,
     project: P,
+    /// The projection of a clip's rows, on a load that takes audio.
+    clip: Option<P>,
 }
 
 /// A tile's programs between the front and the tail of a global layer.
@@ -184,6 +186,7 @@ impl<P> Programs<P> {
         if let Some(i) = self.images {
             v.extend(i.gather);
             v.extend([i.first, i.pair, i.dense, i.project]);
+            v.extend(i.clip);
         }
         v
     }
@@ -436,6 +439,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
                 })?,
                 dense: m.make("image dense", &mut |p, _| e.soft_dense(p, z))?,
                 project: m.make("image projection", &mut |p, b| e.soft_project(p, b, z))?,
+                clip: z.audio.map(|w| m.make("audio projection", &mut |p, b| e.clip_project(p, b, z, w))).transpose()?,
             })
         }
         _ => None,
@@ -569,6 +573,9 @@ fn load_weights(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, pk: &Gemma4
         live.set_phase("loading", "uploading the Gemma 4 Direct image embedder");
         put_mat(s, hbm, base, z.dense, pk.store().tensor_data("model.vision_embedder.patch_dense.weight").map_err(|e| e.to_string())?.as_ref())?;
         put_mat(s, hbm, base, z.proj, pk.store().tensor_data("model.embed_vision.embedding_projection.weight").map_err(|e| e.to_string())?.as_ref())?;
+        if let Some(m) = z.audio {
+            put_mat(s, hbm, base, m, pk.store().tensor_data("model.embed_audio.embedding_projection.weight").map_err(|e| e.to_string())?.as_ref())?;
+        }
     }
     live.set_phase("loading", "uploading Gemma 4 Direct RoPE tables");
     let ctx = l.ctx as usize;
@@ -771,7 +778,7 @@ impl Resident {
     /// one is left. The one that ends the prompt runs its readout. Returns the rows done.
     // TODO(rusty-bends-overhaul): the tiles cover every prompt position once, in order, and the
     // readout takes the last one's row from the buffers its tile used.
-    pub(super) fn prompt_tiles(&mut self, ids: &[u32], images: &Placed, at: usize, paired: bool, lease: &Lease) -> Result<usize> {
+    pub(super) fn prompt_tiles(&mut self, ids: &[u32], media: &Placed, at: usize, paired: bool, lease: &Lease) -> Result<usize> {
         let (n, tile, ctx) = (ids.len(), TILE as usize, self.layout.ctx as usize);
         if at >= n || n > ctx {
             return Err(format!("row {at} of a {n}-token prompt in a {ctx}-position load").into());
@@ -785,23 +792,24 @@ impl Resident {
                 break;
             }
             let slot = nch.len();
-            let c = cut(done, n, ctx, &images.blocks);
+            let c = cut(done, n, ctx, &media.blocks);
             let flow = self.layout.tile[slot].flow;
             let mut words = ids[c.start..c.end].to_vec();
             words.resize(tile, 0);
             self.put_words(flow.ids, &words)?;
             self.put_words(flow.cursor, &[c.start as u32])?;
-            rows[slot] = c.images(&images.blocks);
-            if let Some(ext) = flow.ext.filter(|_| self.ext_set[slot] || !rows[slot].is_empty()) {
-                self.put_words(ext, &c.ext(&images.blocks))?;
-                self.ext_set[slot] = !rows[slot].is_empty();
+            rows[slot] = c.parts(&media.spans);
+            let both_ways = !c.parts(&media.blocks).is_empty();
+            if let Some(ext) = flow.ext.filter(|_| self.ext_set[slot] || both_ways) {
+                self.put_words(ext, &c.ext(&media.blocks))?;
+                self.ext_set[slot] = both_ways;
             }
             nch.push((c.end - 1) / CHUNK as usize + 1);
             self.put_words(self.layout.sel, &[(c.end - c.start) as u32 - 1])?;
             done = c.end;
         }
         let placed = [!rows[0].is_empty(), !rows[1].is_empty()];
-        self.place_images(images, &rows, lease)?;
+        self.place_media(media, &rows, lease)?;
         lease.before_program()?;
         let units = units(&self.layout.d);
         let Self { session, progs, .. } = &mut *self;
@@ -854,11 +862,11 @@ impl Resident {
         Ok(())
     }
 
-    /// The embedding rows of the tiles that hold image rows, with the soft tokens in their places
-    /// (`rows[slot]`: [`super::image::Cut::images`]).
+    /// The embedding rows of the tiles that hold rows of images or clips, with the soft tokens in
+    /// their places (`rows[slot]`: [`super::image::Cut::parts`]).
     // TODO(rusty-bends-overhaul): a soft token lands on its own row of a tile whose embedding rows
     // are written, before a program reads them.
-    fn place_images(&mut self, images: &Placed, rows: &[Vec<[usize; 4]>; 2], lease: &Lease) -> Result<()> {
+    fn place_media(&mut self, media: &Placed, rows: &[Vec<[usize; 4]>; 2], lease: &Lease) -> Result<()> {
         if rows.iter().all(Vec::is_empty) {
             return Ok(());
         }
@@ -866,13 +874,13 @@ impl Resident {
         let Self { session, progs, .. } = &mut *self;
         let gather = &progs.as_ref().ok_or("Gemma 4 Direct programs were released")?.images()?.gather;
         let seq: Vec<&PreparedDag> = gather.iter().zip(rows).filter(|(_, r)| !r.is_empty()).map(|(p, _)| p).collect();
-        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 image rows")?;
+        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 media rows")?;
         let width = self.layout.hp as usize;
         for (slot, rows) in rows.iter().enumerate() {
             let x = self.layout.tile[slot].flow.x[0];
-            for &[row, image, from, count] in rows {
-                let soft = images.rows.get(image).and_then(Option::as_ref).ok_or_else(|| format!("image {image} of the prompt was not encoded"))?;
-                let soft = soft.get(from * width..(from + count) * width).ok_or("image rows past their image")?;
+            for &[row, item, from, count] in rows {
+                let soft = media.rows.get(item).and_then(Option::as_ref).ok_or_else(|| format!("image or clip {item} of the prompt was not encoded"))?;
+                let soft = soft.get(from * width..(from + count) * width).ok_or("rows past the end of their image or clip")?;
                 let bytes: Vec<u8> = soft.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let to = x.subspan((row * width * 2) as u64, bytes.len() as u64)?;
                 self.session.upload_range(self.hbm, self.layout.offset(to), &bytes)?;
@@ -890,28 +898,44 @@ impl Resident {
         out
     }
 
+    /// The soft tokens of one clip; `eps` is its norm's.
+    pub(super) fn encode_clip(&mut self, eps: f32, clip: &crate::engine::direct_audio::Clip, lease: &Lease) -> Result<Vec<u16>> {
+        let soft = self.layout.soft.ok_or("this load takes no audio")?;
+        encode_clip(self, &soft, eps, clip, lease)
+    }
+
+    /// The projection of the leading normed rows `x` of a clip.
+    pub(super) fn clip_project(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<u16>> {
+        self.soft_rows(x, |i| Ok(i.clip.as_ref().ok_or("this load takes no audio")?), lease)
+    }
+
     /// The embedder's dense product of the leading normed rows `x`, for every row it holds.
     pub(super) fn soft_dense(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<f32>> {
         let z = self.layout.soft.ok_or("this load takes no images")?;
-        let out = self.soft_product(x, z.x, z.sum, |i| &i.dense, lease)?;
+        let out = self.soft_product(x, z.x, z.sum, |i| Ok(&i.dense), lease)?;
         Ok(out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     }
 
     /// The embedder's projection of the leading normed rows `x`.
     pub(super) fn soft_project(&mut self, x: &[u16], lease: &Lease) -> Result<Vec<u16>> {
+        self.soft_rows(x, |i| Ok(&i.project), lease)
+    }
+
+    /// One of the products that end in soft tokens.
+    fn soft_rows(&mut self, x: &[u16], which: impl Fn(&ImagePrograms<PreparedDag>) -> Result<&PreparedDag>, lease: &Lease) -> Result<Vec<u16>> {
         let z = self.layout.soft.ok_or("this load takes no images")?;
-        let out = self.soft_product(x, z.n, z.out, |i| &i.project, lease)?;
+        let out = self.soft_product(x, z.n, z.out, which, lease)?;
         Ok(out.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
     }
 
-    fn soft_product(&mut self, x: &[u16], from: Span, to: Span, which: impl Fn(&ImagePrograms<PreparedDag>) -> &PreparedDag, lease: &Lease) -> Result<Vec<u8>> {
+    fn soft_product(&mut self, x: &[u16], from: Span, to: Span, which: impl Fn(&ImagePrograms<PreparedDag>) -> Result<&PreparedDag>, lease: &Lease) -> Result<Vec<u8>> {
         let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (at, out) = (self.layout.offset(from.subspan(0, bytes.len() as u64)?), self.layout.offset(to));
         self.session.upload_range(self.hbm, at, &bytes)?;
         lease.before_program()?;
         let Self { session, progs, .. } = &mut *self;
         let images = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?.images()?;
-        crate::engine::direct_trace::run_marked(session, &[which(images)], true, "Gemma 4 image")?;
+        crate::engine::direct_trace::run_marked(session, &[which(images)?], true, "Gemma 4 media")?;
         Ok(self.session.download_range(self.hbm, out, to.bytes())?)
     }
 
@@ -1151,7 +1175,7 @@ mod tests {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
             return;
         }
-        let soft = Some(Soft { budget: 280, values: 6912, hid: 3840 });
+        let soft = Some(Soft { budget: 280, values: 6912, hid: 3840, samples: Some(640) });
         for (spec, ctx, soft, k, fp8) in [(b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, None, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });

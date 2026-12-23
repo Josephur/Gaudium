@@ -71,6 +71,14 @@ on audio prompts as on text and image prompts (measured below).
 - The 12B: the host cuts the clip into frames of 640 samples (the last zero-padded, as its
   processor pads it); one recipe of 256 rows (BF16 frames, the weightless norm in f32 with one
   rounding, the projection to 3840) runs once per 256 soft tokens into the feature buffer.
+- The 12B on Direct-SCAL (`--g4-direct`, `engine/gemma4/direct/image.rs`, `engine/direct_audio.rs`):
+  the same reader, frames, limits and pairing of clips with placeholder runs. The host rounds the
+  frames to BF16 and norms them; the card runs the projection, one more matrix (4.7 MiB) in the
+  image embedder's buffers, once per 512 soft tokens on a load for the default image size. The rows
+  go into the prompt's tiles as an image's do, but a tile may end inside a clip, because its rows
+  attend backwards only. A follow-up turn may start inside a clip it sends again; kept prompts tell
+  two clips of one length apart by a digest of their samples. The K/V, the readout and both
+  embedders stay BF16 with FP8 weights. E2B and E4B do not run on Direct yet, nor does their encoder.
 - Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
   size, a request's admission, the 12B's token count) are in `gaudium/verified/gemma4_audio.bend`.
 

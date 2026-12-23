@@ -33,7 +33,7 @@ use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
     af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in, g4a_tap_vals,
-    g4a_write_col, g4a_zero_row, vis_rows_fit,
+    g4a_write_col, g4a_zero_row, ikv_rows_match, vis_rows_fit,
 };
 
 /// Taps of the subsampling convolutions' kernels along one axis, and of the whole 3 x 3 kernel.
@@ -618,6 +618,32 @@ pub fn media_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option<
         before += 1;
     }
     runs
+}
+
+/// [`media_runs`] of a request with images and clips of these soft tokens, in prompt order;
+/// refused unless every one has its own run of that length.
+// TODO(rusty-bends-overhaul): run i of a kind has the soft tokens of input i of that kind, and no
+// placeholder row or input is left over.
+pub fn paired_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option<i32>, images: &[u64], clips: &[u64]) -> Result<Vec<MediaRun>, String> {
+    let runs = media_runs(prompt_ids, image_pad, audio_pad);
+    let n_img = runs.iter().filter(|r| r.kind == MediaKind::Image).count();
+    let n_aud = runs.len() - n_img;
+    if !ikv_rows_match(n_img as u64, images.len() as u64) || !ikv_rows_match(n_aud as u64, clips.len() as u64) {
+        return Err(format!(
+            "the prompt has {n_img} image and {n_aud} audio placeholder runs for {} images and {} audio clips",
+            images.len(),
+            clips.len()
+        ));
+    }
+    let (mut images, mut clips) = (images.iter(), clips.iter());
+    for (k, r) in runs.iter().enumerate() {
+        let input = if r.kind == MediaKind::Image { images.next() } else { clips.next() };
+        let tokens = *input.ok_or("a placeholder run without its input")?;
+        if !ikv_rows_match(r.len as u64, tokens) {
+            return Err(format!("placeholder run {k} ({:?} at row {}): {} rows for {tokens} soft tokens", r.kind, r.start, r.len));
+        }
+    }
+    Ok(runs)
 }
 
 #[cfg(test)]

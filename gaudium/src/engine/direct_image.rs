@@ -4,7 +4,7 @@ use super::direct_wire::{bad, Link};
 use super::qwen3::prefix_cache::{pixel_digest, ImageId};
 use super::EngineConfig;
 use crate::vision::{preprocess::checked_direct_image, PreparedImage, VisionReport, VisionSpec};
-use std::io::{self, Read, Write};
+use std::io;
 
 /// Most values one image may hold.
 const MOST_VALUES: usize = 1 << 28;
@@ -63,8 +63,7 @@ impl Link {
             for n in [im.src_width, im.src_height, im.width, im.height] {
                 self.send_u64(n as u64)?;
             }
-            let bytes: Vec<u8> = im.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.write.write_all(&bytes)?;
+            self.send_bf16(&im.pixels)?;
         }
         Ok(())
     }
@@ -83,9 +82,7 @@ impl Link {
             let mut side = || self.recv_u64().and_then(|n| u32::try_from(n).map_err(|_| bad("worker image side too long"))).map(|n| n as usize);
             let (src, w, h) = ((side()?, side()?), side()?, side()?);
             let mut im = PreparedImage::sized(src, w, h, vs);
-            let mut bytes = vec![0u8; limits.size(Some(vs), &im, &mut left)? * 2];
-            self.read.read_exact(&mut bytes)?;
-            im.pixels = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            im.pixels = self.recv_bf16(limits.size(Some(vs), &im, &mut left)?)?;
             images.push(im);
         }
         Ok(images)
