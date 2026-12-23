@@ -583,6 +583,66 @@ pages in the 512-row program. The largest context loaded was 262,144 positions.
 Loading peaked at 32.9 GB of host memory in FP8 and 2.8 GB in BF16. HBM traffic was
 not measured.
 
+### Several rows in flight in wide steps
+
+A row of the DeltaNet prep, gate and post kernels, of the expert activation, of the
+FP8 expert combine and of the hyper-connection combine is a chain of vector
+operations that need each other's results. The old loops took one row at a time,
+so the vector unit mostly waited. Steps above 64 rows now launch builds that keep
+two or four rows (or chunks of a row) in flight (`WIDE_BUILDS` in
+`wide_prompt.rs`; the BF16 DeltaNet post build also serves steps of 64 rows). Each
+element goes through the same operations in the same order.
+
+Time of the busiest core on the TPC simulator, for its share of 512 rows:
+
+| Kernel | One row at a time (us) | Several (us) |
+|---|---:|---:|
+| DeltaNet prep | 198 | 85 |
+| DeltaNet gate | 110 | 32 |
+| DeltaNet post, FP8 / BF16 | 140 / 137 | 59 / 51 |
+| Expert activation, three full slots, FP8 / BF16 | 105 / 79 | 48 / 36 |
+| FP8 expert combine | 82 | 31 |
+| Hyper-connection combine, FP8 / BF16 | 45 / 43 | 38 / 36 |
+
+The FP8 combine skips the experts whose weight is zero. A row with such a weight
+takes the old loop (44.9 us before, 46.6 now). The mix kernel and the shared
+expert's activation gain nothing from this and stay as they are.
+
+The outputs were compared bit by bit on the simulator in 52 cases with two random
+seeds each: every finite BF16 value, FP32 values with zeros, denormals and the
+largest magnitudes, slots with 0, 1, 63 and 64 rows, and slots of eight rows. None
+differs.
+
+One card load of each form, 2026-12-23, with the setup of the section above. The
+numbers before are the ones of that section.
+
+| Weights | Prompt tokens | Before (tok/s) | Now (tok/s) | Gain |
+|---|---:|---:|---:|---:|
+| FP8 | 8,050 | 3,115 / 3,121 | 3,427 / 3,434 | 10.0 % |
+| FP8 | 29,538 | 3,211 / 3,244 | 3,560 / 3,598 | 10.9 % |
+| BF16 | 8,050 | 2,871 / 2,873 | 3,080 / 3,086 | 7.3 % |
+| BF16 | 29,538 | 3,002 / 3,003 | 3,237 / 3,240 | 7.9 % |
+| FP8 experts only | 8,050 | 2,946 / 2,952 | 3,231 / 3,235 | 9.6 % |
+| FP8 experts only | 29,538 | 3,064 / 3,064 | 3,380 / 3,381 | 10.3 % |
+
+The device programs of the FP8 step at position 6,144 took 136.1 ms instead of
+151.8. The recurrent layers gave 8.2 ms of that, the expert activation 5.3, and the
+FP8 combine with the connection behind it 2.1. An MME was active for 105.9 ms, a
+TPC for 128.2, and neither for 2.7.
+
+Every greedy reply has the token hash it had before. In each form, steps of 512 and
+of 64 rows gave the same reply and the same 24 log-probabilities for the 8,050-token
+prompt. In FP8, all three keys at depths of 1, 50 and 99 % of a 129,372-token log
+were found, read at 3,364 tok/s (3,049 before). Decode runs the same kernels as
+before; the second 8,050-token request replied at 223 tok/s in FP8 in both builds.
+
+The HBM plans did not change (56.13 GiB in FP8, 57.37 with FP8 experts only, 87.49
+in BF16, with 95.25 free before each load), nor did the largest context loaded
+(262,144 positions). The two 512-row programs take 64 command pages more each in
+FP8 (8,627 and 5,051), 32 more in BF16 and 16 more with FP8 experts only. Loading
+peaked at 33.7 GB of host memory in FP8, 32.4 with FP8 experts only and 2.7 in BF16.
+Not measured: HBM traffic, and retrieval in the other two forms.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the
