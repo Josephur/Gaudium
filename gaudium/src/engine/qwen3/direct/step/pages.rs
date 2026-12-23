@@ -648,6 +648,24 @@ enum Key {
     Diagonal(u64),
 }
 
+impl Key {
+    /// The kind of program: everything but its layer, group and fold length.
+    fn kind(&self) -> String {
+        match *self {
+            Key::Load(..) => "load".into(),
+            Key::Resident(_, t, _, p) => format!("resident T{t} P{p}"),
+            Key::Query(_, t) => format!("query T{t}"),
+            Key::Answer(_, t) => format!("answer T{t}"),
+            Key::LateQuery(_) => "late query".into(),
+            Key::LateAnswer(_) => "late answer".into(),
+            Key::Group(t) => format!("group T{t}"),
+            Key::Append(t, _) => format!("append T{t}"),
+            Key::Reduce(t, _) => format!("reduce T{t}"),
+            Key::Diagonal(_) => "diagonal".into(),
+        }
+    }
+}
+
 enum Job {
     Copy(Vec<EdmaTransfer>),
     Compute(Section),
@@ -728,6 +746,8 @@ impl Job {
 
 pub(in super::super) struct Bank<T> {
     jobs: BTreeMap<Key, T>,
+    /// Programs, calls and command pages of each kind of prepared program.
+    census: BTreeMap<String, [usize; 3]>,
     offset: u64,
     // The page grid of the K/V caches the programs read.
     grid: PageGrid,
@@ -944,6 +964,7 @@ impl Plan {
         }
         Ok(Self(Bank {
             jobs,
+            census: BTreeMap::new(),
             offset: field.offset,
             grid: grid(l.kv_rows()),
         }))
@@ -956,16 +977,24 @@ impl Plan {
         lease: &Lease,
     ) -> Result<Bank<Compiled>> {
         let mut jobs = BTreeMap::new();
+        let mut census = BTreeMap::new();
         for (k, v) in self.0.jobs {
             lease.before_program()?;
+            let calls = match &v {
+                Job::Compute(s) => s.calls.len(),
+                Job::Copy(list) => list.len(),
+            };
             let mut c = v
                 .prepare(s, lib)
                 .map_err(|e| format!("paged attention {k:?}: {e}"))?;
             c.name = format!("{k:?}").replace(' ', "");
+            let n: &mut [usize; 3] = census.entry(k.kind()).or_default();
+            *n = [n[0] + 1, n[1] + calls, n[2] + c.program.command_pages()];
             jobs.insert(k, c);
         }
         Ok(Bank {
             jobs,
+            census,
             offset: self.0.offset,
             grid: self.0.grid,
         })
@@ -991,6 +1020,10 @@ fn reach(grid: PageGrid, pos: u32, t: u32) -> Result<u64> {
 }
 
 impl Bank<Compiled> {
+    /// Programs, calls and command pages of each kind of prepared program.
+    pub(in super::super) fn census(&self) -> &BTreeMap<String, [usize; 3]> {
+        &self.census
+    }
     /// The group cursors of a tile and, for a 512-row tile with retained
     /// FP8 values, the ranges its query programs convert (see `Values8`),
     /// one per slot. The ranges sit in the line after the group cursors,
