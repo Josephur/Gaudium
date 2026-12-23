@@ -263,6 +263,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
@@ -328,10 +329,11 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
-        return Err("Direct DSpine requires one lane and context 4096 or 262144".into());
+        return Err("Direct DSpine requires one lane and a context that is a multiple of 4096 up to 262144".into());
     }
     Ok(())
 }
@@ -345,6 +347,14 @@ struct Selection {
     schedule: Option<String>,
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+
+/// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
+pub(in crate::server) fn family_of(id: &str) -> Option<crate::model_spec::ModelFamily> {
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    let sel = SELECTION.get()?;
+    let f = (0..3).find(|&f| sel.families[f].as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id)))?;
+    Some([Qwen35Dense, Qwen4Moe, MuseGlimmer][f])
+}
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
 /// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
@@ -420,11 +430,13 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]
     Ok(())
 }
 
-/// Whether the process-wide prompt commit applies to an alias: one lane at 4,096 positions with
-/// a drafter. It is a speed option with the same tokens either way, so it never limits the
-/// context, lanes or drafter of an alias; the workers of the others run without it.
-fn prefill_commits(draft: bool, lanes: u64, ctx: u64) -> bool {
-    draft && lanes == 1 && ctx == KV_CHUNK
+/// Whether the process-wide prompt commit applies to an alias: one lane with a drafter, at any
+/// context. Its block verifier commits the 64-row prompt tiles where that width loads (#548). It
+/// is a speed option with the same tokens either way, so it never limits the context, lanes or
+/// drafter of an alias; the batch workers of the others run without it.
+// TODO(rusty-bends-overhaul): the switch applies exactly to one-lane aliases with a drafter, which route to the block verifier.
+fn prefill_commits(draft: bool, lanes: u64) -> bool {
+    draft && lanes == 1
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -438,11 +450,10 @@ fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
         prefill_commits(
             super::super::fusion::selected(cfg, id) || own.is_some_and(|o| o.draft_model.is_some()),
             own.and_then(|o| o.parallel).unwrap_or(cfg.parallel),
-            own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),
         )
     }).collect();
     eprintln!("[server] {}=1 applies to: {}", direct::PREFILL_COMMIT_ENV,
-        if on.is_empty() { "no alias (it needs one lane at 4096 positions with a drafter)".into() } else { on.join(", ") });
+        if on.is_empty() { "no alias (it needs one lane with a drafter)".into() } else { on.join(", ") });
     Ok(())
 }
 
@@ -510,7 +521,7 @@ fn routes_of(
                 || own.parallel.unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
-                    "Direct alias {id} requires context 4096 or 262144 and one lane"
+                    "Direct alias {id} requires a context that is a multiple of 4096 up to 262144 and one lane"
                 ));
             }
             if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {
@@ -634,7 +645,8 @@ fn routes_of(
                 configure_dflash(&mut qcfg);
                 options.dflash_bytes(&spec, &qcfg, profile.is_some())?
             } else {
-                options.serving_bytes(&spec, direct::prefix_slots(&qcfg), qcfg.probes_file.as_deref(), profile.is_some())?
+                let park = options.park_plan(&spec, &qcfg, profile.is_some())?;
+                options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?
             };
             routes.insert(
                 id.clone(),
@@ -767,9 +779,11 @@ mod tests {
 
     #[test]
     fn prefill_commit_applies_only_where_the_worker_can_honor_it() {
-        assert!(prefill_commits(true, 1, KV_CHUNK));
-        for (draft, lanes, ctx) in [(false, 1, KV_CHUNK), (true, 2, KV_CHUNK), (true, 1, 2 * KV_CHUNK), (true, 1, 1_048_576)] {
-            assert!(!prefill_commits(draft, lanes, ctx), "{draft} {lanes} {ctx}");
+        // Context no longer matters: a one-lane alias with a drafter is the block verifier at
+        // every context, and it plans its prompt tiles there.
+        assert!(prefill_commits(true, 1));
+        for (draft, lanes) in [(false, 1), (true, 2), (false, 4)] {
+            assert!(!prefill_commits(draft, lanes), "{draft} {lanes}");
         }
     }
 
@@ -953,7 +967,7 @@ mod tests {
     #[test]
     fn only_direct_dspine_can_select_the_full_context() {
         let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
-        for (ctx, ok) in [(4096, true), (8192, false), (262_144, true), (262_145, false)] {
+        for (ctx, ok) in [(4096, true), (8192, true), (8192 + 512, false), (262_144, true), (262_145, false)] {
             cfg.max_ctx = ctx;
             assert_eq!(validate_dspine(&cfg).is_ok(), ok);
         }

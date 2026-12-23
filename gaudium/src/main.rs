@@ -438,7 +438,7 @@ fn print_usage() {
          \x20                       and only delays the end\n\
          \x20 --circuit-breaker-snapshot <file>\n\
          \x20                       Append one JSON line per trip or nudge to <file>\n\
-         \x20 --prefix-park-gb <GiB>\n\
+         \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane\n\
          \x20                       keeps up to <GiB> of device memory for prompts another\n\
          \x20                       conversation pushed off the lane: before a request overwrites\n\
@@ -447,18 +447,26 @@ fn print_usage() {
          \x20                       drafter's context, and a later request of that conversation gets\n\
          \x20                       them copied back, not restored from host memory (--cache-ram) or\n\
          \x20                       prefilled again. The answer is the one a full prefill gives.\n\
-         \x20                       The value is a ceiling: parking is planned after the context\n\
-         \x20                       and everything else and takes what is left, down to nothing\n\
-         \x20                       (the start log says how many slots a load got). More than 0, at\n\
-         \x20                       most 64. Needs prefix reuse (--prefix-cache); off for an engine\n\
-         \x20                       with several lanes. Parks on the Qwen3 / Qwen3.5 / Qwen3.8\n\
-         \x20                       graph engine and on Muse Glimmer Direct (whole 16,384-row\n\
-         \x20                       chunks, copied by eDMA programs prepared at load); the other\n\
-         \x20                       Direct engines do not park yet (see docs/prefix-park.md)\n\
-         \x20 --prefix-park-rows <N>\n\
+         \x20                       id=GiB sets it for one model (given again for another); a plain\n\
+         \x20                       value is for every model without its own. The value is a\n\
+         \x20                       ceiling: parking is planned after the context and everything\n\
+         \x20                       else and takes what is left (the start log says how many slots\n\
+         \x20                       a load got); the graph engine parks nothing when nothing is\n\
+         \x20                       left, a Direct engine refuses the load with the numbers when not\n\
+         \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
+         \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
+         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
+         \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
+         \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
+         \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
+         \x20                       block verifiers, which keep no prompt positions (see\n\
+         \x20                       docs/prefix-park.md)\n\
+         \x20 --prefix-park-rows <N|id=N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
-         \x20                       to 1048576). A longer prompt is parked up to its last kept\n\
-         \x20                       position inside that; needs --prefix-park-gb\n\
+         \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
+         \x20                       prompt is parked up to its last kept position inside that; needs\n\
+         \x20 --prefix-park-gb for the same model\n\
          \x20 --prefix-park-copy <d2d|edma>\n\
          \x20                       How parked rows are copied on the card (default: d2d, the\n\
          \x20                       runtime's device-to-device copies). edma: the card's idle\n\
@@ -846,6 +854,8 @@ fn print_usage() {
          \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
          \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
          \x20                       if present, else analytical)\n\
+         \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
+         \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\
          \x20                       Only the Web UI's files, GET /health and OPTIONS go without it\n\
          \x20 --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that\n\
@@ -1101,6 +1111,11 @@ fn print_usage() {
          \x20                       host and device time split of single and paired prefill tiles there.\n\
          \x20 GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer\n\
          \x20                       Direct and run single 512-row prompt tiles.\n\
+         \x20 GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens\n\
+         \x20                       or fewer use, or do not use, the paged layout, which reads\n\
+         \x20                       prompts in 512-row tiles between the other lanes' steps\n\
+         \x20                       (default: up to 16 lanes use it; more keep the single-shot\n\
+         \x20                       layout, which reads a prompt one row per step).\n\
          \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\
          \x20                       Glimmer and every program of Qwen3.8 Direct without the\n\
          \x20                       matrix-engine operations or without the kernel launches. The\n\
@@ -1264,8 +1279,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
-         \x20                       On a routed server it applies to the one-lane aliases at\n\
-         \x20                       4096 positions with a drafter and changes no other alias.\n\
+         \x20                       On a routed server it applies to the one-lane aliases\n\
+         \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1307,7 +1322,10 @@ fn print_usage() {
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
-         \x20                       supports context 4096 or 262144. Images are encoded on\n\
+         \x20                       supports any context that is a multiple of 4096 up to\n\
+         \x20                       262144; above 4096 it runs the 262144-position programs,\n\
+         \x20                       with K/V caches sized to the context in 16384-row groups.\n\
+         \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
          \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
@@ -1381,10 +1399,11 @@ fn print_usage() {
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
          \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.\n\
          \x20                       One lane holds up to 1048576 tokens of text or images. Two or\n\
-         \x20                       more lanes hold text, a multiple of 512 tokens each; above\n\
-         \x20                       8192 their full-attention layers read keys in 16384-key\n\
+         \x20                       more lanes hold text, a multiple of 512 tokens each. Up to\n\
+         \x20                       16 lanes, and any lane above 8192 tokens, read keys in 16384-key\n\
          \x20                       chunks, at most 64 chunks over all lanes (4 x 32768 or\n\
-         \x20                       2 x 131072). Images are encoded on\n\
+         \x20                       2 x 131072), and read prompts in 512-row tiles between the\n\
+         \x20                       other lanes' steps. Images are encoded on\n\
          \x20                       the card (up to 8192 patches each), or on the host with\n\
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
@@ -1826,6 +1845,15 @@ fn print_usage() {
          \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
          \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
+         \x20 --rope-scaling <s>    Positions past the context the model was trained on: auto\n\
+         \x20                       (default) runs a request that fits that context with the model's\n\
+         \x20                       own positions and a longer one with the YaRN extension its model\n\
+         \x20                       card gives (Qwen3: 4 x 32,768; Qwen3.5 / 3.6 / 3.8: 4 x 262,144),\n\
+         \x20                       when --max-ctx allows more than the model's own context; off\n\
+         \x20                       keeps the model's own positions and its own context; yarn runs\n\
+         \x20                       every request extended, yarn:FACTOR with a factor of your own\n\
+         \x20                       (yarn:2 suits texts of about twice the trained context). Qwen3,\n\
+         \x20                       Qwen3.5, Qwen3.6 and Qwen3.8 models\n\
          \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and\n\
          \x20                       Qwen4-MoE when the geometry fits, else dense), dense (one\n\
          \x20                       masked wide MLP per layer) or routed (only the selected experts\n\
@@ -2424,6 +2452,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut fp8_cache: Option<PathBuf> = None;
     let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
     let mut kv_scales: Option<PathBuf> = None;
+    let mut rope_scaling = gaudium::engine::rope::RopeScaling::default();
     let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
@@ -2977,6 +3006,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                     .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, fp8, k8v4)"))?;
             }
             "--kv-scales" => kv_scales = Some(PathBuf::from(next_val(&mut i, "--kv-scales")?)),
+            "--rope-scaling" => {
+                rope_scaling = gaudium::engine::rope::RopeScaling::parse(&next_val(&mut i, "--rope-scaling")?)?;
+            }
             "--moe-form" => {
                 moe_form = match next_val(&mut i, "--moe-form")?.as_str() {
                     "auto" => gaudium::verified::IkMoeForm::IkMoeAuto,
@@ -3385,6 +3417,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;
     cfg.kv_scales = kv_scales;
+    cfg.rope_scaling = rope_scaling;
     cfg.moe_form = moe_form;
     cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
     cfg.moe_cache_mb = moe_cache_mb;
@@ -5311,6 +5344,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 let (opts, path) = model_opt(&mut per_model, &raw, "--kv-scales")?;
                 opts.kv_scales = Some(path);
             }
+            "--rope-scaling" => {
+                let raw = next_val(&mut i, "--rope-scaling")?;
+                let (opts, s) = model_opt(&mut per_model, &raw, "--rope-scaling")?;
+                opts.rope_scaling = gaudium::engine::rope::RopeScaling::parse(&s.to_string_lossy())?;
+            }
             "--draft-k" => {
                 draft_k = next_val(&mut i, "--draft-k")?
                     .split(',')
@@ -6631,8 +6669,8 @@ fn main() {
             process::exit(2);
         }
     }
-    if let Some(cfg) = park {
-        gaudium::prefix_park::configure(cfg);
+    if let Some(opts) = park {
+        gaudium::prefix_park::configure(opts);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

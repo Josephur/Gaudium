@@ -446,8 +446,8 @@ pub(super) struct LaneBufs {
     /// enabled (`0` while lane 0's live tables are active in `eng.weights_addr`).
     pub(super) rope_c: u64,
     pub(super) rope_s: u64,
-    /// `[lo, hi)` decoder RoPE rows dirtied by the lane's last vision request (`None` when clean).
-    rope_dirty: Option<(usize, usize)>,
+    /// What the rows of those tables hold.
+    pub(super) rope_rows: crate::engine::rope::RopeRows,
     /// The lane's share of the speculative runtime (`None` without a drafter).
     pub spec: Option<spec::SpecLane>,
     /// Where that share was allocated (until the runtime is finished and `spec` is made).
@@ -469,7 +469,7 @@ impl LaneBufs {
             prefix_images: Vec::new(),
             rope_c: 0,
             rope_s: 0,
-            rope_dirty: None,
+            rope_rows: crate::engine::rope::RopeRows::default(),
             spec: None,
             spec_addr: BTreeMap::new(),
             host: None,
@@ -1441,7 +1441,7 @@ pub(super) fn allocate_lanes(
             prefix_images: Vec::new(),
             rope_c: 0,
             rope_s: 0,
-            rope_dirty: None,
+            rope_rows: crate::engine::rope::RopeRows::default(),
             spec: None,
             spec_addr,
             host: None,
@@ -1733,9 +1733,7 @@ fn swap_fields(eng: &mut Qwen3Engine, b: &mut LaneBufs, per_lane_rope: bool) {
         if let Some(rs) = eng.weights_addr.get_mut("rope_s") {
             std::mem::swap(rs, &mut b.rope_s);
         }
-        if let Some(v) = eng.vision.as_mut() {
-            std::mem::swap(v.rope_dirty_mut(), &mut b.rope_dirty);
-        }
+        std::mem::swap(&mut eng.rope.rows, &mut b.rope_rows);
     }
     std::mem::swap(&mut eng.host, &mut b.host);
     if let (Some(sd), Some(sl)) = (eng.specdec.as_mut(), b.spec.as_mut()) {
@@ -2103,7 +2101,7 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         return Ok(None);
     }
     let budget =
-        match SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), eng.max_ctx) {
+        match eng.rope.admit(prompt.len() as u64, params.max_new) {
             Ok(b) => b,
             Err(e) => {
                 out(done_event(
@@ -4088,9 +4086,10 @@ fn serve_loop(
             // (a prefill slice ends synchronised: this only charges it to the schedule)
             drv.settle(eng, None, pre)?;
             let lane = {
-                let req_images = eng.prompt_image_ids(
+                let req_images = eng.prompt_marks(
                     &job.prompt,
                     job.images.as_deref().unwrap_or(&[]),
+                    job.params.max_new,
                 );
                 let rt = eng.lanes.as_ref().expect("lanes");
                 let prompt = job.prompt.clone();

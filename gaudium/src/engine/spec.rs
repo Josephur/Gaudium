@@ -1924,7 +1924,7 @@ impl SpecRuntime {
         let keys = self.step_keys();
         let families: &[bool] = if self.sampled_steps { &[false, true] } else { &[false] };
         let mut jobs = Vec::new();
-        for nch in 1..=max_chunks {
+        for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
             for &key in &keys {
                 for &sampled in families {
                     let loaded = if sampled { &self.ssteps } else { &self.steps };
@@ -2084,12 +2084,19 @@ impl SpecRuntime {
             return Err("--draft-full-rows 0: at least one row".into());
         }
         let row_area = crate::verified::ds_verify_area(full_rows, max_chunks);
+        // the chunk counts a step of `t` rows runs at end at the largest one with recipes
+        let rows_chunks = |t: u64| {
+            crate::core::chunks::recipe_chunks_within(
+                crate::verified::ds_area_chunks(t, row_area, max_chunks),
+                max_chunks,
+            )
+        };
         // (a listed width that fits no chunk count under the limit is never launched: a short
         // context, where one command line serves several models, is not a refused load)
         if verbose {
             for &t in widths
                 .iter()
-                .filter(|&&t| crate::verified::ds_area_chunks(t, row_area, max_chunks) == 0)
+                .filter(|&&t| rows_chunks(t) == 0)
             {
                 eprintln!(
                     "[gaudium] spec: --draft-full-rows {full_rows}: a step of {t} rows runs at no chunk count of this context ({max_chunks} chunks) and is left out"
@@ -2535,7 +2542,7 @@ impl SpecRuntime {
         let sized: Vec<(u64, u64)> = if full_rows < t_max {
             rt.widths
                 .iter()
-                .map(|&t| (t, crate::verified::ds_area_chunks(t, row_area, max_chunks)))
+                .map(|&t| (t, rows_chunks(t)))
                 .filter(|&(_, nch)| nch > 0)
                 .collect()
         } else {
@@ -2663,7 +2670,7 @@ impl SpecRuntime {
         let chain_keys = rt.tree.is_none() && rt.mtp.is_none();
         let top_chunks = |t: u64| {
             if chain_keys {
-                crate::verified::ds_area_chunks(t, row_area, max_chunks)
+                rows_chunks(t)
             } else {
                 max_chunks
             }
@@ -2673,7 +2680,10 @@ impl SpecRuntime {
             for &t in &step_keys {
                 let top = top_chunks(t);
                 let small_all = top == max_chunks;
-                for nch in 1..=top {
+                for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
+                    if nch > top {
+                        break;
+                    }
                     if crate::verified::step_chunk_eager(nch, top, compile_all, small_all) {
                         jobs.push((t, nch, sampled));
                     } else {
@@ -2753,7 +2763,7 @@ impl SpecRuntime {
                 "[gaudium] spec step recipes ({} families x {} step shapes x {} chunk counts): {hits} from the cache, {built} compiled, {left} left for first use ({:.2}s)",
                 families.len(),
                 step_keys.len(),
-                max_chunks,
+                crate::core::chunks::recipe_chunk_counts(max_chunks).len(),
                 t_steps.elapsed().as_secs_f64()
             );
         }
@@ -4004,7 +4014,7 @@ pub(super) fn decode(
                 .unwrap()
                 .cap_next_k(eng.max_ctx.saturating_sub(cursor), 0, first_want)
         };
-        let first_nch = (cursor + first_k).div_ceil(KV_CHUNK).clamp(1, max_chunks);
+        let first_nch = chunks_for(cursor + first_k, max_chunks);
         {
             let Qwen3Engine {
                 specdec,
@@ -4246,7 +4256,7 @@ pub(super) fn decode(
             }
             // [area] the widths whose rows x chunks the plan holds buffers for at this cursor
             let in_area = |k: u64| {
-                let nch = (cur_hi + k + 1).div_ceil(KV_CHUNK).clamp(1, max_chunks);
+                let nch = chunks_for(cur_hi + k + 1, max_chunks);
                 crate::verified::ds_step_in_area(k + 1, nch, row_area)
             };
             // [gate] the kind of the last report selects the acceptance record the policy uses
@@ -4298,7 +4308,7 @@ pub(super) fn decode(
                 (want, want + 1, want)
             };
             let t = k + 1;
-            let chunks = |cur: u64| (cur + t).div_ceil(KV_CHUNK).clamp(1, max_chunks);
+            let chunks = |cur: u64| chunks_for(cur + t, max_chunks);
             let nch = chunks(cur_hi);
             if chunks(cur_lo) != nch {
                 // the chunk count this step needs depends on a result still in flight
@@ -4306,9 +4316,7 @@ pub(super) fn decode(
             }
             tryd!(ensure_step_as(eng, sampled, tk, nch));
             let ls_nch_d = if is_ls {
-                let nch_d = (cur_hi + t + drafts_next)
-                    .div_ceil(KV_CHUNK)
-                    .clamp(1, max_chunks);
+                let nch_d = chunks_for(cur_hi + t + drafts_next, max_chunks);
                 let Qwen3Engine {
                     specdec,
                     spec,

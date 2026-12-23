@@ -4,7 +4,7 @@
 use super::super::{
     super::decode::{COMPACT, SETUP},
     live::{reset, Part},
-    proof, route_batches, route_bytes,
+    proof, route_batches, route_bytes, widen,
 };
 use super::*;
 use g2cf_exec::runtime::dag::MAX_SHARED_BYTES;
@@ -14,7 +14,7 @@ const HEADROOM: u64 = 16 << 20;
 // TODO(rusty-bends-overhaul): charge the data and shared arenas and the SDK's
 // private regions exactly once. Compact routes live in the latter.
 const SESSION: u64 = HEADROOM + MAX_SHARED_BYTES + SETUP + H6_BYTES + COMPACT;
-const LIMIT: u64 = 93 << 30;
+const LIMIT: u64 = super::super::HBM_LIMIT;
 /// SDK private Compact MME route arena budget (`COMPACT_ROUTE_BYTES = 1 MiB`).
 pub(super) const COMPACT_ROUTE_LIMIT: u64 = 1 << 20;
 /// SDK private Compact MME run-table pool budget (`COMPACT_TABLE_PAGES = 128`).
@@ -79,6 +79,7 @@ pub(super) fn compact_table_pages_per_parity(rows: u64, prompt_only: bool) -> us
     pages
 }
 
+#[cfg(test)]
 use super::super::super::planner::indexer_fits;
 
 pub(super) struct Plans {
@@ -143,35 +144,17 @@ impl Plans {
             // Load only the chosen wide program pair alongside T1 and T8 for exact
             // prompt tails (omitting T64/T32 to preserve command pages for both
             // parities of the committed wide panel).
-            let replay_widths: &[u64] = match wide_prompt {
-                WidePrompt::Off => &[8, 64, 32],
-                WidePrompt::Rows128 | WidePrompt::Rows256 => &[8],
+            let tiers: &[&[u64]] = match wide_prompt {
+                WidePrompt::Off => &[&[8], &[64, 32]],
+                WidePrompt::Rows128 | WidePrompt::Rows256 => &[&[8]],
             };
-            for &width in replay_widths {
-                // A long replay panel splits its indexer into row panels of
-                // 16 prompt positions or more. Each must fit one completion window.
-                if !indexer_fits(width.min(16), ctx) {
-                    continue;
-                }
-                let p = RowsPlan::build_replay_ctx(spec, width, ctx)?;
-                if p.layout != plans.steps[0].layout
-                    || packed::catalog(&p).map_err(|e| e.to_string())? != banks
-                {
-                    return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
-                }
-                let scratch = plans.scratch.max(p.scratch_bytes);
-                let ids = plans.ids.max(line_bytes(width));
-                let bytes = size(model, scratch, ids, reset)?;
-                if total(bytes)? <= LIMIT {
-                    plans.steps.push(p);
-                    plans.scratch = scratch;
-                    plans.ids = ids;
-                    plans.bytes = bytes;
-                    if width >= 32 {
-                        break;
-                    }
-                }
-            }
+            widen(spec, ctx, &mut plans.steps, tiers, |steps| {
+                Ok(total(steps_bytes(model, steps, reset)?)? <= LIMIT)
+            })
+            .map_err(|e| e.to_string())?;
+            plans.scratch = plans.steps.iter().map(|p| p.scratch_bytes).max().unwrap_or(0);
+            plans.ids = plans.steps.iter().map(|p| line_bytes(p.rows)).max().unwrap_or(0);
+            plans.bytes = size(model, plans.scratch, plans.ids, reset)?;
             if let Some(wide_rows) = wide_prompt.rows() {
                 let flag = wide_prompt.flag();
                 let p = RowsPlan::build_wide_prompt_ctx(spec, wide_rows, ctx)?;
@@ -241,6 +224,13 @@ impl Plans {
     pub fn libraries(&self, dir: &Path) -> Result<Vec<Library>> {
         self.steps.iter().map(|p| proof(p, dir, false)).collect()
     }
+}
+
+/// [`size`] of a model with `steps`: their largest workspace and token staging.
+fn steps_bytes(model: u64, steps: &[RowsPlan], reset: u64) -> std::result::Result<u64, String> {
+    let scratch = steps.iter().map(|p| p.scratch_bytes).max().unwrap_or(0);
+    let ids = steps.iter().map(|p| line_bytes(p.rows)).max().unwrap_or(0);
+    size(model, scratch, ids, reset)
 }
 
 // Compact route storage is provisioned in the SDK's private reserve.

@@ -150,7 +150,7 @@ impl Rope {
         pos: impl Fn(usize, usize) -> i64 + Sync,
     ) {
         let rows = c.len() / LANES;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 32);
         let per = rows.div_ceil(threads).max(1024);
         let (section, pos) = (&section, &pos);
         if rows <= per {
@@ -212,11 +212,10 @@ pub fn check_setting_taken(s: RopeScaling, name: &str) -> Result<(), String> {
     }
 }
 
-/// The longest context a model described by `facts` serves with `scaling` (`None`: none is
-/// stated). One that cannot take the setting keeps its stated context; its load then says what is
-/// wrong.
-pub fn context_limit(facts: &RopeFacts, scaling: RopeScaling) -> Option<u64> {
-    RopePlan::new(facts, scaling).map_or(facts.stated, |p| p.limit)
+/// The longest context a model of `spec` serves with `scaling` (`None`: none is stated). One that
+/// cannot take the setting keeps its stated context; its load then says what is wrong.
+pub fn context_limit(spec: &crate::model_spec::ModelSpec, scaling: RopeScaling) -> Option<u64> {
+    RopePlan::new(&spec.rope_facts(), scaling).map_or(spec.stated_ctx, |p| p.limit)
 }
 
 /// What a checkpoint and the models' cards say about a model's positions.
@@ -404,6 +403,37 @@ impl RopeRows {
         runs
     }
 
+    /// Makes rows `[0, need)` hold a request's positions of `form`, its pictures' from slot
+    /// `first_picture` on: `write(lo..hi)` writes those rows of both tables (whole blocks, at
+    /// most [`RUN`] at a time, the last one cut at the table's end), and only the blocks that
+    /// hold something else are written. A block is recorded as holding the form only once its
+    /// write returned; a failed write leaves it to be written again. Returns the rows written.
+    // TODO(rusty-bends-overhaul): after `update(form, pic, need)` returns Ok, every row below
+    // `need` holds `form`'s position of its slot (or the request's picture positions from
+    // `pic` on), whatever earlier requests, forms, pictures and failed writes left there.
+    pub fn update(
+        &mut self,
+        form: Positions,
+        first_picture: Option<usize>,
+        need: usize,
+        mut write: impl FnMut(std::ops::Range<usize>) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let own = first_picture.map_or(usize::MAX, |s| s / BLOCK);
+        let mut written = 0;
+        for run in self.stale(form, first_picture, need.min(self.rows)) {
+            let (lo, hi) = (run.start * BLOCK, (run.end * BLOCK).min(self.rows));
+            for b in run.clone() {
+                self.blocks[b] = Held::Request;
+            }
+            write(lo..hi)?;
+            for b in run.clone().filter(|&b| b < own) {
+                self.blocks[b] = Held::Plain(form);
+            }
+            written += (hi - lo) as u64;
+        }
+        Ok(written)
+    }
+
     /// Makes rows `[0, need)` of the tables at `(cos, sin)` hold a request's positions: `layout`
     /// for one with pictures (with its M-RoPE sections), every slot its own number otherwise.
     /// Nothing may be queued on the card that reads them. Returns the rows written.
@@ -420,33 +450,23 @@ impl RopeRows {
     ) -> Result<u64, String> {
         let rope = plan.rope(form);
         let first = layout.and_then(|(l, _)| l.first_image_slot());
-        let mut written = 0;
-        for run in self.stale(form, first, need) {
-            let (lo, hi) = (run.start * BLOCK, (run.end * BLOCK).min(self.rows));
-            let own = first.map_or(usize::MAX, |s| s / BLOCK);
-            for b in run.clone() {
-                self.blocks[b] = Held::Request;
-            }
+        self.update(form, first, need, |r| {
             let (c, s) = match layout {
                 Some((l, sections)) => rope.rows(
-                    lo,
-                    hi,
+                    r.start,
+                    r.end,
                     |pair| crate::vision::mrope::mrope_section_of(pair, sections),
                     |slot, sec| l.position(slot, sec),
                 ),
-                None => rope.rows(lo, hi, |_| 0, |slot, _| slot as i64),
+                None => rope.rows(r.start, r.end, |_| 0, |slot, _| slot as i64),
             };
-            let at = (lo * LANES * 4) as u64;
+            let at = (r.start * LANES * 4) as u64;
             for (rows, addr, what) in [(&c, cos, "cos"), (&s, sin, "sin")] {
                 dev.upload_h2d_chunked(&row_bytes(rows), addr + at, stage)
                     .map_err(|e| format!("upload RoPE {what} rows: {e}"))?;
             }
-            for b in run.clone().filter(|&b| b < own) {
-                self.blocks[b] = Held::Plain(form);
-            }
-            written += (hi - lo) as u64;
-        }
-        Ok(written)
+            Ok(())
+        })
     }
 }
 
@@ -519,6 +539,55 @@ pub fn row_bytes(v: &[f32]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any sequence of requests (forms, lengths, pictures, writes cut short) leaves every row a
+    /// request reads as a table written whole for it would hold it.
+    #[test]
+    fn rows_written_only_where_stale_match_a_table_written_whole() {
+        let facts = RopeFacts { theta: 1e7, dim: 16, own_yarn: None, card: Some(Yarn::new(4.0, 8192)), stated: Some(8192) };
+        let plan = RopePlan::new(&facts, RopeScaling::Auto).unwrap();
+        let rows = 8 * BLOCK + 1000;
+        let (mut c, mut s) = plan.rope(Positions::Native).rows(0, rows, |_| 0, |slot, _| slot as i64);
+        let mut held = RopeRows::loaded(rows as u64);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut checked, mut written) = (0, 0u64);
+        for _ in 0..60 {
+            let form = if next(2) == 0 { Positions::Native } else { Positions::Long };
+            let need = 1 + next(rows as u64) as usize;
+            let pic = (next(3) == 0).then(|| next(need as u64) as usize);
+            let shift = next(5000) as i64;
+            let pos = move |slot: usize, _: usize| match pic {
+                Some(p) if slot >= p => p as i64 + (slot - p) as i64 / 3 - shift.min(p as i64),
+                _ => slot as i64,
+            };
+            let cut = next(4) == 0;
+            let rope = plan.rope(form);
+            let res = held.update(form, pic, need, |r| {
+                let (rc, rs) = rope.rows(r.start, r.end, |_| 0, pos);
+                // a write cut short leaves part of its rows written
+                let n = if cut { rc.len() / 2 } else { rc.len() };
+                c[r.start * LANES..r.start * LANES + n].copy_from_slice(&rc[..n]);
+                s[r.start * LANES..r.start * LANES + n].copy_from_slice(&rs[..n]);
+                if cut { Err("cut short".into()) } else { Ok(()) }
+            });
+            match res {
+                Ok(n) => written += n,
+                Err(_) => continue,
+            }
+            let (wc, ws) = rope.rows(0, need, |_| 0, pos);
+            assert!(c[..need * LANES] == wc[..] && s[..need * LANES] == ws[..], "{form:?} {need} {pic:?}");
+            checked += 1;
+        }
+        assert!(checked > 30);
+        // rows are written where stale only: far fewer than whole tables each time
+        assert!(written < (checked * rows) as u64 / 2, "{written}");
+    }
 
     const QWEN35: RopeFacts = RopeFacts {
         theta: 1e7,

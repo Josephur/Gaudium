@@ -11,7 +11,7 @@ mod clear;
 mod commands;
 mod layout;
 mod product;
-mod snapshot;
+mod reuse;
 mod stream;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
@@ -29,12 +29,24 @@ use crate::synapse::graph::GraphBuilder;
 use super::{direct_context_supported as supported_context, DIRECT_LONG_CTX as LONG};
 const RING: u64 = 10_496;
 
+/// The positions the programs of a served context `n` are built for: one K/V page at 4,096,
+/// the long programs above it. (A served context never exceeds its programs' reach.)
+fn program_context(n: u64) -> u64 {
+    if n <= KV_CHUNK {
+        KV_CHUNK
+    } else {
+        n.max(LONG)
+    }
+}
+
 // TODO(rusty-bends-overhaul): a ring retains the draft window, three
 // 512-row prefix marks, a pending prompt tile and the softmax guard.
+/// Plan the drafter of a served context `n` for its programs.
 fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
     if !supported_context(n) {
-        return Err("unsupported Direct Qwen3.8 context".into());
+        return Err(format!("unsupported Direct Qwen3.8 context {n}: a multiple of {KV_CHUNK} up to {LONG}"));
     }
+    let n = program_context(n);
     dc.plan_context(n, if n == LONG { 3 * 512 + 512 } else { 16 }, true);
     if (n == LONG && (dc.window != 8192 || dc.ring != RING)) || (n == KV_CHUNK && dc.ring != 0) {
         return Err("incompatible Direct DSpine window".into());
@@ -42,6 +54,7 @@ fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// The programs' context of a planned drafter.
 fn context(dc: &DSpineCfg) -> u64 {
     if dc.ring == RING {
         LONG
@@ -160,8 +173,8 @@ pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
-    descriptor, load_with_transport, request_widths, seed_descriptor, seed_request_widths,
-    serving_plans,
+    descriptor, load_with_transport, park_told, request_widths, seed_descriptor,
+    seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;
 pub(crate) use nic::preflight;

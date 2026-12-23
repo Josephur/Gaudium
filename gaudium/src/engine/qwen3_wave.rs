@@ -242,7 +242,7 @@ fn end_tile(
     eng.pf.timers.tiles += 1;
     eng.pf.timers.launches += n_layers + 1;
     let end_pos = pos + t;
-    let nch = end_pos.div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+    let nch = chunks_for(end_pos, eng.max_chunks);
     let has_gdn = !eng.gdn_state.is_empty();
     eng.live.prefill_tile(end_pos, n_layers + 1, (t << 16) | nch, || {
         // [prefill] the byte model of the tile forms (the wavefront launches the same nodes)
@@ -351,7 +351,7 @@ pub(super) fn run(
             first: first.map(|(tile, l)| {
                 if eng.spec.is_full_attention_layer(l) {
                     let end_pos = ((start + tile) as u64 + 1) * t;
-                    FirstHalf::Attn(end_pos.div_ceil(KV_CHUNK).clamp(1, eng.max_chunks))
+                    FirstHalf::Attn(chunks_for(end_pos, eng.max_chunks))
                 } else {
                     FirstHalf::Lin
                 }

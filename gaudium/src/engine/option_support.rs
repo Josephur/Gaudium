@@ -193,7 +193,7 @@ pub fn asked(cfg: &EngineConfig) -> Result<Vec<LoadOption>, String> {
     let on = [
         (LoadOption::PrefixCache, cfg.prefix_cache_asked && cfg.prefix_slots > 0),
         (LoadOption::CacheRam, cfg.cache_ram_asked && cfg.host_cache.is_some()),
-        (LoadOption::PrefixPark, crate::prefix_park::config().is_some()),
+        (LoadOption::PrefixPark, cfg.park.is_some()),
         (LoadOption::PrefillTile, prefill.is_some_and(|o| o.tile != 0)),
         (LoadOption::PrefillLevers, levers),
         (LoadOption::ProfileSteps, !cfg.step.profile.is_empty()),
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn a_default_config_asks_for_nothing() {
         let cfg = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
-        if std::env::var_os("GAUDIUM_PREFILL").is_none() && crate::prefix_park::config().is_none() {
+        if std::env::var_os("GAUDIUM_PREFILL").is_none() && cfg.park.is_none() {
             let a = asked(&cfg).unwrap();
             // (the environment may set the drafter options of `StepOpts::from_env`)
             assert!(
