@@ -9,7 +9,7 @@
 //! step. It alternates the state parity once per step and keeps the four
 //! attention caches live. Tensor descriptors cannot check data.
 use super::{abi::program, experts::ONE, Program};
-pub(super) use crate::engine::direct_abi::{boxes, row_box, row_boxes, split};
+pub(super) use crate::engine::direct_abi::{boxes, row_box, row_boxes, split, CORES};
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,

@@ -113,6 +113,8 @@ fn command(profile: Option<&Path>) -> Command {
         super::replay::PREFILL_COMMIT_ENV,
         // The recurrence form of wide prompt steps.
         super::wide_prompt::BLOCK_GDN_ENV,
+        // The positions wide prompt steps read in place.
+        super::multi::in_place::ENV,
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {

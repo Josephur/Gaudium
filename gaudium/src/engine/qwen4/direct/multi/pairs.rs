@@ -128,6 +128,12 @@ pub(super) fn join(ops: &mut Vec<Work>, pairs: &mut Vec<ParallelGemm>, start: us
     Ok(())
 }
 
+/// The pairs of the operations `at`, by their place among those.
+// TODO(rusty-bends-overhaul): consecutive ranges share out every pair once, each with its node.
+pub(super) fn within(pairs: &[ParallelGemm], at: std::ops::Range<usize>) -> Vec<ParallelGemm> {
+    pairs.iter().filter(|p| at.contains(&p.node)).map(|p| ParallelGemm { node: p.node - at.start, ..*p }).collect()
+}
+
 /// Whether `w` reads or writes what `g` writes, or writes what `g` reads.
 fn meets(w: &Work, g: &Gemm) -> bool {
     let [a, b, c] = g.matrix_spans();
@@ -223,7 +229,7 @@ mod tests {
         let p = RowsPlan::build_replay_ctx(spec, t, 4096).unwrap();
         let [model, scratch, id_lines, routes] = storage(&p).unwrap();
         let b = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false };
-        let s = if paired { b.lower_paired(routes, p.max_ctx) } else { b.lower(routes) }.unwrap();
+        let s = if paired { b.lower_paired(routes) } else { b.lower(routes) }.unwrap();
         let sections = s.sections(&p).unwrap();
         let in_sections = sections.iter().map(|x| x.pairs.len()).sum();
         assert_eq!(s.pairs.len(), in_sections);
@@ -299,8 +305,8 @@ mod tests {
             assert!((0..LAYERS).all(|l| !stay(&format!("L{l}_ahc_xn").as_str())));
             // and every kernel and product takes its operands there
             let b = Bound { p: &p, b: near, odd: false, id_lines, prefill_commit: false };
-            let s = b.lower_paired(routes, ctx).unwrap();
-            let plain = Bound { b: hbm, ..b }.lower_paired(routes, ctx).unwrap();
+            let s = b.lower_paired(routes).unwrap();
+            let plain = Bound { b: hbm, ..b }.lower_paired(routes).unwrap();
             assert_eq!((s.ops.len(), s.stock, &s.published, s.pairs.len(), &s.labels), (plain.ops.len(), plain.stock, &plain.published, plain.pairs.len(), &plain.labels));
         }
         // two rows with the scores of a long context do not fit, and wider steps stay in HBM
@@ -322,7 +328,7 @@ mod tests {
             let p = RowsPlan::build_replay_ctx(&spec, t, 4096).unwrap();
             let [model, scratch, id_lines, routes] = storage(&p).unwrap();
             let b = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-            let (plain, s) = (b.lower_scan(routes, None, 4096, false).unwrap(), b.lower_paired(routes, 4096).unwrap());
+            let (plain, s) = (b.lower(routes).unwrap(), b.lower_paired(routes).unwrap());
             assert!(!plain.beside && s.beside);
             assert_eq!(plain.published.len(), s.published.len());
             if t > 1 {

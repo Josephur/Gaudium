@@ -313,6 +313,7 @@ fn profile_and_filters_are_process_local() {
         for key in [
             crate::engine::qwen4::direct::replay::PREFILL_COMMIT_ENV,
             crate::engine::qwen4::direct::wide_prompt::BLOCK_GDN_ENV,
+            crate::engine::qwen4::direct::multi::in_place::ENV,
         ] {
             let child = command(selected);
             let inherited = child.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);

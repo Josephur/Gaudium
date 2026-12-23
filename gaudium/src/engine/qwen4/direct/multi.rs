@@ -12,7 +12,7 @@ use super::{
     Program,
 };
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
-use crate::engine::qwen4::split_layer;
+use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -41,17 +41,41 @@ pub(super) fn route_bytes(p: &RowsPlan) -> Result<u64> {
     if let Some(&bytes) = p.routes.get() {
         return Ok(bytes);
     }
-    let bytes = front_route_bytes(p, p.max_ctx)?;
+    let bytes = reach_route_bytes(p, Reach::whole(p))?;
     Ok(*p.routes.get_or_init(|| bytes))
 }
 
-/// [`route_bytes`] of the step's program for its first `front` positions ([`front`]).
-fn front_route_bytes(p: &RowsPlan, front: u64) -> Result<u64> {
+/// [`route_bytes`] of the step's program for the positions of `reach`.
+fn reach_route_bytes(p: &RowsPlan, reach: Reach) -> Result<u64> {
     let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
-    let step = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.lower_front(storage, front)?;
+    let step = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.lower_reach(storage, reach)?;
     let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
     Ok((4 * words).next_multiple_of(CACHE_LINE))
 }
+
+/// The steps a program serves, and how its attention reads the K/V cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reach {
+    /// Its steps end at or before this position.
+    pub(super) until: u64,
+    /// The cache is read where it lies ([`in_place`]), not gathered row by row.
+    pub(super) in_place: bool,
+}
+
+impl Reach {
+    fn whole(p: &RowsPlan) -> Self {
+        Self { until: p.max_ctx, in_place: false }
+    }
+    /// The positions whose index scores the program computes. Only a wide tile leaves some out, in
+    /// whole activations of the index product.
+    // TODO(rusty-bends-overhaul): until <= index(p) <= max_ctx.
+    fn index(self, p: &RowsPlan) -> u64 {
+        if p.prompt_only { self.until.next_multiple_of(INDEX_STEP).min(p.max_ctx) } else { p.max_ctx }
+    }
+}
+
+/// Positions of one activation of the index product: 4,096 blocks of 4 positions.
+const INDEX_STEP: u64 = 4 * 4096;
 
 /// Positions the second program of a wide prompt tile covers: a quarter of the loaded context, in
 /// whole activations of the index product (4,096 blocks of 4 positions). The product is planned
@@ -60,7 +84,7 @@ fn front_route_bytes(p: &RowsPlan, front: u64) -> Result<u64> {
 // TODO(rusty-bends-overhaul): 0 < front < max_ctx, and a tile that ends at or before `front`
 // reads no index score past it: the scores of a row stop at the row's own position.
 fn front(max_ctx: u64) -> Option<u64> {
-    let front = (max_ctx / 4).next_multiple_of(4 * 4096);
+    let front = (max_ctx / 4).next_multiple_of(INDEX_STEP);
     (2 * front <= max_ctx).then_some(front)
 }
 
@@ -228,6 +252,29 @@ impl Work {
             _ => 0,
         }
     }
+    /// The address ranges this operation of an attention core reads, and those it writes.
+    fn operands(&self) -> [Vec<std::ops::Range<u64>>; 2] {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        match self {
+            Self::Matrix(op) => {
+                let spans = match op {
+                    Operation::Gemm(m) => m.matrix_spans(),
+                    Operation::Fp32(m) => m.matrix_spans(),
+                    _ => unreachable!(),
+                };
+                let [a, b, c] = spans.map(|(at, bytes)| at..at + bytes);
+                (reads, writes) = (vec![a, b], vec![c]);
+            }
+            Self::Kernel(p, args, _) => {
+                for (arg, operand) in args.iter().zip(p.spec.operands) {
+                    let buffer = arg.buffer.address()..arg.buffer.address() + arg.buffer.bytes();
+                    if matches!(operand, g2cf_exec::tpc::Operand::Output(_)) { writes.push(buffer) } else { reads.push(buffer) }
+                }
+            }
+            Self::Routed(..) => unreachable!(),
+        }
+        [reads, writes]
+    }
     fn wds(&self) -> u32 {
         if let Self::Routed(_, n) = self {
             *n
@@ -256,8 +303,25 @@ pub(super) struct Library(BTreeMap<&'static str, Image>);
 type Auth<'a> = BTreeMap<&'static str, Authenticated<'a>>;
 type Active<'a> = BTreeMap<&'static str, (StagedKernel, &'a Authenticated<'a>)>;
 impl Library {
+    /// The kernels of a step, each launched on one grid.
     fn load(ops: &[Work], dir: &Path) -> Result<Self> {
-        let mut out = BTreeMap::new();
+        let mut out = Self(BTreeMap::new());
+        out.add(ops, dir)?;
+        for w in ops {
+            if let Work::Kernel(p, _, _) = w {
+                let held = &out.0[p.file].0;
+                // The channel scale launches one grid per product width.
+                if p.file != crate::engine::direct_fp8::CHSCALE_FILE && (held.space, held.scalars) != (p.space, p.scalars) {
+                    return Err(format!("inconsistent kernel launch {}", p.file).into());
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// Reads the kernels of `ops` that the library does not hold yet. A form of a step launches
+    /// those the step has too, on the grid of its own positions.
+    fn add(&mut self, ops: &[Work], dir: &Path) -> Result<()> {
+        let out = &mut self.0;
         for w in ops {
             if let Work::Kernel(p, _, _) = w {
                 let image = match out.entry(p.file) {
@@ -270,18 +334,12 @@ impl Library {
                         e.insert(Image(*p, bytes))
                     }
                 };
-                // The channel scale launches one grid per product width.
-                let launch = p.file == crate::engine::direct_fp8::CHSCALE_FILE
-                    || (image.0.space == p.space && image.0.scalars == p.scalars);
-                if image.0.spec.text_sha384 != p.spec.text_sha384
-                    || image.0.spec.operands != p.spec.operands
-                    || !launch
-                {
+                if image.0.spec.text_sha384 != p.spec.text_sha384 || image.0.spec.operands != p.spec.operands {
                     return Err(format!("inconsistent kernel contract {}", p.file).into());
                 }
             }
         }
-        Ok(Self(out))
+        Ok(())
     }
     fn authenticate(&self, width: rows::Rows) -> Result<Auth<'_>> {
         let mut out = BTreeMap::new();
@@ -676,19 +734,20 @@ struct Sequence {
 impl Bound<'_> {
     // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
     // A route publisher replaces precisely one contiguous expert subgraph.
+    #[cfg(test)]
     fn lower(&self, storage: Span) -> Result<Sequence> {
         self.lower_with_taps(storage, None)
     }
 
-    /// The step for a tile that ends inside the first `front` positions.
-    fn lower_front(&self, storage: Span, front: u64) -> Result<Sequence> {
-        self.lower_scan(storage, None, front, false)
+    /// The step for a tile that ends inside `reach`.
+    fn lower_reach(&self, storage: Span, reach: Reach) -> Result<Sequence> {
+        self.lower_scan(storage, None, reach, false)
     }
 
-    /// [`Self::lower_front`] with narrow products in pairs where that pays, and kernels beside the
+    /// [`Self::lower`] with narrow products in pairs where that pays, and kernels beside the
     /// products they do not read ([`pairs`]).
-    fn lower_paired(&self, storage: Span, front: u64) -> Result<Sequence> {
-        let mut s = self.lower_scan(storage, None, front, pairs::pays(self.p))?;
+    fn lower_paired(&self, storage: Span) -> Result<Sequence> {
+        let mut s = self.lower_scan(storage, None, Reach::whole(self.p), pairs::pays(self.p))?;
         s.beside = pairs::overlaps(self.p);
         if s.beside {
             pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
@@ -699,10 +758,11 @@ impl Bound<'_> {
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
     // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
     fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
-        self.lower_scan(storage, taps, self.p.max_ctx, false)
+        self.lower_scan(storage, taps, Reach::whole(self.p), false)
     }
 
-    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64, join: bool) -> Result<Sequence> {
+    fn lower_scan(&self, storage: Span, taps: Option<Span>, reach: Reach, join: bool) -> Result<Sequence> {
+        let positions = reach.index(self.p);
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         if storage.bytes() > ROUTE_ARENA
@@ -858,6 +918,29 @@ impl Bound<'_> {
                 }
                 return Err(format!("interleaved operation {}", n.name).into());
             }
+            if reach.in_place {
+                if let Some((layer, node)) = in_place::node(n) {
+                    let core = self.in_place(layer, reach.until.div_ceil(KV_CHUNK))?;
+                    // (the gathered path's own nodes: nothing of it runs)
+                    let added = match node {
+                        in_place::At::Gather => core.rest(layer)?,
+                        in_place::At::Product => {
+                            attn.remove(n.name);
+                            vec![]
+                        }
+                        in_place::At::Other => vec![],
+                    };
+                    if !ready.insert(n.name) {
+                        return Err("duplicate operation".into());
+                    }
+                    for (label, op) in added {
+                        cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+                        labels.push(label);
+                        ops.push(op);
+                    }
+                    continue;
+                }
+            }
             let start = ops.len();
             if n.name == "sp_ids_cat" && self.p.slot_spec.is_some() {
                 let cfg = self.p.slot_spec.unwrap();
@@ -924,6 +1007,13 @@ impl Bound<'_> {
             }
             for op in &ops[start..] {
                 cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+            }
+            if let Some(layer) = n.name.strip_suffix("_qsa_dot").filter(|_| reach.in_place) {
+                for (label, op) in self.in_place(layer, reach.until.div_ceil(KV_CHUNK))?.ahead(layer)? {
+                    cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+                    labels.push(label);
+                    ops.push(op);
+                }
             }
         }
         if let Some(taps_span) = taps {
@@ -993,6 +1083,8 @@ struct Section<'a> {
     layers: u32,
     /// [`Sequence::beside`].
     beside: bool,
+    /// The attention core of one layer or a part of it ([`Sequence::split`], [`Section::pieces`]).
+    core: bool,
 }
 
 impl Sequence {
@@ -1073,15 +1165,146 @@ impl Sequence {
             }
             groups.push(Section {
                 ops,
-                pairs: self.pairs.iter().filter(|p| (start..end).contains(&p.node)).map(|p| ParallelGemm { node: p.node - start, ..*p }).collect(),
+                pairs: pairs::within(&self.pairs, start..end),
                 labels: &self.labels[start..end],
                 layers: layers as u32,
                 beside: self.beside,
+                core: false,
             });
             start = end;
             prev_l = end_l;
         }
         Ok(groups)
+    }
+
+    /// [`Self::sections`] with the attention core of every layer as a section of its own: from the
+    /// index scores to the attention sums, which is all that differs between two [`Reach`]es of a
+    /// step. The rest of the step is then loaded once for all of them.
+    // TODO(rusty-bends-overhaul): the parts of a section are its operations in order, each once,
+    // a core holds no routed product, and the rest of the step is the same for every reach.
+    fn split(&self, plan: &RowsPlan) -> Result<Vec<Section<'_>>> {
+        let launches = route_batches(plan.rows) as usize * 2;
+        let mut out = Vec::new();
+        for whole in self.sections(plan)? {
+            let mut add = |from: usize, to: usize, core: bool| -> Result<()> {
+                let ops = &whole.ops[from..to];
+                let routed = ops.iter().filter(|op| matches!(op, Work::Routed(..))).count();
+                if ops.is_empty() || !routed.is_multiple_of(launches) || core && routed > 0 {
+                    return Err("an attention core cuts an expert group".into());
+                }
+                out.push(Section { layers: (routed / launches) as u32, core, ..whole.part(from..to) });
+                Ok(())
+            };
+            let mut from = 0;
+            while let Some(at) = whole.labels[from..].iter().position(|l| l.contains("_qsa_dot")).map(|i| from + i) {
+                let (layer, _) = split_layer(&whole.labels[at]).ok_or("an index product outside a layer")?;
+                let end = format!("L{layer}_attn_post");
+                let to = whole.labels[at..].iter().position(|l| l.starts_with(&end)).ok_or("an attention without its output")? + at;
+                add(from, at, false)?;
+                add(at, to, true)?;
+                from = to;
+            }
+            add(from, whole.ops.len(), false)?;
+        }
+        Ok(out)
+    }
+}
+
+/// Launched tiles of one program of an attention core to start with. The card's completion counter
+/// tells fewer than 128 dispatches of a publication apart, and the kernels take a few.
+const PIECE_TILES: u32 = 124;
+
+impl<'a> Section<'a> {
+    /// The operations `at` of this section, with their pairs.
+    fn part(&self, at: std::ops::Range<usize>) -> Section<'a> {
+        Section { ops: &self.ops[at.clone()], labels: &self.labels[at.clone()], pairs: pairs::within(&self.pairs, at), ..*self }
+    }
+
+    /// This section in consecutive parts of at most `tiles` launched tiles each. A product of one
+    /// tile shares a dispatch with others and counts nothing. The SDK refuses an operation that
+    /// reads what both its own program and an earlier one wrote, so a part ends where no later
+    /// operation reads across, or, within a product too long for one part, at any of its rows: then
+    /// what reads the whole product starts another part.
+    // TODO(rusty-bends-overhaul): the parts hold every operation once and in order, none is empty,
+    // no operation reads bytes of two parts of which one is its own, and only a section without a
+    // routed product is cut.
+    fn pieces(&self, tiles: u32) -> Vec<Section<'a>> {
+        let part = |from: usize, to: usize| self.part(from..to);
+        let weight = |op: &Work| if op.stock() > 1 { op.stock() } else { 0 };
+        if !self.core || self.ops.iter().map(weight).sum::<u32>() <= tiles {
+            return vec![part(0, self.ops.len())];
+        }
+        // the first and last writers of every range an operation reads
+        let mut written: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
+        let mut met = Vec::new();
+        for (i, op) in self.ops.iter().enumerate() {
+            let [reads, writes] = op.operands();
+            for read in reads {
+                let mut by = written.iter().filter(|(_, w)| w.start < read.end && read.start < w.end).map(|&(at, _)| at);
+                if let Some(first) = by.next() {
+                    met.push((first, by.next_back().unwrap_or(first), i));
+                }
+            }
+            written.extend(writes.into_iter().map(|w| (i, w)));
+        }
+        // What reads more than fits one part starts a part anyway. Whether its writers are better
+        // kept in as few parts as possible depends on the core, so the shorter of both ways counts.
+        let long = |first: usize, last: usize| self.ops[first..=last].iter().map(weight).sum::<u32>() > tiles;
+        let apart: Vec<_> = met.iter().copied().filter(|&(first, last, _)| !long(first, last)).collect();
+        let cut = |keep: &[(usize, usize, usize)]| {
+            let clean = |at: usize| !keep.iter().any(|&(first, last, _)| first < at && at <= last);
+            let (mut out, mut from, mut held) = (Vec::new(), 0, 0);
+            let mut i = 0;
+            while i < self.ops.len() {
+                let mixed = met.iter().any(|&(first, last, reader)| reader == i && first < from && from <= last);
+                let full = held + weight(&self.ops[i]) > tiles;
+                if i > from && (mixed || full) {
+                    let end = if mixed { i } else { (from + 1..=i).rev().find(|&at| clean(at)).unwrap_or(i) };
+                    out.push(part(from, end));
+                    (from, held, i) = (end, 0, end);
+                    continue;
+                }
+                held += weight(&self.ops[i]);
+                i += 1;
+            }
+            out.push(part(from, self.ops.len()));
+            out
+        };
+        let (all, some) = (cut(&met), cut(&apart));
+        if some.len() < all.len() { some } else { all }
+    }
+
+    /// `build`s this section as one program or, an attention core, in as many as it takes: a
+    /// program without routed products publishes once. `tiles` ([`PIECE_TILES`]) shrinks until
+    /// every part fits, and the cores of a step share it. Programs built in vain go to `undo`.
+    // TODO(rusty-bends-overhaul): only the programs of one whole pass over the parts are returned.
+    fn in_pieces<C, T>(
+        &self,
+        cx: &mut C,
+        tiles: &mut u32,
+        build: impl Fn(&mut C, &Section<'a>) -> Result<T>,
+        undo: impl Fn(&mut C, Vec<T>) -> Result<()>,
+    ) -> Result<Vec<T>> {
+        loop {
+            let mut done = Vec::new();
+            let mut failed = None;
+            for piece in self.pieces(*tiles) {
+                match build(cx, &piece) {
+                    Ok(program) => done.push(program),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let Some(e) = failed else { return Ok(done) };
+            let long = e.to_string().contains(&g2cf_exec::packets::PacketError::Completion.to_string());
+            if !long || !self.core || *tiles <= PIECE_TILES / 2 {
+                return cleanup::finish(Err(e), "release a part of an attention core", undo(cx, done));
+            }
+            undo(cx, done)?;
+            *tiles -= 4;
+        }
     }
 }
 
@@ -1509,7 +1732,7 @@ mod tests {
             assert!(sum <= ROUTE_ARENA && routes_fit(&plans).unwrap());
             // the second program of the wide tile has a table of its own beside them
             if let Some(until) = front(ctx) {
-                assert!(sum + front_route_bytes(plans.last().unwrap(), until).unwrap() <= ROUTE_ARENA, "context {ctx}");
+                assert!(sum + reach_route_bytes(plans.last().unwrap(), Reach { until, in_place: false }).unwrap() <= ROUTE_ARENA, "context {ctx}");
             }
             // more of the same wide tile runs out of arena, never past it
             let wide = route_bytes(&plans[6]).unwrap();
@@ -1534,7 +1757,7 @@ mod tests {
             let until = front(ctx).unwrap();
             let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-            let (full, part) = (bound.lower(storage).unwrap(), bound.lower_front(storage, until).unwrap());
+            let (full, part) = (bound.lower(storage).unwrap(), bound.lower_reach(storage, Reach { until, in_place: false }).unwrap());
             assert_eq!(full.labels, part.labels);
             assert_eq!(edges(&full.ops), edges(&part.ops));
             assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
@@ -1584,7 +1807,7 @@ mod tests {
             // every fourth layer scores the index; no prompt tile reads the scores of the last one
             assert_eq!(sums, LAYERS as u64 / 4 - 1, "T{t}");
             assert_eq!(u64::from(cut), sums * (4 * t / 64) * u64::from(columns - columns / 4), "T{t}");
-            let [whole, short] = [route_bytes(&p).unwrap(), front_route_bytes(&p, until).unwrap()];
+            let [whole, short] = [route_bytes(&p).unwrap(), reach_route_bytes(&p, Reach { until, in_place: false }).unwrap()];
             assert!(whole - short <= 4 * u64::from(cut) + CACHE_LINE && short < whole);
         }
     }
@@ -2174,7 +2397,7 @@ mod tests {
         let code = a.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
         let buffers = [a.backing()];
         let bound = Bound { p: &p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
-        let seq = bound.lower_front(storage, front(ctx).unwrap())?;
+        let seq = bound.lower_reach(storage, Reach { until: front(ctx).unwrap(), in_place: false })?;
         let at = seq.labels.iter().position(|l| l.ends_with("qsa_score")).unwrap();
         let from = seq.labels[..at].iter().position(|l| panel(l).is_some()).unwrap();
         let lib = Library::load(&seq.ops[at..=at], Path::new(&path))?;
@@ -3400,6 +3623,7 @@ mod audit;
 mod cleanup;
 mod drafter;
 mod pairs;
+pub(super) mod in_place;
 pub(super) mod live;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;

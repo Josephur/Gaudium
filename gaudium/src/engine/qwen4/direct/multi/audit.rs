@@ -150,7 +150,7 @@ fn check(spec: &ModelSpec, ctx: u64, t: u64) -> Result<()> {
     for odd in [false, true] {
         let what = format!("T{t} context {ctx} odd {odd}");
         let b = p.bind_on_chip(m.model, m.slab, (p.chip_bytes() > 0).then_some(m.chip))?;
-        let s = Bound { p: &p, b, odd, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, ctx)?;
+        let s = Bound { p: &p, b, odd, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes)?;
         let sections = s.sections(&p)?;
         let [x] = sections.as_slice() else { return Err(format!("{what}: more than one program").into()) };
         let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
@@ -221,7 +221,7 @@ fn a_step_of_another_width_overwrites_the_embedding_rows_of_this_one() -> Result
     };
     let m = bank(&two)?;
     let b = two.bind_on_chip(m.model, m.slab, Some(m.chip))?;
-    let s = Bound { p: &two, b, odd: false, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, 4096)?;
+    let s = Bound { p: &two, b, odd: false, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes)?;
     let writes = audit(&s.ops, &s.pairs, &s.labels, &vec![vec![]; s.ops.len()]).writes;
     let input = at(&one)?;
     assert!(inside(m.chip, (input.address(), input.bytes())));

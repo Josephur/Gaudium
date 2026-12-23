@@ -106,11 +106,14 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 /// too: narrow tiles lead back to it, whatever is kept. The block recurrence
 /// (`wide_prompt::block_gdn`) rounds differently from the row form of the 8-row tiles, so which
 /// rows an 8-row tile reads must follow from the prompt alone.
+///
+/// `edge` is the position up to which tiles read the cache in place (0: none do, [`edge`]). It is a
+/// stop like `keep`: a tile lies on one side of it, so a row is read the same way in any pass.
 // TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
-// runs past `limit`. A tile above 64 rows holds prompt rows only and never the prompt's last.
+// runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
 // and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
-fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>) -> Result<(Vec<i32>, usize)> {
+fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize) -> Result<(Vec<i32>, usize)> {
     if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }
@@ -118,8 +121,8 @@ fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settle
     if keep.is_some_and(|at| at <= pos || at >= prompt.len() || !at.is_multiple_of(8)) {
         return Err("bad Direct kept position".into());
     }
-    let grid = Some(pos.next_multiple_of(64)).filter(|&at| at > pos && at < prompt.len());
-    if let Some(at) = keep.into_iter().chain(grid).min() {
+    let stops = [pos.next_multiple_of(64), edge].into_iter().filter(|&at| at > pos && at < prompt.len());
+    if let Some(at) = keep.into_iter().chain(stops).min() {
         let starts = |t: usize| pos.is_multiple_of(t.min(64)) && (t <= 64 || settled);
         let t = wide.iter().copied().filter(|&t| pos + t <= at && starts(t)).max().unwrap_or(8);
         return Ok((prompt[pos..pos + t].to_vec(), t));
@@ -151,10 +154,11 @@ fn next_block(
     wide: &[usize],
     settled: bool,
     keep: Option<usize>,
+    edge: usize,
     image: impl Fn(usize, usize) -> bool,
 ) -> Result<(Vec<i32>, usize)> {
     let clear: Vec<usize> = wide.iter().copied().filter(|&t| !image(pos, t)).collect();
-    let (input, n) = prompt_block(prompt, pos, limit, &clear, settled, keep)?;
+    let (input, n) = prompt_block(prompt, pos, limit, &clear, settled, keep, edge)?;
     if !image(pos, n) {
         return Ok((input, n));
     }
@@ -162,6 +166,20 @@ fn next_block(
     let mut input = prompt[pos..pos + n].to_vec();
     input.resize(image::ROWS, input[n - 1]);
     Ok((input, n))
+}
+
+/// The position up to which the prompt tiles of a request read the cache in place, for a load that
+/// does so up to `positions`. The tiles of an image start where the image does, not on the grid, and
+/// a pass that goes on inside it starts them elsewhere. So an image that comes near the position
+/// moves it to the grid row at or before its first row, and no image tile crosses it in any pass.
+// TODO(rusty-bends-overhaul): a multiple of 64 at most `positions`, and no image (`first row, rows`)
+// has a row in the last `image::ROWS` rows before it.
+fn edge(positions: usize, images: impl Iterator<Item = (usize, usize)> + Clone) -> usize {
+    let mut edge = positions;
+    while let Some((start, _)) = images.clone().find(|&(start, rows)| start < edge && start + rows + image::ROWS > edge) {
+        edge = start / 64 * 64;
+    }
+    edge
 }
 
 /// Whether the state behind a prompt block that ends at row `end` may be kept: a block that ends
@@ -461,6 +479,8 @@ impl Resident<'_, '_> {
             Some(lane) => lane,
             None => self.draft.fresh(s)?,
         };
+        let edge = edge(s.in_place, ids.iter().map(|image| (image.start as usize, image.len as usize)));
+        lane.edge = edge;
         let resume = lane.pos;
         if plan.resume != resume as u64 {
             return Err("a Direct prefix resume left the lane elsewhere".into());
@@ -549,7 +569,7 @@ impl Resident<'_, '_> {
             let on_image = |pos: usize, n: usize| self.vision.as_ref().is_some_and(|v| v.overlaps(pos, n));
             let block = |from: usize, settled: bool| {
                 let keep = if primed { kept.next(&plan, from) } else { None };
-                next_block(prompt, from, lane.limit, &wide, settled, keep, on_image)
+                next_block(prompt, from, lane.limit, &wide, settled, keep, edge, on_image)
             };
             let (input, n) = block(from, lane.settled())?;
             let residual = match self.vision.as_ref().filter(|v| v.overlaps(from, n)) {
@@ -941,6 +961,9 @@ mod tests {
 
     use crate::engine::{direct_prefix::{block_captures, next_capture, save_row}, qwen3::prefix_cache::{ImageId, PrefixCache}};
 
+    /// Prompt tiles read this many positions in place in [`read`].
+    const EDGE: usize = 4096;
+
     /// One prompt pass on the host as `run_request` drives it, with the table's calls: `(the row
     /// it resumes at, its blocks as (first row, tile, prompt rows))`.
     fn read(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize) -> (usize, Vec<(usize, usize, usize)>) {
@@ -958,7 +981,7 @@ mod tests {
         let mut saved = due.is_none_or(|row| row <= plan.resume);
         while pos < prompt.len() {
             let keep = kept::next_stop(next_capture(&plan, tile as u64, pos as u64), due, pos as u64).map(|at| at as usize);
-            let (input, n) = next_block(prompt, pos, limit, wide, settled || pos == 0, keep, on_image).unwrap();
+            let (input, n) = next_block(prompt, pos, limit, wide, settled || pos == 0, keep, EDGE, on_image).unwrap();
             assert_eq!(input[..n], prompt[pos..pos + n]);
             assert!(input.len() <= 8 || !on_image(pos, input.len()), "an image row in a {}-row tile", input.len());
             assert!(pos + input.len() <= limit);
@@ -1079,7 +1102,8 @@ mod tests {
 
     // The block recurrence of the tiles above 8 rows takes its rows four at a time and rounds
     // differently from the row form of the narrower ones. A reply that does not depend on what
-    // the table holds needs every row in the same form and the same group of four in any pass.
+    // the table holds needs every row in the same form and the same group of four in any pass, and
+    // every row of a block to read the cache in the same way.
     #[test]
     fn the_recurrence_reads_a_row_the_same_way_whatever_is_kept() {
         let limit = 8_192;
@@ -1090,17 +1114,24 @@ mod tests {
             {
                 let prompt = vec![1; len];
                 let on_image = |pos: usize, n: usize| pos < image.end && image.start < pos + n;
-                // `(block form, group of four)` of every row from `resume`, a tile ending on every
+                // (from the start of a chunk to one that the image crosses)
+                let positions = [0, 512, 1_024, 4_096][len % 4];
+                let edge = edge(positions, [(image.start, image.len())].into_iter().filter(|i| i.1 > 0));
+                assert!(edge <= positions && edge.is_multiple_of(64) && (edge == positions || on_image(edge, positions + 32 - edge)));
+                // `(block form, group of four, read in place)` of every row from `resume`, a tile ending on every
                 // `every`-th position of the grid (0: on none)
                 let pass = |resume: usize, every: usize| {
                     let (mut pos, mut settled, mut rows) = (resume, true, vec![None; resume]);
                     while pos < len {
                         let step = grid * every;
                         let keep = (every > 0).then(|| (pos + 1).next_multiple_of(step.max(1))).filter(|&at| at < len);
-                        let (input, n) = next_block(&prompt, pos, limit, wide, settled, keep, on_image).unwrap();
+                        let (input, n) = next_block(&prompt, pos, limit, wide, settled, keep, edge, on_image).unwrap();
                         let block = input.len() > 8;
                         assert!(!block || pos.is_multiple_of(4));
-                        rows.extend((pos..pos + n).map(|row| Some((block, if block { row / 4 } else { 0 }))));
+                        // a tile reads the cache in place when it ends before the edge
+                        let in_place = block && serves(edge as u64, pos, input.len());
+                        assert!(!block || in_place || pos >= edge || pos + n == len, "{len} rows, image {image:?}: a tile from {pos} over {edge}");
+                        rows.extend((pos..pos + n).map(|row| Some((block, if block { row / 4 } else { 0 }, in_place))));
                         (pos, settled) = (pos + n, block);
                     }
                     rows
@@ -1137,7 +1168,7 @@ mod tests {
             for end in pos+1..=4096 {
                 let mut cursor = pos;
                 while cursor < end {
-                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64], true, None).unwrap();
+                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64], true, None, 0).unwrap();
                     assert!(cursor + tile.len() <= 4096 && valid > 0);
                     cursor += valid;
                 }
@@ -1230,7 +1261,7 @@ mod tests {
             let ids: Vec<_> = (0..limit as i32).collect();
             for count in 1..=16 {
                 let end = limit - 16 + count;
-                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[], true, None).unwrap();
+                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[], true, None, 0).unwrap();
                 assert_eq!(n, count.min(8));
                 assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
                 assert!(tile.len() <= 8);
@@ -1239,7 +1270,7 @@ mod tests {
                     assert_eq!(t, if count > k { k + 1 } else { 1 });
                 }
             }
-            assert!(prompt_block(&ids, 0, limit-1, &[], true, None).is_err());
+            assert!(prompt_block(&ids, 0, limit-1, &[], true, None, 0).is_err());
         }
         assert_eq!(width_for_ctx(usize::MAX, 1, 4096), 1);
     }
@@ -1251,7 +1282,7 @@ mod tests {
                 let prompt: Vec<_> = (0..len as i32).collect();
                 let mut cursor = 0;
                 while cursor < len {
-                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide, true, None).unwrap();
+                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide, true, None, 0).unwrap();
                     assert!(b.len() <= 8 || wide.contains(&b.len()), "wide={wide:?} len={len}");
                     assert!(n > 0 && n <= b.len());
                     cursor += n;
@@ -1259,7 +1290,7 @@ mod tests {
                 assert_eq!(cursor, len);
             }
         }
-        assert!(prompt_block(&[0; 8], 0, 4096, &[16], true, None).is_err());
+        assert!(prompt_block(&[0; 8], 0, 4096, &[16], true, None, 0).is_err());
     }
 
     /// A committed wide tile runs only from a settled lane and only while more than its rows
@@ -1273,7 +1304,7 @@ mod tests {
                 for settled in [true, false] {
                     let (mut cursor, mut widths) = (0, Vec::new());
                     while cursor < len {
-                        let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None).unwrap();
+                        let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None, 0).unwrap();
                         assert!(b.len() < top || (b.len() == n && cursor + n < len), "len={len}");
                         assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
                         widths.push(b.len());
@@ -1292,7 +1323,7 @@ mod tests {
             let prompt: Vec<_> = (0..len as i32).collect();
             let mut cursor = 0;
             while cursor < len {
-                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64], true, None).unwrap();
+                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64], true, None, 0).unwrap();
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
@@ -1312,9 +1343,9 @@ mod tests {
             }
             assert_eq!(cursor, len);
         }
-        assert!(prompt_block(&[], 0, 4096, &[32, 64], true, None).is_err());
-        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64], true, None).is_err());
-        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64], true, None).is_err());
+        assert!(prompt_block(&[], 0, 4096, &[32, 64], true, None, 0).is_err());
+        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64], true, None, 0).is_err());
+        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64], true, None, 0).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
                 let w = width_for_ctx(k, p, 4096);

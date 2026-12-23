@@ -1878,6 +1878,17 @@ impl RowsBindings<'_> {
     pub(in crate::engine::qwen4::direct) fn disjoint(&self, s: Span) -> bool {
         !s.overlaps(self.model) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
     }
+    /// Two activations of the step that lie one behind the other, as one span.
+    // TODO(rusty-bends-overhaul): the span is exactly the bytes of the two.
+    pub(in super::super) fn joined(&self, first: &str, second: &str) -> Result<Span> {
+        let at = |name: &str| self.plan.activations.get(name).ok_or_else(|| format!("{name} is no activation"));
+        let (a, b) = (at(first)?, at(second)?);
+        if a.offset + a.bytes != b.offset {
+            return Err(format!("{second} does not follow {first}"));
+        }
+        self.scratch.subspan(a.offset, a.bytes + b.bytes).map_err(|e| e.to_string())
+    }
+
     // TODO(rusty-bends-overhaul): A tensor shorter than its region is a whole-row prefix of that region.
     fn region(&self, r: &Region, bytes: u64) -> Result<Span> {
         if bytes == 0 || bytes > r.bytes || !r.bytes.is_multiple_of(bytes) {
