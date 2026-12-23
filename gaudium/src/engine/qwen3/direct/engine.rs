@@ -69,12 +69,12 @@ impl Proposals {
     )> {
         match self {
             Self::DSpine { dc, .. } => {
-                let gs = super::graphs(model, dc);
+                let gs = super::graphs_at(model, dc, super::program_context(ctx));
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx)?;
                 Ok((gs, layout))
             }
             Self::Seed { .. } => {
-                if !super::supported_context(ctx) {
+                if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
                 let gs = super::seed_graphs(model, super::program_context(ctx));
@@ -170,8 +170,15 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
 
 // The single-owner options, common to DSpine and a DFusion seed.
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
-    if !super::supported_context(cfg.max_ctx)
-        || cfg.lanes != 1
+    if !super::supported_context(cfg.max_ctx) {
+        return Err(format!(
+            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}, the {} pages one fold of its paged attention takes; --max-ctx {} is not one",
+            super::REACH,
+            crate::engine::qwen3::DIRECT_FOLD_PAGES,
+            cfg.max_ctx
+        ));
+    }
+    if cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
@@ -185,7 +192,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, a context that is a multiple of 4096 up to 262144, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
     }
     Ok(())
 }

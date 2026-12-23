@@ -32,7 +32,7 @@ fn direct_limit(family: ModelFamily) -> u64 {
     match family {
         ModelFamily::Qwen4Moe => crate::engine::qwen4::direct::planner::MAX_CTX,
         ModelFamily::MuseGlimmer => u64::from(crate::engine::muse_glimmer::direct::MAX_CTX),
-        _ => crate::engine::qwen3::DIRECT_LONG_CTX,
+        _ => crate::engine::qwen3::DIRECT_REACH,
     }
 }
 
