@@ -7,6 +7,7 @@
 use super::*;
 use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
 use crate::engine::qwen3::direct::{
+    commands::Forms,
     layout::{Layout, Views},
     KV_CHUNK,
 };
@@ -24,6 +25,8 @@ const ROWS: u64 = GROUP_ROWS;
 const BANK: u64 = ROWS * 2048;
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
+/// Six query heads of each of the four K/V heads.
+const QUERY_HEADS: u32 = 24;
 /// The page grid of K/V caches of `kv_rows` rows, whole groups of the served context.
 const fn grid(kv_rows: u64) -> PageGrid {
     PageGrid {
@@ -202,10 +205,14 @@ pub(in super::super) fn cstat() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_CSTAT") && sram_scores() && sram_prob() && fp8_values()
 }
-/// Whether the 512-row jobs with these SRAM slots and retained values use
-/// the split pipeline with compact statistics.
-fn compact(sram: Option<Span>, values8: Option<Span>) -> bool {
-    cstat() && sram.is_some() && values8.is_some()
+/// Whether the 512-row jobs of `groups` groups with these SRAM slots and retained values use the
+/// split pipeline with compact statistics: only while its fold holds a weight for every page.
+// TODO(rusty-bends-overhaul): no compact fold is built for more pages than its VLM weights hold.
+fn compact(sram: Option<Span>, values8: Option<Span>, groups: u64) -> bool {
+    cstat()
+        && sram.is_some()
+        && values8.is_some()
+        && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 /// The queries of the attention workspace of a long layout with 512-row
 /// prompt tiles. Both paired tiles' sections use them in turn.
@@ -299,7 +306,7 @@ pub(in super::super) fn glue(
         }
         // Likewise the other tile's diagonal program read the staged page
         // before this tile's query work copies its own.
-        let diagonal = diagonal_pages() && compact(sram, values8);
+        let diagonal = diagonal_pages() && compact(sram, values8, groups);
         if diagonal {
             let v8 = staged.ok_or("diagonal pages need the retained FP8 values")?;
             let key = v.part(&name("kcache"), BANK * groups)?;
@@ -324,7 +331,7 @@ pub(in super::super) fn glue(
                 dir,
                 if diagonal {
                     "gaudium_attn_combine_dynct"
-                } else if compact(sram, values8) {
+                } else if compact(sram, values8, groups) {
                     "gaudium_attn_combine_dync"
                 } else {
                     "gaudium_attn_combine_dyn"
@@ -608,17 +615,19 @@ impl Scratch {
         } else {
             1
         };
-        let fold = Self::kernel(
-            lib,
-            dir,
-            "gaudium_attn_combine",
-            &[u32::try_from(chunks)?, build],
-            &[
-                self.values.subspan(0, chunks * (self.partial.bytes() / N))?,
-                self.sums.subspan(0, chunks * (self.stats.bytes() / N))?,
-                self.answer,
-            ],
-        )?;
+        let views = [
+            self.values.subspan(0, chunks * (self.partial.bytes() / N))?,
+            self.sums.subspan(0, chunks * (self.stats.bytes() / N))?,
+            self.answer,
+        ];
+        let n = u32::try_from(chunks)?;
+        let fold = if chunks > super::super::catalog::LISTED_FOLD {
+            // past the listed folds: the made fold of these pages (the plain builds only)
+            let p = super::super::catalog::fold(t, n, build)?.program;
+            Call::Kernel(lib.texts.load(p, dir)?, p.args(&views)?)
+        } else {
+            Self::kernel(lib, dir, "gaudium_attn_combine", &[n, build], &views)?
+        };
         Job::compute(format!("reduce T{t} C{chunks}"), vec![fold], lib)
     }
 }
@@ -637,9 +646,30 @@ enum Key {
     Append(u32, u64),
     // Width and the number of chronological pages folded.
     Reduce(u32, u64),
+    // The query scale of the tiles that run the programs of a wider one.
+    Scale(u32),
     // A paired 512-row tile's staged diagonal page with 512 (n + 1) keys
     // that some row sees, for every layer and page.
     Diagonal(u64),
+}
+
+impl Key {
+    /// The kind of program: everything but its layer, group and fold length.
+    fn kind(&self) -> String {
+        match *self {
+            Key::Load(..) => "load".into(),
+            Key::Resident(_, t, _, p) => format!("resident T{t} P{p}"),
+            Key::Query(_, t) => format!("query T{t}"),
+            Key::Answer(_, t) => format!("answer T{t}"),
+            Key::LateQuery(_) => "late query".into(),
+            Key::LateAnswer(_) => "late answer".into(),
+            Key::Group(t) => format!("group T{t}"),
+            Key::Append(t, _) => format!("append T{t}"),
+            Key::Reduce(t, _) => format!("reduce T{t}"),
+            Key::Scale(t) => format!("scale T{t}"),
+            Key::Diagonal(_) => "diagonal".into(),
+        }
+    }
 }
 
 enum Job {
@@ -695,6 +725,11 @@ impl Job {
         Ok(Self::Copy(list))
     }
 
+    /// The first `width` bytes of every query head's rows, `pitches` bytes apart.
+    fn heads(src: Span, dst: Span, width: u32, pitches: [u32; 2], kind: Element) -> Result<Self> {
+        Ok(Self::Copy(vec![EdmaTransfer::pitched(src, dst, QUERY_HEADS, width, pitches, kind)?]))
+    }
+
     fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         match self {
             Job::Compute(sec) => sec.build(s, lib),
@@ -722,9 +757,12 @@ impl Job {
 
 pub(in super::super) struct Bank<T> {
     jobs: BTreeMap<Key, T>,
+    /// Programs, calls and command pages of each kind of prepared program.
+    census: BTreeMap<String, [usize; 3]>,
     offset: u64,
     // The page grid of the K/V caches the programs read.
     grid: PageGrid,
+    forms: Forms,
 }
 pub(in super::super) struct Plan(Bank<Job>);
 
@@ -755,6 +793,7 @@ impl Plan {
         fp8: bool,
         sram: Option<Span>,
         values8: Option<Span>,
+        forms: Forms,
     ) -> Result<Self> {
         if values8.is_some_and(|v| v.bytes() != values8_bytes(l) || !v.address().is_multiple_of(LINE)) {
             return Err("bad retained FP8 values".into());
@@ -777,12 +816,17 @@ impl Plan {
             if t > l.prompt_rows.max(256) {
                 continue;
             }
+            let host = forms.host(t);
+            if host != t {
+                Self::hosted(l, slab, &Scratch::new(area, host, sram, groups)?, t, host, fp8, lib, dir, &mut jobs)?;
+                continue;
+            }
             let mut x = Scratch::new(area, t, sram, groups)?;
             let half = fp8 && t >= 64;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
-            x.compact = half && resident && shrinks(t) && compact(x.sram, values8);
+            x.compact = half && resident && shrinks(t) && compact(x.sram, values8, groups);
             if !resident {
                 jobs.insert(
                     Key::Group(t),
@@ -805,8 +849,13 @@ impl Plan {
                 }
             }
             let partial = half && resident && shrinks(t);
+            // the groups that have programs of fewer than their four pages
+            let tails = if partial { forms.tails.min(groups) } else { 0 };
+            if x.compact && tails < groups {
+                return Err("compact attention statistics need every short group".into());
+            }
             for chunks in 1..=groups * N {
-                if partial || chunks % N == 0 {
+                if chunks % N == 0 || chunks / N < tails {
                     jobs.insert(Key::Reduce(t, chunks), x.reduce(t, chunks, lib, dir)?);
                 }
             }
@@ -910,7 +959,7 @@ impl Plan {
                                 group.group(t, lib, dir)?
                             },
                         );
-                        if half && shrinks(t) {
+                        if g < tails {
                             for pages in 1..N {
                                 jobs.insert(
                                     Key::Resident(layer, t, g, pages),
@@ -938,9 +987,53 @@ impl Plan {
         }
         Ok(Self(Bank {
             jobs,
+            census: BTreeMap::new(),
             offset: field.offset,
             grid: grid(l.kv_rows()),
+            forms,
         }))
+    }
+
+    /// A tile of `t` rows on the programs of its host `x`, `host` rows wide: its queries go in,
+    /// and its answers out, by one copy each of its rows of every query head. No row of an attention
+    /// tile reads another, so the host's rows past the tile keep what they held and are not read.
+    // TODO(rusty-bends-overhaul): a hosted tile fills its own query rows and reads its own answer
+    // rows, the first of its host's in every query head.
+    #[allow(clippy::too_many_arguments)]
+    fn hosted(
+        l: &Layout,
+        slab: Span,
+        x: &Scratch,
+        t: u32,
+        host: u32,
+        fp8: bool,
+        lib: &mut Library,
+        dir: &Path,
+        jobs: &mut BTreeMap<Key, Job>,
+    ) -> Result<()> {
+        // The FP8 prompt widths read scaled queries: the copy fills the answer's place, free
+        // until the fold, and one program scales it into theirs.
+        let scaled = fp8 && host >= 64;
+        let filled = if scaled { x.answer.subspan(0, x.query.bytes())? } else { x.query };
+        if scaled && !jobs.contains_key(&Key::Scale(host)) {
+            let scale = Scratch::kernel(lib, dir, "gaudium_attn_qs16", &[], &[filled, x.query])?;
+            jobs.insert(Key::Scale(host), Job::compute(format!("scale T{host}"), vec![scale], lib)?);
+        }
+        let own = u64::from(host / t);
+        let (view, other) = (l.bind(slab, t, false)?, l.bind(slab, t, true)?);
+        for layer in (3..64).step_by(4) {
+            let span = |key: &str, n: u64| -> Result<Span> {
+                let name = format!("L{layer}_{key}");
+                let a = view.part(&name, n)?;
+                if other.part(&name, n)? != a {
+                    return Err("attention parity mismatch".into());
+                }
+                Ok(a)
+            };
+            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", x.query.bytes() / own)?, filled, t * 512, [t * 512, host * 512], Element::Bf16)?);
+            jobs.insert(Key::Answer(layer, t), Job::heads(x.answer, span("ao", x.answer.bytes() / own)?, t * 1024, [host * 1024, t * 1024], Element::F32)?);
+        }
+        Ok(())
     }
 
     pub(in super::super) fn prepare(
@@ -950,18 +1043,27 @@ impl Plan {
         lease: &Lease,
     ) -> Result<Bank<Compiled>> {
         let mut jobs = BTreeMap::new();
+        let mut census = BTreeMap::new();
         for (k, v) in self.0.jobs {
             lease.before_program()?;
+            let calls = match &v {
+                Job::Compute(s) => s.calls.len(),
+                Job::Copy(list) => list.len(),
+            };
             let mut c = v
                 .prepare(s, lib)
                 .map_err(|e| format!("paged attention {k:?}: {e}"))?;
             c.name = format!("{k:?}").replace(' ', "");
+            let n: &mut [usize; 3] = census.entry(k.kind()).or_default();
+            *n = [n[0] + 1, n[1] + calls, n[2] + c.program.command_pages()];
             jobs.insert(k, c);
         }
         Ok(Bank {
             jobs,
+            census,
             offset: self.0.offset,
             grid: self.0.grid,
+            forms: self.0.forms,
         })
     }
 }
@@ -985,6 +1087,10 @@ fn reach(grid: PageGrid, pos: u32, t: u32) -> Result<u64> {
 }
 
 impl Bank<Compiled> {
+    /// Programs, calls and command pages of each kind of prepared program.
+    pub(in super::super) fn census(&self) -> &BTreeMap<String, [usize; 3]> {
+        &self.census
+    }
     /// The group cursors of a tile and, for a 512-row tile with retained
     /// FP8 values, the ranges its query programs convert (see `Values8`),
     /// one per slot. The ranges sit in the line after the group cursors,
@@ -1040,10 +1146,13 @@ impl Bank<Compiled> {
         if (late || glue) && t != 512 {
             return Err("late attention needs a 512-row tile".into());
         }
+        // The groups its own rows reach, whichever width runs them.
         let groups = count(self.grid, pos, t)?;
+        let own = t;
+        let t = self.forms.host(own);
         // The last group's pages before the first one no row reaches. Keep
         // all four, masked, if that width has no shorter program.
-        let reached = reach(self.grid, pos, t)? - (groups - 1) * N;
+        let reached = reach(self.grid, pos, own)? - (groups - 1) * N;
         let last = if self
             .jobs
             .contains_key(&Key::Resident(layer, t, groups - 1, reached))
@@ -1067,8 +1176,11 @@ impl Bank<Compiled> {
             issue(if late {
                 Key::LateQuery(layer)
             } else {
-                Key::Query(layer, t)
+                Key::Query(layer, own)
             })?;
+            if own != t && self.jobs.contains_key(&Key::Scale(t)) {
+                issue(Key::Scale(t))?;
+            }
         }
         for g in 0..groups {
             if matches!(t, 1 | 8 | 16 | 256 | 512) {
@@ -1097,7 +1209,7 @@ impl Bank<Compiled> {
         issue(if late {
             Key::LateAnswer(layer)
         } else {
-            Key::Answer(layer, t)
+            Key::Answer(layer, own)
         })
     }
     pub(in super::super) fn verify(&self, s: &mut DagSession, lease: &Lease) -> Result<()> {
@@ -1121,6 +1233,18 @@ mod tests {
     }
     fn reach(pos: u32, t: u32) -> Result<u64> {
         super::reach(GRID, pos, t)
+    }
+    // The compact statistics hold a fold weight per page in VLM: no layout of more pages than
+    // they hold uses them, whatever the slots and values.
+    #[test]
+    fn no_compact_fold_past_its_pages() -> Result<()> {
+        let s = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
+        let limit = crate::engine::qwen3::DIRECT_COMPACT_PAGES / N;
+        for groups in [1, limit, limit + 1, 61, 256] {
+            assert_eq!(compact(Some(s), Some(s), groups), cstat() && groups <= limit, "{groups}");
+            assert!(!compact(None, Some(s), groups) && !compact(Some(s), None, groups));
+        }
+        Ok(())
     }
     #[test]
     fn covers_every_page_boundary_without_overlap() -> Result<()> {
