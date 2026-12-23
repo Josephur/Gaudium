@@ -50,6 +50,25 @@ activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-a
 config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
 context the needles need.
 
+Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
+in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on
+how often the variant's own greedy token is the reference's (bar 90 %). The rule that chose them was
+written down before any variant was scored on them:
+
+- They are the first tokens of files that already existed, about 4,400 in all, and a file is not
+  replaced after a score. The request is `Write the beginning of the file <name>.`
+- General prose, 800 tokens each: the first page of `docs/` in byte order, and the first Markdown file
+  in the model folders that is neither a README nor a guide to running the model (Muse Glimmer's usage
+  policy; read from `--models`, not copied here).
+- Code, 700 tokens each: the first script of `tools/` and the first file of `gaudium/src/`, in byte
+  order.
+- Maths, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
+  tables and code (the repository has no page of mathematics as such), and the first file of formal
+  proofs, `gaudium/verified/a2ui.bend`.
+
+The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
+(their first 6,000 characters), and every text's SHA-256 is in the config.
+
 A calibration reads each `--prompt-file` as a conversation in the model's chat template: its first
 third is a user message, its second the model's answer and its last another user message. Where the
 model has no template it is read after the begin token. The begin token and the turn markers carry a
