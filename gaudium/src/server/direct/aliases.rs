@@ -348,7 +348,10 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
-        return Err("Direct DSpine requires one lane and a context that is a multiple of 4096 up to 262144".into());
+        return Err(format!(
+            "Direct DSpine requires one lane and a context that is a multiple of 4096 up to {}",
+            crate::engine::qwen3::DIRECT_REACH
+        ));
     }
     Ok(())
 }
@@ -536,7 +539,8 @@ fn routes_of(
                 || own.parallel.unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
-                    "Direct alias {id} requires a context that is a multiple of 4096 up to 262144 and one lane"
+                    "Direct alias {id} requires a context that is a multiple of 4096 up to {} and one lane",
+                    crate::engine::qwen3::DIRECT_REACH
                 ));
             }
             if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {

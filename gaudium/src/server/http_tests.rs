@@ -9348,9 +9348,10 @@ fn the_context_picker_offers_the_cards_yarn_context_and_a_direct_owners_limit() 
     let cap = |id: &str| super::context::cap_of(&cfg, id, super::context::offered(&cfg, id, &dir));
     assert_eq!(cap("auto"), 1_048_576, "the card's YaRN context");
     assert_eq!(cap("native"), 262_144, "the stated positions without YaRN");
-    assert_eq!(cap("q38-direct"), 262_144, "the Direct Qwen3.8 owner's limit, not the Synapse one");
+    assert_eq!(cap("q38-direct"), 1_048_576, "the Direct Qwen3.8 owner reaches the card's YaRN context");
     assert_eq!(cap("q4-direct"), 1_048_576);
     assert_eq!(super::context::with(&cfg, "auto", 1_048_576).map(|(_, n)| n), Ok(1_048_576));
-    assert!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).is_err());
+    assert_eq!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).map(|(_, n)| n), Ok(262_144 + KV_CHUNK));
+    assert!(super::context::with(&cfg, "q38-direct", 1_048_576 + KV_CHUNK).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
