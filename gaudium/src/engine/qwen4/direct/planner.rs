@@ -5,10 +5,8 @@ mod attention;
 pub(super) use attention::indexer_fits;
 mod rows;
 mod storage;
-pub(super) use rows::prompt_sections;
+pub(super) use rows::DRAINED_SECTIONS;
 pub(super) use rows::Commit;
-#[cfg(test)]
-pub(super) use rows::REPLAY_SECTIONS;
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::synapse::ffi::SynDataType;

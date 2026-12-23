@@ -1499,8 +1499,8 @@ fn print_usage() {
          \x20                       On Qwen4 with --lanes 1, add --q4-prompt-128 to process\n\
          \x20                       128 real prompt rows at a time, or --q4-prompt-256 for\n\
          \x20                       256 real prompt rows at a time (up to 49,152 context).\n\
-         \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
-         \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
+         \x20                       Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a\n\
+         \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
@@ -1968,11 +1968,13 @@ fn print_usage() {
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
-         FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\
+         FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines\n\
+         and a `# texts:` line that says how the prompts were framed):\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable)\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
+         \x20                       message in the model's chat template\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
@@ -1986,7 +1988,8 @@ fn print_usage() {
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
-         \x20 --prompt-file <path>  Calibration prompt as text (repeatable)\n\
+         \x20 --prompt-file <path>  Calibration prompt as text (repeatable), read as a user\n\
+         \x20                       message in the model's chat template\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
@@ -4439,29 +4442,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     };
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
 
-    let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
-    for path in &id_files {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
-        let ids = raw
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                s.trim()
-                    .parse::<i32>()
-                    .map_err(|_| format!("invalid token id '{s}' in {path}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        prompts.push((path.clone(), ids));
-    }
-    if !text_files.is_empty() {
-        let tok = gaudium::model_text::ModelText::open(&model_dir)?.tokenizer()?;
-        for path in &text_files {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
-            prompts.push((path.clone(), tok.encode(&text, true)));
-        }
-    }
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
         return Err("--fp8-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
@@ -4517,7 +4498,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    store_act_scales(&out, &table).map_err(|e| format!("write {}: {e}", out.display()))?;
+    store_act_scales(&out, &table, &framing).map_err(|e| format!("write {}: {e}", out.display()))?;
     if verbose {
         for (site, a) in &table {
             eprintln!("[calibrate] {site} k={} amax={} rms={}", a.k, a.amax, a.rms);
@@ -4596,7 +4577,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
     let out = out.unwrap_or_else(|| gaudium::core::kv_cache::default_table_path(&model_dir));
-    let prompts = calibration_prompts(&model_dir, &id_files, &text_files)?;
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
     if prompts.is_empty() {
         return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
@@ -4661,6 +4642,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
         prompts.len(),
         precision
     ));
+    table.note_texts(&framing);
     table.store(&out)?;
     if verbose {
         for (l, a) in &table.layers {
@@ -4677,14 +4659,15 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The prompts of a calibration run: token-id files and text files (encoded with the model's
-/// tokenizer), each with the path it came from.
+/// The prompts of a calibration run: token-id files as they are and text files as requests
+/// (`ModelText::request_ids`), each with the path it came from, and how they were framed.
 fn calibration_prompts(
     model_dir: &Path,
     id_files: &[String],
     text_files: &[String],
-) -> Result<Vec<(String, Vec<i32>)>, String> {
+) -> Result<(Vec<(String, Vec<i32>)>, String), String> {
     let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
+    let mut framing = std::collections::BTreeSet::new();
     for path in id_files {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
@@ -4698,16 +4681,20 @@ fn calibration_prompts(
             })
             .collect::<Result<Vec<_>, _>>()?;
         prompts.push((path.clone(), ids));
+        framing.insert("token ids");
     }
     if !text_files.is_empty() {
-        let tok = gaudium::model_text::ModelText::open(model_dir)?.tokenizer()?;
+        let model = gaudium::model_text::ModelText::open(model_dir)?;
+        let tok = model.tokenizer()?;
         for path in text_files {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
-            prompts.push((path.clone(), tok.encode(&text, true)));
+            let (ids, framed) = model.request_ids(&tok, &text)?;
+            prompts.push((path.clone(), ids));
+            framing.insert(framed);
         }
     }
-    Ok(prompts)
+    Ok((prompts, framing.into_iter().collect::<Vec<_>>().join(" + ")))
 }
 
 /// Host-only FP8 pre-pack: quantises a Gemma 4 or Qwen4-MoE checkpoint's matrices into `--fp8-cache <dir>`.

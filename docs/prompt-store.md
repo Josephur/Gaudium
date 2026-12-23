@@ -35,7 +35,7 @@ One lane and text prompts of:
 - **Direct Muse Glimmer** with BF16 or FP8 weights, with or without a drafter, at any context.
   Positions are 1,024 rows apart.
 - **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are as far apart as
-  the widest prompt tile the load has room for: 64, 32 or 8 rows. One row at a time
+  the widest prompt tile the load has room for: 256, 128, 64, 32 or 8 rows. One row at a time
   (`--q4-direct` without a drafter) is not covered.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no

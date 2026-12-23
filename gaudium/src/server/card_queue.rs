@@ -1742,9 +1742,10 @@ esac
     }
 
     fn until(what: &str, f: impl Fn() -> bool) {
+        // Ends as soon as `f` holds: the limit only has to outlast a loaded host.
         let t0 = Instant::now();
         while !f() {
-            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(t0.elapsed() < Duration::from_secs(60), "{what}");
             thread::sleep(Duration::from_millis(20));
         }
     }

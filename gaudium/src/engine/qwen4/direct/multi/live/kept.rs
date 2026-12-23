@@ -4,7 +4,7 @@
 //! - **Rows in place.** The attention caches and the indexer's key rows and block entries are
 //!   append-only: they stay where the prompt pass wrote them, and a later request that starts
 //!   like the held prompt reads them there. A kept position is the end of a full prompt block,
-//!   a multiple of the widest prompt width the load has (64, 32 or 8 rows), so every indexer
+//!   a multiple of the widest prompt width the load has (256, 128, 64, 32 or 8 rows), so every indexer
 //!   block entry below it is complete and was written by the prompt pass. Rows past it hold
 //!   what an earlier request wrote there instead of zeros; the readers mask them as they mask
 //!   the rows a rejected draft leaves behind the cursor (causal attention, and the indexer's
@@ -327,6 +327,7 @@ mod tests {
     fn the_key_of_a_saved_prompt_names_each_prompt_width() {
         assert_eq!(tiles([(1, false), (8, false), (32, true), (64, true)].into_iter()), "64 rows with state commit, 32 rows with state commit, 8 rows");
         assert_eq!(tiles([(8, false), (64, false)].into_iter()), "64 rows, 8 rows");
+        assert_eq!(tiles([(8, false), (64, true), (256, true)].into_iter()), "256 rows with state commit, 64 rows with state commit, 8 rows");
     }
 
     // A kept position holds the target's state past its rows (both copies of the recurrent
