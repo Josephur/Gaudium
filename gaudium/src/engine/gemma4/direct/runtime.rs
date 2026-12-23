@@ -4,7 +4,7 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::image::{cut, encode_clip, Encoder, Placed};
+use super::image::{cut, encode_clip, Cut, Encoder, Placed};
 use super::codes;
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
@@ -503,28 +503,43 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         }
         _ => None,
     };
-    // Spare programs, the ones that save most first: shorter tiles inside the first chunk, where most
-    // chats begin; whole runs of chunks, which keep both engines busy; steps that read fewer empty
-    // keys, from the longest caches down; the rest of the runs; the shorter tiles' later chunks.
+    // Spare programs, the ones that save most first: whole runs of chunks, which keep both engines
+    // busy; the tile of half the rows, which halves the time of most turns; steps that read fewer
+    // empty keys, from the longest caches down; the tile of a quarter; the rest of the runs.
     begin(m, "spare programs");
     let g0 = globals.first().copied().unwrap_or(0);
-    let mut short = Vec::with_capacity(SHORT.len());
-    for n in SHORT {
+    // a tile of `n` rows, chunk after chunk while there is room
+    let shorter = |m: &mut M, left: &mut LeftOut, n: u32| -> Result<Option<Short<M::P>>> {
         let name = |i: usize| units.get(i).map_or_else(|| format!("tile of {n} rows, end {}", i - units.len()), |u| format!("tile of {n} rows {u:?}"));
         let made = set(m, true, units.len() + 2, name, |i, p, b| match i.checked_sub(units.len()) {
             None => e.unit(p, b, units[i], a0, false, n),
             Some(0) => e.merge(p, b, g0, a0, n, 1),
             Some(_) => read(p, b, a0, n),
         })?;
-        match made {
-            Some(mut v) => {
-                let (Some(readout), Some(merge)) = (v.pop(), v.pop()) else { return Err("a tile without its end".into()) };
-                let runs = globals.iter().map(|_| Vec::new()).collect();
-                short.push(Short { rows: n, units: v, between: Between { runs, merge: vec![merge] }, readout });
+        let Some(mut v) = made else {
+            left.add("tiles of rows".into(), n.to_string());
+            return Ok(None);
+        };
+        let (Some(readout), Some(merge)) = (v.pop(), v.pop()) else { return Err("a tile without its end".into()) };
+        let mut at = Between { runs: globals.iter().map(|_| Vec::new()).collect(), merge: vec![merge] };
+        for nch in 2..=chunks {
+            let made = set(m, true, globals.len() + 1, |i| format!("tile of {n} rows, chunk {nch}, {i}"), |i, p, b| match globals.get(i) {
+                Some(&g) => e.chunk_run(p, b, g, a0, n, nch - 1, 1),
+                None => e.merge(p, b, g0, a0, n, nch),
+            })?;
+            let Some(mut one) = made else {
+                left.add(format!("tiles of {n} rows from chunk"), nch.to_string());
+                break;
+            };
+            at.merge.extend(one.pop());
+            for (runs, p) in at.runs.iter_mut().zip(one) {
+                let mut width = ByWidth::default();
+                width.insert(1, p);
+                runs.push(width);
             }
-            None => left.add("tiles of rows".into(), n.to_string()),
         }
-    }
+        Ok(Some(Short { rows: n, units: v, between: at, readout }))
+    };
     let mut runs = |m: &mut M, left: &mut LeftOut, lens: std::ops::RangeInclusive<u32>| -> Result<()> {
         for (i, &g) in globals.iter().enumerate() {
             for (slot, (at, a)) in between.iter_mut().zip(&l.tile).enumerate() {
@@ -541,34 +556,14 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], phase: &dyn Fn(&str), m:
         Ok(())
     };
     runs(m, &mut left, RUN..=RUN)?;
+    let [quarter, half] = SHORT;
+    let half = shorter(m, &mut left, half)?;
     for nch in widths(chunks).into_iter().rev().filter(|w| !need.contains(w)) {
         steps(m, &mut left, nch, true)?;
     }
+    let quarter = shorter(m, &mut left, quarter)?;
     runs(m, &mut left, 2..=RUN - 1)?;
-    for nch in 2..=chunks {
-        for s in &mut short {
-            // (a tile that lacks a chunk has none behind it either)
-            if s.between.merge.len() + 1 < nch as usize {
-                continue;
-            }
-            let n = s.rows;
-            let made = set(m, true, globals.len() + 1, |i| format!("tile of {n} rows, chunk {nch}, {i}"), |i, p, b| match globals.get(i) {
-                Some(&g) => e.chunk_run(p, b, g, a0, n, nch - 1, 1),
-                None => e.merge(p, b, g0, a0, n, nch),
-            })?;
-            match made {
-                Some(mut v) => {
-                    s.between.merge.extend(v.pop());
-                    for (runs, p) in s.between.runs.iter_mut().zip(v) {
-                        let mut one = ByWidth::default();
-                        one.insert(1, p);
-                        runs.push(one);
-                    }
-                }
-                None => left.add(format!("tiles of {n} rows over chunks"), nch.to_string()),
-            }
-        }
-    }
+    let short = quarter.into_iter().chain(half).collect();
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
     Ok(Programs { step, draft, tile, pairs, last, between, readout, short, tail, images, left })
 }
@@ -914,6 +909,13 @@ impl Resident {
         Ok(Prefill { tiles: ids.len().div_ceil(TILE as usize) as u32, ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
 
+    /// The rows of the shorter tile that holds the cut `c`, which has no media rows.
+    fn shorter(&self, c: &Cut, media: &Placed) -> Option<u32> {
+        let text = self.short_tiles && c.parts(&media.spans).is_empty() && c.parts(&media.blocks).is_empty();
+        let pr = self.progs.as_ref().filter(|_| text)?;
+        Some(pr.short((c.end - c.start) as u32, (c.end - 1) / CHUNK as usize + 1)?.rows)
+    }
+
     /// One submission of a prompt: the tile at row `at`, or two tiles where `paired` and more than
     /// one is left. The one that ends the prompt runs its readout. Returns the rows done.
     // TODO(rusty-bends-overhaul): the tiles cover every prompt position once, in order, and the
@@ -925,7 +927,7 @@ impl Resident {
         }
         let mut nch = Vec::with_capacity(2);
         let mut rows = [vec![], vec![]];
-        let (mut done, mut row) = (at, 0);
+        let (mut done, mut row, mut short) = (at, 0, None);
         while done < n && nch.len() < 2 {
             // The state at a position prompt reuse may keep is the card's only before a later tile.
             if !nch.is_empty() && (!paired || done.is_multiple_of(super::reuse::INTERVAL as usize)) {
@@ -933,6 +935,12 @@ impl Resident {
             }
             let slot = nch.len();
             let c = cut(done, n, ctx, &media.blocks);
+            // A shorter tile runs alone: behind a whole one it still ends sooner than two at a time.
+            let fits = self.shorter(&c, media);
+            if slot == 1 && fits.is_some() {
+                break;
+            }
+            short = fits;
             let flow = self.layout.tile[slot].flow;
             let mut words = ids[c.start..c.end].to_vec();
             words.resize(tile, 0);
@@ -950,8 +958,6 @@ impl Resident {
             done = c.end;
         }
         let last = done - 1;
-        let text = nch.len() == 1 && rows[0].is_empty() && !self.ext_set[0] && self.short_tiles;
-        let short = self.progs.as_ref().filter(|_| text).and_then(|p| p.short(row + 1, nch[0])).map(|s| s.rows);
         if let Some(tail) = self.layout.tail.filter(|_| done == n) {
             // The last row's step reads its own cursor, and its per-layer inputs out of the tile's.
             let sel: Vec<u32> = (0..self.layout.d.n_layers as u32).map(|l| l * short.unwrap_or(TILE) + row).collect();
@@ -1420,7 +1426,7 @@ mod tests {
         };
         let got = [digest(b12(), soft, false), digest(b12(), soft, true), digest(b31(), towered, false), digest(b31(), towered, true)];
         assert_eq!(got.each_ref().map(|x| x[1].as_str()), ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
-        assert_eq!(got.each_ref().map(|x| x[0].as_str()), ["fd61d2132e244f09", "49e718b54629babc", "a8333c430e198be2", "f314ef979388c2e7"]);
+        assert_eq!(got.each_ref().map(|x| x[0].as_str()), ["70f3c43959e055d2", "f28c134ec9d44eae", "a1cbd6667698677f", "96b34f2ac2ec83c1"]);
     }
 
     /// The tiles of a size with shared-key layers stop in front of them, and a step's programs run

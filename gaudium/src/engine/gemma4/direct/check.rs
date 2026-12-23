@@ -381,6 +381,8 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
     if chunks > 1 {
         cases.extend([(0, CHUNK as usize), (0, CHUNK as usize + 1), (CHUNK as usize - 100, CHUNK as usize + 300)]);
     }
+    // (the whole tile's programs go on from the buffers of one)
+    res.short_tiles = false;
     let mut run = || -> Reply<()> {
         for &(prefix, n) in &cases {
             let ids: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
@@ -408,6 +410,7 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
         Ok(())
     };
     let ran = run();
+    res.short_tiles = true;
     for (p, _) in progs {
         let _ = res.release(p);
     }
@@ -417,7 +420,9 @@ fn check_tail(res: &mut Resident, cfg: &EngineConfig, d: &G4Dims, prompt: &[u32]
 /// The logits behind a prompt whose rest runs on a tile of fewer rows, and those of the step after it,
 /// are bit for bit those behind whole tiles. The rests begin at the start, behind the first chunk,
 /// in the middle and in the last chunk of the load; each is timed alone, the best of three, with
-/// whole tiles and with the shorter ones, two tiles in turn and side by side.
+/// whole tiles and with the shorter ones, two tiles in turn and side by side. The second of two
+/// tiles may write over sliding rows the first one reads, so those runs begin with the prefix, and
+/// stay near the start.
 fn check_short(res: &mut Resident, prompt: &[u32], lease: &Lease) -> Reply<Vec<String>> {
     let e = |e: Box<dyn std::error::Error>| e.to_string();
     let mut failed = Vec::new();
@@ -430,6 +435,9 @@ fn check_short(res: &mut Resident, prompt: &[u32], lease: &Lease) -> Reply<Vec<S
             res.prefill(&ids[..past], true, lease).map_err(e)?;
         }
         for rest in [38, 128, 129, 256, 257, tile + 38, tile + 128, tile + 256] {
+            if rest > tile && past > CHUNK as usize {
+                continue;
+            }
             let ids = &ids[..past + rest];
             let mut runs = Vec::new();
             for (short, paired) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -439,6 +447,9 @@ fn check_short(res: &mut Resident, prompt: &[u32], lease: &Lease) -> Reply<Vec<S
                 res.short_tiles = short;
                 // (the step behind the prompt reads every key and value the tiles left)
                 let mut read = || -> Result<_, Box<dyn std::error::Error>> {
+                    if rest > tile && past > 0 {
+                        res.prefill(&ids[..past], true, lease)?;
+                    }
                     let (t0, mut at) = (Instant::now(), past);
                     while at < ids.len() {
                         at = res.prompt_tiles(ids, &Default::default(), at, paired, lease)?;
