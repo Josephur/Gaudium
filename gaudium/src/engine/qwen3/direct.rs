@@ -105,7 +105,8 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, Gr
     for t in [64, 128, 256] {
         graphs.push((t, prompt_tile(s, ctx, dc, t.into())));
     }
-    if ctx >= LONG && s.fp8_weights {
+    // (a 512-row BF16 tile exists only as two halves of its row-wise steps)
+    if ctx >= LONG && (s.fp8_weights || step::row_split()) {
         graphs.push((512, prompt_tile(s, ctx, dc, 512)));
     }
     graphs

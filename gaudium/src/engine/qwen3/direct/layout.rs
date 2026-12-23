@@ -49,6 +49,8 @@ pub(super) struct Layout {
     program: u64,
     /// The target's K/V caches hold FP8 (long layouts only), see [`Self::kv8`].
     kv8: bool,
+    /// The dense weights are FP8.
+    fp8: bool,
 }
 #[derive(Default)]
 struct Declare {
@@ -347,6 +349,16 @@ impl Layout {
     pub(super) fn long(&self) -> bool {
         self.pinned_kv != 0
     }
+    /// Whether the load runs 512-row prompt tiles.
+    pub(super) fn tall(&self) -> bool {
+        self.prompt_rows > 256
+    }
+    /// Whether two of those tiles run one layer apart. With BF16 weights they run one at a time:
+    /// the products of both tiles would wait for the same HBM (36,448 prompt tokens read at
+    /// 3,419 tok/s in pairs and 3,654 one by one).
+    pub(super) fn paired(&self) -> bool {
+        self.tall() && self.fp8 && pair512()
+    }
     /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
     pub(super) fn paged_groups(&self) -> u64 {
         if self.long() {
@@ -386,6 +398,18 @@ impl Layout {
     /// Every position then runs the paged attention.
     pub(super) fn kv8(&self) -> bool {
         self.kv8
+    }
+
+    /// Whether the long attention of a prompt tile takes its keys, scores and probabilities in 16
+    /// bits and its values in FP8 (`step::pages`' halved pipeline): with FP8 weights or FP8 K/V.
+    /// BF16 weights over BF16 K/V keep BF16 values and FP32 scores at every width.
+    pub(super) fn half_attention(&self) -> bool {
+        self.fp8 || self.kv8
+    }
+
+    /// Whether the load keeps an FP8 copy of BF16 values for that pipeline.
+    pub(super) fn copies_values(&self) -> bool {
+        self.fp8 && !self.kv8
     }
 
     /// Bytes of one row (four heads of 256 channels) of a target K or V cache.
@@ -447,7 +471,8 @@ impl Layout {
         // Two 512-row tiles run one layer apart. The later tile keeps its
         // own cross-layer activations and the scratch of attention layers,
         // where both tiles meet in one program. Other layer pools differ.
-        if pair512() {
+        let fp8 = d.sizes.keys().any(|name| name.starts_with("#raw."));
+        if pair512() && fp8 {
             if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 512) {
                 let mut extra = Declare::default();
                 extra.inspect(512, g)?;
@@ -499,6 +524,7 @@ impl Layout {
         }
         let mut a = d.layout;
         a.kv8 = kv8;
+        a.fp8 = fp8;
         a.seed = seed;
         a.served = served;
         a.program = program;
@@ -653,37 +679,47 @@ pub(super) struct Local {
     area: Span,
     fp8: bool,
     rows: u64,
+    /// The bank holds every input of a tile, not only those of the attention or recurrence
+    /// output and of the MLP.
+    all: bool,
 }
 impl Local {
-    pub(super) const fn bytes(fp8: bool) -> u64 {
-        if fp8 {
-            14 << 20
-        } else {
-            19 << 20
+    /// Bytes of the bank of a load with FP8 or BF16 weights. The bank of BF16 weights holds a
+    /// whole 512-row tile; beside the probability slots of the halved attention (`half`), which
+    /// BF16 weights only have over FP8 K/V, it holds two of its four inputs.
+    pub(super) const fn bytes(fp8: bool, half: bool) -> u64 {
+        match (fp8, half) {
+            (true, _) => 14 << 20,
+            (false, false) => 38 << 20,
+            (false, true) => 11 << 20,
         }
     }
-    pub(super) fn new(area: Span, fp8: bool) -> Result<Self> {
-        if area.bytes() != Self::bytes(fp8) || !area.address().is_multiple_of(128) {
+    pub(super) fn new(area: Span, fp8: bool, half: bool) -> Result<Self> {
+        if area.bytes() != Self::bytes(fp8, half) || !area.address().is_multiple_of(128) {
             return Err("invalid prompt SRAM extent".into());
         }
-        Ok(Self { area, fp8, rows:256 })
+        Ok(Self { area, fp8, rows: 256, all: fp8 || !half })
     }
     // TODO(rusty-bends-overhaul): one writer and a complete last
     // read before the same physical slice is assigned to the next layer.
     // TODO(rusty-bends-overhaul): every site of a tile fits the bank.
     pub(super) fn rows(mut self, t: u32) -> Result<Self> {
-        if !(t == 256 || (t == 512 && self.fp8)) {
+        if !matches!(t, 256 | 512) {
             return Err(format!("unqualified prompt SRAM tile T{t}").into());
         }
         self.rows = t.into();
         Ok(self)
     }
     pub(super) fn sites(self) -> usize {
-        if self.fp8 {
+        if self.fp8 || !self.all {
             2
         } else {
             4
         }
+    }
+    #[cfg(test)]
+    pub(super) fn whole(self) -> bool {
+        self.all
     }
     pub(super) fn area_contains(self, x: Span) -> bool {
         self.area.contains(x)
@@ -696,6 +732,7 @@ impl Local {
         let (base, width) = match (self.fp8, suffix) {
             (false, "core") | (true, "core_xq") => (0, 6144),
             (false, "h2") => (6144, 5120),
+            (false, "h" | "m") if !self.all => return Ok(None),
             (false, "h") => (28672 + (index as u64 % 2) * 5120, 5120),
             (false, "m") | (true, "m_xq") => (6144 + 5120, 17408),
             _ => return Ok(None),
@@ -888,33 +925,37 @@ mod local_tests {
 
     #[test]
     fn local_inputs_are_disjoint_until_their_last_reader() -> Result<()> {
-        for fp8 in [false, true] {
+        for (fp8, half) in [(false, false), (false, true), (true, true)] {
             let mut a = Arena::sram(48 << 20)?;
-            let bytes = Local::bytes(fp8);
+            let bytes = Local::bytes(fp8, half);
             let span = a.persistent(bytes + 128, CACHE_LINE)?;
-            let bank = Local::new(span.subspan(0, bytes)?, fp8)?;
-            assert!(Local::new(span, fp8).is_err());
-            assert!(Local::new(span.subspan(1, bytes)?, fp8).is_err());
+            let bank = Local::new(span.subspan(0, bytes)?, fp8, half)?;
+            assert!(Local::new(span, fp8, half).is_err());
+            assert!(Local::new(span.subspan(1, bytes)?, fp8, half).is_err());
             assert!(!bank.area_contains(span.subspan(bytes - 128, 256)?));
             for name in ["L64_h", "L0_w", "L0_kcache", "D1_h", "L0_core_cat"] {
                 assert!(bank.input(name)?.is_none());
             }
             let suffixes: &[(&str, u64)] = if fp8 {
                 &[("core_xq", 6144), ("m_xq", 17408)]
+            } else if half {
+                &[("core", 6144), ("h2", 5120)]
             } else {
                 &[("core", 6144), ("h", 5120), ("h2", 5120), ("m", 17408)]
             };
             assert_eq!(bank.sites(), suffixes.len());
-            for layer in 0..LAYERS {
+            assert!(bank.rows(128).is_err());
+            for (rows, layer) in [256, 512].into_iter().flat_map(|t| (0..LAYERS).map(move |l| (t, l))) {
+                let bank = bank.rows(rows)?;
                 let mut live = Vec::<Span>::new();
                 for &(suffix, width) in suffixes {
                     let view = bank.input(&format!("L{layer}_{suffix}"))?.unwrap();
                     assert!(bank.area_contains(view));
-                    assert_eq!(view.bytes(), width * 256 * if fp8 { 1 } else { 2 });
+                    assert_eq!(view.bytes(), width * u64::from(rows) * if fp8 { 1 } else { 2 });
                     assert!(live.iter().all(|x| !x.overlaps(view)));
                     live.push(view);
                 }
-                if !fp8 && layer + 1 < LAYERS {
+                if !fp8 && !half && layer + 1 < LAYERS {
                     let next = bank.input(&format!("L{}_h", layer + 1))?.unwrap();
                     assert!(live.iter().all(|x| !x.overlaps(next)));
                 }
