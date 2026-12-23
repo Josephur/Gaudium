@@ -1914,7 +1914,9 @@ fn print_usage() {
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
-         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
+         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
+         \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
+         \x20                       after it generate freely\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\
@@ -3829,7 +3831,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         .flat_map(|(p, s)| forced.iter().map(move |&f| (p, s, f)))
         .collect();
     for (prompt_idx, set_idx, force_k) in runs {
-        let mut run_params = settings[set_idx].clone();
+        let mut run_params = prompt_params(&settings[set_idx], prompt_idx);
         run_params.force_draft_k = force_k;
         let (prompt_ids, params) = (&all_prompts[prompt_idx], &run_params);
         if width_sweep {
@@ -3871,9 +3873,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             .iter()
             .find(|(k, _)| *k == k0_key)
             .map(|(_, v)| v.clone());
-        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| compare_k0) {
+        // (a forced run is a K=0 run itself)
+        let wants_k0 = compare_k0 && params.force_tokens.is_none();
+        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| wants_k0) {
             Some(known)
-        } else if compare_k0 {
+        } else if wants_k0 {
             let mut p0 = params.clone();
             p0.non_speculative = true;
             // the reference is the plain K=0 loop, also for a non-speculative engine (whose
@@ -4192,6 +4196,18 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+/// The parameters prompt `idx` of a command runs under. A `--force-tokens-file` is the reference
+/// stream of the first prompt, read to its end; the prompts after it generate freely.
+fn prompt_params(base: &Qwen3GenParams, idx: usize) -> Qwen3GenParams {
+    let mut p = base.clone();
+    if idx > 0 {
+        p.force_tokens = None;
+    } else if p.force_tokens.is_some() {
+        p.stop_on_eos = false;
+    }
+    p
 }
 
 /// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
@@ -7131,6 +7147,16 @@ mod tests {
         tap.push(entry(-0.1));
         tap.push(entry(-0.2));
         assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn a_forced_stream_belongs_to_the_first_prompt() {
+        let base = Qwen3GenParams { stop_on_eos: true, force_tokens: Some(vec![1, 2]), ..Default::default() };
+        let (first, next) = (super::prompt_params(&base, 0), super::prompt_params(&base, 1));
+        assert!(first.force_tokens.is_some() && !first.stop_on_eos);
+        assert!(next.force_tokens.is_none() && next.stop_on_eos);
+        let free = Qwen3GenParams { force_tokens: None, ..base };
+        assert!(super::prompt_params(&free, 0).stop_on_eos);
     }
 
     #[test]
