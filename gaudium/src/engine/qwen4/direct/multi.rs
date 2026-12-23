@@ -670,6 +670,8 @@ struct Sequence {
     pairs: Vec<ParallelGemm>,
     stock: u32,
     published: Vec<u32>,
+    /// Kernels run beside the products they do not read ([`pairs`]).
+    beside: bool,
 }
 impl Bound<'_> {
     // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
@@ -683,9 +685,15 @@ impl Bound<'_> {
         self.lower_scan(storage, None, front, false)
     }
 
-    /// [`Self::lower_front`] with narrow products in pairs where that pays ([`pairs`]).
+    /// [`Self::lower_front`] with narrow products in pairs where that pays, and kernels beside the
+    /// products they do not read ([`pairs`]).
     fn lower_paired(&self, storage: Span, front: u64) -> Result<Sequence> {
-        self.lower_scan(storage, None, front, pairs::pays(self.p))
+        let mut s = self.lower_scan(storage, None, front, pairs::pays(self.p))?;
+        s.beside = pairs::overlaps(self.p);
+        if s.beside {
+            pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
+        }
+        Ok(s)
     }
 
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
@@ -960,6 +968,7 @@ impl Bound<'_> {
             published,
             labels,
             commits,
+            beside: false,
         })
     }
 }
@@ -982,6 +991,8 @@ struct Section<'a> {
     pairs: Vec<ParallelGemm>,
     labels: &'a [String],
     layers: u32,
+    /// [`Sequence::beside`].
+    beside: bool,
 }
 
 impl Sequence {
@@ -1065,6 +1076,7 @@ impl Sequence {
                 pairs: self.pairs.iter().filter(|p| (start..end).contains(&p.node)).map(|p| ParallelGemm { node: p.node - start, ..*p }).collect(),
                 labels: &self.labels[start..end],
                 layers: layers as u32,
+                beside: self.beside,
             });
             start = end;
             prev_l = end_l;
@@ -1076,6 +1088,16 @@ impl Sequence {
 impl Section<'_> {
     fn controls(&self) -> Vec<Vec<usize>> {
         let mut mandatory = edges(self.ops);
+        // TODO(rusty-bends-overhaul): a publisher that reads and writes nothing of the products
+        // before it still follows every kernel and expert train they follow. What reads those
+        // products waits for them by their data.
+        if self.beside {
+            for i in 1..self.ops.len() {
+                if pairs::publishes_beside(&self.ops[..=i]) {
+                    mandatory[i] = mandatory[i - 1].clone();
+                }
+            }
+        }
         // Keep explicit order through the route publishers and each expert
         // group. Other data edges are inferred by the SDK for each launch.
         for (i, deps) in mandatory.iter_mut().enumerate() {

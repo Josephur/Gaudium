@@ -239,6 +239,54 @@ pub struct RowsPlan {
     pub routed: usize,
     /// Route table bytes of the step, counted once (`multi::route_bytes`).
     pub(in super::super) routes: OnceLock<u64>,
+    /// Blocks of the slab with a place in the on-chip memory ([`on_chip`]), by slab offset.
+    chip: Vec<Chip>,
+}
+
+/// A block of the slab and its offset in the on-chip memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chip {
+    block: Region,
+    to: u64,
+}
+
+/// The blocks of `activations` that go to `limit` bytes of on-chip memory, the smallest first: a
+/// step passes the narrow rows between its layers many times, and a gathered cache once. Nothing
+/// moves unless all but the gathered caches fit. On the card a step with only its small rows there
+/// was slower than one without (8.92 against 8.78 ms at four rows, 12.12 against 11.77 at eight).
+// TODO(rusty-bends-overhaul): tensors that share bytes of the slab share them on the chip at the
+// same distance, the places are aligned, disjoint and inside `limit`, and no block with a byte of
+// `stay` moves.
+fn on_chip(activations: &BTreeMap<String, Region>, stay: &[Region], limit: u64) -> Vec<Chip> {
+    let mut regions: Vec<(Region, bool)> = activations.iter().filter(|(_, r)| r.bytes > 0).map(|(n, &r)| (r, gather(n))).collect();
+    regions.sort_by_key(|(r, _)| r.offset);
+    let mut blocks: Vec<(Region, bool)> = vec![];
+    for (r, cache) in regions {
+        match blocks.last_mut() {
+            Some((b, all)) if r.offset < b.offset + b.bytes => {
+                b.bytes = b.bytes.max(r.offset + r.bytes - b.offset);
+                *all &= cache;
+            }
+            _ => blocks.push((r, cache)),
+        }
+    }
+    blocks.retain(|(b, _)| stay.iter().all(|s| s.offset + s.bytes <= b.offset || b.offset + b.bytes <= s.offset));
+    blocks.sort_by_key(|&(b, cache)| (cache, b.bytes, b.offset));
+    let mut end = 0;
+    let mut out = vec![];
+    for (block, cache) in blocks {
+        let size = block.bytes.next_multiple_of(CACHE_LINE);
+        if size > limit - end || !block.offset.is_multiple_of(CACHE_LINE) {
+            if cache {
+                break;
+            }
+            return vec![];
+        }
+        out.push(Chip { block, to: end });
+        end += size;
+    }
+    out.sort_by_key(|c| c.block.offset);
+    out
 }
 
 fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
@@ -680,6 +728,7 @@ impl RowsPlan {
             dense: vec![],
             routed: 0,
             routes: OnceLock::new(),
+            chip: vec![],
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -923,6 +972,7 @@ impl RowsPlan {
             dense: vec![],
             routed: 0,
             routes: OnceLock::new(),
+            chip: vec![],
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -959,6 +1009,18 @@ impl RowsPlan {
             }
         }
         plan.stage_fp8()?;
+        // (a striped step reuses its scratch; wider steps have not gained on the card)
+        if rows <= 2 && !striped_indexer {
+            // (the matrix engines take the operands of a long FP8 product from HBM alone, and the
+            // expert words are published there)
+            let fp8 = plan.dense.iter().filter(|d| d.shape.operands != "bf16");
+            let stay: Vec<Region> = fp8
+                .flat_map(|d| [d.operands[0].clone(), if d.shape.operands == "fp8_scaled" { Self::fp8_raw(&d.operands[2]) } else { d.operands[2].clone() }])
+                .chain((0..super::LAYERS).filter(|_| plan.layout.fp8_experts()).map(Self::fp8_words))
+                .filter_map(|name| plan.activations.get(&name).copied())
+                .collect();
+            plan.chip = on_chip(&plan.activations, &stay, SRAM_BYTES);
+        }
         Ok(plan)
     }
 
@@ -1139,6 +1201,7 @@ impl RowsPlan {
             dense: vec![],
             routed: 0,
             routes: OnceLock::new(),
+            chip: vec![],
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1388,6 +1451,7 @@ impl RowsPlan {
             dense: vec![],
             routed: 0,
             routes: OnceLock::new(),
+            chip: vec![],
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1772,7 +1836,33 @@ impl RowsPlan {
             scratch: scratch
                 .subspan(0, self.scratch_bytes)
                 .map_err(|e| e.to_string())?,
+            sram: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn scratch_names(&self) -> impl Iterator<Item = &str> {
+        self.activations.keys().map(String::as_str)
+    }
+
+    /// Bytes of on-chip memory [`Self::bind_on_chip`] uses.
+    pub fn chip_bytes(&self) -> u64 {
+        self.chip.iter().map(|c| c.to + c.block.bytes.next_multiple_of(CACHE_LINE)).max().unwrap_or(0)
+    }
+
+    /// [`Self::bind`] with the blocks that have a place there in the on-chip memory `sram`.
+    // TODO(rusty-bends-overhaul): a tensor has one place, on the chip or in the slab, the same for
+    // both parities.
+    pub(in super::super) fn bind_on_chip(&self, model: Span, scratch: Span, sram: Option<Span>) -> Result<RowsBindings<'_>> {
+        let b = self.bind(model, scratch)?;
+        let Some(sram) = sram.filter(|_| !self.chip.is_empty()) else {
+            return Ok(b);
+        };
+        if !sram.address().is_multiple_of(CACHE_LINE) || sram.overlaps(model) || sram.overlaps(scratch) {
+            return Err("invalid on-chip scratch".into());
+        }
+        let sram = sram.subspan(0, self.chip_bytes()).map_err(|e| e.to_string())?;
+        Ok(RowsBindings { sram: Some(sram), ..b })
     }
 }
 
@@ -1781,11 +1871,12 @@ pub struct RowsBindings<'a> {
     plan: &'a RowsPlan,
     model: Span,
     scratch: Span,
+    sram: Option<Span>,
 }
 
 impl RowsBindings<'_> {
     pub(in crate::engine::qwen4::direct) fn disjoint(&self, s: Span) -> bool {
-        !s.overlaps(self.model) && !s.overlaps(self.scratch)
+        !s.overlaps(self.model) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
     }
     // TODO(rusty-bends-overhaul): A tensor shorter than its region is a whole-row prefix of that region.
     fn region(&self, r: &Region, bytes: u64) -> Result<Span> {
@@ -1823,6 +1914,12 @@ impl RowsBindings<'_> {
     pub fn tensor(&self, name: &str, parity: bool) -> Result<Span> {
         let p = self.plan;
         if let Some(r) = p.activations.get(name) {
+            if let Some(sram) = self.sram {
+                let i = p.chip.partition_point(|c| c.block.offset <= r.offset);
+                if let Some(c) = p.chip[..i].last().filter(|c| r.offset < c.block.offset + c.block.bytes) {
+                    return sram.subspan(c.to + r.offset - c.block.offset, r.bytes).map_err(|e| e.to_string());
+                }
+            }
             return self
                 .scratch
                 .subspan(r.offset, r.bytes)

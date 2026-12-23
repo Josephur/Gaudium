@@ -239,6 +239,7 @@ impl Q4B2SpecRunner {
                 model: session.alloc_hbm(layout.bytes())?,
                 scratch: session.alloc_hbm(plan.two_slot.scratch_bytes)?,
                 ids: session.alloc_hbm(plan.two_slot.id_line_bytes)?,
+                sram: None,
             };
 
             let B2SpecPlan {

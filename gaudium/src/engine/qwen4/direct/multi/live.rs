@@ -52,10 +52,12 @@ pub(super) struct Buffers {
     pub(super) model: ResidentBuffer,
     pub(super) scratch: ResidentBuffer,
     pub(super) ids: ResidentBuffer,
+    /// On-chip memory for the scratch of the narrow steps ([`RowsPlan::bind_on_chip`]).
+    pub(super) sram: Option<ResidentBuffer>,
 }
 impl Buffers {
     pub(super) fn owner(self, part: Span) -> Result<(ResidentBuffer, u64)> {
-        for s in [self.model, self.scratch, self.ids] {
+        for s in [self.model, self.scratch, self.ids].into_iter().chain(self.sram) {
             if s.span().contains(part) {
                 return Ok((s, part.address() - s.address()));
             }
@@ -108,7 +110,7 @@ impl<'a> Pair<'a> {
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
         let storage = s.alloc_compact_routes(if until == p.max_ctx { route_bytes(p)? } else { front_route_bytes(p, until)? })?;
-        let bind = || p.bind(buf.model.span(), buf.scratch.span());
+        let bind = || p.bind_on_chip(buf.model.span(), buf.scratch.span(), buf.sram.map(|b| b.span()));
         let seq = Bound {
             p,
             b: bind()?,
@@ -725,6 +727,15 @@ impl Setup {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
             ids: s.alloc_hbm(staging(&self.plans))?,
+            sram: match self.plans.iter().map(RowsPlan::chip_bytes).max() {
+                None | Some(0) => None,
+                Some(bytes) => {
+                    let b = s.alloc_sram(bytes)?;
+                    // (every byte has been written before a partial write can read its line)
+                    s.upload(b, &vec![0; usize::try_from(b.bytes())?])?;
+                    Some(b)
+                }
+            },
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
