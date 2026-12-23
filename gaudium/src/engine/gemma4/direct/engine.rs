@@ -112,13 +112,10 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
 
 /// Refuses a decoder whose passes this backend does not have.
 // TODO(rusty-bends-overhaul): an admitted decoder has a layer with keys of its own, a per-layer input of
-// whole 256-channel vectors or none, and BF16 matrices where its prompt tiles leave layers out.
+// whole 256-channel vectors or none.
 fn check_shape(d: &G4Dims) -> Reply<()> {
     if prompt_layers(d) == 0 || !d.ple.is_multiple_of(256) {
         return Err(format!("Gemma 4 Direct runs decoders with keys of their own and per-layer inputs in multiples of 256, not {} own layers and {}", prompt_layers(d), d.ple));
-    }
-    if d.fp8 && prompt_layers(d) < d.n_layers {
-        return Err("Gemma 4 Direct runs a model with shared-key layers (the E sizes) in BF16 only, so far: --precision bf16".into());
     }
     Ok(())
 }

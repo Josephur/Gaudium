@@ -21,7 +21,7 @@ pub(super) const CALIBRATE: &str = "Gemma 4 Direct: `gaudium --fp8-calibrate --m
 
 /// What a load with FP8 matrices says about their measured quality (`docs/quality.md`).
 pub(super) fn quality_note(fp8: bool) -> Option<&'static str> {
-    fp8.then_some("FP8 weights: on Gemma 4 12B, perplexity is 9.9 % above BF16's on plain text and 0.5 % above it on replies in the chat template. BF16 is the default")
+    fp8.then_some("FP8 weights: perplexity on plain text is 9.9 % above BF16's on 12B, 1.1 % on E4B and 0.1 % on E2B, and on replies in the chat template 0.5 % above on 12B and not above on the other two; 31B is not measured. BF16 is the default")
 }
 
 /// The cast exponents of layer `l` (attention input and output, MLP input and output). A prompt's
@@ -38,11 +38,18 @@ fn exponents(act: &BTreeMap<String, ActScale>, d: &G4Dims, l: usize) -> std::res
     Ok(ka)
 }
 
+/// The factors of a layer whose attention input has the exponent `ka`, before its matrices are known.
+/// The heads' values are normed without a weight: their factor ends there, also for the layers that
+/// read them from another one. Such a layer has no key matrix, and no factor on its keys.
+// TODO(rusty-bends-overhaul): the key and value factors of a layer without those matrices are one.
+fn own(ka: i32) -> LayerKb {
+    LayerKb { k: -ka, v: -ka, ..Default::default() }
+}
+
 /// Hands the codes of layer `l`'s matrices to `put` and returns the layer's scale table.
 pub(super) fn layer(files: &Fp8Files, d: &G4Dims, l: usize, mats: &[(Mat, &str)], pk: &Gemma4Packer<'_>, put: &mut dyn FnMut(Mat, &[u8]) -> Result<()>) -> Result<Vec<u8>> {
     let ka = exponents(&files.act, d, l)?;
-    // The heads' values are normed without a weight: their factor ends there.
-    let mut kb = LayerKb { v: -ka[0], ..Default::default() };
+    let mut kb = own(ka[0]);
     for &(m, x) in mats {
         let name = format!("L{l}_{x}");
         let [n, k] = m.src.map(|v| v as usize);
@@ -69,8 +76,18 @@ mod tests {
 
     #[test]
     fn a_load_with_fp8_matrices_names_its_perplexity() {
-        assert!(quality_note(true).unwrap().contains("9.9 % above BF16's on plain text"));
+        assert!(quality_note(true).unwrap().contains("plain text is 9.9 % above BF16's on 12B"));
         assert_eq!(quality_note(false), None);
+    }
+
+    /// A layer that reads another one's keys and values has no factor of its own for them: whatever
+    /// its input scale, its table stays admissible.
+    #[test]
+    fn a_layer_without_keys_has_no_key_factor() {
+        for ka in [-5, 0, 7] {
+            let kb = LayerKb { q: 8, o: 7, mlp_gate: 6, mlp_up: 6, mlp_down: 7, ..own(ka) };
+            assert!(layer_table(20, [ka, 2, 0, 3], kb).is_ok());
+        }
     }
 
     #[test]

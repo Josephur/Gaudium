@@ -516,6 +516,20 @@ impl<'a> Emit<'a> {
         Ok(())
     }
 
+    /// Every row of a prompt tile through `layer` over the first `nch` chunks, for a layer the load's
+    /// tiles leave out ([`super::plan::prompt_layers`]).
+    pub(crate) fn whole_layer(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, nch: u32) -> Result<()> {
+        let a = &self.l.tile[0];
+        self.pre(p, b, layer, a, TILE)?;
+        if self.l.d.is_global(layer) {
+            self.chunk_run(p, b, layer, a, TILE, 0, nch)?;
+            self.merge(p, b, layer, a, TILE, nch)?;
+        } else {
+            self.ring(p, b, layer, a, TILE)?;
+        }
+        self.post(p, b, layer, a, a.h, TILE)
+    }
+
     /// The merge of the first `nch` chunks of global layer `layer`'s attention into `a.core`.
     pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, nch: u32) -> Result<()> {
         p.mark(format!("layer {layer} merge {nch}"));

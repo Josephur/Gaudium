@@ -1517,9 +1517,9 @@ fn print_usage() {
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. E2B and\n\
-         \x20                       E4B run text in BF16. Their images, audio and FP8 weights,\n\
-         \x20                       and block drafters and FP8 K/V on every size, are refused\n\
-         \x20                       for now. 31B takes images through\n\
+         \x20                       E4B run text only: their images and audio, and block\n\
+         \x20                       drafters and FP8 K/V on every size, are refused for now.\n\
+         \x20                       31B takes images through\n\
          \x20                       its vision tower (1.6 GiB of HBM; --no-vision leaves it\n\
          \x20                       out); 12B, which has no towers, takes images and audio\n\
          \x20                       clips. In --serve, a follow-up turn resumes at the\n\

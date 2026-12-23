@@ -985,13 +985,27 @@ impl Resident {
         Ok(done)
     }
 
+    /// What [`Self::observe`] runs beside the load's own programs: the first layer's input alone, over
+    /// which that layer's program writes the next one's, and for each chunk count of `d`'s context
+    /// every layer the load's tiles leave out.
+    // TODO(rusty-bends-overhaul): the programs behind the first are one for each layer left out, in
+    // order, chunk count after chunk count.
+    pub(super) fn observers(d: &G4Dims, chunks: u32) -> Vec<(String, Builder<'static>)> {
+        let mut out: Vec<(String, Builder<'static>)> = vec![("first layer input".into(), Box::new(|e, p, b| e.embed(p, b, 0, &e.l.tile[0], TILE)))];
+        for nch in 1..=chunks {
+            out.extend((plan::prompt_layers(d)..d.n_layers).map(|layer| -> (String, Builder<'static>) {
+                (format!("whole tile layer {layer} over {nch} chunks"), Box::new(move |e, p, b| e.whole_layer(p, b, layer, nch)))
+            }));
+        }
+        out
+    }
+
     /// Reads the tile of prompt tokens `ids` at position `at` and folds what each layer's matrices
     /// multiply into `cal`: its input `h`, attention output `core`, MLP input `h2` and product `m`.
-    /// `embed` is a program of the first layer's input alone: that layer's own program writes the
-    /// next layer's input over it.
+    /// `own` are the programs of [`Self::observers`].
     // TODO(rusty-bends-overhaul): each site is read between the program that writes it and the
     // next one that does, and only the rows that hold prompt tokens.
-    pub(super) fn observe(&mut self, ids: &[u32], at: usize, embed: &PreparedDag, lease: &Lease, cal: &Calibration) -> Result<()> {
+    pub(super) fn observe(&mut self, ids: &[u32], at: usize, own: &[PreparedDag], lease: &Lease, cal: &Calibration) -> Result<()> {
         if self.layout.d.fp8 {
             return Err("activation scales are measured with BF16 matrices".into());
         }
@@ -1001,8 +1015,17 @@ impl Resident {
         let d = self.layout.d.clone();
         let a = self.layout.tile[0];
         let site = |layer: usize, what: &str, width: u64, span: Span| Site { name: format!("L{layer}_{what}"), width, span };
+        let sites = |layer: usize| {
+            let (_, dh) = d.heads(d.is_global(layer));
+            let mut all = vec![site(layer, "core", d.nh * dh, a.core), site(layer, "h2", d.hid, a.h2), site(layer, "m", d.layer_inter(layer), a.m)];
+            if layer + 1 < d.n_layers {
+                all.push(site(layer + 1, "h", d.hid, a.h));
+            }
+            all
+        };
         self.inputs(ids, at as u32)?;
         let nch = (at + ids.len() - 1) / CHUNK as usize + 1;
+        let (embed, behind) = own.split_first().ok_or("a calibration without its programs")?;
         lease.before_program()?;
         self.session.run_sequence(&[embed])?;
         cal.fold(&mut self.session, self.hbm, &[site(0, "h", d.hid, a.h)], ids.len())?;
@@ -1014,13 +1037,15 @@ impl Resident {
                 seq.extend(pr.between[0].seq(global, nch)?);
             }
             self.session.run_sequence(&seq)?;
-            let (Unit::Sliding { layer } | Unit::Tail { layer }) = *u else { continue };
-            let (_, dh) = d.heads(d.is_global(layer));
-            let mut sites = vec![site(layer, "core", d.nh * dh, a.core), site(layer, "h2", d.hid, a.h2), site(layer, "m", d.layer_inter(layer), a.m)];
-            if layer + 1 < d.n_layers {
-                sites.push(site(layer + 1, "h", d.hid, a.h));
+            if let Unit::Sliding { layer } | Unit::Tail { layer } = *u {
+                cal.fold(&mut self.session, self.hbm, &sites(layer), ids.len())?;
             }
-            cal.fold(&mut self.session, self.hbm, &sites, ids.len())?;
+        }
+        let layers = plan::prompt_layers(&d)..d.n_layers;
+        for (layer, program) in layers.clone().zip(behind.iter().skip((nch - 1) * layers.len())) {
+            lease.before_program()?;
+            self.session.run_sequence(&[program])?;
+            cal.fold(&mut self.session, self.hbm, &sites(layer), ids.len())?;
         }
         Ok(())
     }
@@ -1392,12 +1417,13 @@ mod tests {
         }
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
         let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
-        for (spec, ctx, soft, k, fp8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true)] {
+        for (spec, ctx, soft, k, fp8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true), (e2b(), 12_288, None, 4, true), (e4b(), 40_960, None, 4, true)] {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let layers = super::super::check::checked(&d).unwrap();
-            let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, 1 + u32::from(ctx > 4096))).collect();
+            let reach = 1 + u32::from(ctx > 4096);
+            let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, reach)).chain(Resident::observers(&d, reach)).collect();
             let ops = |spare: usize| host_check(&d, ctx, &extra, &files, own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}), {spare} spare: {e}", d.n_layers));
             if ctx > 65_536 {
                 ops(usize::MAX);
