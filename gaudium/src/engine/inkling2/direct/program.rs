@@ -82,6 +82,15 @@ pub(crate) fn launches_per_application(l: &Lowered) -> Result<BTreeMap<usize, us
     Ok(out)
 }
 
+/// The operation behind every node of program `p`, in node order.
+pub(crate) fn labels(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(p.nodes);
+    for op in &l.ops[p.ops.clone()] {
+        out.extend(std::iter::repeat_n(op.node.clone(), node_count(op, spans)?));
+    }
+    Ok(out)
+}
+
 /// The programs of `l` bound at `spans`: as few as hold every operation in order with at most
 /// [`MAX_NODES`] nodes each and none across the edge of a shared run.
 // TODO(rusty-bends-overhaul): the programs' op ranges partition 0..l.ops.len() in order, each

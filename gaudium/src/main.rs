@@ -1459,6 +1459,10 @@ fn print_usage() {
          \x20                       runs it through the decode step one token at a time\n\
          \x20                       instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
          \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
+         \x20                       --profile <dir> writes every dispatch of the last step and\n\
+         \x20                       prompt tile with its engine and times, and prints the time of\n\
+         \x20                       that step; --profile-at <pos> takes the step at another\n\
+         \x20                       position (its result is meaningless, its work is not).\n\
          \x20                       --plan-only prints the memory plan and packs every weight\n\
          \x20                       against it without opening the card.\n\
          \x20 --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are\n\

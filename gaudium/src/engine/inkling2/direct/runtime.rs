@@ -382,6 +382,8 @@ pub(crate) struct Engine {
     prompt: BTreeMap<PromptKey, Step>,
     /// The programs prompt graph uses share.
     shared: Shared,
+    /// The graph uses of the last prompt tile.
+    last_keys: Vec<PromptKey>,
     /// Own command pages of every prompt graph use prepared so far, and how many preparations ran.
     pages: BTreeMap<PromptKey, usize>,
     pub prepares: usize,
@@ -469,6 +471,7 @@ impl Engine {
             pages: BTreeMap::new(),
             prepares: 0,
             shared: Shared::new(),
+            last_keys: Vec::new(),
             rows: Rows {
                 src: Vec::new(),
                 buf_of_src: Vec::new(),
@@ -490,6 +493,71 @@ impl Engine {
                 Err(err)
             }
         }
+    }
+
+    /// The median time of nine steps at position `pos`, whatever the caches hold there (their
+    /// contents do not change what the step launches or reads), in milliseconds.
+    pub(crate) fn time_step(&mut self, pos: u64) -> Result<f64> {
+        self.step(0, pos)?;
+        let mut ms = Vec::new();
+        for _ in 0..9 {
+            let t = Instant::now();
+            self.step(0, pos)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(f64::total_cmp);
+        Ok(ms[ms.len() / 2])
+    }
+
+    /// Runs the programs of the step at position `pos` and of the last prompt tile once each with
+    /// queue markers and writes every dispatch (program, engine, start and end in microseconds,
+    /// nodes, operations) to `dir/step.tsv` and `dir/prompt.tsv`. The caches keep what the runs
+    /// write: for the end of a measurement.
+    pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let bucket = self.bucket(pos);
+        self.ensure(bucket)?;
+        let max_ctx = self.model.plan.max_ctx;
+        let step = lower::lower(&try_build_step_graph(&self.model.d, max_ctx, bucket, 1, &[])?)?;
+        let mut parts = vec![("step", format!("step at {bucket} chunks"), step, self.bufs.clone(), None)];
+        for key in self.last_keys.clone() {
+            // A program released since is not prepared again for this.
+            if self.prompt.contains_key(&key) {
+                let (l, what) = prompt_graph(&self.model.d, max_ctx, key)?;
+                let names = prompt_names(&self.rows, &self.bufs, &self.model.d, key, &l)?;
+                parts.push(("prompt", what, l, names, Some(key)));
+            }
+        }
+        let mut out: BTreeMap<&str, String> = BTreeMap::new();
+        for (file, what, l, names, key) in parts {
+            let spans = bind::spans(&l, &names, self.scratch)?;
+            let run = match key {
+                None => &self.steps[&bucket],
+                Some(k) => &self.prompt[&k],
+            };
+            let programs = program::programs(&l, &spans)?;
+            for (i, (p, dag)) in programs.iter().zip(run.sequence(&self.shared)?).enumerate() {
+                let labels = program::labels(&l, &spans, p)?;
+                let session = self.session.as_mut().expect("an open engine has a session");
+                let (split, steps) =
+                    direct_trace::capture(session, dag).map_err(|e| format!("profile {what} program {i}: {e}"))?;
+                let text = out.entry(file).or_default();
+                *text += &format!("# {what} program {i}: {split}\n");
+                for d in steps {
+                    let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
+                    names.dedup();
+                    *text += &format!(
+                        "{what}/{i}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
+                        d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
+                    );
+                }
+            }
+        }
+        for (file, text) in out {
+            let path = dir.join(format!("{file}.tsv"));
+            std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     fn session(&mut self) -> &mut DagSession {
@@ -650,6 +718,7 @@ impl Engine {
         let used: Vec<&Rc<str>> = self
             .prompt
             .values()
+            .chain(self.steps.values())
             .flat_map(|p| &p.programs)
             .filter_map(|p| if let Prog::Shared(k) = p { Some(k) } else { None })
             .collect();
@@ -747,6 +816,7 @@ impl Engine {
             .map_err(|e| format!("write tile cursor: {e}"))?;
         self.last_logits = None;
         self.run_prompt(&keys, &format!("prompt tile at {pos}"))?;
+        self.last_keys.clone_from(&keys);
         if !last {
             return Ok((pos + tv, None));
         }

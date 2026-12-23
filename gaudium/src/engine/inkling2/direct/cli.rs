@@ -21,6 +21,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
     let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, DEFAULT_HBM_GIB, false, false);
     let mut step_prompt = false;
+    let (mut profile, mut profile_at) = (None, None);
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
     let mut i = 0;
     while i < args.len() {
@@ -40,6 +41,8 @@ fn run(args: &[String]) -> Result<(), String> {
             "--max-ctx" => max_ctx = number(value()?)?,
             "--hbm-gib" => hbm_gib = number(value()?)?,
             "--dump" => dump = Some(PathBuf::from(value()?)),
+            "--profile" => profile = Some(PathBuf::from(value()?)),
+            "--profile-at" => profile_at = Some(number(value()?)?),
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
@@ -77,6 +80,9 @@ fn run(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
+    if let Some(pos) = profile_at.filter(|&p| p >= max_ctx) {
+        return Err(format!("--profile-at {pos} is past the context of {max_ctx}"));
+    }
     let mut reqs = Vec::new();
     match &prompts {
         Some(p) => {
@@ -111,6 +117,7 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     let mut e = Engine::open(&o, m)?;
     let mut replies = Replies::new(1, None, out.as_deref())?;
+    let mut end = 0;
     let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
     for (id, ids, n) in reqs {
         if crate::signals::term_requested() {
@@ -154,6 +161,7 @@ fn run(args: &[String]) -> Result<(), String> {
             e.owner.live.step(1, 0, 0);
             pos += 1;
         }
+        end = pos;
         let decode = t.elapsed().as_secs_f64();
         e.owner.live.end_request();
         let steps = report.generated_tokens.len().saturating_sub(1).max(1);
@@ -188,5 +196,13 @@ fn run(args: &[String]) -> Result<(), String> {
         "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
         prompt_s, gen_s
     );
+    if let Some(dir) = &profile {
+        // The results stand without it: a program the tracer refuses is reported only.
+        let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
+        eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
+        if let Err(why) = e.profile(pos, dir) {
+            eprintln!("[ik2-direct] profile: {why}");
+        }
+    }
     e.close()
 }
