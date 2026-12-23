@@ -186,9 +186,13 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
 fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
-            "FP8 weights miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %). BF16 is the default",
+            "FP8 weights miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %), perplexity ratio 1.029. \
+             BF16 is the default",
         ),
-        (false, true) => Some("FP8 experts: the quality suite has not run on this format. BF16 is the default"),
+        (false, true) => Some(
+            "FP8 experts miss the quality bar: 81.6 % of 256 greedy BF16 tokens match (bar 90 %), perplexity ratio 1.007. \
+             BF16 is the default",
+        ),
         (false, false) => None,
     }
 }
@@ -1380,11 +1384,11 @@ fn fp8_formats_resolve_before_the_card() {
     });
     let (src, dense, experts) = run(&cfg, &base).unwrap();
     assert!(dense && experts && src.act.len() == 200);
-    assert!(note(&cfg).unwrap().contains("miss the quality bar"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 weights miss the quality bar"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
-    assert!(note(&cfg).unwrap().contains("has not run"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 experts miss the quality bar"));
     // Native FP8 checkpoints and an FP8 head fail.
     let mut native = base.clone();
     native.fp8_quantized = true;

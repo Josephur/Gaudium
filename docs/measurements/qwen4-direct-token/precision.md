@@ -62,23 +62,27 @@ perplexity increased, and its 2.5% gain including prefill fell below
 the performance threshold. Neither candidate advanced to full-length
 qualification.
 
-## Full FP8 on the block verifier
+## FP8 on the block verifier
 
 One load per engine scored the same forced stream of 1,980 tokens at
 K=0: 256 greedy BF16 tokens, 16 joining tokens, then the 1,708 text
 tokens. The texts have the first part in front of them here, so their
 numbers are not comparable with the table above row by row.
 
-| | Direct BF16 | Direct FP8 | Wave FP8 |
-|---|---:|---:|---:|
-| NLL, whole stream | 1.245120 | 1.273426 | 1.273426 |
-| Perplexity ratio to BF16 (bar 1.03) | 1 | 1.0287 | 1.0287 |
-| Match with the 256 BF16 tokens (bar 90 %) | 100 % | 81.6 % | 81.6 % |
-| Same top token as BF16, 1,708 text positions | — | 91.2 % | 91.2 % |
+| | Direct BF16 | Direct FP8 | Wave FP8 | Direct FP8 experts only |
+|---|---:|---:|---:|---:|
+| NLL, whole stream | 1.245120 | 1.273426 | 1.273426 | 1.252423 |
+| Perplexity ratio to BF16 (bar 1.03) | 1 | 1.0287 | 1.0287 | 1.0073 |
+| Match with the 256 BF16 tokens (bar 90 %) | 100 % | 81.6 % | 81.6 % | 81.6 % |
+| Same top token as BF16, 1,708 text positions | — | 91.2 % | 91.2 % | 93.0 % |
 
-Both FP8 engines reported the same 603 disagreements, with the same
-logits at each. The loss is the FP8 conversion's, not Direct's. FP8 misses the
-agreement bar on both engines.
+Direct and Wave FP8 reported the same 603 disagreements, with the same
+logits at each. The loss is the FP8 conversion's, not Direct's.
+
+Experts-only FP8 misses the agreement bar too. It disagrees with BF16 at
+47 of the 256 positions, as many as full FP8 but not the same ones: the two
+FP8 forms differ from each other at 50. It ran at a context of 36,864
+instead of 4,096 and on a later SDK.
 
 Sampled rows of every expert and dense matrix in all 40 layers show
 where the weight error is: everywhere alike. It is 2.66 % (RMS) per
