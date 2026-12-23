@@ -1617,7 +1617,7 @@ mod seeded_tests {
                 .runs
                 .iter()
                 .filter(|(_, pat)| {
-                    [super::super::order::SIDE8_SPLIT, super::super::order::SIDE8_HALVES, super::super::order::SIDE8_DENSE].contains(pat)
+                    [super::super::order::SIDE8_SPLIT, super::super::order::SIDE8_HALVES, super::super::order::SIDE8_DENSE].contains(&&**pat)
                 })
                 .map(|(s, pat)| s + pat.len())
                 .collect::<Vec<_>>();

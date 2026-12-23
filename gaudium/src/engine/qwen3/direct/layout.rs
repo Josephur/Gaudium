@@ -403,9 +403,9 @@ impl Layout {
         }
     }
 
-    /// Bytes of the workspace of the prompts' recurrence (none in a model of attention alone).
+    /// Bytes of the workspace of the prompts' native recurrence (none in a model without it).
     pub(super) fn recurrence_bytes(&self) -> u64 {
-        if self.geom.recurrent().next().is_some() {
+        if self.geom.chunked_recurrence() {
             super::step::chunk::storage(self.prompt_rows)
         } else {
             0

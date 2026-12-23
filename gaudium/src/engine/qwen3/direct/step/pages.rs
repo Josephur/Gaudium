@@ -729,13 +729,14 @@ impl Scratch {
         ];
         let n = u32::try_from(chunks)?;
         let Heads { kv, queries, width } = self.heads;
-        let fold = if width == 128 {
-            let (rows, kv) = (queries as u32 * t, kv as u32);
+        let fold = if self.heads != WIDE {
+            let (rows, kv, width) = (queries as u32 * t, kv as u32, width as u32);
             let slots = kv * n;
-            Self::shaped(lib, dir, "gaudium_attn128_combine", &[n, build], &[
-                (Operand::Input(Element::F32), &[128, rows, slots], views[0]),
+            let id = if width == 128 { "gaudium_attn128_combine" } else { "gaudium_attn_combine" };
+            Self::shaped(lib, dir, id, &[n, build], &[
+                (Operand::Input(Element::F32), &[width, rows, slots], views[0]),
                 (Operand::Input(Element::F32), &[64, 2, rows, slots], views[1]),
-                (Operand::Output(Element::F32), &[128, rows, kv], views[2]),
+                (Operand::Output(Element::F32), &[width, rows, kv], views[2]),
             ])?
         } else if chunks > super::super::catalog::LISTED_FOLD {
             // past the listed folds: the made fold of these pages (the plain builds only)
