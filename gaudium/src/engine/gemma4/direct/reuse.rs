@@ -10,11 +10,10 @@
 //!   (`--prefix-park-gb`), by whole chunks of the global caches.
 use super::plan::{Layout, CHUNK, TILE};
 use super::runtime::Resident;
-use crate::core::hbm::grant_prefix_slots;
-use crate::engine::direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS};
+use crate::core::hbm::check_hbm_fit;
+use crate::engine::direct_prefix::{fit_kept, park_from, Linear, Rows, Snapshots, MAX_SLOTS};
 use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
 use crate::engine::EngineConfig;
-use g2cf_exec::arena::Span;
 
 /// Rows between two positions a request can resume at.
 pub(super) const INTERVAL: u64 = 2 * TILE as u64;
@@ -39,35 +38,29 @@ impl Kept {
     }
 }
 
-/// The K/V of the layers of one kind that own theirs.
-fn caches(l: &Layout, global: bool) -> Vec<Span> {
-    l.kv.iter().enumerate().filter(|&(i, _)| l.d.is_global(i) == global).filter_map(|(_, kv)| *kv).flat_map(|kv| [kv.k, kv.v]).collect()
-}
-
-/// The state later rows overwrite: every sliding ring.
+/// The global caches, which a prompt pass only appends to.
 // TODO(rusty-bends-overhaul): the rings and the append-only rows are every cache of the layout,
 // each in exactly one of the two.
-fn rings(l: &Layout) -> Vec<Span> {
-    caches(l, false)
-}
-
-/// The global caches, which a prompt pass only appends to.
 fn rows(l: &Layout) -> Rows {
-    Rows { caches: caches(l, true), chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
+    let caches = l.kv.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).filter_map(|(_, kv)| *kv).flat_map(|kv| [kv.k, kv.v]).collect();
+    Rows { caches, chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
 }
 
 /// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
-/// bytes (`None`: what is asked). The context comes first: a load keeps as many of the positions
-/// asked for as fit behind it. Parking that was asked for and does not fit refuses the load.
+/// bytes (`None`: what is asked). The default positions give way to the context
+/// (`direct_prefix::fit_kept`); positions or parking asked for outright refuse a load they do not
+/// fit.
 // TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
 // a worker told its parent's counts plans the same bytes.
 pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
-    let each = slot_bytes(&rings(l));
+    let each = l.rings.bytes();
     let asked = cfg.prefix_slots.min(MAX_SLOTS);
-    let slots = card.map_or(asked, |card| grant_prefix_slots(asked, each, base, card));
+    let usable = || card;
+    let slots = fit_kept("Gemma 4 Direct", asked, cfg.prefix_cache_asked, usable, |n| Ok(base + n * each))?;
     let slots_bytes = slots * each;
-    if slots < asked {
-        eprintln!("[g4-direct] prompt reuse keeps {slots} of {asked} positions: {each} B each beside a plan of {base} B");
+    if let Some(card) = card {
+        let need = base + slots_bytes;
+        check_hbm_fit(need, card).map_err(|_| format!("Gemma 4 Direct with {slots} kept prompt positions of {each} bytes needs {need} bytes of HBM, {card} usable"))?;
     }
     let ask = cfg.park.as_ref();
     let park = if slots > 0 {
@@ -83,9 +76,9 @@ pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<
 
 /// The table of kept positions and the copies behind it, prepared at load.
 pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Result<(), String>) -> super::runtime::Result<Snapshots> {
-    let (rings, rows) = (rings(&r.layout), rows(&r.layout));
-    let live = Linear(&rings);
-    let table = PrefixCache::new(INTERVAL, kept.slots, slot_bytes(&rings), true, 0);
+    let (rings, rows) = (r.layout.rings, rows(&r.layout));
+    let live = Linear(&[rings]);
+    let table = PrefixCache::new(INTERVAL, kept.slots, rings.bytes(), true, 0);
     let s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
     match kept.park {
         Some(plan) => s.with_parking(&mut r.session, rows, &live, plan, guard),
@@ -111,10 +104,19 @@ mod tests {
     fn the_rings_and_the_rows_are_every_cache_once() {
         for spec in [b12(), b31()] {
             let l = Layout::plan(&dims(&spec).unwrap(), 12_288).unwrap();
-            let (a, b) = (rings(&l), rows(&l));
-            let bytes = |v: &[Span]| v.iter().map(|s| s.bytes()).sum::<u64>();
-            assert_eq!((bytes(&a), bytes(&b.caches)), (l.bytes.kv_ring, l.bytes.kv_global));
-            assert!(a.iter().all(|x| b.caches.iter().all(|y| !x.overlaps(*y))));
+            let b = rows(&l);
+            assert_eq!(l.rings.bytes(), l.bytes.kv_ring);
+            assert_eq!(b.caches.iter().map(|s| s.bytes()).sum::<u64>(), l.bytes.kv_global);
+            assert!(b.caches.iter().all(|y| !l.rings.overlaps(*y)));
+            // the rings of the sliding layers tile the one allocation the copies move
+            let mut at = l.rings.address();
+            for (_, kv) in l.kv.iter().enumerate().filter(|&(i, _)| !l.d.is_global(i)) {
+                for s in kv.map(|kv| [kv.k, kv.v]).unwrap() {
+                    assert_eq!(s.address(), at);
+                    at += s.bytes();
+                }
+            }
+            assert_eq!(at, l.rings.address() + l.rings.bytes());
             assert_eq!(b.chunk_bytes().unwrap().0 * 3 * b.caches.len() as u64, l.bytes.kv_global);
         }
     }
@@ -131,6 +133,11 @@ mod tests {
         assert_eq!(slots(8, Some(base + 8 * each - 1)), 7);
         assert_eq!(slots(8, Some(base)), 0);
         assert_eq!(plan_kept(&cfg(0), &l, base, None).unwrap().bytes(), 0);
+        // an explicit count is kept or refused, never lowered
+        let mut c = cfg(8);
+        c.prefix_cache_asked = true;
+        assert_eq!(plan_kept(&c, &l, base, Some(base + 8 * each)).unwrap().slots, 8);
+        assert!(plan_kept(&c, &l, base, Some(base + 8 * each - 1)).is_err());
     }
 
     #[test]
