@@ -302,21 +302,78 @@ BF16 logit across 1,708 scored rows and 248,320 vocabulary entries.
 Perplexity ratio was 1, KL and mean negative log likelihood change
 were zero. The check uses a short input in a larger allocation.
 
-### Block recurrence, not yet run on the card
+### Block recurrence
 
 The 128-row and 256-row numbers above were taken with the row form of the
 DeltaNet recurrence, which is still the default.
 `GAUDIUM_Q4_DIRECT_BLOCK_GDN=1` selects `gdn_f32b_gaudi2.o` for a load. It
 reads and writes the state once per four rows and spreads the 32 heads over
-64 half-head points. Its FP32 sums run in another order, so the bit-exact
-match with the single-row reference above does not carry over.
+64 half-head points. On the TPC simulator the busiest core needs 435,000
+cycles for 256 rows instead of 878,000, about 0.24 ms instead of 0.49 ms
+per layer at 1.8 GHz. `sim_check direct_gdn_block` compares the two forms,
+also for partly filled tiles.
 
-On the TPC simulator the busiest core needs 435,000 cycles for 256 rows
-instead of 878,000, about 0.24 ms instead of 0.49 ms per layer at 1.8 GHz.
-Against a double-precision reference the relative error of the rows is
-1.3e-7 (row form 1.4e-7). `sim_check direct_gdn_block` compares the two
-forms, also for partly filled tiles. Speed, tokens and perplexity on the
-card are not measured.
+One card load of each form with 256-row prompt steps in the server (BF16
+weights, one lane):
+
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 8,050 | 1,951 | 2,075 | 6.4% |
+| 29,538 | 1,938 | 2,094 | 8.0% |
+| 117,382 | 1,937 | 2,077 | 7.2% |
+
+Its FP32 sums run in another order, so wide steps lose the bit-exact match
+with the single-row reference, and a greedy reply can differ.
+
+#### Acceptance rule for a change of this kind
+
+A change that only reorders the FP32 sums of the recurrence is accepted when
+both hold:
+
+1. Its largest error against an FP64 recurrence, over inputs captured from
+   real layers with partly and fully filled tiles, is no larger than the row
+   form's largest.
+2. Its perplexity ratio against the same reference as the row form is at
+   most 1.01.
+
+**Agreement of the top token is not a criterion.** BF16 rounding alone moves
+it that far (below). Score a document as the assistant turn or as raw text,
+not as a user message, and name the framing beside each number.
+
+Relative error against FP64 on the TPC simulator, inputs of layers 0 and 20,
+last tile with 129, 190 and 253 real rows:
+
+| Layer | Row form | Block form |
+|---:|---:|---:|
+| 0 | 6.8e-8 to 2.9e-6 | 5.6e-8 to 4.9e-7 |
+| 20 | 1.3e-7 to 2.2e-7 | 1.3e-7 to 6.3e-7 |
+
+The largest error is 6.3e-7 for the block form and 2.9e-6 for the row form.
+At layer 20 alone the block form's largest error is the higher one.
+
+On the card, 7,188 tokens in user framing with 6,289 positions scored gave a
+perplexity of 76.20 with the block form and 79.09 with the row form, a ratio
+of 0.963. The top token was the same at 84.4% of the positions.
+
+The CPU reference shows how much of that is BF16 rounding. It ran 1,024
+tokens of the same text in the same framing, and each row compares the first
+512 positions of two runs that should agree:
+
+| Arithmetic | What differs between the runs | Same top token | Mean NLL change |
+|---|---|---:|---:|
+| BF16, FP32 sums | nothing | 100% | 0 |
+| BF16, FP32 sums | the tokens after position 512 | 84.2% | -0.030 |
+| BF16, FP32 sums | the length, 512 or 1,024 | 85.4% | +0.037 |
+| BF16, FP64 sums | the tokens after position 512, or the length | 100% | 0 |
+| FP32 throughout | the tokens after position 512, or the length | 100% | 0.0000 |
+| BF16 (FP64 sums) or FP32 throughout | the arithmetic | 88.5% | -0.036 |
+
+The prefix is causal: with FP64 sums it is bit-identical. With FP32 sums the
+number of tokens sent to an expert changes the last bit of its product, and
+BF16 rounding carries that through the layers. Use FP64 sums, rounded to BF16
+where the model rounds, for a CPU reference. A mean over 512 positions still
+moves by about 0.03, so score several thousand positions before applying the
+1.01 bound.
 
 ## Long single-lane prompts with the standard SDK
 
