@@ -713,7 +713,7 @@ fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Ve
 /// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
 /// (`asked`) is kept as asked: a plan it does not fit is refused by its caller with the numbers.
 /// The default count gives way to the context: it shrinks to as many as fit beside the rest of
-/// the plan in the card's `usable` bytes (asked for only then), down to none, and logs how many
+/// the plan in the `usable` bytes a session may plan (`direct_hbm::limit`, asked for only then), down to none, and logs how many
 /// it kept and why. A plan that does not fit even without them is left to its caller's refusal,
 /// which then names what the positions take. `plan(n)`: the plan's bytes with `n` positions.
 // TODO(rusty-bends-overhaul): the result is the ask when it was explicit, the plan fits, the
@@ -748,7 +748,7 @@ pub(crate) fn fit_kept(
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     eprintln!(
-        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has){}; --prefix-cache N asks for an exact count",
+        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB a load may plan){}; --prefix-cache N asks for an exact count",
         gib(each),
         gib(rest),
         gib(usable),

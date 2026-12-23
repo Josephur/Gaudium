@@ -229,12 +229,9 @@ fn plan_slab(l: &Layout) -> Result<Span> {
     Ok(Arena::hbm(PLAN_BASE, l.bytes)?.backing())
 }
 
-/// The card's HBM, where it can be read. Tests never open the card.
+/// The HBM a load may plan (`direct_hbm::limit`), where the card can be read.
 pub(super) fn usable() -> Option<u64> {
-    if cfg!(test) {
-        return None;
-    }
-    crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0)
+    crate::engine::direct_hbm::limit().ok()
 }
 
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or

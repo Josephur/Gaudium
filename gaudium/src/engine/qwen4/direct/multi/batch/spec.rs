@@ -18,7 +18,7 @@ use super::super::{
     live::Buffers,
     packed, rows,
     two_slot::{
-        TwoSlotLibraries, TwoSlotPanel, TwoSlotPlans, TwoSlotState, TwoSlotStep, HBM_LIMIT_BYTES,
+        TwoSlotLibraries, TwoSlotPanel, TwoSlotPlans, TwoSlotState, TwoSlotStep,
         LANES, MAX_CTX, RESERVE_BYTES,
     },
     Lease, Result,
