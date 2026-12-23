@@ -72,7 +72,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>) -> Reply<Admitted> {
 
 /// The card-memory size of this host's card, when it reports one.
 pub(super) fn card_bytes() -> Option<u64> {
-    crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0)
+    crate::engine::direct_hbm::limit().ok()
 }
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.

@@ -14,6 +14,7 @@ pub const ACCEL_CONTROL_PATH: &str = "/dev/accel/accel_controlD0";
 /// `_IOWR('d', 0x40, struct hl_info_args)` where `sizeof(struct hl_info_args) == 24`.
 const DRM_IOCTL_HL_INFO: c_ulong = 0xc018_6440;
 const HL_INFO_HW_IP_INFO: u32 = 0;
+const HL_INFO_DRAM_USAGE: u32 = 2;
 
 const O_RDONLY: c_int = 0;
 const O_CLOEXEC: c_int = 0x80000;
@@ -45,7 +46,16 @@ struct HlInfoHwIpInfo {
     _tail2: [u8; 20],
 }
 
+/// `struct hl_info_dram_usage`.
+#[repr(C)]
+#[derive(Default)]
+struct HlInfoDramUsage {
+    dram_free_mem: u64,
+    ctx_dram_mem: u64,
+}
+
 const _: () = {
+    assert!(size_of::<HlInfoDramUsage>() == 16);
     assert!(size_of::<HlInfoArgs>() == 24);
     assert!(offset_of!(HlInfoArgs, return_pointer) == 0);
     assert!(offset_of!(HlInfoArgs, return_size) == 8);
@@ -117,32 +127,55 @@ pub fn probe_hw_media() -> Option<HwMediaProbe> {
     probe_hw_media_at(Path::new(ACCEL_CONTROL_PATH))
 }
 
-/// Non-exclusively queries an accel control device path for `HL_INFO_HW_IP_INFO`.
-pub fn probe_hw_media_at(path: &Path) -> Option<HwMediaProbe> {
-    let bytes = path.as_os_str().as_bytes();
-    let c_path = std::ffi::CString::new(bytes).ok()?;
+/// One `DRM_IOCTL_HL_INFO` query of `op` on a control node, filling `out`. `None` when the node
+/// is missing or the driver refuses the query.
+fn info_at<T>(path: &Path, op: u32, out: &mut T) -> Option<()> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: NUL-terminated path opened read-only on non-exclusive control device node.
     let raw_fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_CLOEXEC) };
     if raw_fd < 0 {
         return None;
     }
     let fd = ControlFd(raw_fd);
-
-    // SAFETY: zero-initialized repr(C) buffer passed to `DRM_IOCTL_HL_INFO`.
-    let mut info: HlInfoHwIpInfo = unsafe { std::mem::zeroed() };
     let mut args = HlInfoArgs {
-        return_pointer: (&mut info as *mut HlInfoHwIpInfo) as u64,
-        return_size: size_of::<HlInfoHwIpInfo>() as u32,
-        op: HL_INFO_HW_IP_INFO,
+        return_pointer: (out as *mut T) as u64,
+        return_size: u32::try_from(size_of::<T>()).ok()?,
+        op,
         arg: 0,
         pad: 0,
     };
-
-    // SAFETY: `fd.0` is valid, `args` points to initialized `HlInfoArgs` and `info` output buffer.
+    // SAFETY: `fd.0` is valid, `args` points to initialized `HlInfoArgs` and to `out`, a
+    // repr(C) buffer of `return_size` bytes.
     let rc = unsafe { ioctl(fd.0, DRM_IOCTL_HL_INFO, (&mut args as *mut HlInfoArgs) as *mut c_void) };
-    if rc < 0 {
-        return None;
-    }
+    (rc >= 0).then_some(())
+}
+
+/// The driver's device-memory account, read on the control node without opening a compute
+/// context (`HL_INFO_DRAM_USAGE`; the driver answers it on the control node in any device state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DramUsage {
+    /// HBM no process has allocated: the stated size less the driver's reserve and every
+    /// allocation on the device.
+    pub free_bytes: u64,
+}
+
+/// Reads [`DramUsage`] from `/dev/accel/accel_controlD0`; `None` without a device or driver.
+pub fn dram_usage() -> Option<DramUsage> {
+    dram_usage_at(Path::new(ACCEL_CONTROL_PATH))
+}
+
+/// Reads [`DramUsage`] from an accel control device path.
+pub fn dram_usage_at(path: &Path) -> Option<DramUsage> {
+    let mut u = HlInfoDramUsage::default();
+    info_at(path, HL_INFO_DRAM_USAGE, &mut u)?;
+    Some(DramUsage { free_bytes: u.dram_free_mem })
+}
+
+/// Non-exclusively queries an accel control device path for `HL_INFO_HW_IP_INFO`.
+pub fn probe_hw_media_at(path: &Path) -> Option<HwMediaProbe> {
+    // SAFETY: an all-zero `HlInfoHwIpInfo` is a valid value (integers and byte arrays only).
+    let mut info: HlInfoHwIpInfo = unsafe { std::mem::zeroed() };
+    info_at(path, HL_INFO_HW_IP_INFO, &mut info)?;
 
     let name_len = info
         .card_name
@@ -194,6 +227,15 @@ mod tests {
         assert_eq!(zero.active_decoders(), 0);
         assert_eq!(zero.active_rotators(), 0);
         assert!(zero.active_decoder_indices().is_empty());
+    }
+
+    #[test]
+    fn dram_usage_reads_the_control_node_if_device_present() {
+        assert!(dram_usage_at(Path::new("/nonexistent/accel_controlD999")).is_none());
+        if let (Some(u), Some(p)) = (dram_usage(), probe_hw_media()) {
+            println!("control node dram usage: free={} of {}", u.free_bytes, p.dram_size_bytes);
+            assert!(u.free_bytes <= p.dram_size_bytes);
+        }
     }
 
     #[test]
