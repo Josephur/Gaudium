@@ -99,6 +99,9 @@ mod lanes;
 // The step taps of the NIC-core features and the capture (`engine/insight/`).
 #[path = "inkling2_insight.rs"]
 mod insight_rt;
+// The Direct-SCAL engine: the same model description lowered to SCAL programs (#425).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 
 /// The description of an Inkling 2 model's step tensors for the shared step taps
 /// (`engine/insight/`), with BF16 or FP8 K / V: a unit is an application of the looped trunk.

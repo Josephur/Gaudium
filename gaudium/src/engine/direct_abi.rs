@@ -555,6 +555,12 @@ impl TableTexts {
         Ok(Self { defs, files })
     }
 
+    /// Every kernel authenticated, to build launches off the card (host checks of a program).
+    #[cfg(test)]
+    pub(crate) fn authenticated(&self) -> Result<Vec<Authenticated<'_>>> {
+        self.defs.iter().zip(&self.files).map(|(def, file)| def.authenticate(file)).collect()
+    }
+
     /// Upload the kernels to the card.
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<TableKernels<'_>> {
         let mut code = Vec::with_capacity(self.defs.len());
@@ -592,7 +598,20 @@ impl TableKernels<'_> {
             .map(|&(span, dims)| Tensor::dense(span, dims))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| format!("{file}: {e}"))?;
-        b.tpc_launch(self.handles[kernel], &self.code[kernel], &tensors, scalars, space, Cache::Prefetch)
+        self.launch_tensors(b, kernel, &tensors, scalars, space)
+    }
+
+    /// [`Self::launch`] with the kernel's tensors already built.
+    pub(crate) fn launch_tensors(
+        &self,
+        b: &DagBinder<'_>,
+        kernel: usize,
+        tensors: &[Tensor],
+        scalars: &[u32],
+        space: IndexSpace,
+    ) -> Result<Launch> {
+        let file = self.defs[kernel].file;
+        b.tpc_launch(self.handles[kernel], &self.code[kernel], tensors, scalars, space, Cache::Prefetch)
             .map_err(|e| format!("bind {file}: {e}").into())
     }
 }
