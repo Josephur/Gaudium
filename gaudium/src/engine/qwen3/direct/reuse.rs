@@ -33,7 +33,7 @@ use crate::engine::{
     direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
-        prefix_cache::{Plan, PrefixCache},
+        prefix_cache::{Plan, PrefixCache, PrefixStats},
     },
     qwen4::direct::device::Lease,
     rope::{positions_id, Positions},
@@ -561,6 +561,28 @@ pub(super) struct Reuse {
     /// Per bank: the end's copies out and back.
     end: [[Vec<PreparedDag>; 2]; 2],
     book: Book,
+    counts: Counts,
+}
+
+/// Prompt reuse of the load's requests. The table counts only its kept positions: a request may
+/// also start from the exact end, and one that may not reuse never reaches the table.
+#[derive(Default)]
+struct Counts(PrefixStats);
+
+impl Counts {
+    fn add(&mut self, prompt: usize, start: &Start) {
+        let s = &mut self.0;
+        s.requests += 1;
+        s.hits += u64::from(start.rows > 0);
+        s.reused_rows += start.rows as u64;
+        (s.last_prompt_rows, s.last_reused_rows, s.last_lcp) = (prompt as u64, start.rows as u64, start.common as u64);
+    }
+
+    /// `table`: the slots and what they hold now.
+    fn over(&self, table: PrefixStats) -> PrefixStats {
+        let PrefixStats { slots, slot_bytes, held_positions, held_rows, .. } = table;
+        PrefixStats { slots, slot_bytes, held_positions, held_rows, ..self.0 }
+    }
 }
 
 fn guard(lease: &Lease) -> impl Fn() -> std::result::Result<(), String> + '_ {
@@ -596,7 +618,7 @@ impl Reuse {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8) }))
+        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8), counts: Counts::default() }))
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -658,6 +680,7 @@ impl Reuse {
             self.book.close(self.kept.table_mut(), false);
             return Err(e);
         }
+        self.counts.add(prompt.len(), &start);
         Ok(start)
     }
 
@@ -693,6 +716,11 @@ impl Reuse {
         self.book.close(self.kept.table_mut(), ok);
     }
 
+    /// Prompt reuse since the load.
+    pub(super) fn stats(&self) -> Option<PrefixStats> {
+        self.kept.stats().map(|table| self.counts.over(table))
+    }
+
     /// What parking did for the last request (`None`: this load parks nothing).
     pub(super) fn park_last(&self) -> Option<ParkReport> {
         self.kept.park_last()
@@ -703,6 +731,18 @@ impl Reuse {
 mod tests {
     use super::super::{graphs, plan_context, seed_graphs, tests::model};
     use super::*;
+
+    #[test]
+    fn the_counters_cover_the_exact_end_and_cold_requests() {
+        let mut c = Counts::default();
+        let at = |rows, from| Start { rows, odd: false, common: rows + 1, from };
+        c.add(900, &at(0, From::Cold));
+        c.add(900, &at(512, From::Slot(1)));
+        c.add(1000, &at(900, From::End(true)));
+        let table = PrefixStats { slots: 2, slot_bytes: 7, held_positions: 1, held_rows: 1000, requests: 99, hits: 99, ..Default::default() };
+        let want = PrefixStats { requests: 3, hits: 2, reused_rows: 1412, last_prompt_rows: 1000, last_reused_rows: 900, last_lcp: 901, ..table };
+        assert_eq!(c.over(table), want);
+    }
 
     /// Every Qwen3.8 Direct layout with a prefix reservation: `(fp8, context, seed, layout)`.
     fn layouts() -> Vec<(bool, u64, bool, Layout)> {

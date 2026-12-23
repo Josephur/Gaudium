@@ -1599,17 +1599,20 @@ pub(super) fn run(
                     source
                 },
             );
-            let result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
             if let Some(cache) = runner.cache.as_mut() {
                 // a cancelled pass keeps its drained rows; any other end keeps nothing
                 cache.close(matches!(result, Ok(Event::Done(..))));
+                if let Ok(Event::Done(_, _, prefix)) = &mut result {
+                    *prefix = cache.stats();
+                }
             }
             if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
             live.end_request_with(match &result {
-                Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(_, _)) => "done",
+                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
+                Ok(Event::Done(..)) => "done",
                 _ => "error",
             });
             match result {
@@ -1709,7 +1712,7 @@ fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
     signals::term_requested() || flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
-    Event::Done(Box::new(report), vision)
+    Event::Done(Box::new(report), vision, None)
 }
 
 // TODO(rusty-bends-overhaul): only overlap a drained prefix with a
