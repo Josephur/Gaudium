@@ -182,7 +182,7 @@ const STAGED_PAGES: usize = 12;
 // TODO(rusty-bends-overhaul): the bill of FP8 K/V is never below the pages its load prepares.
 const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
-const KV8_WINDOWS: [usize; 3] = [36, 47, 48];
+const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 /// Whether a layout of `groups` groups folds with the compact statistics.
 fn compacts(p: Profile, groups: u64) -> bool {
     p.tall && (p.fp8 || p.kv8) && super::step::pages::cstat(p.kv8)
