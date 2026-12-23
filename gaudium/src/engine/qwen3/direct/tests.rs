@@ -809,7 +809,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             }
         }
         if long {
-            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, choice.forms)?;
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
@@ -848,7 +848,14 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
                 .transpose()?
                 .map(|a| a.backing());
             let (prob, values8) = if fp8 { (Some(sram), values8) } else { (None, None) };
-            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+            // every form, and the fewest this layout may have
+            let all = commands::Forms::all(l.paged_groups());
+            let few = commands::Profile { fp8, prefix: false, images: false, encoder: None, park: 0 }
+                .for_context(l.paged_groups())?[0]
+                .forms;
+            for forms in [all, few] {
+                step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8, forms)?;
+            }
             if fp8 && l.prompt_rows == 512 {
                 let mut a = l.bind(slab, 512, false)?;
                 a.pair = true;
@@ -891,7 +898,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
-        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None)?;
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None, commands::Forms::all(l.paged_groups()))?;
         // Probability slots in SRAM after the prompt activations.
         let sram = Arena::sram(48 << 20)?
             .backing()
@@ -903,7 +910,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
             .transpose()?
             .map(|a| a.backing());
         if fp8 {
-            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8)?;
+            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8, commands::Forms::all(l.paged_groups()))?;
             // Every value product of a 512-row resident program reads the
             // retained FP8 values, never the per-program conversion area.
             if let Some(v) = values8 {

@@ -1348,6 +1348,7 @@ pub(super) fn run(
                     load.model.fp8_weights,
                     prob_sram,
                     values8,
+                    choice.forms,
                 )
             })
             .transpose()?;
@@ -1360,6 +1361,9 @@ pub(super) fn run(
                 "[gaudium] Direct long attention programs: {:?}",
                 s.command_footprint()
             );
+            for (kind, [n, calls, used]) in pages.as_ref().map(|p| p.census()).into_iter().flatten() {
+                eprintln!("[gaudium] Direct long attention {kind}: {n} programs, {calls} calls, {used} command pages");
+            }
         }
         let mut code = BTreeMap::new();
         let mut readouts = BTreeMap::new();
