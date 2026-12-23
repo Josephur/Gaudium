@@ -27,7 +27,8 @@ saves every text prompt it reads that allows prompt reuse, so use it for tests, 
 ## Where it works
 
 Direct Qwen3.8 with one lane, a context above 4,096 positions, BF16 or FP8 K/V, and text prompts.
-The load keeps at least one prompt position on the card (`--prefix-cache`). Any other engine
+The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
+room for one runs without saved prompts, and the log says so. Any other engine
 refuses the options when it is served alone; beside other models it is served without them, and
 `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
 

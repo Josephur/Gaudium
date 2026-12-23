@@ -482,9 +482,9 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
-        // a prompt on disk is a kept position, so the load keeps one even if it was not asked to
+        // a prompt on disk is a kept position, so the load keeps one where it has room for it
         crate::prompt_store::Store::check_dir(store)?;
-        (cfg.prefix_slots, cfg.prefix_cache_asked) = (cfg.prefix_slots.max(1), true);
+        cfg.prefix_slots = cfg.prefix_slots.max(1);
     }
     let cfg = &cfg;
     let fp8 = proposals(cfg)?.2.fp8_weights;

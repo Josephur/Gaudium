@@ -597,7 +597,10 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
     };
     let rows = match rows(l, slab.span())? {
         Some(rows) if l.fields.contains_key(BACKUP) => rows,
-        _ => return Err(format!("{FLAG_DIR} on Qwen3.8 Direct needs a context above {KV_CHUNK} positions and a kept prompt position").into()),
+        _ => {
+            eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a context above {KV_CHUNK} positions and a kept prompt position, and this load of {} positions keeps none)", l.context());
+            return Ok(None);
+        }
     };
     let identity = |dir: &std::path::Path, target: bool| -> Result<String> {
         let mut h = Sha256::new();
