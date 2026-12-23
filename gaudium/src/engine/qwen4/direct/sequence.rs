@@ -203,7 +203,7 @@ const MAX_CHUNKS: u32 = 256;
 // TODO(rusty-bends-overhaul): Each point covers 1024 disjoint block scores.
 // A final partial box is trimmed to the grid. At most 24 boxes are dispatched.
 fn score_space(chunks: u32, rows: u32) -> IndexSpace {
-    let height = rows.div_ceil(16);
+    let height = super::replay::row_box(rows);
     let columns = 24 / rows.div_ceil(height);
     IndexSpace {
         grid: [chunks, rows, 1, 1, 1],
