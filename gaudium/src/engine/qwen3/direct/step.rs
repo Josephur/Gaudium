@@ -147,8 +147,10 @@ fn element(g: &GraphBuilder, v: &TensorView<'_>) -> Result<Element> {
         _ => return Err(format!("invalid element {}", v.name).into()),
     })
 }
+// TODO(rusty-bends-overhaul): a call takes the one catalog program whose signature it meets; when
+// one without extent dimensions and others with them meet it, the one without them.
 fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> {
-    let mut found = super::catalog::entries()
+    let found: Vec<_> = super::catalog::entries()
         .chain(super::sampler::entries())
         .filter(|e| {
             e.guid == id
@@ -157,12 +159,12 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
                 && args
                     .iter()
                     .zip(e.program.sig.ops.iter().zip(e.program.sig.dims))
-                    .all(|(a, (&op, dims))| a.elem == op && a.dims == *dims)
-        });
-    if let Some(p) = found.next() {
-        if found.next().is_none() {
-            return Ok(p.program);
-        }
+                    .all(|(a, (&op, dims))| a.elem == op && crate::engine::direct_abi::dims_match(dims, &a.dims))
+        })
+        .map(|e| e.program)
+        .collect();
+    if let Some(p) = sole(&found, |p| p.sig.dims.iter().all(|d| crate::engine::direct_abi::fixed(d))) {
+        return Ok(p);
     }
     Err(format!(
         "unqualified {id} {params:?} {:?}",
@@ -171,6 +173,16 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
             .collect::<Vec<_>>()
     )
     .into())
+}
+/// The one of `found`, or else the one of them that is `exact`.
+fn sole<T: Copy>(found: &[T], exact: impl Fn(&T) -> bool) -> Option<T> {
+    match found {
+        [one] => Some(*one),
+        _ => {
+            let mut exact = found.iter().filter(|p| exact(p));
+            exact.next().filter(|_| exact.next().is_none()).copied()
+        }
+    }
 }
 /// Row-split pipelining of 512-row paged FP8 prompt tiles (on by default).
 /// `GAUDIUM_DIRECT_ROW_SPLIT=0` keeps every row-wise step whole.
@@ -483,8 +495,10 @@ impl Lower<'_> {
                 {
                     return Err("invalid paged attention output".into());
                 }
-                a.dims[2] = 256;
-                a.span = self.v.part(a.name, super::LONG * 2048)?;
+                // (pages x 4 heads of the served context's whole groups)
+                let rows = self.v.layout.kv_rows();
+                a.dims[2] = u32::try_from(rows / 4096 * 4)?;
+                a.span = self.v.part(a.name, rows * 2048)?;
             }
             // Paired 512-row tiles with attention glue: the prep stores the
             // scaled queries straight into the attention workspace.
@@ -1346,6 +1360,41 @@ pub(super) fn lower(
 mod command_identity {
     use super::*;
     use g2cf_exec::arena::Arena;
+
+    // A call takes the one program it meets; where a program with extent dimensions also meets a
+    // call of an exact one (a 4,096-position program also meets the paged ones' extents), the
+    // exact one. Every catalog program is the one its own dimensions select.
+    #[test]
+    fn a_call_takes_its_one_program_or_else_the_exact_one() -> Result<()> {
+        assert_eq!(sole(&[1], |_| false), Some(1));
+        assert_eq!(sole(&[1, 2], |&x| x == 2), Some(2));
+        assert_eq!(sole(&[1, 2], |_| true), None);
+        assert_eq!(sole(&[1, 2], |_| false), None);
+        assert_eq!(sole::<u8>(&[], |_| true), None);
+        let span = Arena::hbm(0x1001_6000_8000_0000, 4096)?.backing();
+        let mut extents = 0;
+        for e in super::super::catalog::entries().chain(super::super::sampler::entries()) {
+            let args: Vec<Arg<'_>> = e
+                .program
+                .sig
+                .ops
+                .iter()
+                .zip(e.program.sig.dims)
+                .map(|(&elem, dims)| Arg {
+                    elem,
+                    // an extent at its bound (a whole cache of the paged programs)
+                    dims: dims.iter().map(|&d| if crate::engine::direct_abi::fixed(&[d]) { d } else { d & !(1 << 31) }).collect(),
+                    span,
+                    name: "",
+                })
+                .collect();
+            extents += usize::from(!e.program.sig.dims.iter().all(|d| crate::engine::direct_abi::fixed(d)));
+            let p = match_program(e.guid, e.params, &args)?;
+            assert!(std::ptr::eq(p.sig.dims, e.program.sig.dims), "{}", e.guid);
+        }
+        assert!(extents > 0);
+        Ok(())
+    }
 
     #[test]
     fn share_only_when_calls_and_control_match() -> Result<()> {

@@ -109,7 +109,7 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
         if name.ends_with("cache") {
             caches += 1;
             if l.long() && name.starts_with('L') {
-                if f.bytes != LONG * 2048 || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
+                if f.bytes != l.kv_rows() * 2048 || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
                     return Err("invalid in-place prefix bank".into());
                 }
                 continue;
@@ -198,8 +198,8 @@ fn h_final(l: &Layout, slab: Span) -> Result<Span> {
     Ok(slab.subspan(h.offset, HIDDEN)?)
 }
 
-/// The pinned caches of a 262,144-position layout, as the rows prefix parking moves (`None` at
-/// 4,096 positions: there every kept position holds all K/V).
+/// The pinned caches of a long layout, as the rows prefix parking moves (`None` at 4,096
+/// positions: there every kept position holds all K/V).
 // TODO(rusty-bends-overhaul): the rows are every pinned cache, each whole 16,384-row chunks,
 // and none of them is part of the live state a kept position copies.
 pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
@@ -216,7 +216,10 @@ pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
     if caches.len() != 2 * (LAYERS / 4) {
         return Err("incomplete pinned K/V".into());
     }
-    let rows = Rows { caches, chunks: LONG / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
+    if !l.kv_rows().is_multiple_of(PARK_CHUNK) {
+        return Err("pinned K/V of no whole parking chunks".into());
+    }
+    let rows = Rows { caches, chunks: l.kv_rows() / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
     rows.chunk_bytes()?;
     Ok(Some(rows))
 }
@@ -327,6 +330,8 @@ struct Run {
 /// card: which state a request starts from, which positions it keeps, and what stays valid.
 pub(super) struct Book {
     long: bool,
+    /// The context served: no prompt reaches past it.
+    limit: usize,
     fp8: bool,
     /// Rows between two kept positions ([`kept_rows`]).
     tile: usize,
@@ -340,15 +345,17 @@ pub(super) struct Book {
 
 impl Book {
     pub(super) fn new(long: bool, fp8: bool) -> Self {
-        Self { long, fp8, tile: kept_rows(long, fp8), end: None, held_full: true, restored: None, run: None }
+        let limit = if long { LONG } else { KV_CHUNK } as usize;
+        Self { long, limit, fp8, tile: kept_rows(long, fp8), end: None, held_full: true, restored: None, run: None }
+    }
+
+    /// The same, serving a context of `limit` positions.
+    fn serving(self, limit: u64) -> Self {
+        Self { limit: limit as usize, ..self }
     }
 
     fn limit(&self) -> usize {
-        if self.long {
-            LONG as usize
-        } else {
-            KV_CHUNK as usize
-        }
+        self.limit
     }
 
     /// The held prompt may be parked: its kept state is one any later request may take.
@@ -618,7 +625,7 @@ impl Reuse {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8), counts: Counts::default() }))
+        Ok(Some(Self { kept, end, book: Book::new(l.long(), fp8).serving(l.context()), counts: Counts::default() }))
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -896,7 +903,7 @@ mod tests {
         for images in [false, true] {
             let bare = super::super::commands::Profile { fp8: false, prefix: true, images, encoder: None, park: 0 };
             let with = super::super::commands::Profile { park: pages, ..bare };
-            let [a, b] = [bare, with].map(|x| x.for_context(true).unwrap().last().unwrap().coverage);
+            let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");
         }
         Ok(())

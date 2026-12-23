@@ -457,8 +457,11 @@ fn print_usage() {
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
          \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
-         \x20                       chunks, copied by eDMA programs prepared at load); Qwen4 Direct\n\
-         \x20                       does not park yet (see docs/prefix-park.md)\n\
+         \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
+         \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
+         \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
+         \x20                       block verifiers, which keep their prompt positions on the card\n\
+         \x20                       only (see docs/prefix-park.md)\n\
          \x20 --prefix-park-rows <N|id=N>\n\
          \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
          \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
@@ -550,7 +553,15 @@ fn print_usage() {
          \x20                       card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
-         \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\
+         \x20                       prompt is in, 0.6 GiB, covers a long generation after it).\n\
+         \x20                       Qwen4 Direct aliases keep at most 16: 219 MiB each one row at\n\
+         \x20                       a time, 913 MiB each with DFlash2 at 4,096 positions (the\n\
+         \x20                       recurrent state with its replay copies and the drafter's\n\
+         \x20                       context; the attention rows stay in place). On Qwen4 and\n\
+         \x20                       Qwen3.8 Direct the context comes first: without this flag the\n\
+         \x20                       default count shrinks to what fits beside the context, down\n\
+         \x20                       to 0 (logged); an explicit N that does not fit is refused\n\
+         \x20                       with the numbers and the count that fits\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
@@ -1319,7 +1330,10 @@ fn print_usage() {
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
-         \x20                       supports context 4096 or 262144. Images are encoded on\n\
+         \x20                       supports any context that is a multiple of 4096 up to\n\
+         \x20                       262144; above 4096 it runs the 262144-position programs,\n\
+         \x20                       with K/V caches sized to the context in 16384-row groups.\n\
+         \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
          \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
@@ -1357,7 +1371,8 @@ fn print_usage() {
          \x20                       Standalone block verification excludes prefix caching,\n\
          \x20                       NIC taps, captures and --profile-steps.\n\
          \x20                       Plain Direct prefix reuse is off by default. With\n\
-         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot.\n\
+         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot\n\
+         \x20                       (913 MiB with a served DFlash2 alias at 4096).\n\
          \x20                       Use cache_prompt=false for a fresh prefill. Run archive\n\
          \x20                       and readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\
@@ -1443,7 +1458,20 @@ fn print_usage() {
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
-         \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
+         \x20 --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,\n\
+         \x20                       greedy, with --model <dir>, --kernels <dir>, --h6 <file> and\n\
+         \x20                       --prompts <file> (JSONL, prompt_ids or prompt). --out <file>\n\
+         \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
+         \x20                       a multiple of 4096) and --hbm-gib <n> (93: the HBM the load\n\
+         \x20                       may reserve; a context that does not fit is refused with its\n\
+         \x20                       bytes). The prompt is read in prompt tiles; --step-prompt\n\
+         \x20                       runs it through the decode step one token at a time\n\
+         \x20                       instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
+         \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
+         \x20                       --plan-only prints the memory plan and packs every weight\n\
+         \x20                       against it without opening the card.\n\
+         \x20 --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are\n\
+         \x20                       internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
@@ -4986,6 +5014,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut vdec = gaudium::media::VdecConfig::default();
     let mut loop_guard = gaudium::server::loop_guard::Config::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
+    let mut prefix_cache_asked = false;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut ple_tier = None;
     let mut cache_ram_bytes: Option<u64> = None;
@@ -5487,6 +5516,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     .ok_or_else(|| {
                         format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
                     })?;
+                prefix_cache_asked = true;
             }
             "--parallel" => {
                 let s = next_val(&mut i, "--parallel")?;
@@ -5971,6 +6001,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         vision_host_mb,
         audio_max_tokens,
         prefix_slots,
+        prefix_cache_asked,
         mcp_proxy,
         pdf,
         tls_cert,
@@ -6232,12 +6263,13 @@ fn main() {
 
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker") {
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker"|"--ik2-direct-worker") {
         gaudium::signals::install();
         let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
             else if args[1]=="--q3-direct-batch-worker"{gaudium::engine::qwen3::direct::batch_worker::serve_worker}
             else if args[1]=="--q4-direct-batch-worker"{gaudium::engine::qwen4::direct::batch_worker::serve_worker}
             else if args[1]=="--mg-direct-worker"{gaudium::engine::muse_glimmer::direct::worker::serve_worker}
+            else if args[1]=="--ik2-direct-worker"{gaudium::engine::inkling2::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
             eprintln!("Direct worker: {e}");
@@ -6307,6 +6339,17 @@ fn main() {
         if let Err(e) = result {
             eprintln!("Q4 DIRECT BATCH FAIL: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--ik2-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::inkling2::direct::cli::run_cli(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--ik2-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("IK2 DIRECT BATCH FAIL: {e}");
+            process::exit(1);
         }
         return;
     }

@@ -452,8 +452,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
                         and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
-                        chunks, copied by eDMA programs prepared at load); Qwen4 Direct
-                        does not park yet (see docs/prefix-park.md)
+                        chunks, copied by eDMA programs prepared at load), and Qwen4
+                        Direct one row at a time (4,096 positions, a whole prompt in a
+                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
+                        block verifiers, which keep their prompt positions on the card
+                        only (see docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -545,7 +548,15 @@ Serve options:
                         card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
-                        prompt is in, 0.6 GiB, covers a long generation after it)
+                        prompt is in, 0.6 GiB, covers a long generation after it).
+                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
+                        a time, 913 MiB each with DFlash2 at 4,096 positions (the
+                        recurrent state with its replay copies and the drafter's
+                        context; the attention rows stay in place). On Qwen4 and
+                        Qwen3.8 Direct the context comes first: without this flag the
+                        default count shrinks to what fits beside the context, down
+                        to 0 (logged); an explicit N that does not fit is refused
+                        with the numbers and the count that fits
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -1314,7 +1325,10 @@ Generate options:
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
                         Use BF16 or FP8 with BF16 KV and head. A single lane
-                        supports context 4096 or 262144. Images are encoded on
+                        supports any context that is a multiple of 4096 up to
+                        262144; above 4096 it runs the 262144-position programs,
+                        with K/V caches sized to the context in 16384-row groups.
+                        Images are encoded on
                         the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
                         with --dfusion-file to learn a seed (K=7 or 15).
@@ -1352,7 +1366,8 @@ Generate options:
                         Standalone block verification excludes prefix caching,
                         NIC taps, captures and --profile-steps.
                         Plain Direct prefix reuse is off by default. With
-                        --prefix-cache 1..16 a state uses about 219 MiB per slot.
+                        --prefix-cache 1..16 a state uses about 219 MiB per slot
+                        (913 MiB with a served DFlash2 alias at 4096).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
@@ -1438,7 +1453,20 @@ Generate options:
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
-  --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
+  --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
+                        greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
+                        --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
+                        saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
+                        a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
+                        may reserve; a context that does not fit is refused with its
+                        bytes). The prompt is read in prompt tiles; --step-prompt
+                        runs it through the decode step one token at a time
+                        instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
+                        tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
+                        --plan-only prints the memory plan and packs every weight
+                        against it without opening the card.
+  --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are
+                        internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture

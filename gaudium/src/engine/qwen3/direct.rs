@@ -26,22 +26,41 @@ use crate::engine::qwen3::spec::{self, dspine::DSpineCfg};
 use crate::synapse::graph::GraphBuilder;
 // The 27B checkpoint's native RoPE limit. Each attention page is four
 // 4,096-row KV heads. The draft is a sliding-window model.
-use super::{direct_context_supported as supported_context, DIRECT_LONG_CTX as LONG};
+use super::{
+    direct_context_pages as whole_pages, direct_context_supported as supported_context, DIRECT_LONG_CTX as LONG,
+    DIRECT_REACH as REACH,
+};
 const RING: u64 = 10_496;
+
+/// The positions the programs of a served context `n` are built for: one K/V page at 4,096,
+/// the long programs above it, at least the native positions and above them the context itself.
+fn program_context(n: u64) -> u64 {
+    if n <= KV_CHUNK {
+        KV_CHUNK
+    } else {
+        n.max(LONG)
+    }
+}
 
 // TODO(rusty-bends-overhaul): a ring retains the draft window, three
 // 512-row prefix marks, a pending prompt tile and the softmax guard.
+/// Plan the drafter of a served context `n` for its programs (any whole number of pages: the
+/// memory plan decides whether it fits, the load whether paged attention reaches it).
 fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
-    if !supported_context(n) {
-        return Err("unsupported Direct Qwen3.8 context".into());
+    if !whole_pages(n) {
+        return Err(format!("unsupported Direct Qwen3.8 context {n}: a multiple of {KV_CHUNK}"));
     }
-    dc.plan_context(n, if n == LONG { 3 * 512 + 512 } else { 16 }, true);
-    if (n == LONG && (dc.window != 8192 || dc.ring != RING)) || (n == KV_CHUNK && dc.ring != 0) {
+    let n = program_context(n);
+    let long = n > KV_CHUNK;
+    dc.plan_context(n, if long { 3 * 512 + 512 } else { 16 }, true);
+    if (long && (dc.window != 8192 || dc.ring != RING)) || (!long && dc.ring != 0) {
         return Err("incompatible Direct DSpine window".into());
     }
     Ok(())
 }
 
+/// The programs' context of a drafter planned for at most the native positions.
+#[cfg(test)]
 fn context(dc: &DSpineCfg) -> u64 {
     if dc.ring == RING {
         LONG
@@ -50,8 +69,14 @@ fn context(dc: &DSpineCfg) -> u64 {
     }
 }
 
+#[cfg(test)]
 fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
-    build_graphs(s, context(dc), Some(dc))
+    graphs_at(s, dc, context(dc))
+}
+
+/// The programs of a drafter planned for programs of `ctx` positions (`program_context`).
+fn graphs_at(s: &ModelSpec, dc: &DSpineCfg, ctx: u64) -> Vec<(u32, GraphBuilder)> {
+    build_graphs(s, ctx, Some(dc))
 }
 
 // TODO(rusty-bends-overhaul): a seed program set is the DSpine target with
@@ -77,7 +102,7 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, Gr
     for t in [64, 128, 256] {
         graphs.push((t, prompt_tile(s, ctx, dc, t.into())));
     }
-    if ctx == LONG && s.fp8_weights {
+    if ctx >= LONG && s.fp8_weights {
         graphs.push((512, prompt_tile(s, ctx, dc, 512)));
     }
     graphs
@@ -160,7 +185,7 @@ pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
-    descriptor, load_with_transport, park_told, request_widths, seed_descriptor,
+    descriptor, kept_config, load_with_transport, park_told, request_widths, seed_descriptor,
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;

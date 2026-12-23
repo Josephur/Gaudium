@@ -1,5 +1,6 @@
 mod confidence;
 mod image;
+mod kept;
 mod request;
 pub(super) mod reset;
 mod speculate;
@@ -291,6 +292,7 @@ struct Reply {
     /// The chosen prefix differs from the greedy tokens still on the device.
     repicked: bool,
 }
+#[derive(Clone)]
 struct Lane {
     limit: usize,
     pos: usize,
@@ -526,6 +528,8 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     scratch: u64,
     prefill_commit: bool,
     pins: std::path::PathBuf,
+    /// Kept prompt positions and their bytes each.
+    kept: [u64; 2],
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -537,6 +541,7 @@ impl Setup {
         max_ctx: u64,
         taps: Option<&DirectPlan>,
         site: Option<&Site>,
+        slots: u64,
     ) -> Result<Self> {
         // Every context reads its prompt on the single-lane prompt layout: K and V gathers in
         // the step's own workspace, the indexer striped where a product would overflow one
@@ -547,10 +552,12 @@ impl Setup {
             .map(|t| RowsPlan::build_replay_ctx(spec, t, max_ctx))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let limit = hbm_limit()?;
+        // One kept prompt position counts here: further ones never cost a prompt width, the
+        // default count shrinks to what is left (`direct_prefix::fit_kept`).
         widen(spec, max_ctx, &mut plans, &[&[32], &[64]], |plans| {
-            Ok(Memory::of(spec, pins, dir, plans, taps, site)?.planned() <= limit)
+            Ok(Memory::of(spec, pins, dir, plans, taps, site, slots.min(1))?.planned() <= limit)
         })?;
-        let Memory { draft, scratch, config, report } = Memory::of(spec, pins, dir, &plans, taps, site)?;
+        let Memory { draft, scratch, slot, config, report } = Memory::of(spec, pins, dir, &plans, taps, site, slots)?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
         let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
         let libraries = plans
@@ -566,9 +573,15 @@ impl Setup {
             scratch,
             prefill_commit,
             pins: pins.to_path_buf(),
+            kept: [slots, slot],
             config,
             report,
         })
+    }
+
+    /// Bytes of one kept prompt position (0: this load keeps none).
+    pub(in crate::engine::qwen4::direct) fn kept_bytes(&self) -> u64 {
+        self.kept[1]
     }
 
     pub(in crate::engine::qwen4::direct) fn load<'a, 'b>(
@@ -649,6 +662,20 @@ impl Setup {
                     .map_err(|e| format!("Direct target reset setup: {e}"))?,
             ),
         };
+        let kept = match self.kept {
+            [0, _] => kept::Kept::off(),
+            [slots, bytes] => {
+                let draft = match &draft {
+                    Proposer::Flash(device) => device.kept().to_vec(),
+                    Proposer::Seed(_) => Vec::new(),
+                };
+                let live = kept::live(session.buf.model.span(), session.buf.ids.span(), &self.plans[0].layout, &draft)?;
+                if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
+                    return Err("a Direct prefix slot differs from its plan".into());
+                }
+                kept::Kept::prepare(&mut session, slots, &live)?
+            }
+        };
         session.verify()?;
         packed::upload(
             &self.plans[0],
@@ -674,6 +701,7 @@ impl Setup {
             vision,
             session,
             draft,
+            kept,
             spec,
         };
         Ok(model)
@@ -683,6 +711,8 @@ impl Setup {
 struct Memory {
     draft: Option<speculate::Plans>,
     scratch: u64,
+    /// Bytes of one kept prompt position.
+    slot: u64,
     config: DagConfig,
     report: MemReport,
 }
@@ -695,6 +725,7 @@ impl Memory {
         plans: &[RowsPlan],
         taps: Option<&DirectPlan>,
         site: Option<&Site>,
+        slots: u64,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -714,6 +745,11 @@ impl Memory {
             .max()
             .ok_or("missing target widths")?;
         let ids = line_bytes(super::super::planner::RING);
+        let slot = match slots {
+            0 => 0,
+            _ => kept::slot_bytes(layout, ids, draft.as_ref().map_or(0, speculate::Plans::kept_bytes))?,
+        };
+        let prefix = slots.checked_mul(slot).ok_or("Direct prefix cache overflow")?;
         // TODO(rusty-bends-overhaul): reserved model, largest target step,
         // draft, shortlist and zero storage cover each allocation once, including page rounding.
         let nic = taps.map_or(0, DirectPlan::hbm_bytes);
@@ -736,6 +772,7 @@ impl Memory {
             state,
             temp,
             ids,
+            prefix,
             reset::BYTES,
         ]
         .into_iter()
@@ -758,6 +795,7 @@ impl Memory {
             (CatScratch, "target", "step I/O", layout.step_io),
             (CatScratch, "target", "reusable activations", scratch),
             (CatScratch, "target", "token and route staging", ids),
+            (CatCheckpoints, "prefix cache", "kept prompt positions", prefix),
             (CatScratch, "shortlist", "Direct logit shortlist", shortlist_bytes),
             (CatWeights, "DFlash2", "weights and vocabulary", weights),
             (CatCheckpoints, "DFlash2", "context and block state", state),
@@ -791,7 +829,7 @@ impl Memory {
         {
             return Err("incomplete Direct verifier memory plan".into());
         }
-        Ok(Self { draft, scratch, config, report })
+        Ok(Self { draft, scratch, slot, config, report })
     }
 
     /// Every byte the plan takes on the card, SDK reservations included.
@@ -821,6 +859,7 @@ impl Proposer {
 pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
     session: Session<'a, 'b>,
     draft: Proposer,
+    kept: kept::Kept,
     vision: Option<image::Tower>,
     spec: &'a ModelSpec,
 }
@@ -896,6 +935,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
         }
         s.prefill_commit = commit && loaded.contains(&64);
+        self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(
             "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
             s.s.free_command_pages()
@@ -916,6 +956,11 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
+    /// The prefix cache's counters (`None`: this load keeps no prompt position).
+    pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+        self.kept.stats()
+    }
+
     pub(in crate::engine::qwen4::direct) fn finish_vision(&mut self) -> Result<Option<crate::vision::VisionReport>> {
         match self.vision.as_mut() {
             Some(tower) => tower.finish(&mut self.session, self.spec),
@@ -925,6 +970,7 @@ impl Resident<'_, '_> {
 
     pub(in crate::engine::qwen4::direct) fn verify(&mut self) -> Result<()> {
         self.session.verify()?;
+        self.kept.verify(&mut self.session)?;
         match &self.draft {
             Proposer::Flash(device) => device.verify(&mut self.session),
             Proposer::Seed(reset) => reset.verify(&mut self.session),
@@ -960,11 +1006,11 @@ mod setup_tests {
         spec.moe_routed = true;
         for ctx in [4096u64, 131_072, 262_144, 524_288, 1_048_576] {
             let t = Instant::now();
-            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None) {
+            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None, 1) {
                 Ok(s) => {
                     let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
                     assert_eq!(&widths[..4], &[1, 2, 4, 8]);
-                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None).unwrap().planned() <= hbm_limit().unwrap() || widths.len() == 4);
+                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None, 1).unwrap().planned() <= hbm_limit().unwrap() || widths.len() == 4);
                     eprintln!(
                     "ctx={ctx} widths={:?} planned={:.2}GiB scratch={:.2}GiB commit={} ({:.1}s)",
                     s.plans.iter().map(|p| p.rows).collect::<Vec<_>>(),

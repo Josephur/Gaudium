@@ -69,16 +69,16 @@ impl Proposals {
     )> {
         match self {
             Self::DSpine { dc, .. } => {
-                let gs = super::graphs(model, dc);
-                let layout = super::layout::Layout::plan(&gs, cache)?;
+                let gs = super::graphs_at(model, dc, super::program_context(ctx));
+                let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx)?;
                 Ok((gs, layout))
             }
             Self::Seed { .. } => {
-                if !super::supported_context(ctx) {
+                if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
-                let gs = super::seed_graphs(model, ctx);
-                let layout = super::layout::Layout::plan_seed(&gs, cache)?;
+                let gs = super::seed_graphs(model, super::program_context(ctx));
+                let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx)?;
                 Ok((gs, layout))
             }
         }
@@ -170,8 +170,14 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
 
 // The single-owner options, common to DSpine and a DFusion seed.
 fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
-    if !super::supported_context(cfg.max_ctx)
-        || cfg.lanes != 1
+    if !super::supported_context(cfg.max_ctx) {
+        return Err(format!(
+            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
+            super::REACH,
+            cfg.max_ctx
+        ));
+    }
+    if cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
@@ -185,7 +191,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
     }
     Ok(())
 }
@@ -441,13 +447,29 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    // Reserve the largest admissible plan for queue admission. The child
-    // reports exactly the allocation actually selected under the lease.
+    largest_plan(&kept_config(cfg, nic)?, nic)
+}
+
+// Reserve the largest admissible plan for queue admission. The child
+// reports exactly the allocation actually selected under the lease.
+fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(serving_plans(cfg, nic, None)?
         .iter()
         .map(|p| p.total_bytes())
         .max()
         .ok_or("missing Direct plans")?)
+}
+
+/// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
+/// `--prefix-cache` ask, or the default one given up when it does not fit beside the context.
+/// The worker is told this and plans it as told.
+pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
+    let usable = || crate::engine::direct_hbm::limit().ok();
+    let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
+    let slots = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", cfg.prefix_slots, cfg.prefix_cache_asked, usable, |n| {
+        largest_plan(&with(n), nic)
+    })?;
+    Ok(with(slots))
 }
 
 pub(super) fn publish(report: &MemReport, live: &LiveReporter) {

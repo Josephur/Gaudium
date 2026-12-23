@@ -44,6 +44,10 @@ pub(super) struct Layout {
     pub(super) prompt_rows: u32,
     // A DFusion seed verifier: target programs only, no drafter storage.
     pub(super) seed: bool,
+    // The context served on these programs (0: all they reach), see `plan_ctx`.
+    served: u64,
+    /// The positions the programs reach (their RoPE tables): 4,096, or the long programs'.
+    program: u64,
 }
 #[derive(Default)]
 struct Declare {
@@ -372,27 +376,68 @@ impl Layout {
     pub(super) fn long(&self) -> bool {
         self.pinned_kv != 0
     }
-
-    pub(super) fn context(&self) -> u64 {
+    /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
+    pub(super) fn paged_groups(&self) -> u64 {
         if self.long() {
-            super::LONG
+            self.kv_rows() / super::step::pages::GROUP_ROWS
+        } else {
+            0
+        }
+    }
+
+    /// The positions the programs reach: their RoPE tables, the drafter they plan and the K/V
+    /// extent this layout reserves.
+    pub(super) fn program(&self) -> u64 {
+        self.program
+    }
+
+    /// The context served: no position at or past it is admitted, written or read.
+    pub(super) fn context(&self) -> u64 {
+        if self.served == 0 {
+            self.program()
+        } else {
+            self.served
+        }
+    }
+
+    /// Rows of each attention layer's K/V cache: one page at 4,096 positions, and on the long
+    /// programs the whole 16,384-row groups of paged attention that cover the served context.
+    pub(super) fn kv_rows(&self) -> u64 {
+        if self.long() {
+            self.context().next_multiple_of(super::step::pages::GROUP_ROWS)
         } else {
             super::KV_CHUNK
         }
     }
 
+    /// The layout of `graphs` at all the positions their programs reach.
+    #[cfg(test)]
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false)
+        Self::plan_for(graphs, cache, false, None)
+    }
+
+    /// The layout of `graphs` serving a context of `ctx` positions: no position at or past it is
+    /// admitted, written or read, and the K/V caches and the paged attention's workspace hold
+    /// only the groups that cover it.
+    pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64) -> Result<Self> {
+        Self::plan_for(graphs, cache, false, Some(ctx))
     }
 
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
     // cache, ring or workspace, and every other field keeps its DSpine rule.
     /// The layout of a DFusion seed verifier's target-only graphs.
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true)
+        Self::plan_for(graphs, cache, true, None)
     }
 
-    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool) -> Result<Self> {
+    /// [`Self::plan_seed`] serving a context of `ctx` positions (see [`Self::plan_ctx`]).
+    pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64) -> Result<Self> {
+        Self::plan_for(graphs, cache, true, Some(ctx))
+    }
+
+    // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
+    // reach, and the long programs serve exactly the contexts above one page.
+    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>) -> Result<Self> {
         let mut d = Declare::default();
         for (t, g) in graphs {
             d.inspect(*t, g)?;
@@ -426,7 +471,23 @@ impl Layout {
                 }
             }
         }
-        let long = d.sizes.get("rope_c") == Some(&(Life::Weight, 128 * 4 * super::LONG));
+        // the programs reach the rows of their RoPE tables: one page, or at least the native
+        // positions
+        let program = match d.sizes.get("rope_c") {
+            Some(&(Life::Weight, bytes)) if bytes.is_multiple_of(128 * 4) => bytes / (128 * 4),
+            _ => return Err("missing Direct rotary table".into()),
+        };
+        let long = program > super::KV_CHUNK;
+        let served = ctx.unwrap_or(program);
+        if (long && program < super::LONG)
+            || !super::whole_pages(program)
+            || !super::whole_pages(served)
+            || served > program
+            || (served > super::KV_CHUNK) != long
+        {
+            return Err(format!("Direct Qwen3.8 programs of {program} positions cannot serve a context of {served}").into());
+        }
+        let kv_rows = if long { served.next_multiple_of(super::step::pages::GROUP_ROWS) } else { super::KV_CHUNK };
         if seed && d.sizes.keys().any(|name| drafter_field(name)) {
             return Err("a DFusion seed layout cannot hold drafter storage".into());
         }
@@ -443,6 +504,8 @@ impl Layout {
         }
         let mut a = d.layout;
         a.seed = seed;
+        a.served = served;
+        a.program = program;
         a.prompt_rows = graphs
             .iter()
             .map(|(t, _)| *t)
@@ -459,7 +522,7 @@ impl Layout {
             // number of pages. Keep these disjoint, contiguous, after weights
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
-                let extent = super::LONG * 2048;
+                let extent = kv_rows * 2048;
                 for i in (3..LAYERS).step_by(4) {
                     for suffix in ["kcache", "vcache"] {
                         let name = format!("L{i}_{suffix}");
@@ -518,7 +581,7 @@ impl Layout {
                 &mut a.fields,
                 &mut a.bytes,
                 "#attention",
-                super::step::pages::bytes(a.prompt_rows),
+                super::step::pages::bytes(a.prompt_rows, kv_rows),
             )?;
         }
         if cache {
@@ -544,8 +607,7 @@ impl Layout {
             .bytes
             .checked_next_multiple_of(4096)
             .ok_or("layout overflow")?;
-        if a.bytes > 92 << 30
-            || a.weight_bytes == 0
+        if a.weight_bytes == 0
             || a.state_end <= a.weight_bytes
             || a.state_end >= a.bytes
         {

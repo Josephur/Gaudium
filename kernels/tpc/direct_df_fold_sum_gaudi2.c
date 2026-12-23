@@ -6,17 +6,6 @@
 // 128. One point is one block of 128 elements.
 #include "direct_df_lanes.h"
 
-// The lanes of `parted` (a) and of the same with its groups swapped (b) that
-// the conversion pairs with the even (lower = 0b01, upper = 0b10) or the odd
-// BF16 lanes: 32 lanes of the first 64 elements, then 32 of the second 64.
-#define DF_FOLD_HALF(a0, b0, a1, b1, wa, wb)                         \
-    ({                                                               \
-        int64 z_ = DF_MOVE(a0, 0, 2, 0, 0, wa, wa, 0b00, 0b00, a0);  \
-        z_ = DF_MOVE(b0, 1, 3, 0, 0, wb, wb, 0b00, 0b00, z_);        \
-        z_ = DF_MOVE(a1, 0, 0, 0, 2, 0b00, 0b00, wa, wa, z_);        \
-        DF_MOVE(b1, 0, 0, 1, 3, 0b00, 0b00, wb, wb, z_);             \
-    })
-
 void main(tensor part0, tensor part1, tensor part2, tensor part3, tensor part4, tensor sum)
 {
     const int5 off = get_index_space_offset(), size = get_index_space_size();

@@ -1,7 +1,7 @@
 //! Private, same-build Unix socket protocol. No listener or disk payloads.
 //! No native layout, addresses or handles cross the process boundary.
 use crate::engine::insight::direct::link as shared;
-use crate::engine::qwen3::prefix_cache::PrefixStats;
+use crate::engine::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use crate::nic::insight::{InsightTap, Item};
 use std::{
     ffi::OsString,
@@ -109,6 +109,21 @@ impl Link {
             *v = self.recv()?;
         }
         Ok(Some(PrefixStats::of_words(words)))
+    }
+    /// What prefix parking did for a request (`None`: the load parks nothing).
+    pub(super) fn send_park(&mut self, park: Option<ParkReport>) -> io::Result<()> {
+        self.tag(park.is_some() as u8)?;
+        park.iter().flat_map(ParkReport::words).try_for_each(|v| self.send(v))
+    }
+    pub(super) fn recv_park(&mut self) -> io::Result<Option<ParkReport>> {
+        if !self.flag()? {
+            return Ok(None);
+        }
+        let mut words = [0; 11];
+        for v in &mut words {
+            *v = self.recv()?;
+        }
+        Ok(Some(ParkReport::of_words(words)))
     }
     pub(super) fn code(&mut self) -> io::Result<u8> {
         Ok(self.word::<1>()?[0])
