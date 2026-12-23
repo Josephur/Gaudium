@@ -29,7 +29,7 @@ const METHOD: &str = "k0";
 
 /// The card-memory size of this host's card, when it reports one.
 fn card_bytes() -> Option<u64> {
-    crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0)
+    crate::engine::direct_hbm::limit().ok()
 }
 
 /// Starts a Gemma 4 Direct worker for `cfg`; `grant` is the routed server's card queue.
