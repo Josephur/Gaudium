@@ -17,7 +17,7 @@ use g2cf_exec::{
     packets::{dag::CompactTrain, PacketError},
     tpc::{IndexSpace, KernelSpec, Tensor, U32Slice},
 };
-use g2cf_mme_desc::{BLayout, Input};
+use g2cf_mme_desc::Input;
 #[cfg(test)]
 use g2cf_proto::mme_indirect::{G2cfMmeCompactRun, G2cfMmeCompactSlot};
 
@@ -579,7 +579,7 @@ pub(super) struct Layer {
     pub gu: Span,
     pub act: Span,
     pub yb: Span,
-    /// The 256-matrix banks: BF16 Kn, or FP8 Nk with [`Fp8`] scales.
+    /// The 256-matrix Kn banks: BF16, or FP8 codes with [`Fp8`] scales.
     pub w12: Span,
     pub w3: Span,
     pub fp8: Option<Fp8>,
@@ -641,42 +641,15 @@ pub(super) fn lower_with_mirror(
     validate_plan(&plan, &[offset], &experts::ONE)?;
     let train = |k: u32, n: u32, a, b, c, at| {
         let routes = routes.subspan(at, half).map_err(address)?;
-        if l.fp8.is_some() {
-            // FP8 banks hold each expert as N rows of K codes.
-            let input = Input::Fp8_143 {
-                bias_a: crate::engine::direct_fp8::FP8_BIAS,
-                bias_b: crate::engine::direct_fp8::FP8_BIAS,
-            };
-            CompactTrain::with_layout(
-                k,
-                n,
-                t,
-                slots,
-                &[(slots, input)],
-                a,
-                b,
-                BANK,
-                k * n,
-                c,
-                routes,
-                BLayout::Nk,
-                [k, k, n],
-            )
+        // Both formats keep each expert as K rows of N, the only order the
+        // base Compact firmware capabilities route.
+        let (input, code) = if l.fp8.is_some() {
+            let (bias_a, bias_b) = (crate::engine::direct_fp8::FP8_BIAS, crate::engine::direct_fp8::FP8_BIAS);
+            (Input::Fp8_143 { bias_a, bias_b }, 1)
         } else {
-            CompactTrain::new(
-                k,
-                n,
-                t,
-                slots,
-                &[(slots, Input::Bf16)],
-                a,
-                b,
-                BANK,
-                2 * k * n,
-                c,
-                routes,
-            )
-        }
+            (Input::Bf16, 2)
+        };
+        CompactTrain::new(k, n, t, slots, &[(slots, input)], a, b, BANK, code * k * n, c, routes)
     };
     let [gather, swiglu, reduce] = programs(rows).map_err(|_| PacketError::Job)?;
     let tpc = |p: Program, args: Vec<Tensor>| {

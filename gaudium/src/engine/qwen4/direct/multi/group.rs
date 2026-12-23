@@ -318,24 +318,9 @@ impl Bound<'_> {
                 let (out, off) = SLICE.descriptor(storage, at(i)?)?;
                 ops.push(Work::kernel(copy, vec![v(w, &[64])?, out], Some(off))?);
             }
-            // FP8 banks hold each expert as N rows of K codes.
             let train = |k: u32, n: u32, a, b, c, i| -> Result<Work> {
                 Ok(Work::Routed(
-                    CompactTrain::with_layout(
-                        k,
-                        n,
-                        8,
-                        64,
-                        &[(64, input)],
-                        a,
-                        b,
-                        256,
-                        k * n,
-                        c,
-                        at(i)?,
-                        g2cf_mme_desc::BLayout::Nk,
-                        [k, k, n],
-                    )?,
+                    CompactTrain::new(k, n, 8, 64, &[(64, input)], a, b, 256, k * n, c, at(i)?)?,
                     64,
                 ))
             };

@@ -1350,6 +1350,13 @@ mod tests {
                     let routed = seq.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count();
                     let batches = if t > 8 { route_batches(t) as usize } else { 1 };
                     assert_eq!(routed, 80 * batches);
+                    // The served MME images route no transposed or pitched bank.
+                    for w in &seq.ops {
+                        if let Work::Routed(train, _) = w {
+                            assert_eq!(train.b_layout(), g2cf_mme_desc::BLayout::Kn);
+                            assert_eq!(train.row_strides(), [train.k(), train.n(), train.n()]);
+                        }
+                    }
                     assert_eq!(files(group::GROUP_TRIM) + files(group::COMB_PAD), 0);
                     let shape = (seq.published.clone(), seq.stock, edges(&seq.ops));
                     assert!(last.as_ref().is_none_or(|l| *l == shape));

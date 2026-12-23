@@ -11,7 +11,8 @@ pub(in super::super) struct Matrix {
     pub k: usize,
     pub n: usize,
     pub count: usize,
-    /// Bytes per element: 2 for a BF16 Kn matrix, 1 for FP8 Nk codes.
+    /// Bytes per element: 2 for a BF16 Kn matrix, 1 for FP8 codes (Nk
+    /// for a dense product, Kn for a routed expert bank).
     pub code: usize,
 }
 impl Matrix {
@@ -212,7 +213,7 @@ pub(in super::super) fn upload_with(
             }
             Ok(())
         };
-        // FP8 codes are already in their Nk device rows.
+        // FP8 codes are already in their device rows.
         if let Some(m) = m.filter(|m| !m.fp8()) {
             let size = data.len() / m.count;
             for (i, source) in data.chunks_exact(size).enumerate() {
@@ -317,6 +318,10 @@ pub(in super::super) fn each_weight(
                 None => packer.pack_weight(name)?,
             },
         };
+        let data = match m {
+            Some(m) if m.fp8() && m.count > 1 => Cow::Owned(kn_codes(&data, m)?),
+            _ => data,
+        };
         if data.len() as u64 != sizes[name] {
             return Err(
                 format!("incorrect {name} length {} vs {}", data.len(), sizes[name]).into(),
@@ -338,8 +343,60 @@ pub(in super::super) fn each_weight(
     Ok(total)
 }
 
+/// Transpose the FP8 codes of an expert bank from the converter's N rows of
+/// K to the K rows of N the routed products read.
+// TODO(rusty-bends-overhaul): a bijection inside each expert: code (n, k) of
+// expert e moves to (k, n) of the same expert, and the extent is unchanged.
+fn kn_codes(src: &[u8], m: Matrix) -> Result<Vec<u8>> {
+    const TILE: usize = 64;
+    let size = m.k * m.n;
+    if !m.fp8() || size == 0 || Some(src.len()) != m.bytes() {
+        return Err("incorrect FP8 expert bank".into());
+    }
+    let mut out = vec![0u8; src.len()];
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let share = m.count.div_ceil(workers) * size;
+    std::thread::scope(|scope| {
+        for (src, out) in src.chunks(share).zip(out.chunks_mut(share)) {
+            scope.spawn(move || {
+                for (src, out) in src.chunks_exact(size).zip(out.chunks_exact_mut(size)) {
+                    for n0 in (0..m.n).step_by(TILE) {
+                        for k0 in (0..m.k).step_by(TILE) {
+                            for n in n0..(n0 + TILE).min(m.n) {
+                                for k in k0..(k0 + TILE).min(m.k) {
+                                    out[k * m.n + n] = src[n * m.k + k];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn expert_codes_transpose_inside_each_expert() {
+        for (k, n, count) in [(2048, 1024, 3), (512, 2048, 2), (7, 130, 40), (65, 64, 1)] {
+            let m = Matrix { k, n, count, code: 1 };
+            let src: Vec<u8> = (0..k * n * count).map(|i| ((i * 31) ^ (i / 239)) as u8).collect();
+            let out = kn_codes(&src, m).unwrap();
+            for e in 0..count {
+                for (i, j) in [(0, 0), (k - 1, 0), (0, n - 1), (k - 1, n - 1), (k / 2, n / 3)] {
+                    assert_eq!(out[e * k * n + i * n + j], src[e * k * n + j * k + i]);
+                }
+            }
+            let back = kn_codes(&out, Matrix { k: n, n: k, ..m }).unwrap();
+            assert_eq!(back, src);
+            assert!(kn_codes(&src[1..], m).is_err());
+        }
+        let bf16 = Matrix { k: 2, n: 2, count: 1, code: 2 };
+        assert!(kn_codes(&[0; 8], bf16).is_err());
+    }
+
     use super::*;
     #[test]
     fn complete_kn_across_k_stripes_and_n_edges() {
