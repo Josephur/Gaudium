@@ -38,9 +38,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-const V: u32 = 248320;
 const MAX: u32 = 4096;
 const ROWS: usize = stagger::ROWS;
+/// What only the recurrences read: the cursor of the first step they do not replay, the accepted
+/// proposals a step replays, and the valid rows of a prompt tile and of the second of a pair.
+const REPLAY: &str = "sp_rp_first";
+const REPLAYED: &str = "a_in";
+const TILE_ROWS: &str = "pf_rows";
+const LATE_ROWS: &str = "#late.pf_rows";
+
+/// How many sections at the end of a program of `w` rows are the drafter's, without the draft
+/// head: its context pass at every width but the first, and its proposal block at a verify width.
+fn draft_parts(l: &Layout, w: u32) -> Result<usize> {
+    let block = if l.long() { 6 } else { 1 };
+    Ok(match w {
+        1 => 0,
+        8 | 16 | 64 | 128 | 256 | 512 if l.seed => 0,
+        8 => block,
+        16 => block + 1,
+        64 | 128 | 256 | 512 => 1,
+        _ => return Err("unsupported program".into()),
+    })
+}
 
 /// 512-row paged prompt tiles from the first prompt row (on by default).
 /// `GAUDIUM_DIRECT_EARLY_TILES=0` keeps the 256-row pairs and the one-page
@@ -133,6 +152,21 @@ impl Pair {
             Self::Both
         }
     }
+
+    /// The kinds a load of `l` prepares. They differ in how the recurrence runs only.
+    fn kinds(l: &Layout) -> &'static [Self] {
+        match (l.geom.recurrent().next(), l.fp8) {
+            (None, _) => &[Self::Both],
+            (_, true) => &[Self::First, Self::Both],
+            (_, false) => &[Self::Serial, Self::Both],
+        }
+    }
+
+    /// The prepared kind that runs a pair of `rows` rows.
+    fn of(l: &Layout, rows: usize) -> Self {
+        let kind = Self::for_rows(rows, l.fp8);
+        if Self::kinds(l).contains(&kind) { kind } else { Self::Both }
+    }
 }
 
 /// End of the leading batched recurrence for a fresh text prompt. Each full
@@ -187,7 +221,6 @@ pub(super) struct Runner<'a> {
     pub lease: &'a Lease,
     // Only paired stages with attention need alternative views.
     paired: BTreeMap<Pair, Vec<PairStage>>,
-    fp8: bool,
     batched: BTreeMap<u32, Vec<Part>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
     pages: Option<step::pages::Bank<Compiled>>,
@@ -215,6 +248,8 @@ pub(super) struct Runner<'a> {
     // Prompt positions below this bound need no drafter context in this
     // request: later prompt rows overwrite their ring slots.
     draft_skip: usize,
+    /// The first of the tokenizer's added tokens (chat and media markers), all past its words.
+    first_special: u32,
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
@@ -250,7 +285,7 @@ fn place_images(
         .fields
         .get(field)
         .ok_or("missing embedding activation")?;
-    if dst.bytes < 10240 * u64::from(rows) || dst.offset < layout.weight_bytes {
+    if dst.bytes < layout.hidden_row() * u64::from(rows) || dst.offset < layout.weight_bytes {
         return Err("invalid embedding activation".into());
     }
     for r in images.overlap(pos, rows, layout.context())? {
@@ -363,7 +398,7 @@ impl Runner<'_> {
                     .map(|i: u32| i.wrapping_sub(1))
                     .collect::<Vec<_>>(),
             )?;
-            self.put("sp_rp_first", &[0])?;
+            self.recur(REPLAY, &[0])?;
         }
         Ok(())
     }
@@ -371,13 +406,9 @@ impl Runner<'_> {
     // row count excludes padding. Both context passes run in order or neither
     // runs at K=0, and the next tile reads the original state bank.
     fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
-        let kind = Pair::for_rows(ids.len(), self.fp8);
+        let kind = Pair::of(self.layout, ids.len());
         // A seed's tiles end at the target: there is no context stage to run.
-        let stages = if self.layout.seed {
-            stagger::TARGET
-        } else {
-            stagger::STAGES
-        };
+        let (target, stages) = (stagger::target(self.layout), stagger::stages(self.layout));
         if self.paired.get(&kind).map(Vec::len) != Some(stages)
             || (spine && self.layout.seed)
             || pair_len(
@@ -386,26 +417,22 @@ impl Runner<'_> {
                 false,
                 self.image_within(pos),
             ) != Some(ids.len())
-            || ids.iter().any(|&id| id >= V)
+            || ids.iter().any(|&id| id >= self.layout.vocab())
         {
             return Err("bad paired prompt".into());
         }
         self.lease.before_program()?;
         self.put("ids", &ids[..ROWS])?;
         self.put("cursor", &[pos as u32])?;
-        self.put("pf_rows", &[0, ROWS as u32])?;
+        self.recur(TILE_ROWS, &[0, ROWS as u32])?;
         let mut tail = [0; ROWS];
         let valid = ids.len() - ROWS;
         tail[..valid].copy_from_slice(&ids[ROWS..]);
         self.put("#late.ids", &tail)?;
         self.put("#late.cursor", &[(pos + ROWS) as u32])?;
-        self.put("#late.pf_rows", &[0, valid as u32])?;
+        self.recur(LATE_ROWS, &[0, valid as u32])?;
 
-        let count = if spine {
-            stagger::STAGES
-        } else {
-            stagger::TARGET
-        };
+        let count = if spine { stages } else { target };
         let short = short_pair(pos);
         let within_middle = pos
             .checked_add(2 * ROWS)
@@ -427,7 +454,7 @@ impl Runner<'_> {
             self.lease.before_program()?;
             let r = self.s.run(&p.program)?;
             if let Some(stats) = &mut self.reports {
-                stats[usize::from(index >= stagger::TARGET)].add(&r);
+                stats[usize::from(index >= target)].add(&r);
             }
             if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, p.physical) {
                 return Err("invalid paired prompt completions".into());
@@ -453,17 +480,17 @@ impl Runner<'_> {
         if ids.len() != 2 * T
             || !pos.is_multiple_of(T)
             || (pos + 2 * T) as u64 > self.layout.context()
-            || ids.iter().any(|&id| id >= V)
+            || ids.iter().any(|&id| id >= self.layout.vocab())
         {
             return Err("bad paired 512-row tiles".into());
         }
         self.lease.before_program()?;
         self.put("ids", &ids[..T])?;
         self.put("cursor", &[pos as u32])?;
-        self.put("pf_rows", &[0, T as u32])?;
+        self.recur(TILE_ROWS, &[0, T as u32])?;
         self.put("#late.ids", &ids[T..])?;
         self.put("#late.cursor", &[(pos + T) as u32])?;
-        self.put("#late.pf_rows", &[0, T as u32])?;
+        self.recur(LATE_ROWS, &[0, T as u32])?;
         let values8 = step::pages::values8_bytes(self.layout) > 0;
         let draft_skip = self.draft_skip;
         let Self {
@@ -579,6 +606,11 @@ impl Runner<'_> {
         let off = self.checked(name, 4 * v.len() as u64)?;
         self.s.upload_range(self.slab, off, &raw(v))
     }
+    /// Writes an input that only the recurrences read. A model without one has no such buffer.
+    // TODO(rusty-bends-overhaul): exactly the layouts with a recurrence have these inputs.
+    fn recur(&mut self, name: &str, v: &[u32]) -> Result<()> {
+        if self.layout.geom.recurrent().next().is_some() { self.put(name, v) } else { Ok(()) }
+    }
     fn read(&mut self, name: &str, bytes: u64) -> Result<Vec<u8>> {
         // Every program behind this result has had its full counter check.
         self.s.audit_sobs()?;
@@ -638,18 +670,9 @@ impl Runner<'_> {
         {
             return Err("a DFusion seed has no drafter program".into());
         }
-        let block_sections = if self.layout.long() { 6 } else { 1 };
-        let draft_parts = match w {
-            1 | 8 | 16 | 64 | 128 | 256 | 512 if seed => 0,
-            1 => 0,
-            8 => block_sections,
-            16 => block_sections + 1,
-            64 | 128 | 256 | 512 => 1,
-            _ => return Err("unsupported program".into()),
-        };
         let count = program
             .len()
-            .checked_sub(draft_parts)
+            .checked_sub(draft_parts(self.layout, w)?)
             .ok_or("missing sections")?;
         let parts = match (which, w) {
             (RunPart::Target, 1 | 8 | 16) => &program[..count],
@@ -733,14 +756,14 @@ impl Runner<'_> {
             || (!last && rows != ids.len())
             || (w == 512 && rows != 512)
             || pos > self.layout.context() as u32 - w
-            || ids.iter().any(|&id| id >= V)
+            || ids.iter().any(|&id| id >= self.layout.vocab())
         {
             return Err("prompt tile out of bounds".into());
         }
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
-        self.put("pf_rows", &[0, rows as u32])?;
-        let batched = !self.layout.kv8() && batch_prompt(pos, odd, w, rows);
+        self.recur(TILE_ROWS, &[0, rows as u32])?;
+        let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
         self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
     }
@@ -763,18 +786,19 @@ impl Runner<'_> {
             // the ordinary single-row readout, after all its consumers drain.
             let from = self.checked(
                 if late { "#late.h_final" } else { "h_final" },
-                u64::from(w) * 10240,
+                u64::from(w) * self.layout.hidden_row(),
             )?;
+            let one = self.layout.hidden_row();
             if rows > 1 || late {
                 let row =
                     self.s
-                        .download_range(self.slab, from + (rows as u64 - 1) * 10240, 10240)?;
+                        .download_range(self.slab, from + (rows as u64 - 1) * one, one)?;
                 self.s
-                    .upload_range(self.slab, self.checked("h_final", 10240)?, &row)?;
+                    .upload_range(self.slab, self.checked("h_final", one)?, &row)?;
             }
             self.part(1, odd, RunPart::Head, 0)?;
             let id = self.get("tokens", 1)?[0];
-            if id >= V {
+            if id >= self.layout.vocab() {
                 return Err("invalid prefill vote".into());
             }
             votes[rows - 1] = id;
@@ -787,7 +811,7 @@ impl Runner<'_> {
         let w = u32::try_from(ids.len())?;
         if !matches!(w, 1 | 8 | 16)
             || pos > self.layout.context() as u32 - w
-            || ids.iter().any(|&x| x >= V)
+            || ids.iter().any(|&x| x >= self.layout.vocab())
             || previous >= 16
             || previous > pos
         {
@@ -797,7 +821,7 @@ impl Runner<'_> {
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         if w > 1 {
-            self.put("a_in", &[previous])?;
+            self.recur(REPLAYED, &[previous])?;
         }
         if let (Some(start), Some(stats)) = (uploading, &mut self.reports) {
             stats[0].upload += start.elapsed();
@@ -815,7 +839,7 @@ impl Runner<'_> {
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
             stats[0].readout += start.elapsed();
         }
-        if tokens.iter().any(|&v| v >= V) {
+        if tokens.iter().any(|&v| v >= self.layout.vocab()) {
             return Err(format!("invalid token at {pos}/{w} {tokens:?}").into());
         }
         Ok(tokens)
@@ -864,7 +888,7 @@ impl Runner<'_> {
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
             stats[1].readout += start.elapsed();
         }
-        if next.len() != 16 || next[0] != anchor || next.iter().any(|&id| id >= V) {
+        if next.len() != 16 || next[0] != anchor || next.iter().any(|&id| id >= self.layout.vocab()) {
             return Err(format!("invalid drafter result: anchor {anchor}, ids {next:?}").into());
         }
         Ok(next)
@@ -915,7 +939,7 @@ impl Runner<'_> {
         if !matches!(w, 1 | 8 | 16) || index >= w as usize {
             return Err("invalid logit row".into());
         }
-        let stride = u64::from(V) * 2;
+        let stride = self.layout.geom.vocab * 2;
         let offset = self.checked("logits", stride * u64::from(w))? + index as u64 * stride;
         self.s.audit_sobs()?;
         let bytes = self.s.download_range(self.slab, offset, stride)?;
@@ -925,7 +949,7 @@ impl Runner<'_> {
             .iter()
             .map(|&x| u16::from_le_bytes(x))
             .collect();
-        if row.len() != V as usize || row.iter().any(|b| b & 0x7f80 == 0x7f80) {
+        if row.len() as u64 != self.layout.geom.vocab || row.iter().any(|b| b & 0x7f80 == 0x7f80) {
             return Err("invalid Direct logit row".into());
         }
         Ok(row)
@@ -936,9 +960,8 @@ impl Runner<'_> {
 // its contiguous prefix. Special chat and vision markers are not evidence
 // about the language being generated. An excluded token simply misses the
 // draft and is emitted by the full target.
-pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32]) -> bool {
-    const FIRST_SPECIAL: u32 = 248_044;
-    let outside = |id| (super::DRAFT_PREFIX..FIRST_SPECIAL).contains(&id);
+pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32], first_special: u32) -> bool {
+    let outside = |id| (super::DRAFT_PREFIX..first_special).contains(&id);
     !prompt.iter().rev().take(96).any(|&v| outside(v))
         && !reply.iter().rev().take(32).any(|&v| outside(v as u32))
 }
@@ -994,6 +1017,8 @@ const PARK_PART: &str = "kv-park";
 
 /// The command profile of a load (`images`: its text-and-image programs), with the pages of
 /// the parking copies of `park`.
+// TODO(rusty-bends-overhaul): the pages of prompt reuse are billed exactly when the layout keeps
+// a prompt.
 fn command_profile(
     model: &super::ModelSpec,
     l: &Layout,
@@ -1006,7 +1031,13 @@ fn command_profile(
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
         _ => 0,
     };
-    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    let counted = match l.bill {
+        Some(bill) if prefix => Some((bill, super::reuse::pages(l, None)?[0])),
+        Some(bill) => Some((bill, 0)),
+        None if commands::measured(model) => None,
+        None => return Err("the command pages of this model are not counted".into()),
+    };
+    Ok(commands::Profile { counted, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1017,7 +1048,7 @@ pub(super) fn memory(
     extra: u64,
     plan: StockCommandPlan,
 ) -> Result<(DagConfig, [u64; 5])> {
-    let native = step::chunk::storage(l.prompt_rows);
+    let native = l.recurrence_bytes();
     // Retained FP8 attention values, outside the layout's slab.
     let values8 = step::pages::values8_bytes(l);
     let room = l
@@ -1073,15 +1104,13 @@ pub(super) fn run(
         .read_to_end(&mut h)?;
     let tables = Coefficients::verify(H6_VERSION, &h)?;
     let source = load.proposals.name();
-    // A seed lowers its one loaded verify width (rows include the anchor).
-    let seed_rows = load.proposals.seed().map(|k| k as u32 + 1);
-    if seed_rows.is_some_and(|rows| !matches!(rows, 8 | 16)) {
+    if load.proposals.seed().is_some_and(|k| !matches!(k, 7 | 15)) {
         return Err("invalid Direct DFusion seed width".into());
     }
     let (gs, mut layout) =
         load.proposals
             .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
-    if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
+    if layout.seed != load.proposals.target_only() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
     if layout.context() < layout.program() {
@@ -1097,7 +1126,7 @@ pub(super) fn run(
         eprintln!("[gaudium] Direct {source}: {line}");
     }
     layout.split_k0 = crate::nic::options::get().observatory;
-    let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
+    let taps = nic::plan(&load.model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
@@ -1161,13 +1190,19 @@ pub(super) fn run(
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         crate::engine::direct_trace::configure_sob_audit(&mut s)?;
         let slab = s.alloc_hbm(layout.bytes)?;
-        let scratch = s.alloc_hbm(step::chunk::storage(layout.prompt_rows))?;
+        let scratch = match layout.recurrence_bytes() {
+            0 => None,
+            n => Some(s.alloc_hbm(n)?),
+        };
         let values8 = match step::pages::values8_bytes(&layout) {
             0 => None,
             n => Some(s.alloc_hbm(n)?.span()),
         };
-        lease.before_program()?;
-        s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
+        if let Some(scratch) = scratch {
+            lease.before_program()?;
+            s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
+        }
+        let scratch = scratch.map(|b| b.span());
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
@@ -1212,26 +1247,21 @@ pub(super) fn run(
         let mut programs = vec![];
         let mut readout_parts = vec![];
         let mut samples = vec![];
-        let prompt_stages_each = if layout.seed {
-            stagger::TARGET
-        } else {
-            stagger::STAGES
-        };
+        let prompt_stages_each = stagger::stages(&layout);
         // Over FP8 K/V every position runs the paged attention: the one-page programs of the
         // first 4,096 positions, their paired and batched prompt tiles and their short views read
         // a BF16 cache, and are not prepared.
         let kv8 = layout.kv8();
         for (w, g) in gs {
-            // The other verify width only shapes a seed's layout.
-            if matches!(w, 8 | 16) && seed_rows.is_some_and(|rows| rows != w) {
+            // A verify width the load never runs only shapes its layout.
+            if matches!(w, 8 | 16) && !load.proposals.verifies(w) {
                 continue;
             }
             if w == ROWS as u32 && !kv8 {
-                let partial = Pair::for_rows(ROWS + 1, load.model.fp8_weights);
-                for kind in [partial, Pair::Both] {
+                for &kind in Pair::kinds(&layout) {
                     let mut v = layout.bind(slab.span(), w, false)?;
-                    v.native = (kind != Pair::Serial).then_some(scratch.span());
-                    let second = (kind == Pair::Both).then_some(scratch.span());
+                    v.native = scratch.filter(|_| kind != Pair::Serial);
+                    let second = scratch.filter(|_| kind == Pair::Both);
                     let full = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
                     v.attention = Attention::Early;
                     let early = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
@@ -1265,7 +1295,7 @@ pub(super) fn run(
                 a.pair = true;
                 a.local = local.map(|l| l.rows(w)).transpose()?;
                 if batched_stream(layout.long(), w, Attention::Full) {
-                    a.native = Some(scratch.span());
+                    a.native = scratch;
                 }
                 let b = super::layout::Views {
                     odd: true,
@@ -1296,7 +1326,7 @@ pub(super) fn run(
             }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
-                    &super::sampler::graph(w),
+                    &super::sampler::graph(w, layout.geom.vocab),
                     layout.bind(slab.span(), w, false)?,
                     &mut lib,
                     &cfg.kernels_dir,
@@ -1331,7 +1361,7 @@ pub(super) fn run(
                         views.local = local.map(|l| l.rows(w)).transpose()?;
                     }
                     if batched_stream(layout.long(), w, view) {
-                        views.native = Some(scratch.span());
+                        views.native = scratch;
                     }
                     let lower = |lib: &mut step::Library| {
                         step::lower(&g, views, lib, &cfg.kernels_dir, load.vision.is_some())
@@ -1355,7 +1385,7 @@ pub(super) fn run(
                             let slim = alt.pop().ok_or("missing small projection")?;
                             if !slim.is_readout()
                                 || slim.len() != full.len()
-                                || slim.tiles() + 6 != full.tiles()
+                                || slim.tiles() >= full.tiles()
                                 || alt.len() != parts.len()
                                 || !alt
                                     .iter()
@@ -1370,8 +1400,8 @@ pub(super) fn run(
                     if keep {
                         programs.push(((w, odd, view), false, parts));
                     }
-                    if matches!(w, 128 | 256) && view == Attention::Early && !odd {
-                        views.native = Some(scratch.span());
+                    if scratch.is_some() && matches!(w, 128 | 256) && view == Attention::Early && !odd {
+                        views.native = scratch;
                         let fast =
                             step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
                         programs.push(((w, odd, view), true, fast));
@@ -1522,8 +1552,8 @@ pub(super) fn run(
             }
             paired.insert(kind, stages);
         }
-        let expected = if kv8 { 0 } else { 2 };
-        if paired.len() != expected || batched.len() != expected {
+        let [pairs, batches] = if kv8 { [0; 2] } else { [Pair::kinds(&layout).len(), if scratch.is_some() { 2 } else { 0 }] };
+        if (paired.len(), batched.len()) != (pairs, batches) {
             return Err("missing prompt program".into());
         }
         let tall = match tall_stages {
@@ -1602,7 +1632,6 @@ pub(super) fn run(
             tall,
             glue,
             code,
-            fp8: load.model.fp8_weights,
             paired,
             batched,
             cost: Default::default(),
@@ -1617,13 +1646,14 @@ pub(super) fn run(
             values8_done: step::pages::Values8::default(),
             draft_ring: match &load.proposals {
                 super::engine::Proposals::DSpine { dc, .. } => dc.ring,
-                super::engine::Proposals::Seed { .. } => 0,
+                _ => 0,
             },
             draft_window: match &load.proposals {
                 super::engine::Proposals::DSpine { dc, .. } => dc.window as usize,
-                super::engine::Proposals::Seed { .. } => 0,
+                _ => 0,
             },
             draft_skip: 0,
+            first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
@@ -1634,7 +1664,7 @@ pub(super) fn run(
             model: &cfg.model_dir,
             draft: match &load.proposals {
                 super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
-                super::engine::Proposals::Seed { .. } => None,
+                _ => None,
             },
             act: &act,
             quant: quant.as_deref(),
@@ -1656,7 +1686,7 @@ pub(super) fn run(
             let reply = request.reply.clone();
             live.begin_request(
                 request.prompt.len() as u64,
-                "Qwen3.8 Direct-SCAL",
+                super::engine::label(load.model.family),
                 if request.widths.is_empty() {
                     "K=0"
                 } else {
@@ -1726,12 +1756,12 @@ pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
 // TODO(rusty-bends-overhaul): a seed chain starts at the committed anchor,
 // fills the loaded verify rows and only indexes the vocabulary. A single
 // row is legal only before any speculative step has left state to replay.
-pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize, replay: bool) -> Result<Vec<u32>> {
+pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize, replay: bool, vocab: u32) -> Result<Vec<u32>> {
     if !matches!(rows, 8 | 16)
         || (chain.len() != rows && (replay || chain.len() != 1))
         || chain[0] != anchor as i32
-        || anchor >= V
-        || chain.iter().any(|id| !(0..V as i32).contains(id))
+        || anchor >= vocab
+        || chain.iter().any(|id| !(0..vocab as i32).contains(id))
     {
         return Err(format!("invalid DFusion seed chain of {} rows", chain.len()).into());
     }
@@ -1810,10 +1840,12 @@ impl Runner<'_> {
         let prompt = r.prompt.len();
         let plain = r.widths.is_empty();
         // TODO(rusty-bends-overhaul): a seed request is the target's K=0 or
-        // verifies exactly the loaded width, with chains only from the head.
+        // verifies exactly the loaded width, with chains only from the head, and every request
+        // to a load without a drafter is the target's K=0.
         let seed_k = load.proposals.seed();
-        if self.layout.seed != seed_k.is_some()
-            || seed_k.is_some_and(|k| !plain && r.widths != [k])
+        if self.layout.seed != load.proposals.target_only()
+            || r.widths.iter().any(|&k| !load.proposals.verifies(k as u32 + 1))
+            || (seed_k.is_some() && r.widths.len() > 1)
         {
             return Err("Direct request does not match the loaded proposal source".into());
         }
@@ -2106,7 +2138,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
                 self.part(1, odd, RunPart::Head, 0)?;
                 let vote = self.get("tokens", 1)?;
-                if vote[0] >= V {
+                if vote[0] >= self.layout.vocab() {
                     return Err("invalid cached prediction".into());
                 }
                 vote
@@ -2186,7 +2218,7 @@ impl Runner<'_> {
                         return Err("sampler counts".into());
                     }
                     let ids = self.get("tokens", width)?;
-                    if ids.iter().any(|&i| i >= V) {
+                    if ids.iter().any(|&i| i >= self.layout.vocab()) {
                         return Err("invalid sampling result".into());
                     }
                     votes[first..covered].copy_from_slice(&ids);
@@ -2234,7 +2266,7 @@ impl Runner<'_> {
                             Err(e) => return Ok(Event::Rejected(e)),
                         }
                     };
-                    if !(0..V as i32).contains(&choice.token) {
+                    if !(0..self.layout.vocab() as i32).contains(&choice.token) {
                         return Err("out of range Direct target pick".into());
                     }
                     votes[i] = choice.token as u32;
@@ -2393,7 +2425,7 @@ impl Runner<'_> {
                 continue;
             }
             let anchor = votes[committed - 1];
-            let shortlist = spine && use_shortlist(&r.prompt, &report.generated_tokens);
+            let shortlist = spine && use_shortlist(&r.prompt, &report.generated_tokens, self.first_special);
             previous = if prefill { 0 } else { (committed - 1) as u32 };
             let advance = |owner: &mut Self| -> Result<Vec<u32>> {
                 if seeded {
@@ -2403,7 +2435,7 @@ impl Runner<'_> {
                     owner.put("tokens", &[anchor])?;
                     owner.put("a_out", &[0])?;
                     owner.put("cursor_out", &[pos as u32])?;
-                    owner.put("sp_rp_first", &[pos as u32])?;
+                    owner.recur(REPLAY, &[pos as u32])?;
                     owner.next(None, odd, anchor, shortlist)
                 } else if plain {
                     Ok(vec![anchor])
@@ -2435,7 +2467,7 @@ impl Runner<'_> {
                         c.dfusion(&mut ids, &cand, &scores, &rms, began.elapsed())?;
                         tap.charge(began.elapsed());
                     } else {
-                        tap.lattice(&mut ids, &cand, &scores, &rms, V, report.launches)?;
+                        tap.lattice(&mut ids, &cand, &scores, &rms, owner.layout.vocab(), report.launches)?;
                         tap.charge(began.elapsed());
                     }
                 }
@@ -2492,7 +2524,7 @@ impl Runner<'_> {
                     (None, Some(tap)) => tap.seed_chain(&report.generated_tokens, rows),
                     (None, None) => Err("missing DFusion seed head".into()),
                 };
-                next = match chain.and_then(|c| seed_ids(&c, anchor, rows, replay).map_err(|e| e.to_string()))
+                next = match chain.and_then(|c| seed_ids(&c, anchor, rows, replay, self.layout.vocab()).map_err(|e| e.to_string()))
                 {
                     Ok(ids) => ids,
                     // Nothing is in flight: refuse the request, keep the owner.
@@ -2501,7 +2533,7 @@ impl Runner<'_> {
                 if !replay && next.len() > 1 {
                     // Skip replay exactly once at this cursor, even if the
                     // reply started with one or more target-only steps.
-                    self.put("sp_rp_first", &[pos as u32])?;
+                    self.recur(REPLAY, &[pos as u32])?;
                 }
             } else {
                 next = advance(self)?;
@@ -2546,7 +2578,7 @@ pub(super) fn plans(
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
     let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0, tall(cfg))?;
-    let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
+    let taps = nic::plan(model, cfg.max_ctx, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
@@ -2613,8 +2645,66 @@ pub(super) fn park_plan(
 
 #[cfg(test)]
 mod prompt_tests {
-    use super::super::graphs;
+    use super::super::{graphs, seed_graphs, tests};
     use super::*;
+
+    /// Every buffer the runtime names is in the layouts it runs, for a target with a recurrence
+    /// and for one without. The drafter's buffers are only in a drafter's layout.
+    #[test]
+    fn the_buffers_a_request_names_are_in_the_layout() -> Result<()> {
+        let source = include_str!("runtime.rs");
+        let source = &source[..source.find("mod prompt_tests").unwrap()];
+        let named: std::collections::BTreeSet<&str> = [".put(\"", ".get(\"", ".checked(\""]
+            .iter()
+            .flat_map(|call| source.split(call).skip(1).filter_map(|s| Some(s.split_once('"')?.0)))
+            .collect();
+        assert!(named.contains("a_out") && named.contains("next_ids") && !named.contains(REPLAY));
+        for (s, d) in [tests::model(false), tests::model(true), tests::model_8b()] {
+            let gs = graphs(&s, &d);
+            let l = Layout::plan(&gs, true)?;
+            for name in [REPLAY, REPLAYED, TILE_ROWS, LATE_ROWS] {
+                assert_eq!(l.fields.contains_key(name), l.geom.recurrent().next().is_some(), "{name}");
+            }
+            // (the sampler's inputs are its own graph's)
+            let missing: Vec<_> = named.iter().filter(|n| **n != "samp_pos0" && !l.fields.contains_key(**n)).collect();
+            assert!(missing.is_empty(), "{missing:?}");
+            let l = Layout::plan_seed(&seed_graphs(&s, u64::from(MAX)), true)?;
+            for name in ["ids", "cursor", "tokens", "h_final", "sp_depth", "sp_parent"] {
+                assert!(l.fields.contains_key(name), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The runtime finds the drafter's sections and the one-row readout by their place.
+    #[test]
+    fn a_program_ends_with_the_drafters_sections() -> Result<()> {
+        for (s, d) in [tests::model(false), tests::model_8b()] {
+            for seed in [false, true] {
+                let gs = if seed { seed_graphs(&s, u64::from(MAX)) } else { graphs(&s, &d) };
+                let l = if seed { Layout::plan_seed(&gs, true)? } else { Layout::plan(&gs, true)? };
+                let slab = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let mut lib = step::Library::unread();
+                for (t, g) in gs.iter().filter(|(t, _)| *t != 512) {
+                    let mut parts = step::lower(g, l.bind(slab, *t, false)?, &mut lib, "".as_ref(), false)?;
+                    if matches!(t, 8 | 16) && !seed {
+                        assert!(parts.pop().unwrap().is_readout());
+                    }
+                    let names: Vec<_> = parts.iter().map(|p| p.name()).collect();
+                    assert_eq!(names[0], "embed");
+                    let own = draft_parts(&l, *t)?;
+                    let expected = &["ctx_concat", "df_ids"][..own];
+                    assert_eq!(&names[names.len() - own..], expected, "{} seed={seed} {t}", s.hidden);
+                    assert!(!names[..names.len() - own].iter().any(|n| matches!(*n, "ctx_concat" | "df_ids")));
+                    if *t == 1 {
+                        assert_eq!(names[1..], ["logits_gemm"]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_programs_that_gather_embeddings_take_image_rows() {
         // A single tile and the first of two gather alone. The second

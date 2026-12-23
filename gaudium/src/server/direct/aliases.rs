@@ -338,10 +338,10 @@ pub fn run_alias_server(
 fn resolve_tower(
     own: &mut super::super::ModelRunOptions,
     images: Option<crate::verified::VisDevice>,
-    seed: bool,
+    alone: bool,
 ) -> Result<(), String> {
     use crate::verified::VisDevice::VisCard;
-    if (!seed && own.draft_model.is_none())
+    if (!alone && own.draft_model.is_none())
         || own.own_mtp
         || own.ple_tier.is_some()
         || own.pooling.is_some()
@@ -427,6 +427,12 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     })())
 }
 
+/// Whether a one-lane alias may name no drafter: with a DFusion seed, or on Direct Qwen3, which
+/// runs its target alone too (K=0).
+fn runs_alone(family: crate::model_spec::ModelFamily, seeded: bool) -> bool {
+    seeded || family == crate::model_spec::ModelFamily::Qwen35Dense
+}
+
 fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>; 4]) -> Result<(), String> {
     use crate::model_spec::ModelFamily;
     // Resolve the direct owner before reading the drafter or vision plan.
@@ -469,10 +475,11 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
                 own.vision_patches = Some(0);
             }
             if parallel == 1 {
-                if selected || own.draft_model.is_some() {
+                let alone = runs_alone(family, selected);
+                if alone || own.draft_model.is_some() {
                     use crate::verified::VisDevice::{VisCard, VisHost};
                     let images = cfg.vision.then_some(if cfg.vision_host { VisHost } else { VisCard });
-                    resolve_tower(own, images, selected)
+                    resolve_tower(own, images, alone)
                         .map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
             }
@@ -562,22 +569,14 @@ fn routes_of(
             }
             need_dspine_preflight = true;
             let profile = profile.clone();
-            let own = cfg
-                .per_model
-                .iter()
-                .find(|(k, _)| k == id)
-                .map(|(_, o)| o)
-                .ok_or_else(|| format!("Direct alias {id} needs --draft-model {id}=<path>"))?;
-            if !crate::engine::qwen3::direct_context_supported(own.max_ctx.unwrap_or(cfg.max_ctx))
-                || own.parallel.unwrap_or(cfg.parallel) != 1
+            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+            if !crate::engine::qwen3::direct_context_supported(own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx))
+                || own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
                     "Direct alias {id} requires a context that is a multiple of 4096 up to {} and one lane",
                     crate::engine::qwen3::DIRECT_REACH
                 ));
-            }
-            if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {
-                return Err(format!("Direct alias {id} needs a DSpine model or a DFusion checkpoint"));
             }
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (mut qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
@@ -1039,6 +1038,27 @@ mod tests {
         resolve_tower(&mut own, Some(VisCard), false).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
+    }
+
+    /// A Direct Qwen3 alias on one lane needs no drafter. The other families keep their rules.
+    #[test]
+    fn a_qwen3_alias_runs_without_a_drafter() {
+        use super::super::super::ModelRunOptions;
+        use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+        for (family, seeded, alone) in [
+            (Qwen35Dense, false, true),
+            (Qwen35Dense, true, true),
+            (Qwen4Moe, false, false),
+            (Qwen4Moe, true, true),
+            (MuseGlimmer, false, false),
+        ] {
+            assert_eq!(runs_alone(family, seeded), alone);
+        }
+        let mut own = ModelRunOptions::default();
+        resolve_tower(&mut own, None, true).unwrap();
+        assert!(own.draft_model.is_none() && own.vision_device.is_none());
+        own.own_mtp = true;
+        assert!(resolve_tower(&mut own, None, true).is_err());
     }
 
     #[test]

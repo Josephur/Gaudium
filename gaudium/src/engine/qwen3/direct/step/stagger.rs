@@ -8,12 +8,21 @@ use std::ops::Range;
 
 pub(in super::super) const ROWS: usize = 256;
 const GROUP_LAYERS: usize = layout::SECTION_LAYERS / 2;
-const GROUPS: usize = layout::LAYERS / GROUP_LAYERS;
 const EMBEDDINGS: usize = 2;
 const CONTEXTS: usize = 2;
-// One leading group, one trailing group, GROUPS - 1 pairs.
-pub(in super::super) const TARGET: usize = EMBEDDINGS + GROUPS + 1;
-pub(in super::super) const STAGES: usize = TARGET + CONTEXTS;
+/// The groups of layers of one tile.
+fn groups(l: &layout::Layout) -> usize {
+    l.geom.layers.div_ceil(GROUP_LAYERS)
+}
+/// The stages of two tiles that run the target: one leading group, one trailing group, and a
+/// pair of groups between each two.
+pub(in super::super) fn target(l: &layout::Layout) -> usize {
+    EMBEDDINGS + groups(l) + 1
+}
+/// All stages of two tiles: a seed's end at the target, a drafter's context follows it.
+pub(in super::super) fn stages(l: &layout::Layout) -> usize {
+    target(l) + if l.seed { 0 } else { CONTEXTS }
+}
 
 pub(super) fn group(name: &str) -> Option<usize> {
     layout::layer(name).map(|l| l / GROUP_LAYERS)
@@ -124,6 +133,7 @@ pub(in super::super) fn paired(
         return Err("bad paired prompt views".into());
     }
     v.pair = true;
+    let groups = groups(v.layout);
     // The image-capable lowering places the embedding in its own section.
     // Only text-only requests can use this interleave.
     // A seed tile has no drafter context: its last section is a layer group.
@@ -133,9 +143,9 @@ pub(in super::super) fn paired(
     v.native = right;
     let rhs = lower(g, v, lib, dir, true)?;
     for p in [&lhs, &rhs] {
-        if p.len() != GROUPS + 1 + contexts
+        if p.len() != groups + 1 + contexts
             || p[0].name != "embed"
-            || p.get(GROUPS + 1).is_some_and(|s| s.name != "ctx_concat")
+            || p.get(groups + 1).is_some_and(|s| s.name != "ctx_concat")
         {
             return Err(format!(
                 "unexpected prompt section count or boundaries ({})",
@@ -143,7 +153,7 @@ pub(in super::super) fn paired(
             )
             .into());
         }
-        for (i, s) in p[1..=GROUPS].iter().enumerate() {
+        for (i, s) in p[1..=groups].iter().enumerate() {
             if layout::layer(&s.name) != Some(GROUP_LAYERS * i) {
                 return Err(format!("wrong prompt group {i} at {}", s.name).into());
             }
@@ -152,11 +162,11 @@ pub(in super::super) fn paired(
     let mut a = lhs.into_iter();
     let mut b = rhs.into_iter();
     let pop = |it: &mut std::vec::IntoIter<Section>| it.next().ok_or("missing prompt section");
-    let mut out = Vec::with_capacity(STAGES);
+    let mut out = Vec::with_capacity(stages(v.layout));
     out.push(Stage(pop(&mut a)?, None));
     out.push(Stage(pop(&mut b)?, None));
     out.push(Stage(pop(&mut a)?, None));
-    for _ in 1..GROUPS {
+    for _ in 1..groups {
         out.push(Stage(pop(&mut a)?, Some(pop(&mut b)?)));
     }
     out.push(Stage(pop(&mut b)?, None));
@@ -164,7 +174,7 @@ pub(in super::super) fn paired(
         out.push(Stage(pop(&mut a)?, None));
         out.push(Stage(pop(&mut b)?, None));
     }
-    if a.next().is_some() || b.next().is_some() || out.len() != TARGET + CONTEXTS * contexts {
+    if a.next().is_some() || b.next().is_some() || out.len() != stages(v.layout) {
         return Err("unplaced prompt section".into());
     }
     Ok(out)
@@ -252,6 +262,11 @@ impl Stage {
                 .iter()
                 .any(|c| matches!(c, Call::Project(Operation::Fp32(_))))
         })
+    }
+
+    /// At most the command pages of the stage's program.
+    pub(super) fn pages(&self) -> usize {
+        std::iter::once(&self.0).chain(&self.1).map(Section::pages).sum()
     }
 
     pub(in super::super) fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {

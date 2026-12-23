@@ -216,6 +216,10 @@ fn run(ds: bool) -> io::Result<()> {
     cfg.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
     cfg.verbose = verbose;
     cfg.prefix_slots = 0;
+    if ds {
+        let model = crate::engine::model_spec(&cfg.model_dir).map_err(|e| bad(&e.to_string()))?;
+        remote.link()?.set_vocab(model.vocab)?;
+    }
     let loaded = if ds {
         let images = dspine::configure(&mut *remote.link()?, &mut cfg)?;
         crate::engine::qwen3::direct::load_with_transport(

@@ -364,8 +364,12 @@ fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: 
 fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
     match d {
         Ok(Some(u)) => {
-            eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
-            LOAD_NOTES.lock().unwrap().push(u);
+            // (a load may plan more than once)
+            let mut notes = LOAD_NOTES.lock().unwrap();
+            if !notes.contains(&u) {
+                eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
+                notes.push(u);
+            }
             Ok(false)
         }
         Ok(None) => Ok(true),
@@ -400,7 +404,7 @@ pub fn untapped_reason(engine: &str, why_suffix: &str) -> Result<(), String> {
     })
 }
 
-fn untapped_reason_with(
+pub(crate) fn untapped_reason_with(
     o: &Options,
     engine: &str,
     why_suffix: &str,
