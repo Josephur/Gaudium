@@ -703,20 +703,6 @@ impl Setup {
                     .map_err(|e| format!("Direct target reset setup: {e}"))?,
             ),
         };
-        let kept = match self.kept {
-            [0, _] => kept::Kept::off(),
-            [slots, bytes] => {
-                let draft = match &draft {
-                    Proposer::Flash(device) => device.kept().to_vec(),
-                    Proposer::Seed(_) => Vec::new(),
-                };
-                let live = kept::live(session.buf.model.span(), session.buf.ids.span(), &self.plans[0].layout, &draft)?;
-                if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
-                    return Err("a Direct prefix slot differs from its plan".into());
-                }
-                kept::Kept::prepare(&mut session, slots, &live)?
-            }
-        };
         session.verify()?;
         packed::upload(
             &self.plans[0],
@@ -742,7 +728,8 @@ impl Setup {
             vision,
             session,
             draft,
-            kept,
+            // (they take the command pages the prompt widths leave: `Resident::keep_positions`)
+            kept: kept::Kept::off(),
             spec,
         };
         Ok(model)
@@ -1010,7 +997,6 @@ impl<'a, 'b> Resident<'a, 'b> {
         if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
             s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
         }
-        self.kept.set_tile(loaded.iter().copied().max().unwrap_or(8));
         eprintln!(
             "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
             s.s.free_command_pages()
@@ -1028,11 +1014,70 @@ impl<'a, 'b> Resident<'a, 'b> {
                 group::COMB_PAD
             );
         }
+        self.keep_positions(setup, loaded.iter().copied().max().unwrap_or(8))?;
         Ok(loaded)
+    }
+
+    /// Prepares the kept prompt positions, on multiples of `tile` rows, the widest prompt block of
+    /// the load. Last: a prompt width speeds up every request, so where the command space is short
+    /// it is a position that is left out.
+    fn keep_positions(&mut self, setup: &Setup, tile: u64) -> Result<()> {
+        let [slots, bytes] = setup.kept;
+        if slots == 0 {
+            return Ok(());
+        }
+        let draft = match &self.draft {
+            Proposer::Flash(device) => device.kept().to_vec(),
+            Proposer::Seed(_) => Vec::new(),
+        };
+        let s = &mut self.session;
+        let live = kept::live(s.buf.model.span(), s.buf.ids.span(), &setup.plans[0].layout, &draft)?;
+        if crate::engine::direct_prefix::slot_bytes(&live) != bytes {
+            return Err("a Direct prefix slot differs from its plan".into());
+        }
+        self.kept = kept::Kept::prepare(s, slots, &live, tile)?;
+        Ok(())
     }
 }
 
 impl Resident<'_, '_> {
+    /// Keeps prompts on disk too (`--prompt-store`), keyed by all that decides the bytes behind a
+    /// prompt block but the tokens. After [`Resident::add_prompt_widths`]: the widths that found
+    /// room, and whether they commit the recurrent state, are part of the key.
+    // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for
+    // the same prompt.
+    pub(in crate::engine::qwen4::direct) fn keep_on_disk(
+        &mut self,
+        cfg: &crate::prompt_store::Config,
+        kernels: &Path,
+        target: &Path,
+        draft: Option<&Path>,
+    ) -> Result<()> {
+        use crate::{engine::direct_prefix::Disk, prompt_store::{Key, Store, FLAG_DIR}};
+        if !self.kept.enabled() {
+            eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
+            return Ok(());
+        }
+        let s = &self.session;
+        let (plan, model) = (s.pairs[0].plan, s.buf.model.span());
+        let (spans, areas) = match &self.draft {
+            Proposer::Flash(device) => (device.kept().to_vec(), device.areas().to_vec()),
+            Proposer::Seed(_) => Default::default(),
+        };
+        let live = kept::live(model, s.buf.ids.span(), &plan.layout, &spans)?;
+        let rows = kept::rows(model, &plan.layout, plan.max_ctx)?;
+        let mut key = Disk::identity("Qwen4 Direct 1", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
+        key.extend([
+            ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))),
+            // (another weight format has other bytes)
+            ("weights", format!("BF16, {} bytes", plan.layout.weights)),
+            ("layout", Disk::layout(&live, &rows)?),
+        ]);
+        let areas = [&[s.buf.model, s.buf.ids][..], &areas].concat();
+        self.kept.set_disk(Disk::new(vec![Store::new(cfg, Key(key))], areas, live, rows)?);
+        Ok(())
+    }
+
     /// The prefix cache's counters (`None`: this load keeps no prompt position).
     pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
         self.kept.stats()

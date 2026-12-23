@@ -4,7 +4,7 @@
 //! - **Rows in place.** The attention caches and the indexer's key rows and block entries are
 //!   append-only: they stay where the prompt pass wrote them, and a later request that starts
 //!   like the held prompt reads them there. A kept position is the end of a full prompt block,
-//!   a multiple of the widest prompt width the load has (64, 32 or 8 rows), so every indexer
+//!   a multiple of the widest prompt width the load has (256, 128, 64, 32 or 8 rows), so every indexer
 //!   block entry below it is complete and was written by the prompt pass. Rows past it hold
 //!   what an earlier request wrote there instead of zeros; the readers mask them as they mask
 //!   the rows a rejected draft leaves behind the cursor (causal attention, and the indexer's
@@ -20,10 +20,13 @@
 //!   the plan keeps that a block goes past (an image block, a narrower block) is dropped.
 //!
 //! Every copy is an eDMA program prepared at load; nothing is allocated per request.
+//!
+//! With `--prompt-store` a kept position also goes to a file and comes back in a later process
+//! ([`Disk`]): the state above, the row caches in whole chunks, and the lane ([`record`]).
 use super::*;
 use crate::engine::{
-    direct_prefix::{self, Linear, Snapshots},
-    qwen4::direct::planner::Layout,
+    direct_prefix::{self, Disk, Linear, Restored, Rows, Snapshots},
+    qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
     qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats},
 };
 
@@ -60,48 +63,100 @@ pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span]) -> R
     Ok(spans)
 }
 
+/// Bytes of a lane in a file.
+const RECORD: usize = CACHE_LINE as usize;
+
+/// The lane of a saved position but for what the request itself says: the prompt gives its PLE
+/// context and the load its limit.
+fn record(lane: &Lane) -> Vec<u8> {
+    let mut out: Vec<u8> = [lane.pos, usize::from(lane.odd), lane.prev, lane.slot, lane.rp_first]
+        .iter()
+        .flat_map(|&n| (n as u64).to_le_bytes())
+        .collect();
+    out.resize(RECORD, 0);
+    out
+}
+
+/// The lane that [`record`] wrote behind the tokens `read`, on from `fresh`, a lane at the start
+/// of a prompt.
+// TODO(rusty-bends-overhaul): a recorded lane comes back equal to the one that was saved, or not
+// at all; its cursor is the number of rows the file covers.
+fn recorded(record: &[u8], read: &[i32], fresh: Lane) -> Result<Lane> {
+    let n: Vec<usize> = record.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()) as usize).collect();
+    let [pos, odd, prev, slot, rp_first, ref rest @ ..] = n[..] else {
+        return Err("a saved prompt without its lane".into());
+    };
+    // (a prompt block may be wider than the ring: its lane settled at slot 0)
+    if pos != read.len() || pos > fresh.limit || odd > 1 || !(1..=pos).contains(&prev) || slot >= prev.min(RING as usize) || rp_first > pos || rest.iter().any(|&w| w != 0) {
+        return Err("the lane of a saved prompt is not one of this engine".into());
+    }
+    let mut lane = Lane { pos, odd: odd == 1, prev, slot, rp_first, device_rp_first: None, ..fresh };
+    lane.ctx.advance(read);
+    Ok(lane)
+}
+
+/// The prompt widths of a load, for the key of its saved prompts: `(rows, whether the width's
+/// tile commits the recurrent state)` of every loaded width.
+pub(super) fn tiles(widths: impl Iterator<Item = (u64, bool)>) -> String {
+    let mut wide: Vec<_> = widths.filter(|&(t, _)| t >= 8).collect();
+    wide.sort_unstable();
+    let name = |&(t, commits): &(u64, bool)| format!("{t} rows{}", if commits { " with state commit" } else { "" });
+    wide.iter().rev().map(name).collect::<Vec<_>>().join(", ")
+}
+
+/// The append-only rows of a load whose target state is laid out as `layout` at `model`.
+pub(super) fn rows(model: Span, layout: &Layout, max_ctx: u64) -> Result<Rows> {
+    let caches = layout.row_caches().into_iter().map(|(at, n)| model.subspan(at, n)).collect::<std::result::Result<_, _>>()?;
+    Ok(Rows { caches, chunks: max_ctx / KV_CHUNK, chunk_rows: KV_CHUNK, compact: None })
+}
+
 /// The kept positions of a block verifier, and the host side of each: its lane.
 pub(super) struct Kept {
     snaps: Snapshots,
     lanes: Vec<Option<Lane>>,
+    /// Prompts kept on disk (`--prompt-store`).
+    disk: Option<Disk>,
     /// A request has begun and not yet ended the table.
     open: bool,
 }
 
 impl Kept {
     pub(super) fn off() -> Self {
-        Self { snaps: Snapshots::off(), lanes: Vec::new(), open: false }
+        Self { snaps: Snapshots::off(), lanes: Vec::new(), disk: None, open: false }
     }
 
-    /// `slots` positions, each a copy of `live`, on the narrowest prompt blocks until
-    /// [`Self::set_tile`] says which prompt widths the load has.
-    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span]) -> Result<Self> {
+    /// `slots` positions, each a copy of `live`, or as many as the command space has room for.
+    /// They fall on multiples of `tile` rows, the widest prompt block the load runs.
+    // TODO(rusty-bends-overhaul): the table's tile is the widest loaded prompt block, the only
+    // block behind which a position is kept.
+    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], tile: u64) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = PrefixCache::new(8, slots, bytes, true, 0);
+        let table = PrefixCache::new(tile, slots, bytes, true, 0);
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;
         eprintln!(
-            "[gaudium] Qwen4 Direct prefix cache: {slots} kept position(s) of {:.2} GiB, {} command pages ({} free)",
+            "[gaudium] Qwen4 Direct prefix cache: {} kept position(s) of {:.2} GiB, {} command pages ({} free)",
+            snaps.stats().map_or(0, |t| t.slots),
             bytes as f64 / (1u64 << 30) as f64,
             free.saturating_sub(s.s.free_command_pages()),
             s.s.free_command_pages(),
         );
-        Ok(Self { snaps, lanes: vec![None; slots as usize], open: false })
+        Ok(Self { snaps, lanes: vec![None; slots as usize], disk: None, open: false })
     }
 
-    /// Positions fall on multiples of `tile` rows, the widest prompt block the load runs. Only
-    /// before the first request: the table starts empty.
-    // TODO(rusty-bends-overhaul): the table's tile is the widest loaded prompt block, the only
-    // block behind which a position is kept.
-    pub(super) fn set_tile(&mut self, tile: u64) {
-        let table = self.snaps.table_mut();
-        if table.enabled() {
-            *table = retiled(table, tile);
+    /// Keeps prompts on `disk` too, where the load keeps a position.
+    pub(super) fn set_disk(&mut self, disk: Disk) {
+        if self.snaps.table_mut().enabled() {
+            self.disk = Some(disk);
         }
+    }
+
+    pub(super) fn enabled(&mut self) -> bool {
+        self.snaps.table_mut().enabled()
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
@@ -113,7 +168,8 @@ impl Kept {
     }
 
     /// Plan a request and restore the state of its resume position: the lane to go on with
-    /// (`None`: a cold read, after the request reset).
+    /// (`None`: a cold read, after the request reset). `drafted`: a loaded drafter reads the prompt
+    /// too, so its positions are ones any later request can take.
     // TODO(rusty-bends-overhaul): a lane comes back only with the device state of its own slot,
     // and its replay control word is uploaded again before the next step reads it.
     pub(super) fn begin(
@@ -122,10 +178,33 @@ impl Kept {
         prompt: &[i32],
         images: &[ImageId],
         wanted: bool,
+        drafted: bool,
     ) -> Result<(Plan, Option<Lane>)> {
         let lease = s.lease;
         self.open = true;
-        let plan = self.snaps.begin(s.s, prompt, images, wanted, &|| lease.verify())?;
+        if let Some(disk) = self.disk.as_mut() {
+            disk.forget();
+        }
+        let restored = match self.disk.as_ref().filter(|_| wanted && images.is_empty()) {
+            Some(disk) => {
+                let own = self.snaps.table_mut().peek(prompt, images, true, false).resume;
+                self.snaps.restore_saved(s.s, disk, 0, prompt, images, own, RECORD, &|| lease.verify())?
+            }
+            None => None,
+        };
+        let restored = match restored {
+            Some(Restored { plan, slot, host }) => {
+                if let Some(i) = slot {
+                    self.lanes[i] = Some(recorded(&host, &prompt[..plan.0 as usize - 1], Lane::new(s))?);
+                }
+                Some(plan)
+            }
+            None => None,
+        };
+        let plan = self.snaps.begin_from(s.s, prompt, images, wanted, restored, &|| lease.verify())?;
+        if let Some(disk) = self.disk.as_mut().filter(|_| wanted && images.is_empty()) {
+            disk.plan(0, prompt, plan.resume, self.snaps.table_mut().tile(), drafted)?;
+        }
         let lane = match plan.resume_slot {
             None => None,
             Some(i) => {
@@ -134,6 +213,8 @@ impl Kept {
                     return Err("a kept lane is not at its position".into());
                 }
                 lane.device_rp_first = None;
+                // (the state it starts from may be the one to save)
+                self.save(s, &lane, true)?;
                 Some(lane)
             }
         };
@@ -147,7 +228,17 @@ impl Kept {
         if let Some(i) = self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify())? {
             self.lanes[i] = Some(lane.clone());
         }
-        Ok(())
+        self.save(s, lane, eligible)
+    }
+
+    /// The live state is the one at the lane's cursor: write it to disk when this prompt is saved
+    /// there. `eligible`: any later request can go on from it.
+    fn save(&mut self, s: &mut Session<'_, '_>, lane: &Lane, eligible: bool) -> Result<()> {
+        let lease = s.lease;
+        match self.disk.as_mut() {
+            Some(disk) => disk.save(s.s, lane.pos as u64, eligible.then(|| record(lane)), &|| lease.verify()),
+            None => Ok(()),
+        }
     }
 
     /// The prompt pass was cancelled with the rows up to the lane's cursor drained; `consistent`:
@@ -177,30 +268,84 @@ impl Kept {
     }
 }
 
-/// An empty table like `table`, with positions on multiples of `tile` rows.
-fn retiled(table: &PrefixCache, tile: u64) -> PrefixCache {
-    let s = table.stats();
-    PrefixCache::new(tile, s.slots, s.slot_bytes, true, 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::qwen4::{
-        direct::planner::{RowsPlan, RING},
+        direct::planner::RowsPlan,
         tests::spec_35b,
     };
     use g2cf_exec::arena::Arena;
 
     #[test]
-    fn the_table_keeps_its_slots_on_the_widest_loaded_block() {
+    fn positions_fall_on_multiples_of_the_widest_loaded_block() {
         for tile in [8, 32, 64] {
-            let mut t = retiled(&PrefixCache::new(8, 3, 77, true, 0), tile);
-            let s = t.stats();
-            assert_eq!((t.tile(), s.slots, s.slot_bytes, t.enabled()), (tile, 3, 77, true));
+            let mut t = PrefixCache::new(tile, 3, 77, true, 0);
             let plan = t.plan(&vec![1; 1000], &[], true, false);
             assert!(!plan.captures.is_empty() && plan.captures.iter().all(|&(k, _)| k * tile < 1000), "{tile}");
         }
+    }
+
+    #[test]
+    fn a_lane_comes_back_from_its_record_or_is_refused() {
+        let json = crate::json::parse_json(r#"{"ple_layer_ids":[1],"vocab_size":1000,"eos_token_id":7}"#).unwrap();
+        let cfg = crate::engine::qwen4_ple::PleConfig::from_text_config(&json).unwrap().unwrap();
+        let prompt: Vec<i32> = (100..900).collect();
+        let fresh = || Lane::with_limit(&cfg, 4096);
+        for (blocks, commit) in [(1, true), (3, false), (12, false)] {
+            let mut lane = fresh();
+            for b in prompt.chunks_exact(64).take(blocks) {
+                lane.advance(b, 64, commit).unwrap();
+            }
+            let back = recorded(&record(&lane), &prompt[..64 * blocks], fresh()).unwrap();
+            let state = |l: &Lane| (l.limit, l.pos, l.odd, l.prev, l.slot, l.rp_first, l.ctx.tokens().to_vec());
+            assert_eq!(state(&back), state(&lane));
+            // the control word on the card is another request's
+            assert_eq!(back.device_rp_first, None);
+            // a longer context takes it, a shorter one and another number of rows do not
+            assert!(recorded(&record(&lane), &prompt[..64 * blocks], Lane::with_limit(&cfg, 8192)).is_ok());
+            assert!(recorded(&record(&lane), &prompt[..64 * blocks], Lane::with_limit(&cfg, 32)).is_err());
+            assert!(recorded(&record(&lane), &prompt[..64 * blocks + 1], fresh()).is_err());
+        }
+        // a tile wider than the ring, settled
+        let mut lane = fresh();
+        lane.advance(&prompt[..256], 256, true).unwrap();
+        (lane.odd, lane.slot) = (false, 0);
+        let (good, read) = (record(&lane), &prompt[..256]);
+        assert_eq!(good.len(), RECORD);
+        let back = recorded(&good, read, fresh()).unwrap();
+        assert_eq!((back.pos, back.odd, back.prev, back.slot, back.rp_first), (256, false, 256, 0, 256));
+        for (word, value) in [(0, 255), (1, 2), (2, 0), (2, 257), (3, 64), (4, 257), (5, 1), (15, 1u64)] {
+            let mut bad = good.clone();
+            bad[8 * word..][..8].copy_from_slice(&value.to_le_bytes());
+            assert!(recorded(&bad, read, fresh()).is_err(), "{word} {value}");
+        }
+    }
+
+    // The rows of a file are K, V and the indexer's rows of every attention layer, and a file of
+    // one context fits a load of another.
+    #[test]
+    fn a_saved_prompt_holds_every_append_only_cache_in_whole_chunks() {
+        let spec = spec_35b();
+        let mut layouts = Vec::new();
+        for ctx in [4096, 32_768, 262_144] {
+            let l = RowsPlan::build_ctx_capped(&spec, 8, ctx, 8).unwrap().layout;
+            let model = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + (1 << 20)).unwrap().persistent(l.bytes(), CACHE_LINE).unwrap();
+            let r = rows(model, &l, ctx).unwrap();
+            assert_eq!((r.caches.len(), r.chunks), (4 * 10, ctx / KV_CHUNK));
+            // the caches fill the region between the weights and the state, but for its padding
+            assert_eq!(r.caches.iter().map(|c| c.bytes().next_multiple_of(CACHE_LINE)).sum::<u64>(), l.kv);
+            assert_eq!(r.caches[0].address(), model.address() + l.weights);
+            layouts.push(Disk::layout(&[], &r).unwrap());
+        }
+        assert!(layouts.iter().all(|l| *l == layouts[0]), "{layouts:?}");
+    }
+
+    #[test]
+    fn the_key_of_a_saved_prompt_names_each_prompt_width() {
+        assert_eq!(tiles([(1, false), (8, false), (32, true), (64, true)].into_iter()), "64 rows with state commit, 32 rows with state commit, 8 rows");
+        assert_eq!(tiles([(8, false), (64, false)].into_iter()), "64 rows, 8 rows");
+        assert_eq!(tiles([(8, false), (64, true), (256, true)].into_iter()), "256 rows with state commit, 64 rows with state commit, 8 rows");
     }
 
     // A kept position holds the target's state past its rows (both copies of the recurrent
