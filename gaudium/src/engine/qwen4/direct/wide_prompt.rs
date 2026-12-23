@@ -1,5 +1,5 @@
 //! Committed prompt-only kernel contracts for opt-in wide Direct-SCAL Qwen4
-//! prefill (`T = 128` and `T = 256`).
+//! prefill (the widths of [`WIDE_ROWS`]).
 //!
 //! The shared row contracts pin attention, point and gate programs.
 //! Only the stateful kernels require the committed-state layouts below.
@@ -28,10 +28,18 @@ use g2cf_exec::{
     },
 };
 
-/// Committed prompt-only widths supported by the opt-in wide Direct-SCAL prefill path.
-// TODO(rusty-bends-overhaul): Only audited committed prompt widths {128, 256} are admitted.
+/// Whether `rows` is a committed prompt-only width: one of [`WIDE_ROWS`].
+// TODO(rusty-bends-overhaul): every geometry of a wide tile (expert slots, lists, scratch, grids)
+// is computed from its rows, and no width outside WIDE_ROWS binds a kernel.
 pub(super) const fn is_wide_rows(rows: u64) -> bool {
-    matches!(rows, 128 | 256)
+    let mut i = 0;
+    while i < WIDE_ROWS.len() {
+        if WIDE_ROWS[i] == rows {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 macro_rules! base_contracts {
@@ -192,16 +200,31 @@ macro_rules! base_contracts {
     };
 }
 
-/// Bind only the committed wide prompt widths (`128` or `256`). Decode and replay widths stay unchanged.
-pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
-    match rows {
-        128 => super::sequence::extend::<128>(guid, lmax, base_contracts!(128)(guid)?),
-        256 => super::sequence::extend::<256>(guid, lmax, base_contracts!(256)(guid)?),
-        _ => None,
-    }
+/// Hands the committed prompt-only widths to macro `$go`. This list is the one place that names
+/// them: a new width needs its number here and a plan that asks for it.
+macro_rules! wide_widths {
+    ($go:ident) => {
+        $go!(128, 256, 512);
+    };
 }
+pub(super) use wide_widths;
 
-/// Launch the pinned one-token embedding kernel once per row across `rows` (`128` or `256`)
+macro_rules! wide_contracts {
+    ($($rows:literal),+) => {
+        /// The committed prompt-only widths.
+        pub(super) const WIDE_ROWS: &[u64] = &[$($rows),+];
+        /// Bind only the committed wide prompt widths. Decode and replay widths stay unchanged.
+        pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
+            match rows {
+                $($rows => super::sequence::extend::<$rows>(guid, lmax, base_contracts!($rows)(guid)?),)+
+                _ => None,
+            }
+        }
+    };
+}
+wide_widths!(wide_contracts);
+
+/// Launch the pinned one-token embedding kernel once per row across `rows` (a wide prompt width)
 /// pairwise disjoint cache-line ID slots and residual rows.
 // TODO(rusty-bends-overhaul): Row launches write pairwise disjoint residual rows
 // and read pairwise disjoint token lines.
@@ -227,10 +250,10 @@ mod tests {
 
     #[test]
     fn wide_prompt_contracts_reject_wrong_widths_contexts_and_views() {
-        for bad_rows in [0u64, 1, 2, 4, 8, 32, 64, 127, 129, 255, 257, 512] {
+        for bad_rows in [0u64, 1, 2, 4, 8, 32, 64, 127, 129, 255, 257, 1024] {
             assert!(contract("gaudium_gdn_f32v", bad_rows, 4096).is_none());
         }
-        for rows in [128u64, 256] {
+        for &rows in WIDE_ROWS {
             for bad_ctx in [0u64, 2048, 4097, 257 * 4096] {
                 assert!(contract("gaudium_qsa_score", rows, bad_ctx).is_none());
             }
@@ -336,7 +359,7 @@ mod tests {
     fn wide_prompt_embed_enforces_exact_disjoint_rows() {
         let arena = Arena::hbm(HBM, 2 << 30).unwrap().backing();
         let table = arena.subspan(0, 2 * 2048 * 248_320).unwrap();
-        for rows in [128u64, 256] {
+        for &rows in WIDE_ROWS {
             let ids = arena.subspan(1 << 30, rows * CACHE_LINE).unwrap();
             let residual = arena
                 .subspan((1 << 30) + (1 << 20), rows * RESIDUAL_ROW)
@@ -374,6 +397,6 @@ mod tests {
             .subspan((1 << 30) + (1 << 20), 128 * RESIDUAL_ROW)
             .unwrap();
         assert!(embed(64, table, ids128, res128).is_err());
-        assert!(embed(512, table, ids128, res128).is_err());
+        assert!(embed(1024, table, ids128, res128).is_err());
     }
 }

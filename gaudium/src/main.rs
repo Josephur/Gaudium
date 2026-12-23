@@ -479,9 +479,10 @@ fn print_usage() {
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
-         \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
-         \x20                       and a context above 4,096. A file is taken only by a load of\n\
-         \x20                       the same build of this program, checkpoint, drafter, kernels,\n\
+         \x20                       the rest, in any later process. One lane of Direct Qwen3.8\n\
+         \x20                       with a context above 4,096, or of Direct Qwen4 with a drafter\n\
+         \x20                       or DFusion. A file is taken only by a load of the same build\n\
+         \x20                       of this program, checkpoint, drafter, kernels,\n\
          \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
          \x20                       when every checksum holds; otherwise the log says why and the\n\
          \x20                       prompt is read. A restored prompt skips the code that reads\n\
@@ -490,7 +491,8 @@ fn print_usage() {
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       32 KiB a row with FP8 K/V, 64 with BF16. Without room the\n\
+         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
+         \x20                       Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
          \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
@@ -1498,8 +1500,8 @@ fn print_usage() {
          \x20                       On Qwen4 with --lanes 1, add --q4-prompt-128 to process\n\
          \x20                       128 real prompt rows at a time, or --q4-prompt-256 for\n\
          \x20                       256 real prompt rows at a time (up to 49,152 context).\n\
-         \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
-         \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
+         \x20                       Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a\n\
+         \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
@@ -3830,7 +3832,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
-    if mg_h6.is_some() || g4_h6.is_some() || direct_h6.is_some() {
+    if mg_h6.is_some() || g4_h6.is_some() {
         gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
     }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.

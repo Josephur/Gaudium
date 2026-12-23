@@ -231,8 +231,10 @@ the ones a request with `cache_prompt: false` gets.
 - **Memory:** the kept positions are part of the memory plan (`prefix cache: kept prompt
   positions`). The context comes first: the count, given with `--prefix-cache`
   or the default, shrinks to as many as fit beside the rest of the plan, down to none, and the
-  load logs how many it keeps and why. Each position adds two eDMA programs, prepared at load; the start log
-  gives their command pages and the pages still free.
+  load logs how many it keeps and why. Each position adds two eDMA programs, prepared at load
+  after every other program, the wide prompt widths included: where the command space is short, a
+  position is left out, not a width that speeds up every prompt. The start log gives their command
+  pages and the pages still free.
 
 ## Qwen3.8 Direct
 

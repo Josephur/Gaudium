@@ -474,9 +474,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
-                        the rest, in any later process. Direct Qwen3.8 with one lane
-                        and a context above 4,096. A file is taken only by a load of
-                        the same build of this program, checkpoint, drafter, kernels,
+                        the rest, in any later process. One lane of Direct Qwen3.8
+                        with a context above 4,096, or of Direct Qwen4 with a drafter
+                        or DFusion. A file is taken only by a load of the same build
+                        of this program, checkpoint, drafter, kernels,
                         weight and K/V formats, positions and prompt tiles, and only
                         when every checksum holds; otherwise the log says why and the
                         prompt is read. A restored prompt skips the code that reads
@@ -485,7 +486,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-save <last|N>
                         Also save prompts there: at the last position before the end
                         the engine can resume from, or at the last one up to row N.
-                        32 KiB a row with FP8 K/V, 64 with BF16. Without room the
+                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.
+                        Direct Qwen4: 23 KiB. Without room the
                         prompt is read and not saved. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
   --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
@@ -1493,8 +1495,8 @@ Generate options:
                         On Qwen4 with --lanes 1, add --q4-prompt-128 to process
                         128 real prompt rows at a time, or --q4-prompt-256 for
                         256 real prompt rows at a time (up to 49,152 context).
-                        Requires the matching pinned direct_rows_group128_gaudi2.o or
-                        direct_rows_group256_gaudi2.o kernel and a larger workspace.
+                        Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a
+                        larger workspace.
                         Short tails use the regular panels. Off by default.
                         For paired Qwen4 greedy DFlash2, add --draft-model <dir>
                         --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.

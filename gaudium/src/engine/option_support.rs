@@ -100,7 +100,7 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::MuseGlimmer,
 ];
 
-const NO_STORE: &str = "only one-lane Direct Qwen3.8 keeps prompts on disk";
+const NO_STORE: &str = "only Direct Qwen3.8 and Direct Qwen4 with a drafter or DFusion, on one lane, keep prompts on disk";
 
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
 /// what is missing. Exhaustive over families and options: a new family or option must answer.
@@ -249,8 +249,8 @@ pub fn check_load(cfg: &EngineConfig, family: ModelFamily) -> Result<(), String>
     Ok(())
 }
 
-/// The same for a load of the Direct engines that keep no prompt on disk yet: `check_load`
-/// never sees those.
+/// The same for a load of a Direct engine that keeps no prompt on disk yet: `check_load` never
+/// sees those.
 pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
     if cfg.prompt_store.is_none() {
         return Ok(());

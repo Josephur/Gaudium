@@ -3,6 +3,7 @@
 use super::super::super::{
     decode::PickRejected,
     shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
+    wide_prompt,
     worker::{PickReply, Remote},
 };
 use super::*;
@@ -95,15 +96,19 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
-/// The next prompt tile from `pos`: the width the remaining length asks for, or the widest
-/// loaded prompt width (`wide`, a subset of 32 and 64) below it, or 8 rows.
+/// The next prompt tile from `pos`: a full tile of a committed wide width while more
+/// than that is left and the lane is `settled`, else the width the remaining length asks for, or
+/// the widest loaded prompt width (`wide`) below it, or 8 rows.
 // TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
-// runs past `limit`.
-fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize]) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|w| matches!(w, 32 | 64)) {
+// runs past `limit`. A tile above 64 rows holds prompt rows only and never the prompt's last.
+fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool) -> Result<(Vec<i32>, usize)> {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
+    if let Some(&t) = wide.iter().filter(|&&t| t > 64 && t < left && settled).max() {
+        return Ok((prompt[pos..pos + t].to_vec(), t));
+    }
     let want = replay::prompt_width(left);
     let rows = if want <= 8 { want } else { wide.iter().copied().filter(|&w| w <= want).max().unwrap_or(8) };
     // After an image tile the cursor can be only 8-aligned, even on
@@ -380,7 +385,7 @@ impl Resident<'_, '_> {
         };
         // From here on the request ends the kept positions' table: finished, stopped or failed.
         let kept = &mut self.kept;
-        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
+        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt, flash.is_none() || k > 0)?;
         let mut lane = match restored {
             Some(lane) => lane,
             None => self.draft.fresh(s)?,
@@ -470,7 +475,10 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let from = lane.pos;
-            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, &wide)?;
+            // A tile above 64 rows that would reach an image gives way to the narrower text tiles.
+            let clear = |t: usize| self.vision.as_ref().is_none_or(|v| !v.overlaps(from, t));
+            let fits: Vec<usize> = wide.iter().copied().filter(|&t| t <= 64 || clear(t)).collect();
+            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, &fits, lane.settled())?;
             let mut residual = None;
             let mut image = false;
             if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
@@ -841,21 +849,22 @@ mod tests {
             let prompt = vec![1; len];
             let (mut out, mut pos) = (Vec::new(), 0);
             while pos < len {
-                let (tile, n) = prompt_block(&prompt, pos, limit, wide).unwrap();
+                let (tile, n) = prompt_block(&prompt, pos, limit, wide, true).unwrap();
                 out.push((pos, tile.len(), n));
                 pos += n;
             }
             out
         };
-        for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[])] {
+        for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[]),
+            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128])] {
             let largest = wide.iter().copied().max().unwrap_or(8);
             let near_end = (limit - 300..limit).step_by(7);
-            for short in (1..400).chain(near_end) {
+            for short in (1..700).chain(near_end) {
                 let a = blocks(short, limit, wide);
                 let kept: Vec<usize> = (0..a.len())
                     .filter(|&i| a[i].2 == largest && a[i].0 + largest < short)
                     .collect();
-                for long in [short + 1, short + 9, short + 64, limit].into_iter().filter(|&l| l <= limit) {
+                for long in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().filter(|&l| l <= limit) {
                     let b = blocks(long, limit, wide);
                     for &i in kept.iter().rev().take(3) {
                         assert_eq!(&b[..=i], &a[..=i], "{short} and {long} rows differ before row {}", a[i].0 + largest);
@@ -872,7 +881,7 @@ mod tests {
             for end in pos+1..=4096 {
                 let mut cursor = pos;
                 while cursor < end {
-                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64]).unwrap();
+                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, &[32, 64], true).unwrap();
                     assert!(cursor + tile.len() <= 4096 && valid > 0);
                     cursor += valid;
                 }
@@ -965,7 +974,7 @@ mod tests {
             let ids: Vec<_> = (0..limit as i32).collect();
             for count in 1..=16 {
                 let end = limit - 16 + count;
-                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[]).unwrap();
+                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, &[], true).unwrap();
                 assert_eq!(n, count.min(8));
                 assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
                 assert!(tile.len() <= 8);
@@ -974,7 +983,7 @@ mod tests {
                     assert_eq!(t, if count > k { k + 1 } else { 1 });
                 }
             }
-            assert!(prompt_block(&ids, 0, limit-1, &[]).is_err());
+            assert!(prompt_block(&ids, 0, limit-1, &[], true).is_err());
         }
         assert_eq!(width_for_ctx(usize::MAX, 1, 4096), 1);
     }
@@ -986,7 +995,7 @@ mod tests {
                 let prompt: Vec<_> = (0..len as i32).collect();
                 let mut cursor = 0;
                 while cursor < len {
-                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide).unwrap();
+                    let (b, n) = prompt_block(&prompt, cursor, 4096, wide, true).unwrap();
                     assert!(b.len() <= 8 || wide.contains(&b.len()), "wide={wide:?} len={len}");
                     assert!(n > 0 && n <= b.len());
                     cursor += n;
@@ -994,7 +1003,29 @@ mod tests {
                 assert_eq!(cursor, len);
             }
         }
-        assert!(prompt_block(&[0; 8], 0, 4096, &[16]).is_err());
+        assert!(prompt_block(&[0; 8], 0, 4096, &[16], true).is_err());
+    }
+
+    /// A committed 256-row tile runs only from a settled lane and only while more than its rows
+    /// are left, so the prompt's last row is always read by a width that can pick from it.
+    #[test]
+    fn a_wide_tile_takes_full_prompt_rows_from_a_settled_lane_only() {
+        let wide = [32, 64, 256];
+        for len in (1..=1100).chain([4095, 4096]) {
+            let prompt: Vec<_> = (0..len as i32).collect();
+            for settled in [true, false] {
+                let (mut cursor, mut widths) = (0, Vec::new());
+                while cursor < len {
+                    let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0).unwrap();
+                    assert!(b.len() < 256 || (b.len() == n && cursor + n < len), "len={len}");
+                    assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
+                    widths.push(b.len());
+                    cursor += n;
+                }
+                assert_eq!(widths.contains(&256), len > if settled { 256 } else { 320 }, "len={len}");
+                assert!(*widths.last().unwrap() <= 64);
+            }
+        }
     }
 
     #[test]
@@ -1003,7 +1034,7 @@ mod tests {
             let prompt: Vec<_> = (0..len as i32).collect();
             let mut cursor = 0;
             while cursor < len {
-                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64]).unwrap();
+                let (b, n) = prompt_block(&prompt, cursor, 4096, &[32, 64], true).unwrap();
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
@@ -1023,9 +1054,9 @@ mod tests {
             }
             assert_eq!(cursor, len);
         }
-        assert!(prompt_block(&[], 0, 4096, &[32, 64]).is_err());
-        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64]).is_err());
-        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64]).is_err());
+        assert!(prompt_block(&[], 0, 4096, &[32, 64], true).is_err());
+        assert!(prompt_block(&[0; 9], 1, 4096, &[32, 64], true).is_err());
+        assert!(prompt_block(&[0; 4097], 0, 4096, &[32, 64], true).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
                 let w = width_for_ctx(k, p, 4096);
