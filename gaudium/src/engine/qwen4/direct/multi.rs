@@ -48,10 +48,8 @@ pub(super) const fn route_bytes(t: u64) -> u64 {
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
 pub(super) const fn route_batches(t: u64) -> u64 {
     // TODO(rusty-bends-overhaul): 8*T assignments across D <= 256 experts
-    // need at most D + floor((8*T - D) / C) slots:
-    //   T = 64,  C = 8  -> peak 288 slots -> 5 lists of 64 (S = 320);
-    //   T = 128, C = 32 -> peak 280 slots -> 5 lists of 64 (S = 320);
-    //   T = 256, C = 32 -> peak 312 slots -> 5 lists of 64 (S = 320).
+    // need at most D + floor((8*T - D) / C) slots, C = 8 up to 64 rows and 32 above:
+    // 288 slots at T = 64, 280 at 128 and 312 at 256 (5 lists of 64), 376 at 512 (6 lists).
     crate::engine::mme_moe::grouped_lists(t)
 }
 
@@ -601,6 +599,16 @@ impl Bound<'_> {
                             || n.guid != "gaudium_moe_wave_plan"
                         {
                             return Err("bad layer order".into());
+                        }
+                        // TODO(rusty-bends-overhaul): every descriptor of a step has its own route
+                        // entry, all inside the panel's table.
+                        let end = u64::from(cursor) + u64::from(batches * width.words());
+                        if 4 * end > storage.bytes() {
+                            return Err(format!(
+                                "a {t}-row step at this context needs more than the {} MME route entries of a step",
+                                storage.bytes() / 4
+                            )
+                            .into());
                         }
                         let set = self.experts(l, storage, 4 * u64::from(cursor))?;
                         if set.iter().map(Work::wds).sum::<u32>() != batches * width.words() {
@@ -1598,6 +1606,39 @@ mod tests {
         assert!(results.is_empty(), "{results:?}");
     }
 
+    /// The geometry of a wide tile follows from its rows: every listed width plans on the layout
+    /// of the one-row step and lowers completely, with the lists its own rows need.
+    #[test]
+    fn every_wide_width_lowers_from_its_rows_alone() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        for &t in super::super::wide_prompt::WIDE_ROWS {
+            // 512 rows run out of route entries between 98,304 and 262,144 positions.
+            let contexts: &[u64] = if t > 256 { &[4096, 98_304] } else { &[4096, 262_144, 1_048_576] };
+            for &ctx in contexts {
+                let one = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
+                let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
+                assert_eq!(p.layout, one.layout, "T{t} at {ctx}");
+                let [model, scratch, id_lines, storage] = storage(&p).unwrap();
+                let lower = |odd| {
+                    Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false }
+                        .lower(storage)
+                        .unwrap_or_else(|e| panic!("T{t} at {ctx}: {e}"))
+                };
+                let (even, odd) = (lower(false), lower(true));
+                assert_eq!(even.published, odd.published);
+                assert_eq!(edges(&even.ops), edges(&odd.ops));
+                let trains = even.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count() as u64;
+                assert_eq!(trains, 2 * LAYERS as u64 * route_batches(t), "T{t}");
+                assert_eq!(even.sections(&p).unwrap().len(), p.drained_sections().unwrap());
+            }
+        }
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, 512, 262_144).unwrap();
+        let [model, scratch, id_lines, storage] = storage(&p).unwrap();
+        let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
+        let e = bound.lower(storage).err().unwrap().to_string();
+        assert!(e.contains("route entries"), "{e}");
+    }
+
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn authenticate_wide_t128_with_dynamic_qsa() -> Result<()> {
@@ -1682,7 +1723,7 @@ mod tests {
         assert!(RowsPlan::build_replay_ctx(&spec, 128, 4096).is_err());
         assert!(RowsPlan::build_batched_ctx(&spec, 128, 4096).is_err());
         assert!(RowsPlan::build_wide_prompt_ctx(&spec, 64, 4096).is_err());
-        assert!(RowsPlan::build_wide_prompt_ctx(&spec, 512, 4096).is_err());
+        assert!(RowsPlan::build_wide_prompt_ctx(&spec, 1024, 4096).is_err());
         assert!(super::replay::contract("gaudium_gdn_f32r", 128).is_none());
         assert!(super::point::rows::Rows::new(128).is_err());
 
@@ -1776,7 +1817,7 @@ mod tests {
             // Check kernel inventory and every MME tile eligibility for SDK prepare_tiled_mixed_pipeline.
             let mut gdn_f32v = 0usize;
             let mut gdn_postdp = 0usize;
-            let mut group128 = 0usize;
+            let mut groups = 0usize;
             let mut qsa_scores = 0usize;
             let mut hc_comb = 0usize;
             for work in &first.ops {
@@ -1819,7 +1860,7 @@ mod tests {
                                 k.file,
                                 "gdn_f32v_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
-                                    | "direct_rows_group128_gaudi2.o"
+                                    | "direct_rows_group_wide_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
@@ -1844,7 +1885,7 @@ mod tests {
                                 assert_eq!(scalars.as_slice(), &[128, 1 << 10]);
                                 gdn_postdp += 1;
                             }
-                            "direct_rows_group128_gaudi2.o" => group128 += 1,
+                            "direct_rows_group_wide_gaudi2.o" => groups += 1,
                             "qsa_score_gaudi2.o" => qsa_scores += 1,
                             "hc_comb_norm_gaudi2.o" => hc_comb += 1,
                             _ => {}
@@ -1853,7 +1894,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!((gdn_f32v, gdn_postdp, group128, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
+            assert_eq!((gdn_f32v, gdn_postdp, groups, qsa_scores, hc_comb), (30, 30, 40, 10, 80));
 
             // Check 4 sections against every SDK DAG / Compact limit.
             let sections = first.sections(&p).unwrap();
@@ -1927,11 +1968,11 @@ mod tests {
 
             // Corrupt program text must fail authentication before SCAL.
             let group_prog = first.ops.iter().find_map(|w| match w {
-                Work::Kernel(prog, _, _) if prog.file == group::GROUP128 => Some(*prog),
+                Work::Kernel(prog, _, _) if prog.file == group::GROUP_WIDE => Some(*prog),
                 _ => None,
             }).unwrap();
             let fake = Library(BTreeMap::from([(
-                group::GROUP128,
+                group::GROUP_WIDE,
                 Image(group_prog, vec![0u8; 64]),
             )]));
             assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
@@ -2033,7 +2074,7 @@ mod tests {
 
             let mut gdn_f32v = 0usize;
             let mut gdn_postdp = 0usize;
-            let mut group256 = 0usize;
+            let mut groups = 0usize;
             let mut qsa_scores = 0usize;
             let mut hc_comb = 0usize;
             let mut embeds = 0usize;
@@ -2073,7 +2114,7 @@ mod tests {
                                 k.file,
                                 "gdn_f32v_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
-                                    | "direct_rows_group256_gaudi2.o"
+                                    | "direct_rows_group_wide_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
@@ -2099,7 +2140,7 @@ mod tests {
                                 assert_eq!(scalars.as_slice(), &[256, 1 << 10]);
                                 gdn_postdp += 1;
                             }
-                            "direct_rows_group256_gaudi2.o" => group256 += 1,
+                            "direct_rows_group_wide_gaudi2.o" => groups += 1,
                             "qsa_score_gaudi2.o" => qsa_scores += 1,
                             "hc_comb_norm_gaudi2.o" => hc_comb += 1,
                             _ => {}
@@ -2109,7 +2150,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                (embeds, gdn_f32v, gdn_postdp, group256, qsa_scores, hc_comb, lm_heads),
+                (embeds, gdn_f32v, gdn_postdp, groups, qsa_scores, hc_comb, lm_heads),
                 (256, 30, 30, 40, 10, 80, 8)
             );
 
@@ -2190,41 +2231,21 @@ mod tests {
                 total_table_pages,
             );
 
-            // Corrupt GROUP256 bytes must fail authentication before SCAL.
+            // Corrupt GROUP_WIDE bytes must fail authentication before SCAL.
             let group_prog = first
                 .ops
                 .iter()
                 .find_map(|w| match w {
-                    Work::Kernel(prog, _, _) if prog.file == group::GROUP256 => Some(*prog),
+                    Work::Kernel(prog, _, _) if prog.file == group::GROUP_WIDE => Some(*prog),
                     _ => None,
                 })
                 .unwrap();
             let fake = Library(BTreeMap::from([(
-                group::GROUP256,
+                group::GROUP_WIDE,
                 Image(group_prog, vec![0u8; 64]),
             )]));
             assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
         }
-
-        // Quantified native 1M ceiling: T=256 requires 67,340 WDs > G2CF_MME_ROUTER_MAX_ENTRIES (65,536),
-        // so Bound::lower fails closed against the 256 KiB router bound even before HBM or command pages.
-        let p_1m = RowsPlan::build_wide_prompt_ctx(&spec, 256, 1_048_576).unwrap();
-        let arena_1m = Arena::hbm(0x1001_6000_0000_0000, 112 << 30)
-            .unwrap()
-            .backing();
-        let model_1m = arena_1m.subspan(0, p_1m.layout.bytes()).unwrap();
-        let scratch_1m = arena_1m.subspan(96 << 30, p_1m.scratch_bytes).unwrap();
-        let lines_1m = arena_1m.subspan(110 << 30, line_bytes(256)).unwrap();
-        let storage_1m = arena_1m.subspan(111 << 30, route_bytes(256)).unwrap();
-        assert!(Bound {
-            p: &p_1m,
-            b: p_1m.bind(model_1m, scratch_1m).unwrap(),
-            odd: false,
-            prefill_commit: false,
-            id_lines: lines_1m,
-        }
-        .lower(storage_1m)
-        .is_err());
     }
 
     #[test]
@@ -2239,7 +2260,7 @@ mod tests {
             let p = RowsPlan::build_wide_prompt_ctx(&spec, 256, ctx)?;
             let lib = proof(&p, Path::new(&path), false)?;
             let auth = lib.authenticate(rows::Rows::new(8)?)?;
-            assert!(auth.contains_key(group::GROUP256));
+            assert!(auth.contains_key(group::GROUP_WIDE));
             let model = arena.subspan(0, p.layout.bytes())?;
             let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
             let id_lines = arena.subspan(98 << 30, line_bytes(256))?;
@@ -2441,7 +2462,7 @@ mod tests {
             assert_eq!(ready[18].after, vec![17]); // qsa_gather depends on qsa_select
         }
 
-        // 4. Real authenticated L0 grouped MoE (`direct_rows_group256` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
+        // 4. Real authenticated L0 grouped MoE (`direct_rows_group_wide` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
         {
             let mut nodes = Vec::new();
             for (work, label) in section.ops.iter().zip(section.labels) {
@@ -2459,11 +2480,11 @@ mod tests {
                 };
                 nodes.push(Node { op, after: vec![] });
             }
-            // group256(1) + gather(1) + 5 * (pa + pb + W12 + W3) + combine(1) = 23 ops.
+            // groups(1) + gather(1) + 5 * (pa + pb + W12 + W3) + combine(1) = 23 ops.
             assert_eq!(nodes.len(), 23);
             let ready = Dag::with_tiled_dependencies(nodes, &buffers)
                 .map_err(|e| format!("moe dag: {e}"))?;
-            // combine waits on all 5 W3 trains (group256 -> pb -> W3 transitively covers pos).
+            // combine waits on all 5 W3 trains (groups -> pb -> W3 transitively covers pos).
             assert_eq!(ready.last().unwrap().after.len(), 5);
         }
 
@@ -2806,7 +2827,7 @@ mod tests {
         .unwrap();
         assert_eq!(count_file(&w_seq, group::GROUP_TRIM), 0);
         assert_eq!(count_file(&w_seq, group::COMB_PAD), 0);
-        assert_eq!(count_file(&w_seq, group::GROUP128), LAYERS);
+        assert_eq!(count_file(&w_seq, group::GROUP_WIDE), LAYERS);
 
         // Batched T=64 plan stays on stock GROUP and combine even with prefill_commit=true.
         let mut batched_t64 = RowsPlan::build(&spec, 64).unwrap();

@@ -1492,8 +1492,8 @@ Generate options:
                         On Qwen4 with --lanes 1, add --q4-prompt-128 to process
                         128 real prompt rows at a time, or --q4-prompt-256 for
                         256 real prompt rows at a time (up to 49,152 context).
-                        Requires the matching pinned direct_rows_group128_gaudi2.o or
-                        direct_rows_group256_gaudi2.o kernel and a larger workspace.
+                        Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a
+                        larger workspace.
                         Short tails use the regular panels. Off by default.
                         For paired Qwen4 greedy DFlash2, add --draft-model <dir>
                         --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.

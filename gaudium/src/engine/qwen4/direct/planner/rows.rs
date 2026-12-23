@@ -491,7 +491,7 @@ impl RowsPlan {
     ) -> Result<Self> {
         if !super::super::wide_prompt::is_wide_rows(rows) {
             return Err(format!(
-                "unsupported wide prompt width {rows} (only 128 and 256 are supported)"
+                "unsupported wide prompt width {rows} (supported: {:?})", super::super::wide_prompt::WIDE_ROWS
             ));
         }
         if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
@@ -515,7 +515,7 @@ impl RowsPlan {
             }
         }
         let order = schedule(&g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): each T=128/256 gathered plane and indexer score
+        // TODO(rusty-bends-overhaul): each wide tile's gathered plane and indexer score
         // fits the checked HBM scratch bound throughout its live sections.
         let mut blocks = lifetimes(
             &nodes,

@@ -1,15 +1,19 @@
-// One point groups 16, 32, 64, 128 or 256 query rows by expert, keeping up to SLOT_ROWS rows
-// per output slot: 32 for the two prompt widths, eight for the others. A second program publishes one 64-word projection at
-// a time so the two projections can use the same grouping and counts.
+// One point groups the query rows of a step by expert, keeping up to SLOT_ROWS rows per output
+// slot. A second program publishes one 64-word projection at a time so the two projections can
+// use the same grouping and counts. The base object takes 16, 32 or 64 rows, eight to a slot.
+// -DDIRECT_GROUP_WIDE takes any prompt tile, 32 rows to a slot: its width and its number of
+// slots are the sizes of its tensors, up to MAX_SLOTS.
 // -DDIRECT_GROUP_TRIM builds a T=64-only variant that reads packed `sp_rp_first`
 // (`cur0`) to skip routing padded tail rows [active_T..64) (writing pos = -1).
-#if defined(DIRECT_GROUP256) || defined(DIRECT_GROUP128)
+#if defined(DIRECT_GROUP_WIDE)
 #define SLOT_ROWS 32
+#define MAX_SLOTS 1024
 #else
 #define SLOT_ROWS 8
+#define MAX_SLOTS 320
 #endif
 __local__ int OPEN[256];
-__local__ int WORD[320];
+__local__ int WORD[MAX_SLOTS];
 
 #if defined(DIRECT_GROUP_TRIM)
 void main(tensor rid, tensor cur0, tensor pos, tensor compact_words, tensor scnt)
@@ -18,16 +22,12 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #endif
 {
     const int T = get_dim_size(rid, 1);
-#if defined(DIRECT_GROUP256)
-    if (T != 256) return;
-    // TODO(rusty-bends-overhaul): D + floor((2048-D)/32) <= 312 slots
-    // for D <= 256. Round up to five complete 64-slot lists.
-    const int S = 320;
-#elif defined(DIRECT_GROUP128)
-    if (T != 128) return;
-    // TODO(rusty-bends-overhaul): with D <= 256 experts, D + floor((1024-D)/32)
-    // <= 280 slots. Round up to five complete 64-slot lists.
-    const int S = 320;
+#if defined(DIRECT_GROUP_WIDE)
+    // TODO(rusty-bends-overhaul): the first slot for each of D <= 256 experts costs one
+    // assignment, each further slot SLOT_ROWS more: 256 + floor((8T - 256) / SLOT_ROWS) slots
+    // for T >= 32. A slot list that does not hold them all groups nothing.
+    const int S = get_dim_size(compact_words, 0);
+    if (T < 64 || (S & 63) != 0 || S > MAX_SLOTS || S < 256 + (8 * T - 256) / SLOT_ROWS) return;
 #elif defined(DIRECT_GROUP_TRIM)
     if (T != 64) return;
     // TODO(rusty-bends-overhaul): fail-safe decode of packed sp_rp_first (`cur0`),

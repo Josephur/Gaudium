@@ -13,13 +13,12 @@ use g2cf_exec::{
 };
 
 pub(super) const GROUP: &str = "direct_rows_group_gaudi2.o";
-pub(super) const GROUP128: &str = "direct_rows_group128_gaudi2.o";
-pub(super) const GROUP256: &str = "direct_rows_group256_gaudi2.o";
+/// The grouping program of every wide prompt tile: it reads the width from its tensors.
+pub(super) const GROUP_WIDE: &str = "direct_rows_group_wide_gaudi2.o";
 pub(super) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
 pub(super) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
 pub(super) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP128_TEXT_SHA384: [u8; 48] = abi::pin("e4ca67907e8335c56b2aed83fbee9c95557283c8736761892e7514397c3cab18e2e845bb13f663094bb0033e136d5e31");
-const GROUP256_TEXT_SHA384: [u8; 48] = abi::pin("f6abf1e824d780c7942e91f4b0774135ebdb8b1cf3e66989fd6f164b4b612fa05f04a4042d87296429b8eef9f8d7ebe6");
+const GROUP_WIDE_TEXT_SHA384: [u8; 48] = abi::pin("aa77db6a9b63a01cba62e56fcdbfdf0c78aec463eb35a639ea1f3428dc9ab8a03fb009179c9be89bd36ff9baf7fe6023");
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = abi::pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = abi::pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
@@ -45,9 +44,9 @@ pub(super) const SLICE: U32Slice = U32Slice {
     words: 64,
 };
 // TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
-// each wider route plan to its matching authenticated 128- or 256-row object.
+// every wide prompt width to the authenticated wide object.
 fn width(t: u32) -> std::result::Result<(), PacketError> {
-    if !matches!(t, 16 | 32 | 64 | 128 | 256) {
+    if !matches!(t, 16 | 32 | 64) && !super::super::wide_prompt::is_wide_rows(u64::from(t)) {
         return Err(PacketError::Job);
     }
     Ok(())
@@ -189,8 +188,7 @@ fn programs_with_mode(t: u32, trim: bool) -> Result<[Program; 5]> {
         }
     } else {
         let (group_file, group_sha) = match t {
-            256 => (GROUP256, GROUP256_TEXT_SHA384),
-            128 => (GROUP128, GROUP128_TEXT_SHA384),
+            65.. => (GROUP_WIDE, GROUP_WIDE_TEXT_SHA384),
             _ => (
                 GROUP,
                 abi::pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
@@ -362,7 +360,7 @@ mod tests {
         }
         assert!(validate_group(&inputs, &[0], &experts::ONE).is_err());
         assert!(validate_group(&inputs, &[], &row_grid(32)).is_err());
-        for t in [0, 1, 4, 8, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257, 512] {
+        for t in [0, 1, 4, 8, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257, 1024] {
             assert!(programs(t).is_err());
         }
         programs(16).unwrap();
@@ -370,39 +368,41 @@ mod tests {
         programs(64).unwrap();
         programs(128).unwrap();
         programs(256).unwrap();
+        programs(512).unwrap();
     }
 
     #[test]
-    fn five_lists_cover_both_wide_prompts_and_reject_wrong_word_counts() {
-        for (t, file, peak, points) in [(128u32, GROUP128, 280, 8), (256, GROUP256, 312, 16)] {
+    fn the_lists_cover_every_wide_prompt_and_reject_wrong_word_counts() {
+        for (t, peak, lists, points) in [(128u32, 280, 5u32, 8), (256, 312, 5, 16), (512, 376, 6, 32)] {
             let rows = u64::from(t);
             assert_eq!(grouped_slot_rows(rows), 32);
             let most = (1u64..=256).map(|d| d + (8 * rows - d) / 32).max().unwrap();
             assert_eq!(most, peak);
-            assert_eq!((route_batches(rows), most.div_ceil(64)), (5, 5));
+            assert_eq!((route_batches(rows), most.div_ceil(64)), (lists.into(), lists.into()));
+            let words = 64 * lists;
             let p = programs(t).unwrap();
-            assert_eq!(p[0].file, file);
+            assert_eq!(p[0].file, GROUP_WIDE);
             for i in [2, 4] {
                 assert_eq!(p[i].space, row_grid(t));
                 assert_eq!(p[i].space.grid, [t, 1, 1, 1, 1]);
                 assert_eq!(p[i].space.box_size, [points, 1, 1, 1, 1]);
             }
 
-            let a = Arena::hbm(0x1001_6000_0000_0000, 32768).unwrap().backing();
+            let a = Arena::hbm(0x1001_6000_0000_0000, 65536).unwrap().backing();
             let view =
                 |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
             let mut args = [
                 view(0, 32 * rows, &[8, t]),
-                view(8192, 32 * rows, &[8, t]),
-                view(16384, 1280, &[320]),
-                view(20480, 1280, &[320]),
+                view(16384, 32 * rows, &[8, t]),
+                view(32768, 4 * u64::from(words), &[words]),
+                view(36864, 4 * u64::from(words), &[words]),
             ];
             validate_group(&args, &[], &experts::ONE).unwrap();
-            for slots in [256u32, 280, 312, 319, 321, 384, 512] {
-                args[2] = view(16384, 4 * u64::from(slots), &[slots]);
+            for slots in [256u32, 280, 312, 319, 321, 448, 512] {
+                args[2] = view(32768, 4 * u64::from(slots), &[slots]);
                 assert!(validate_group(&args, &[], &experts::ONE).is_err(), "{slots}");
             }
-            args[2] = view(16384, 1280, &[320]);
+            args[2] = view(32768, 4 * u64::from(words), &[words]);
             assert!(validate_group(&args, &[0], &experts::ONE).is_err());
             assert!(validate_group(&args, &[], &row_grid(t)).is_err());
         }
@@ -445,7 +445,7 @@ mod tests {
 
 
     /// Reference host model matching `kernels/tpc/direct_rows_group_gaudi2.c`
-    /// (`-DDIRECT_GROUP128` and `-DDIRECT_GROUP256`) output for output, for adversarial
+    /// (`-DDIRECT_GROUP_WIDE`) output for output, for adversarial
     /// skew, boundary, and fail-closed testing.
     struct GroupSim {
         pos: Vec<i32>,
@@ -454,11 +454,11 @@ mod tests {
     }
 
     fn simulate_group<const T: usize, const C: usize>(ids: &[i32]) -> GroupSim {
-        const S: usize = 320;
+        let slots = 64 * crate::engine::mme_moe::grouped_lists(T as u64) as usize;
         assert_eq!(ids.len(), 8 * T);
         let bad = ids.iter().any(|&id| !(0..256).contains(&id));
         let mut open = [-1i32; 256];
-        let mut word = [0u32; S];
+        let mut word = vec![0u32; slots];
         let mut pos = vec![-1i32; 8 * T];
         let mut used = 0usize;
         for t in 0..T {
@@ -468,7 +468,7 @@ mod tests {
                     let id = ids[idx] as usize;
                     let mut s = open[id];
                     if s < 0 || (word[s as usize] >> 16) as usize == C {
-                        assert!(used < S, "slot overflow at used={used}");
+                        assert!(used < slots, "slot overflow at used={used}");
                         s = used as i32;
                         used += 1;
                         open[id] = s;
@@ -480,9 +480,9 @@ mod tests {
                 }
             }
         }
-        let mut words = vec![0u32; S];
-        let mut scnt = vec![0i32; S];
-        for s in 0..S {
+        let mut words = vec![0u32; slots];
+        let mut scnt = vec![0i32; slots];
+        for s in 0..slots {
             let mut w = word[s];
             if bad && s == 0 {
                 w = 0x0001_ffff;
@@ -494,12 +494,12 @@ mod tests {
     }
 
     fn verify_valid_group<const T: usize>(ids: &[i32], sim: &GroupSim) -> usize {
-        const S: usize = 320;
+        let slots = 64 * crate::engine::mme_moe::grouped_lists(T as u64) as usize;
         const C: usize = 32;
         let peak = crate::engine::mme_moe::grouped_slots(T as u64) as usize;
         let run = wide_run();
-        let mut owned = vec![false; S * C];
-        let mut filled = vec![0i32; S];
+        let mut owned = vec![false; slots * C];
+        let mut filled = vec![0i32; slots];
         for (i, (&id, &p)) in ids.iter().zip(&sim.pos).enumerate() {
             let pu = usize::try_from(p).expect("valid position");
             assert!(pu < owned.len());
@@ -534,7 +534,7 @@ mod tests {
             }
         }
         assert_eq!(patched, used);
-        assert_eq!(patched + nulled, S);
+        assert_eq!(patched + nulled, slots);
         used
     }
 
@@ -610,6 +610,7 @@ mod tests {
     fn wide_groups_handle_adversarial_skew_peaks_boundaries_and_bad_ids() {
         wide_group_handles_skew_peaks_and_boundaries::<128>();
         wide_group_handles_skew_peaks_and_boundaries::<256>();
+        wide_group_handles_skew_peaks_and_boundaries::<512>();
     }
 
     #[test]
