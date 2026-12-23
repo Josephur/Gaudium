@@ -23,6 +23,8 @@ use g2cf_exec::{
 /// Opt-in environment variable enabling exact Direct T32/T64 prefill GDN state commit
 /// (`direct_gdn_f32rc_gaudi2.o`). The default keeps the original replay contract.
 pub(crate) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
+/// The ordinary recurrence: stores the state before the step, the next step replays its rows.
+pub(super) const GDN_F32R_FILE: &str = "gdn_f32r_gaudi2.o";
 /// Dedicated T32/T64 prefill-commit kernel object (preserves `gdn_f32r_gaudi2.o` and its pin).
 pub(super) const GDN_F32RC_FILE: &str = "direct_gdn_f32rc_gaudi2.o";
 pub(super) const GDN_F32RC_PIN: &str = "a67a658dfbf2f42a4bf41935f84b9dff740e0ab295a099c9b973c712610c6e7970a14ed1a7b65010ba1b2bca7c55aa9e";
@@ -626,14 +628,15 @@ fn extend<const R: u32>(guid: &str, chunks: u32, mut p: Program) -> Program {
 /// The pinned program of a sequence node in a step of `rows` packed rows
 /// over `max_ctx` positions. One chunk is exactly [`contract`]. More chunks
 /// keep every object, pin and scalar word and widen the cache-shaped views.
+/// `prefill_commit` selects the commit build of the recurrence as in [`contract_with_mode`].
 // TODO(rusty-bends-overhaul): Only whole chunks within the selection
 // kernel's block range have a contract.
-pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64) -> Option<Program> {
+pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64, prefill_commit: bool) -> Option<Program> {
     let chunks = u32::try_from(max_ctx / u64::from(CHUNK)).ok()?;
     if !max_ctx.is_multiple_of(u64::from(CHUNK)) || !(1..=MAX_CHUNKS).contains(&chunks) {
         return None;
     }
-    let p = contract(guid, rows)?;
+    let p = contract_with_mode(guid, rows, prefill_commit)?;
     if chunks == 1 {
         return Some(p);
     }
