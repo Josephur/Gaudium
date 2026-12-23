@@ -343,13 +343,13 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.lanes != 1
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
-        || cfg.kv_scales.is_some()
+        || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
         return Err(format!(
-            "Direct DSpine requires one lane and a context that is a multiple of 4096 up to {}",
+            "Direct DSpine requires one lane, no K/V scale table and a context that is a multiple of 4096 up to {}",
             crate::engine::qwen3::DIRECT_REACH
         ));
     }

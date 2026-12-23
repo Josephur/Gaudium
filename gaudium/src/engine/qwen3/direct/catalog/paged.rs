@@ -57,6 +57,28 @@ macro_rules! page {
     };
 }
 
+// The same preps with FP8 K/V: the layer's scale table after the cursor, K and V stored in FP8
+// (V as the retained copy holds it), and the queries scaled for the FP8 keys. BF16 queries for the
+// prompt tiles, FP8 ones for the decode widths.
+const ATTN_PREPRK8_PIN: [u8; 48] = pin("d21e14c0eb8a23db35fbe317b5a331ed2c52de6e46d67f8a5d36642be6c6ca5481c419eb80672c174e9ae794d4a061f8");
+const ATTN_PREPRK8Q_PIN: [u8; 48] = pin("e3e2a6dd748af4d19343b3c55548d284e1ba7f2afafae64f7e92ea21a3981de0b1049d7e0b94994ec8f5c0dbc5c7c8f5");
+macro_rules! prep8 {
+    ($guid:literal, $file:literal, $pin:ident, $q:ident, $t:literal, $box:expr) => {
+    Entry {
+        guid: $guid,
+        params: &[0],
+        program: signature!($file,$pin,space([28,$t,1,1,1],$box),[$t,0,1,4096],
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Input(F32)=>[32],Output($q)=>[256,6 * $t,4],Output(Fp8_143)=>[256,4096,KV],Output(Fp8_143)=>[256,4096,KV]),
+    }
+    };
+    (rows $t:literal) => {
+        prep8!("gaudium_attn_prepk8", "attn_preprk8_gaudi2.o", ATTN_PREPRK8_PIN, Bf16, $t, [28,u32::div_ceil($t, 24),1,1,1])
+    };
+    (decode $t:literal, $heads:literal) => {
+        prep8!("gaudium_attn_prepk8q", "attn_preprk8q_gaudi2.o", ATTN_PREPRK8Q_PIN, Fp8_143, $t, [$heads,1,1,1,1])
+    };
+}
+
 macro_rules! ring {
     ($t:literal) => {
     Entry {
@@ -96,6 +118,32 @@ macro_rules! head_half {
                 Output(Fp8_143)=>[4096,3 * $t,1],Output(F32)=>[64,2,3 * $t,1]),
         }
     }
+}
+// All four pages of a group for a decode width with FP8 K/V.
+macro_rules! group_half {
+    ($t:literal, $tile:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16",
+            params: &[$t, 4, 0, 0, 1],
+            program: signature!("attn_softmax16poly_gaudi2.o",SOFT16_PIN,
+                space([6 * $t,16,1,1,1],[$tile,16,1,1,1]),[$t,4,0,0],
+                Input(Bf16)=>[4096,6 * $t,16],Input(I32)=>[1],
+                Output(Fp8_143)=>[4096,6 * $t,16],Output(F32)=>[64,2,6 * $t,16]),
+        }
+    }
+}
+const KEXP8_PIN: [u8; 48]=pin("80e3675d9538bce682b1f1975d62af725c3cc376d6a2c9f1223aa425aba0f30c6ccbfe2bfc707a67fad77f3395870874");
+// One page of an FP8 key cache widened to BF16 for a prompt tile's score products.
+macro_rules! kexp8 {
+    () => {
+        Entry {
+            guid: "gaudium_attn_kexp8",
+            params: &[],
+            program: signature!("attn_kexp8_gaudi2.o",KEXP8_PIN,
+                space([256,4,1,1,1],[11,4,1,1,1]),[],
+                Input(Fp8_143)=>[256,4096,4],Output(Bf16)=>[256,4096,4]),
+        }
+    };
 }
 const SOFT16C_PIN: [u8; 48]=pin("45f0844ec29f8d1299f3e76254049920fd42fbefa4f9f825d359fba808870bcde55c2084239dfe8ba621073a0bd9a54f");
 // The same half head with compact statistics (-DCSTAT build): one vector
@@ -211,6 +259,20 @@ macro_rules! stage {
         }
     };
 }
+const STAGEK8_PIN: [u8; 48]=pin("7419beba5a1326a5095152095cc663dc81c30d19a49c0a2922108bfbc2cab3ed3234a29b80b336c7fd23735e33bb6109");
+// The same from an FP8 key cache: the staged keys are widened to BF16.
+macro_rules! stage8 {
+    ($limit:literal) => {
+        Entry {
+            guid: "gaudium_attn_stagek8",
+            params: &[$limit],
+            program: signature!("attn_stagek8_gaudi2.o",STAGEK8_PIN,
+                space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
+                Input(I32)=>[1],Input(Fp8_143)=>[256,4096,KV],Input(Fp8_143)=>[256,4096,KV],
+                Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
+        }
+    };
+}
 // The compact half-head softmax over the `u` keys of a staged diagonal
 // page; its cursor is the staged page's, so its base is 0. The kernel
 // takes its column count from the scores.
@@ -244,6 +306,11 @@ macro_rules! head_cd {
 static HALF: &[Entry] = &[
     cursors!(),
     stage!(2048),
+    stage8!(2048),
+    kexp8!(),
+    group_half!(1, 1),
+    group_half!(8, 2),
+    group_half!(16, 4),
     head_half_cd!(1536),
     head_half_cd!(2048),
     head_cd!(512),
@@ -302,6 +369,13 @@ static ROWS: &[Entry] = &[
     page!(rows 256),
     page!(rows 512),
     page!(query 512),
+    prep8!(decode 1, 2),
+    prep8!(decode 8, 10),
+    prep8!(decode 16, 28),
+    prep8!(rows 64),
+    prep8!(rows 128),
+    prep8!(rows 256),
+    prep8!(rows 512),
     ring!(8),
     ring!(16),
     ring!(64),
