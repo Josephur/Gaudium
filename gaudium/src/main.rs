@@ -1426,10 +1426,13 @@ fn print_usage() {
          \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
          \x20                       (--generate first). One lane, BF16 weights, K/V and readout,\n\
-         \x20                       K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to\n\
+         \x20                       greedy or sampled, alone or with the size's own -assistant\n\
+         \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
+         \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
-         \x20                       inputs and shared-key layers, drafters, FP8, audio and vision\n\
+         \x20                       inputs and shared-key layers, block drafters, drafters with\n\
+         \x20                       ordered embeddings (the E sizes), FP8, audio and vision\n\
          \x20                       towers are refused for now; 12B, which has no tower, takes\n\
          \x20                       images. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\

@@ -49,7 +49,7 @@ pub(in crate::server) enum Route {
         profile: Option<PathBuf>,
         bytes: u64,
     },
-    /// One Gemma 4 lane, K=0, with the taps' staged NIC profile.
+    /// One Gemma 4 lane, with the taps' staged NIC profile.
     Gemma4 {
         h6: PathBuf,
         profile: Option<PathBuf>,
@@ -448,10 +448,10 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
             let parallel = own.parallel.unwrap_or(cfg.parallel);
             let long_plain = family == ModelFamily::Qwen4Moe && !selected
                 && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
-            // Gemma 4 runs K=0 for now; its admission decides lanes and images.
+            // Gemma 4's admission decides lanes, images and the drafter.
             if family == ModelFamily::Gemma4 {
-                if own.own_mtp || own.draft_model.is_some() || own.pooling.is_some() || own.embed_batch.is_some() || selected {
-                    return Err(format!("Direct alias {id} runs K=0, without a drafter or embedding options"));
+                if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
+                    return Err(format!("Direct alias {id} drafts with an -assistant checkpoint alone, and takes no embedding options"));
                 }
                 continue;
             }

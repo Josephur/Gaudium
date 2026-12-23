@@ -1421,10 +1421,13 @@ Generate options:
                         turn resumes at the last kept multiple of 1024 tokens.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
                         (--generate first). One lane, BF16 weights, K/V and readout,
-                        K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
+                        greedy or sampled, alone or with the size's own -assistant
+                        drafter (--spec assistant --draft-model <dir>, --draft-k; in
+                        --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, drafters, FP8, audio and vision
+                        inputs and shared-key layers, block drafters, drafters with
+                        ordered embeddings (the E sizes), FP8, audio and vision
                         towers are refused for now; 12B, which has no tower, takes
                         images. In --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
