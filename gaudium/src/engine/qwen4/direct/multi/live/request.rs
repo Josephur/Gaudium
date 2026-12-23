@@ -868,18 +868,25 @@ mod tests {
         Ok(())
     }
 
-    use crate::engine::{direct_prefix::{block_captures, next_capture}, qwen3::prefix_cache::{ImageId, PrefixCache}};
+    use crate::engine::{direct_prefix::{block_captures, next_capture, save_row}, qwen3::prefix_cache::{ImageId, PrefixCache}};
 
     /// One prompt pass on the host as `run_request` drives it, with the table's calls: `(the row
     /// it resumes at, its blocks as (first row, tile, prompt rows))`.
     fn read(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize) -> (usize, Vec<(usize, usize, usize)>) {
+        read_saving(table, prompt, images, wide, limit, None)
+    }
+
+    /// [`read`] of a prompt that `--prompt-store` saves at row `due`.
+    fn read_saving(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize, due: Option<u64>) -> (usize, Vec<(usize, usize, usize)>) {
         let tile = table.tile() as usize;
         let plan = table.plan(prompt, images, true, false);
         let on_image = |pos: usize, n: usize| images.iter().any(|im| pos < (im.start + im.len) as usize && (im.start as usize) < pos + n);
         let (mut pos, mut settled, mut blocks) = (plan.resume as usize, false, Vec::new());
         let mut kept = 0;
+        // (a request that resumes at the row saves the state it starts from)
+        let mut saved = due.is_none_or(|row| row <= plan.resume);
         while pos < prompt.len() {
-            let keep = next_capture(&plan, tile as u64, pos as u64).map(|at| at as usize);
+            let keep = kept::next_stop(next_capture(&plan, tile as u64, pos as u64), due, pos as u64).map(|at| at as usize);
             let (input, n) = next_block(prompt, pos, limit, wide, settled || pos == 0, keep, on_image).unwrap();
             assert_eq!(input[..n], prompt[pos..pos + n]);
             assert!(input.len() <= 8 || !on_image(pos, input.len()), "an image row in a {}-row tile", input.len());
@@ -889,6 +896,8 @@ mod tests {
             let (slot, lost) = block_captures(&plan, tile as u64, from as u64, end as u64, eligible);
             assert!(lost.is_empty(), "{} rows, images {images:?}: the block {from}..{end} went past a position to keep", prompt.len());
             kept += slot.iter().count();
+            // `Disk::save` writes only behind a block that ends on the row with a state to keep
+            saved |= eligible && due == Some(end as u64);
             if slot.is_some() {
                 assert_eq!(n, input.len(), "a padded block's state is not the prompt's");
             }
@@ -896,6 +905,7 @@ mod tests {
             (pos, settled) = (end, input.len() > 8);
         }
         assert_eq!(kept, plan.captures.len());
+        assert!(saved, "the prompt of {} rows went past row {due:?} without saving it", prompt.len());
         table.tiles_done(prompt, images, (prompt.len() / tile) as u64);
         table.prefill_end(prompt, images, prompt.len() as u64);
         table.request_end(true, prompt.len() as u64);
@@ -922,6 +932,32 @@ mod tests {
                     let (resume, _) = read(&mut t, &vec![1; long], &[], wide, limit);
                     // the last grid position the table's end guard lets a prompt keep
                     assert_eq!(resume, short.saturating_sub(9) / grid * grid, "{short} then {long} rows, {wide:?}");
+                }
+            }
+        }
+    }
+
+    // `--prompt-store` saves at the last position or at a row the user names, which need not be a
+    // position the plan keeps: the pass ends a block there for every set of widths, cold or on
+    // from a kept position, and a later load resumes there.
+    #[test]
+    fn a_prompt_is_saved_at_its_row_whatever_the_widths() {
+        use crate::prompt_store::SaveAt;
+        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256]] {
+            for len in (700..1_400).step_by(13).chain([9_974, 29_538]) {
+                for at in [SaveAt::Last, SaveAt::Row(100), SaveAt::Row(500), SaveAt::Row(20_100)] {
+                    let mut t = table(wide);
+                    let Some(row) = save_row(at, len as u64, t.tile()) else {
+                        assert_eq!(at, SaveAt::Row(20_100));
+                        continue;
+                    };
+                    assert!(row.is_multiple_of(t.tile()));
+                    let prompt = vec![1; len];
+                    read_saving(&mut t, &prompt, &[], wide, 262_144, Some(row));
+                    // the same conversation, longer: on from a kept position, saved at its own row
+                    let longer = vec![1; len + 900];
+                    let next = save_row(SaveAt::Last, longer.len() as u64, t.tile());
+                    assert!(read_saving(&mut t, &longer, &[], wide, 262_144, next).0 > 0);
                 }
             }
         }

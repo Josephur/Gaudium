@@ -68,7 +68,7 @@ pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span]) -> R
 
 /// The nearer one of the next position to keep (`kept`) and the row the prompt is saved to disk at
 /// (`due`), which need not be a kept one, behind row `pos`.
-fn next_stop(kept: Option<u64>, due: Option<u64>, pos: u64) -> Option<u64> {
+pub(super) fn next_stop(kept: Option<u64>, due: Option<u64>, pos: u64) -> Option<u64> {
     kept.into_iter().chain(due).filter(|&row| row > pos).min()
 }
 

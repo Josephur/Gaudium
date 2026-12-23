@@ -1058,7 +1058,7 @@ fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
 /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows (`None`: it has none).
 // TODO(rusty-bends-overhaul): the row is a whole number of tiles, above 0 and below the last
 // token of the prompt.
-fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
+pub(super) fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
     let last = crate::verified::pc_anchor_tiles(len, tile) * tile;
     let row = match at {
         SaveAt::Last => last,
