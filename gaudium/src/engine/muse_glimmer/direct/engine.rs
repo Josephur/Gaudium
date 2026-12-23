@@ -199,6 +199,29 @@ pub(crate) fn plan_report_for(
     Ok((report, req + prefix + parked + tap_bytes + vit_bytes + SESSION_BYTES))
 }
 
+/// `cfg` with the prompt positions a one-lane load of it keeps (`direct_prefix::fit_kept`): they
+/// give way to the context. The process that admits the load decides it once; the worker is told
+/// the count and keeps it.
+pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
+    kept_beside(cfg, profile, || crate::engine::direct_hbm::limit().ok())
+}
+
+/// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
+fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Option<u64>) -> Reply<EngineConfig> {
+    if cfg.park_told.is_some() || prompt::slots(cfg) == 0 {
+        return Ok(cfg.clone());
+    }
+    let (mode, _) = mode_of(cfg)?;
+    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    let drafter = drafter_of(cfg, mode, fp8);
+    let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
+    let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
+    let prefix_slots = crate::engine::direct_prefix::fit_kept("Muse Glimmer Direct", prompt::slots(cfg), usable, |n| {
+        Ok(plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx)?.1)
+    })?;
+    Ok(EngineConfig { prefix_slots, ..cfg.clone() })
+}
+
 /// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
 /// worker plans what its parent told it (`cfg.park_told`). The process that plans the HBM
 /// decides: as many slots as the size asked holds and as fit beside the rest of the plan in the
@@ -228,9 +251,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => crate::media::probe::probe_hw_media()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&b| b > 0),
+        None => crate::engine::direct_hbm::limit().ok(),
     };
     prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable)
         .map_err(|e| format!("Muse Glimmer prefix park: {e}"))
@@ -1277,6 +1298,7 @@ pub fn serving_bytes() -> u64 {
 /// taps add their kept planes and the readers' workspace. `profile`:
 /// whether the owner is given a staged NIC profile.
 pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    let cfg = &kept_config(cfg, profile)?;
     let (mode, _) = mode_of(cfg)?;
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     if cfg.lanes > 1 {
@@ -1354,6 +1376,7 @@ pub(super) fn load_owner(
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
     }
+    let cfg = &kept_config(cfg, nic.is_some())?;
     // Refuse a tap this load cannot run before a thread or the card is taken.
     tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
@@ -1938,6 +1961,33 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
+    }
+
+    // A context the card can hold loads whatever prompt reuse was asked for beside it.
+    #[test]
+    fn kept_positions_and_parking_give_way_to_the_context() {
+        let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
+        c.max_ctx = u64::from(MAX_CTX);
+        c.prefix_slots = 8;
+        let plan = |n| plan_report_for(Drafter::Bf16, false, None, None, n, None, MAX_CTX).unwrap().1;
+        let kept = |c: &EngineConfig, card| kept_beside(c, false, || card).unwrap().prefix_slots;
+        for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(3), 3), (plan(1) - 1, 0), (plan(0), 0)] {
+            assert_eq!(kept(&c, Some(card)), n, "{card}");
+        }
+        assert_eq!(kept(&c, None), 8, "an unknown card");
+        // the full context leaves the measured card room for every position a table can hold, and
+        // parking takes no more than what is left
+        c.prefix_slots = crate::engine::direct_prefix::MAX_SLOTS;
+        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384, copy: Default::default() });
+        assert_eq!(kept_config(&c, false).unwrap().prefix_slots, c.prefix_slots);
+        let card = crate::engine::direct_hbm::limit().unwrap();
+        let parked = park_for(&c, false).unwrap().unwrap().bytes();
+        let all = serving_bytes_for(&c, false).unwrap();
+        assert_eq!(all, plan(c.prefix_slots) + parked);
+        assert!(all <= card && parked < 64 << 30, "{all} of {card}");
+        // a worker keeps what it was told
+        c.park_told = Some((0, 0));
+        assert_eq!(kept(&c, Some(0)), c.prefix_slots);
     }
 
     // The drafter follows the target's format unless one was asked for, and
