@@ -150,7 +150,8 @@ fn element(g: &GraphBuilder, v: &TensorView<'_>) -> Result<Element> {
     })
 }
 // TODO(rusty-bends-overhaul): a call takes the one catalog program whose signature it meets; when
-// one without extent dimensions and others with them meet it, the one without them.
+// one without extent dimensions and others with them meet it, the one without them. Only where
+// none is listed, its rule gives the program for the call's own shapes.
 fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> {
     let found: Vec<_> = super::catalog::entries()
         .chain(super::sampler::entries())
@@ -167,6 +168,12 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
         .collect();
     if let Some(p) = sole(&found, |p| p.sig.dims.iter().all(|d| crate::engine::direct_abi::fixed(d))) {
         return Ok(p);
+    }
+    if found.is_empty() {
+        let own: Vec<_> = args.iter().map(|a| (a.elem, &a.dims[..])).collect();
+        if let Some(p) = super::catalog::made::made(id, params, &own)? {
+            return Ok(p);
+        }
     }
     Err(format!(
         "unqualified {id} {params:?} {:?}",
@@ -656,7 +663,7 @@ impl Lower<'_> {
             if (m, cols, batches) != (64, 128, 8) {
                 return Err("unqualified DSpine ring reduction".into());
             }
-            let layer = (0..5)
+            let layer = (0..self.v.layout.geom.draft_layers)
                 .find(|i| n.name == format!("D{i}_pv_ctx"))
                 .ok_or_else(|| format!("unexpected draft PV {}", n.name))?;
             let dst = |i| self.v.part(&format!("#draft_pv.{layer}.{i}"), y.bytes);
@@ -1045,7 +1052,7 @@ pub(super) fn lower(
                 }
             }
         }
-        if produced.len() != super::layout::LAYERS * bank.sites() {
+        if produced.len() != v.layout.geom.layers * bank.sites() {
             return Err(format!("wrong number of local projections: {}", produced.len()).into());
         }
     }
@@ -1080,9 +1087,10 @@ pub(super) fn lower(
         *counts.entry(x.id).or_insert(0usize) += 1;
     }
 
+    let recurrent = v.layout.geom.recurrent().count();
     let target = nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
     if target {
-        l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
+        l.split = z_split::Bindings::checked(&nodes, v.t, &counts, recurrent)?;
     }
     if v.shortlist {
         let mut writers = nodes
@@ -1325,7 +1333,7 @@ pub(super) fn lower(
         && v.attention == super::commands::Attention::Full
         && target
     {
-        pages::check_boundaries(&parts)?;
+        pages::check_boundaries(&parts, &v.layout.geom)?;
     }
     for p in &parts {
         if !(1..=4096).contains(&p.len()) {
@@ -1364,6 +1372,7 @@ pub(super) fn lower(
             !l.split.ids.is_empty(),
             v.native.is_some(),
             halves(&v),
+            recurrent,
         )?;
         // A 512-row DeltaNet layer is one section of about a hundred
         // calls, and an attention layer's output projection and MLP

@@ -3,7 +3,7 @@
 //! failure retires the engine, including its optional NIC workers.
 use super::{
     runtime,
-    spec::{readout::SpecInfo, SpecMethod},
+    spec::{readout::SpecInfo, SpecConfig, SpecMethod},
     DSpineCfg, ModelSpec,
 };
 use crate::{
@@ -42,19 +42,36 @@ pub(super) enum Proposals {
     /// A DFusion seed: the host's learned head supplies `width` proposals
     /// per step. No drafter checkpoint, program, weight or cache is loaded.
     Seed { width: u64 },
+    /// No drafter: every step is the target's own K=0 step, on a seed's programs without its
+    /// verify width.
+    Plain,
 }
 
 impl Proposals {
     pub fn seed(&self) -> Option<u64> {
         match self {
             Self::Seed { width } => Some(*width),
-            Self::DSpine { .. } => None,
+            _ => None,
+        }
+    }
+    /// Whether the load holds the target's programs alone.
+    pub fn target_only(&self) -> bool {
+        !matches!(self, Self::DSpine { .. })
+    }
+    /// Whether the load runs the verify step of `rows` rows (the anchor and its proposals).
+    // TODO(rusty-bends-overhaul): every width a request is admitted with has its programs.
+    pub fn verifies(&self, rows: u32) -> bool {
+        match self {
+            Self::DSpine { .. } => matches!(rows, 8 | 16),
+            Self::Seed { width } => width + 1 == u64::from(rows),
+            Self::Plain => false,
         }
     }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Seed { .. } => "DFusion seed",
             Self::DSpine { .. } => "DSpine",
+            Self::Plain => "K=0",
         }
     }
     /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
@@ -78,7 +95,7 @@ impl Proposals {
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 Ok((gs, layout))
             }
-            Self::Seed { .. } => {
+            Self::Seed { .. } | Self::Plain => {
                 if !super::whole_pages(ctx) {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
@@ -138,7 +155,7 @@ struct Engine {
     last: Option<VisionReport>,
     prefix: Option<PrefixStats>,
     widths: Vec<u64>,
-    // A DFusion seed verifier: `widths` is its one loaded width.
+    // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
     ready: Prepared,
     tx: Option<SyncSender<Request>>,
@@ -155,11 +172,8 @@ pub(super) fn record_failure(teardown: &Teardown, why: &str) {
 
 // TODO(rusty-bends-overhaul): only the qualified dense model and matching
 // draft block can select a replay program. Refuse unrepresented options.
-fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
+fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, Vec<u64>)> {
     admit_owner(cfg)?;
-    let Some(setup) = cfg.spec.as_ref() else {
-        return Err("Direct Qwen3.8 needs a DSpine checkpoint or a DFusion seed".into());
-    };
     let SpecMethod::DSpine { draft_model } = &setup.method else {
         return Err("Direct Qwen3.8 requires DSpine or a DFusion seed".into());
     };
@@ -288,13 +302,27 @@ fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
         let (width, model) = seed(cfg)?;
         return Ok((Proposals::Seed { width }, vec![width], model));
     }
+    if cfg.spec.is_none() {
+        return Ok((Proposals::Plain, vec![], plain_descriptor(cfg)?));
+    }
     let (draft, widths, model, dc) = descriptor(cfg)?;
     let draft = draft.to_path_buf();
     Ok((Proposals::DSpine { draft, dc }, widths, model))
 }
 
+/// The target of a load without a drafter.
+// TODO(rusty-bends-overhaul): a load without a drafter names no drafter option.
+pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
+    admit_owner(cfg)?;
+    if cfg.step.draft_fp8.is_some() {
+        return Err("a drafter precision needs a drafter".into());
+    }
+    target(cfg, "K=0")
+}
+
 pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, DSpineCfg)> {
-    let (draft, widths) = admit(cfg)?;
+    let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
+    let (draft, widths) = admit(cfg, setup)?;
     let model = target(cfg, "DSpine")?;
     let fp8 = model.fp8_weights;
     let mut dc = DSpineCfg::from_json(
@@ -660,7 +688,8 @@ pub(crate) fn request_widths(
         return Err("conflicting Direct draft widths".into());
     }
     let pin = p.force_draft_k.or(p.spec_k);
-    let plain = p.non_speculative || p.k0_plain || pin == Some(0);
+    // (a load without a drafter has no width to choose)
+    let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty();
     if pin.is_some_and(|k| k != 0 && (plain || !choices.contains(&k))) {
         return Err("request needs a loaded Direct DSpine width".into());
     }
@@ -751,7 +780,7 @@ impl GenEngine for Engine {
         Some(self.teardown.clone())
     }
     fn spec_info(&self) -> Option<SpecInfo> {
-        Some(SpecInfo {
+        (!self.widths.is_empty()).then(|| SpecInfo {
             method: if self.seed { "dfusion" } else { "dspine" },
             draft_k: self.widths.clone(),
             samples: true,

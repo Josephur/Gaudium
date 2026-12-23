@@ -263,6 +263,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(512u32),
 ];
 
+pub(super) mod made;
 mod paged;
 pub(super) use paged::{fold, LISTED_FOLD};
 

@@ -72,6 +72,7 @@ pub(super) struct Client {
     fp8: bool,
     /// FP8 K/V caches (`--kv-cache fp8`).
     kv8: bool,
+    /// The verify widths of the load (none without a drafter: every reply is K=0).
     widths: Vec<u64>,
     draft: PathBuf,
     // A DFusion seed verifier: no drafter checkpoint and one fixed width.
@@ -121,6 +122,8 @@ pub(crate) fn start_dspine(
     let (draft, widths, model) = if seed {
         let (width, model) = ds::seed_descriptor(cfg)?;
         (PathBuf::new(), vec![width], model)
+    } else if cfg.spec.is_none() {
+        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?)
     } else {
         let (draft, widths, model, _) = ds::descriptor(cfg)?;
         (draft.to_owned(), widths, model)
@@ -233,8 +236,8 @@ impl Client {
         w.send(store.map_or(0, |s| s.limit))?;
         w.tag(store.is_some_and(|s| s.any_build) as u8)
     }
-    pub(super) fn spec_info(&self) -> SpecInfo {
-        SpecInfo {
+    pub(super) fn spec_info(&self) -> Option<SpecInfo> {
+        (!self.widths.is_empty()).then(|| SpecInfo {
             method: if self.seed {
                 "dfusion"
             } else if self.kind == Kind::DFlash2 {
@@ -251,7 +254,7 @@ impl Client {
             } else {
                 SynDataType::Bf16
             }),
-        }
+        })
     }
     pub(super) fn set_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
         self.pending.clear();
@@ -300,12 +303,15 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
-    if !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
+    let seed = w.flag()?;
+    // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
+    let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
         return Err(bad("invalid worker draft widths"));
     }
     // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
     // no drafter path, and can never load a drafter checkpoint.
-    let method = if w.flag()? {
+    let method = if seed {
         if ks.len() != 1 || !draft_model.as_os_str().is_empty() {
             return Err(bad("invalid worker seed verifier"));
         }
@@ -313,7 +319,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     } else {
         SpecMethod::DSpine { draft_model }
     };
-    cfg.spec = Some(SpecConfig {
+    cfg.spec = (!plain).then(|| SpecConfig {
         method,
         draft_k: ks.into_iter().map(|x| x as u64).collect(),
     });
@@ -1623,7 +1629,7 @@ mod tests {
         let spec = round(&seed_client()).unwrap().spec.unwrap();
         assert!(matches!(spec.method, SpecMethod::DFusion));
         assert_eq!(spec.draft_k, [7]);
-        let info = seed_client().spec_info();
+        let info = seed_client().spec_info().unwrap();
         assert_eq!(
             (info.method, info.draft_k, info.drafter_matrix),
             ("dfusion", vec![7], None)
@@ -1638,8 +1644,16 @@ mod tests {
             matches!(&spec.method, SpecMethod::DSpine { draft_model } if draft_model == Path::new("draft"))
         );
         assert_eq!(spec.draft_k, [15, 7]);
-        assert_eq!(dspine.spec_info().method, "dspine");
-        assert!(dspine.spec_info().drafter_matrix.is_some());
+        assert_eq!(dspine.spec_info().unwrap().method, "dspine");
+        assert!(dspine.spec_info().unwrap().drafter_matrix.is_some());
+        // Without a drafter: no width, no path, no speculation in the child or the properties.
+        let mut plain = seed_client();
+        (plain.seed, plain.widths) = (false, vec![]);
+        assert!(round(&plain).unwrap().spec.is_none() && plain.spec_info().is_none());
+        plain.draft = "draft".into();
+        assert!(round(&plain).is_err());
+        (plain.seed, plain.draft) = (true, PathBuf::new());
+        assert!(round(&plain).is_err());
         // A seed never carries two widths or a drafter checkpoint.
         let mut wrong = seed_client();
         wrong.widths = vec![15, 7];

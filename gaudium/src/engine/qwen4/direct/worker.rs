@@ -380,7 +380,7 @@ impl GenEngine for Worker {
         self.state != State::Idle
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
-        self.ds.as_ref().map(|ds| ds.spec_info())
+        self.ds.as_ref()?.spec_info()
     }
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         self.ds.as_ref()?.vision.as_ref()

@@ -189,13 +189,14 @@ fn cast_shape(rows: u32, k: u32) -> Result<CastShape> {
 }
 
 mod engine;
+mod geometry;
 mod runtime;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{
-    descriptor, kept_config, load_with_transport, park_told, request_widths, seed_descriptor,
+    descriptor, kept_config, load_with_transport, park_told, plain_descriptor, request_widths, seed_descriptor,
     seed_request_widths, serving_plans,
 };
 pub use nic::nic_profile;

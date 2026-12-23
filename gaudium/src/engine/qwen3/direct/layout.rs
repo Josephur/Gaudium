@@ -1,12 +1,14 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
 use super::cast_shape;
+use super::geometry::Geometry;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const LAYERS: usize = 64;
+/// The most layers a name can carry; a model's own are in its [`Geometry`].
+const LAYERS: usize = 64;
 pub(super) const SECTION_LAYERS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -52,6 +54,8 @@ pub(super) struct Layout {
     kv8: bool,
     /// The dense weights are FP8.
     fp8: bool,
+    /// The model's own sizes.
+    pub(super) geom: Geometry,
 }
 #[derive(Default)]
 struct Declare {
@@ -80,7 +84,7 @@ fn parity(name: &str, t: u32) -> Option<(&str, bool)> {
         "rpg_out" => ("rpg", true),
         _ => return None,
     };
-    if layer[1..].parse::<usize>().ok()? >= 64 {
+    if layer[1..].parse::<usize>().ok()? >= LAYERS {
         return None;
     }
     Some(enc)
@@ -364,9 +368,9 @@ impl Layout {
     // decode. A tap shared by both graphs can also contain a full prompt
     // tile. Its leading decode plane is disjoint from state and weights.
     pub(super) fn decode_plane(&self, slab: Span, name: &str) -> Result<Span> {
-        use crate::nic::layout::{OBS_ROWS, OBS_STRIDE};
+        use crate::nic::layout::OBS_ROWS;
         let f = self.fields.get(name).ok_or("missing Direct output")?;
-        let row = u64::from(OBS_STRIDE);
+        let row = self.hidden_row();
         let bytes = u64::from(OBS_ROWS) * row;
         // TODO(rusty-bends-overhaul): a tapped layer output is a full-width
         // field of the widest prompt tile. Any other output is the decode plane.
@@ -417,6 +421,16 @@ impl Layout {
         }
     }
 
+    /// The model's vocabulary, as the programs' ids count it.
+    pub(super) fn vocab(&self) -> u32 {
+        self.geom.vocab as u32
+    }
+
+    /// Bytes of one hidden row in BF16.
+    pub(super) fn hidden_row(&self) -> u64 {
+        self.geom.hidden * 2
+    }
+
     /// Rows of each attention layer's K/V cache: one page at 4,096 positions, and on the long
     /// programs the whole 16,384-row groups of paged attention that cover the served context.
     pub(super) fn kv_rows(&self) -> u64 {
@@ -446,13 +460,9 @@ impl Layout {
         self.fp8 && !self.kv8
     }
 
-    /// Bytes of one row (four heads of 256 channels) of a target K or V cache.
+    /// Bytes of one row (every head's channels) of a target K or V cache.
     pub(super) fn kv_row(&self) -> u64 {
-        if self.kv8 {
-            1024
-        } else {
-            2048
-        }
+        self.geom.kv_width() * if self.kv8 { 1 } else { 2 }
     }
 
     /// The layout of `graphs` at all the positions their programs reach.
@@ -483,11 +493,19 @@ impl Layout {
     // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
     // reach, and the long programs serve exactly the contexts above one page.
     fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>, kv8: bool) -> Result<Self> {
+        let mut geom = Geometry::of(&graphs.first().ok_or("no Direct programs")?.1)?;
         let mut d = Declare::default();
         for (t, g) in graphs {
+            let own = Geometry::of(g)?;
+            // (a drafter is only in the wider programs)
+            geom.draft_layers = geom.draft_layers.max(own.draft_layers);
+            let own = Geometry { draft_layers: geom.draft_layers, ..own };
+            if own != geom {
+                return Err(format!("the T{t} program is of another model").into());
+            }
             d.inspect(*t, g)?;
             if matches!(*t, 1 | 8 | 16) {
-                d.inspect(*t, &super::sampler::graph(*t))?;
+                d.inspect(*t, &super::sampler::graph(*t, geom.vocab))?;
             }
         }
         // TODO(rusty-bends-overhaul): two T256 prompt tiles use opposite
@@ -541,7 +559,7 @@ impl Layout {
             return Err("a DFusion seed layout cannot hold drafter storage".into());
         }
         if long && !seed {
-            for i in 0..5 {
+            for i in 0..geom.draft_layers {
                 for part in 0..2 {
                     d.field(
                         &format!("#draft_pv.{i}.{part}"),
@@ -552,11 +570,12 @@ impl Layout {
             }
         }
         if kv8 {
-            for i in (3..LAYERS).step_by(4) {
+            for i in &geom.attention {
                 d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
             }
         }
         let mut a = d.layout;
+        a.geom = geom.clone();
         a.kv8 = kv8;
         a.fp8 = fp8;
         a.seed = seed;
@@ -579,10 +598,10 @@ impl Layout {
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
                 let extent = kv_rows * a.kv_row();
-                for i in (3..LAYERS).step_by(4) {
+                for i in &geom.attention {
                     for suffix in ["kcache", "vcache"] {
                         let name = format!("L{i}_{suffix}");
-                        if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * 2048)) {
+                        if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * geom.kv_width() * 2)) {
                             return Err(format!("missing Direct KV page for {name}").into());
                         }
                         reserve(&mut a.fields, &mut a.bytes, &name, extent)?;
@@ -830,9 +849,9 @@ impl Views<'_> {
                 .strip_prefix('L')
                 .and_then(|s| s.strip_suffix("_out"))
                 .and_then(|s| s.parse::<usize>().ok())
-                .is_some_and(|i| i < LAYERS)
+                .is_some_and(|i| i < self.layout.geom.layers)
         {
-            let row = u64::from(crate::nic::layout::OBS_STRIDE);
+            let row = self.layout.hidden_row();
             let plane = self.layout.decode_plane(self.slab, name)?;
             return Ok(plane.subspan(u64::from(self.odd) * row, row)?);
         }

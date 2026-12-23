@@ -36,7 +36,7 @@ pub(super) fn plan(
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
 // belong to disjoint work slots. State, aliases and weights are excluded.
 pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
-    (0..super::layout::LAYERS)
+    (0..l.geom.layers)
         .map(|layer| l.decode_plane(slab, &format!("L{layer}_out")))
         .collect()
 }
@@ -120,7 +120,7 @@ impl Hooks {
                 model: Model::dense(
                     "Qwen3.8-27B",
                     if fp8 { "FP8" } else { "BF16" },
-                    super::layout::LAYERS,
+                    l.geom.layers,
                     model.hidden_stride,
                 ),
                 allocation: slab,

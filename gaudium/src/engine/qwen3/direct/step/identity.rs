@@ -123,7 +123,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
         }
     }
     for t in [1, 8, 16] {
-        let parts = lower(&sampler::graph(t), l.bind(slab, t, false)?, &mut lib, dir, false)?;
+        let parts = lower(&sampler::graph(t, l.geom.vocab), l.bind(slab, t, false)?, &mut lib, dir, false)?;
         line(format!("sampler T{t}"), print(|p| sections(p, &lib, &parts))?);
     }
     for (t, g) in &gs {

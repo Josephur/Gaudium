@@ -239,7 +239,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
         for t in [1, 8, 16] {
-            let g = super::sampler::graph(t);
+            let g = super::sampler::graph(t, l.geom.vocab);
             let v = l.bind(slab, t, false)?;
             let banks = step::lower(&g, v, &mut lib, dir.as_ref(), false)?;
             assert_eq!(banks.len(), 1);
@@ -265,7 +265,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
-                    assert_eq!(stages.len(), step::stagger::STAGES);
+                    assert_eq!(stages.len(), step::stagger::stages(&l));
                     let work =
                         Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                     assert!(
@@ -282,7 +282,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     }
                     assert_eq!(
                         stages.iter().filter(|s| s.has_attention()).count(),
-                        2 * (layout::LAYERS / 4)
+                        2 * l.geom.attention.len()
                     );
                 }
             }
@@ -813,7 +813,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                 }
             }
             if matches!(w, 1 | 8 | 16) {
-                step::lower(&sampler::graph(w), l.bind(slab, w, false)?, &mut lib, dir, false)?;
+                step::lower(&sampler::graph(w, l.geom.vocab), l.bind(slab, w, false)?, &mut lib, dir, false)?;
             }
             for odd in [false, true] {
                 for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
@@ -977,11 +977,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         )?;
                         assert_eq!(
                             paired.len(),
-                            if seed {
-                                step::stagger::TARGET
-                            } else {
-                                step::stagger::STAGES
-                            }
+                            step::stagger::stages(&l)
                         );
                     }
                 }
@@ -1209,35 +1205,35 @@ fn a_seed_request_is_the_loaded_width_or_true_k0() {
 fn a_seed_chain_keeps_the_anchor_the_width_and_the_vocabulary() {
     let chain: Vec<i32> = (5..21).collect();
     for rows in [8, 16] {
-        assert_eq!(runtime::seed_ids(&[5], 5, rows, false).unwrap(), [5]);
-        assert!(runtime::seed_ids(&[5], 5, rows, true).is_err());
-        assert!(runtime::seed_ids(&[6], 5, rows, false).is_err());
-        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false).is_err());
-        assert!(runtime::seed_ids(&[], 5, rows, false).is_err());
-        assert!(runtime::seed_ids(&[5, 6], 5, rows, false).is_err());
+        assert_eq!(runtime::seed_ids(&[5], 5, rows, false, 248_320).unwrap(), [5]);
+        assert!(runtime::seed_ids(&[5], 5, rows, true, 248_320).is_err());
+        assert!(runtime::seed_ids(&[6], 5, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[], 5, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[5, 6], 5, rows, false, 248_320).is_err());
         assert_eq!(
-            runtime::seed_ids(&chain[..rows], 5, rows, false).unwrap(),
-            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap()
+            runtime::seed_ids(&chain[..rows], 5, rows, false, 248_320).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).unwrap()
         );
         assert_eq!(
-            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).unwrap(),
             (5..5 + rows as u32).collect::<Vec<_>>()
         );
-        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true).is_err());
-        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true).is_err());
+        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true, 248_320).is_err());
+        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true, 248_320).is_err());
         for bad in [-1, 248_320, i32::MAX] {
             let mut wrong = chain[..rows].to_vec();
             wrong[rows - 1] = bad;
-            assert!(runtime::seed_ids(&wrong, 5, rows, true).is_err());
+            assert!(runtime::seed_ids(&wrong, 5, rows, true, 248_320).is_err());
         }
     }
-    assert!(runtime::seed_ids(&chain[..8], 5, 16, true).is_err());
+    assert!(runtime::seed_ids(&chain[..8], 5, 16, true, 248_320).is_err());
     for rows in [0, 1, 2, 4, 7, 9, 15] {
-        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true).is_err(), "{rows}");
-        assert!(runtime::seed_ids(&[5], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).is_err(), "{rows}");
+        assert!(runtime::seed_ids(&[5], 5, rows, false, 248_320).is_err());
     }
     assert_eq!(
-        runtime::seed_ids(&[248_319; 8], 248_319, 8, true).unwrap(),
+        runtime::seed_ids(&[248_319; 8], 248_319, 8, true, 248_320).unwrap(),
         [248_319; 8]
     );
 }
@@ -1470,7 +1466,7 @@ fn seed_lowering_has_target_sections_only() -> Result<()> {
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
                     let stages = step::stagger::sections(g, v, &mut lib, dir.as_ref())?;
-                    assert_eq!(stages.len(), step::stagger::TARGET);
+                    assert_eq!(stages.len(), step::stagger::stages(&l));
                 }
             }
         }
