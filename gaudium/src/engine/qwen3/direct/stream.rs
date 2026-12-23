@@ -104,6 +104,8 @@ pub(super) struct Weights<'a> {
     pub act: &'a Path,
     pub quant: Option<&'a Path>,
     pub cache: Option<&'a Path>,
+    /// The positions of the load, and its context.
+    pub rope: (&'a crate::engine::rope::RopePlan, u64),
     pub verbose: bool,
 }
 struct Uploader<'a> {
@@ -295,7 +297,11 @@ impl Weights<'_> {
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
         // values take none (V / 2, as the retained FP8 copy of a BF16 cache).
         packer.kv8 = l.kv8().then_some(&crate::engine::qwen3::kv8::Kv8Tables::QkOnly);
-        let ropes = packer.build_rope_tables(l.program() as usize);
+        // TODO(rusty-bends-overhaul): the FP8 key and query scales leave room for the gain of
+        // every form of positions a request of this load can take.
+        let (rope, ctx) = self.rope;
+        packer.rope_gain = rope.gain(ctx);
+        let ropes = crate::engine::packer::rope_tables(rope.rope(crate::engine::rope::Positions::Native), l.program() as usize);
         let mut up = Uploader {
             progress: self.live.weight_upload(),
             lease,

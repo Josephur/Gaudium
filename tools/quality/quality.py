@@ -197,6 +197,8 @@ class Suite:
         self.a, self.cfg = a, cfg
         self.model_dir = os.path.join(a.models, cfg["model"])
         self.common = ["--model", self.model_dir, "--kernels", a.kernels] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
+        # the context of the ppl and agree processes ("scoring_ctx" of the config, for an engine that needs more)
+        self.short_ctx = str(cfg.get("scoring_ctx", 4096))
         self.inp = os.path.join(a.out, "inputs")
         os.makedirs(self.inp, exist_ok=True)
 
@@ -335,7 +337,7 @@ class Suite:
         res["ppl"] = []
         for t in prep["texts"]:
             rc, log = self.run(self.engine(v, ["--prompt-ids-file", t["prefix"], "--force-tokens-file", t["rest"],
-                                               "--max-new", str(t["scored"]), "--no-eos", "--max-ctx", "4096"]),
+                                               "--max-new", str(t["scored"]), "--no-eos", "--max-ctx", self.short_ctx]),
                                f"{v['name']}-ppl")
             m = NLL_RE.search(log)
             if self.a.dry_run:
@@ -356,7 +358,7 @@ class Suite:
             path = os.path.join(self.inp, "reference-stream.ids")
             write_ids(path, stream or [0])
             rc, log = self.run(self.engine(v, ["--chat", "--no-think", "--prompt-file", prep["agree"], "--force-tokens-file", path,
-                                               "--max-new", str(len(stream or [0])), "--no-eos", "--max-ctx", "4096"]),
+                                               "--max-new", str(len(stream or [0])), "--no-eos", "--max-ctx", self.short_ctx]),
                                f"{v['name']}-agree")
             m, f = NLL_RE.search(log), FORCED_RE.search(log)
             want = len(stream or [0])

@@ -57,6 +57,28 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     Ok(())
 }
 
+// FP8 K/V halves the target's caches, keeps no second copy of the values and one scale table per
+// attention layer, and is a format of the long layouts.
+#[test]
+fn fp8_kv_halves_the_caches_of_a_long_layout() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, 131_072)?;
+        let gs = graphs_at(&s, &d, program_context(131_072));
+        let of = |kv8| layout::Layout::plan_ctx(&gs, true, 131_072, kv8);
+        let (bf, k8) = (of(false)?, of(true)?);
+        assert_eq!((bf.pinned_kv, k8.pinned_kv), (131_072 * 2048 * 32, 131_072 * 1024 * 32));
+        assert_eq!(step::pages::values8_bytes(&k8), 0);
+        let tables = |l: &layout::Layout| l.constants.keys().filter(|n| n.ends_with("_kv8")).count();
+        assert_eq!((tables(&bf), tables(&k8)), (0, 16));
+        assert!(k8.bytes < bf.bytes - bf.pinned_kv / 2 + (1 << 20));
+    }
+    let (s, d) = model(true);
+    let e = layout::Layout::plan_ctx(&graphs(&s, &d), true, KV_CHUNK, true).err().unwrap().to_string();
+    assert!(e.contains("from 8192 positions"), "{e}");
+    Ok(())
+}
+
 #[test]
 fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {

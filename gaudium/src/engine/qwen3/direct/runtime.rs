@@ -1620,6 +1620,7 @@ pub(super) fn run(
             act: &act,
             quant: quant.as_deref(),
             cache: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),
+            rope: (&load.rope, cfg.max_ctx),
             verbose: cfg.verbose,
         }
         .upload(runner.s, slab, &layout, &load.model, &lease)?;
