@@ -30,7 +30,7 @@ use super::{
     Result, KV_CHUNK, LONG, RING,
 };
 use crate::engine::{
-    direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
+    direct_prefix::{self, park_from, Compact, Disk, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
         prefix_cache::{Plan, PrefixCache, PrefixStats},
@@ -40,7 +40,7 @@ use crate::engine::{
 };
 use g2cf_exec::{
     arena::{Arena, Span},
-    runtime::dag::{DagSession, PreparedDag},
+    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
 };
 
 pub(super) const BACKUP: &str = "#prefix";
@@ -574,6 +574,67 @@ pub(super) struct Reuse {
     end: [[Vec<PreparedDag>; 2]; 2],
     book: Book,
     counts: Counts,
+    /// Prompts kept on disk (`--prompt-store`).
+    disk: Option<Disk>,
+}
+
+/// Which store of [`disk`] holds rows of these positions.
+fn form(p: Positions) -> usize {
+    match p {
+        Positions::Native => 0,
+        Positions::Long => 1,
+    }
+}
+
+/// The prompts on disk of this load (`--prompt-store`), keyed by all that decides the bytes of its
+/// K/V rows and state but the tokens.
+// TODO(rusty-bends-overhaul): two loads with equal keys write the same bytes for the same prompt,
+// up to the rounding of prompt tiles of another height.
+pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
+    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
+    let Some(cfg) = &load.cfg.prompt_store else {
+        return Ok(None);
+    };
+    let rows = match rows(l, slab.span())? {
+        Some(rows) if l.fields.contains_key(BACKUP) => rows,
+        _ => return Err(format!("{FLAG_DIR} on Qwen3.8 Direct needs a context above {KV_CHUNK} positions and a kept prompt position").into()),
+    };
+    let identity = |dir: &std::path::Path, target: bool| -> Result<String> {
+        let mut h = Sha256::new();
+        crate::dfusion::checkpoint_fingerprint(dir, &mut h, target).map_err(|e| format!("{FLAG_DIR}: {}: {e}", dir.display()))?;
+        Ok(h.finalize_hex())
+    };
+    let weights = if load.model.fp8_weights {
+        let table = crate::engine::fp8_pack::act_path_of(&load.cfg);
+        let table = std::fs::read(table).map_or("none".into(), |b| sha256_hex(&b)[..16].to_string());
+        format!("FP8, activation table {table}")
+    } else {
+        "BF16".into()
+    };
+    let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
+    let drafter = match &load.proposals {
+        super::engine::Proposals::DSpine { draft, .. } => identity(draft, false)?,
+        super::engine::Proposals::Seed { .. } => "none".into(),
+    };
+    let target = identity(&load.cfg.model_dir, true)?;
+    let live = live(l, slab.span(), true)?;
+    let stores = [Positions::Native, Positions::Long].map(|p| {
+        let rope = load.rope.rope(p);
+        let mut h = Sha256::new();
+        rope.inv.iter().for_each(|f| h.update_u64(f.to_bits()));
+        Ok(Store::new(cfg, Key(vec![
+            // (raise it when the order or meaning of the bytes changes)
+            ("engine", "Qwen3.8 Direct 1".into()),
+            ("target", target.clone()),
+            ("weights", weights.clone()),
+            ("K/V", kv.clone()),
+            ("drafter", drafter.clone()),
+            ("positions", format!("{} frequencies {}, magnitude {}", rope.inv.len(), &h.finalize_hex()[..16], rope.magnitude)),
+            ("layout", Disk::layout(&live, &rows)?),
+        ])))
+    });
+    let stores = stores.into_iter().collect::<Result<Vec<_>>>()?;
+    Ok(Some(Disk::new(stores, slab, live, rows)?))
 }
 
 /// Prompt reuse of the load's requests. The table counts only its kept positions: a request may
@@ -630,7 +691,17 @@ impl Reuse {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), l.tall(), fp8).serving(l.context()), counts: Counts::default() }))
+        Ok(Some(Self { kept, end, book: Book::new(l.long(), l.tall(), fp8).serving(l.context()), counts: Counts::default(), disk: None }))
+    }
+
+    pub(super) fn with_disk(mut self, disk: Option<Disk>) -> Self {
+        self.disk = disk;
+        self
+    }
+
+    /// The row this request's prompt is saved to disk at.
+    pub(super) fn save_row(&self) -> Option<usize> {
+        self.disk.as_ref()?.due().map(|r| r as usize)
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -657,7 +728,27 @@ impl Reuse {
     pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, positions: Positions) -> Result<()> {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let may_park = self.book.may_park();
-        let restored = self.kept.unpark(s, &ids, positions_id(positions).as_slice(), wanted, may_park, &guard(lease));
+        let images = positions_id(positions);
+        let restored = self.kept.unpark(s, &ids, images.as_slice(), wanted, may_park, &guard(lease)).and_then(|parked| {
+            let Some(disk) = self.disk.as_ref().filter(|_| wanted) else {
+                return Ok(parked);
+            };
+            // what the card can start this prompt from now
+            let own = if parked.is_some() {
+                self.kept.table_mut().kept_rows()
+            } else if self.book.may_park() {
+                let end = self.book.end_rows(self.kept.table_mut(), prompt, true, positions).map_or(0, |e| e.0 as u64);
+                self.kept.table_mut().peek(&ids, images.as_slice(), true, false).resume.max(end)
+            } else {
+                0
+            };
+            let saved = self.kept.restore_saved(s, disk, form(positions), &ids, images.as_slice(), own, &guard(lease))?;
+            if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
+                // (the rows below the exact end may be another prompt's now)
+                self.book.end_lost();
+            }
+            Ok(saved.or(parked))
+        });
         match restored {
             Ok(r) => {
                 self.book.unparked(r);
@@ -693,11 +784,31 @@ impl Reuse {
             return Err(e);
         }
         self.counts.add(prompt.len(), &start);
+        if let Some(disk) = self.disk.as_mut().filter(|_| wanted) {
+            let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+            let tile = self.kept.table_mut().tile();
+            disk.plan(form(positions), &ids, start.rows as u64, tile, self.book.may_park())?;
+            // the state it starts from is the one to save
+            let saved = match start.from {
+                From::Slot(_) => disk.save(s, start.rows as u64, &guard(lease)),
+                _ => Ok(()),
+            };
+            if let Err(e) = saved {
+                self.book.close(self.kept.table_mut(), false);
+                return Err(e);
+            }
+        }
         Ok(start)
     }
 
     /// A prompt tile drained at `end` rows in bank `odd`; keep the state there if planned.
     pub(super) fn part_done(&mut self, s: &mut DagSession, lease: &Lease, end: usize, odd: bool, eligible: bool) -> Result<()> {
+        if let Some(disk) = self.disk.as_mut().filter(|d| odd && eligible || d.due().is_some_and(|row| row < end as u64)) {
+            if let Err(e) = disk.save(s, end as u64, &guard(lease)) {
+                self.book.close(self.kept.table_mut(), false);
+                return Err(e);
+            }
+        }
         let Some(i) = self.book.part_done(self.kept.table_mut(), end, odd, eligible) else {
             return Ok(());
         };
@@ -743,6 +854,34 @@ impl Reuse {
 mod tests {
     use super::super::{graphs, plan_context, seed_graphs, tests::model};
     use super::*;
+
+    #[test]
+    fn a_prompt_back_from_the_disk_resumes_at_its_row_with_the_drafters_context() {
+        const ROWS: usize = 261_120;
+        let prompt: Vec<u32> = (0..262_000).collect();
+        let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        for positions in [Positions::Native, Positions::Long] {
+            let images = positions_id(positions);
+            let mut book = Book::new(true, true, true);
+            let mut table = PrefixCache::new(kept_rows(true) as u64, slots(true), 1, true, 0);
+            // the load had read another prompt without the drafter
+            book.begin(&mut table, &[7; 3000], true, false, false, positions).unwrap();
+            book.close(&mut table, true);
+            assert!(!book.may_park());
+            // what `Snapshots::restore_saved` does around its copies
+            let tiles = (ROWS / kept_rows(true)) as u64;
+            assert!(table.adopt_restored(&ids[..ROWS], images.as_slice(), tiles, 0).is_some());
+            table.restore_done(tiles);
+            assert_eq!(table.kept_rows(), ROWS as u64);
+            book.end_lost();
+            book.unparked(Some((ROWS as u64 + 1, ROWS as u64 + 1)));
+            let start = book.begin(&mut table, &prompt, true, true, false, positions).unwrap();
+            assert!(matches!(start.from, From::Slot(_)), "{start:?}");
+            assert_eq!((start.rows, start.odd, start.common), (ROWS, false, ROWS + 1));
+            assert!(book.may_park());
+            book.close(&mut table, true);
+        }
+    }
 
     #[test]
     fn the_counters_cover_the_exact_end_and_cold_requests() {

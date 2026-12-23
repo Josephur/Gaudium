@@ -475,6 +475,22 @@ fn print_usage() {
          \x20                       read back right, else the load says why and copies by d2d;\n\
          \x20                       Muse Glimmer Direct always copies by its own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
+         \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
+         \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
+         \x20                       for its user only) copies that part from disk and reads only\n\
+         \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
+         \x20                       and a context above 4,096. A file is taken only by a load of\n\
+         \x20                       the same checkpoint, drafter, weight and K/V formats and\n\
+         \x20                       positions, and only when every checksum holds; otherwise the\n\
+         \x20                       log says why and the prompt is read. A restored prompt skips\n\
+         \x20                       the code that reads prompts: never use one to qualify a\n\
+         \x20                       change of that code (see docs/prompt-store.md)\n\
+         \x20 --prompt-save <last|N>\n\
+         \x20                       Also save prompts there: at the last position before the end\n\
+         \x20                       the engine can resume from, or at the last one up to row N.\n\
+         \x20                       32 KiB a row with FP8 K/V, 64 with BF16, checked against the\n\
+         \x20                       free space first; the files hold the prompt; needs\n\
+         \x20                       --prompt-store\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -3740,6 +3756,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
+    if mg_h6.is_some() || direct_h6.is_some() {
+        gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
+    }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
@@ -6432,6 +6451,7 @@ fn main() {
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
+    let mut prompts = gaudium::prompt_store::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
@@ -6516,7 +6536,7 @@ fn main() {
             } else {
                 park.take_one(&mut args)
             }
-        }) {
+        }).and_then(|took| if took { Ok(true) } else { prompts.take_one(&mut args) }) {
             Ok(true) => continue,
             Ok(false) => break,
             Err(e) => {
@@ -6560,6 +6580,13 @@ fn main() {
         process::exit(2);
     }
     let park = match park.finish() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    };
+    let prompts = match prompts.finish() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -6686,6 +6713,9 @@ fn main() {
     }
     if let Some(opts) = park {
         gaudium::prefix_park::configure(opts);
+    }
+    if let Some(cfg) = prompts {
+        gaudium::prompt_store::configure(cfg);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

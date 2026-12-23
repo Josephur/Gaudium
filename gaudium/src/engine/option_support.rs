@@ -19,6 +19,8 @@ pub enum LoadOption {
     CacheRam,
     /// `--prefix-park-*`: prefix rows parked in device memory.
     PrefixPark,
+    /// `--prompt-store`: prompts kept on disk.
+    PromptStore,
     /// `--prefill tile=N` (or `GAUDIUM_PREFILL`).
     PrefillTile,
     /// `--prefill` levers other than `tile` (`mme`, `rows`, `fastexp`, `groups`, `s16`, `wave`,
@@ -45,10 +47,11 @@ pub enum LoadOption {
 }
 
 impl LoadOption {
-    pub const ALL: [LoadOption; 14] = [
+    pub const ALL: [LoadOption; 15] = [
         LoadOption::PrefixCache,
         LoadOption::CacheRam,
         LoadOption::PrefixPark,
+        LoadOption::PromptStore,
         LoadOption::PrefillTile,
         LoadOption::PrefillLevers,
         LoadOption::ProfileSteps,
@@ -68,6 +71,7 @@ impl LoadOption {
             LoadOption::PrefixCache => "--prefix-cache",
             LoadOption::CacheRam => "--cache-ram",
             LoadOption::PrefixPark => "--prefix-park-gb",
+            LoadOption::PromptStore => crate::prompt_store::FLAG_DIR,
             LoadOption::PrefillTile => "--prefill tile=",
             LoadOption::PrefillLevers => "--prefill",
             LoadOption::ProfileSteps => "--profile-steps",
@@ -96,6 +100,8 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::MuseGlimmer,
 ];
 
+const NO_STORE: &str = "only one-lane Direct Qwen3.8 keeps prompts on disk";
+
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
 /// what is missing. Exhaustive over families and options: a new family or option must answer.
 pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str> {
@@ -115,6 +121,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             match opt {
                 O::MtpGate => Err(NO_GATE),
+                O::PromptStore => Err(NO_STORE),
                 O::PrefixCache
                 | O::CacheRam
                 | O::PrefixPark
@@ -132,6 +139,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         }
         ModelFamily::Qwen4Moe => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
+            O::PromptStore => Err(NO_STORE),
             O::PrefillLevers => Err("this engine's prefill takes only the tile= lever"),
             O::KvScales => Err(NO_KV8),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
@@ -146,6 +154,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         },
         ModelFamily::Gemma4 => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
+            O::PromptStore => Err(NO_STORE),
             O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_KV8),
@@ -159,6 +168,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         ModelFamily::Inkling2 => match opt {
             // `--profile-steps`: prefill windows only (the load refuses decode windows)
             O::PrefixCache | O::ProfileSteps => Ok(()),
+            O::PromptStore => Err(NO_STORE),
             O::CacheRam | O::PrefixPark => Err("this engine keeps its prompt prefixes on the card only"),
             O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
             O::KvScales => Err("this engine's FP8 K/V needs no calibration"),
@@ -194,6 +204,7 @@ pub fn asked(cfg: &EngineConfig) -> Result<Vec<LoadOption>, String> {
         (LoadOption::PrefixCache, cfg.prefix_cache_asked && cfg.prefix_slots > 0),
         (LoadOption::CacheRam, cfg.cache_ram_asked && cfg.host_cache.is_some()),
         (LoadOption::PrefixPark, cfg.park.is_some()),
+        (LoadOption::PromptStore, cfg.prompt_store.is_some()),
         (LoadOption::PrefillTile, prefill.is_some_and(|o| o.tile != 0)),
         (LoadOption::PrefillLevers, levers),
         (LoadOption::ProfileSteps, !cfg.step.profile.is_empty()),
@@ -235,6 +246,20 @@ pub fn check_load(cfg: &EngineConfig, family: ModelFamily) -> Result<(), String>
     for (o, why) in decide(family, &asked, crate::nic::options::several_models())? {
         crate::nic::options::note_off(o.flag(), why.to_string());
     }
+    Ok(())
+}
+
+/// The same for a load of the Direct engines that keep no prompt on disk yet: `check_load`
+/// never sees those.
+pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
+    if cfg.prompt_store.is_none() {
+        return Ok(());
+    }
+    let (flag, why) = (LoadOption::PromptStore.flag(), NO_STORE);
+    if !crate::nic::options::several_models() {
+        return Err(format!("{flag} is not honoured for {name}: {why}"));
+    }
+    crate::nic::options::note_off(flag, why.into());
     Ok(())
 }
 
@@ -338,6 +363,7 @@ mod tests {
                 LoadOption::PrefixCache
                 | LoadOption::CacheRam
                 | LoadOption::PrefixPark
+                | LoadOption::PromptStore
                 | LoadOption::PrefillTile
                 | LoadOption::PrefillLevers
                 | LoadOption::ProfileSteps

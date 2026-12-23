@@ -40,6 +40,7 @@ pub mod nic;
 pub mod observatory;
 pub mod pdf;
 pub mod prefix_park;
+pub mod prompt_store;
 pub mod proto;
 pub mod safetensors;
 pub mod sampler;
