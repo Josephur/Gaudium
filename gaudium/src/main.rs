@@ -3744,6 +3744,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if !force_list.is_empty() {
+        let runs = if width_sweep || sweep_draft_k { 2 } else { samplings.len().max(1) };
+        check_forced(&force_list, all_prompts.len(), runs)?;
+    }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
@@ -3882,9 +3886,6 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         }
     }
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
-    if !force_list.is_empty() {
-        check_forced(&force_list, all_prompts.len(), settings.len() * if width_sweep { 2 } else { 1 })?;
-    }
     let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
     // in how drafts are drawn share it.
