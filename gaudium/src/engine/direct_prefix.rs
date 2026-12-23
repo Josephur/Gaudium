@@ -32,9 +32,201 @@ type Guard<'a> = &'a dyn Fn() -> std::result::Result<(), String>;
 /// Most positions an engine keeps.
 pub(crate) const MAX_SLOTS: u64 = 16;
 
+/// The programs that copy the live state into one place and back, run in order.
 struct Slot {
-    save: PreparedDag,
-    restore: PreparedDag,
+    save: Vec<PreparedDag>,
+    restore: Vec<PreparedDag>,
+}
+
+/// An engine's live state (rings, recurrent state, any row a request reset clears) as the
+/// copies that save it into a place of [`LiveState::bytes`] bytes and restore it from there.
+/// The place holds the spans one after another, in order.
+pub(super) trait LiveState {
+    fn bytes(&self) -> u64;
+    /// `[save, restore]` programs for `place`, prepared now.
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]>;
+}
+
+/// Live state copied span by span in one pipelined program each way.
+pub(super) struct Linear<'a>(pub &'a [Span]);
+
+impl LiveState for Linear<'_> {
+    fn bytes(&self) -> u64 {
+        slot_bytes(self.0)
+    }
+
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
+        let parts = pieces(self.0, place, 1)?;
+        Ok([vec![copy(session, &parts[0], true)?], vec![copy(session, &parts[0], false)?]])
+    }
+}
+
+/// Live state copied by [`transfers`]: evenly spaced spans of one size move as one pitched
+/// transfer, so a state of many layers takes a few commands. `within`: the allocation the live
+/// spans lie in.
+pub(super) struct Compact<'a> {
+    pub live: &'a [Span],
+    pub within: Span,
+}
+
+impl LiveState for Compact<'_> {
+    fn bytes(&self) -> u64 {
+        slot_bytes(self.live)
+    }
+
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
+        let t = transfers(&moves(self.live, place)?, [self.within, place])?;
+        Ok([programs(session, &t, true)?, programs(session, &t, false)?])
+    }
+}
+
+/// `(live, kept)` of every live span, the kept ones one after another in `place`.
+// TODO(rusty-bends-overhaul): the kept spans tile `place` exactly, in order, and none overlaps a
+// live span.
+pub(super) fn moves(live: &[Span], place: Span) -> Result<Vec<(Span, Span)>> {
+    Ok(pieces(live, place, 1)?.remove(0).into_iter().map(|[a, b]| (a, b)).collect())
+}
+
+/// One eDMA transfer of `rows` evenly spaced runs of `width` bytes, `pitch` bytes apart on the
+/// live side (`0`) and on the kept side (`1`); `sides` are the whole extents, gaps included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Transfer {
+    pub sides: [Span; 2],
+    pub rows: u64,
+    pub width: u64,
+    pub pitch: [u64; 2],
+}
+
+/// Rows of one pitched transfer at most (the frame copies of the Qwen3.8 recurrent state, 48
+/// rows, are the largest qualified).
+const PITCHED_ROWS: u64 = 64;
+/// Bytes of one pitched transfer at most: those frame copies move 144 MiB each; parked K/V
+/// chunks move up to 256 MiB (eight 32 MiB rows), so a chunk of 32 caches is four commands.
+const PITCHED_BYTES: u64 = 256 << 20;
+
+impl Transfer {
+    fn contiguous(&self) -> bool {
+        self.rows == 1 || self.pitch == [self.width; 2]
+    }
+
+    /// The transfer live to kept (`save`) or back.
+    fn edma(&self, save: bool) -> Result<EdmaTransfer> {
+        let (a, b) = if save { (0, 1) } else { (1, 0) };
+        if self.contiguous() {
+            let n = u32::try_from(self.rows * self.width)?;
+            return Ok(EdmaTransfer::linear(self.sides[a], self.sides[b], n, Element::U32)?);
+        }
+        Ok(EdmaTransfer::pitched(
+            self.sides[a],
+            self.sides[b],
+            u32::try_from(self.rows)?,
+            u32::try_from(self.width)?,
+            [u32::try_from(self.pitch[a])?, u32::try_from(self.pitch[b])?],
+            Element::U32,
+        )?)
+    }
+}
+
+/// The moves (`(live, kept)`, in order) as few transfers. A run of moves of one width whose live
+/// spans and kept spans are each evenly spaced, rising, and no closer than that width, is one
+/// pitched transfer of up to [`PITCHED_ROWS`] rows and [`PITCHED_BYTES`], an extent below 4 GiB on each side
+/// (inside `within`, the live and the kept allocation); a run contiguous on both sides is one
+/// linear transfer of at most [`LARGEST_COPY`] bytes, and a move longer than that is split.
+// TODO(rusty-bends-overhaul): the transfers copy every byte of every move once and no other
+// byte: each one's rows are exactly a run of consecutive moves (or pieces of one move), and
+// each extent lies inside its allocation.
+pub(super) fn transfers(moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec<Transfer>> {
+    let extent = |side: usize, first: Span, rows: u64, width: u64, pitch: u64| -> Result<Span> {
+        let len = (rows - 1).checked_mul(pitch).and_then(|n| n.checked_add(width)).ok_or("transfer overflow")?;
+        let off = first.address().checked_sub(within[side].address()).ok_or("a transfer outside its allocation")?;
+        Ok(within[side].subspan(off, len)?)
+    };
+    let one = |a: Span, b: Span| -> Result<Transfer> {
+        Ok(Transfer { sides: [extent(0, a, 1, a.bytes(), 0)?, extent(1, b, 1, b.bytes(), 0)?], rows: 1, width: a.bytes(), pitch: [a.bytes(); 2] })
+    };
+    let mut out: Vec<Transfer> = Vec::new();
+    for &(a, b) in moves {
+        if a.bytes() != b.bytes() || a.bytes() == 0 {
+            return Err("a Direct state copy changes size".into());
+        }
+        if a.bytes() > LARGEST_COPY {
+            let mut off = 0;
+            while off < a.bytes() {
+                let n = (a.bytes() - off).min(LARGEST_COPY);
+                out.push(one(a.subspan(off, n)?, b.subspan(off, n)?)?);
+                off += n;
+            }
+            continue;
+        }
+        if let Some(t) = out.last_mut() {
+            let gap = |side: usize, at: Span| -> Option<u64> {
+                let gap = at.address().checked_sub(t.sides[side].address())?;
+                let pitch = if t.rows == 1 { gap } else { t.pitch[side] };
+                (pitch >= t.width && pitch.checked_mul(t.rows) == Some(gap)).then_some(pitch)
+            };
+            if t.width == a.bytes() && t.rows < PITCHED_ROWS && (t.rows + 1) * t.width <= PITCHED_BYTES {
+                if let (Some(p0), Some(p1)) = (gap(0, a), gap(1, b)) {
+                    let rows = t.rows + 1;
+                    let both = [p0, p1] == [t.width; 2];
+                    let fits = |p: u64| (rows - 1) * p + t.width < 1 << 32;
+                    if (!both || rows * t.width <= LARGEST_COPY) && fits(p0) && fits(p1) {
+                        let first = [t.sides[0], t.sides[1]];
+                        *t = Transfer {
+                            sides: [extent(0, first[0], rows, t.width, p0)?, extent(1, first[1], rows, t.width, p1)?],
+                            rows,
+                            width: t.width,
+                            pitch: [p0, p1],
+                        };
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(one(a, b)?);
+    }
+    Ok(out)
+}
+
+/// The transfers in programs, in order: a program holds at most [`COPIES_PER_PROGRAM`] of them,
+/// and none whose extent overlaps another's on either side (each program drains before the
+/// next starts). Returns the index of each program's first transfer.
+// TODO(rusty-bends-overhaul): every transfer is in exactly one program, in order, and no two
+// transfers of one program overlap on either side.
+pub(super) fn program_starts(transfers: &[Transfer]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut open: Vec<[Span; 2]> = Vec::new();
+    for (i, t) in transfers.iter().enumerate() {
+        let clash = open.iter().any(|o| o.iter().any(|x| t.sides.iter().any(|y| x.overlaps(*y))));
+        if open.is_empty() || clash || open.len() >= COPIES_PER_PROGRAM {
+            starts.push(i);
+            open.clear();
+        }
+        open.push(t.sides);
+    }
+    starts
+}
+
+/// Command pages the programs of `transfers`, both ways, take: one per transfer. (The measured
+/// pages of the earlier Qwen3.8 Direct prefix copies, 62 and 126 in 22 and 24 programs, equal
+/// their eDMA commands, linear and pitched alike; a program adds none.)
+pub(super) fn pages(transfers: &[Transfer]) -> usize {
+    2 * transfers.len()
+}
+
+fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
+    let starts = program_starts(transfers);
+    let mut out = Vec::with_capacity(starts.len());
+    for (k, &first) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(transfers.len());
+        let nodes = transfers[first..end]
+            .iter()
+            .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
+            .collect::<Result<Vec<_>>>()?;
+        let program = session.prepare(|_| Ok(nodes))?;
+        session.verify_program(&program)?;
+        out.push(program);
+    }
+    Ok(out)
 }
 
 pub(super) struct Snapshots {
@@ -51,9 +243,16 @@ pub(super) struct Rows {
     pub caches: Vec<Span>,
     pub chunks: u64,
     pub chunk_rows: u64,
+    /// The allocation the caches lie in, when a chunk of every cache moves by [`transfers`]
+    /// (evenly spaced caches: a few pitched transfers), not one linear copy per cache.
+    pub compact: Option<Span>,
 }
 
 impl Rows {
+    fn within(&self) -> Result<Span> {
+        Ok(self.compact.ok_or("no allocation for compact row copies")?)
+    }
+
     /// Bytes of one chunk of one cache, and of one row of it.
     // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size
     // that holds a whole number of bytes per row, and no two caches overlap.
@@ -115,8 +314,48 @@ pub(super) fn park_plan(
         .min(rows.chunks)
         .checked_mul(rows.chunk_rows)
         .ok_or("park rows overflow")?;
-    let cfg = crate::prefix_park::Config { rows: whole, ..*cfg };
-    Ok(park_tier::plan(&cfg, &g, 1, kept, base_planned, usable)?)
+    let asked = *cfg;
+    let cfg = crate::prefix_park::Config { rows: whole, ..asked };
+    park_tier::plan(&cfg, &g, 1, kept, base_planned, usable).map_err(|e| {
+        format!(
+            "{} {:.2} with {} {} ({whole} rows in whole chunks of {}): {e}",
+            crate::prefix_park::FLAG_GB,
+            asked.bytes as f64 / (1u64 << 30) as f64,
+            crate::prefix_park::FLAG_ROWS,
+            asked.rows,
+            rows.chunk_rows,
+        )
+        .into()
+    })
+}
+
+/// The parking plan of a Direct load: the one a worker was `told` (`(parking slots, rows per
+/// slot)`, as its parent planned and admitted it), or what `ask` (`--prefix-park-gb`) gets
+/// beside `base` bytes of the rest of the plan in `usable` HBM (`None`: what is asked). `None`:
+/// nothing is parked.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn park_from(
+    told: Option<(u64, u64)>,
+    ask: Option<&crate::prefix_park::Config>,
+    rows: &Rows,
+    tile: u64,
+    state_bytes: u64,
+    kept: u64,
+    base: u64,
+    usable: Option<u64>,
+) -> Result<Option<ParkPlan>> {
+    Ok(match (told, ask) {
+        (Some((0, _)), _) | (None, None) => None,
+        (Some((n, slot_rows)), _) => {
+            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() };
+            let p = park_plan(&all, rows, tile, state_bytes, kept, 0, None)?;
+            if p.slot_rows() != slot_rows || n > p.slots {
+                return Err("the parking plan a worker was told is not its layout's".into());
+            }
+            Some(ParkPlan { slots: n, ..p })
+        }
+        (None, Some(ask)) => Some(park_plan(ask, rows, tile, state_bytes, kept, base, usable)?),
+    })
 }
 
 /// Parking on a Direct engine: the tier, and its copies, prepared at load.
@@ -126,7 +365,7 @@ struct Parking {
     /// Per parking slot: per chunk, the copies of its rows out to the slot and back.
     chunks: Vec<Vec<[Vec<PreparedDag>; 2]>>,
     /// Per parking slot: the copies of the live state out to the slot and back.
-    state: Vec<[PreparedDag; 2]>,
+    state: Vec<[Vec<PreparedDag>; 2]>,
     /// Bytes of one chunk of every cache, and of the live state.
     chunk_bytes: u64,
     state_bytes: u64,
@@ -167,6 +406,32 @@ fn chunk_pieces(at: &SlotLayout, arena: Span, rows: &Rows, slot: usize, c: u64) 
             Ok([from, to])
         })
         .collect()
+}
+
+/// The transfers of one chunk's `pieces` (`[device, slot]`) of compact rows.
+fn chunk_transfers(pieces: &[[Span; 2]], rows: &Rows, arena: Span) -> Result<Vec<Transfer>> {
+    transfers(&pieces.iter().map(|&[a, b]| (a, b)).collect::<Vec<_>>(), [rows.within()?, arena])
+}
+
+/// Command pages, both ways, of the parking copies [`Parking::prepare`] prepares for compact
+/// `rows` and the compact `live` state (in the same allocation as the rows), with the arena of
+/// `plan` at `arena`.
+pub(super) fn park_pages(rows: &Rows, live: &[Span], plan: ParkPlan, arena: Span) -> Result<usize> {
+    let at = SlotLayout { base: arena.address(), plan };
+    let tiles = rows.chunk_rows / plan.tile.max(1);
+    if tiles == 0 || arena.bytes() != plan.bytes() {
+        return Err("the parking plan is not this engine's".into());
+    }
+    let mut n = 0;
+    for i in 0..plan.slots as usize {
+        for c in 0..plan.cap_tiles / tiles {
+            n += pages(&chunk_transfers(&chunk_pieces(&at, arena, rows, i, c)?, rows, arena)?);
+        }
+        let slot = at.slot_addr(i)? - arena.address();
+        let place = arena.subspan(slot + at.state_off(), slot_bytes(live))?;
+        n += pages(&transfers(&moves(live, place)?, [rows.within()?, place])?);
+    }
+    Ok(n)
 }
 
 /// `(from, to)` linear copies of `pieces` (`[device, slot]`) out to the slot (`save`) or back,
@@ -219,9 +484,9 @@ fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) ->
 }
 
 impl Parking {
-    fn prepare(session: &mut DagSession, rows: Rows, live: &[Span], plan: ParkPlan, guard: Guard) -> Result<Self> {
+    fn prepare(session: &mut DagSession, rows: Rows, live: &dyn LiveState, plan: ParkPlan, guard: Guard) -> Result<Self> {
         let (chunk_bytes, _) = rows.chunk_bytes()?;
-        let state_bytes = slot_bytes(live);
+        let state_bytes = live.bytes();
         let tiles = rows.chunk_rows / plan.tile.max(1);
         if plan.slots == 0
             || plan.state_bytes != state_bytes
@@ -241,18 +506,22 @@ impl Parking {
             for c in 0..plan.cap_tiles / tiles {
                 guard()?;
                 let parts = chunk_pieces(&at, arena, &rows, i, c)?;
-                per.push([chunk_copies(session, &parts, true)?, chunk_copies(session, &parts, false)?]);
+                per.push(if rows.compact.is_some() {
+                    let t = chunk_transfers(&parts, &rows, arena)?;
+                    [programs(session, &t, true)?, programs(session, &t, false)?]
+                } else {
+                    [chunk_copies(session, &parts, true)?, chunk_copies(session, &parts, false)?]
+                });
             }
             chunks.push(per);
             let slot = at.slot_addr(i)? - arena.address();
-            let parts = pieces(live, arena.subspan(slot + at.state_off(), state_bytes)?, 1)?;
-            state.push([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?]);
+            state.push(live.copies(session, arena.subspan(slot + at.state_off(), state_bytes)?)?);
         }
         Ok(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes })
     }
 
     fn programs(&self) -> impl Iterator<Item = &PreparedDag> {
-        self.chunks.iter().flatten().flatten().flatten().chain(self.state.iter().flatten())
+        self.chunks.iter().flatten().flatten().flatten().chain(self.state.iter().flatten().flatten())
     }
 }
 
@@ -262,7 +531,7 @@ struct DirectSite<'a> {
     table: &'a mut PrefixCache,
     slots: &'a [Slot],
     chunks: &'a [Vec<[Vec<PreparedDag>; 2]>],
-    state: &'a [[PreparedDag; 2]],
+    state: &'a [[Vec<PreparedDag>; 2]],
     rows: &'a Rows,
     chunk_bytes: u64,
     state_bytes: u64,
@@ -300,14 +569,20 @@ impl DirectSite<'_> {
     fn copy_kept(&mut self, i: usize, save: bool) -> Result<()> {
         let slots = self.slots;
         let slot = slots.get(i).ok_or("invalid Direct prefix slot")?;
-        run_checked(self.session, if save { &slot.save } else { &slot.restore }, self.guard)
+        for program in if save { &slot.save } else { &slot.restore } {
+            run_checked(self.session, program, self.guard)?;
+        }
+        Ok(())
     }
 
     /// Runs the copy of the live state out to parking slot `slot` (`save`) or back.
     fn copy_state(&mut self, slot: usize, save: bool) -> Result<()> {
         let state = self.state;
         let pair = state.get(slot).ok_or("no such parking slot")?;
-        run_checked(self.session, &pair[usize::from(!save)], self.guard)
+        for program in &pair[usize::from(!save)] {
+            run_checked(self.session, program, self.guard)?;
+        }
+        Ok(())
     }
 }
 
@@ -436,17 +711,38 @@ impl Snapshots {
     }
 
     /// Allocate a slot for each position `table` keeps, and prepare its copies of `live`.
-    pub(super) fn prepare(session: &mut DagSession, table: PrefixCache, live: &[Span], guard: Guard) -> Result<Self> {
+    pub(super) fn prepare(session: &mut DagSession, table: PrefixCache, live: &dyn LiveState, guard: Guard) -> Result<Self> {
         let count = table.slot_count();
         if count == 0 {
             return Ok(Self::off());
         }
         guard()?;
-        let pool = session.alloc_hbm(slot_bytes(live) * count)?;
+        let pool = session.alloc_hbm(live.bytes() * count)?;
+        Self::prepare_in(session, table, live, pool.span(), guard)
+    }
+
+    /// [`Self::prepare`] with the slots in `pool`, planned with the engine's own memory: one
+    /// slot of `live.bytes()` after another, nothing else.
+    pub(super) fn prepare_in(
+        session: &mut DagSession,
+        table: PrefixCache,
+        live: &dyn LiveState,
+        pool: Span,
+        guard: Guard,
+    ) -> Result<Self> {
+        let count = table.slot_count();
+        let bytes = live.bytes();
+        if count == 0 {
+            return Ok(Self::off());
+        }
+        if bytes == 0 || bytes.checked_mul(count) != Some(pool.bytes()) {
+            return Err("invalid Direct prefix allocation".into());
+        }
         let mut slots = Vec::with_capacity(count as usize);
-        for pieces in pieces(live, pool.span(), count)? {
+        for i in 0..count {
             guard()?;
-            slots.push(Slot { save: copy(session, &pieces, true)?, restore: copy(session, &pieces, false)? });
+            let [save, restore] = live.copies(session, pool.subspan(i * bytes, bytes)?)?;
+            slots.push(Slot { save, restore });
         }
         Ok(Self { table, slots, park: None })
     }
@@ -457,11 +753,11 @@ impl Snapshots {
         mut self,
         session: &mut DagSession,
         rows: Rows,
-        live: &[Span],
+        live: &dyn LiveState,
         plan: ParkPlan,
         guard: Guard,
     ) -> Result<Self> {
-        if self.slots.is_empty() || plan.tile != self.table.tile() || slot_bytes(live) != plan.state_bytes {
+        if self.slots.is_empty() || plan.tile != self.table.tile() || live.bytes() != plan.state_bytes {
             return Err("prefix parking needs the kept positions it was planned with".into());
         }
         self.park = Some(Parking::prepare(session, rows, live, plan, guard)?);
@@ -487,9 +783,8 @@ impl Snapshots {
     }
 
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
-        for slot in &self.slots {
-            session.verify_program(&slot.save)?;
-            session.verify_program(&slot.restore)?;
+        for program in self.slots.iter().flat_map(|s| s.save.iter().chain(&s.restore)) {
+            session.verify_program(program)?;
         }
         for program in self.park.iter().flat_map(Parking::programs) {
             session.verify_program(program)?;
@@ -497,20 +792,32 @@ impl Snapshots {
         Ok(())
     }
 
-    fn run(&self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
+    /// Copies the live state into kept slot `index` (`save`) or back.
+    pub(super) fn run(&self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
         let slot = self.slots.get(index).ok_or("invalid Direct prefix slot")?;
-        run_checked(session, if save { &slot.save } else { &slot.restore }, guard)
+        for program in if save { &slot.save } else { &slot.restore } {
+            run_checked(session, program, guard)?;
+        }
+        Ok(())
+    }
+
+    /// The table of kept positions, for an engine that plans its requests itself.
+    pub(super) fn table_mut(&mut self) -> &mut PrefixCache {
+        &mut self.table
     }
 
     /// Prefix parking before the plan: the held prompt goes to a parking slot when this request
     /// drops it, and a parked prompt this one starts like comes back when it resumes further
     /// than what the card holds. Returns what [`PrefixCache::plan_from`] takes after a restore.
-    fn unpark(
+    /// `may_park`: the held prompt may be parked (its kept state is one a later request can
+    /// take whatever it asks for).
+    pub(super) fn unpark(
         &mut self,
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
         wanted: bool,
+        may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
         let Some(p) = self.park.as_mut() else {
@@ -527,7 +834,11 @@ impl Snapshots {
             state_bytes: p.state_bytes,
             guard,
         };
-        p.tier.begin_request(&mut site, prompt, images, wanted, false)?;
+        if may_park {
+            p.tier.begin_request(&mut site, prompt, images, wanted, false)?;
+        } else {
+            p.tier.skip_park();
+        }
         Ok(p.tier.restore_request(&mut site, prompt, images, wanted, false)?)
     }
 
@@ -545,7 +856,7 @@ impl Snapshots {
         if self.slots.is_empty() {
             return Ok(Plan::default());
         }
-        let restored = self.unpark(session, prompt, images, wanted, guard)?;
+        let restored = self.unpark(session, prompt, images, wanted, true, guard)?;
         let plan = self.table.plan_from(prompt, images, wanted, false, restored);
         if plan.resume >= prompt.len() as u64
             || (plan.resume > 0) != plan.resume_slot.is_some()
@@ -631,6 +942,81 @@ mod tests {
         assert!(pieces(&live, pool, 2).is_err());
         assert!(pieces(&[], pool, 3).is_err());
         assert!(pieces(&[live[0], pool.subspan(0, b).unwrap()], pool, 3).is_err());
+    }
+
+    /// The `(from, to, bytes)` runs a list of transfers copies live to kept.
+    fn runs(t: &[Transfer]) -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        for x in t {
+            for r in 0..x.rows {
+                out.push((x.sides[0].address() + r * x.pitch[0], x.sides[1].address() + r * x.pitch[1], x.width));
+            }
+        }
+        out
+    }
+
+    // Evenly spaced moves of one width are one pitched transfer, contiguous ones one linear
+    // copy of at most 32 MiB, and no transfer passes its limits; every byte moves once.
+    #[test]
+    fn transfers_cover_every_move_once_within_their_limits() {
+        const MIB: u64 = 1 << 20;
+        let mut live = Arena::hbm(0x1001_6000_0000_0000, 6 << 30).unwrap();
+        let mut kept = Arena::hbm(0x1001_6000_0000_0000 + (6 << 30), 2 << 30).unwrap();
+        let (within, place) = (live.backing(), kept.backing());
+        let mut moves = Vec::new();
+        let mut add = |live: &mut Arena, kept: &mut Arena, n: u64, width: u64, gap: u64| {
+            for _ in 0..n {
+                let a = live.persistent(width, CACHE_LINE).unwrap();
+                live.persistent(gap, CACHE_LINE).unwrap();
+                moves.push((a, kept.persistent(width, CACHE_LINE).unwrap()));
+            }
+        };
+        add(&mut live, &mut kept, 48, 3 * MIB, MIB); // a frame: one pitched transfer
+        add(&mut live, &mut kept, 10, MIB, 128); // spaced: one
+        add(&mut live, &mut kept, 40, 8 * MIB, 128); // 8 MiB rows: 256 MiB a transfer
+        add(&mut live, &mut kept, 3, 100 * MIB, 128); // longer than 32 MiB: split, linear
+        add(&mut live, &mut kept, 9, 32 * MIB, 512 * MIB - 32 * MIB); // pitch 512 MiB: 8 rows below 4 GiB
+        let t = transfers(&moves, [within, place]).unwrap();
+        let mut want = Vec::new();
+        for &(a, b) in &moves {
+            let mut off = 0;
+            while off < a.bytes() {
+                let n = (a.bytes() - off).min(32 * MIB);
+                want.push((a.address() + off, b.address() + off, n));
+                off += n;
+            }
+        }
+        // (a pitched run joins pieces of one size; compare by bytes covered in order)
+        let flat = |v: &[(u64, u64, u64)]| v.iter().flat_map(|&(a, b, n)| (0..n / CACHE_LINE).map(move |i| (a + i * CACHE_LINE, b + i * CACHE_LINE))).collect::<Vec<_>>();
+        assert_eq!(flat(&runs(&t)), flat(&want));
+        for x in &t {
+            assert!(x.rows <= PITCHED_ROWS && x.rows * x.width <= PITCHED_BYTES);
+            assert!((x.rows - 1) * x.pitch[0] + x.width < 1 << 32 && (x.rows - 1) * x.pitch[1] + x.width < 1 << 32);
+            assert!(!x.contiguous() || x.rows * x.width <= LARGEST_COPY);
+            assert!(x.pitch[0] >= x.width && x.pitch[1] >= x.width);
+            for (side, all) in x.sides.iter().zip([within, place]) {
+                assert!(side.address() >= all.address() && side.address() + side.bytes() <= all.address() + all.bytes());
+            }
+        }
+        assert_eq!(t.iter().filter(|x| x.width == 3 * MIB).count(), 1);
+        assert_eq!(t.iter().filter(|x| x.width == 8 * MIB).count(), 2);
+        // the last nine moves: 8 rows reach 256 MiB, the ninth is a transfer of its own
+        assert_eq!(t[t.len() - 2..].iter().map(|x| (x.rows, x.pitch[0])).collect::<Vec<_>>(), [(8, 512 * MIB), (1, 32 * MIB)]);
+        // programs: at most 32 transfers, none overlapping another of its program
+        let starts = program_starts(&t);
+        assert_eq!(starts[0], 0);
+        for (k, &first) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(t.len());
+            assert!(end > first && end - first <= COPIES_PER_PROGRAM);
+            for i in first..end {
+                for j in first..i {
+                    assert!(t[i].sides.iter().all(|a| t[j].sides.iter().all(|b| !a.overlaps(*b))));
+                }
+            }
+        }
+        assert_eq!(pages(&t), 2 * t.len());
+        // a move that changes size is refused
+        assert!(transfers(&[(moves[0].0, moves[1].1.subspan(0, MIB).unwrap())], [within, place]).is_err());
     }
 
     // ---- parking ----
@@ -970,7 +1356,7 @@ mod tests {
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap();
         let caches: Vec<Span> = (0..3).map(|_| arena.persistent(4 * chunk, CACHE_LINE).unwrap()).collect();
         let live = [arena.persistent(8192, CACHE_LINE).unwrap(), arena.persistent(4096, CACHE_LINE).unwrap()];
-        let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024 };
+        let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
         assert_eq!(rows.chunk_bytes().unwrap(), (chunk, 64));
         let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500, copy: Default::default() };
         let plan = park_plan(&ask, &rows, 256, slot_bytes(&live), 4, 0, None).unwrap();

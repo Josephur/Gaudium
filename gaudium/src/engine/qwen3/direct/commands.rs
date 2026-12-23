@@ -114,7 +114,17 @@ pub(super) struct Profile {
     pub images: bool,
     /// Layers and patch slots of the on-card vision encoder; none with a host one.
     pub encoder: Option<[usize; 2]>,
+    /// Command pages of the prefix parking copies (`reuse::pages`).
+    pub park: usize,
 }
+
+/// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
+/// At 262,144: three kept positions and the exact end of both banks, what the copies take
+/// (`reuse::pages`, 64 with a drafter, 24 for a seed). At 4,096 the measured pages of the
+/// earlier copies; one kept position and the end take fewer (52, 28 for a seed), and the larger
+/// bill keeps the command sets that load was measured with.
+// TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
+pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
 
 /// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
 /// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
@@ -151,7 +161,9 @@ impl Profile {
             (false, false) => 12202,
         };
         CommandFootprint {
-            command_pages: commands + if self.prefix { 126 } else { 0 } + self.encoder_pages().command_pages,
+            command_pages: commands
+                + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
+                + self.encoder_pages().command_pages,
             kernel_windows: if self.fp8 { 32 } else { 30 } + self.encoder_pages().kernel_windows,
         }
     }
@@ -245,7 +257,7 @@ impl Profile {
                 + tall
                 + split
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
-                + if self.prefix { 62 } else { 0 }
+                + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
             kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
@@ -328,6 +340,7 @@ mod tests {
             prefix: mask & 2 != 0,
             images: mask & 4 != 0,
             encoder: None,
+            park: 0,
         })
     }
 
@@ -352,10 +365,10 @@ mod tests {
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
                 (true, false, false) => (31884, 0x43),
-                (true, true, false) => (31842, 0x0b),
+                (true, true, false) => (31844, 0x0b),
                 (true, false, true) => (31872, 0x43),
-                (true, true, true) => (31816, 0x0b),
-                (false, prefix, _) => (31041 - if prefix { 0 } else { 62 }, 0x5f),
+                (true, true, true) => (31818, 0x0b),
+                (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!(last.plan.footprint().command_pages, pages);

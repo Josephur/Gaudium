@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERC");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERD");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -359,7 +359,7 @@ impl GenEngine for Worker {
         self.ledger
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
-        self.prefix
+        self.ds.as_ref().map_or(self.prefix, |client| client.prefix)
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())

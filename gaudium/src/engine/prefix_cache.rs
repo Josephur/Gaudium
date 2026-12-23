@@ -592,6 +592,17 @@ impl PrefixCache {
         }
     }
 
+    /// A position the plan keeps in `slot` that the prefill went past without writing it (an
+    /// engine whose prompt parts end only on some tile boundaries): that slot alone is dropped,
+    /// and the plan's other positions are still written and committed by `tiles_done`.
+    // TODO(rusty-bends-overhaul): a slot whose write was begun and never ran is never readable,
+    // and dropping it changes no other slot.
+    pub fn skip_capture(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.state = pc_abort(s.state);
+        }
+    }
+
     /// The prefill ended with `rows` rows of `prompt` written (all of it, or the whole tiles a
     /// cancelled prefill finished): positions whose tile did not finish are dropped.
     pub fn prefill_end(&mut self, prompt: &[i32], images: &[ImageId], rows: u64) {

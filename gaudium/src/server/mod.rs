@@ -2872,6 +2872,7 @@ fn engine_config_of(
     qcfg.live_patches = crate::weight_patch::options().live_for(id);
     qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
+    qcfg.park = crate::prefix_park::config_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;

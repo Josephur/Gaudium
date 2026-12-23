@@ -18,6 +18,7 @@ use crate::engine::direct_vit::{
     qwen_vl::{self, Encoder, Fault, QwenVision},
     DirectVit, Tower,
 };
+use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
@@ -185,7 +186,7 @@ pub(super) struct Runner<'a> {
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
-    cache: Option<super::snapshot::Cache>,
+    cache: Option<super::reuse::Reuse>,
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
@@ -197,6 +198,8 @@ pub(super) struct Runner<'a> {
     values8_done: step::pages::Values8,
     // Rows of the drafter's context rings (0 = linear caches).
     draft_ring: u64,
+    /// Drafter context rows a proposal reads behind its position (0 without a drafter).
+    draft_window: usize,
     // Prompt positions below this bound need no drafter context in this
     // request: later prompt rows overwrite their ring slots.
     draft_skip: usize,
@@ -210,7 +213,7 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
 
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-fn tall_pairs(long: bool, fp8: bool) -> bool {
+pub(super) fn tall_pairs(long: bool, fp8: bool) -> bool {
     long && fp8 && super::layout::pair512() && step::list_order() && step::row_split()
 }
 
@@ -942,6 +945,7 @@ fn plan(
     l: &Layout,
     extra: u64,
     tower: Option<&Tower>,
+    park: Option<&ParkPlan>,
     plan: StockCommandPlan,
 ) -> Result<crate::engine::mem_report::MemReport> {
     let (_, ledger) = memory(l, extra, plan)?;
@@ -952,7 +956,30 @@ fn plan(
         report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
         report.add(CatScratch, "vision workspace", "encoder activations", scratch);
     }
+    if let Some(p) = park {
+        report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
+    }
     Ok(report)
+}
+
+/// The memory report's line of the parked prompts.
+const PARK_PART: &str = "kv-park";
+
+/// The command profile of a load (`images`: its text-and-image programs), with the pages of
+/// the parking copies of `park`.
+fn command_profile(
+    model: &super::ModelSpec,
+    l: &Layout,
+    prefix: bool,
+    images: bool,
+    tower: Option<&Tower>,
+    park: Option<&ParkPlan>,
+) -> Result<commands::Profile> {
+    let park = match park {
+        Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
+        _ => 0,
+    };
+    Ok(commands::Profile { fp8: model.fp8_weights, prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1035,17 +1062,23 @@ pub(super) fn run(
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
-    let choices = commands::Profile {
-        fp8: load.model.fp8_weights,
-        prefix: cfg.prefix_slots != 0,
-        images: load.vision.is_some(),
-        encoder: tower.as_ref().map(Tower::extent),
+    // a worker parks what its parent planned and admitted (`park_told`)
+    let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
+    let choices = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?
+        .for_context(layout.long())?;
+    if park.is_some() {
+        let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
+            .for_context(layout.long())?;
+        let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
+        if a != b {
+            eprintln!("[gaudium] Direct {source} prefix park: its copies leave command sets {:03x} where the load prepares {a:03x} without them", b);
+        }
     }
-    .for_context(layout.long())?;
     let offers = choices.iter().map(|c| c.plan).collect::<Vec<_>>();
     let largest = *offers.last().ok_or("no Direct command plans")?;
     let (mut config, _) = memory(&layout, extra, largest)?;
     config.hbm_bytes += encoder_split(tower.as_ref())?.iter().sum::<u64>();
+    config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     let config = config.validate()?;
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
@@ -1082,7 +1115,7 @@ pub(super) fn run(
             .copied()
             .ok_or("unrecognized Direct command capacity")?;
         let coverage = choice.coverage;
-        let report = plan(&layout, extra, tower.as_ref(), choice.plan)?;
+        let report = plan(&layout, extra, tower.as_ref(), park.as_ref(), choice.plan)?;
         let ledger = report.totals();
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
@@ -1479,7 +1512,7 @@ pub(super) fn run(
         let clear = super::clear::Reset::build(&mut s, slab, &layout, &lease)?;
         lease.before_program()?;
         let before_cache = s.free_command_pages();
-        let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())
+        let cache = super::reuse::Reuse::build(&mut s, &layout, slab.span(), load.model.fp8_weights, park, &lease)
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
         let actual = s.command_footprint();
         choice.verify(actual)?;
@@ -1523,6 +1556,10 @@ pub(super) fn run(
                 super::engine::Proposals::DSpine { dc, .. } => dc.ring,
                 super::engine::Proposals::Seed { .. } => 0,
             },
+            draft_window: match &load.proposals {
+                super::engine::Proposals::DSpine { dc, .. } => dc.window as usize,
+                super::engine::Proposals::Seed { .. } => 0,
+            },
             draft_skip: 0,
         };
         runner.verify()?;
@@ -1562,13 +1599,20 @@ pub(super) fn run(
                     source
                 },
             );
-            let result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            if let Some(cache) = runner.cache.as_mut() {
+                // a cancelled pass keeps its drained rows; any other end keeps nothing
+                cache.close(matches!(result, Ok(Event::Done(..))));
+                if let Ok(Event::Done(_, _, prefix)) = &mut result {
+                    *prefix = cache.stats();
+                }
+            }
             if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
             live.end_request_with(match &result {
-                Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(_, _)) => "done",
+                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
+                Ok(Event::Done(..)) => "done",
                 _ => "error",
             });
             match result {
@@ -1668,7 +1712,7 @@ fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
     signals::term_requested() || flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
-    Event::Done(Box::new(report), vision)
+    Event::Done(Box::new(report), vision, None)
 }
 
 // TODO(rusty-bends-overhaul): only overlap a drained prefix with a
@@ -1797,6 +1841,12 @@ impl Runner<'_> {
         } else {
             self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
         }
+        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
+        if let Some(cache) = self.cache.as_mut() {
+            // parking copies go through the live state, which the reset clears next
+            cache.before_reset(self.s, self.lease, &r.prompt, reuse_allowed, r.positions)?;
+            report.park = cache.park_last();
+        }
         self.reset()?;
         let mut reader = Readout::new(p, prompt, load.model.vocab);
         let remote = load.remote.as_deref();
@@ -1812,25 +1862,13 @@ impl Runner<'_> {
         let mut policy = WidthPolicy::with_cost(&r.widths, self.cost.clone());
         let mut pos = 0usize;
         let mut odd = false;
-        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
-        if reuse_allowed {
-            if let Some(cache) = self.cache.as_mut() {
-                let found = cache.resume(self.s, self.lease, &r.prompt, spine, self.fp8, r.positions)?;
-                report.prefix_common = found.common as u64;
-                report.reused_tokens = found.rows as u64;
-                if found.rows > 0 {
-                    pos = found.rows.min(prompt - 1);
-                    odd = if found.rows == prompt {
-                        found.odd
-                    } else {
-                        !found.odd
-                    };
-                }
-            }
-        }
-        if !reuse_allowed {
-            if let Some(cache) = &mut self.cache {
-                cache.retire();
+        if let Some(cache) = self.cache.as_mut() {
+            let found = cache.begin(self.s, self.lease, &r.prompt, reuse_allowed, spine, self.layout.seed, r.positions)?;
+            report.prefix_common = found.common as u64;
+            report.reused_tokens = found.rows as u64;
+            if found.rows > 0 {
+                pos = found.rows.min(prompt - 1);
+                odd = found.odd;
             }
         }
         if let Some(t) = readouts.as_mut() {
@@ -2018,13 +2056,15 @@ impl Runner<'_> {
                         )
                     })?
                 };
-                if reuse_allowed {
-                    if let Some(cache) = self.cache.as_mut() {
-                        if pos + covered == prompt {
-                            cache.save(self.s, self.lease, &r.prompt, odd, spine, r.positions)?;
-                        } else if pair.is_some() || tall_pair || self.layout.long() {
-                            cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
-                        }
+                if let Some(cache) = self.cache.as_mut() {
+                    let end = pos + covered;
+                    // the state a cold read reaches at a boundary: a full pair (any tile of a
+                    // long context), with every drafter context row a resume reads
+                    let pairs = pair.is_some() || tall_pair || self.layout.long();
+                    let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
+                    cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
+                    if end == prompt {
+                        cache.save_end(self.s, self.lease, &r.prompt, odd)?;
                     }
                 }
                 ans
@@ -2441,27 +2481,54 @@ pub(super) fn plans(
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.
-    let mut choices = Vec::new();
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let tower = vision_tower(cfg, vs.as_ref())?;
-    for visual in [false, true] {
-        if images.is_some_and(|value| value != visual) {
-            continue;
+    let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
+        let mut choices = Vec::new();
+        for visual in [false, true] {
+            if images.is_some_and(|value| value != visual) {
+                continue;
+            }
+            let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
+            choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
         }
-        let p = commands::Profile {
-            fp8: model.fp8_weights,
-            prefix: cfg.prefix_slots != 0,
-            images: visual,
-            encoder: tower.as_ref().filter(|_| visual).map(Tower::extent),
-        };
-        choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
+        choices
+            .into_iter()
+            .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), park, choice.plan))
+            .collect()
+    };
+    let park = park_plan(cfg, model, source, profile)?;
+    base(park.as_ref())
+}
+
+/// The load asks for prefix parking, or was told what to park.
+fn parks(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)
+}
+
+/// The prefix parking of a load of `cfg`: what its parent told a worker, or what is asked
+/// beside the largest plan without it (text or images).
+pub(super) fn park_plan(
+    cfg: &crate::engine::EngineConfig,
+    model: &super::ModelSpec,
+    source: &super::engine::Proposals,
+    profile: bool,
+) -> Result<Option<ParkPlan>> {
+    if !parks(cfg) {
+        return Ok(None);
     }
-    choices
-        .into_iter()
-        .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), choice.plan))
-        .collect()
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    if cfg.park_told.is_some() {
+        return super::reuse::park_for(cfg, &layout, model.fp8_weights, 0);
+    }
+    let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
+        .iter()
+        .map(|r| r.total_bytes())
+        .max()
+        .unwrap_or(0);
+    super::reuse::park_for(cfg, &layout, model.fp8_weights, rest)
 }
 
 #[cfg(test)]
