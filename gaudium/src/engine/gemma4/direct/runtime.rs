@@ -45,7 +45,7 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64) -> std::result::Result<
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
-    r.add(CatWeights, "target weights", "padded BF16 matrices and norms", b.weights);
+    r.add(CatWeights, "target weights", "BF16 matrices and norms", b.weights);
     if b.draft > 0 {
         r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
     }

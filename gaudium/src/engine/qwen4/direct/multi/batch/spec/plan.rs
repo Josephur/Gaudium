@@ -26,7 +26,7 @@ impl B2SpecPlan {
     }
 
     // TODO(rusty-bends-overhaul): Account every target, drafter, padding and SCAL byte once,
-    // verify `hbm_bytes + RESERVE_BYTES <= HBM_LIMIT_BYTES`, and forbid duplicate tap slabs.
+    // verify `hbm_bytes + RESERVE_BYTES <= direct_hbm::limit()`, and forbid duplicate tap slabs.
     pub(super) fn from_parts(two_slot: TwoSlotPlans, draft: BatchedPlans) -> Result<Self> {
         use crate::verified::HbmCat::*;
         if two_slot.capture_taps() || two_slot.tap_bytes != 0 {
@@ -52,11 +52,12 @@ impl B2SpecPlan {
         let reserved = hbm_bytes
             .checked_add(RESERVE_BYTES)
             .ok_or("B=2 speculative HBM reserve overflow")?;
-        if reserved > HBM_LIMIT_BYTES {
+        let limit = crate::engine::direct_hbm::limit()?;
+        if reserved > limit {
             return Err(format!(
-                "q4 direct B=2 speculative plan needs {:.2} GiB including reserve, exceeds {:.2} GiB budget",
-                reserved as f64 / (1u64 << 30) as f64,
-                HBM_LIMIT_BYTES as f64 / (1u64 << 30) as f64,
+                "q4 direct B=2 speculative plan needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
+                crate::engine::direct_hbm::gib(reserved),
+                crate::engine::direct_hbm::gib(limit),
             )
             .into());
         }
