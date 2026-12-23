@@ -18,7 +18,7 @@ use super::{layout::Layout, runtime::{self, Runner}};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply},
-    direct_lanes::{copy_pages, LaneEngine, LaneLoop, LaneStage, StagePairs},
+    direct_lanes::{copy_pages, LaneEngine, LaneLoop, LaneStage, StagePairs, Stride},
     direct_load,
     direct_owner::LaneViews,
     lane_reuse::Kept,
@@ -1284,7 +1284,7 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     /// Reads the tile one lane would read next.
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, alone: bool) -> Result<usize> {
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize> {
         self.runner.lease.before_program()?;
         let at = self.reading[lane];
         let fresh = self.lanes.stage.stage(self.runner.s, lane, base, usize::from(at.odd))?;
@@ -1292,7 +1292,7 @@ impl LaneEngine for Engine<'_, '_> {
         if fresh {
             self.runner.reset()?;
         }
-        let read = self.runner.read_tile(prompt, base, at.odd, alone)?;
+        let read = self.runner.read_tile(prompt, base, at.odd, stride)?;
         self.lanes.stage.read(lane, read.end, usize::from(read.odd))?;
         self.reading[lane] = Reading { odd: read.odd, row: read.row, whole: read.whole, ..at };
         Ok(read.end)

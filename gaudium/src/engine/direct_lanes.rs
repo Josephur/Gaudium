@@ -344,6 +344,51 @@ struct Prefilling {
     expected: usize,
 }
 
+/// How much of a prompt one turn reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stride {
+    /// No lane writes, so nobody waits: two tiles may run together.
+    Free,
+    /// One tile.
+    Tile,
+    /// Half a tile, where the engine has one: lanes write, and a whole one takes long here.
+    Half,
+}
+
+/// The longest a prompt tile may keep writing lanes waiting before it is halved.
+const LONG_TILE: Duration = Duration::from_millis(200);
+
+/// From which row on a whole prompt tile takes longer than [`LONG_TILE`], by the tiles read so far:
+/// a tile takes longer the more rows are before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TilePace(Option<usize>);
+
+impl TilePace {
+    // TODO(rusty-bends-overhaul): a tile is halved only while lanes write, and only from a row on
+    // where a tile was measured to take long.
+    fn stride(self, base: usize, writing: bool) -> Stride {
+        match self.0 {
+            _ if !writing => Stride::Free,
+            Some(slow) if base >= slow => Stride::Half,
+            _ => Stride::Tile,
+        }
+    }
+
+    /// The rows `from..to` took `took`; a whole tile has `tile`. Two tiles that ran together, or the
+    /// short last one, say nothing about one.
+    fn read(&mut self, from: usize, to: usize, tile: usize, took: Duration) {
+        let rows = to - from;
+        if rows > tile || rows * 2 < tile {
+            return;
+        }
+        if took.mul_f64(tile as f64 / rows as f64) > LONG_TILE {
+            self.0 = Some(self.0.map_or(from, |slow| slow.min(from)));
+        } else if self.0.is_some_and(|slow| from >= slow) {
+            self.0 = Some(to);
+        }
+    }
+}
+
 /// The lanes of an engine that reads tiles: whose prompts are read, and the shared slice schedule that gives
 /// the card to one prompt tile or one step of the decoding lanes at a time.
 struct Tiles {
@@ -352,11 +397,12 @@ struct Tiles {
     pre: Vec<Option<Prefilling>>,
     /// The rows the lanes keep between requests (`None`: none).
     reuse: Option<LaneReuse>,
+    pace: TilePace,
 }
 
 impl Tiles {
     fn new(lanes: usize, reuse: Option<LaneReuse>) -> Self {
-        Self { drv: SliceDriver::new(lanes), table: LaneTable::new(lanes), pre: (0..lanes).map(|_| None).collect(), reuse }
+        Self { drv: SliceDriver::new(lanes), table: LaneTable::new(lanes), pre: (0..lanes).map(|_| None).collect(), reuse, pace: TilePace::default() }
     }
 
     /// Where each lane's step row goes when it does not decode: behind the rows read of its prompt,
@@ -393,8 +439,8 @@ pub(super) trait LaneEngine {
         Ok(())
     }
     /// Reads the next tile of a prompt from row `base` on; `prompt` ends with its last tiled row.
-    /// `alone`: no lane decodes, so nobody waits for this tile. Returns the rows read by now.
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, alone: bool) -> Result<usize>;
+    /// Returns the rows read by now.
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize>;
     /// The tiles have read lane `lane`'s rows `0..rows`.
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()>;
     /// Lane `lane`'s prompt is given up, and nothing of it kept.
@@ -445,6 +491,7 @@ struct LaneCard<'a, E> {
     engine: &'a mut E,
     table: &'a mut LaneTable,
     reuse: &'a mut Option<LaneReuse>,
+    pace: &'a mut TilePace,
 }
 
 /// A prompt as the tables of kept rows compare it.
@@ -492,14 +539,16 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
             self.begin(lane, pre).map_err(|e| format!("lane {lane} prompt start: {e}"))?;
         }
         let base = pre.done;
-        let alone = self.table.batch().is_empty();
+        let stride = self.pace.stride(base, !self.table.batch().is_empty());
+        let began = Instant::now();
         pre.done = self
             .engine
-            .prompt_tile(lane, &pre.lane.prompt[..pre.rows], base, alone)
+            .prompt_tile(lane, &pre.lane.prompt[..pre.rows], base, stride)
             .map_err(|e| format!("lane {lane} prompt tile at {base}: {e}"))?;
         if pre.done <= base || pre.done > pre.rows {
             return Err(format!("lane {lane} read a tile from row {base} to {} of {}", pre.done, pre.rows));
         }
+        self.pace.read(base, pre.done, pre.tile, began.elapsed());
         let whole = self.engine.state_is_whole(lane);
         if let Some(slot) = self.reuse.as_mut().and_then(|r| r.read(lane, base, pre.done, whole)) {
             self.engine.keep(slot).map_err(|e| format!("lane {lane} kept position: {e}"))?;
@@ -584,7 +633,7 @@ impl LaneLoop {
                     }
                 }
             }
-            *t = Tiles::new(self.slots.len(), t.reuse.take());
+            *t = Tiles { pace: t.pace, ..Tiles::new(self.slots.len(), t.reuse.take()) };
         }
     }
 
@@ -620,7 +669,7 @@ impl LaneLoop {
             } else if let Some(t) = &mut self.tiles {
                 if let Some(mut p) = t.pre.get_mut(lane).and_then(Option::take) {
                     // (every tile ran to completion: nothing of it is in flight)
-                    let mut card = LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse };
+                    let mut card = LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse, pace: &mut t.pace };
                     t.drv.settle(&mut card, None, &t.pre)?;
                     if p.begun {
                         // It is read up to the next row its state can be kept at.
@@ -654,7 +703,7 @@ impl LaneLoop {
             match &mut self.tiles {
                 None => self.slots[admit.lane] = Some(st),
                 Some(t) => {
-                    t.drv.settle(&mut LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse }, None, &t.pre)?;
+                    t.drv.settle(&mut LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse, pace: &mut t.pace }, None, &t.pre)?;
                     t.table.admit(admit.lane, false).map_err(lanes_err)?;
                     let rows = engine.tiled_rows(st.prompt.len());
                     let tile = engine.tile_rows().ok_or("an engine without tiles was given one")?;
@@ -676,7 +725,7 @@ impl LaneLoop {
         let mut parked = Vec::new();
         if let Some(t) = &mut self.tiles {
             let decoding = self.slots.iter().any(Option::is_some);
-            let mut card = LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse };
+            let mut card = LaneCard { engine, table: &mut t.table, reuse: &mut t.reuse, pace: &mut t.pace };
             match t.drv.turn(&mut card, &t.pre, decoding, false)? {
                 Turn::Idle => {
                     engine.lanes_stepped();
@@ -956,6 +1005,48 @@ mod tests {
         assert_eq!(st.stage(2, 0).unwrap(), StageMoves::default());
     }
 
+    #[test]
+    fn a_tile_is_halved_where_a_whole_one_takes_long() {
+        let ms = std::time::Duration::from_millis;
+        let mut pace = TilePace::default();
+        pace.read(0, 512, 512, ms(90));
+        assert_eq!(pace.stride(1 << 20, true), Stride::Tile, "no tile took long yet");
+        // Two tiles together and a short last one say nothing.
+        pace.read(4096, 5120, 512, ms(390));
+        pace.read(5120, 5220, 512, ms(190));
+        assert_eq!(pace, TilePace::default());
+        pace.read(40_960, 41_472, 512, ms(220));
+        assert_eq!([40_448, 40_960, 90_112].map(|b| pace.stride(b, true)), [Stride::Tile, Stride::Half, Stride::Half]);
+        assert_eq!(pace.stride(90_112, false), Stride::Free, "nobody waits");
+        // Half a tile counts twice: it keeps the row, moves it down, or shows that it was too low.
+        pace.read(41_472, 41_728, 512, ms(120));
+        assert_eq!(pace.stride(40_960, true), Stride::Half);
+        pace.read(38_912, 39_424, 512, ms(205));
+        assert_eq!(pace.stride(38_912, true), Stride::Half);
+        pace.read(39_424, 39_680, 512, ms(95));
+        assert_eq!([39_424, 39_680].map(|b| pace.stride(b, true)), [Stride::Tile, Stride::Half]);
+    }
+
+    #[test]
+    fn long_tiles_are_halved_only_while_a_lane_writes() {
+        let mut card = MockCard::new(2, 16_384, true);
+        let mut lanes = LaneLoop::new(&card);
+        lanes.step(&mut card, vec![admit(0, 1, 1, 200)], &[], Default::default()).unwrap();
+        card.pace = std::time::Duration::from_millis(210);
+        lanes.step(&mut card, vec![admit(1, 8000, 2, 4)], &[], Default::default()).unwrap();
+        let read = |lanes: &mut LaneLoop, card: &mut MockCard, n: usize| {
+            while card.strides.len() < n {
+                lanes.step(card, vec![], &[], Default::default()).unwrap();
+            }
+        };
+        read(&mut lanes, &mut card, 3);
+        assert_eq!(card.strides, [(0, Stride::Tile), (512, Stride::Half), (1024, Stride::Half)]);
+        lanes.step(&mut card, vec![], &[0], Default::default()).unwrap();
+        card.pace = std::time::Duration::ZERO;
+        read(&mut lanes, &mut card, 5);
+        assert!(card.strides[4..].iter().all(|s| s.1 == Stride::Free), "{:?}", card.strides);
+    }
+
     /// A host model of a batched card: each lane's cache rows hold the token written there; a
     /// read of a row that was never written, or that a parked step overwrote, is caught. A
     /// lane's pick hashes the rows it reads, so it depends on its own cache only.
@@ -965,8 +1056,8 @@ mod tests {
         tiles: bool,
         /// The tiles read a prompt to its end (else its last row is left to a step).
         whole: bool,
-        /// Whether each tile was told that no lane waits for it.
-        alone: Vec<bool>,
+        /// What each tile was asked for, by its first row.
+        strides: Vec<(usize, Stride)>,
         caches: Vec<Vec<u32>>,
         staging: Vec<u32>,
         staged: Staging,
@@ -1000,7 +1091,7 @@ mod tests {
                 max_ctx,
                 tiles,
                 whole: false,
-                alone: Vec::new(),
+                strides: Vec::new(),
                 caches: vec![vec![UNWRITTEN; max_ctx]; lanes],
                 staging: vec![UNWRITTEN; max_ctx],
                 staged: Staging::default(),
@@ -1052,9 +1143,9 @@ mod tests {
         fn tiled_rows(&self, len: usize) -> usize {
             len - usize::from(!self.whole)
         }
-        fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, alone: bool) -> Result<usize> {
+        fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride) -> Result<usize> {
             let rows = &prompt[base..];
-            self.alone.push(alone);
+            self.strides.push((base, stride));
             let moves = self.staged.stage(lane, base)?;
             if let Some((held, r)) = moves.save {
                 let n = self.copied(r);
@@ -1252,7 +1343,7 @@ mod tests {
         }
         // (a tile always leaves the decoding lanes owed a step: never two tiles in a row)
         assert!(tiles_seen == 4 && worst == 1, "{tiles_seen} tiles, {worst} in a row");
-        assert!(card.alone.iter().all(|a| !a), "lane 0 waits for every tile");
+        assert!(card.strides.iter().all(|s| s.1 == Stride::Tile), "lane 0 waits for every tile");
         card.pace = std::time::Duration::ZERO;
         assert_eq!(lanes.busy(), 2);
         // Cancel lane 1 mid-prompt: it ends cancelled with no reply, the staging caches drop it.

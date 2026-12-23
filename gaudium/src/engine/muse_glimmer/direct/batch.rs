@@ -29,7 +29,7 @@ use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
     engine::{
-        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneLoop, LaneStage, StagePairs},
+        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneLoop, LaneStage, StagePairs, Stride},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::check_stop,
         direct_trace,
@@ -1937,7 +1937,7 @@ impl LaneEngine for BatchEngine {
     fn tiled_rows(&self, len: usize) -> usize {
         tiled_rows(len)
     }
-    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _alone: bool) -> Result<usize> {
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _stride: Stride) -> Result<usize> {
         BatchEngine::prompt_tile(self, lane, &prompt[base..], base)
     }
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
