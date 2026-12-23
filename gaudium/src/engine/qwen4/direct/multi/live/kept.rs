@@ -182,28 +182,10 @@ impl Kept {
     ) -> Result<(Plan, Option<Lane>)> {
         let lease = s.lease;
         self.open = true;
-        if let Some(disk) = self.disk.as_mut() {
-            disk.forget();
-        }
-        let restored = match self.disk.as_ref().filter(|_| wanted && images.is_empty()) {
-            Some(disk) => {
-                let own = self.snaps.table_mut().peek(prompt, images, true, false).resume;
-                self.snaps.restore_saved(s.s, disk, 0, prompt, images, own, RECORD, &|| lease.verify())?
-            }
-            None => None,
-        };
-        let restored = match restored {
-            Some(Restored { plan, slot, host }) => {
-                if let Some(i) = slot {
-                    self.lanes[i] = Some(recorded(&host, &prompt[..plan.0 as usize - 1], Lane::new(s))?);
-                }
-                Some(plan)
-            }
-            None => None,
-        };
-        let plan = self.snaps.begin_from(s.s, prompt, images, wanted, restored, &|| lease.verify())?;
-        if let Some(disk) = self.disk.as_mut().filter(|_| wanted && images.is_empty()) {
-            disk.plan(0, prompt, plan.resume, self.snaps.table_mut().tile(), drafted)?;
+        let (plan, saved) =
+            self.snaps.begin_with(s.s, self.disk.as_mut(), prompt, images, wanted, drafted, RECORD, &|| lease.verify())?;
+        if let Some(Restored { plan: (rows, _), slot: Some(i), host }) = saved {
+            self.lanes[i] = Some(recorded(&host, &prompt[..rows as usize - 1], Lane::new(s))?);
         }
         let lane = match plan.resume_slot {
             None => None,

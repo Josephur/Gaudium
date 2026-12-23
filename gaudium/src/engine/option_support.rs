@@ -100,7 +100,7 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::MuseGlimmer,
 ];
 
-const NO_STORE: &str = "only Direct Qwen3.8 and Direct Qwen4 with a drafter or DFusion, on one lane, keep prompts on disk";
+const NO_STORE: &str = "only one lane of Direct Qwen3.8, Direct Muse Glimmer or Direct Qwen4 with a drafter or DFusion keeps prompts on disk";
 
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
 /// what is missing. Exhaustive over families and options: a new family or option must answer.

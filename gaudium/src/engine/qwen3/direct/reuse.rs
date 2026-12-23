@@ -604,7 +604,7 @@ fn form(p: Positions) -> usize {
 // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
 // same prompt.
 pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
-    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::{sha256_hex, Sha256}};
+    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::Sha256};
     let Some(cfg) = &load.cfg.prompt_store else {
         return Ok(None);
     };
@@ -615,13 +615,7 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
             return Ok(None);
         }
     };
-    let weights = if load.model.fp8_weights {
-        let table = crate::engine::fp8_pack::act_path_of(&load.cfg);
-        let table = std::fs::read(table).map_or("none".into(), |b| sha256_hex(&b)[..16].to_string());
-        format!("FP8, activation table {table}")
-    } else {
-        "BF16".into()
-    };
+    let weights = Disk::weights(&load.cfg, load.model.fp8_weights);
     let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let draft = match &load.proposals {
         super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),

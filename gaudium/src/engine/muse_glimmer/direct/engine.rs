@@ -13,7 +13,7 @@ use super::layout::Drafter;
 use super::runtime::EmbedRows;
 use super::{
     default_kernels_dir,
-    prompt::{self, Prompt, Ran},
+    prompt::{self, Prompt, Ran, Reuse},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
     spec::DraftHost,
@@ -22,7 +22,7 @@ use super::{
 use crate::{
     engine::{
         direct_image::{image_ids, image_runs, ImageLimits},
-        direct_prefix::Snapshots,
+        direct_prefix::{Disk, Snapshots},
         direct_vit::{DirectVit, Tower},
         fp8_graph::{ActCalibrator, WeightPrecision},
         insight::direct::DirectPlan,
@@ -209,7 +209,12 @@ pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConf
 
 /// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
 fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Option<u64>) -> Reply<EngineConfig> {
-    if cfg.park_told.is_some() || prompt::slots(cfg) == 0 {
+    if cfg.park_told.is_some() {
+        return Ok(cfg.clone());
+    }
+    // a prompt on disk is a kept position, so the load keeps one where it has room for it
+    let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
+    if prompt::slots(cfg) == 0 {
         return Ok(cfg.clone());
     }
     let (mode, _) = mode_of(cfg)?;
@@ -292,6 +297,8 @@ struct Load {
     prefix: u64,
     /// Prompts parked beside the held one (`--prefix-park-gb`).
     park: Option<ParkPlan>,
+    /// Prompts kept on disk (`--prompt-store`), and the weight formats their key names.
+    store: Option<(crate::prompt_store::Config, String)>,
     prefix_stats: Stats,
     parent: Option<u32>,
     teardown: Teardown,
@@ -346,7 +353,7 @@ impl Request {
     fn run_prompt(
         &self,
         resident: &mut ResidentModel,
-        kept: &mut Snapshots,
+        kept: Reuse,
         embeds: &EmbedRows,
         blocks: bool,
         live: &crate::live_report::LiveReporter,
@@ -685,7 +692,7 @@ fn calibrate_request(
 /// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
-    kept: &mut Snapshots,
+    kept: Reuse,
     req: &Request,
     embeds: &EmbedRows,
     stops: &Stops,
@@ -815,7 +822,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 #[allow(clippy::too_many_arguments)]
 fn serve_block(
     resident: &mut ResidentModel,
-    kept: &mut Snapshots,
+    kept: Reuse,
     host: Option<&DraftHost>,
     source: Source,
     pace: Option<Pace>,
@@ -1008,6 +1015,24 @@ fn owner_loop(
         }
     };
 
+    let disk = match &load.store {
+        Some(_) if kept.stats().is_none() => {
+            eprintln!("[gaudium] saved prompts: off ({} needs a kept prompt position, and this load keeps none)", crate::prompt_store::FLAG_DIR);
+            Ok(None)
+        }
+        Some((store, weights)) => {
+            prompt::disk(&resident, store, &load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights.clone()).map(Some)
+        }
+        None => Ok(None),
+    };
+    let mut disk = match disk {
+        Ok(disk) => disk,
+        Err(e) => {
+            let _ = resident.close();
+            return Err(format!("Muse Glimmer saved prompts: {e}"));
+        }
+    };
+
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
@@ -1106,11 +1131,11 @@ fn owner_loop(
         }
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
-                serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
+                serve_k0(&mut resident, (&mut kept, disk.as_mut()), &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
             }
             (Route::Seed(pace), Mode::Seed, _) => serve_block(
                 &mut resident,
-                &mut kept,
+                (&mut kept, disk.as_mut()),
                 None,
                 Source::Seed,
                 Some(pace),
@@ -1122,7 +1147,7 @@ fn owner_loop(
             ),
             (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
                 &mut resident,
-                &mut kept,
+                (&mut kept, disk.as_mut()),
                 Some(host),
                 Source::Assistant,
                 pace,
@@ -1313,6 +1338,13 @@ pub(super) fn load_owner(
         vit: vision_tower(cfg)?,
         prefix: prompt::slots(cfg),
         park: park_for(cfg, nic.is_some())?,
+        store: match &cfg.prompt_store {
+            Some(store) => {
+                crate::prompt_store::Store::check_dir(store)?;
+                Some((store.clone(), format!("{}; drafter {drafter:?}", Disk::weights(cfg, spec.fp8_weights))))
+            }
+            None => None,
+        },
         prefix_stats: prefix_stats.clone(),
         parent,
         teardown: teardown.clone(),
@@ -1690,6 +1722,10 @@ mod tests {
         assert_eq!(told.map(|p| (p.slots, p.slot_bytes, p.cap_tiles)), Some((2, slot, plan.cap_tiles)));
         assert!(prompt::park(&l, 4, Some((2, 100_000)), None, 0, None).is_err());
         assert!(prompt::park(&l, 4, Some((0, 0)), None, 0, None).unwrap().is_none());
+        // A saved prompt has the same rows and state whatever the context.
+        let short = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, 32_768);
+        let short = ModelLayout::build_for_ctx(PLAN_BASE, short, Drafter::Absent, false, None, 32_768).unwrap();
+        assert_eq!(Disk::layout(&l.rings, &rows).unwrap(), Disk::layout(&short.rings, &prompt::rows(&short)).unwrap());
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
         let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
         assert_eq!(fewer.unwrap().map(|p| p.slots), Some(1));
@@ -1887,6 +1923,12 @@ mod tests {
             assert_eq!(kept(&c, Some(card)), n, "{card}");
         }
         assert_eq!(kept(&c, None), 8, "an unknown card");
+        // a load that saves prompts keeps a position for them, where it has room for one
+        c.prefix_slots = 0;
+        assert_eq!(kept(&c, Some(plan(1))), 0);
+        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, false));
+        assert_eq!((kept(&c, Some(plan(1))), kept(&c, Some(plan(1) - 1))), (1, 0));
+        c.prompt_store = None;
         // the full context leaves the measured card room for every position a table can hold, and
         // parking takes no more than what is left
         c.prefix_slots = crate::engine::direct_prefix::MAX_SLOTS;
