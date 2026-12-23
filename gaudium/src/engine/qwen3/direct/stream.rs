@@ -23,8 +23,8 @@ use std::{
 // The target's first RMSNorm rounds the incremented BF16 weight before
 // the product. A later add+norm takes its own unmodified coefficient.
 // TODO(rusty-bends-overhaul): only the single-use L0 target weight folds.
-fn offset_scale(bytes: &[u8]) -> Result<Vec<u8>> {
-    if bytes.len() != 10240 {
+fn offset_scale(bytes: &[u8], width: u64) -> Result<Vec<u8>> {
+    if bytes.len() as u64 != width {
         return Err("invalid input norm width".into());
     }
     let mut out = Vec::with_capacity(bytes.len());
@@ -38,19 +38,6 @@ fn offset_scale(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn transpose(name: &str) -> Option<(usize, usize)> {
-    match name {
-        n if n.starts_with('L') && n.ends_with("_W_ba") => Some((5120, 128)),
-        "ds_PW" => Some((1024, 1536)),
-        n if n
-            .strip_prefix("ds_W")
-            .is_some_and(|x| matches!(x, "0" | "1" | "2" | "3" | "4")) =>
-        {
-            Some((512, 5120))
-        }
-        _ => None,
-    }
-}
 // TODO(rusty-bends-overhaul): the Kn adapter permutes complete elements,
 // preserves every row and has exactly the same span as the Nk source.
 fn pack_kn(src: &[u8], k: usize, n: usize) -> Result<Vec<u8>> {
@@ -118,6 +105,8 @@ struct Uploader<'a> {
     copies: BTreeMap<String, Vec<f32>>,
     scales: BTreeSet<String>,
     written: u64,
+    /// The model's norm weights are offsets from one (`ModelSpec::norm_plus1`).
+    offset: bool,
     reader: super::checkpoint::Reader,
 }
 impl Uploader<'_> {
@@ -152,10 +141,10 @@ impl Uploader<'_> {
                 channel(data).map_err(|e| format!("{name}: {e}"))?,
             );
         }
-        let converted = if name == "L0_w_in" {
-            Some(offset_scale(data)?)
-        } else if let Some((k, n)) = transpose(name) {
-            Some(pack_kn(data, k, n)?)
+        let converted = if name == "L0_w_in" && self.offset {
+            Some(offset_scale(data, self.layout.hidden_row())?)
+        } else if let Some(&(k, n)) = self.layout.kn.get(name) {
+            Some(pack_kn(data, k as usize, n as usize)?)
         } else {
             None
         };
@@ -312,6 +301,7 @@ impl Weights<'_> {
             copies: BTreeMap::new(),
             scales: BTreeSet::new(),
             written: 0,
+            offset: spec.norm_plus1,
             reader: Default::default(),
         };
         let mut weights = BTreeMap::new();
@@ -416,9 +406,34 @@ fn input_scale_rounds_once_before_the_product() {
     {
         b[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
     }
-    let result = offset_scale(&b).unwrap();
+    let result = offset_scale(&b, 10240).unwrap();
     assert_eq!(&result[..6], &[0x80, 0x3f, 0x82, 0x3f, 0, 0]);
-    assert!(offset_scale(&b[2..]).is_err());
+    assert!(offset_scale(&b[2..], 10240).is_err());
     b[1] = 0x7f;
-    assert!(offset_scale(&b).is_err());
+    assert!(offset_scale(&b, 10240).is_err());
+}
+
+/// The products decide which weights go to the card transposed. For the 27B those are the ones a
+/// list named before, at every precision and context.
+#[test]
+fn the_27b_transposes_the_weights_it_always_did() -> Result<()> {
+    let listed = |name: &str| match name {
+        n if n.starts_with('L') && n.ends_with("_W_ba") => Some((5120, 128)),
+        "ds_PW" => Some((1024, 1536)),
+        n if n.strip_prefix("ds_W").is_some_and(|x| matches!(x, "0" | "1" | "2" | "3" | "4")) => Some((512, 5120)),
+        _ => None,
+    };
+    for fp8 in [false, true] {
+        for long in [false, true] {
+            let (s, mut d) = super::tests::model(fp8);
+            if long {
+                super::plan_context(&mut d, super::LONG)?;
+            }
+            let l = Layout::plan(&super::graphs(&s, &d), true)?;
+            let want: BTreeMap<_, _> = l.fields.keys().filter_map(|n| Some((n.clone(), listed(n)?))).collect();
+            assert!(want.len() > 6);
+            assert_eq!(l.kn, want, "fp8={fp8} long={long}");
+        }
+    }
+    Ok(())
 }

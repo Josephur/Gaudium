@@ -25,7 +25,7 @@
 //!
 //! Every copy is an eDMA program prepared at load. Nothing is allocated per request.
 use super::{
-    layout::{kv, Layout, LAYERS},
+    layout::{kv, Layout},
     step::stagger,
     Result, KV_CHUNK, LONG, RING,
 };
@@ -44,8 +44,6 @@ use g2cf_exec::{
 };
 
 pub(super) const BACKUP: &str = "#prefix";
-/// The prompt's last hidden row, which the head reads.
-const HIDDEN: u64 = 5120 * 2;
 /// Rows of one full pair of 256-row tiles.
 pub(super) const INTERVAL: usize = 2 * stagger::ROWS;
 
@@ -74,11 +72,14 @@ pub(super) const fn slots(long: bool) -> u64 {
         1
     }
 }
-const GDN_LAYERS: usize = LAYERS - LAYERS / 4;
-const DRAFT_LAYERS: usize = 5;
+/// Bytes of a row of a cache copied whole: the drafter's, and the target's at 4,096 positions.
+const CACHE_ROW: u64 = 2048;
 const RECURRENT: u64 = 48 * 128 * 128 * 4;
 const CONV: u64 = 10240 * 3 * 4;
-const FRAME: u64 = GDN_LAYERS as u64 * (RECURRENT + CONV);
+/// Bytes of one bank of the recurrent state (none for a model of attention layers alone).
+fn frame_bytes(l: &Layout) -> u64 {
+    l.geom.recurrent().count() as u64 * (RECURRENT + CONV)
+}
 /// Rows of one parked chunk of a pinned cache: four 4,096-key pages, 32 MiB.
 const PARK_CHUNK: u64 = 16_384;
 /// The order kept K/V fields are copied in: one kind after another, each by address, so that
@@ -115,7 +116,7 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
                 continue;
             }
             let rows = if l.long() { RING } else { KV_CHUNK };
-            if f.bytes != rows * 2048 {
+            if f.bytes != rows * CACHE_ROW {
                 return Err("unexpected prefix KV height".into());
             }
         }
@@ -124,8 +125,8 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
     }
     // TODO(rusty-bends-overhaul): a seed prefix holds every target cache and
     // no drafter cache, so a seed and a K=0 request share one saved prefix.
-    let drafter = if l.seed { 0 } else { DRAFT_LAYERS };
-    if caches != 2 * (LAYERS / 4 + drafter) {
+    let drafter = if l.seed { 0 } else { l.geom.draft_layers };
+    if l.seed == (l.geom.draft_layers > 0) || caches != 2 * (l.geom.attention.len() + drafter) {
         return Err("incomplete prefix KV".into());
     }
     out.sort_unstable();
@@ -136,7 +137,7 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
 pub(super) fn state_bytes(l: &Layout) -> Result<u64> {
     copied_kv(l)?
         .iter()
-        .try_fold(FRAME, |n, &(_, _, b)| n.checked_add(b))
+        .try_fold(frame_bytes(l), |n, &(_, _, b)| n.checked_add(b))
         .ok_or_else(|| "bad Direct prefix extent".into())
 }
 
@@ -146,7 +147,7 @@ pub(super) fn state_bytes(l: &Layout) -> Result<u64> {
 pub(super) fn size(l: &Layout) -> Result<u64> {
     state_bytes(l)?
         .checked_mul(slots(l.long()) + 1)
-        .and_then(|n| n.checked_add(HIDDEN))
+        .and_then(|n| n.checked_add(l.hidden_row()))
         .filter(|n| n.is_multiple_of(128))
         .ok_or_else(|| "bad Direct prefix extent".into())
 }
@@ -156,10 +157,10 @@ pub(super) fn size(l: &Layout) -> Result<u64> {
 /// differ from numeric order; evenly spaced layers move as one pitched transfer).
 fn frame(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
     let view = l.bind(slab, stagger::ROWS as u32, odd)?;
-    let mut spans = Vec::with_capacity(2 * GDN_LAYERS);
+    let mut spans = Vec::new();
     for (label, n) in [("S_out", RECURRENT), ("cs_out", CONV)] {
-        let mut part = Vec::with_capacity(GDN_LAYERS);
-        for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
+        let mut part = Vec::new();
+        for layer in l.geom.recurrent() {
             part.push(view.part(&format!("L{layer}_{label}"), n)?);
         }
         part.sort_by_key(|a| a.address());
@@ -192,10 +193,11 @@ pub(super) fn live(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
 fn h_final(l: &Layout, slab: Span) -> Result<Span> {
     let b = l.fields.get(BACKUP).ok_or("missing prefix allocation")?;
     let h = l.fields.get("h_final").ok_or("no prompt output")?;
-    if h.bytes < HIDDEN || h.offset < l.state_end || h.offset.checked_add(HIDDEN).is_none_or(|n| n > b.offset) {
+    let row = l.hidden_row();
+    if h.bytes < row || h.offset < l.state_end || h.offset.checked_add(row).is_none_or(|n| n > b.offset) {
         return Err("prefix hidden row outside work area".into());
     }
-    Ok(slab.subspan(h.offset, HIDDEN)?)
+    Ok(slab.subspan(h.offset, row)?)
 }
 
 /// The pinned caches of a long layout, as the rows prefix parking moves (`None` at 4,096
@@ -213,7 +215,7 @@ pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
         .map(|(_, f)| Ok(slab.subspan(f.offset, f.bytes)?))
         .collect::<Result<Vec<Span>>>()?;
     caches.sort_by_key(|a| a.address());
-    if caches.len() != 2 * (LAYERS / 4) {
+    if caches.len() != 2 * l.geom.attention.len() {
         return Err("incomplete pinned K/V".into());
     }
     if !l.kv_rows().is_multiple_of(PARK_CHUNK) {
@@ -263,7 +265,7 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
 pub(super) fn pages(l: &Layout, park: Option<&ParkPlan>) -> Result<[usize; 2]> {
     let slab = plan_slab(l)?;
     let sb = state_bytes(l)?;
-    let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), sb + HIDDEN)?.backing();
+    let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), sb + l.hidden_row())?.backing();
     let odd = live(l, slab, true)?;
     let kept = direct_prefix::pages(&direct_prefix::transfers(
         &direct_prefix::moves(&odd, place.subspan(0, sb)?)?,
@@ -277,7 +279,7 @@ pub(super) fn pages(l: &Layout, park: Option<&ParkPlan>) -> Result<[usize; 2]> {
     }
     let parked = match (park, rows(l, slab)?) {
         (Some(p), Some(rows)) => {
-            let arena = Arena::hbm(place.address() + (sb + HIDDEN).next_multiple_of(1 << 30), p.bytes())?.backing();
+            let arena = Arena::hbm(place.address() + (sb + l.hidden_row()).next_multiple_of(1 << 30), p.bytes())?.backing();
             direct_prefix::park_pages(&rows, &odd, *p, arena)?
         }
         _ => 0,
@@ -619,7 +621,7 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
     let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let draft = match &load.proposals {
         super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
-        super::engine::Proposals::Seed { .. } => None,
+        _ => None,
     };
     let tiles = match (l.tall(), super::runtime::early_tiles()) {
         (false, _) => "256 rows",
@@ -690,7 +692,7 @@ impl Reuse {
         let n = slots(l.long());
         let table = PrefixCache::new(kept_rows(l.tall()) as u64, n, sb, true, 0);
         let mut kept = Snapshots::prepare_in(s, table, &compact, area.subspan(0, n * sb)?, &g)?;
-        let place = area.subspan(n * sb, sb + HIDDEN)?;
+        let place = area.subspan(n * sb, sb + l.hidden_row())?;
         let mut end: [[Vec<PreparedDag>; 2]; 2] = Default::default();
         for (bank, copies) in end.iter_mut().enumerate() {
             let mut spans = live(l, slab, bank == 1)?;
@@ -947,20 +949,20 @@ mod tests {
             let sb = state_bytes(&l)?;
             let b = &l.fields[BACKUP];
             assert_eq!(b.bytes, size(&l)?, "{at}");
-            assert_eq!(b.bytes, (slots(l.long()) + 1) * sb + HIDDEN, "{at}");
+            assert_eq!(b.bytes, (slots(l.long()) + 1) * sb + l.hidden_row(), "{at}");
             let kv: u64 = l.fields.iter().filter(|(n, _)| kv(n)).map(|(_, f)| f.bytes).sum();
-            let pinned = if l.long() { 2 * (LAYERS as u64 / 4) * LONG * 2048 } else { 0 };
-            assert_eq!(sb, FRAME + kv - pinned, "{at}");
+            let pinned = if l.long() { 2 * l.geom.attention.len() as u64 * LONG * 2048 } else { 0 };
+            assert_eq!(sb, frame_bytes(&l) + kv - pinned, "{at}");
             // the BF16 and FP8 layouts with a drafter: three kept positions and the end at
             // 262,144 positions, 1,428.5 MiB (the earlier copies took 856); one and the end at
             // 4,096, 976 MiB (were 987)
             if !seed {
-                assert_eq!(b.bytes, if l.long() { 4 * 374_472_704 + HIDDEN } else { 1_023_682_560 }, "{at}");
+                assert_eq!(b.bytes, if l.long() { 4 * 374_472_704 + l.hidden_row() } else { 1_023_682_560 }, "{at}");
             }
             let [odd, even] = [live(&l, slab, true)?, live(&l, slab, false)?];
-            let all = odd.iter().chain(&even[..2 * GDN_LAYERS]).copied().chain([h_final(&l, slab)?]).collect::<Vec<_>>();
+            let all = odd.iter().chain(&even[..2 * l.geom.recurrent().count()]).copied().chain([h_final(&l, slab)?]).collect::<Vec<_>>();
             spans_inside(&l, slab, &all);
-            assert_eq!(odd[2 * GDN_LAYERS..], even[2 * GDN_LAYERS..], "{at}: one K/V for both banks");
+            assert_eq!(odd[2 * l.geom.recurrent().count()..], even[2 * l.geom.recurrent().count()..], "{at}: one K/V for both banks");
             let rows = rows(&l, slab)?;
             assert_eq!(rows.is_some(), l.long(), "{at}");
             for cache in rows.iter().flat_map(|r| r.caches.iter()) {
@@ -968,7 +970,7 @@ mod tests {
                 assert!(all.iter().all(|s| !s.overlaps(*cache)), "{at}: a pinned cache is copied");
             }
             // every byte of every move once, inside its allocation, in few commands
-            let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), sb + HIDDEN)?.backing();
+            let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), sb + l.hidden_row())?.backing();
             let moves = direct_prefix::moves(&odd, place.subspan(0, sb)?)?;
             let t = direct_prefix::transfers(&moves, [slab, place])?;
             let mut covered = Vec::new();
@@ -1066,7 +1068,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0 };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, counted: None };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");

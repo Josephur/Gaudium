@@ -20,6 +20,7 @@ impl Bindings {
         nodes: &[NodeIoView<'_>],
         t: u32,
         uses: &BTreeMap<usize, usize>,
+        recurrent: usize,
     ) -> Result<Self> {
         let mut plan = Self::default();
         if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256) {
@@ -62,8 +63,8 @@ impl Bindings {
                 return Err(format!("unexpected QKVZ partition at {}", projection.name).into());
             }
         }
-        if seen.len() != 48 || (quant != 48 && plan.ids.len() != 48) {
-            return Err("expected all 48 target QKVZ projections in one precision".into());
+        if seen.len() != recurrent || (quant != recurrent && plan.ids.len() != recurrent) {
+            return Err(format!("expected all {recurrent} target QKVZ projections in one precision").into());
         }
         Ok(plan)
     }

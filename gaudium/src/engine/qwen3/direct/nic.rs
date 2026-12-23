@@ -11,7 +11,8 @@ use crate::{
         },
         qwen3::tap_model,
     },
-    nic::layout as fw,
+    nic::{layout as fw, options, probes as probe_files},
+    verified::NcFeature,
 };
 use g2cf_exec::{
     arena::Span,
@@ -20,23 +21,69 @@ use g2cf_exec::{
 use std::path::Path;
 pub(super) use crate::engine::insight::direct::stock::open;
 
-pub(super) fn plan(
+/// The taps of a one-lane load. A model of other sizes than the measured ones has none yet: beside
+/// other models it is served without what the server asks for, which its load notes say, and alone
+/// the option is refused.
+// TODO(rusty-bends-overhaul): only a model of measured sizes gets taps.
+pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
+    if super::commands::measured(model) {
+        return DirectPlan::new(tap_model(model, model.kv_dtype), max_ctx, 1, probes);
+    }
+    // a load that only captures the rows for new probes would open the card for nothing
+    if probes.is_some_and(probe_files::capture_request) {
+        return Err(untapped(model));
+    }
+    leave_off(model, options::get(), |flag, why| options::decide(flag, NcFeature::NfEngine, true, why))?;
+    Ok(None)
+}
+
+fn untapped(model: &ModelSpec) -> String {
+    format!("it has no taps yet for a model of {} layers and {} channels", model.n_layers, model.hidden)
+}
+
+/// Gives `leave` every option of `o` that needs a tap, with why `model` runs without it.
+fn leave_off(
     model: &ModelSpec,
-    probes: Option<&Path>,
-    limit: u64,
-) -> Result<Option<DirectPlan>> {
-    Ok(DirectPlan::new(
-        tap_model(model, model.kv_dtype),
-        limit,
-        1,
-        probes,
-    )?)
+    o: &options::Options,
+    mut leave: impl FnMut(&'static str, String) -> std::result::Result<bool, String>,
+) -> std::result::Result<(), String> {
+    let (engine, why) = ("Direct Qwen3", untapped(model));
+    options::untapped_reason_with(o, engine, &why, &mut leave)?;
+    if o.observatory {
+        let flag = options::OBSERVATORY_FLAG;
+        leave(flag, format!("{flag} is not supported by the {engine} engine: {why}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_model_without_taps_names_every_option_it_leaves_off() {
+    use options::Options;
+    let (model, _) = super::tests::model_8b();
+    let all = Options { radar: true, observatory: true, probes_file: Some("auto".into()), ..Options::default() };
+    let mut off = vec![];
+    leave_off(&model, &all, |flag, why| {
+        assert!(why.starts_with(flag) && why.contains("36 layers and 4096 channels"), "{why}");
+        off.push(flag);
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(off, [options::RADAR_FLAG, options::PROBES_FLAG, options::OBSERVATORY_FLAG]);
+    // alone on the server: the first of them fails the load
+    for o in [Options { radar: true, ..Options::default() }, Options { observatory: true, ..Options::default() }] {
+        assert!(leave_off(&model, &o, |_, why| Err(why)).unwrap_err().contains("not supported by the Direct Qwen3 engine"));
+    }
+    leave_off(&model, &Options::default(), |_, _| unreachable!()).unwrap();
+    // nothing is loaded to calibrate probes that no tap could feed
+    let capture = Path::new("/models/x").join(probe_files::CAPTURE_NAME);
+    assert!(plan(&model, 4096, Some(&capture)).unwrap_err().contains("no taps yet"));
+    assert!(plan(&model, 4096, None).unwrap().is_none());
 }
 
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
 // belong to disjoint work slots. State, aliases and weights are excluded.
 pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
-    (0..super::layout::LAYERS)
+    (0..l.geom.layers)
         .map(|layer| l.decode_plane(slab, &format!("L{layer}_out")))
         .collect()
 }
@@ -120,7 +167,7 @@ impl Hooks {
                 model: Model::dense(
                     "Qwen3.8-27B",
                     if fp8 { "FP8" } else { "BF16" },
-                    super::layout::LAYERS,
+                    l.geom.layers,
                     model.hidden_stride,
                 ),
                 allocation: slab,

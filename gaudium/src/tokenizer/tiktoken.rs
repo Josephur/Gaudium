@@ -101,6 +101,13 @@ pub(crate) fn config_of_dir(dir: &Path) -> Option<(&'static str, String)> {
         .find_map(|name| std::fs::read_to_string(dir.join(name)).ok().map(|s| (name, s)))
 }
 
+/// The lowest id of the tokens a model directory's `tokenizer_config.json` adds to its words
+/// (none without the file or without any).
+pub(crate) fn first_added_token(dir: &Path) -> Option<u32> {
+    let config = parse_json(&config_of_dir(dir)?.1).ok()?;
+    added_tokens_of_config(&config).ok()?.iter().map(|&(id, ..)| id as u32).min()
+}
+
 impl Tokenizer {
     /// Loads `tiktoken.model` of a model directory with the special tokens of the
     /// `tokenizer_config.json` beside it (or, without one, of `tokenizer-compat/`).
