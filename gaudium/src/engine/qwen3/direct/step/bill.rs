@@ -1,7 +1,7 @@
-//! The command memory of a one-page load, counted from its own programs: lowered as the load
+//! The command memory of a load, counted from its own programs: lowered as the load
 //! lowers them, without a kernel object or a card, at the SDK's bound of each call. The sizes the
 //! command sets were measured for keep their measured pages (`commands::measured`).
-use super::super::commands::{Attention, Group};
+use super::super::commands::{Attention, Forms, Group};
 use super::*;
 use crate::engine::qwen3::direct::{layout::Layout, sampler};
 use g2cf_exec::arena::Arena;
@@ -19,6 +19,9 @@ pub(in super::super) struct Bill {
     pub groups: [usize; 8],
     /// At most a window for each kernel text.
     pub windows: usize,
+    /// Paged attention of a long context: what every load prepares of it, and what its one-row,
+    /// its eight-row and its short prompt programs add, each beside those before it.
+    pub paged: [usize; 4],
 }
 
 impl Section {
@@ -37,8 +40,7 @@ impl Section {
     }
 }
 
-/// The bill of the programs `gs` of a layout of one K/V page. `verifies`: the verify widths the
-/// load runs.
+/// The bill of the programs `gs` of a layout. `verifies`: the verify widths the load runs.
 // TODO(rusty-bends-overhaul): every program `runtime::run` prepares from these graphs is in
 // `required` or in its own group.
 pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<Bill> {
@@ -46,15 +48,15 @@ pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: i
 }
 
 fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool, lib: &mut Library, dir: &Path) -> Result<Bill> {
-    if l.long() {
-        return Err("the pages of a long context are not counted yet".into());
+    if l.kv8() || l.long() && l.half_attention() {
+        return Err("only BF16 weights with BF16 K/V are counted".into());
     }
     let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
     let native = match l.recurrence_bytes() {
         0 => None,
         n => Some(Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n)?.backing()),
     };
-    let mut out = Bill { required: 0, groups: [0; 8], windows: 0 };
+    let mut out = Bill { required: 0, groups: [0; 8], windows: 0, paged: [0; 4] };
     // a load prepares equal sections once
     let mut bank: BTreeMap<String, Vec<Section>> = BTreeMap::new();
     let mut fresh = |parts: Vec<Section>| -> usize {
@@ -87,6 +89,9 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
                 (Attention::K3, true) => Some(Group::Decode3K),
                 _ => continue,
             };
+            if t == 512 && group.is_some() {
+                continue;
+            }
             for odd in [false, true] {
                 let v = Views { attention: view, ..l.bind(slab, t, odd)? };
                 let mut parts = lower(g, v, lib, dir, false)?;
@@ -119,6 +124,17 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
             }
         }
     }
+    if l.long() {
+        let mut forms = Forms::NONE;
+        let mut before = 0;
+        let sets: [fn(&mut Forms); 4] = [|_| (), |f| f.one = true, |f| f.eight = true, |f| f.short = true];
+        for (n, set) in out.paged.iter_mut().zip(sets) {
+            set(&mut forms);
+            let all = pages::Plan::new(l, slab, lib, dir, false, None, None, forms)?.pages();
+            *n = all.checked_sub(before).ok_or("a form takes programs away")?;
+            before = all;
+        }
+    }
     // TODO(rusty-bends-overhaul): no set is billed below what the card took for the same calls.
     for n in std::iter::once(&mut out.required).chain(&mut out.groups) {
         *n = n.div_ceil(SHARE);
@@ -131,7 +147,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::qwen3::direct::{commands::Profile, graphs, seed_graphs, tests, KV_CHUNK};
+    use crate::engine::qwen3::direct::{commands::Profile, graphs, graphs_at, plan_context, program_context, seed_graphs, tests, KV_CHUNK};
 
     /// The count is never below the pages the card took for the programs it was measured with.
     #[test]
@@ -151,18 +167,67 @@ mod tests {
         Ok(())
     }
 
+    /// The count of paged attention is never below the pages the card took for the 27B's: BF16 in
+    /// every form, at 3, 8 and 16 groups, without 512-row tiles.
+    #[test]
+    fn the_paged_count_covers_the_measured_pages_of_the_27b() -> Result<()> {
+        let (s, _) = tests::model(false);
+        for (groups, measured) in [(3, 955), (8, 2205), (16, 4205)] {
+            let ctx = groups * pages::GROUP_ROWS;
+            let gs: Vec<_> = seed_graphs(&s, program_context(ctx)).into_iter().filter(|g| g.0 != 512).collect();
+            let l = Layout::plan_seed_ctx(&gs, false, ctx, false)?;
+            assert_eq!(l.paged_groups(), groups);
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let n = pages::Plan::new(&l, slab, &mut Library::unread(), "".as_ref(), false, None, None, Forms::all(groups))?.pages();
+            eprintln!("{groups} groups: {n} counted, {measured} measured");
+            assert!(n >= measured && n <= measured + measured / 2, "{n} for {measured}");
+        }
+        Ok(())
+    }
+
+    /// The 8B's programs at 40,960 positions (part of a group of pages) and at its most, with and
+    /// without its drafter and 512-row tiles, fit the command arena with every optional set.
+    #[test]
+    fn the_long_programs_of_the_8b_fit() -> Result<()> {
+        let (s, _) = tests::model_8b();
+        for ctx in [40_960, 131_072] {
+            for (seed, tall) in [(false, false), (false, true), (true, true)] {
+                let mut d = tests::model_8b().1;
+                plan_context(&mut d, ctx)?;
+                let program = program_context(ctx);
+                let mut gs = if seed { seed_graphs(&s, program) } else { graphs_at(&s, &d, program) };
+                gs.retain(|g| tall || g.0 != 512);
+                let l = if seed { Layout::plan_seed_ctx(&gs, true, ctx, false)? } else { Layout::plan_ctx(&gs, true, ctx, false)? };
+                assert_eq!((l.long(), l.tall(), l.context()), (true, tall, ctx));
+                let b = bill(&gs, &l, |_| !seed)?;
+                let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
+                let p = Profile { fp8: false, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, counted: Some((b, prefix)) };
+                let sets = p.for_context(l.paged_groups())?;
+                let last = sets.last().ok_or("no set")?;
+                eprintln!("8B {ctx} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
+                assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
+                assert!(last.forms.one && last.forms.eight && last.forms.short);
+            }
+        }
+        Ok(())
+    }
+
     /// The kernels as built carry the texts the 8B's programs name, in the windows billed.
     #[test]
     #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
     fn the_8b_lowers_with_the_built_kernels() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS")?;
-        let (s, d) = tests::model_8b();
-        for (gs, seed) in [(graphs(&s, &d), false), (seed_graphs(&s, KV_CHUNK), true)] {
-            let l = if seed { Layout::plan_seed_ctx(&gs, true, KV_CHUNK, false)? } else { Layout::plan(&gs, true)? };
+        let (s, short) = tests::model_8b();
+        for (ctx, seed) in [(KV_CHUNK, false), (KV_CHUNK, true), (32_768, false), (131_072, false), (131_072, true)] {
+            let mut d = short.clone();
+            plan_context(&mut d, ctx)?;
+            let program = program_context(ctx);
+            let gs = if seed { seed_graphs(&s, program) } else { graphs_at(&s, &d, program) };
+            let l = if seed { Layout::plan_seed_ctx(&gs, true, ctx, false)? } else { Layout::plan_ctx(&gs, true, ctx, false)? };
             let mut lib = Library::new();
             let read = count(&gs, &l, |_| !seed, &mut lib, dir.as_ref())?;
             assert_eq!(read, bill(&gs, &l, |_| !seed)?);
-            assert!(lib.window_kernels()?.len() <= read.windows, "{} of {}", lib.window_kernels()?.len(), read.windows);
+            assert!(lib.window_kernels()?.len() <= read.windows, "{ctx}: {} of {}", lib.window_kernels()?.len(), read.windows);
         }
         Ok(())
     }

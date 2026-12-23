@@ -927,7 +927,7 @@ impl Client {
                             let single = can_skip && ids.len() == 1;
                             if (!single && ids.len() != rows)
                                 || ids.first() != r.generated_tokens.last()
-                                || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB)
+                                || ids.iter().any(|&id| id < 0 || id as usize >= w.vocab())
                             {
                                 return Err("invalid DFusion seed chain".to_string());
                             }
@@ -985,7 +985,7 @@ impl Client {
                     let k = inputs.len().saturating_sub(1) as u64;
                     if !self.kind.valid_block(pos, pin, k, 1)
                         || inputs.first() != r.generated_tokens.last()
-                        || inputs.iter().any(|&i| i < 0 || i as usize >= VOCAB)
+                        || inputs.iter().any(|&i| i < 0 || i as usize >= w.vocab())
                         || ((self.seed || chain.is_some()) && chain.as_ref() != Some(&inputs))
                     {
                         return Err(bad("invalid Direct preview"));
@@ -1090,7 +1090,7 @@ impl Client {
                     }
                     if !self.kind.valid_block(pos, expected, drafted, emitted)
                         || pos + ids.len() > limit
-                        || ids.iter().any(|&i| i < 0 || i as usize >= VOCAB)
+                        || ids.iter().any(|&i| i < 0 || i as usize >= w.vocab())
                         || rows && picked.len() != ids.len()
                     {
                         return Err(bad("unexpected committed row count"));

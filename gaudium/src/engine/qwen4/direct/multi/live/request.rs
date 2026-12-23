@@ -943,17 +943,17 @@ mod tests {
     }
 
     fn table(wide: &[usize]) -> PrefixCache {
-        PrefixCache::new(kept::grid(wide.iter().map(|&w| w as u64)), 8, 1, true, 0).keep_behind_images()
+        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), 8, 1)
     }
 
     // The state at a row does not depend on the widths that led there (measured on the card: 8-,
-    // 64- and 256-row blocks leave the same bits), so a request may go on at a position that its
+    // 64-, 256- and 512-row blocks leave the same bits), so a request may go on at a position that its
     // own cold read crosses inside a wide tile. What the blocks owe the table is to end on every
     // position it keeps, whatever the length, the widths and the resume point.
     #[test]
     fn every_position_the_plan_keeps_is_a_block_end() {
         for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[]),
-            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128])] {
+            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512])] {
             for short in (1..700).step_by(3).chain((limit - 300..limit).step_by(37)) {
                 for long in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().filter(|&l| l <= limit) {
                     let mut t = table(wide);
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn a_prompt_is_saved_at_its_row_whatever_the_widths() {
         use crate::prompt_store::SaveAt;
-        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256]] {
+        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256], &[32, 64, 512]] {
             for len in (700..1_400).step_by(13).chain([9_974, 29_538]) {
                 for at in [SaveAt::Last, SaveAt::Row(100), SaveAt::Row(500), SaveAt::Row(20_100)] {
                     let mut t = table(wide);
@@ -1036,14 +1036,18 @@ mod tests {
         }
     }
 
-    /// What the kept positions cost a cold text read: the tiles it adds to a pass without a table.
+    /// What the kept positions cost a cold text read: from the first row of its last two wide
+    /// blocks on it goes in narrow tiles, before that in none, whatever its length.
     #[test]
     fn a_kept_position_costs_a_long_prompt_few_extra_tiles() {
-        let wide = [32, 64, 256];
-        for len in 28_000..28_300 {
-            let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
-            let narrow = blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>();
-            assert!(narrow <= 8 * 256, "{narrow} rows in narrow tiles, {len} rows");
+        for top in [256, 512] {
+            let wide = [32, 64, top];
+            for len in (1..5_000).step_by(7).chain(28_000..28_600) {
+                let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
+                let narrow = blocks.iter().find(|b| b.1 <= 64).map_or(len, |b| b.0);
+                assert!(narrow.is_multiple_of(top) && narrow + 2 * top >= len, "{len} rows, narrow tiles from {narrow}");
+                assert!(blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>() < 3 * top / 2 + 64, "{len} rows");
+            }
         }
     }
 
@@ -1178,24 +1182,26 @@ mod tests {
         assert!(prompt_block(&[0; 8], 0, 4096, &[16], true, None).is_err());
     }
 
-    /// A committed 256-row tile runs only from a settled lane and only while more than its rows
+    /// A committed wide tile runs only from a settled lane and only while more than its rows
     /// are left, so the prompt's last row is always read by a width that can pick from it.
     #[test]
     fn a_wide_tile_takes_full_prompt_rows_from_a_settled_lane_only() {
-        let wide = [32, 64, 256];
-        for len in (1..=1100).chain([4095, 4096]) {
-            let prompt: Vec<_> = (0..len as i32).collect();
-            for settled in [true, false] {
-                let (mut cursor, mut widths) = (0, Vec::new());
-                while cursor < len {
-                    let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None).unwrap();
-                    assert!(b.len() < 256 || (b.len() == n && cursor + n < len), "len={len}");
-                    assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
-                    widths.push(b.len());
-                    cursor += n;
+        for top in [256, 512] {
+            let wide = [32, 64, top];
+            for len in (1..=1100).chain([4095, 4096]) {
+                let prompt: Vec<_> = (0..len as i32).collect();
+                for settled in [true, false] {
+                    let (mut cursor, mut widths) = (0, Vec::new());
+                    while cursor < len {
+                        let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None).unwrap();
+                        assert!(b.len() < top || (b.len() == n && cursor + n < len), "len={len}");
+                        assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
+                        widths.push(b.len());
+                        cursor += n;
+                    }
+                    assert_eq!(widths.contains(&top), len > if settled { top } else { top + 64 }, "len={len}");
+                    assert!(*widths.last().unwrap() <= 64);
                 }
-                assert_eq!(widths.contains(&256), len > if settled { 256 } else { 320 }, "len={len}");
-                assert!(*widths.last().unwrap() <= 64);
             }
         }
     }

@@ -457,7 +457,7 @@ fn print_usage() {
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
          \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
-         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -491,7 +491,8 @@ fn print_usage() {
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
+         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16\n\
+         \x20                       (Qwen3-8B: 144).\n\
          \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
@@ -1316,7 +1317,11 @@ fn print_usage() {
          \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
-         \x20                       steps keep replay. The default is 0.\n\
+         \x20                       steps keep replay. Long prompts then read in tiles of\n\
+         \x20                       512 rows (256 or 128 where 512 do not fit). Where command\n\
+         \x20                       pages are left, a second program reads the first quarter\n\
+         \x20                       of the context without scoring the rest of it: same\n\
+         \x20                       output, sooner. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\
@@ -1359,7 +1364,7 @@ fn print_usage() {
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
-         \x20                       Qwen3-8B so far runs in BF16 on one lane at 4096 positions.\n\
+         \x20                       Qwen3-8B so far runs in BF16 on one lane.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\

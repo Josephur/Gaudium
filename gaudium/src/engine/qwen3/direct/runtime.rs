@@ -1122,6 +1122,13 @@ pub(super) fn run(
             layout.program(),
         );
     }
+    if !layout.seed && layout.long() {
+        eprintln!(
+            "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
+            super::LOOK_BACK,
+            layout.context(),
+        );
+    }
     if let Some(line) = load.rope.extended(cfg.max_ctx) {
         eprintln!("[gaudium] Direct {source}: {line}");
     }
@@ -1219,6 +1226,7 @@ pub(super) fn run(
                 buf.span(),
                 load.model.fp8_weights,
                 layout.half_attention(),
+                &layout.geom,
             )?)
         } else {
             None

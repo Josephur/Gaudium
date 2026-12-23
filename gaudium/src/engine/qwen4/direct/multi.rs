@@ -28,21 +28,54 @@ use std::{
 
 const LAYERS: usize = 40;
 pub(super) const ROUTES: u64 = 128 << 10;
-const WIDE_ROUTES: u64 = 256 << 10;
 const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
 
 const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
 
-/// Compact route storage bytes per panel inside the SDK's 1 MiB route arena.
-/// T <= 64 keeps the 128 KiB reservation; T = 128 (~39K WDs) and T = 256 (~57K..60K WDs,
-/// strictly <= G2CF_MME_ROUTER_MAX_ENTRIES = 65,536) use 256 KiB.
-// TODO(rusty-bends-overhaul): sum of route_bytes across active panels <= 1 MiB (COMPACT_ROUTE_BYTES).
-pub(super) const fn route_bytes(t: u64) -> u64 {
-    if t > 64 {
-        WIDE_ROUTES
-    } else {
-        ROUTES
+/// The SDK's arena for the route tables of every width a session loads (`COMPACT_ROUTE_BYTES`).
+pub(super) const ROUTE_ARENA: u64 = 1 << 20;
+
+/// Route table bytes of a step: one word for each MME descriptor its lowering issues, in whole
+/// cache lines. The firmware's limit of 65,536 entries holds for one program, and each drained
+/// section of a step is its own, so a step may need more.
+// TODO(rusty-bends-overhaul): 4 * (descriptors of the step) <= route_bytes(p) <= ROUTE_ARENA, and
+// both parities issue the same descriptors.
+pub(super) fn route_bytes(p: &RowsPlan) -> Result<u64> {
+    if let Some(&bytes) = p.routes.get() {
+        return Ok(bytes);
     }
+    let bytes = front_route_bytes(p, p.max_ctx)?;
+    Ok(*p.routes.get_or_init(|| bytes))
+}
+
+/// [`route_bytes`] of the step's program for its first `front` positions ([`front`]).
+fn front_route_bytes(p: &RowsPlan, front: u64) -> Result<u64> {
+    let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let step = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.lower_front(storage, front)?;
+    let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
+    Ok((4 * words).next_multiple_of(CACHE_LINE))
+}
+
+/// Positions the second program of a wide prompt tile covers: a quarter of the loaded context, in
+/// whole activations of the index product (4,096 blocks of 4 positions). The product is planned
+/// over the whole context, and this program leaves out the activations past these positions.
+/// `None`: the context is too short to gain by it.
+// TODO(rusty-bends-overhaul): 0 < front < max_ctx, and a tile that ends at or before `front`
+// reads no index score past it: the scores of a row stop at the row's own position.
+fn front(max_ctx: u64) -> Option<u64> {
+    let front = (max_ctx / 4).next_multiple_of(4 * 4096);
+    (2 * front <= max_ctx).then_some(front)
+}
+
+/// Whether the route tables of these widths fit the arena they share.
+// TODO(rusty-bends-overhaul): the sum of route_bytes over the widths of one load <= ROUTE_ARENA.
+pub(super) fn routes_fit(plans: &[RowsPlan]) -> Result<bool> {
+    let mut left = ROUTE_ARENA;
+    for p in plans {
+        let Some(rest) = left.checked_sub(route_bytes(p)?) else { return Ok(false) };
+        left = rest;
+    }
+    Ok(true)
 }
 
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
@@ -61,7 +94,7 @@ pub(super) fn hbm_limit() -> std::result::Result<u64, String> {
 
 /// Adds single-lane prompt widths to `taken` (whose first plan sets the model layout): from each
 /// tier, widest first, the first width whose replay plan shares that layout and packed weights
-/// and with which `fits` still admits the whole set. A tier whose widths all fail adds nothing,
+/// and with which the route arena and `fits` still admit the whole set. A tier whose widths all fail adds nothing,
 /// so a wider tile never makes a load fail that fits with narrower ones.
 // TODO(rusty-bends-overhaul): every plan in `taken` shares taken[0]'s layout and catalog, each
 // tier adds at most one width, and a width stays only if `fits` admitted the set holding it.
@@ -90,7 +123,7 @@ pub(super) fn widen(
                 return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
             }
             taken.push(p);
-            if fits(taken)? {
+            if routes_fit(taken)? && fits(taken)? {
                 break;
             }
             taken.pop();
@@ -401,6 +434,20 @@ impl Bound<'_> {
         }
         Work::kernel(p, args, None)
     }
+    /// The score sums of a program for the first `positions` positions: the kernel of a context of
+    /// that length on the packed products of [`RowsBindings::attention_front`], its rows at the
+    /// places the block selection of the whole context reads.
+    fn front_scores(&self, n: &NodeIoView<'_>, positions: u64) -> Result<Work> {
+        let p = super::wide_prompt::contract(n.guid, self.p.rows, positions).ok_or("no score sums for this limit")?;
+        let [products, rest @ ..] = &n.inputs[..] else { return Err("score sums without products".into()) };
+        let blocks = positions / 4;
+        let packed = self.t(products.name)?.subspan(0, blocks * 4 * self.p.rows * 4)?;
+        let mut args = vec![Tensor::dense(packed, &[u32::try_from(blocks)?, u32::try_from(4 * self.p.rows)?])?];
+        for t in rest.iter().chain(&n.outputs) {
+            args.push(self.tensor(t, false)?);
+        }
+        Work::kernel(p, args, None)
+    }
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
         let table = self.b.bank("embed_table")?;
         let residual = self.t("R0")?;
@@ -706,12 +753,21 @@ impl Bound<'_> {
         self.lower_with_taps(storage, None)
     }
 
+    /// The step for a tile that ends inside the first `front` positions.
+    fn lower_front(&self, storage: Span, front: u64) -> Result<Sequence> {
+        self.lower_scan(storage, None, front)
+    }
+
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
     // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
     fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
+        self.lower_scan(storage, taps, self.p.max_ctx)
+    }
+
+    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64) -> Result<Sequence> {
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
-        if storage.bytes() != route_bytes(t)
+        if storage.bytes() > ROUTE_ARENA
             || self.id_lines.bytes() != line_bytes(t)
             || !storage.address().is_multiple_of(CACHE_LINE)
             || !self.id_lines.address().is_multiple_of(CACHE_LINE)
@@ -922,7 +978,7 @@ impl Bound<'_> {
             } else if let Some(d) = dense.remove(n.name) {
                 expected_split = self.dense_ops(d, &mut ops)?;
             } else if attn.remove(n.name) {
-                for m in self.b.attention(n.name)? {
+                for m in self.b.attention_front(n.name, positions)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
                 }
             } else if matches!(n.guid, "split" | "concat" | "reshape") {
@@ -933,7 +989,9 @@ impl Bound<'_> {
             } else if n.guid == "convert_to_fp8_bf16" {
                 ops.push(self.cast(n).map_err(|e| format!("{}: {e}", n.name))?);
             } else {
-                ops.push(self.kernel(n).map_err(|e| format!("{}: {e}", n.name))?);
+                let front = n.guid == "gaudium_qsa_score" && positions < self.p.max_ctx;
+                let work = if front { self.front_scores(n, positions) } else { self.kernel(n) };
+                ops.push(work.map_err(|e| format!("{}: {e}", n.name))?);
             }
             if !ready.insert(n.name) {
                 return Err("duplicate operation".into());
@@ -1152,12 +1210,16 @@ fn panel(label: &str) -> Option<&str> {
 // route words and the optional drafter tap rows are disjoint, aligned spans
 // of one checked HBM range.
 fn storage_with_taps(p: &RowsPlan, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
+    step_spans(p, route_bytes(p)?, with_taps)
+}
+
+fn step_spans(p: &RowsPlan, routes: u64, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
     let spans = [
         a.persistent(p.layout.bytes(), CACHE_LINE)?,
         a.persistent(p.scratch_bytes, CACHE_LINE)?,
         a.persistent(line_bytes(p.rows), CACHE_LINE)?,
-        a.persistent(route_bytes(p.rows), route_bytes(p.rows))?,
+        a.persistent(routes, CACHE_LINE)?,
     ];
     let taps = if with_taps {
         Some(a.persistent(two_slot::tap_bytes(p.rows), CACHE_LINE)?)
@@ -1461,6 +1523,115 @@ mod tests {
         // every taken plan shares the base layout
         assert!(all.iter().chain(&some).all(|p| p.layout == all[0].layout));
         assert!(widen(&spec, 8192, &mut Vec::new(), &[&[8]], |_| Ok(true)).is_err());
+    }
+
+    /// The route table of a step is as long as its descriptors, for both parities, and the widths
+    /// a load takes share the SDK's arena: a width that would overflow it stays out.
+    #[test]
+    fn a_load_reserves_one_route_word_a_descriptor_inside_the_shared_arena() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let spec = &spec;
+        std::thread::scope(|scope| for ctx in [8192, 262_144, 1_048_576] {
+            scope.spawn(move || {
+            let mut plans: Vec<_> =
+                [1, 2, 4, 8].into_iter().map(|t| RowsPlan::build_replay_ctx(spec, t, ctx).unwrap()).collect();
+            widen(spec, ctx, &mut plans, &[&[32], &[64], &[512, 256, 128]], |_| Ok(true)).unwrap();
+            assert_eq!(plans.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 2, 4, 8, 32, 64, 512], "context {ctx}");
+            let mut sum = 0;
+            for p in &plans {
+                let bytes = route_bytes(p).unwrap();
+                let (at, _) = storage_with_taps(p, false).unwrap();
+                for odd in [false, true] {
+                    let b = Bound { p, b: p.bind(at[0], at[1]).unwrap(), odd, id_lines: at[2], prefill_commit: false };
+                    let words: u32 = b.lower(at[3]).unwrap().ops.iter().map(Work::wds).sum();
+                    assert_eq!((4 * u64::from(words)).next_multiple_of(CACHE_LINE), bytes, "T{} {odd}", p.rows);
+                    assert!(b.lower(at[3].subspan(0, bytes - CACHE_LINE).unwrap()).is_err(), "T{} short", p.rows);
+                }
+                println!("context {ctx} T{}: {bytes} route bytes", p.rows);
+                sum += bytes;
+            }
+            println!("context {ctx}: {sum} of {ROUTE_ARENA}");
+            assert!(sum <= ROUTE_ARENA && routes_fit(&plans).unwrap());
+            // the second program of the wide tile has a table of its own beside them
+            if let Some(until) = front(ctx) {
+                assert!(sum + front_route_bytes(plans.last().unwrap(), until).unwrap() <= ROUTE_ARENA, "context {ctx}");
+            }
+            // more of the same wide tile runs out of arena, never past it
+            let wide = route_bytes(&plans[6]).unwrap();
+            let more = (ROUTE_ARENA - sum) / wide;
+            for extra in 1..=more + 1 {
+                let p = RowsPlan::build_wide_prompt_ctx(spec, 512, ctx).unwrap();
+                p.routes.set(wide).unwrap();
+                plans.push(p);
+                assert_eq!(routes_fit(&plans).unwrap(), extra <= more, "context {ctx}");
+            }
+            });
+        });
+    }
+    /// The program for the front of the context issues exactly the activations of the full one that
+    /// write scores below its limit, descriptor for descriptor, and every other operation as it is.
+    #[test]
+    fn the_front_program_drops_only_index_activations_past_its_limit() {
+        assert_eq!([16_384, 65_536, 262_144, 1_048_576].map(front), [None, Some(16_384), Some(65_536), Some(262_144)]);
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        for (t, ctx) in [(256, 65_536), (512, 262_144)] {
+            let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
+            let until = front(ctx).unwrap();
+            let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
+            let (full, part) = (bound.lower(storage).unwrap(), bound.lower_front(storage, until).unwrap());
+            assert_eq!(full.labels, part.labels);
+            assert_eq!(edges(&full.ops), edges(&part.ops));
+            assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
+            let columns = (ctx / 16_384) as u32;
+            let mut cut = 0;
+            let mut sums = 0;
+            let mut packed = Vec::new();
+            for ((label, a), b) in full.labels.iter().zip(&full.ops).zip(&part.ops) {
+                match (a, b) {
+                    (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) if panel(label).is_some() => {
+                        assert_eq!((a.tile_count(), b.tile_count()), (columns, columns / 4), "{label}");
+                        // the same queries on the first keys, the scores packed
+                        let (whole, live) = (a.matrix_spans(), b.matrix_spans());
+                        assert_eq!((whole[0], whole[1].0), (live[0], live[1].0), "{label}");
+                        assert_eq!(live[1].1 * ctx / until, whole[1].1);
+                        assert_eq!((b.dimensions()[2] as u64, b.row_strides()[2] as u64), (until / 4, until / 4));
+                        assert_eq!(live[2].1, 64 * until);
+                        packed.push(live[2]);
+                        cut += a.tile_count() - b.tile_count();
+                    }
+                    (Work::Matrix(Operation::Gemm(a)), Work::Matrix(Operation::Gemm(b))) => assert_eq!(a, b, "{label}"),
+                    (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) => assert_eq!(a, b, "{label}"),
+                    (Work::Matrix(Operation::Reduction(_)), Work::Matrix(Operation::Reduction(_))) => {}
+                    (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) if label.ends_with("qsa_score") => {
+                        assert_eq!((a.file, v, x[1..].iter().map(|t| t.buffer).collect::<Vec<_>>()), (b.file, w, y[1..].iter().map(|t| t.buffer).collect()));
+                        assert_eq!(x[3].size, y[3].size, "the sums stay where the selection reads them");
+                        assert_eq!((b.space.grid[0], y[0].size[..2].to_vec()), ((until / 4096) as u32, vec![(until / 4) as u32, 4 * t as u32]));
+                        // the products fill what the sums read, without a hole
+                        let mut at = y[0].buffer.address();
+                        for (from, bytes) in packed.drain(..) {
+                            assert_eq!(from, at, "{label}");
+                            at += bytes;
+                        }
+                        assert_eq!(at, y[0].buffer.address() + y[0].buffer.bytes(), "{label}");
+                        sums += 1;
+                    }
+                    (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) => {
+                        // a route publisher writes its place in the table, which moves
+                        let kept = if a.file == group::COPY { 1 } else { x.len() };
+                        assert_eq!((a.file, format!("{:?}", &x[..kept])), (b.file, format!("{:?}", &y[..kept])), "{label}");
+                        assert!(v == w || kept < x.len(), "{label}");
+                    }
+                    (Work::Routed(..), Work::Routed(..)) => {}
+                    _ => panic!("{label} changed its kind"),
+                }
+            }
+            // every fourth layer scores the index; no prompt tile reads the scores of the last one
+            assert_eq!(sums, LAYERS as u64 / 4 - 1, "T{t}");
+            assert_eq!(u64::from(cut), sums * (4 * t / 64) * u64::from(columns - columns / 4), "T{t}");
+            let [whole, short] = [route_bytes(&p).unwrap(), front_route_bytes(&p, until).unwrap()];
+            assert!(whole - short <= 4 * u64::from(cut) + CACHE_LINE && short < whole);
+        }
     }
     #[test]
     fn long_replay_stripes_whole_rows_and_drains_between_sections() {
@@ -1979,12 +2150,12 @@ mod tests {
     #[test]
     fn every_wide_width_lowers_from_its_rows_alone() {
         let spec = crate::engine::qwen4::tests::spec_35b();
-        for &t in super::super::wide_prompt::WIDE_ROWS {
-            // 512 rows run out of route entries between 262,144 and 1,048,576 positions.
-            let contexts: &[u64] = if t > 256 { &[4096, 262_144] } else { &[4096, 262_144, 1_048_576] };
-            for &ctx in contexts {
-                let one = RowsPlan::build_replay_ctx(&spec, 1, ctx).unwrap();
-                let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
+        let spec = &spec;
+        std::thread::scope(|scope| for &t in super::super::wide_prompt::WIDE_ROWS {
+            for ctx in [4096, 262_144, 1_048_576] {
+                scope.spawn(move || {
+                let one = RowsPlan::build_replay_ctx(spec, 1, ctx).unwrap();
+                let p = RowsPlan::build_wide_prompt_ctx(spec, t, ctx).unwrap();
                 assert_eq!(p.layout, one.layout, "T{t} at {ctx}");
                 let [model, scratch, id_lines, storage] = storage(&p).unwrap();
                 let lower = |odd| {
@@ -1998,23 +2169,21 @@ mod tests {
                 let trains = even.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count() as u64;
                 assert_eq!(trains, 2 * (LAYERS as u64 - 1) * route_batches(t), "T{t}");
                 assert_eq!(even.sections(&p).unwrap().len(), p.drained_sections().unwrap());
+                });
             }
-        }
-        let p = RowsPlan::build_wide_prompt_ctx(&spec, 512, 1_048_576).unwrap();
-        let [model, scratch, id_lines, storage] = storage(&p).unwrap();
-        let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-        let e = bound.lower(storage).err().unwrap().to_string();
-        assert!(e.contains("route entries"), "{e}");
+        });
     }
 
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
-    fn authenticate_wide_t128_with_dynamic_qsa() -> Result<()> {
+    fn authenticate_every_wide_width_with_dynamic_qsa() -> Result<()> {
         let spec = crate::engine::qwen4::tests::spec_35b();
         let path = std::env::var("GAUDIUM_KERNELS")?;
-        for pages in [3, 65] {
-            let p = RowsPlan::build_wide_prompt_ctx(&spec, 128, pages * 4096)?;
-            proof(&p, Path::new(&path), false)?;
+        for &t in super::super::wide_prompt::WIDE_ROWS {
+            for pages in [3, 65] {
+                let p = RowsPlan::build_wide_prompt_ctx(&spec, t, pages * 4096)?;
+                proof(&p, Path::new(&path), false).map_err(|e| format!("T{t}, {pages} pages: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -2026,9 +2195,50 @@ mod tests {
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn wide_sdk_bounds_embedding_dependencies() -> Result<()> {
-        for rows in [128,256] {
+        for &rows in super::super::wide_prompt::WIDE_ROWS {
             check_embedding_dependencies(rows)?;
         }
+        Ok(())
+    }
+
+    /// The SDK takes the index products and the score sums of a front program: their reader sees
+    /// one run without holes.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn the_sdk_takes_the_packed_scores_of_a_front_program() -> Result<()> {
+        use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let path = std::env::var("GAUDIUM_KERNELS")?;
+        let (t, ctx) = (512, 262_144);
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx)?;
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 96 << 30)?;
+        let model = a.persistent(p.layout.bytes(), CACHE_LINE)?;
+        let scratch = a.persistent(p.scratch_bytes, CACHE_LINE)?;
+        let id_lines = a.persistent(line_bytes(t), CACHE_LINE)?;
+        let storage = a.persistent(ROUTE_ARENA, CACHE_LINE)?;
+        let code = a.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
+        let buffers = [a.backing()];
+        let bound = Bound { p: &p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
+        let seq = bound.lower_front(storage, front(ctx).unwrap())?;
+        let at = seq.labels.iter().position(|l| l.ends_with("qsa_score")).unwrap();
+        let from = seq.labels[..at].iter().position(|l| panel(l).is_some()).unwrap();
+        let lib = Library::load(&seq.ops[at..=at], Path::new(&path))?;
+        let kernels = lib.authenticate(rows::Rows::new(8)?)?;
+        let mut nodes = vec![];
+        for work in &seq.ops[from..=at] {
+            let op = match work {
+                Work::Matrix(op) => op.clone(),
+                Work::Kernel(p, args, scalars) => {
+                    Operation::Tpc(kernels[p.file].launch(&buffers, code, args, scalars, p.space, Cache::Prefetch)?)
+                }
+                _ => panic!("a routed product among the scores"),
+            };
+            nodes.push(Node { op, after: vec![] });
+        }
+        let products = nodes.len() - 1;
+        assert_eq!(products as u64, 4 * t / 64);
+        let ready = Dag::with_tiled_dependencies(nodes, &buffers)?;
+        assert_eq!(ready.last().unwrap().after.len(), products);
         Ok(())
     }
 
@@ -2041,7 +2251,7 @@ mod tests {
         let model = a.persistent(plan.layout.bytes(), CACHE_LINE)?;
         let scratch = a.persistent(plan.scratch_bytes, CACHE_LINE)?;
         let lines = a.persistent(line_bytes(t), CACHE_LINE)?;
-        let storage = a.persistent(route_bytes(t), CACHE_LINE)?;
+        let storage = a.persistent(route_bytes(&plan)?, CACHE_LINE)?;
         let bindings = plan.bind(model, scratch)?;
         let r0 = bindings.tensor("R0", false)?;
         let seq = Bound { p: &plan, b: bindings, odd: false, id_lines: lines, prefill_commit: false }.lower(storage)?;
@@ -2128,7 +2338,7 @@ mod tests {
             let model = arena.subspan(0, p.layout.bytes()).unwrap();
             let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
             let id_lines = arena.subspan(98 << 30, line_bytes(128)).unwrap();
-            let storage = arena.subspan(99 << 30, route_bytes(128)).unwrap();
+            let storage = arena.subspan(99 << 30, route_bytes(&p).unwrap()).unwrap();
 
             // Calling tensor("ids", ...) fails closed because T=128 uses id_lines, not 64-row Layout ids.
             let b0 = p.bind(model, scratch).unwrap();
@@ -2181,10 +2391,7 @@ mod tests {
                 })
                 .sum();
             assert_eq!(routed_wds, 39 * 5 * 2 * 64);
-            assert!(
-                u64::from(total_wds) * 4 <= route_bytes(128),
-                "ctx={ctx}: total_wds={total_wds} exceeds route_bytes(128)"
-            );
+            assert_eq!(route_bytes(&p).unwrap(), (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
             // Check kernel inventory and every MME tile eligibility for SDK prepare_tiled_mixed_pipeline.
@@ -2397,7 +2604,7 @@ mod tests {
             let model = arena.subspan(0, p.layout.bytes()).unwrap();
             let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
             let id_lines = arena.subspan(98 << 30, line_bytes(256)).unwrap();
-            let storage = arena.subspan(99 << 30, route_bytes(256)).unwrap();
+            let storage = arena.subspan(99 << 30, route_bytes(&p).unwrap()).unwrap();
 
             let b0 = p.bind(model, scratch).unwrap();
             assert!(b0.tensor("ids", false).is_err());
@@ -2447,7 +2654,7 @@ mod tests {
                 })
                 .sum();
             assert_eq!(routed_wds, 39 * 5 * 2 * 64);
-            assert!(u64::from(total_wds) * 4 <= route_bytes(256));
+            assert_eq!(route_bytes(&p).unwrap(), (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
             let mut gdn_f32v = 0usize;
@@ -2642,7 +2849,7 @@ mod tests {
             let model = arena.subspan(0, p.layout.bytes())?;
             let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
             let id_lines = arena.subspan(98 << 30, line_bytes(256))?;
-            let storage = arena.subspan(99 << 30, route_bytes(256))?;
+            let storage = arena.subspan(99 << 30, route_bytes(&p)?)?;
             for odd in [false, true] {
                 let seq = Bound {
                     p: &p,
@@ -2680,7 +2887,7 @@ mod tests {
             let model = arena.subspan(0, p.layout.bytes())?;
             let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
             let id_lines = arena.subspan(98 << 30, line_bytes(t))?;
-            let storage = arena.subspan(99 << 30, route_bytes(t))?;
+            let storage = arena.subspan(99 << 30, route_bytes(&p)?)?;
             let seq = Bound {
                 p: &p,
                 b: p.bind(model, scratch)?,
@@ -2718,7 +2925,7 @@ mod tests {
         let model = a.persistent(plan.layout.bytes(), CACHE_LINE)?;
         let scratch = a.persistent(plan.scratch_bytes, CACHE_LINE)?;
         let lines = a.persistent(line_bytes(256), CACHE_LINE)?;
-        let storage = a.persistent(route_bytes(256), route_bytes(256))?;
+        let storage = a.persistent(route_bytes(&plan)?, CACHE_LINE)?;
         let bindings = plan.bind(model, scratch)?;
         let r0 = bindings.tensor("R0", false)?;
         let l3_scores = bindings.tensor("L3_scores", false)?;
@@ -3193,7 +3400,7 @@ mod tests {
         let w_model = arena.subspan(0, wide.layout.bytes()).unwrap();
         let w_scratch = arena.subspan(80 << 30, wide.scratch_bytes).unwrap();
         let w_ids = arena.subspan(98 << 30, line_bytes(128)).unwrap();
-        let w_store = arena.subspan(99 << 30, route_bytes(128)).unwrap();
+        let w_store = arena.subspan(99 << 30, route_bytes(&wide).unwrap()).unwrap();
         let w_seq = Bound {
             p: &wide,
             b: wide.bind(w_model, w_scratch).unwrap(),

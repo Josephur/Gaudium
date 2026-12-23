@@ -22,6 +22,7 @@ use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Rows of every single-lane replay ring and checkpoint pair, shared by all widths.
 pub const RING: u64 = 64;
@@ -233,6 +234,8 @@ pub struct RowsPlan {
     pub dense: Vec<Dense>,
     /// Products left to the routed expert path.
     pub routed: usize,
+    /// Route table bytes of the step, counted once (`multi::route_bytes`).
+    pub(in super::super) routes: OnceLock<u64>,
 }
 
 fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
@@ -639,6 +642,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -880,6 +884,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1094,6 +1099,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1341,6 +1347,7 @@ impl RowsPlan {
             attention: BTreeMap::new(),
             dense: vec![],
             routed: 0,
+            routes: OnceLock::new(),
             graph: g.clone(),
         };
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
@@ -1848,6 +1855,12 @@ impl RowsBindings<'_> {
 impl RowsBindings<'_> {
     /// The indexer product of all rows, or one gathered plane per row and KV head.
     pub fn attention(&self, name: &str) -> Result<Vec<Fp32Gemm>> {
+        self.attention_front(name, u64::MAX)
+    }
+
+    /// [`Self::attention`] with the index product of a wide prompt step over the first `positions`
+    /// positions alone.
+    pub(in super::super) fn attention_front(&self, name: &str, positions: u64) -> Result<Vec<Fp32Gemm>> {
         let op = self
             .plan
             .attention
@@ -1859,7 +1872,7 @@ impl RowsBindings<'_> {
             self.tensor(b, false)?,
             self.tensor(c, false)?,
         ];
-        let products = op.bind(spans)?;
+        let products = op.bind_front(spans, positions / 4)?;
         match products.as_slice() {
             [whole] if whole.tile_count() > LIST_TILES => panels(op, spans, whole),
             _ => Ok(products),

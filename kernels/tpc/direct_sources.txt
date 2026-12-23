@@ -3,6 +3,7 @@ object add_norm_fp8_gaudi2.o add_norm_fp8_gaudi2.c
 object add_norm_fp8y_gaudi2.o add_norm_fp8_gaudi2.c
 object add_norm_gaudi2.o add_norm_gaudi2.c
 object add_normp_gaudi2.o add_norm_gaudi2.c
+object attn128_combine_pair_gaudi2.o attn_combine_gaudi2.c
 object attn128_combine_vp_acc_gaudi2.o attn_combine_gaudi2.c
 object attn128_combine_vp_gaudi2.o attn_combine_gaudi2.c
 object attn128_combinex_gaudi2.o attn_combine_gaudi2.c

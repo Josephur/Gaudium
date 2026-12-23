@@ -6,6 +6,7 @@ use crate::engine::insight::direct::{
     Delivery, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
 };
 use crate::engine::insight::TapModel;
+use g2cf_exec::packets::PacketError;
 use g2cf_exec::tpc::{
     Element::U32,
     Operand::{Input, Output},
@@ -17,6 +18,16 @@ const OFFSETS: u64 = 256;
 const WIDTHS: [u64; 4] = [1, 2, 4, 8];
 pub(super) const BYTES: u64 = PLANES + WIDTHS.len() as u64 * OFFSETS;
 
+// TODO(rusty-bends-overhaul): the table is the whole route table of its width, and `offset_table`
+// keeps every offset inside it. The kernel reads no entry from 32,768 on.
+fn check(a: &[Tensor], v: &[u32], g: &g2cf_exec::tpc::IndexSpace, slots: u32) -> std::result::Result<(), PacketError> {
+    let entries = a.first().map_or(0, |table| table.size[0]);
+    if entries == 0 || entries > 32_768 || v != [slots] || *g != abi::grid([40, 1], 2) {
+        return Err(PacketError::Job);
+    }
+    abi::check_views(a, &[Input(U32), Input(U32), Output(U32)], &[&[entries], &[40], &[32, 40]])
+}
+
 fn kernel(t: u64) -> Result<Program> {
     macro_rules! projection {
         ($n:literal) => {{
@@ -24,7 +35,7 @@ fn kernel(t: u64) -> Result<Program> {
                 &[Input(U32),Input(U32),Output(U32)],
                 &[&[32768],&[40],&[32,40]],&[$n],abi::grid([40,1],2));
             ABI.program(FILE, const {abi::pin("a3949476426769c6a565d58072d6d8de82d149ce91abc3ce6f1fa407b462d51aa783066a3586766bd254a30b1cd58b19")},
-                |a,v,g|ABI.check(a,v,g))
+                |a,v,g|check(a,v,g,$n))
         }};
     }
     Ok(match t {
@@ -46,7 +57,7 @@ pub(super) fn check_object(dir: &Path) -> Result<()> {
 
 // TODO(rusty-bends-overhaul): physical offsets advance by two disjoint
 // expert trains or more. Both remain inside this width's Compact arena.
-fn offset_table(t: u64, offsets: &[u32]) -> Result<[u8; OFFSETS as usize]> {
+fn offset_table(t: u64, offsets: &[u32], routes: u64) -> Result<[u8; OFFSETS as usize]> {
     if !WIDTHS.contains(&t) || offsets.len() != LAYERS {
         return Err("wrong routed observation width or depth".into());
     }
@@ -54,7 +65,7 @@ fn offset_table(t: u64, offsets: &[u32]) -> Result<[u8; OFFSETS as usize]> {
     let mut end = 0u64;
     for (word, &off) in bytes.chunks_exact_mut(4).zip(offsets) {
         let start = u64::from(off);
-        if start < end || start + 16 * t > ROUTES / 4 {
+        if start < end || start + 16 * t > routes / 4 {
             return Err("invalid observation route span".into());
         }
         end = start + 16 * t;
@@ -81,14 +92,14 @@ impl Projection {
                 .iter()
                 .find(|p| p.plan.rows == t)
                 .ok_or("missing observation plan")?;
-            let table = offset_table(t, &pair.published)?;
+            let table = offset_table(t, &pair.published, pair.storage.bytes())?;
             let off = PLANES + OFFSETS * i as u64;
             s.s.upload_range(allocation, off, &table)?;
             if s.s.download_range(allocation, off, OFFSETS)? != table {
                 return Err("observation offset mismatch".into());
             }
             let args = [
-                Tensor::dense(pair.storage.span(), &[32768])?,
+                Tensor::dense(pair.storage.span(), &[u32::try_from(pair.storage.bytes() / 4)?])?,
                 Tensor::dense(allocation.span().subspan(off, 4 * LAYERS as u64)?, &[40])?,
                 Tensor::dense(planes, &[32, 40])?,
             ];
@@ -344,7 +355,7 @@ mod tests {
                     prefill_commit: false,
                 }
                 .lower(storage)?;
-                let table = offset_table(t, &graph.published)?;
+                let table = offset_table(t, &graph.published, ROUTES)?;
                 assert!(table[LAYERS * 4..].iter().all(|&n| n == 0));
                 for (i, &off) in graph.published.iter().enumerate() {
                     assert_eq!(&table[i * 4..i * 4 + 4], &off.to_le_bytes());
@@ -373,9 +384,9 @@ mod tests {
     fn no_overlap_out_of_bounds_or_partial_observation() -> Result<()> {
         let mut ok: Vec<u32> = (0..40).map(|i| i * 128).collect();
         ok[39] = 32768 - 128;
-        assert!(offset_table(8, &ok).is_ok());
-        assert!(offset_table(8, &ok[1..]).is_err());
-        assert!(offset_table(32, &ok).is_err());
+        assert!(offset_table(8, &ok, ROUTES).is_ok());
+        assert!(offset_table(8, &ok[1..], ROUTES).is_err());
+        assert!(offset_table(32, &ok, ROUTES).is_err());
         let h = Arena::hbm(0x1001_6000_0000_0000, 1 << 20)?.backing();
         let mut args = [
             Tensor::dense(h.subspan(0, ROUTES)?, &[32768])?,
@@ -388,13 +399,22 @@ mod tests {
             assert!((p.spec.validate)(&args, &[7], &p.space).is_err());
         }
         let p = kernel(8)?;
+        // a shorter table is its own size, a longer one is not read to its end
+        let table = |n: u64| -> Result<Tensor> { Ok(Tensor::dense(h.subspan(0, 4 * n)?, &[n as u32])?) };
+        for (n, ok) in [(7200, true), (32_768, true), (32_800, false)] {
+            assert_eq!((p.spec.validate)(&[table(n)?, args[1].clone(), args[2].clone()], p.scalars, &p.space).is_ok(), ok, "{n}");
+        }
+        ok[39] = 7200 - 128;
+        ok[1..39].iter_mut().zip(1..).for_each(|(o, i)| *o = i * 128);
+        assert!(offset_table(8, &ok, 4 * 7200).is_ok() && offset_table(8, &ok, 4 * 7168).is_err());
+        ok[39] = 32768 - 128;
         args[1] = Tensor::dense(h.subspan(ROUTES, 156)?, &[39])?;
         assert!((p.spec.validate)(&args, p.scalars, &p.space).is_err());
         ok[39] += 1;
-        assert!(offset_table(8, &ok).is_err());
+        assert!(offset_table(8, &ok, ROUTES).is_err());
         ok[39] -= 1;
         ok[1] -= 1;
-        assert!(offset_table(8, &ok).is_err());
+        assert!(offset_table(8, &ok, ROUTES).is_err());
         Ok(())
     }
 

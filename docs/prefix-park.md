@@ -149,6 +149,7 @@ restores.
 | Gemma 4 Direct (12B) | 16,384 (global K/V, whole 4,096-row chunks) | sliding rings (640 MiB) | yes |
 | Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
 | Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+| Qwen3-8B Direct (above 4,096) | 147,456 | the drafter's rings (none without a drafter) | yes |
 
 ## Gemma 4 Direct
 
@@ -224,7 +225,10 @@ the ones a request with `cache_prompt: false` gets.
   whose widest is 32 or 8), at the end of a full block that is not the prompt's last. Every indexer
   block entry below it is then complete, and the drafter has read it as context. The state there
   does not depend on the widths of the blocks before it, so a request may resume at a position
-  that its own cold read would cross inside a 256-row block.
+  that its own cold read would cross inside a wider block.
+- **Spacing far behind the end:** positions half a wide block or more behind the last one move down
+  to a multiple of the widest prompt width that loaded. The prompt then goes in wide blocks up to
+  its last two, and only those give way to 64-row blocks.
 - **The prompt pass goes by those positions:** no block runs past a position the plan keeps, and
   after an image, which leaves the pass on a multiple of 8 rows only, 8- and 32-row blocks lead
   back to a multiple of 64. A prompt with images also keeps the last position up to the end of
@@ -246,7 +250,8 @@ the ones a request with `cache_prompt: false` gets.
 At 262,144 positions Qwen3.8's Direct engine parks on the same shared code as Muse Glimmer
 (`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen3/direct/reuse.rs` only
 describes the family's state. At 4,096 positions it does not park: every request clears all
-K/V there, and the kept positions already copy it all.
+K/V there, and the kept positions already copy it all. Qwen3-8B runs on the same engine: its rows
+are those of all 36 layers, and it has no recurrent state.
 
 A parked conversation is:
 

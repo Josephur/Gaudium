@@ -498,22 +498,23 @@ impl Lower<'_> {
         // TODO(rusty-bends-overhaul): the query stays a single page. Only
         // the two target stores address the complete absolute KV extent.
         let mut id = n.guid;
-        if self.v.layout.long() && n.guid == "gaudium_attn_prep" {
+        if self.v.layout.long() && matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") {
+            let heads = self.v.layout.geom.heads();
             let kv8 = self.v.layout.kv8();
             let row = self.v.layout.kv_row();
             let [.., q, k, v] = args.as_mut_slice() else {
                 return Err("missing target KV".into());
             };
             for a in [k, v] {
-                if a.dims != [256, 4096, 4]
+                if !a.dims.iter().copied().map(u64::from).eq([heads.width, 4096, heads.kv])
                     || !a.name.starts_with('L')
                     || !super::layout::kv(a.name)
                 {
                     return Err("invalid paged attention output".into());
                 }
-                // (pages x 4 heads of the served context's whole groups)
+                // (pages x K/V heads of the served context's whole groups)
                 let rows = self.v.layout.kv_rows();
-                a.dims[2] = u32::try_from(rows / 4096 * 4)?;
+                a.dims[2] = u32::try_from(rows / 4096 * heads.kv)?;
                 a.span = self.v.part(a.name, rows * row)?;
                 if kv8 {
                     a.elem = Operand::Output(Element::Fp8_143);

@@ -81,6 +81,15 @@ impl Attention {
     // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
     // Wide prompt indexer products (m > 256) split along M in 64-row chunks so each FP32 op stays <= 64 tiles through 1M context.
     pub(in super::super) fn bind(&self, buffers: [Span; 3]) -> Result<Vec<Fp32Gemm>> {
+        self.bind_front(buffers, u64::MAX)
+    }
+
+    /// The products of [`Self::bind`] with the index product of a wide prompt step cut to its first
+    /// `columns` blocks. Its scores lie packed, `columns` a row, at the start of their tensor: the
+    /// SDK lets no reader see a tensor whose writers left holes.
+    // TODO(rusty-bends-overhaul): the cut product reads the queries and the first `columns` keys of
+    // the whole one, and its row chunks write one dense run of the score tensor.
+    pub(in super::super) fn bind_front(&self, buffers: [Span; 3], columns: u64) -> Result<Vec<Fp32Gemm>> {
         let [a, b, c] = buffers;
         let allow_wide = self.shape.m > 256 || self.shape.batch > 128;
         if width(&self.shape, allow_wide).is_none()
@@ -101,8 +110,10 @@ impl Attention {
         let mut products = Vec::new();
         if s.batch == 1 && m > 256 && m.is_multiple_of(64) {
             let chunks = u64::from(m / 64);
+            let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
+            let b = b.subspan(0, u64::from(live) * s.k * 2).map_err(|e| e.to_string())?;
             let a_chunk = a.bytes() / chunks;
-            let c_chunk = c.bytes() / chunks;
+            let c_chunk = 64 * u64::from(live) * 4;
             for i in 0..chunks {
                 let a_i = a.subspan(i * a_chunk, a_chunk).map_err(|e| e.to_string())?;
                 let c_i = c.subspan(i * c_chunk, c_chunk).map_err(|e| e.to_string())?;
@@ -110,11 +121,11 @@ impl Attention {
                     Fp32Gemm::new(
                         64,
                         k,
-                        n,
+                        live,
                         layout,
                         Bf16Matrix::new(a_i.address(), a_i.bytes(), k),
                         Bf16Matrix::new(b.address(), b.bytes(), ldb),
-                        Fp32Matrix::new(c_i.address(), c_i.bytes(), n),
+                        Fp32Matrix::new(c_i.address(), c_i.bytes(), live),
                     )
                     .map_err(|e| e.to_string())?,
                 );

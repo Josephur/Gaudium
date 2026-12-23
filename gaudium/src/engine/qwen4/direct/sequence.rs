@@ -289,7 +289,15 @@ fn validate_attention<const R: u32>(
             &[128, ctx],
             &[128, blocks],
         ]),
-        Score => check(&[&[blocks, 4 * R], &[1], &[1], &[blocks, R]]),
+        // TODO(rusty-bends-overhaul): the sums of a short scan start each row of the context's
+        // own tensor, which is never narrower than the products it reads.
+        Score => {
+            let whole = args.get(3).ok_or(PacketError::Job)?.size[0];
+            if whole < blocks || !whole.is_multiple_of(BLOCKS) || whole / BLOCKS > MAX_CHUNKS {
+                return Err(PacketError::Job);
+            }
+            check(&[&[blocks, 4 * R], &[1], &[1], &[whole, R]])
+        }
         Select => check(&[
             &[blocks, R],
             &[1],
