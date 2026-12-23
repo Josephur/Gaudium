@@ -119,6 +119,9 @@ impl Forms {
 // Command pages of the paired 512-row prompt stages: 1807 to 1867 measured
 // with attention glue, depending on where the fold list places each fold.
 const TALL_PAGES: usize = 2350;
+/// Command pages of the 512-row BF16 prompt tile, 816 of paged attention at 16 groups and 1,124
+/// of its other programs, and its kernels' code windows.
+const BF16_TILE: (usize, usize) = (816 + 1124, 6);
 // Command pages of the staged diagonal attention programs: at most eight
 // one-page programs of three pages each.
 const DIAGONAL_PAGES: usize = 32;
@@ -137,7 +140,8 @@ const PAGED_SPARE: usize = 8;
 /// statistics). Over FP8 K/V (counted without a card at 4, 16 and 62 groups) the 256-row programs
 /// widen their keys, one page more each, and no width has a scale program.
 // TODO(rusty-bends-overhaul): the bill covers the programs of every group of the layout.
-fn paged_bill(fp8: bool, kv8: bool, compact: bool, groups: u64, forms: Forms) -> Result<usize> {
+fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<usize> {
+    let Profile { fp8, kv8, tall, .. } = p;
     let g = usize::try_from(groups).ok().filter(|&g| g < 1 << 20).ok_or("too many groups of paged attention")?;
     let tails = usize::try_from(forms.tails)?.min(g);
     // the query and answer copies of every layer, all that a width on another's programs has
@@ -154,9 +158,14 @@ fn paged_bill(fp8: bool, kv8: bool, compact: bool, groups: u64, forms: Forms) ->
     if kv8 {
         n += LAYERS * g + if forms.short { 2 } else { 0 };
     }
-    if fp8 {
+    if tall && !fp8 && !kv8 {
+        // the 512-row tile over BF16 K/V: its programs of every group, their folds, and the query
+        // and answer copies
+        n += own;
+    }
+    if tall && (fp8 || kv8) {
         n += LAYERS * (10 * g - usize::from(g > 0 && !kv8)) + g + ends + tails * TAIL_PAGES;
-        n += if compact { STAGED_PAGES } else { 0 };
+        n += if compact && fp8 { STAGED_PAGES } else { 0 };
     }
     Ok(n)
 }
@@ -166,16 +175,17 @@ const SHARED_GROUPS: usize = 13;
 const TAIL_PAGES: usize = LAYERS * (3 + 5 + 8) + 3;
 /// Pages of the four staged diagonal programs.
 const STAGED_PAGES: usize = 12;
-/// Command pages of a load over FP8 K/V with BF16 and with FP8 weights, without its paged
-/// attention and the paired 512-row stages: the full view of every width, both draft heads and
-/// the samplers count 4,451 and 6,612, and the rest is for the reset and the probes.
+/// Command pages of a load over FP8 K/V with BF16 weights, without and with 512-row tiles, and
+/// with FP8 weights, without its paged attention and the paired 512-row stages: the full view of
+/// every width, both draft heads and the samplers count 4,451, 6,681 and 6,612, and the rest is
+/// for the reset and the probes.
 // TODO(rusty-bends-overhaul): the bill of FP8 K/V is never below the pages its load prepares.
-const KV8_PAGES: [usize; 2] = [5400, 7500];
+const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
-const KV8_WINDOWS: [usize; 2] = [36, 48];
+const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 /// Whether a layout of `groups` groups folds with the compact statistics.
-fn compacts(fp8: bool, kv8: bool, groups: u64) -> bool {
-    fp8 && super::step::pages::cstat(kv8)
+fn compacts(p: Profile, groups: u64) -> bool {
+    p.tall && (p.fp8 || p.kv8) && super::step::pages::cstat(p.kv8)
         && groups * (super::step::pages::GROUP_ROWS / KV_CHUNK) <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 
@@ -221,6 +231,8 @@ pub(super) struct Profile {
     pub fp8: bool,
     /// FP8 K/V (`Layout::kv8`): only the full view of every width, and every position on pages.
     pub kv8: bool,
+    /// 512-row prompt tiles (`Layout::tall`), which every long load of FP8 weights has.
+    pub tall: bool,
     pub prefix: bool,
     pub images: bool,
     /// Layers and patch slots of the on-card vision encoder; none with a host one.
@@ -315,19 +327,28 @@ impl Profile {
     fn long_choices(self, budget: u64, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
         // (measured at 16 groups; the paged attention is billed for the layout's own groups below)
-        let (commands, windows, pages) = match (self.fp8, self.images) {
+        if self.fp8 && !self.tall {
+            return Err("a long context of FP8 weights has 512-row prompt tiles".into());
+        }
+        let (mut commands, mut windows, pages) = match (self.fp8, self.images) {
             // The FP8 512-row prompt sets include 240 pages each for the
             // two head groups of every seeded recurrence chain, and 50 each
-            // for the halved QKVZ projection and prep.
-            (true, false) => (15246, 34, [1426, 3970, 2480, 1548, 1444, 1452, 1452, 1299]),
-            (true, true) => (15250, 34, [1412, 3968, 2480, 1548, 1430, 1440, 1440, 1299]),
+            // for the halved QKVZ projection and prep. Without any optional set, kept position
+            // or paged attention the card used 13,960 pages at 32 groups, up to 46 more where
+            // the paired stages land elsewhere, and this and the parts below bill 14,011.
+            (true, false) => (15310, 34, [1426, 3906, 2480, 1548, 1444, 1452, 1452, 1299]),
+            (true, true) => (15314, 34, [1412, 3904, 2480, 1548, 1430, 1440, 1440, 1299]),
             // BF16 windows include the row-parallel prompt prep and the
             // paired page fold, which FP8 counts in its 10 below.
             (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
             (false, true) => (16415, 33, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
         };
+        if self.tall && !self.fp8 {
+            commands += BF16_TILE.0;
+            windows += BF16_TILE.1;
+        }
         let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
-        // Paired 512-row tiles add their own joint programs.
+        // Paired 512-row tiles, which FP8 weights have, add their own joint programs.
         let tall = if self.fp8 && super::layout::pair512() { TALL_PAGES } else { 0 };
         // Per-key-head products add their prep and coeff kernels.
         let kh = if self.fp8 && super::step::chunk::kh_grams() { 2 } else { 0 };
@@ -357,19 +378,18 @@ impl Profile {
         // paired one and their softmax is the split one.
         let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages(self.kv8);
         let extra = extra + usize::from(diagonal);
-        // An FP8 load takes these with every form of its 512-row attention jobs: beside the paged
-        // attention the card used 13,960 pages at 32 groups, where the parts above bill 13,499.
+        // An FP8 load takes these with every form of its 512-row attention jobs.
         let split = if self.fp8 { super::step::pages::SPLIT_PAGES } else { 0 };
         let kv8 = self.kv8;
-        let compact = compacts(self.fp8, kv8, groups);
+        let compact = compacts(self, groups);
         // The staged diagonal page of the compact statistics follows the pages before it, so
         // that pipeline has its short programs in every group.
         let first = Forms { tails: if compact { groups } else { 0 }, ..Forms::NONE };
-        let paged = paged_bill(self.fp8, kv8, compact, groups, first)?;
+        let paged = paged_bill(self, compact, groups, first)?;
         let mut required = CommandFootprint {
             // (the totals were measured with every form, and the compact statistics wherever FP8
             // has them)
-            command_pages: commands - paged_bill(self.fp8, false, self.fp8, 16, Forms::all(16))?
+            command_pages: commands - paged_bill(Profile { kv8: false, ..self }, self.fp8, 16, Forms::all(16))?
                 + paged
                 + if self.fp8 { 6800 } else { 0 }
                 + tall
@@ -380,13 +400,14 @@ impl Profile {
             kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
         if kv8 {
+            let load = usize::from(self.fp8) + usize::from(self.tall);
             required = CommandFootprint {
-                command_pages: KV8_PAGES[usize::from(self.fp8)]
+                command_pages: KV8_PAGES[load]
                     + paged
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                     + self.encoder_pages().command_pages,
-                kernel_windows: KV8_WINDOWS[usize::from(self.fp8)] + self.encoder_pages().kernel_windows,
+                kernel_windows: KV8_WINDOWS[load] + self.encoder_pages().kernel_windows,
             };
         }
         // In the order they are worth their pages. A short tail saves most of the attention of a
@@ -396,12 +417,12 @@ impl Profile {
         let mut items = vec![];
         let mut forms = first;
         let mut form = |pick: Extra, set: &dyn Fn(&mut Forms)| -> Result<()> {
-            let without = paged_bill(self.fp8, kv8, compact, groups, forms)?;
+            let without = paged_bill(self, compact, groups, forms)?;
             set(&mut forms);
-            items.push((pick, paged_bill(self.fp8, kv8, compact, groups, forms)?.saturating_sub(without)));
+            items.push((pick, paged_bill(self, compact, groups, forms)?.saturating_sub(without)));
             Ok(())
         };
-        let tails = |to: u64| if self.fp8 && !compact { to.min(groups) } else { 0 };
+        let tails = |to: u64| if self.tall && (self.fp8 || kv8) && !compact { to.min(groups) } else { 0 };
         for _ in 0..tails(FIRST_TAILS) {
             form(Extra::Tail, &|f| f.tails += 1)?;
         }
@@ -417,13 +438,15 @@ impl Profile {
         for _ in tails(16)..tails(groups) {
             items.push((Extra::Tail, TAIL_PAGES));
         }
+        let last = self.tall && !self.fp8;
         // (FP8 K/V has the full view only)
         items.extend(if kv8 { vec![] } else { vec![
             (Decode, decode),
-            (Pairs, pairs),
-            (Paired2K, paired),
-            (Decode1K, one),
-            (Decode2K, two),
+            // (with 512-row BF16 tiles the pairs of 256 rows only read what those leave)
+            if last { (Decode1K, one) } else { (Pairs, pairs) },
+            if last { (Decode2K, two) } else { (Paired2K, paired) },
+            if last { (Pairs, pairs) } else { (Decode1K, one) },
+            if last { (Paired2K, paired) } else { (Decode2K, two) },
             (Decode3K, three),
             (Tail2K, tail),
         ] }.into_iter().map(|(g, n)| (Extra::Set(g), n)));
@@ -514,9 +537,18 @@ mod tests {
             prefix: mask & 2 != 0,
             images: mask & 4 != 0,
             kv8: false,
+            tall: true,
             encoder: None,
             park: 0,
         })
+    }
+
+    /// The loads of a long context: [`profiles`], and BF16 weights without 512-row tiles.
+    fn long_profiles() -> impl Iterator<Item = Profile> {
+        profiles().chain(profiles().filter(|p| !p.fp8).map(|p| Profile { tall: false, ..p }))
+    }
+    fn load(fp8: bool, kv8: bool, tall: bool) -> Profile {
+        Profile { fp8, kv8, tall, ..profiles().next().unwrap() }
     }
 
     /// The sets a one-page context prepares in the whole 128 MiB arena.
@@ -536,12 +568,16 @@ mod tests {
     // 3, 8 and 16 groups with every form, and a program less for each form left out.
     #[test]
     fn paged_attention_is_billed_by_program() -> Result<()> {
-        let all = |fp8, g| paged_bill(fp8, false, compacts(fp8, false, g), g, Forms::all(g)).unwrap() - PAGED_SPARE;
-        assert_eq!([3, 8, 16].map(|g| all(false, g)), [955, 2205, 4205]);
-        assert_eq!([3, 8, 16].map(|g| all(true, g)), [2243, 5593, 10953]);
-        for fp8 in [false, true] {
+        let all = |fp8, tall, g| {
+            let p = load(fp8, false, tall);
+            paged_bill(p, compacts(p, g), g, Forms::all(g)).unwrap() - PAGED_SPARE
+        };
+        assert_eq!([3, 8, 16].map(|g| all(false, false, g)), [955, 2205, 4205]);
+        assert_eq!([3, 8, 16].map(|g| all(false, true, g)), [1134, 2629, 5021]);
+        assert_eq!([3, 8, 16].map(|g| all(true, true, g)), [2243, 5593, 10953]);
+        for (fp8, tall) in [(false, false), (false, true), (true, true)] {
             for g in [17, 61, 64] {
-                let bill = |forms| paged_bill(fp8, false, false, g, forms).unwrap();
+                let bill = |forms| paged_bill(load(fp8, false, tall), false, g, forms).unwrap();
                 let full = Forms::all(g);
                 let less = |forms| bill(full) - bill(forms);
                 let g = g as usize;
@@ -554,23 +590,49 @@ mod tests {
         Ok(())
     }
 
+    // A long FP8 load without kept positions or short views used 13,960 pages beside its paged
+    // attention at 32 groups. Where its paired stages land can add 15 and 31, and the staged
+    // diagonal pages come on top. (786,432 positions without the FP8 value copies ran out by 9.)
+    // TODO(rusty-bends-overhaul): the bill of a load without any optional set is never below the
+    // pages its fixed programs take at any address.
+    #[test]
+    fn the_fixed_programs_of_a_long_fp8_load_are_billed_in_full() -> Result<()> {
+        for images in [false, true] {
+            let p = Profile { prefix: false, images, ..load(true, false, true) };
+            for g in [16, 17, 32, 48] {
+                let all = p.for_context(g)?;
+                let c = all.iter().find(|c| c.coverage.mask() == 0).unwrap();
+                let paged = paged_bill(p, compacts(p, g), g, c.forms)?;
+                let fixed = c.plan.footprint().command_pages - paged;
+                assert!(fixed >= 13_960 + 15 + 31 + DIAGONAL_PAGES, "images {images}, {g} groups: {fixed}");
+            }
+        }
+        Ok(())
+    }
+
     // Over FP8 K/V: what the offline plan of whole loads took, and no set of short views, which
     // read a BF16 cache.
     #[test]
     fn fp8_kv_is_billed_by_its_own_programs() -> Result<()> {
-        let bill = |fp8, g, forms| paged_bill(fp8, true, compacts(fp8, true, g), g, forms).unwrap() - PAGED_SPARE;
-        assert_eq!([4, 16].map(|g| bill(true, g, Forms::all(g))), [2995, 11227]);
-        assert_eq!(bill(true, 62, Forms { tails: 6, ..Forms::NONE }), 18828);
-        assert_eq!(bill(false, 16, Forms::all(16)), 4463);
-        for p in profiles().map(|p| Profile { kv8: true, ..p }) {
+        let bill = |fp8, tall, g, forms| {
+            let p = load(fp8, true, tall);
+            paged_bill(p, compacts(p, g), g, forms).unwrap() - PAGED_SPARE
+        };
+        assert_eq!([4, 16].map(|g| bill(true, true, g, Forms::all(g))), [2995, 11227]);
+        assert_eq!([3, 16].map(|g| bill(false, true, g, Forms::all(g))), [2297, 11215]);
+        for fp8 in [false, true] {
+            assert_eq!(bill(fp8, true, 62, Forms { tails: 6, ..Forms::NONE }), 18828);
+        }
+        assert_eq!(bill(false, false, 16, Forms::all(16)), 4463);
+        for p in long_profiles().map(|p| Profile { kv8: true, ..p }) {
             assert!(p.for_context(0).is_err());
             for g in [2, 16, 61, 62] {
                 let all = p.for_context(g)?;
                 assert!(all.iter().all(|c| c.coverage.mask() == 0), "{p:?} {g}");
                 let c = all.last().unwrap();
-                assert!(!p.fp8 || c.forms.tails >= g.min(FIRST_TAILS), "{p:?} {g} {:?}", c.forms);
+                assert!(!p.tall || c.forms.tails >= g.min(FIRST_TAILS), "{p:?} {g} {:?}", c.forms);
                 if g <= 16 {
-                    assert_eq!(c.forms, Forms { tails: if p.fp8 { g } else { 0 }, ..Forms::all(0) }, "{p:?} {g}");
+                    assert_eq!(c.forms, Forms { tails: if p.tall { g } else { 0 }, ..Forms::all(0) }, "{p:?} {g}");
                 }
             }
         }
@@ -582,7 +644,7 @@ mod tests {
     // programs outgrow the command arena is refused with the numbers.
     #[test]
     fn a_longer_context_leaves_optional_forms_out() -> Result<()> {
-        for p in profiles() {
+        for p in long_profiles() {
             for g in 1..=16 {
                 let c = *p.for_context(g)?.last().unwrap();
                 assert_eq!(c.forms, Forms { tails: if p.fp8 { g } else { 0 }, ..Forms::all(0) }, "{p:?} {g}");
@@ -594,7 +656,8 @@ mod tests {
                 let c = *p.for_context(g)?.last().unwrap();
                 let [a, b] = [last.forms, c.forms].map(|f| [f.one, f.eight, f.short].map(u8::from).iter().sum::<u8>());
                 assert!(b <= a, "{p:?} {g}: {:?} after {:?}", c.forms, last.forms);
-                assert!(!p.fp8 || c.forms.tails >= FIRST_TAILS, "{p:?} {g}: {:?}", c.forms);
+                // (64 groups of BF16 K/V and their FP8 copy fit no card beside the weights)
+                assert!(!p.fp8 || g == 64 || c.forms.tails >= FIRST_TAILS, "{p:?} {g}: {:?}", c.forms);
                 last = c;
             }
             let g = (65..).find(|&g| p.for_context(g).is_err()).unwrap();
@@ -605,11 +668,12 @@ mod tests {
     }
     #[test]
     fn long_pool_fits_whole_sets_and_stops_at_the_measured_total() -> Result<()> {
-        for p in profiles() {
+        for p in long_profiles() {
             let all = p.for_context(16)?;
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
+                (false, prefix, _) if p.tall => (30485 - if prefix { 0 } else { 64 }, 0x1f),
                 (true, false, false) => (31884, 0x43),
                 (true, true, false) => (31844, 0x0b),
                 (true, false, true) => (31872, 0x43),
@@ -617,8 +681,7 @@ mod tests {
                 (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
             };
             let last = all.last().unwrap();
-            assert_eq!(last.plan.footprint().command_pages, pages);
-            assert_eq!(last.coverage.mask(), mask);
+            assert_eq!((last.plan.footprint().command_pages, last.coverage.mask()), (pages, mask), "{p:?}");
             assert!(last.coverage.includes(256, Attention::Early));
             assert!(all
                 .windows(2)
@@ -639,13 +702,14 @@ mod tests {
         for p in profiles().filter(|p| p.images) {
             for (slots, pages) in [(4096, 2323), (8192, 8439)] {
                 let with = Profile { encoder: Some([27, slots]), ..p };
-                // It takes the room of optional short views only. The FP8 programs of a long
+                // It takes the room of optional short views only, never leaving more of them (a
+                // smaller one may fit where a larger one no longer does). The FP8 programs of a long
                 // context leave none for the larger encoder: that load is refused up front.
                 for long in [false, true] {
                     let groups = if long { 16 } else { 0 };
-                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask();
+                    let bare = p.for_context(groups)?.last().unwrap().coverage.mask().count_ones();
                     match with.for_context(groups) {
-                        Ok(all) => assert_eq!(all.last().unwrap().coverage.mask() & !bare, 0),
+                        Ok(all) => assert!(all.last().unwrap().coverage.mask().count_ones() <= bare),
                         Err(_) => assert!(long && p.fp8 && slots == 8192),
                     }
                 }

@@ -270,9 +270,10 @@ fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0
         || cfg.ple_tier.is_some()
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.moe_form, crate::verified::IkMoeForm::IkMoeAuto | crate::verified::IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering".into());
+        return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout, YaRN for every request or PLE tiering".into());
     }
     Ok(())
 }
@@ -364,7 +365,6 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
-        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
