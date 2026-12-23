@@ -1268,7 +1268,7 @@ mod tests {
     fn lanes_refuse_images_and_prompts_without_room_but_take_long_prompts() {
         let p = GenParams { max_new: 1, ..Default::default() };
         let refuse = |images, len, ctx| lane_refusal("MG", images, len, ctx, &p);
-        assert!(refuse(true, 10, 32_768).is_some_and(|e| e.contains("vision")));
+        assert!(refuse(true, 10, 32_768).is_some_and(|e| e.contains("images or audio")));
         assert!(refuse(false, 0, 32_768).is_some());
         assert!(refuse(false, 32_768, 32_768).is_some());
         assert_eq!(refuse(false, 32_767, 32_768), None);
