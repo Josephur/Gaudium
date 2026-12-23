@@ -220,7 +220,7 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
     long && matches!(width,256|512) && view == Attention::Full
 }
 
-// Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
+// Two full 512-row prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
 pub(super) fn tall_pairs(tall: bool) -> bool {
     tall && super::layout::pair512() && step::list_order() && step::row_split()
@@ -398,7 +398,6 @@ impl Runner<'_> {
         } else {
             stagger::TARGET
         };
-        let mut tile = crate::engine::direct_trace::TileProfile::begin();
         let short = short_pair(pos);
         let within_middle = pos
             .checked_add(2 * ROWS)
@@ -418,11 +417,6 @@ impl Runner<'_> {
                 .or_else(|| middle.as_ref().filter(|_| within_middle))
                 .unwrap_or(full);
             self.lease.before_program()?;
-            if let Some(t) = tile.as_mut() {
-                if t.run(self.s, &p.program, &p.name)? {
-                    continue;
-                }
-            }
             let r = self.s.run(&p.program)?;
             if let Some(stats) = &mut self.reports {
                 stats[usize::from(index >= stagger::TARGET)].add(&r);
@@ -430,9 +424,6 @@ impl Runner<'_> {
             if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, p.physical) {
                 return Err("invalid paired prompt completions".into());
             }
-        }
-        if let Some(t) = tile {
-            t.finish(&format!("paired prompt tiles at {pos}"));
         }
         Ok(())
     }
@@ -465,7 +456,6 @@ impl Runner<'_> {
         self.put("#late.ids", &ids[T..])?;
         self.put("#late.cursor", &[(pos + T) as u32])?;
         self.put("#late.pf_rows", &[0, T as u32])?;
-        let mut tile = crate::engine::direct_trace::TileProfile::begin();
         let values8 = step::pages::values8_bytes(self.layout) > 0;
         let draft_skip = self.draft_skip;
         let Self {
@@ -534,11 +524,6 @@ impl Runner<'_> {
             let draft = spine && index + 2 >= steps.len();
             let mut submit = |cmd: &Compiled| -> Result<()> {
                 lease.before_program()?;
-                if let Some(t) = tile.as_mut() {
-                    if t.run(s, &cmd.program, &cmd.name)? {
-                        return Ok(());
-                    }
-                }
                 let r = s.run(&cmd.program)?;
                 if let Some(stats) = reports.as_mut() {
                     stats[usize::from(draft)].add(&r);
@@ -567,9 +552,6 @@ impl Runner<'_> {
         }
         if images.is_some() && tiles.next().is_some() {
             return Err("paired 512-row tiles without both embedding gathers".into());
-        }
-        if let Some(t) = tile {
-            t.finish(&format!("paired 512-row tiles at {pos}"));
         }
         Ok(())
     }
@@ -681,10 +663,6 @@ impl Runner<'_> {
                 .then(|| self.values8_done.single(pos));
             pages.cursors(self.s, self.slab, pos, w, range.as_slice())?;
         }
-        let mut tile = match which {
-            RunPart::Prompt { .. } => crate::engine::direct_trace::TileProfile::begin(),
-            _ => None,
-        };
         for (index, buf) in parts.iter().enumerate() {
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
                 || (matches!(which, RunPart::Prompt { spine: true, .. }) && index == count);
@@ -693,11 +671,6 @@ impl Runner<'_> {
                 self.lease.before_program()?;
                 if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
                     stats[usize::from(draft)].prepare += start.elapsed();
-                }
-                if let Some(t) = tile.as_mut() {
-                    if t.run(self.s, &cmd.program, &cmd.name)? {
-                        return Ok(());
-                    }
                 }
                 let r = self.s.run(&cmd.program)?;
                 if let Some(stats) = &mut self.reports {
@@ -732,9 +705,6 @@ impl Runner<'_> {
                     place_images(self.s, self.slab, self.layout, img, "x0", pos, w)?;
                 }
             }
-        }
-        if let Some(t) = tile {
-            t.finish(&format!("{w}-row prompt tile at {pos}"));
         }
         Ok(())
     }
@@ -2028,7 +1998,7 @@ impl Runner<'_> {
                 1
             } else if prefill {
                 // TODO(rusty-bends-overhaul): a 512-row tile is lowered only
-                // for long FP8 and starts aligned, past the first KV chunk
+                // for a long context and starts aligned, past the first KV chunk
                 // unless early tiles are enabled.
                 if tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles()) {
                     512
