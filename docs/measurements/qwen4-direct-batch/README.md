@@ -383,6 +383,20 @@ host was busy, with a load of 62 to 90.
 | 8,050 | 2,470 / 2,480 / 2,483 | 2,669 / 2,675 / 2,675 | 7.9 % |
 | 29,538 | 2,564 / 2,566 / 2,565 | 2,770 / 2,770 / 2,772 | 8.0 % |
 
+Full FP8 weights, one load of the block form on the same day and with the same
+other settings. The row form was not loaded again, its numbers are the ones in
+[precision.md](../qwen4-direct-token/precision.md):
+
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 8,050 | 2,567 / 2,572 / 2,571 | 2,771 / 2,735 / 2,773 | 7.8 % |
+| 29,538 | 2,641 / 2,644 / 2,644 | 2,846 / 2,858 / 2,858 | 8.1 % |
+
+That load found 3 of 3 keys at 30,281 and 30,346 tokens. A text prompt, its
+follow-up turn and an image prompt each gave one greedy reply, resumed, cold
+and at K=0. Its HBM plan is 56.13 GiB. FP8 perplexity with the block form is
+not measured.
+
 Three keys planted at depths of 1, 50 and 99 % of a log, the same prompts for
 both forms:
 
@@ -397,13 +411,14 @@ about a "secret code", the block form lists the fourth and leaves out one
 planted code. The row form named all three in an earlier load. K=0 agrees with
 drafting in both.
 
-Perplexity over whole prompts, scored in steps of up to 64 rows. Those give the
-same log-probabilities as 512-row steps (checked on four prompts, below):
+BF16 perplexity over whole prompts, scored in steps of up to 64 rows. Those give
+the same log-probabilities as 512-row steps (checked on four prompts, below):
 
 | Framing | Positions | Row form | Block form | Ratio |
 |---|---:|---:|---:|---:|
 | Text as a user message | 7,187 | 79.14 | 76.70 | 0.969 |
 | Assistant turn | 7,204 | 5.1526 | 5.1534 | 1.0002 |
+| Raw text, no template | 7,164 | 4.8867 | 4.8948 | 1.0017 |
 
 **A reply does not depend on what the prefix cache holds.** In another load,
 eight prompts of 704 to 7,874 tokens, four of them with an image, were each
@@ -412,8 +427,8 @@ prompt. Each prompt gave one reply, with the same log-probabilities resumed and
 cold. So did two follow-up turns of a text chat and of an image chat. Cold reads
 of four prompts were also the same with steps of up to 512 and up to 64 rows.
 
-The HBM plan is the same for both forms, 87.49 GiB, and the host process peaked
-at 2.9 GB.
+The BF16 HBM plan is the same for both forms, 87.49 GiB, and the host process
+peaked at 2.9 GB.
 
 #### Acceptance rule for a change of this kind
 
