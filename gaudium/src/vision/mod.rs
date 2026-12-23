@@ -465,6 +465,18 @@ impl VisionSpec {
         self.in_channels * self.temporal * self.patch * self.patch
     }
 
+    /// Values of one prepared input row of this processor: a patch, or for Gemma 4 the verified
+    /// `g4v_row_values`, which never overflows for a spec `validate` took (0 marks one it did not
+    /// take).
+    pub fn row_len(&self) -> usize {
+        match self.processor {
+            ImageProcessor::Gemma4 { merged } => {
+                crate::verified::g4v_row_values(merged, self.patch, self.merge).map_or(0, |v| v as usize)
+            }
+            _ => self.patch_row() as usize,
+        }
+    }
+
     /// Width of one merged row entering the merger MLP.
     pub fn merged_width(&self) -> u64 {
         self.hidden * self.merge * self.merge

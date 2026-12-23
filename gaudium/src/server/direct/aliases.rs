@@ -117,6 +117,9 @@ impl Route {
         if self.batch_only() {
             validate_batch(cfg)?;
         }
+        if !matches!(self, Self::DSpine { .. }) {
+            crate::engine::option_support::check_direct(cfg, "this Direct engine")?;
+        }
         match self {
             Self::DSpine {
                 h6,

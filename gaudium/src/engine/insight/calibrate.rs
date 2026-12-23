@@ -217,7 +217,7 @@ pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
     h.update_u64(ROUND as u64);
     h.update_u64(MAX_NEW);
     h.update_str(&format!("{:?}|{:?}", cfg.precision, cfg.kv_dtype));
-    crate::dfusion::checkpoint_fingerprint(&cfg.model_dir, &mut h)
+    crate::dfusion::checkpoint_fingerprint(&cfg.model_dir, &mut h, true)
         .map_err(|e| format!("fingerprint {}: {e}", cfg.model_dir.display()))?;
     act_table(cfg, &mut h)?;
     Ok(h.finalize_hex())

@@ -446,9 +446,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         value is for every model without its own. The value is a
                         ceiling: parking is planned after the context and everything
                         else and takes what is left (the start log says how many slots
-                        a load got); the graph engine parks nothing when nothing is
-                        left, a Direct engine refuses the load with the numbers when not
-                        even one slot fits. More than 0, at most 64. Needs prefix reuse
+                        a load got). When not even one slot fits, nothing is parked and
+                        the log says why with the numbers: a context is never refused
+                        for parking. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
                         Gemma 4 Direct (whole 4,096-row chunks) and
@@ -471,6 +471,31 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         read back right, else the load says why and copies by d2d;
                         the Direct engines always copy by their own eDMA programs;
                         needs --prefix-park-gb
+  --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
+                        whose prompt starts like one saved in <dir> (absolute; made
+                        for its user only) copies that part from disk and reads only
+                        the rest, in any later process. Direct Qwen3.8 with one lane
+                        and a context above 4,096. A file is taken only by a load of
+                        the same build of this program, checkpoint, drafter, kernels,
+                        weight and K/V formats, positions and prompt tiles, and only
+                        when every checksum holds; otherwise the log says why and the
+                        prompt is read. A restored prompt skips the code that reads
+                        prompts: never use one to qualify a change of that code (see
+                        docs/prompt-store.md)
+  --prompt-save <last|N>
+                        Also save prompts there: at the last position before the end
+                        the engine can resume from, or at the last one up to row N.
+                        32 KiB a row with FP8 K/V, 64 with BF16. Without room the
+                        prompt is read and not saved. The files hold the prompt and
+                        are readable by their user only; needs --prompt-store
+  --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
+                        make room for a new one. A save also leaves 5 GiB of the disk
+                        free; needs --prompt-store
+  --prompt-store-any-build
+                        Also take files another build of this program wrote, for tests
+                        of what comes after the prompt (default: they are skipped). A
+                        fault in how that build read prompts stays in them; needs
+                        --prompt-store
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
@@ -554,10 +579,9 @@ Serve options:
                         a time, 913 MiB each with DFlash2 at 4,096 positions (the
                         recurrent state with its replay copies and the drafter's
                         context; the attention rows stay in place). On Qwen4 and
-                        Qwen3.8 Direct the context comes first: without this flag the
-                        default count shrinks to what fits beside the context, down
-                        to 0 (logged); an explicit N that does not fit is refused
-                        with the numbers and the count that fits
+                        Qwen3.8 Direct the context comes first: the count, given or
+                        default, shrinks to what fits beside the context, down to 0
+                        (logged with the numbers)
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -777,6 +801,8 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
+                        A request turns drafting off for itself with
+                        "gaudium_method":"0".
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -1198,7 +1224,7 @@ Qwen prefill environment variables:
                         output norm and gate, SwiGLU and residual norms run as two
                         256-row halves so TPC and MME work overlap (token-identical).
   GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8
-                        prompt as 256-row pairs (256-row tiles with images). Default on:
+                        prompt as 256-row pairs (256-row tiles where images are). Default:
                         aligned 512-row tiles from row 0, whose paged attention runs only
                         the KV pages they reach. Rounding differs between the two, so
                         long FP8 replies can be worded differently (not token-identical).
