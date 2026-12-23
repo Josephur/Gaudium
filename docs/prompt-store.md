@@ -28,13 +28,18 @@ saves every text prompt it reads that allows prompt reuse, so use it for tests, 
 
 ## Where it works
 
-Direct Qwen3.8 with one lane, a context above 4,096 positions, BF16 or FP8 K/V, and text prompts.
+One lane and text prompts of:
+
+- **Direct Qwen3.8** with a context above 4,096 positions and BF16 or FP8 K/V. Positions are 1,024
+  rows apart with 512-row prompt tiles and 512 rows apart without them.
+- **Direct Qwen4** with a drafter or a DFusion seed, at any context. Positions are as far apart as
+  the widest prompt tile the load has room for: 256, 128, 64, 32 or 8 rows. One row at a time
+  (`--q4-direct` without a drafter) is not covered.
+
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
 room for one runs without saved prompts, and the log says so. Any other engine
 refuses the options when it is served alone; beside other models it is served without them, and
 `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
-
-Positions are 1,024 rows apart with 512-row prompt tiles and 512 rows apart without them.
 
 ## When a file is used
 
@@ -46,11 +51,11 @@ usual.
 - **The same load.** The file states the checkpoint, the drafter's checkpoint, the weight format
   (with FP8 its activation table), the K/V format, the form of positions (`--rope-scaling`), the
   layout of the state, the prompt tiles, the kernel files, the `GAUDIUM_DIRECT_*` switches that are
-  set, the version of gaudium and a number for the format of the state. A difference is named in
-  the log. The context size is not part of it, so a prompt saved with one context serves another
-  with the same tiles. With FP8
-  K/V the scale of the cache changes when a load also takes extended positions, and that is a
-  difference.
+  set (for Qwen4 also `GAUDIUM_Q4_DIRECT_*`, and which prompt widths commit their state), the
+  version of gaudium and a number for the format of the state. A difference is named in the log.
+  The context size is not part of it, so a prompt saved with one context serves another with the
+  same tiles. With FP8 K/V the scale of the cache changes when a load also takes extended
+  positions, and that is a difference.
 - **The same build.** The file states the size and checksum of the program that wrote it (see
   below).
 - **An undamaged file.** The header and every 8 MiB block have a CRC-32C, checked before the block
@@ -73,8 +78,10 @@ in the engine's key when the order or the meaning of the state changes.
 
 ## Files
 
-- A row takes 32 KiB with FP8 K/V and 64 KiB with BF16, in whole chunks of 16,384 rows, and the
-  state behind the rows about 0.35 GiB.
+- Qwen3.8: a row takes 32 KiB with FP8 K/V and 64 KiB with BF16, in whole chunks of 16,384 rows,
+  and the state behind the rows about 0.35 GiB.
+- Qwen4: a row takes 23 KiB, in whole chunks of 4,096 rows, and the state behind the rows about
+  0.9 GiB.
 - The directory stays under `--prompt-store-gb`, and a save leaves 5 GiB of the disk free. The
   oldest files are deleted when a new one needs their room. Without room, or when the disk fills
   while a file is written, the prompt is read and not saved, and the request goes on.
