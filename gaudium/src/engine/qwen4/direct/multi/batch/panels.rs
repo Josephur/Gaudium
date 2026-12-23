@@ -135,10 +135,11 @@ impl Plans {
         let layout = &plans.steps[0].layout;
         let model = layout.bytes();
         plans.bytes = size(model, plans.scratch, plans.ids, reset)?;
-        if plans.reserved() > hbm_limit() {
+        let limit = hbm_limit()?;
+        if plans.reserved() > limit {
             return Err(format!(
                 "q4 direct batch (lanes={lanes}, width={t}, max_ctx={ctx}) needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
-                gib(plans.reserved()), gib(hbm_limit())));
+                gib(plans.reserved()), gib(limit)));
         }
         if lanes == 1 {
             let banks = packed::catalog(&plans.steps[0]).map_err(|e| e.to_string())?;
@@ -150,7 +151,7 @@ impl Plans {
                 WidePrompt::Rows128 | WidePrompt::Rows256 => &[&[8]],
             };
             widen(spec, ctx, &mut plans.steps, tiers, |steps| {
-                Ok(total(steps_bytes(model, steps, reset)?)? <= hbm_limit())
+                Ok(total(steps_bytes(model, steps, reset)?)? <= limit)
             })
             .map_err(|e| e.to_string())?;
             plans.scratch = plans.steps.iter().map(|p| p.scratch_bytes).max().unwrap_or(0);
@@ -168,10 +169,10 @@ impl Plans {
                 let ids = plans.ids.max(line_bytes(p.rows));
                 let bytes = size(model, scratch, ids, reset)?;
                 let needed = total(bytes)?;
-                if needed > hbm_limit() {
+                if needed > limit {
                     return Err(format!(
                         "{flag} at max_ctx={ctx} needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
-                        gib(needed), gib(hbm_limit())
+                        gib(needed), gib(limit)
                     ));
                 }
                 let total_routes: u64 = plans
@@ -407,11 +408,11 @@ mod tests {
             let p = &plans.steps[0];
             assert_eq!(p.rows, u64::from(lanes));
             assert_eq!(route_batches(p.rows), lists);
-            assert!(p.scratch_bytes < 2 << 30 && plans.reserved() <= hbm_limit());
+            assert!(p.scratch_bytes < 2 << 30 && plans.reserved() <= hbm_limit().unwrap());
             let (report, total) = ledger(&plans);
             assert!(report.matches_plan(total) && report.unclassified().is_empty());
             assert_eq!(total, plans.reserved());
-            let mut arena = Arena::hbm(0x1001_6000_0000_0000, hbm_limit()).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, hbm_limit().unwrap()).unwrap();
             let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
             let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
             let b = p.bind(model, scratch).unwrap();
@@ -532,7 +533,7 @@ mod tests {
         let spec = crate::engine::qwen4::tests::spec_35b();
         let plans = Plans::build(&spec, 1, 1_048_576).unwrap();
         assert_eq!(plans.steps.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 8, 64]);
-        assert!(plans.reserved() <= hbm_limit());
+        assert!(plans.reserved() <= hbm_limit().unwrap());
         let (report, total) = ledger(&plans);
         assert!(report.matches_plan(total));
         assert!(report.unclassified().is_empty());
@@ -542,7 +543,7 @@ mod tests {
             if !p.striped_indexer {
                 assert!(p.scratch_bytes >= p.gather_bytes);
             }
-            let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, hbm_limit()).unwrap();
+            let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, hbm_limit().unwrap()).unwrap();
             let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
             let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
             let b = p.bind(model, scratch).unwrap();
@@ -593,7 +594,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![(1, false), (8, false), (256, true)]
             );
-            assert!(plans.reserved() <= hbm_limit(), "ctx={ctx}");
+            assert!(plans.reserved() <= hbm_limit().unwrap(), "ctx={ctx}");
             let total_routes: u64 = plans.steps.iter().map(|s| route_bytes(s.rows)).sum();
             assert_eq!(total_routes, 512 << 10);
             assert!(total_routes <= COMPACT_ROUTE_LIMIT);
@@ -728,7 +729,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![(1, false), (8, false), (128, true)]
             );
-            assert!(plans.reserved() <= hbm_limit(), "ctx={ctx}");
+            assert!(plans.reserved() <= hbm_limit().unwrap(), "ctx={ctx}");
             let total_routes: u64 = plans.steps.iter().map(|s| route_bytes(s.rows)).sum();
             assert_eq!(total_routes, 512 << 10);
             assert!(total_routes <= COMPACT_ROUTE_LIMIT);
@@ -746,7 +747,7 @@ mod tests {
         // The card's own budget holds the 128-row prompt panel at 1M (it did not fit 93 GiB).
         let p = Plans::build_with_wide_prompt(&spec, 1, 1_048_576, WidePrompt::Rows128).unwrap();
         assert_eq!(p.steps.last().map(|s| (s.rows, s.prompt_only)), Some((128, true)));
-        assert!(p.reserved() <= hbm_limit() && p.reserved() > 93 << 30);
+        assert!(p.reserved() <= hbm_limit().unwrap() && p.reserved() > 93 << 30);
     }
 
     #[test]
@@ -852,7 +853,7 @@ mod tests {
         assert_eq!(p16.steps[0].rows, 16);
         assert_eq!(p16.steps[0].max_ctx, 32_768);
         assert_eq!(p16.reset, 0);
-        assert!(p16.reserved() <= hbm_limit(), "reserved {} > {}", p16.reserved(), hbm_limit());
+        assert!(p16.reserved() <= hbm_limit().unwrap(), "reserved {} > {}", p16.reserved(), hbm_limit().unwrap());
         let (rep16, tot16) = plan_report_batch(&spec, 16, 32_768).unwrap();
         assert_eq!(tot16, p16.reserved());
         assert_eq!(serving_bytes_batch(&spec, 16, 32_768).unwrap(), p16.reserved());

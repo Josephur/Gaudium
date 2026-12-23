@@ -23,19 +23,33 @@ pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_POOLS)
 }
 
-/// The most a session may plan on this host's card: 0 without a card, so every plan refuses.
-pub(crate) fn limit() -> u64 {
+/// The most a session may plan on this host's card, or why it is not known. A size once read is
+/// kept; a failed read (the device resetting, its node missing for a moment) is not, so the next
+/// load reads again.
+pub(crate) fn limit() -> Result<u64, String> {
     #[cfg(test)]
     {
-        limit_of(TEST_CARD_BYTES)
+        Ok(limit_of(TEST_CARD_BYTES))
     }
     #[cfg(not(test))]
     {
         static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        limit_of(*CARD.get_or_init(|| {
-            crate::media::probe::probe_hw_media().map_or(0, |p| p.dram_size_bytes)
-        }))
+        card_bytes(&CARD, || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes)).map(limit_of)
     }
+}
+
+// TODO(rusty-bends-overhaul): only a nonzero size is ever kept, and a kept size is never read again.
+fn card_bytes(kept: &std::sync::OnceLock<u64>, read: impl FnOnce() -> Option<u64>) -> Result<u64, String> {
+    if let Some(&bytes) = kept.get() {
+        return Ok(bytes);
+    }
+    let bytes = read().filter(|&b| b > 0).ok_or_else(|| {
+        format!(
+            "the card's HBM size is unknown: the driver did not answer on {} (no card, or it is resetting)",
+            crate::media::probe::ACCEL_CONTROL_PATH
+        )
+    })?;
+    Ok(*kept.get_or_init(|| bytes))
 }
 
 /// `limit` as GiB, for refusals.
@@ -43,10 +57,67 @@ pub(crate) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// Refuses a session of `planned` bytes when the driver counts less free HBM than it and SCAL's
-/// pools need, which means another process still holds device memory. Call before the open.
+/// How long an open waits for the memory of an owner that has just closed, and how often it looks.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Refuses a session of `planned` bytes that this card cannot hold, or whose memory another
+/// process still holds. Call before the open. The driver frees a context's memory when its last
+/// reference goes, which can be after the owner's close returned, so a shortage is waited out
+/// for up to [`WAIT`] (a stop request ends the wait).
 pub(crate) fn check_free(planned: u64) -> Result<(), String> {
-    check_free_of(planned, crate::media::probe::dram_usage().map(|u| u.free_bytes))
+    if let Ok(limit) = limit() {
+        if planned > limit {
+            return Err(format!(
+                "this load plans {:.2} GiB, exceeds the card's {:.2} GiB budget",
+                gib(planned),
+                gib(limit)
+            ));
+        }
+    }
+    let (looks, free) = wait_free(
+        planned,
+        (WAIT.as_millis() / LOOK.as_millis()) as u32,
+        || crate::media::probe::dram_usage().map(|u| u.free_bytes),
+        crate::signals::term_requested,
+        || std::thread::sleep(LOOK),
+    )?;
+    if let Some(free) = free {
+        eprintln!(
+            "[gaudium] HBM before the open: {:.2} GiB free for a {:.2} GiB plan (waited {} ms)",
+            gib(free),
+            gib(planned),
+            u128::from(looks) * LOOK.as_millis()
+        );
+    }
+    Ok(())
+}
+
+/// Reads the free count until it holds the plan, `looks` waits have passed or `stop` says so.
+/// Returns the waits taken and the count that was enough (`None`: the driver gives no count).
+// TODO(rusty-bends-overhaul): takes at most `looks` waits, and returns Ok only on a count that passes check_free_of.
+fn wait_free(
+    planned: u64,
+    looks: u32,
+    mut read: impl FnMut() -> Option<u64>,
+    stop: impl Fn() -> bool,
+    mut wait: impl FnMut(),
+) -> Result<(u32, Option<u64>), String> {
+    let mut waited = 0;
+    loop {
+        let free = read();
+        let Err(short) = check_free_of(planned, free) else {
+            return Ok((waited, free));
+        };
+        if stop() {
+            return Err("stop requested while waiting for the card's memory".into());
+        }
+        if waited == looks {
+            return Err(short);
+        }
+        wait();
+        waited += 1;
+    }
 }
 
 // TODO(rusty-bends-overhaul): with a driver count, Ok iff planned + SCAL_POOLS <= free.
@@ -68,7 +139,48 @@ mod tests {
     fn the_limit_leaves_scal_its_fixed_pools() {
         assert_eq!(limit_of(TEST_CARD_BYTES) + SCAL_POOLS, TEST_CARD_BYTES);
         assert_eq!(limit_of(SCAL_POOLS - 1), 0);
-        assert_eq!(limit(), limit_of(TEST_CARD_BYTES));
+        assert_eq!(limit(), Ok(limit_of(TEST_CARD_BYTES)));
+    }
+
+    #[test]
+    fn a_failed_size_read_is_reported_and_read_again() {
+        let kept = std::sync::OnceLock::new();
+        for failed in [None, Some(0)] {
+            assert!(card_bytes(&kept, || failed).unwrap_err().contains("size is unknown"));
+            assert!(kept.get().is_none());
+        }
+        assert_eq!(card_bytes(&kept, || Some(TEST_CARD_BYTES)), Ok(TEST_CARD_BYTES));
+        assert_eq!(card_bytes(&kept, || panic!("a kept size is not read again")), Ok(TEST_CARD_BYTES));
+    }
+
+    #[test]
+    fn an_open_waits_a_bounded_time_for_the_last_owners_memory() {
+        let (card, plan) = (TEST_CARD_BYTES, 90u64 << 30);
+        let run = |counts: &[Option<u64>], looks: u32, stop_after: u32| {
+            let (reads, waits) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0u32));
+            let r = wait_free(
+                plan,
+                looks,
+                || {
+                    let i = reads.replace(reads.get() + 1);
+                    counts[i.min(counts.len() - 1)]
+                },
+                || waits.get() >= stop_after,
+                || waits.set(waits.get() + 1),
+            );
+            (r, waits.get())
+        };
+        // Free already, free after two looks, and a driver that gives no count.
+        assert_eq!(run(&[Some(card)], 5, 99), (Ok((0, Some(card))), 0));
+        assert_eq!(run(&[Some(0), Some(1 << 30), Some(card)], 5, 99), (Ok((2, Some(card))), 2));
+        assert_eq!(run(&[None], 5, 99), (Ok((0, None)), 0));
+        // Never free: refused with the numbers after exactly the allowed waits.
+        let (r, waits) = run(&[Some(0)], 5, 99);
+        assert!(r.unwrap_err().contains("another process") && waits == 5);
+        // A stop request ends the wait, but does not refuse memory that is there.
+        let (r, waits) = run(&[Some(0)], 5, 2);
+        assert!(r.unwrap_err().contains("stop requested") && waits == 2);
+        assert!(run(&[Some(card)], 5, 0).0.is_ok());
     }
 
     #[test]

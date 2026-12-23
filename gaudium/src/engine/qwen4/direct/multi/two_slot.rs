@@ -264,11 +264,12 @@ impl TwoSlotPlans {
             capture_taps,
         };
         let reserved = plans.reserved_bytes()?;
-        if reserved > super::hbm_limit() {
+        let limit = super::hbm_limit()?;
+        if reserved > limit {
             return Err(format!(
                 "q4 direct two-slot replay needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
                 gib(reserved),
-                gib(super::hbm_limit()),
+                gib(limit),
             )
             .into());
         }

@@ -52,7 +52,7 @@ impl B2SpecPlan {
         let reserved = hbm_bytes
             .checked_add(RESERVE_BYTES)
             .ok_or("B=2 speculative HBM reserve overflow")?;
-        let limit = crate::engine::direct_hbm::limit();
+        let limit = crate::engine::direct_hbm::limit()?;
         if reserved > limit {
             return Err(format!(
                 "q4 direct B=2 speculative plan needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",

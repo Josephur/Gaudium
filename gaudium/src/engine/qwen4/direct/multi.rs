@@ -65,7 +65,7 @@ pub(super) const fn route_batches(t: u64) -> u64 {
 
 /// HBM a single-card Direct load may plan, SDK reservations included: the card's own HBM less
 /// SCAL's fixed pools ([`crate::engine::direct_hbm`]).
-pub(super) fn hbm_limit() -> u64 {
+pub(super) fn hbm_limit() -> std::result::Result<u64, String> {
     crate::engine::direct_hbm::limit()
 }
 
