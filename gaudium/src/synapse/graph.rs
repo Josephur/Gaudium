@@ -721,8 +721,6 @@ impl GraphBuilder {
             .collect()
     }
 
-    /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
-    /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
     /// Drops every node that leads to nothing `wanted`. `wanted` takes a tensor's name and whether
     /// it is persistent. A node stays when it writes a wanted tensor, or when a node that stays
     /// reads one of its outputs or waits for it.
@@ -780,6 +778,8 @@ impl GraphBuilder {
             .collect();
     }
 
+    /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
+    /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
     pub fn node_io_views(&self) -> Vec<NodeIoView<'_>> {
         let view = |id: &TensorId| {
             let t = &self.tensors[id.0];

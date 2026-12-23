@@ -316,29 +316,42 @@ On the resident single-lane server a second thread also reads the
 embedding rows of the next step while the card runs the current one.
 
 Single HL-225, Qwen4-35B-A3B, BF16 weights, head and KV, FP32 recurrent
-state, DFlash2, resident server with one lane of 262,144 positions, greedy,
-2026-12-23. Fresh prompts, prefix cache on, nothing reused. The binary also
-held a faster recurrence kernel, switched off for this load. "Before" is an
-earlier load of main with 256-row steps, "off" the new build with the
-read-ahead off. Both rows of a pair ran in one load, in turn.
+state, DFlash2, resident server with one lane of 262,144 positions, prompt
+steps of 256, 64 and 32 rows, greedy, 2026-12-23. No prompt row came from
+the prefix cache.
 
-| Prompt | Before (tok/s) | New, read-ahead off (tok/s) | New (tok/s) |
-|---:|---:|---:|---:|
-| 8,050 | not measured | 2,112 / 2,121 | 2,105 / 2,165 |
-| 17,439 to 17,484 | not measured | 2,117 / 2,113 | 2,176 / 2,177 |
-| 29,538 | 1,976 to 1,983 | 2,120 / 2,112 / 2,109 | 2,163 / 2,179 / 2,174 |
+| Prompt | Before (tok/s) | New (tok/s) |
+|---:|---:|---:|
+| 8,050 | 1,951 (older build) | 2,112 |
+| 29,538 | 1,970 / 1,968 | 2,163 / 2,178 / 2,178 |
+| 29,538, no drafting | not measured | 2,194 |
+| 117,382 | 1,937 (older build) | 2,160 |
 
-The programs of a 256-row step at position 25,600 take 115.8 ms, against
-125.3 ms before. No engine works for 4.5 ms of it. At 8,050 tokens the
+The replies at all three lengths and to four short prompts match the stored
+ones, and at 29,538 tokens the drafted reply equals the undrafted one. All
+three planted keys were found at 8K and at 32K tokens (depths 1, 50 and 99 %).
+The command pages of the 256-row step fell from 6,288 to 5,890.
+
+A second load switched the read-ahead on and off in turn. Its build had the
+same prompt steps, and a faster recurrence kernel that was switched off:
+
+| Prompt | Read-ahead off (tok/s) | Read-ahead on (tok/s) |
+|---:|---:|---:|
+| 8,050 | 2,112 / 2,121 | 2,105 / 2,165 |
+| 17,439 to 17,484 | 2,117 / 2,113 | 2,176 / 2,177 |
+| 29,538 | 2,120 / 2,112 / 2,109 | 2,163 / 2,179 / 2,174 |
+
+The programs of a 256-row step at position 25,600 took 115.8 ms, against
+125.3 ms before. No engine worked for 4.5 ms of it. At 8,050 tokens the
 read-ahead shows no clear gain: the host was busy, with a load of 70 to 124.
 
-All ten 100-token replies to the 8,050 and 29,538-token prompts match main's.
-Drafted and undrafted greedy replies match in seven chats, three of them
-about images, and on two prompts of 6,903 and 24,776 tokens, where all three
-planted codes were found. A second request reused 8,000 kept positions with
-the same reply.
+In that load all ten 100-token replies to the 8,050 and 29,538-token prompts
+matched main's. Drafted and undrafted replies matched in seven chats, three
+of them about images, and on two prompts of 6,903 and 24,776 tokens, where all
+three planted codes were found. A second request reused 8,000 kept positions
+with the same reply.
 
-The plan is 87.50 GiB: weights 67.95, KV 5.78, state 8.01 (7.14 of it prefix
+The plan was 87.50 GiB: weights 67.95, KV 5.78, state 8.01 (7.14 of it prefix
 cache), scratch 5.56, other 0.19. 95.25 GiB were free before the load. The
 device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
 
