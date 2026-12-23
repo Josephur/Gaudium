@@ -344,6 +344,58 @@ mod tests {
         }
     }
 
+    // A position on the grid may end an 8-row block, which commits no state: the lane then has rows
+    // to replay. On a grid of 64 rows it is on side 0 of the state pairs all the same (a tile that
+    // commits ends on a multiple of 32, an even number of blocks before); on a load with 8-row
+    // blocks alone it is on either side. The record brings all of it back, so the next step reads
+    // the same side, slot and replay start as without the detour, and the file holds both sides and
+    // the replay checkpoints.
+    #[test]
+    fn a_lane_behind_an_uncommitted_block_goes_through_its_record_whole() {
+        let json = crate::json::parse_json(r#"{"ple_layer_ids":[1],"vocab_size":1000,"eos_token_id":7}"#).unwrap();
+        let cfg = crate::engine::qwen4_ple::PleConfig::from_text_config(&json).unwrap().unwrap();
+        let prompt: Vec<i32> = (100..900).collect();
+        let fresh = || Lane::with_limit(&cfg, 4096);
+        let mut sides = [0; 2];
+        // committed tiles that settled, then blocks that did not commit up to the grid
+        for (committed, narrow) in [(0, 8), (0, 16), (1, 8), (2, 24), (0, 40), (0, 1), (0, 3), (0, 12)] {
+            for first in [0, 1] {
+                if first == 1 && narrow < 5 {
+                    continue;
+                }
+                let mut lane = fresh();
+                for b in prompt.chunks_exact(64).take(committed) {
+                    lane.advance(b, 64, true).unwrap();
+                    (lane.odd, lane.slot) = (false, 0);
+                }
+                let mut rest = &prompt[64 * committed..64 * committed + 8 * narrow];
+                if first == 1 {
+                    lane.advance(&rest[..32], 32, true).unwrap();
+                    (lane.odd, lane.slot) = (false, 0);
+                    rest = &rest[32..];
+                }
+                for b in rest.chunks_exact(8) {
+                    lane.advance(b, 8, false).unwrap();
+                }
+                assert!(!lane.settled() && lane.rp_first < lane.pos);
+                assert!(!lane.odd || !lane.pos.is_multiple_of(64));
+                sides[usize::from(lane.odd)] += 1;
+                let back = recorded(&record(&lane), &prompt[..lane.pos], fresh()).unwrap();
+                assert_eq!((back.pos, back.odd, back.prev, back.slot, back.rp_first), (lane.pos, lane.odd, 8, 7, lane.rp_first));
+                assert_eq!(back.ctx.tokens(), lane.ctx.tokens());
+                assert!(!back.settled(), "no wide tile starts from it");
+                let word = |l: &Lane| super::super::super::replay::encode_rp_control(l.rp_first, 0, 8, false).unwrap();
+                assert_eq!((word(&back), back.device_rp_first), (word(&lane), None), "the replay start is sent again");
+            }
+        }
+        assert!(sides[0] > 0 && sides[1] > 0, "{sides:?}");
+        let l = RowsPlan::build_replay_ctx(&spec_35b(), 64, 8192).unwrap().layout;
+        let (at, bytes) = target_state(&l).unwrap();
+        for (side, n) in l.sides().unwrap() {
+            assert!(n > 0 && side >= at && side + n <= at + bytes);
+        }
+    }
+
     // The rows of a file are K, V and the indexer's rows of every attention layer, and a file of
     // one context fits a load of another.
     #[test]
