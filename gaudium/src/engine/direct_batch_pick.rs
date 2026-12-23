@@ -3,6 +3,8 @@
 use super::{
     direct_wire::{bad, Link},
     host_pick::Picker,
+    qwen3::ForkRecord,
+    teacher_force::Forcing,
     GenParams,
 };
 use std::io::{self, Read, Write};
@@ -11,6 +13,10 @@ pub(super) const ROW: u8 = 15;
 pub(super) struct Control {
     picker: Picker,
     pub error: Option<String>,
+    /// Prompt tokens in front of output index 0.
+    prompt: usize,
+    /// Where the pick differed from the token the request forces.
+    pub forks: Vec<ForkRecord>,
 }
 
 impl Control {
@@ -18,17 +24,27 @@ impl Control {
         (p.host_picked() || p.logprobs.is_some()).then(|| Self {
             picker: Picker::begin(p, prompt),
             error: None,
+            prompt,
+            forks: Vec::new(),
         })
     }
 
     /// Picks the token of output index `pos` from a full logits row with the request's
     /// penalties, bias and grammar (`noise`: the sampler's draw index), and records its log
     /// probabilities when the request asked for them. A row with a NaN or an infinity is refused.
+    /// A token the request forces at that position takes the pick's place.
+    // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
+    // there is one, and a fork is recorded exactly where the pick differs from it.
     pub fn pick_row(&mut self, p: &GenParams, row: &mut [u16], pos: u32, noise: u32) -> Result<i32, String> {
         if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
             return Err("nonfinite logit row".to_owned());
         }
-        let token = self.picker.pick_at(p, row, pos, noise)?;
+        let picked = self.picker.pick_at(p, row, pos, noise)?;
+        let at = (pos as usize).checked_sub(self.prompt).ok_or("a pick inside the prompt")?;
+        let token = Forcing::forced_at(p, at).unwrap_or(picked);
+        if token != picked {
+            self.forks.push(ForkRecord::of(at, picked, token, row)?);
+        }
         if let Some(tap) = &p.logprobs {
             let dev = super::qwen3::samp_rt::dev_params(p, row.len() as u64);
             tap.push(crate::logprobs::row_logprobs_u16(row, &dev, token, tap.top));
@@ -320,6 +336,22 @@ mod tests {
     use super::*;
     use crate::sampler_penalty::{Bias, Penalties, TokenMask};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_forced_row_scores_the_forced_token_and_records_the_fork() {
+        let tap = crate::logprobs::LogprobTap::new(0);
+        let p = GenParams { force_tokens: Some(vec![2, 1]), logprobs: Some(tap.clone()), ..Default::default() };
+        let mut c = Control::new(&p, 5).unwrap();
+        let row = [0x3f80u16, 0, 0x4040]; // 1, 0, 3
+        let picks: Vec<_> = (5..8).map(|pos| c.pick_row(&p, &mut row.clone(), pos, pos).unwrap()).collect();
+        assert_eq!(picks, [2, 1, 2], "two forced tokens, then the row's own");
+        assert_eq!((0..3).map(|_| tap.pop().unwrap().token).collect::<Vec<_>>(), picks);
+        let f = &c.forks[..];
+        assert_eq!((f.len(), f[0].pos, f[0].engine_token, f[0].forced_token), (1, 1, 2, 1));
+        assert_eq!((f[0].engine_logit, f[0].forced_logit), (3., 0.));
+        let bad = GenParams { force_tokens: Some(vec![3]), ..p };
+        assert!(Control::new(&bad, 5).unwrap().pick_row(&bad, &mut row.clone(), 5, 5).is_err());
+    }
 
     #[test]
     fn only_the_selected_lane_is_masked_and_scored() {

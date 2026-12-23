@@ -43,16 +43,21 @@ if os.environ.get("FAKE_HANG"):
 fp8 = "fp8" in a
 def val(f):
     return a[a.index(f) + 1] if f in a else None
-if "--force-tokens-file" in a:
-    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
-        sys.exit(2)
-    n = len([x for x in open(val("--force-tokens-file")).read().replace(",", " ").split() if x])
-    if os.environ.get("FAKE_SHORT"):
-        n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
+def forced(n):
     nll = 1.20 if not fp8 else 1.21
     dis = 0 if not fp8 else max(1, n // 20)
     print("[gaudium] teacher-forced %d positions: %d disagree with greedy K=0" % (n, dis), file=sys.stderr)
     print("[gaudium] teacher-forced NLL: %.6f | PPL: %.6f (%d tokens, top-1 agree: %.2f%%)" % (nll, 2.718281828 ** nll, n, 60.0), file=sys.stderr)
+def ids_in(f):
+    return len([x for x in open(f).read().replace(",", " ").split() if x])
+several = [a[i + 1] for i, x in enumerate(a) if x == "--force-tokens-file"]
+if len(several) == 1:
+    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
+        sys.exit(2)
+    n = ids_in(several[0])
+    if os.environ.get("FAKE_SHORT"):
+        n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
+    forced(n)
     sys.exit(0)
 files = [val("--prompt-file")] + [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-file"]
 if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
@@ -65,12 +70,17 @@ if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
     print("[gaudium] prefill: %d tok in 2000.0 ms (500.0 tok/s) | decode: 99 tok in 2.0 ms (50.00 tok/s, 20.00 ms/step) | eos=%s"
           % (len(text), "false" if os.environ.get("FAKE_CUT") else "true"), file=sys.stderr)
     sys.exit(0)
-for f in files:
+files += [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-ids-file"]
+if several:
+    assert len(several) == len(files), (several, files)
+for i, f in enumerate(files):
     text = open(f).read()
     m = re.search(r"the passkey is (\d+)", text)
     toks = list(range(5, 45)) if not m or os.environ.get("FAKE_MISS") else [220] + [100 + int(c) for c in m.group(1)]
     print("TOKENS: [" + ", ".join(map(str, toks)) + "]", file=sys.stderr)
     print("[gaudium] prefill: 10 tok in 1.0 ms (10000.0 tok/s) | decode: 2 tok in 2.0 ms (1000.00 tok/s, 1.00 ms/step) | eos=true", file=sys.stderr)
+    if several and several[i] != "-":
+        forced((40 if several[i] == "@0" else ids_in(several[i])) - bool(os.environ.get("FAKE_SHORT")))
 sys.exit(0)
 '''
 
@@ -123,6 +133,23 @@ class QualityTests(unittest.TestCase):
         self.assertAlmostEqual(fp8["ppl ratio prose.txt+code.rs"], 2.718281828 ** 0.01, places=4)
         self.assertGreater(fp8["agreement"], 0.9)
         self.assertIn("| bf16 |", out)
+
+    def test_one_load_a_variant_scores_the_same(self):
+        rc, out = self.run_suite()
+        want = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["one_load"] = True
+        path = os.path.join(self.tmp, "v.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_suite("--config", path)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(load_json(os.path.join(self.tmp, "out", "score.json"))["rows"], want)
+        self.assertEqual(out.count("  $ "), 2)
+        os.environ["FAKE_SHORT"] = "1"
+        rc, out = self.run_suite("--config", path)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("tokens scored", out)
 
     def test_a_variant_can_run_its_own_build(self):
         other = os.path.join(self.tmp, "gaudium-branch")

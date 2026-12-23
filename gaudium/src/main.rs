@@ -1939,7 +1939,10 @@ fn print_usage() {
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
-         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
+         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
+         \x20                       Given several times: the n-th belongs to the n-th request, which\n\
+         \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
+         \x20                       reply request n (from 0) got earlier in the run\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\
@@ -2584,6 +2587,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut step_prefill = false;
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
+    let mut force_list: Vec<Forced> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3121,12 +3125,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             }
             "--dump-tokens" => dump_tokens = true,
             "--force-tokens-file" => {
-                let path = next_val(&mut i, "--force-tokens-file")?;
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("read --force-tokens-file {path}: {e}"))?;
-                let ids = parse_force_tokens(&text)
-                    .map_err(|e| format!("--force-tokens-file {path}: {e}"))?;
-                params.force_tokens = Some(ids);
+                let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
+                force_list.push(forced);
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
@@ -3134,6 +3134,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         i += 1;
     }
 
+    if let [Forced::Ids(ids)] = &force_list[..] {
+        params.force_tokens = Some(ids.clone());
+        force_list.clear();
+    }
     let df_options = df_args.finish()?;
     let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some();
     if let Some(o) = &df_options {
@@ -3878,6 +3882,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         }
     }
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
+    if !force_list.is_empty() {
+        check_forced(&force_list, all_prompts.len(), settings.len() * if width_sweep { 2 } else { 1 })?;
+    }
+    let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
     // in how drafts are drawn share it.
     type K0Key = (usize, u32, u64, u32, u32, u64, bool);
@@ -3896,6 +3904,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     for (prompt_idx, set_idx, force_k) in runs {
         let mut run_params = settings[set_idx].clone();
         run_params.force_draft_k = force_k;
+        if let Some(ids) = force_list.get(prompt_idx).and_then(|f| f.ids(&replies)) {
+            run_params.max_new = ids.len() as u64;
+            run_params.stop_on_eos = false;
+            run_params.force_tokens = Some(ids.to_vec());
+        }
         let (prompt_ids, params) = (&all_prompts[prompt_idx], &run_params);
         if width_sweep {
             match force_k {
@@ -4023,6 +4036,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
 
         if dump_tokens {
             eprintln!("TOKENS: {:?}", report.generated_tokens);
+        }
+        if !force_list.is_empty() {
+            replies.push(report.generated_tokens.clone());
         }
         if let Some(t) = &insight_tap {
             print_insight(t);
@@ -4257,6 +4273,54 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+/// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
+/// n-th belongs to the n-th request.
+#[derive(Clone, Debug, PartialEq)]
+enum Forced {
+    /// `-`: the request runs free.
+    Free,
+    /// `@<n>`: the reply request `n` got earlier in this run.
+    Reply(usize),
+    Ids(Vec<i32>),
+}
+
+impl Forced {
+    fn parse(v: &str) -> Result<Self, String> {
+        if v == "-" {
+            return Ok(Self::Free);
+        }
+        if let Some(n) = v.strip_prefix('@') {
+            return n.parse().map(Self::Reply).map_err(|_| format!("--force-tokens-file {v}: '@' takes a request number"));
+        }
+        let text = std::fs::read_to_string(v).map_err(|e| format!("read --force-tokens-file {v}: {e}"))?;
+        parse_force_tokens(&text).map(Self::Ids).map_err(|e| format!("--force-tokens-file {v}: {e}"))
+    }
+
+    /// The forced tokens, given the replies of the requests before.
+    fn ids<'a>(&'a self, replies: &'a [Vec<i32>]) -> Option<&'a [i32]> {
+        match self {
+            Self::Free => None,
+            Self::Reply(n) => replies.get(*n).map(Vec::as_slice),
+            Self::Ids(ids) => Some(ids),
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): an accepted list has one entry per request, and `@n` only names a
+// request that has run.
+fn check_forced(list: &[Forced], requests: usize, runs: usize) -> Result<(), String> {
+    if list.len() != requests || runs != 1 {
+        return Err(format!(
+            "{} --force-tokens-file for {requests} requests under {runs} settings: give one for all, or one per request ('-' for a free one) with one setting",
+            list.len()
+        ));
+    }
+    match list.iter().enumerate().find(|(i, f)| matches!(f, Forced::Reply(n) if n >= i)) {
+        Some((i, _)) => Err(format!("--force-tokens-file of request {i} names a reply that comes later")),
+        None => Ok(()),
+    }
 }
 
 /// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
@@ -7213,6 +7277,19 @@ mod tests {
         tap.push(entry(-0.1));
         tap.push(entry(-0.2));
         assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn a_forced_list_pairs_requests_and_names_earlier_replies_only() {
+        use super::{check_forced, Forced};
+        let list = [Forced::parse("-").unwrap(), Forced::parse("@0").unwrap(), Forced::Ids(vec![4])];
+        assert_eq!(check_forced(&list, 3, 1), Ok(()));
+        assert!(check_forced(&list, 2, 1).is_err() && check_forced(&list, 3, 2).is_err());
+        assert!(check_forced(&[Forced::Reply(0)], 1, 1).is_err());
+        assert!(check_forced(&[Forced::Free, Forced::Reply(2), Forced::Free], 3, 1).is_err());
+        assert!(Forced::parse("@x").is_err() && Forced::parse("/nonexistent/ids").is_err());
+        let replies = [vec![7, 8]];
+        assert_eq!(list.iter().map(|f| f.ids(&replies)).collect::<Vec<_>>(), [None, Some(&[7, 8][..]), Some(&[4][..])]);
     }
 
     #[test]

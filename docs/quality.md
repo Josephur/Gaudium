@@ -38,6 +38,12 @@ and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct
 against BF16 weights and FP8 against BF16 K/V at a context of 8,192, the smallest FP8 K/V takes
 there.
 
+Gemma 4 on its Direct-SCAL engine: pass `--config tools/quality/variants.gemma4-direct.json` and a
+wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` variant needs the
+activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-act` names it). The
+config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
+context the needles need.
+
 ## Long context
 
 `--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's

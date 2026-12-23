@@ -14,6 +14,8 @@ processes each, one after another:
           positions where the variant's own greedy choice differs) and its mean NLL (the reference scores its own stream,
           so the difference is how much less likely the variant finds the reference's tokens)
 
+A config with "one_load" runs the three in one process per variant, at the needles' context.
+
 A variant's optional "gaudium" key names the binary it runs (default --gaudium), so two builds can be compared on the
 same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
@@ -318,7 +320,40 @@ class Suite:
             n["reasoning"] = str(n["passkey"]) in reasoning
         return res
 
+    def one_load(self, v, prep, ref_stream):
+        """The three parts in one engine process: the free prompts, then the agreement prompt and the texts forced."""
+        res = {"variant": v["name"], "failures": [], "ppl": []}
+        free, texts = 1 + len(prep["needles"]), prep["texts"]
+        ref = "@0"      # the reference scores the stream it has just written
+        if ref_stream is not None:
+            ref = os.path.join(self.inp, "reference-stream.ids")
+            write_ids(ref, ref_stream)
+        cmd = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
+               "--prompt-file", prep["agree"]] + [x for n in prep["needles"] for x in ("--also-prompt-file", n["path"])]
+        cmd += ["--also-prompt-file", prep["agree"]] + [x for t in texts for x in ("--also-prompt-ids-file", t["prefix"])]
+        cmd += [x for f in ["-"] * free + [ref] + [t["rest"] for t in texts] for x in ("--force-tokens-file", f)]
+        rc, log = self.run(self.engine(v, cmd), f"{v['name']}-all")
+        if self.a.dry_run:
+            return res
+        streams = [[int(x) for x in m.split(",") if x.strip()] for m in TOKENS_RE.findall(log)]
+        forced = [(int(n), int(d)) for n, d in FORCED_RE.findall(log)]
+        nll = [(float(a), float(b), int(n), float(t)) for a, b, n, t in NLL_RE.findall(log)]
+        want = [len(ref_stream if ref_stream is not None else streams[0] if streams else [])] + [t["scored"] for t in texts]
+        if rc != 0 or len(streams) != free + len(want) or [f[0] for f in forced] != want or [n[2] for n in nll] != want:
+            # a score counts only from a complete run
+            res["failures"].append(f"exit {rc}, {len(streams)} streams, {[n[2] for n in nll]} of {want} tokens scored")
+            return res
+        res["stream"] = streams[0]
+        res["needles"] = [{"tokens": n["tokens"], "depth": n["depth"], "found": any(contains(s, f) for f in n["forms"])}
+                          for n, s in zip(prep["needles"], streams[1:])]
+        res["agree"] = {"positions": want[0], "disagree": forced[0][1], "agreement": 1 - forced[0][1] / max(1, want[0]), "nll": nll[0][0]}
+        res["ppl"] = [{"text": t["name"], "nll": a, "ppl": b, "tokens": n, "top1": top / 100}
+                      for t, (a, b, n, top) in zip(texts, nll[1:])]
+        return res
+
     def variant(self, v, prep, ref_stream):
+        if self.cfg.get("one_load") and not self.a.build_cache:
+            return self.one_load(v, prep, ref_stream)
         res = {"variant": v["name"], "failures": []}
         # gen: the agreement prompt, then every needle prompt
         gen = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
