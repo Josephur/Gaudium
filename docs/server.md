@@ -152,7 +152,10 @@ model's lanes. Direct-SCAL serving is text-only.
 
 Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
 the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names
-no token limit may generate to the end of the served context.
+no token limit may generate to the end of the served context. The tokens that file lists under
+`suppress_tokens` are never emitted by a Direct engine, whatever the request's `logit_bias` says:
+Gemma 4 masks them on the card, the others ban them in the request's pick, with the same tokens at
+K = 0 and with a drafter. The graph engines do not read the list.
 
 Extensions:
 

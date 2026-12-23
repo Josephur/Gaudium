@@ -884,9 +884,8 @@ impl Sequence {
         let drained = plan.drained_sections();
         if split_batch || plan.rows == 64 || drained.is_some() {
             let target_parts = if let Some(parts) = drained {
-                // T = 128 and striped replay: 4 ten-layer sections (~2,385 nodes,
-                // 131 runs, 3 table pages/section).
-                // T = 256: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping
+                // T = 128: 4 ten-layer sections (~2,385 nodes, 131 runs, 3 table pages/section).
+                // T = 256 and striped replay: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping
                 // every section well below MAX_WINDOWED_NODES = 4096 and live gather scratch
                 // bounded to one attention layer).
                 parts
@@ -1106,7 +1105,7 @@ mod tests {
         for (rows, ctx) in [(64, 512_000), (32, 1_036_288), (64, 1_048_576)] {
             let p = RowsPlan::build_replay_ctx(&spec, rows, ctx).unwrap();
             assert!(p.striped_indexer && !p.batched && !p.prompt_only);
-            assert_eq!(p.drained_sections(), Some(super::super::planner::PROMPT_SECTIONS));
+            assert_eq!(p.drained_sections(), Some(super::super::planner::REPLAY_SECTIONS));
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 93 << 30).unwrap();
             let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
             let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
@@ -1139,7 +1138,7 @@ mod tests {
                 let bound = Bound { p: &p, b, odd, id_lines, prefill_commit: false };
                 let mut seq = bound.lower(storage).unwrap();
                 let sections = seq.sections(&p).unwrap();
-                assert_eq!(sections.len(), super::super::planner::PROMPT_SECTIONS);
+                assert_eq!(sections.len(), super::super::planner::REPLAY_SECTIONS);
                 for part in sections {
                     assert!(part.ops.iter().all(|op| !matches!(op,
                         Work::Matrix(Operation::Fp32(g)) if g.tile_count() + 1 >= 128)));

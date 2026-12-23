@@ -93,7 +93,7 @@ impl LiveState for Compact<'_> {
 
 /// What `make` prepares in `space` of each of `items`, in order.
 // TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it.
-fn each<S, I, T>(
+pub(super) fn each<S, I, T>(
     space: &mut S,
     items: impl IntoIterator<Item = I>,
     mut make: impl FnMut(&mut S, I) -> Result<T>,
@@ -135,7 +135,7 @@ fn as_many<S, T>(
     Ok((out, None))
 }
 
-fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
+pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
     programs.into_iter().try_for_each(|p| session.release(p))
 }
 
@@ -809,20 +809,25 @@ fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
     pieces.chunks(PIPELINED_COPIES).map(|c| c.iter().map(node).collect()).collect()
 }
 
+/// Pipelined programs for `copies`, in order, [`PIPELINED_COPIES`] to a program: all of them, or
+/// none stays prepared.
+pub(super) fn copy_programs(session: &mut DagSession, copies: &[EdmaTransfer]) -> Result<Vec<PreparedDag>> {
+    let nodes = |c: &[EdmaTransfer]| c.iter().map(|&op| Node { op: Operation::Edma(op), after: vec![] }).collect();
+    each(session, copies.chunks(PIPELINED_COPIES).map(nodes), copy_program, |s, p| release(s, [p]))
+}
+
+fn copy_program(session: &mut DagSession, nodes: Vec<Node>) -> Result<PreparedDag> {
+    let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
+    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
+        session.release(program)?;
+        return Err("invalid Direct prefix transfer".into());
+    }
+    session.verify_program(&program)?;
+    Ok(program)
+}
+
 fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
-    each(
-        session,
-        copy_nodes(pieces, save)?,
-        |session, nodes| {
-            let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
-            if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-                return Err("invalid Direct prefix transfer".into());
-            }
-            session.verify_program(&program)?;
-            Ok(program)
-        },
-        |s, p| release(s, [p]),
-    )
+    each(session, copy_nodes(pieces, save)?, copy_program, |s, p| release(s, [p]))
 }
 
 thread_local! {
