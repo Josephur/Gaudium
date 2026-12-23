@@ -1348,6 +1348,7 @@ pub(super) fn run(
                     load.model.fp8_weights,
                     prob_sram,
                     values8,
+                    choice.forms,
                 )
             })
             .transpose()?;
