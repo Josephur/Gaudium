@@ -1142,8 +1142,9 @@ fn print_usage() {
          \x20                       Overrides the inherited SCAL patch and clears the private\n\
          \x20                       image path in those children only.\n\
          \x20 GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels\n\
-         \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
-         \x20                       lookup beside the binary.\n\
+         \x20                       (mg_*_gaudi2.o). Without it they come from --kernels\n\
+         \x20                       where it holds them, else from mg-kernels beside the\n\
+         \x20                       binary or build/mg-kernels.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/target token comparisons to stderr.\n\
          \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
@@ -1452,7 +1453,8 @@ fn print_usage() {
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
-         \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
+         \x20                       GAUDIUM_MG_KERNELS, else --kernels, else mg-kernels beside\n\
+         \x20                       the binary.\n\
          \x20                       In --serve, one lane keeps the last prompt in HBM: --prefix-cache\n\
          \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
          \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
@@ -4452,7 +4454,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    // Direct-SCAL loads take their kernels from the engine's own directory.
+    // Direct Muse Glimmer has a place of its own to look when no directory is named.
     let kernels_dir = match (kernels_dir, &direct) {
         (Some(d), _) => d,
         (None, Some((true, _))) => PathBuf::new(),

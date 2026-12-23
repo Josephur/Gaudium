@@ -12,7 +12,7 @@ use super::super::vision::{
 use super::layout::Drafter;
 use super::runtime::EmbedRows;
 use super::{
-    default_kernels_dir,
+    kernels_dir,
     prompt::{self, Prompt, Ran, Reuse},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
@@ -1297,7 +1297,7 @@ pub(super) fn load_owner(
     tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
     let drafter = drafter_of(cfg, mode, spec.fp8_weights);
-    let kernels_dir = default_kernels_dir();
+    let kernels_dir = kernels_dir(&cfg.kernels_dir);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;

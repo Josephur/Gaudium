@@ -126,7 +126,7 @@ For a server with Qwen4 and stock Direct aliases, keep Qwen4's MME settings in
 clear the private image path in their own processes. Explicitly staged
 profiles keep their own images and configuration. Each worker still verifies
 its inputs on open. Set `GAUDIUM_MG_KERNELS` if the Muse Glimmer kernels are
-outside the default build directory.
+neither in the `--kernels` directory nor in the default build directory.
 
 For a standalone FP8 Qwen3.8 generation with DSpine, check token identity and
 drain the collected examples before exit.

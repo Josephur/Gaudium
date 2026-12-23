@@ -1137,8 +1137,9 @@ Engine environment variables:
                         Overrides the inherited SCAL patch and clears the private
                         image path in those children only.
   GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels
-                        (mg_*_gaudi2.o). Overrides the default build/mg-kernels
-                        lookup beside the binary.
+                        (mg_*_gaudi2.o). Without it they come from --kernels
+                        where it holds them, else from mg-kernels beside the
+                        binary or build/mg-kernels.
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/target token comparisons to stderr.
   GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
@@ -1447,7 +1448,8 @@ Generate options:
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
                         lm_head and K/V stay BF16. Kernels come from
-                        GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.
+                        GAUDIUM_MG_KERNELS, else --kernels, else mg-kernels beside
+                        the binary.
                         In --serve, one lane keeps the last prompt in HBM: --prefix-cache
                         positions (at most 16, about 0.15 GiB each with a drafter,
                         less without) of its sliding-window K/V are copied. A follow-up

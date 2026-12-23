@@ -331,7 +331,7 @@ impl Texts {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
                 let b = std::fs::read(path.join(p.file))
-                    .map_err(|e| format!("load {}: {e}", p.file))?;
+                    .map_err(|e| format!("load {}: {e}", path.join(p.file).display()))?;
                 if b.is_empty() || b.len() > 2 << 20 {
                     return Err("invalid kernel size".into());
                 }
@@ -554,7 +554,7 @@ impl TableTexts {
         let mut files = Vec::with_capacity(defs.len());
         for def in defs {
             let bytes = std::fs::read(dir.join(def.file))
-                .map_err(|e| format!("load {}: {e}", def.file))?;
+                .map_err(|e| format!("load {}: {e}", dir.join(def.file).display()))?;
             if bytes.is_empty() || bytes.len() > 2 << 20 {
                 return Err(format!("invalid kernel size of {}", def.file).into());
             }
