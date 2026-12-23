@@ -333,9 +333,11 @@ impl Profile {
         let (mut commands, mut windows, pages) = match (self.fp8, self.images) {
             // The FP8 512-row prompt sets include 240 pages each for the
             // two head groups of every seeded recurrence chain, and 50 each
-            // for the halved QKVZ projection and prep.
-            (true, false) => (15246, 34, [1426, 3970, 2480, 1548, 1444, 1452, 1452, 1299]),
-            (true, true) => (15250, 34, [1412, 3968, 2480, 1548, 1430, 1440, 1440, 1299]),
+            // for the halved QKVZ projection and prep. Without any optional set, kept position
+            // or paged attention the card used 13,960 pages at 32 groups, up to 46 more where
+            // the paired stages land elsewhere, and this and the parts below bill 14,011.
+            (true, false) => (15310, 34, [1426, 3906, 2480, 1548, 1444, 1452, 1452, 1299]),
+            (true, true) => (15314, 34, [1412, 3904, 2480, 1548, 1430, 1440, 1440, 1299]),
             // BF16 windows include the row-parallel prompt prep and the
             // paired page fold, which FP8 counts in its 10 below.
             (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
@@ -376,8 +378,7 @@ impl Profile {
         // paired one and their softmax is the split one.
         let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages(self.kv8);
         let extra = extra + usize::from(diagonal);
-        // An FP8 load takes these with every form of its 512-row attention jobs: beside the paged
-        // attention the card used 13,960 pages at 32 groups, where the parts above bill 13,499.
+        // An FP8 load takes these with every form of its 512-row attention jobs.
         let split = if self.fp8 { super::step::pages::SPLIT_PAGES } else { 0 };
         let kv8 = self.kv8;
         let compact = compacts(self, groups);
@@ -589,6 +590,26 @@ mod tests {
         Ok(())
     }
 
+    // A long FP8 load without kept positions or short views used 13,960 pages beside its paged
+    // attention at 32 groups. Where its paired stages land can add 15 and 31, and the staged
+    // diagonal pages come on top. (786,432 positions without the FP8 value copies ran out by 9.)
+    // TODO(rusty-bends-overhaul): the bill of a load without any optional set is never below the
+    // pages its fixed programs take at any address.
+    #[test]
+    fn the_fixed_programs_of_a_long_fp8_load_are_billed_in_full() -> Result<()> {
+        for images in [false, true] {
+            let p = Profile { prefix: false, images, ..load(true, false, true) };
+            for g in [16, 17, 32, 48] {
+                let all = p.for_context(g)?;
+                let c = all.iter().find(|c| c.coverage.mask() == 0).unwrap();
+                let paged = paged_bill(p, compacts(p, g), g, c.forms)?;
+                let fixed = c.plan.footprint().command_pages - paged;
+                assert!(fixed >= 13_960 + 15 + 31 + DIAGONAL_PAGES, "images {images}, {g} groups: {fixed}");
+            }
+        }
+        Ok(())
+    }
+
     // Over FP8 K/V: what the offline plan of whole loads took, and no set of short views, which
     // read a BF16 cache.
     #[test]
@@ -635,7 +656,8 @@ mod tests {
                 let c = *p.for_context(g)?.last().unwrap();
                 let [a, b] = [last.forms, c.forms].map(|f| [f.one, f.eight, f.short].map(u8::from).iter().sum::<u8>());
                 assert!(b <= a, "{p:?} {g}: {:?} after {:?}", c.forms, last.forms);
-                assert!(!p.fp8 || c.forms.tails >= FIRST_TAILS, "{p:?} {g}: {:?}", c.forms);
+                // (64 groups of BF16 K/V and their FP8 copy fit no card beside the weights)
+                assert!(!p.fp8 || g == 64 || c.forms.tails >= FIRST_TAILS, "{p:?} {g}: {:?}", c.forms);
                 last = c;
             }
             let g = (65..).find(|&g| p.for_context(g).is_err()).unwrap();
