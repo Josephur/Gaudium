@@ -453,9 +453,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
                         Gemma 4 Direct (whole 4,096-row chunks) and
                         Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
-                        chunks, copied by eDMA programs prepared at load); not
-                        Qwen4 Direct, which keeps its prompt positions on the card
-                        only and says so in its load log (see docs/prefix-park.md)
+                        chunks, copied by eDMA programs prepared at load), and Qwen4
+                        Direct one row at a time (4,096 positions, a whole prompt in a
+                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
+                        block verifiers, which keep their prompt positions on the card
+                        only (see docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -576,10 +578,11 @@ Serve options:
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it).
-                        Qwen4 Direct aliases keep at most 16: 881 MiB each, or
-                        913 MiB with DFlash2, at 4,096 positions (the recurrent
-                        state with its replay copies and the drafter's context; the
-                        attention rows stay in place). On Qwen4,
+                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
+                        a time, 881 MiB each on the block verifier, or 913 MiB with
+                        DFlash2, at 4,096 positions (the recurrent state with its
+                        replay copies and the drafter's context; the attention rows
+                        stay in place). On Qwen4,
                         Qwen3.8 and Muse Glimmer Direct the context comes first: the
                         count, given or default, shrinks to what fits beside the
                         context, down to 0 (logged with the numbers)
@@ -1316,8 +1319,8 @@ Qwen prefill environment variables:
                         pages are left, a second program reads the first quarter
                         of the context without scoring the rest of it: same
                         output, sooner. The default is 0.
-                        On a routed server it applies to the one-lane aliases,
-                        with or without a drafter, at any context, and
+                        On a routed server it applies to the one-lane block
+                        verifiers, with or without a drafter, at any context, and
                         changes no other alias.
 
 Gemma 4 environment variables:
@@ -1392,7 +1395,10 @@ Generate options:
                         One lane takes text and images (encoded on the card, or on
                         the host with --model-vision id=host) at any multiple of
                         4096 through 1048576, subject to HBM, with DFlash2, a
-                        DFusion seed or no drafter (K=0).
+                        DFusion seed or no drafter (K=0). These loads run the block
+                        verifier. BF16 text at 4096 without a drafter runs an engine
+                        that reads one row a step, whose K=0 step is faster. The load
+                        log names the engine and its memory plan.
                         With --dfusion-file, omit --draft-model to learn a seed.
                         It runs with --q4-direct-g2r1 reports and
                         --q4-direct-plan token, which are the defaults.
@@ -1405,10 +1411,10 @@ Generate options:
                         Another plan or reader, --q4-save-readout,
                         --q4-save-prefill, --q4-resume-prefill, --profile-steps and
                         --q4-direct-nic under --generate are diagnostics. They run
-                        an engine that reads one row a step: text at context 4096,
-                        no drafter.
+                        the one-row engine: BF16 text at context 4096, no drafter.
                         --generate without a drafter keeps no prompt positions
-                        unless --prefix-cache 1..16 is given (881 MiB each).
+                        unless --prefix-cache 1..16 is given (219 MiB each one row
+                        at a time, 881 MiB each on the block verifier).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
