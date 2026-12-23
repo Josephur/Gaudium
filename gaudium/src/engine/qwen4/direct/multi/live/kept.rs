@@ -16,8 +16,10 @@
 //!   start and the PLE context come back with it.
 //! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-,
 //!   256- and 512-row blocks leave the same bits in the state and give the same logits (measured on
-//!   the card). So a request may go on from a position that its cold read would cross inside a
-//!   wide block, and the prompt pass picks its blocks to end on the positions the plan keeps:
+//!   the card) with the row form of the recurrence. The block form rounds differently, so with it
+//!   the same rows go to blocks of 32 and more in every pass (`request::prompt_block`), in the
+//!   same groups of four. So a request may go on from a position that its cold read would cross
+//!   inside a wide block, and the prompt pass picks its blocks to end on the positions the plan keeps:
 //!   behind an image, where the cursor is only 8-aligned, it goes back to the grid first
 //!   (`request::prompt_block`). A position is kept behind any full block, text or image, that is
 //!   not the prompt's last and that the drafter has read as context.
@@ -122,7 +124,7 @@ pub(super) fn rows(model: Span, layout: &Layout, max_ctx: u64) -> Result<Rows> {
 /// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
 /// no more than 64 rows. A wider tile covers several of them.
 // TODO(rusty-bends-overhaul): every loaded prompt width divides the grid or is a multiple of it.
-fn grid(widths: impl Iterator<Item = u64>) -> u64 {
+pub(super) fn grid(widths: impl Iterator<Item = u64>) -> u64 {
     widths.max().unwrap_or(8).min(RING)
 }
 

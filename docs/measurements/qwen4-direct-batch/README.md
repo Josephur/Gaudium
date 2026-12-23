@@ -355,6 +355,131 @@ The plan was 87.50 GiB: weights 67.95, KV 5.78, state 8.01 (7.14 of it prefix
 cache), scratch 5.56, other 0.19. 95.25 GiB were free before the load. The
 device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
 
+### Block recurrence
+
+The prompt numbers above were taken with the row form of the
+DeltaNet recurrence. A load whose 32- and 64-row steps commit their state
+(`GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1`) now runs the block form in every prompt
+step of 32 rows and more, and `GAUDIUM_Q4_DIRECT_BLOCK_GDN=0` goes back to the
+row form. The block form reads and writes the state once per four rows and
+spreads the 32 heads over 64 half-head points. On the TPC simulator the
+busiest core needs 580,000 cycles for 256 rows instead of 878,000
+(`sim_check direct_gdn_block`, also for partly filled tiles).
+
+**Its FP32 sums run in another order.** Wide steps lose the bit-exact match
+with the single-row reference, and a greedy reply can differ from the row
+form's. A reply must still not depend on what the prefix cache holds. So the
+same prompt rows go to steps of 32 and more in every pass, in the same groups
+of four: behind an image the prompt always returns to a multiple of 64 rows
+first. A host test covers lengths, step widths, image positions and resume
+points, and `sim_check direct_gdn_block_replay` the replay of earlier rows.
+
+One card load of each form, 2026-12-23: BF16 weights, head and KV, DFlash2,
+one lane of 262,144 positions, greedy, prompt steps of 512, 64 and 32 rows. The
+host was busy, with a load of 62 to 90.
+
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 8,050 | 2,470 / 2,480 / 2,483 | 2,669 / 2,675 / 2,675 | 7.9 % |
+| 29,538 | 2,564 / 2,566 / 2,565 | 2,770 / 2,770 / 2,772 | 8.0 % |
+
+Full FP8 weights, one load of the block form on the same day and with the same
+other settings. The row form was not loaded again, its numbers are the ones in
+[precision.md](../qwen4-direct-token/precision.md):
+
+| Prompt tokens | Row form (tok/s) | Block form (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 8,050 | 2,567 / 2,572 / 2,571 | 2,771 / 2,735 / 2,773 | 7.8 % |
+| 29,538 | 2,641 / 2,644 / 2,644 | 2,846 / 2,858 / 2,858 | 8.1 % |
+
+That load found 3 of 3 keys at 30,281 and 30,346 tokens. A text prompt, its
+follow-up turn and an image prompt each gave one greedy reply, resumed, cold
+and at K=0. Its HBM plan is 56.13 GiB. FP8 perplexity with the block form is
+not measured.
+
+Three keys planted at depths of 1, 50 and 99 % of a log, the same prompts for
+both forms:
+
+| Prompt tokens | Row form | Block form |
+|---:|---:|---:|
+| 8,049, 8,085 and 8,113 | 3 of 3 each | 3 of 3 each |
+| 30,281 and 30,346 | 3 of 3 each | 3 of 3 each |
+| 125,210 | not measured | 3 of 3 |
+
+On a 24,776-token prompt with three planted codes and an unplanned fourth line
+about a "secret code", the block form lists the fourth and leaves out one
+planted code. The row form named all three in an earlier load. K=0 agrees with
+drafting in both.
+
+BF16 perplexity over whole prompts, scored in steps of up to 64 rows. Those give
+the same log-probabilities as 512-row steps (checked on four prompts, below):
+
+| Framing | Positions | Row form | Block form | Ratio |
+|---|---:|---:|---:|---:|
+| Text as a user message | 7,187 | 79.14 | 76.70 | 0.969 |
+| Assistant turn | 7,204 | 5.1526 | 5.1534 | 1.0002 |
+| Raw text, no template | 7,164 | 4.8867 | 4.8948 | 1.0017 |
+
+**A reply does not depend on what the prefix cache holds.** In another load,
+eight prompts of 704 to 7,874 tokens, four of them with an image, were each
+read seven ways: cold, at K=0, on from kept rows and again after another
+prompt. Each prompt gave one reply, with the same log-probabilities resumed and
+cold. So did two follow-up turns of a text chat and of an image chat. Cold reads
+of four prompts were also the same with steps of up to 512 and up to 64 rows.
+
+The BF16 HBM plan is the same for both forms, 87.49 GiB, and the host process
+peaked at 2.9 GB.
+
+#### Acceptance rule for a change of this kind
+
+A change that only reorders the FP32 sums of the recurrence is accepted when
+both hold:
+
+1. Its largest error against an FP64 recurrence, over inputs captured from
+   real layers with partly and fully filled tiles, is no larger than the row
+   form's largest.
+2. Its perplexity ratio against the same reference as the row form is at
+   most 1.01.
+
+**Agreement of the top token is not a criterion.** BF16 rounding alone moves
+it that far (below). Score a document as the assistant turn or as raw text,
+not as a user message, and name the framing beside each number.
+
+Relative error against FP64 on the TPC simulator, inputs of layers 0 and 20,
+last tile with 129, 190 and 253 real rows:
+
+| Layer | Row form | Block form |
+|---:|---:|---:|
+| 0 | 6.8e-8 to 2.9e-6 | 5.6e-8 to 4.9e-7 |
+| 20 | 1.3e-7 to 2.2e-7 | 1.3e-7 to 6.3e-7 |
+
+The largest error is 6.3e-7 for the block form and 2.9e-6 for the row form.
+At layer 20 alone the block form's largest error is the higher one.
+
+On the card, 7,188 tokens in user framing with 6,289 positions scored gave a
+perplexity of 76.20 with the block form and 79.09 with the row form, a ratio
+of 0.963. The top token was the same at 84.4% of the positions.
+
+The CPU reference shows how much of that is BF16 rounding. It ran 1,024
+tokens of the same text in the same framing, and each row compares the first
+512 positions of two runs that should agree:
+
+| Arithmetic | What differs between the runs | Same top token | Mean NLL change |
+|---|---|---:|---:|
+| BF16, FP32 sums | nothing | 100% | 0 |
+| BF16, FP32 sums | the tokens after position 512 | 84.2% | -0.030 |
+| BF16, FP32 sums | the length, 512 or 1,024 | 85.4% | +0.037 |
+| BF16, FP64 sums | the tokens after position 512, or the length | 100% | 0 |
+| FP32 throughout | the tokens after position 512, or the length | 100% | 0.0000 |
+| BF16 (FP64 sums) or FP32 throughout | the arithmetic | 88.5% | -0.036 |
+
+The prefix is causal: with FP64 sums it is bit-identical. With FP32 sums the
+number of tokens sent to an expert changes the last bit of its product, and
+BF16 rounding carries that through the layers. Use FP64 sums, rounded to BF16
+where the model rounds, for a CPU reference. A mean over 512 positions still
+moves by about 0.03, so score several thousand positions before applying the
+1.01 bound.
+
 ## Long single-lane prompts with the standard SDK
 
 When a replay step would exceed the completion window, split the
