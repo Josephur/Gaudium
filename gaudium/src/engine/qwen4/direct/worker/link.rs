@@ -85,6 +85,9 @@ impl Link {
     pub(super) fn vocab(&self) -> usize {
         self.vocab
     }
+    pub(super) fn socket(&self) -> &UnixStream {
+        self.read.get_ref()
+    }
     pub(super) fn shutdown(&self) {
         let _ = self.read.get_ref().shutdown(Shutdown::Both);
     }

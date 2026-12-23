@@ -240,12 +240,12 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct memory plan changed during loading".into());
             }
         }
-        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.verify()) {
+        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
             Ok(kept) => kept,
             Err(e) => {
-                let _ = resident.close();
+                let why = direct_owner::load_failed(format!("Gemma 4 Direct prompt reuse: {e}"), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err(format!("Gemma 4 Direct prompt reuse: {e}"));
+                return Err(why);
             }
         };
         owner.live.set_phase("idle", "ready");

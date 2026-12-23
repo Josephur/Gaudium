@@ -624,7 +624,7 @@ impl Programs {
                            odd: bool,
                            shared: Option<ResidentBuffer>|
          -> Result<(PreparedDag, ResidentBuffer)> {
-            lease.verify()?;
+            lease.before_program()?;
             let storage = match shared {
                 Some(storage) => storage,
                 None => session

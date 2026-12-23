@@ -14,7 +14,7 @@ use super::{
     program, share,
 };
 use crate::engine::direct_abi::{TableKernels, TableTexts};
-use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::{check_stop, load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::direct_trace;
 use super::prompt::{self, Slot};
 use crate::engine::inkling2::{
@@ -329,6 +329,7 @@ fn prepare(
     let logits = l.buffers.iter().position(|b| b.name == "logits").map(|i| spans[i]);
     let mut step = Step { programs: Vec::new(), nodes: 0, logits };
     for (i, p) in program::programs(l, &spans)?.into_iter().enumerate() {
+        check_stop()?;
         let what = format!("{what} program {i}");
         let key = share::is_shared(l, &p.ops).then(|| Rc::<str>::from(share::content(l, &spans, &edges, &p)));
         step.nodes += p.nodes;
@@ -463,8 +464,7 @@ impl Engine {
         let (kernels, hbm) = match loaded {
             Ok(v) => v,
             Err(e) => {
-                let _ = session.close();
-                return Err(e);
+                return Err(crate::engine::direct_owner::load_failed(e, session.close()));
             }
         };
         let mut e = Engine {
@@ -498,8 +498,7 @@ impl Engine {
         match e.load(o, t0) {
             Ok(()) => Ok(e),
             Err(err) => {
-                let _ = e.close();
-                Err(err)
+                Err(crate::engine::direct_owner::load_failed(err, e.close()))
             }
         }
     }

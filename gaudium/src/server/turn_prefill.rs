@@ -25,6 +25,7 @@ use super::outparse::OutputParser;
 use super::{prepare_prompt, AppState, Lifecycle, RegisteredModel};
 use crate::engine::qwen3::Qwen3GenParams;
 use crate::json::{self, JsonValue};
+use crate::signals::LoadStop;
 
 /// The text the next message is rendered as while the opening is cut: private-use characters,
 /// which no template rewrites and no client sends.
@@ -49,6 +50,18 @@ pub(super) struct TurnPrefill {
     /// without it, which can only make a start wait).
     pub blockers: std::sync::atomic::AtomicU64,
     pub parks: std::sync::atomic::AtomicU64,
+    /// The stop of the load that runs, or of the last one (replaced under the slot lock).
+    pub load_stop: Mutex<LoadStop>,
+    /// Explicit switches to another model that stopped a load and have not loaded theirs yet.
+    pub switches: std::sync::atomic::AtomicU64,
+}
+
+impl TurnPrefill {
+    /// Whether the card's turn outlasts a load that ended: a model switch waits to load in it, and
+    /// no park wants it released.
+    pub fn keeps_the_turn(&self) -> bool {
+        self.switches.load(Ordering::SeqCst) > 0 && self.parks.load(Ordering::SeqCst) == 0
+    }
 }
 
 /// A card operation's claim on the card while it waits for the operation lock: a running turn

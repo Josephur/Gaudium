@@ -3,14 +3,18 @@
 
 use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
-use crate::live_report::LiveReporter;
+use crate::{live_report::LiveReporter, signals::LoadStop};
 use g2cf_exec::{
     runtime::dag::{DagConfig, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use std::{io, process::Command};
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
+use std::{
+    io,
+    process::{Child, Command},
+};
 
 pub(super) mod command;
 
@@ -140,6 +144,57 @@ pub(super) fn finish_child(
         *teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
             "Direct worker teardown unconfirmed (exit={result:?})"
         ));
+    }
+}
+
+/// Waits for the first answer of a worker that loads: until its socket has something to read or it
+/// has left. A stop asked for meanwhile is passed on to it once; the worker ends its load at the
+/// next boundary, closes the device and answers with the reason.
+// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once, and the wait
+// ends only with the worker's answer or its exit.
+pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
+    let mut told = false;
+    while !crate::signals::wait_readable(socket.as_raw_fd(), 100) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        if !told && stop.asked() {
+            told = crate::signals::stop_child(child);
+        }
+    }
+}
+
+/// The error of a load that failed, with the failure of the close that followed it, if any.
+pub(super) fn load_failed(why: String, close: Result<(), impl std::fmt::Display>) -> String {
+    match close {
+        Ok(()) => why,
+        Err(e) => format!("{why} (close: {e})"),
+    }
+}
+
+/// How a worker ends after its load failed with `why`, which its parent has been told. A load that
+/// was stopped and whose device closed without a complaint is an ordinary end; any other failure
+/// ends the worker with an error, and the parent then keeps the card closed.
+// TODO(rusty-bends-overhaul): a failed load counts as a clean end only if a stop was asked for, it
+// is what ended the load, and no close reported a failure.
+pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option<String>>) -> Result<(), String> {
+    let closed = match teardown.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        Some(e) => Err(e),
+        None => g2cf_exec::runtime::signal_restore_status().map_err(String::from),
+    };
+    failed_load(crate::signals::term_requested(), why, closed)
+}
+
+fn failed_load(asked: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
+    use super::qwen4::direct::device::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
+    // A close that failed is written behind the reason, so the reason no longer ends the text.
+    let stopped = asked
+        && [super::direct_load::STOPPED, STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS]
+            .iter()
+            .any(|text| why.ends_with(text));
+    match closed {
+        Ok(()) if stopped => Ok(()),
+        closed => Err(load_failed(why, closed)),
     }
 }
 
@@ -442,5 +497,52 @@ mod tests {
             overrides[OsStr::new("GAUDI_CARDLOCK_DIR")],
             Some(OsStr::new("/queue"))
         );
+    }
+
+    /// A worker that says when it catches SIGTERM, and answers one with a byte per signal it got.
+    fn loading(script: &str) -> (Child, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let child = Command::new("bash")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+            .spawn()
+            .unwrap();
+        (child, ours)
+    }
+
+    #[test]
+    fn a_stop_reaches_a_loading_worker_once_and_its_answer_ends_the_wait() {
+        use std::io::Read;
+        // Asked before the worker catches the signal: it is told as soon as it does.
+        let (mut child, mut socket) =
+            loading("sleep 0.3; n=0; trap 'n=$((n+1))' TERM; while [ $n = 0 ]; do sleep 0.05; done; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n >&0");
+        let stop = LoadStop::default();
+        stop.stop();
+        await_start(&mut child, &socket, &stop);
+        assert!(child.wait().unwrap().success());
+        let mut said = String::new();
+        socket.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "1\n");
+    }
+
+    #[test]
+    fn a_worker_that_leaves_or_answers_ends_the_wait_without_a_stop() {
+        for script in ["exit 3", "echo ready >&0; sleep 0.2"] {
+            let (mut child, socket) = loading(script);
+            await_start(&mut child, &socket, &LoadStop::default());
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_stopped_load_that_closed_its_device_ends_cleanly() {
+        use crate::engine::direct_load::STOPPED;
+        let why = || format!("Muse Glimmer Direct load: {STOPPED}");
+        assert_eq!(failed_load(true, why(), Ok(())), Ok(()));
+        assert_eq!(failed_load(false, why(), Ok(())), Err(why()));
+        assert!(failed_load(true, why(), Err("SCAL".into())).unwrap_err().ends_with("(close: SCAL)"));
+        let unclosed = load_failed(why(), Err("SCAL"));
+        assert_eq!(failed_load(true, unclosed.clone(), Ok(())), Err(unclosed));
+        assert!(failed_load(true, "bad weights".into(), Ok(())).is_err());
     }
 }

@@ -10,6 +10,7 @@ use super::catalog::{
     DIRECT_DF_EMBED_PIN, DIRECT_DF_MUL_PIN, DIRECT_SILU_PIN, GA_ARGMAX_PIN, GA_RMSNORM_PIN,
     GDN_F32S_PIN, GDN_GATE_PIN, GDN_POSTD_PIN, GDN_PREPSD_PIN,
 };
+use crate::engine::direct_load;
 use crate::engine::packer::WeightPacker;
 use crate::engine::{EngineConfig, GenParams};
 use crate::safetensors::SafetensorsStore;
@@ -646,6 +647,7 @@ impl Q3BatchEngine {
         let mut layer_dags: Vec<[Vec<PreparedDag>; 2]> = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
             let build_one = |session: &mut DagSession, parity: usize| -> Result<Vec<PreparedDag>> {
+                direct_load::check_stop()?;
                 let ly = &layout.layers[l];
                 let b_u = layout.lanes;
                 let b_us = b_u as usize;
@@ -931,8 +933,8 @@ impl Q3BatchEngine {
         let store = SafetensorsStore::open(model_dir)?;
         let packer = WeightPacker::new(&store, &spec);
         let (rc, rs) = packer.build_rope_tables(max_ctx as usize);
-        session.upload_range(hbm, layout.offset(layout.rope_c), &rc)?;
-        session.upload_range(hbm, layout.offset(layout.rope_s), &rs)?;
+        direct_load::upload(&mut session, hbm, layout.offset(layout.rope_c), &rc)?;
+        direct_load::upload(&mut session, hbm, layout.offset(layout.rope_s), &rs)?;
         session.upload_range(hbm, layout.offset(layout.zero_slot), &[0u8; 4])?;
         let mut upload = |name: &str, sp: Span| -> Result<()> {
             owner.lease.before_program()?;
@@ -940,16 +942,15 @@ impl Q3BatchEngine {
             if data.len() as u64 != sp.bytes() {
                 return Err(format!("weight {name} size mismatch: packed {} vs span {}", data.len(), sp.bytes()).into());
             }
-            if name == "L0_w_in" {
-                let adj = add_one_bf16(&data);
-                session.upload_range(hbm, layout.offset(sp), &adj)?;
+            let sent = if name == "L0_w_in" {
+                add_one_bf16(&data).into()
             } else if name.ends_with("_W_ba") {
-                let tr = transpose_bf16(&data, BA_DIM as usize, HIDDEN as usize);
-                session.upload_range(hbm, layout.offset(sp), &tr)?;
+                transpose_bf16(&data, BA_DIM as usize, HIDDEN as usize).into()
             } else {
-                session.upload_range(hbm, layout.offset(sp), &data)?;
-            }
-            uploaded.completed(data.len());
+                data
+            };
+            direct_load::upload(&mut session, hbm, layout.offset(sp), &sent)?;
+            uploaded.completed(sent.len());
             Ok(())
         };
         upload("embed_table", layout.embed_table)?;
@@ -1000,6 +1001,7 @@ impl Q3BatchEngine {
             zero_cs,
         };
         for lane in 0..lanes as usize {
+            direct_load::check_stop()?;
             eng.reset_lane(lane)?;
         }
         Ok(eng)

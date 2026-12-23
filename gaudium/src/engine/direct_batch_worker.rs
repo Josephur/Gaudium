@@ -286,6 +286,9 @@ where
     // One-lane prompt tiles alone take this switch, which is set for the whole server.
     cmd.env_remove(super::qwen4::direct::PREFILL_COMMIT_ENV);
     let open = direct_owner::configure(&mut cmd, grant)?;
+    if cfg.load_stop.asked() {
+        return Err(super::direct_load::STOPPED.into());
+    }
     let child = cmd
         .arg(profile.worker_arg)
         .stdin(Stdio::from(OwnedFd::from(socket)))
@@ -331,6 +334,7 @@ where
             direct_owner::send_weight_files(&mut proxy.link, cfg, super::fp8_graph::WeightPrecision::resolved(&proxy.spec))?;
         }
         proxy.link.flush()?;
+        direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
             READY => {
                 for n in &mut proxy.ledger {
@@ -350,6 +354,8 @@ where
         }
     })();
     match init {
+        // Ready in the moment it was asked to stop: the proxy closes it as it drops.
+        Ok(Ok(())) if cfg.load_stop.asked() => Err(super::direct_load::STOPPED.into()),
         Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
         Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => Err(e),
@@ -941,7 +947,7 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         }
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
-    let (cfg, h6, lanes) = match opened {
+    let (mut cfg, h6, lanes) = match opened {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             let _ = link.tag(ERROR);
@@ -956,13 +962,15 @@ pub(super) fn serve_open<S: BatchLaneServer>(
             ))
         }
     };
+    let teardown = Teardown::default();
+    cfg.teardown_err = Some(teardown.clone());
     let srv = match S::open_with_parent(&cfg, &h6, lanes as u32, parent) {
         Ok(s) => s,
         Err(e) => {
             let _ = link.tag(ERROR);
             let _ = link.send_text(&e);
             let _ = link.flush();
-            return Err(e);
+            return direct_owner::end_of_failed_load(e, &teardown);
         }
     };
     serve_on_link(profile, link, srv)

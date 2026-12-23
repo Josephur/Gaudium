@@ -725,7 +725,7 @@ impl TwoSlotBuildOps for LiveTwoSlotOps<'_> {
     type Program = PreparedDag;
 
     fn verify_lease(&mut self) -> Result<()> {
-        self.lease.verify()?;
+        self.lease.before_program()?;
         Ok(())
     }
 
@@ -960,7 +960,7 @@ impl TwoSlotPanel {
         let mut set = Active::new();
         let mut slots = BTreeMap::new();
         for (&name, k) in &auth {
-            lease.verify()?;
+            lease.before_program()?;
             let (handle, entry) = if let Some((index, entry)) = entries.get(name) {
                 let handle = if let Some(&h) = slots.get(index) {
                     h

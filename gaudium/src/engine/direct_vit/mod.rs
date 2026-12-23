@@ -20,6 +20,7 @@ pub(crate) use load::{AdapterWeights, LayerWeights, Norm, Projection};
 pub(crate) use plan::Tower;
 
 use crate::engine::direct_abi::{TableKernels, TableTexts};
+use crate::engine::direct_load::{self, check_stop};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
@@ -302,6 +303,7 @@ impl DirectVit {
         for (from, &whole) in layout.layers.iter().zip(&tower.whole) {
             let mut nodes = copies(from.block, layout.live.block)?;
             nodes.extend(copies(if whole { layout.whole } else { layout.windows }, layout.ranges)?);
+            check_stop()?;
             fetch.push(session.prepare(|_| Ok(nodes))?);
         }
         let layer = stages(session, mode, &kernels, &tower, &layout)?;
@@ -313,11 +315,7 @@ impl DirectVit {
         if bytes.len() as u64 > to.bytes() {
             return Err("vision upload is larger than its buffer".into());
         }
-        let offset = to.address() - self.buffer.address();
-        for (i, part) in bytes.chunks(32 << 20).enumerate() {
-            session.upload_range(self.buffer, offset + ((i as u64) << 25), part)?;
-        }
-        Ok(())
+        direct_load::upload(session, self.buffer, to.address() - self.buffer.address(), bytes)
     }
 
     fn get(&self, session: &mut DagSession, from: Span) -> Result<Vec<u16>> {
@@ -341,6 +339,7 @@ impl DirectVit {
         let t = &self.tower;
         let mut before = self.layout.first_norm;
         for (i, to) in self.layout.layers.iter().enumerate() {
+            check_stop()?;
             let w = layer(i)?;
             self.put_norm(session, before, &w.norm1)?;
             before = to.next;
