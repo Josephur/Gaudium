@@ -1098,6 +1098,11 @@ Engine environment variables:
                         host and device time split of single and paired prefill tiles there.
   GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
                         Direct and run single 512-row prompt tiles.
+  GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens
+                        or fewer use, or do not use, the paged layout, which reads
+                        prompts in 512-row tiles between the other lanes' steps
+                        (default: up to 16 lanes use it; more keep the single-shot
+                        layout, which reads a prompt one row per step).
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
                         Glimmer and every program of Qwen3.8 Direct without the
                         matrix-engine operations or without the kernel launches. The
@@ -1378,10 +1383,11 @@ Generate options:
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
                         BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
                         One lane holds up to 1048576 tokens of text or images. Two or
-                        more lanes hold text, a multiple of 512 tokens each; above
-                        8192 their full-attention layers read keys in 16384-key
+                        more lanes hold text, a multiple of 512 tokens each. Up to
+                        16 lanes, and any lane above 8192 tokens, read keys in 16384-key
                         chunks, at most 64 chunks over all lanes (4 x 32768 or
-                        2 x 131072). Images are encoded on
+                        2 x 131072), and read prompts in 512-row tiles between the
+                        other lanes' steps. Images are encoded on
                         the card (up to 8192 patches each), or on the host with
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
