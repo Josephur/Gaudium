@@ -1718,6 +1718,7 @@ impl AppState {
             }
         };
         let need_drop_prev;
+        let load_stop;
         {
             let mut s = self.slot.lock().unwrap();
             if let Some(err) = &s.teardown_failed {
@@ -1777,6 +1778,11 @@ impl AppState {
             s.loaded_taps_off = disabled;
             crate::nic::options::select_disabled(disabled);
             s.lifecycle = Lifecycle::Loading(target_idx);
+            load_stop = {
+                let mut stop = self.turn.load_stop.lock().unwrap();
+                *stop = stop.next();
+                stop.clone()
+            };
             s.detail = format!("loading {} onto Gaudi 2", self.models[target_idx].id);
             s.since = Instant::now();
         }
@@ -1827,6 +1833,7 @@ impl AppState {
         crate::nic::options::begin_load();
         let load_td = Arc::new(Mutex::new(None));
         qcfg.teardown_err = Some(Arc::clone(&load_td));
+        qcfg.load_stop = load_stop;
         let eng = match load(&qcfg) {
             Ok(eng) => eng,
             Err(e) => {
@@ -1945,7 +1952,8 @@ impl AppState {
         drop(s);
         crate::hostmem::trim_allocator_heap();
         if let Some(cq) = &self.card {
-            cq.end_load(false);
+            // the device is closed; a switch that stopped this load opens it next, in this turn
+            cq.end_load(self.turn.keeps_the_turn());
         }
         self.publish_engine_event();
         self.turns.wake();
@@ -2084,13 +2092,52 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
-        self.park_when(admin_parked, &|| Some(reason.to_string()))
+        // a load that runs now would be undone at once: it ends at its next boundary instead
+        let stop = self.turn.load_stop.lock().unwrap().claim();
+        self.park_when(admin_parked, Some(stop), &|| Some(reason.to_string()))
     }
 
-    /// [`Self::park`] if `why`, asked while no other card operation runs, gives a reason.
+    /// Loads `idx` because the user picked it, not because a request needs it: a load of another
+    /// model that no request waits for ends at its next boundary, and the server keeps its turn on
+    /// the card for this one.
+    // TODO(rusty-bends-overhaul): a model switch stops only a load no request waits for, and a
+    // turn kept for it is used or given back.
+    fn switch_to(&self, idx: usize) -> Result<(), String> {
+        let stopped = {
+            let s = self.slot.lock().unwrap();
+            let unwanted = matches!(s.lifecycle, Lifecycle::Loading(cur)
+                if cur != idx && s.waiting.get(cur).is_some_and(|n| *n == 0));
+            if unwanted {
+                self.turn.switches.fetch_add(1, Ordering::SeqCst);
+                self.turn.load_stop.lock().unwrap().stop();
+            }
+            unwanted
+        };
+        let loaded = self.ensure_loaded(idx, true);
+        if stopped {
+            self.turn.switches.fetch_sub(1, Ordering::SeqCst);
+            if loaded.is_err() {
+                self.give_back_unused_turn();
+            }
+        }
+        loaded
+    }
+
+    /// Gives the card back to its queue if the server holds it with no engine on it.
+    fn give_back_unused_turn(&self) {
+        let _op = self.card_op.lock().unwrap();
+        let empty = self.slot.lock().unwrap().engine.is_none();
+        if let Some(cq) = self.card.as_ref().filter(|cq| empty && cq.state() == CsState::CsHeld) {
+            cq.released_engine("the model switch did not load");
+        }
+    }
+
+    /// Releases the card if `why`, asked while no other card operation runs, gives a reason.
+    /// `stop`: the caller's stop of a load that runs, held until the card is this call's.
     fn park_when(
         &self,
         admin_parked: bool,
+        stop: Option<crate::signals::LoadStopClaim>,
         why: &dyn Fn() -> Option<String>,
     ) -> Result<(), String> {
         let _claim = {
@@ -2099,6 +2146,7 @@ impl AppState {
             turn_prefill::TurnBlock::claim(&self.turn, true)
         };
         let _op = self.card_op.lock().unwrap();
+        drop(stop);
         let Some(reason) = why() else {
             return Ok(());
         };
@@ -3710,7 +3758,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 if verdict().is_some() {
                     // asked again once no other card operation runs: a load that came first is not
                     // undone
-                    let _ = st.park_when(false, &verdict);
+                    let _ = st.park_when(false, None, &verdict);
                 }
             })
             .ok();
@@ -4816,7 +4864,7 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
             state.publish_engine_event();
             let st_clone = Arc::clone(state);
             thread::spawn(move || {
-                let _ = st_clone.ensure_loaded(idx, true);
+                let _ = st_clone.switch_to(idx);
             });
             Ok(format!("loading {}", state.models[idx].id))
         }
@@ -4861,7 +4909,7 @@ fn handle_model_load(state: &AppState, req: &HttpRequest, stream: &mut Conn, loa
     let model = val.get("model").and_then(|v| v.as_str());
     let idx = state.find_model(model);
     if load {
-        match state.ensure_loaded(idx, true) {
+        match state.switch_to(idx) {
             Ok(()) => write_json(stream, 200, "{\"success\":true}"),
             Err(e) => write_error(stream, 503, "server_error", &e),
         }

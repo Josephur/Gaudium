@@ -35,6 +35,10 @@ fn check(call: &str, status: i32) -> Result<()> {
     }
 }
 
+/// How a [`Lease`] says that the process was asked to stop.
+pub(crate) const STOPPED_BEFORE_OPEN: &str = "stop requested before Direct SCAL open";
+pub(crate) const STOPPED_BETWEEN_PROGRAMS: &str = "stop requested between Direct SCAL programs";
+
 static OPEN: AtomicBool = AtomicBool::new(false);
 pub(crate) struct Exclusive;
 
@@ -103,7 +107,7 @@ impl Lease {
 
     pub(crate) fn acquire_for(parent: Option<u32>) -> Result<(Exclusive, Self)> {
         if crate::signals::term_requested() {
-            return Err("stop requested before Direct SCAL open".into());
+            return Err(STOPPED_BEFORE_OPEN.into());
         }
         OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Direct SCAL already active")?;
@@ -129,7 +133,7 @@ impl Lease {
     // submission, its completion wait or owner teardown.
     pub(crate) fn before_program(&self) -> Result<()> {
         if crate::signals::term_requested() {
-            return Err("stop requested between Direct SCAL programs".into());
+            return Err(STOPPED_BETWEEN_PROGRAMS.into());
         }
         self.verify()
     }

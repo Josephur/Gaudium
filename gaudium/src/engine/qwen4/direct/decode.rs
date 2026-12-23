@@ -1150,6 +1150,7 @@ fn run(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
             start.elapsed().as_secs_f64()
         );
+        lease.before_program()?;
         live.set_phase("idle", "ready");
         ready
             .send((mem_report.totals(), live.profile_handle()))

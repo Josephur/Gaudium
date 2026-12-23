@@ -12,7 +12,8 @@
 //! returns an error, which the server handles, as Rust programs expect), and, once [`install`]
 //! was called, the engine's stop-request handler for SIGINT / SIGTERM.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
@@ -110,6 +111,71 @@ pub fn term_flag() -> &'static AtomicBool {
     &TERM_FLAG
 }
 
+/// Asks the load of an engine to end. A load in a worker process gets the request as SIGTERM, so
+/// an unload, a model switch and a stop of the server all take the worker's one stop path.
+#[derive(Clone, Debug, Default)]
+pub struct LoadStop {
+    /// This load only, for good.
+    this: Arc<AtomicBool>,
+    /// Whatever load runs, while a [`LoadStopClaim`] is alive.
+    any: Arc<AtomicUsize>,
+}
+
+/// Ends every load that shares a [`LoadStop`]'s claims, until it is dropped.
+pub struct LoadStopClaim(Arc<AtomicUsize>);
+
+impl LoadStop {
+    // TODO(rusty-bends-overhaul): a stop is asked iff this load was stopped, a claim is alive or
+    // the process is stopping.
+    pub fn asked(&self) -> bool {
+        self.this.load(Ordering::SeqCst) || self.any.load(Ordering::SeqCst) > 0 || term_requested()
+    }
+
+    /// The stop of the next load: under the same claims, and not stopped itself.
+    pub fn next(&self) -> Self {
+        Self { this: Arc::default(), any: Arc::clone(&self.any) }
+    }
+
+    pub fn stop(&self) {
+        self.this.store(true, Ordering::SeqCst);
+    }
+
+    pub fn claim(&self) -> LoadStopClaim {
+        self.any.fetch_add(1, Ordering::SeqCst);
+        LoadStopClaim(Arc::clone(&self.any))
+    }
+}
+
+impl Drop for LoadStopClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
+/// that the signal would end it without the clean way out its handler leads to.
+// TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
+#[allow(unsafe_code)]
+pub fn stop_child(child: &std::process::Child) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid = child.id();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    // SAFETY: `kill` takes two integers. The caller owns the child and has not reaped it (it has
+    // no other way to lose the pid), so the pid cannot belong to another process.
+    catches(&status, SIGTERM) && unsafe { kill(pid as i32, SIGTERM) } == 0
+}
+
+/// Whether a process with this `/proc/<pid>/status` has a handler of its own for `sig`.
+fn catches(status: &str, sig: i32) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigCgt:"))
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .is_some_and(|m| m >> (sig - 1) & 1 == 1)
+}
+
 /// Waits until `fd` is readable (a listening socket: a connection is waiting), `timeout_ms`
 /// passed or a signal reached this thread, and returns whether `fd` is readable. A loop that
 /// must also notice a stop request waits here instead of sleeping between polls, so what it
@@ -150,6 +216,29 @@ mod tests {
         // `TERM_FLAG` and `term_requested` reads it: all three must be the same atomic (the test
         // never sets it, other tests in this process read it)
         assert!(std::ptr::eq(term_flag(), &TERM_FLAG));
+    }
+
+    #[test]
+    fn a_claim_ends_every_load_while_it_lasts_and_a_stop_ends_one() {
+        let first = LoadStop::default();
+        let (seen, second) = (first.clone(), first.next());
+        assert!(!seen.asked() && !second.asked());
+        let (a, b) = (first.claim(), second.claim());
+        drop(a);
+        assert!(seen.asked() && second.asked());
+        drop(b);
+        assert!(!seen.asked() && !second.asked());
+        first.stop();
+        assert!(seen.asked() && !second.asked() && !first.next().asked());
+    }
+
+    #[test]
+    fn a_process_catches_a_signal_only_by_a_handler_of_its_own() {
+        let status = "SigIgn:\t0000000000004000\nSigCgt:\t0000000000000002\n";
+        assert!(catches(status, SIGINT));
+        assert!(!catches(status, SIGTERM));
+        assert!(catches("SigCgt:\t0000000000004000\n", SIGTERM));
+        assert!(!catches("", SIGTERM));
     }
 
     extern "C" fn foreign_handler(_sig: i32) {}

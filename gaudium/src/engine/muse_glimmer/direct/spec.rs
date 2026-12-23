@@ -27,6 +27,7 @@ use super::{
     HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
     VOCAB_PAD,
 };
+use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_select::{self, SelectKernels};
 use crate::engine::fp8_onescale::{self, sidx};
 use crate::safetensors::SafetensorsStore;
@@ -983,13 +984,7 @@ pub(super) fn upload_draft_weights(
                 )
                 .into());
             }
-            let off = span.address() - base;
-            for (i, chunk) in bytes.chunks(16 << 20).enumerate() {
-                resident
-                    .session
-                    .upload_range(resident.hbm, off + (i * (16 << 20)) as u64, chunk)?;
-            }
-            Ok(())
+            direct_load::upload(&mut resident.session, resident.hbm, span.address() - base, bytes)
         };
 
     let d = &layout.draft;
@@ -1010,6 +1005,7 @@ pub(super) fn upload_draft_weights(
     )?;
 
     for (l, dl) in d.layers.iter().enumerate() {
+        check_stop()?;
         let p = format!("layers.{l}.");
         let h = u64::from(HIDDEN);
         for (suffix, span, shape) in [

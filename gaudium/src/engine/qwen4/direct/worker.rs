@@ -257,6 +257,9 @@ fn spawn(
     link.tag(if lease.is_some() { OPEN_QUEUED } else { OPEN })
         .and_then(|_| link.send(VERSION))
         .map_err(|e| e.to_string())?;
+    if cfg.load_stop.asked() {
+        return Err(crate::engine::direct_load::STOPPED.into());
+    }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
@@ -290,6 +293,7 @@ fn spawn(
             w.send(park.1)?;
         }
         w.flush()?;
+        crate::engine::direct_owner::await_start(&mut worker.child, w.socket(), &cfg.load_stop);
         match w.code()? {
             READY => {
                 for n in &mut worker.ledger {
@@ -310,6 +314,10 @@ fn spawn(
         }
     })();
     init.map_err(|e| format!("start Direct worker: {e}"))??;
+    if cfg.load_stop.asked() {
+        // Ready in the moment it was asked to stop: the worker is closed as it drops.
+        return Err(crate::engine::direct_load::STOPPED.into());
+    }
     Ok(worker)
 }
 

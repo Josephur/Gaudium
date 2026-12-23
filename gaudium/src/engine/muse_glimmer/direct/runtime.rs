@@ -37,7 +37,7 @@ use g2cf_exec::{
     tpc::{Coefficients, H6_VERSION},
 };
 pub(super) use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
-use crate::engine::direct_load::UPLOAD_CHUNK;
+use crate::engine::direct_load::{self, check_stop, UPLOAD_CHUNK};
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
@@ -161,15 +161,10 @@ pub(super) fn upload_padded_vocab(
     advise_sequential(src);
     let start_off = dst.address() - base;
     for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        session.upload_range(hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
+        direct_load::upload(session, hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
         advise_dontneed(chunk);
     }
-    let pad_bytes = expected_dst - expected_src;
-    if pad_bytes > 0 {
-        let zeros = vec![0u8; pad_bytes];
-        session.upload_range(hbm, start_off + expected_src as u64, &zeros)?;
-    }
-    Ok(())
+    direct_load::upload(session, hbm, start_off + expected_src as u64, &vec![0u8; expected_dst - expected_src])
 }
 
 pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
@@ -267,6 +262,7 @@ pub(super) fn upload_layer<S>(
             upload_chunked(session, hbm, base, dst, bytes)?;
         }
         let mut dense = |suffix: &str, dst: Span, shape: [u64; 2], permute_v: bool| -> Result<i32> {
+            check_stop()?;
             let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
             advise_sequential(bytes);
             let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
@@ -368,6 +364,7 @@ pub(super) fn upload_all_weights(
 
     let mut draft_lm_kb = None;
     if layout.draft.present && layout.draft.fp8 {
+        check_stop()?;
         let (w8, kb) = fp8_onescale::load_matrix(
             fp8.and_then(|f| f.cache.as_deref()),
             "draft_lm_head",
@@ -1271,6 +1268,7 @@ fn prepare_decode_plan(
 
     let mut groups = Vec::with_capacity(n_groups);
     for g in 0..n_groups {
+        check_stop()?;
         let base_l = 4 * g;
         let full_l = base_l + PF_SWA_FUSED;
         let what = format!("decode_group(t={},g={})", v.t, g);
@@ -1375,6 +1373,7 @@ fn prepare_decode_plan(
     let mut quad_chunks = Vec::with_capacity(n_groups);
     let mut single_chunks = Vec::with_capacity(n_groups);
     for g in 0..n_groups {
+        check_stop()?;
         let full_l = 4 * g + PF_SWA_FUSED;
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
         for pages in 1..=PF_PAGES {
@@ -1431,6 +1430,7 @@ fn prepare_calib_dags(
     let pg = &layout.pages;
     let mut layers = Vec::with_capacity(N_LAYERS);
     for l in 0..N_LAYERS {
+        check_stop()?;
         if is_full_layer(l) {
             let pre = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
@@ -2194,6 +2194,7 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
     let pg = &layout.pages;
     let mut all = Vec::with_capacity(N_LAYERS / 4);
     for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+        check_stop()?;
         let ls = &layout.layers[l];
         let mut stages = Vec::with_capacity((layout.kv_chunks as usize).saturating_sub(1));
         for c in 1..layout.kv_chunks as usize {
@@ -2238,6 +2239,7 @@ pub(super) fn prepare_prefill_dags(
     let mut pf_chunk0 = Vec::with_capacity(n_groups);
     let mut pf_full_chunk = Vec::with_capacity(n_groups);
     for g in 0..n_groups {
+        check_stop()?;
         let base_l = 4 * g;
         let full_l = base_l + PF_SWA_FUSED;
         pf_group_pre.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -2571,6 +2573,7 @@ fn prepare_prefill_pair_dags(
     let score_fn: Option<&dyn Fn(&Operation, u32) -> u32> = Some(&pf_pair_score);
 
     for g in 0..n_groups {
+        check_stop()?;
         let l0 = 4 * g;
         let l1 = l0 + 1;
         let l2 = l0 + 2;
@@ -3054,6 +3057,7 @@ impl ResidentModel {
         // The shared SRAM pool (see `place_sram`).
         let sram = place_sram(&mut session, &mut layout)?;
 
+        check_stop()?;
         // Zero K/V caches once via SRAM eDMA so unwritten trailing slots never hold NaN/Inf.
         zero_kv_cache(&mut session, sram, &layout)?;
 

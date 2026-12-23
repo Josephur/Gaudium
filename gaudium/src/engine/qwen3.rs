@@ -340,6 +340,8 @@ pub struct Qwen3Config {
     pub embed_pooling: Option<crate::model_spec::PoolingType>,
     /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
     pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    /// Asks this load to end before the engine is ready (an unload, a switch to another model).
+    pub load_stop: crate::signals::LoadStop,
 }
 
 impl Qwen3Config {
@@ -404,6 +406,7 @@ impl Qwen3Config {
             embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
             embed_pooling: None,
             teardown_err: None,
+            load_stop: crate::signals::LoadStop::default(),
         }
     }
 }

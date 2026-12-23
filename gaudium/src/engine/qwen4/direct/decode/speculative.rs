@@ -224,7 +224,7 @@ pub(super) fn run(
             owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root())?;
         }
         owner.verify()?;
-        lease.verify()?;
+        lease.before_program()?;
         live.set_phase("idle", "Direct block verifier ready");
         ready
             .send((setup.report.totals(), live.profile_handle()))

@@ -1183,7 +1183,7 @@ impl DrafterPrepareOps for LiveDrafterPrepareOps<'_> {
     type Program = PreparedDag;
 
     fn verify_lease(&mut self) -> Result<()> {
-        self.lease.verify()?;
+        self.lease.before_program()?;
         Ok(())
     }
 
@@ -1652,7 +1652,7 @@ impl BatchedPlans {
                     }
                     let base = dst.address() - dev.carve.weights.address();
                     for (i, part) in bytes.chunks(8 << 20).enumerate() {
-                        lease.verify()?;
+                        lease.before_program()?;
                         let at = base + ((i as u64) << 23);
                         session.upload_range(dev.weights_buf, at, part)?;
                         for off in [0, part.len().saturating_sub(128)] {
@@ -1767,7 +1767,7 @@ impl BatchedDrafter {
         let mut off = clear.address() - slab.address();
         let end = off + clear.bytes();
         while off < end {
-            lease.verify()?;
+            lease.before_program()?;
             let len = (end - off).min(zeros.len() as u64);
             session.upload_range(buf, off, &zeros[..len as usize])?;
             off += len;

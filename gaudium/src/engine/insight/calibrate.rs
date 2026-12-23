@@ -770,10 +770,10 @@ fn settle(id: Option<&str>, cfg: &EngineConfig, make: impl FnOnce(&Path, &str) -
 /// Loads `cfg`'s engine. A model that makes its own probes (`--mind-reader auto`) is loaded
 /// with the file made for this checkpoint and precision; if there is none, this load makes it
 /// first (see [`settle`]). `chat`: the model's chat form, or why this load cannot calibrate.
-/// A stop request (SIGINT or SIGTERM) during the calibration fails the load: nothing is
+/// A stop request (`cfg.load_stop`: a signal, an unload or a model switch) during the calibration fails the load: nothing is
 /// written, and the engine is not opened again.
 pub fn load(id: Option<&str>, cfg: &EngineConfig, chat: Result<&Chat<'_>, &str>, open: Load<'_>) -> Result<Box<dyn GenEngine>, String> {
-    load_until(id, cfg, chat, open, &crate::signals::term_requested)
+    load_until(id, cfg, chat, open, &|| cfg.load_stop.asked())
 }
 
 /// [`load`] with the stop request given.
