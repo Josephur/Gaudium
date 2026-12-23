@@ -1276,8 +1276,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
-         \x20                       On a routed server it applies to the one-lane aliases at\n\
-         \x20                       4096 positions with a drafter and changes no other alias.\n\
+         \x20                       On a routed server it applies to the one-lane aliases\n\
+         \x20                       with a drafter, at any context, and changes no other alias.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
