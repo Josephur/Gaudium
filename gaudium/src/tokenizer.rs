@@ -808,6 +808,11 @@ impl Tokenizer {
         out
     }
 
+    /// The tokens that are matched in the text before it is split into words.
+    pub fn added_tokens(&self) -> impl Iterator<Item = &AddedToken> {
+        self.added.iter()
+    }
+
     /// The added tokens that stand for an attachment or mark its ends: one word of the token's
     /// name is a kind of medium. A model may name others in its configuration.
     pub fn media_tokens(&self) -> impl Iterator<Item = &str> {

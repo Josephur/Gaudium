@@ -23,6 +23,7 @@ use crate::vision::media::MediaRef;
 #[derive(Debug)]
 pub struct ChatTemplate {
     template: Template,
+    source: String,
     /// The special-token strings the template may name (`bos_token`, `eos_token`, ...).
     tokens: Vec<(String, String)>,
     /// How the family writes its reasoning and its tool calls.
@@ -66,6 +67,7 @@ impl ChatTemplate {
         let (format, note) = OutputFormat::detect(tokenizer_config, source);
         let mut t = Self {
             template,
+            source: source.to_string(),
             tokens,
             format,
             supports_tools: source.contains("tools"),
@@ -77,6 +79,11 @@ impl ChatTemplate {
             t.effort_form = t.detect_effort_form();
         }
         Ok((t, note))
+    }
+
+    /// Whether the template's text has `marker` in it.
+    pub(super) fn names(&self, marker: &str) -> bool {
+        self.source.contains(marker)
     }
 
     /// A one-message chat rendered with reasoning on and `reasoning_effort` set to `level`.
