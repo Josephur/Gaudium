@@ -1,6 +1,72 @@
 use super::*;
 use crate::fp8::f32_to_bf16_rne;
-use g2cf_exec::arena::Arena;
+use crate::synapse::recipe_cache::sha256_hex;
+use g2cf_exec::{arena::Arena, tpc::Tensor};
+use std::cell::RefCell;
+
+/// The kernel launches of programs built without a card.
+#[derive(Default)]
+pub(super) struct Launches(RefCell<Vec<String>>);
+
+impl Launches {
+    /// The launch passes its kernel's contract. A copy stands in for it: it completes with as many
+    /// credits.
+    pub(super) fn launch(&self, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace) -> Result<Operation> {
+        let def = &KERNELS[kernel];
+        let tensors = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!((tensors.len(), scalars.len()), (def.operands.len(), def.scalars), "{}", def.file);
+        (def.validate)(&tensors, scalars, &space).map_err(|e| format!("{}: {e}", def.file))?;
+        self.0.borrow_mut().push(format!("{} {tensors:?} {scalars:?} {space:?}", def.file));
+        let line = views[0].0.subspan(0, 128)?;
+        Ok(Operation::Edma(EdmaTransfer::linear(line, line_beside(line), 128, Element::Bf16)?))
+    }
+}
+
+fn line_beside(line: Span) -> Span {
+    Arena::hbm(line.address() ^ (1 << 38), 4096).unwrap().backing().subspan(0, 128).unwrap()
+}
+
+/// Every program of a tower, as text: its launches, products, edges and cuts.
+fn programs(t: &Tower) -> String {
+    let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(t).unwrap()).unwrap();
+    let l = Layout::build(arena.backing(), t).unwrap();
+    let mode = Mode::of(t);
+    let mut out = String::new();
+    let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
+        let all = Launches::default();
+        let mut g = Graph { mode, ..Graph::default() };
+        build(&Bind::Host(&all), &mut g).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut cuts = vec![0];
+        while mode == Mode::Cut && *cuts.last().unwrap() < g.nodes.len() {
+            cuts.push(g.cut(*cuts.last().unwrap()));
+        }
+        let products = g.nodes.iter().map(|n| match &n.op {
+            Operation::Gemm(g) => format!("{g:?} {:?}", n.after),
+            Operation::Fp32(g) => format!("{g:?} {:?}", n.after),
+            _ => format!("launch {:?}", n.after),
+        });
+        out += &format!("{what} {cuts:?}\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.0.borrow().join("\n"));
+    };
+    add("start", &|b, g| residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, l.first_norm, [l.stream, l.h]));
+    match l.head {
+        None => add("layer", &|b, g| whole_layer(b, g, t, &l)),
+        Some(head) => {
+            add("front", &|b, g| project_rows(b, g, t, &l));
+            add("head", &|b, g| attend(b, g, t, &l, head, &mut 0));
+            add("back", &|b, g| finish_rows(b, g, t, &l));
+        }
+    }
+    add("adapter", &|b, g| adapter(b, g, t, &l));
+    out
+}
+
+/// The programs of the towers that were qualified on the card. A change here needs that again.
+#[test]
+fn qualified_towers_keep_their_programs() {
+    let all: Vec<String> = towers().iter().flat_map(|t| [false, true].map(|routed| programs(&Tower { routed, ..t.clone() }))).collect();
+    let got: Vec<String> = all.iter().map(|p| sha256_hex(p.as_bytes())[..16].to_string()).collect();
+    assert_eq!(got, ["605bdf2967c2d499", "be0b95abcf672fe0", "7c54a26f7a0c251b", "4dabc74c3e735cdb"]);
+}
 
 /// Two towers of different shape: windows and exact GELU, and neither.
 fn towers() -> [Tower; 2] {

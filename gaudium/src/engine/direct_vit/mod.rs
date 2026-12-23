@@ -25,7 +25,7 @@ use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
-    tpc::Element,
+    tpc::{Element, IndexSpace},
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use kernels::{rows_space, space, CORES, GELU, HEADS, JOIN, KERNELS, LANES, RESIDUAL, SOFTMAX};
@@ -92,6 +92,24 @@ enum Mode {
 impl Mode {
     fn of(tower: &Tower) -> Self {
         if tower.routed { Self::Cut } else { Self::Windows }
+    }
+}
+
+/// Binds the launches of one program.
+enum Bind<'a, 'b> {
+    Card(&'a DagBinder<'b>, &'a TableKernels<'a>),
+    /// Checks every launch against its contract and writes it down, without a card.
+    #[cfg(test)]
+    Host(&'a tests::Launches),
+}
+
+impl Bind<'_, '_> {
+    fn launch(&self, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace) -> Result<Operation> {
+        match self {
+            Self::Card(b, k) => Ok(Operation::Tpc(k.launch(b, kernel, views, scalars, space)?)),
+            #[cfg(test)]
+            Self::Host(all) => all.launch(kernel, views, scalars, space),
+        }
     }
 }
 
@@ -295,9 +313,9 @@ impl DirectVit {
         let buffer = session.alloc_hbm_aligned(Self::hbm_bytes(&tower)?, 4096)?;
         let layout = Layout::build(buffer.span(), &tower)?;
         let kernels = texts.0.stage(session)?;
-        let start = prepare(session, mode, &[], |b, g| {
+        let start = prepare(session, &kernels, mode, &[], |b, g| {
             // The first layer's norm of the rows as uploaded, copied into the residual stream.
-            residual(b, g, &kernels, &tower, tower.slots, layout.input, layout.zero_rows, layout.zero_bias, layout.first_norm, [layout.stream, layout.h])
+            residual(b, g, &tower, tower.slots, layout.input, layout.zero_rows, layout.zero_bias, layout.first_norm, [layout.stream, layout.h])
         })?;
         let mut fetch = Vec::with_capacity(tower.layers());
         for (from, &whole) in layout.layers.iter().zip(&tower.whole) {
@@ -307,7 +325,7 @@ impl DirectVit {
             fetch.push(session.prepare(|_| Ok(nodes))?);
         }
         let layer = stages(session, mode, &kernels, &tower, &layout)?;
-        let adapter = prepare(session, mode, &[], |b, g| adapter(b, g, &kernels, &tower, &layout))?;
+        let adapter = prepare(session, &kernels, mode, &[], |b, g| adapter(b, g, &tower, &layout))?;
         Ok(Self { tower, layout, buffer, start, fetch, layer, adapter })
     }
 
@@ -564,15 +582,7 @@ fn moves(
 /// The programs of a layer behind its weights' copy.
 fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<Vec<Stage>> {
     let Some(head) = l.head else {
-        let run = prepare(session, mode, &l.slots(), |b, g| {
-            project_rows(b, g, k, t, l)?;
-            let mut unit = 0;
-            for h in 0..t.heads {
-                let of = |s: Span| rows_of(s, LANES, 2, h * t.slots, t.slots);
-                attend(b, g, k, t, l, [of(l.heads[0])?, of(l.heads[1])?, of(l.heads[2])?, of(l.mixed)?], &mut unit)?;
-            }
-            finish_rows(b, g, k, t, l)
-        })?;
+        let run = prepare(session, k, mode, &l.slots(), |b, g| whole_layer(b, g, t, l))?;
         return Ok(vec![Stage { moves: vec![], run, pieces: 1, by_rows: false }]);
     };
     let (r, blocks) = (&l.rows, t.slots / l.rows.n);
@@ -588,7 +598,7 @@ fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower,
             |i| Ok([block(l.h, r.h, t.width, 2, i, false)?, block(l.turn, r.turn, LANES, 4, i, false)?].concat()),
             |i| l.heads.iter().zip(r.heads).map(|(&whole, part)| split(whole, part, i, true)).collect(),
         )?,
-        run: prepare(session, mode, &[], |b, g| project_rows(b, g, k, t, l))?,
+        run: prepare(session, k, mode, &[], |b, g| project_rows(b, g, t, l))?,
         pieces: blocks as usize,
         by_rows: true,
     };
@@ -600,7 +610,7 @@ fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower,
             |h| Ok([copies(of(l.heads[0], h)?, head[0])?, copies(of(l.heads[1], h)?, head[1])?, copies(of(l.heads[2], h)?, head[2])?].concat()),
             |h| copies(head[3], of(l.mixed, h)?),
         )?,
-        run: prepare(session, mode, &[], |b, g| attend(b, g, k, t, l, head, &mut 0))?,
+        run: prepare(session, k, mode, &[], |b, g| attend(b, g, t, l, head, &mut 0))?,
         pieces: t.heads as usize,
         by_rows: false,
     };
@@ -615,7 +625,7 @@ fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower,
             },
             |i| Ok([block(l.stream, r.stream[2], t.width, 4, i, true)?, block(l.h, r.next_h, t.width, 2, i, true)?].concat()),
         )?,
-        run: prepare(session, mode, &[], |b, g| finish_rows(b, g, k, t, l))?,
+        run: prepare(session, k, mode, &[], |b, g| finish_rows(b, g, t, l))?,
         pieces: blocks as usize,
         by_rows: true,
     };
@@ -625,13 +635,14 @@ fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower,
 /// The programs that run a graph in order: one, or as many as the session's rules need.
 fn prepare(
     session: &mut DagSession,
+    kernels: &TableKernels<'_>,
     mode: Mode,
     reuse: &[Span],
-    build: impl Fn(&DagBinder<'_>, &mut Graph) -> Result<()>,
+    build: impl Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>,
 ) -> Result<Vec<PreparedDag>> {
     let graph = |b: &DagBinder<'_>| {
         let mut g = Graph { mode, ..Graph::default() };
-        build(b, &mut g).map(|()| g).map_err(|e| e.to_string())
+        build(&Bind::Card(b, kernels), &mut g).map(|()| g).map_err(|e| e.to_string())
     };
     if mode == Mode::Windows {
         return Ok(vec![session.prepare_tiled_windows_reusing(reuse, |b| b.with_tiled_reuse(graph(b)?.nodes, reuse))?]);
@@ -662,9 +673,8 @@ fn prepare(
 
 #[allow(clippy::too_many_arguments)]
 fn residual(
-    b: &DagBinder<'_>,
+    b: &Bind<'_, '_>,
     g: &mut Graph,
-    k: &TableKernels<'_>,
     t: &Tower,
     n: u32,
     x: Span,
@@ -674,38 +684,44 @@ fn residual(
     [xo, h]: [Span; 2],
 ) -> Result<()> {
     let c = t.width;
-    let op = k.launch(
-        b,
-        RESIDUAL,
+    let op = b.launch(RESIDUAL,
         &[(x, &[c, n]), (y, &[c, n]), (bias, &[c]), (norm[0], &[c]), (norm[1], &[c]), (xo, &[c, n]), (h, &[c, n])],
         &[t.eps.to_bits()],
         rows_space(n),
     )?;
-    g.push(Operation::Tpc(op), &[x, y, bias, norm[0], norm[1]], &[xo, h]);
+    g.push(op, &[x, y, bias, norm[0], norm[1]], &[xo, h]);
     Ok(())
 }
 
 fn gelu(
-    b: &DagBinder<'_>,
+    b: &Bind<'_, '_>,
     g: &mut Graph,
-    k: &TableKernels<'_>,
     tanh: bool,
     [f, n]: [u32; 2],
     [y, bias, out]: [Span; 3],
 ) -> Result<()> {
-    let op = k.launch(
-        b,
-        GELU,
+    let op = b.launch(GELU,
         &[(y, &[f, n]), (bias, &[f]), (out, &[f, n])],
         &[u32::from(tanh)],
         space([f / LANES, n], [f / LANES, n.div_ceil(CORES)]),
     )?;
-    g.push(Operation::Tpc(op), &[y, bias], &[out]);
+    g.push(op, &[y, bias], &[out]);
     Ok(())
 }
 
+/// The live layer over every slot in one program.
+fn whole_layer(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
+    project_rows(b, g, t, l)?;
+    let mut unit = 0;
+    for h in 0..t.heads {
+        let of = |s: Span| rows_of(s, LANES, 2, h * t.slots, t.slots);
+        attend(b, g, t, l, [of(l.heads[0])?, of(l.heads[1])?, of(l.heads[2])?, of(l.mixed)?], &mut unit)?;
+    }
+    finish_rows(b, g, t, l)
+}
+
 /// Queries, keys and values of the live layer from its normed rows.
-fn project_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
+fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
     let r: &Rows = &l.rows;
     let (n, wide) = (r.n, t.heads * LANES);
     let scale = (t.head_dim as f32).sqrt().recip();
@@ -713,14 +729,12 @@ fn project_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Towe
         g.project([n, t.width, wide], r.h, *weight, r.flat[j])?;
         let turn = if j == 2 { r.no_turn } else { r.turn };
         let by = if j == 0 { scale } else { 1f32 };
-        let op = k.launch(
-            b,
-            HEADS,
+        let op = b.launch(HEADS,
             &[(r.flat[j], &[wide, n]), (*bias, &[wide]), (turn, &[LANES, n]), (r.heads[j], &[LANES, n, t.heads])],
             &[by.to_bits(), u32::from(j == 2)],
             rows_space(n),
         )?;
-        g.push(Operation::Tpc(op), &[r.flat[j], *bias, turn], &[r.heads[j]]);
+        g.push(op, &[r.flat[j], *bias, turn], &[r.heads[j]]);
     }
     Ok(())
 }
@@ -728,9 +742,8 @@ fn project_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Towe
 /// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
 /// the score blocks, which take the score slots in turn.
 fn attend(
-    b: &DagBinder<'_>,
+    b: &Bind<'_, '_>,
     g: &mut Graph,
-    k: &TableKernels<'_>,
     t: &Tower,
     l: &Layout,
     [q, keys, values, out]: [Span; 4],
@@ -749,8 +762,8 @@ fn attend(
         let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
         let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
         g.push(Operation::Fp32(op), &[q, keys], &[scores]);
-        let op = k.launch(b, SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
-        g.push(Operation::Tpc(op), &[scores, range], &[weights]);
+        let op = b.launch(SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
+        g.push(op, &[scores, range], &[weights]);
         let op = Gemm::bf16(rows, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
         g.push(Operation::Gemm(op), &[weights, values], &[out]);
     }
@@ -759,27 +772,27 @@ fn attend(
 
 /// The live layer behind its attention: from the residual stream to the next layer's, and to its
 /// normed rows.
-fn finish_rows(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
+fn finish_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
     let (w, r) = (&l.live, &l.rows);
     let (n, wide, inner) = (r.n, t.heads * LANES, t.inner());
-    let op = k.launch(b, JOIN, &[(r.mixed, &[LANES, n, t.heads]), (r.joined, &[wide, n])], &[], rows_space(n))?;
-    g.push(Operation::Tpc(op), &[r.mixed], &[r.joined]);
+    let op = b.launch(JOIN, &[(r.mixed, &[LANES, n, t.heads]), (r.joined, &[wide, n])], &[], rows_space(n))?;
+    g.push(op, &[r.mixed], &[r.joined]);
     g.project([n, wide, t.width], r.joined, w.out.0, r.attended)?;
-    residual(b, g, k, t, n, r.stream[0], r.attended, w.out.1, w.norm2, [r.stream[1], r.h2])?;
+    residual(b, g, t, n, r.stream[0], r.attended, w.out.1, w.norm2, [r.stream[1], r.h2])?;
     g.project([n, t.width, inner], r.h2, w.up.0, r.up)?;
-    gelu(b, g, k, t.gelu_tanh, [inner, n], [r.up, w.up.1, r.active])?;
+    gelu(b, g, t.gelu_tanh, [inner, n], [r.up, w.up.1, r.active])?;
     g.project([n, inner, t.width], r.active, w.down.0, r.down)?;
     // Without blocks this rewrites `h` and the first stream: every reader ran before this node.
-    residual(b, g, k, t, n, r.stream[1], r.down, w.down.1, w.next, [r.stream[2], r.next_h])
+    residual(b, g, t, n, r.stream[1], r.down, w.down.1, w.next, [r.stream[2], r.next_h])
 }
 
-fn adapter(b: &DagBinder<'_>, g: &mut Graph, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<()> {
+fn adapter(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
     let mut from = l.merged;
     for (i, step) in l.adapter.iter().enumerate() {
         let [inputs, outputs] = t.adapter_step(i);
         g.project([t.tokens(), inputs, outputs], from, step.weight, step.out)?;
         if i < t.activations {
-            gelu(b, g, k, t.adapter_tanh, [outputs, t.tokens()], [step.out, step.bias, step.active])?;
+            gelu(b, g, t.adapter_tanh, [outputs, t.tokens()], [step.out, step.bias, step.active])?;
             from = step.active;
         } else {
             from = step.out;
