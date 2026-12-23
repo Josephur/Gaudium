@@ -1463,6 +1463,8 @@ fn print_usage() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       --score-last <n> scores the last n tokens of every prompt as\n\
+         \x20                       its forced continuation and prints their mean NLL.\n\
          \x20                       --plan-only prints the memory plan and packs every weight\n\
          \x20                       against it without opening the card.\n\
          \x20 --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are\n\

@@ -387,6 +387,9 @@ pub(crate) struct Engine {
     /// Own command pages of every prompt graph use prepared so far, and how many preparations ran.
     pages: BTreeMap<PromptKey, usize>,
     pub prepares: usize,
+    /// Time spent preparing step and prompt programs since the load (first use, or again after
+    /// they made room for others): reported apart from the rates.
+    pub prepare_time: Duration,
     rows: Rows,
     max_chunks: u64,
     /// The logits the last step or prompt tile's head left.
@@ -470,6 +473,7 @@ impl Engine {
             prompt: BTreeMap::new(),
             pages: BTreeMap::new(),
             prepares: 0,
+            prepare_time: Duration::ZERO,
             shared: Shared::new(),
             last_keys: Vec::new(),
             rows: Rows {
@@ -646,12 +650,19 @@ impl Engine {
         let g = try_build_step_graph(&self.model.d, self.model.plan.max_ctx, bucket, 1, &[])?;
         let l: Lowered = lower::lower(&g)?;
         let what = format!("Inkling 2 step ({bucket} chunks)");
+        // Each failed attempt lowers the whole step again, so the room made doubles every time.
+        let mut release = 1;
         let step = loop {
             let session = self.session.as_mut().expect("an open engine has a session");
             match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &mut self.shared, &what) {
                 Ok(step) => break step,
                 // Prompt programs make room for a step: the prompt is over when one is needed.
-                Err(e) if no_room(&e) && self.evict(&[], 0, 0)? => {}
+                Err(e) if no_room(&e) && !self.prompt.is_empty() => {
+                    for _ in 0..release {
+                        self.evict(&[], 0, 0)?;
+                    }
+                    release *= 2;
+                }
                 // Then the step programs of other buckets: a longer context leaves them behind.
                 Err(e) if no_room(&e) && !self.steps.is_empty() => {
                     let session = self.session.as_mut().expect("an open engine has a session");
@@ -674,6 +685,7 @@ impl Engine {
             );
         }
         self.steps.insert(bucket, step);
+        self.prepare_time += t.elapsed();
         Ok(())
     }
 
@@ -689,11 +701,14 @@ impl Engine {
         if let Some(n) = self.pages.get(&key).filter(|&&n| n > free) {
             return Ok(Some(format!("it takes {n} command pages, {free} are free")));
         }
+        let t = Instant::now();
         let d = &self.model.d;
         let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
         let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
         let what = format!("Inkling 2 prompt {what}");
-        match prepare(session, &self.kernels, &l, &names, self.scratch, &mut self.shared, &what) {
+        let made = prepare(session, &self.kernels, &l, &names, self.scratch, &mut self.shared, &what);
+        self.prepare_time += t.elapsed();
+        match made {
             Ok(step) => {
                 self.prepares += 1;
                 self.pages.insert(key, step.own_pages());
