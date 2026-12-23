@@ -62,7 +62,7 @@ written down before any variant was scored on them:
   policy; read from `--models`, not copied here).
 - Code, 700 tokens each: the first script of `tools/` and the first file of `gaudium/src/`, in byte
   order.
-- Maths, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
+- Maths-like text, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
   tables and code (the repository has no page of mathematics as such), and the first file of formal
   proofs, `gaudium/verified/a2ui.bend`.
 

@@ -46,6 +46,9 @@ const METHODS: [&str; 2] = ["k0", "assistant"];
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
     let Admitted { spec, report, total, kept, taps, images, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    if let Some(note) = super::codes::quality_note(spec.fp8_weights) {
+        eprintln!("[gaudium] Gemma 4 Direct: {note}");
+    }
     let ask = taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();

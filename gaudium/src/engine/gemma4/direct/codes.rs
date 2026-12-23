@@ -19,6 +19,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The command that writes the table an FP8 load needs.
 pub(super) const CALIBRATE: &str = "Gemma 4 Direct: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --g4-direct <h6>`";
 
+/// What a load with FP8 matrices says about their measured quality (`docs/quality.md`).
+pub(super) fn quality_note(fp8: bool) -> Option<&'static str> {
+    fp8.then_some("FP8 weights: on Gemma 4 12B, perplexity is 9.9 % above BF16's on plain text and 0.7 % above it on replies in the chat template. BF16 is the default")
+}
+
 /// The cast exponents of layer `l` (attention input and output, MLP input and output). A prompt's
 /// merge programs serve every global layer, so those layers cast their attention output by the
 /// least of their exponents.
@@ -61,6 +66,12 @@ pub(super) fn layer(files: &Fp8Files, d: &G4Dims, l: usize, mats: &[(Mat, &str)]
 mod tests {
     use super::*;
     use crate::engine::gemma4::tests::b12;
+
+    #[test]
+    fn a_load_with_fp8_matrices_names_its_perplexity() {
+        assert!(quality_note(true).unwrap().contains("9.9 % above BF16's on plain text"));
+        assert_eq!(quality_note(false), None);
+    }
 
     #[test]
     fn global_layers_cast_their_attention_output_by_one_exponent() {
