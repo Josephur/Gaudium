@@ -76,15 +76,27 @@ __local__ uchar256 PAT[64];
 #define N 1
 #include "ik_w4_mv_body.h"
 #undef N
+// IK_MV_MAXN: the widest row group with a body of its own (default 4). The Direct-SCAL builds
+// (`*_d`) take 2 so that the text fits one 64 KiB TPC instruction window; a wider group runs
+// as several narrower ones, with the same per-row arithmetic.
+#ifndef IK_MV_MAXN
+#define IK_MV_MAXN 4
+#endif
+#if IK_MV_MAXN >= 2
 #define N 2
 #include "ik_w4_mv_body.h"
 #undef N
+#endif
+#if IK_MV_MAXN >= 3
 #define N 3
 #include "ik_w4_mv_body.h"
 #undef N
+#endif
+#if IK_MV_MAXN >= 4
 #define N 4
 #include "ik_w4_mv_body.h"
 #undef N
+#endif
 
 #if defined(W8) && defined(GU)
 void main(tensor xq, tensor xs, tensor plan, tensor codes, tensor scales, OUT_PAR, int NT, int M, int KT, int cg_bits, int cu_bits)
@@ -112,16 +124,22 @@ void main(tensor xq, tensor xs, tensor plan, tensor codes, tensor scales, tensor
     for (int m = m0; m < m1; ++m) {
         for (int j = q; j < U; j += M) {
             const int slot = LDI(plan, 1 + 4 * j), n = LDI(plan, 2 + 4 * j), start = LDI(plan, 3 + 4 * j);
-            for (int r0 = 0; r0 < n; r0 += 4) {
-                const int nr = n - r0 < 4 ? n - r0 : 4, rb = 1 + 4 * KT + start + r0;
+            for (int r0 = 0; r0 < n; r0 += IK_MV_MAXN) {
+                const int nr = n - r0 < IK_MV_MAXN ? n - r0 : IK_MV_MAXN, rb = 1 + 4 * KT + start + r0;
                 const int last = rb + nr - 1;
                 const int i1 = rb + 1 < last ? rb + 1 : last, i2 = rb + 2 < last ? rb + 2 : last, i3 = rb + 3 < last ? rb + 3 : last;
                 const int c0 = LDI(plan, rb), c1 = LDI(plan, i1), c2 = LDI(plan, i2), c3 = LDI(plan, i3);
                 const int t0 = c0 >> 4, t1 = c1 >> 4, t2 = c2 >> 4, t3 = c3 >> 4, k0 = c0 & 15, k1 = c1 & 15, k2 = c2 & 15, k3 = c3 & 15;
                 if (nr == 1) body1(xq, xs, codes, scales, OUT_ARG LUT_ARG ACT_ARG, NBLK, slot, tt, t0, t1, t2, t3, k0, k1, k2, k3);
+#if IK_MV_MAXN >= 2
                 else if (nr == 2) body2(xq, xs, codes, scales, OUT_ARG LUT_ARG ACT_ARG, NBLK, slot, tt, t0, t1, t2, t3, k0, k1, k2, k3);
+#endif
+#if IK_MV_MAXN >= 3
                 else if (nr == 3) body3(xq, xs, codes, scales, OUT_ARG LUT_ARG ACT_ARG, NBLK, slot, tt, t0, t1, t2, t3, k0, k1, k2, k3);
+#endif
+#if IK_MV_MAXN >= 4
                 else body4(xq, xs, codes, scales, OUT_ARG LUT_ARG ACT_ARG, NBLK, slot, tt, t0, t1, t2, t3, k0, k1, k2, k3);
+#endif
             }
         }
         if (++tt == NT) { tt = 0; ++q; }
