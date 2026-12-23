@@ -319,6 +319,11 @@ fn prepare(
     Ok(step)
 }
 
+/// Whether a preparation failed only because the command arena is full.
+fn no_room(e: &str) -> bool {
+    e.contains("insufficient free shared HBM command pages")
+}
+
 /// A loaded Direct Inkling 2 model on the card.
 pub(crate) struct Engine {
     pub model: Model,
@@ -334,6 +339,9 @@ pub(crate) struct Engine {
     steps: BTreeMap<u64, Step>,
     /// Prepared prompt graph uses.
     prompt: BTreeMap<PromptKey, Step>,
+    /// Command pages of every prompt graph use prepared so far, and how many preparations ran.
+    pages: BTreeMap<PromptKey, usize>,
+    pub prepares: usize,
     rows: Rows,
     max_chunks: u64,
     /// The logits the last step or prompt tile's head left.
@@ -415,6 +423,8 @@ impl Engine {
             dtypes: Vec::new(),
             steps: BTreeMap::new(),
             prompt: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            prepares: 0,
             rows: Rows {
                 src: Vec::new(),
                 buf_of_src: Vec::new(),
@@ -523,8 +533,17 @@ impl Engine {
         let t = Instant::now();
         let g = try_build_step_graph(&self.model.d, self.model.plan.max_ctx, bucket, 1, &[])?;
         let l: Lowered = lower::lower(&g)?;
-        let session = self.session.as_mut().expect("an open engine has a session");
-        let step = prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &format!("Inkling 2 step ({bucket} chunks)"))?;
+        let what = format!("Inkling 2 step ({bucket} chunks)");
+        let step = loop {
+            let session = self.session.as_mut().expect("an open engine has a session");
+            match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &what) {
+                Ok(step) => break step,
+                // Prompt programs make room for a step: the prompt is over when one is needed.
+                Err(e) if no_room(&e) && self.evict(&[], 0, 0)? => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let session = self.session.as_ref().expect("an open engine has a session");
         if self.verbose {
             eprintln!(
                 "[ik2-direct] step at {bucket} chunks: {} operations, {} nodes in {} programs, prepared in {:.0} ms ({} command pages free)",
@@ -539,33 +558,75 @@ impl Engine {
         Ok(())
     }
 
-    /// Prepares the programs of one prompt graph use (once; a key names the graph and its binding).
-    fn ensure_prompt(&mut self, key: PromptKey) -> Result<()> {
+    /// Prepares the programs of one prompt graph use (once; a key names the graph and its
+    /// binding). `false`: the command arena has no room for them now.
+    fn ensure_prompt(&mut self, key: PromptKey) -> Result<bool> {
         if self.prompt.contains_key(&key) {
-            return Ok(());
+            return Ok(true);
+        }
+        let session = self.session.as_mut().expect("an open engine has a session");
+        // A key prepared before tells its size: no attempt that must fail.
+        if self.pages.get(&key).is_some_and(|&n| n > session.free_command_pages()) {
+            return Ok(false);
         }
         let d = &self.model.d;
         let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
         let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
-        let what = format!("Inkling 2 prompt {what}");
-        let session = self.session.as_mut().expect("an open engine has a session");
-        let prepared = match prepare(session, &self.kernels, &l, &names, self.scratch, &what) {
-            Ok(p) => p,
-            Err(e) => {
-                // The command pages may be held by earlier prompt shapes: release them, once.
-                if self.prompt.is_empty() {
-                    return Err(e);
-                }
-                for (_, old) in std::mem::take(&mut self.prompt) {
-                    for prog in old.programs {
-                        session.release(prog).map_err(s)?;
-                    }
-                }
-                prepare(session, &self.kernels, &l, &names, self.scratch, &what)?
+        match prepare(session, &self.kernels, &l, &names, self.scratch, &format!("Inkling 2 prompt {what}")) {
+            Ok(step) => {
+                self.prepares += 1;
+                self.pages.insert(key, step.programs.iter().map(PreparedDag::command_pages).sum());
+                self.prompt.insert(key, step);
+                Ok(true)
             }
+            Err(e) if no_room(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Releases one prepared prompt graph use to make room for `keys[next]` ([`prompt::victim`]);
+    /// `false` when only programs that must run first are left.
+    fn evict(&mut self, keys: &[PromptKey], ran: usize, next: usize) -> Result<bool> {
+        let Some(key) = prompt::victim(&self.prompt.keys().copied().collect::<Vec<_>>(), keys, ran, next) else {
+            return Ok(false);
         };
-        self.prompt.insert(key, prepared);
-        Ok(())
+        let old = self.prompt.remove(&key).expect("a victim is prepared");
+        let session = self.session.as_mut().expect("an open engine has a session");
+        for prog in old.programs {
+            session.release(prog).map_err(s)?;
+        }
+        Ok(true)
+    }
+
+    /// Runs the prompt graph uses `keys` in order. What does not fit the command arena together
+    /// runs in parts: a part that is done makes room for the next.
+    // TODO(rusty-bends-overhaul): every key runs exactly once, in order, and none is released
+    // between its preparation and its run.
+    fn run_prompt(&mut self, keys: &[PromptKey], what: &str) -> Result<()> {
+        let mut ran = 0;
+        for i in 0..keys.len() {
+            while !self.ensure_prompt(keys[i])? {
+                if self.evict(keys, ran, i)? {
+                    continue;
+                }
+                if ran == i {
+                    return Err(format!("{what}: {:?} alone does not fit the command arena", keys[i]));
+                }
+                self.run_part(&keys[ran..i], what)?;
+                ran = i;
+            }
+        }
+        self.run_part(&keys[ran..], what)
+    }
+
+    fn run_part(&mut self, keys: &[PromptKey], what: &str) -> Result<()> {
+        self.owner.lease.before_program().map_err(s)?;
+        let session = self.session.as_mut().expect("an open engine has a session");
+        let mut seq: Vec<&PreparedDag> = Vec::new();
+        for k in keys {
+            seq.extend(&self.prompt.get(k).ok_or_else(|| format!("{what}: {k:?} is not prepared"))?.programs);
+        }
+        direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("{what}: {e}"))
     }
 
     /// Reads `ids` from position 0 in prompt tiles and returns the arg-max after the last one,
@@ -606,9 +667,6 @@ impl Engine {
             keys.push(PromptKey::Final(t));
             keys.push(PromptKey::Head(ik_tile_last_row(tv)));
         }
-        for &k in &keys {
-            self.ensure_prompt(k)?;
-        }
         let mut tile_ids = vec![0u8; 4 * t as usize];
         for (k, id) in ids[pos as usize..(pos + tv) as usize].iter().enumerate() {
             tile_ids[4 * k..4 * k + 4].copy_from_slice(&id.to_le_bytes());
@@ -620,10 +678,8 @@ impl Engine {
         session
             .upload_range(hbm, cursor_at, &i32::try_from(pos).map_err(s)?.to_le_bytes())
             .map_err(|e| format!("write tile cursor: {e}"))?;
-        self.owner.lease.before_program().map_err(s)?;
-        let seq: Vec<&PreparedDag> = keys.iter().flat_map(|k| self.prompt[k].programs.iter()).collect();
         self.last_logits = None;
-        direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("prompt tile at {pos}: {e}"))?;
+        self.run_prompt(&keys, &format!("prompt tile at {pos}"))?;
         if !last {
             return Ok((pos + tv, None));
         }
@@ -697,7 +753,14 @@ impl Engine {
         let mut spans: Vec<(String, Span)> =
             self.rows.src.iter().enumerate().map(|(i, &sp)| (format!("source row buffer {i}"), sp)).collect();
         spans.push(("final rows".into(), self.rows.fin));
-        let mut out = Vec::new();
+        let session = self.session();
+        let (free, total) = (session.free_command_pages(), session.total_command_pages());
+        let mut out = vec![format!(
+            "prompt programs: {} prepared {} times, {} command pages for all of them, {free} of {total} free",
+            self.pages.len(),
+            self.prepares,
+            self.pages.values().sum::<usize>()
+        )];
         for (name, sp) in spans {
             let at = sp.subspan(row * 2 * hid, 2 * hid).map_err(s)?;
             let (hbm, off) = (self.hbm, at.address() - self.hbm.address());

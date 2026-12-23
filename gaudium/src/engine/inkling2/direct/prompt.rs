@@ -8,6 +8,7 @@
 //! application's own names. The tensors only one graph reads (scores, dequantised experts and the
 //! like) live in the shared scratch area ([`super::plan::prompt_scratch`]).
 
+use super::runtime::PromptKey;
 use crate::engine::inkling2::{IkDims, IkKind, IK_MAX_STATES, PF_DUMMIES};
 
 /// Where one graph tensor of a prompt tile lives.
@@ -96,6 +97,18 @@ pub(crate) fn head_slot(name: &str, row: u64) -> Slot {
     }
 }
 
+/// Which of the `cached` uses to release so that `keys[next]` can be prepared, when `keys[..ran]`
+/// ran and `keys[ran..next]` are prepared and wait to run: one this tile does not use, else the
+/// latest one that ran (every tile runs the same order, so it is needed last), else, with nothing
+/// waiting, the last one of the tile. None: what waits has to run first.
+// TODO(rusty-bends-overhaul): the victim is cached and is not in keys[ran..=next].
+pub(super) fn victim(cached: &[PromptKey], keys: &[PromptKey], ran: usize, next: usize) -> Option<PromptKey> {
+    let held = |k: &&PromptKey| cached.contains(*k);
+    let later = keys.get(next + 1..).filter(|_| ran == next).unwrap_or_default();
+    let stale = cached.iter().find(|&c| !keys.contains(c));
+    stale.or_else(|| keys[..ran].iter().rev().find(held)).or_else(|| later.iter().rev().find(held)).copied()
+}
+
 /// Stand-in rows a tile keeps (attention and message states).
 pub(crate) const DUMMIES: usize = PF_DUMMIES;
 const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
@@ -103,6 +116,20 @@ const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eviction_never_takes_a_program_that_still_has_to_run() {
+        let keys: Vec<_> = (0..5).map(|a| PromptKey::App(a, 256, 1)).collect();
+        let old = PromptKey::App(9, 256, 1);
+        assert_eq!(victim(&[keys[0], keys[1], old], &keys, 1, 2), Some(old));
+        // The latest that ran goes first; what waits to run stays.
+        assert_eq!(victim(&[keys[0], keys[1], keys[2], keys[4]], &keys, 2, 3), Some(keys[1]));
+        assert_eq!(victim(&[keys[2], keys[4]], &keys, 2, 3), None);
+        // Nothing waits and nothing that ran is left: the tile's last one is prepared again later.
+        assert_eq!(victim(&[keys[3], keys[4]], &keys, 2, 2), Some(keys[4]));
+        assert_eq!(victim(&[], &keys, 2, 2), None);
+        assert_eq!(victim(&[old], &[], 0, 0), Some(old));
+    }
     use crate::engine::inkling2::direct::{lower, plan};
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini, try_build_app_graph,
