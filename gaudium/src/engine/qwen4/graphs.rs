@@ -3137,11 +3137,16 @@ fn append_q4_decoder_trunk_slots_mode(
     (layer_out, pending_xn)
 }
 
+/// The residuals the Direct drafter reads after a prompt tile.
+pub(crate) const Q4_DRAFT_TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_out", "L31_R_out", "L35_R_out"];
+
 /// Committed prompt-only Direct-SCAL Qwen4-35B-A3B BF16 step (`rows` in `{128, 256}`):
 /// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
 /// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
+/// It has no vocabulary product: the prompt's last row, the only one whose next token is asked
+/// for, is always in a narrower tile.
 /// Never alters replay/decode/speculative/Synapse graphs. Any other width, precision or
 /// expert layout is an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(
@@ -3157,10 +3162,8 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
     }
     let grouped =
         crate::engine::mme_moe::DirectGrouped::new(rows, spec.experts_per_tok, spec.n_experts)?;
-    let q4 = spec.qwen4.as_ref().ok_or("direct wide prompt step requires a Qwen4 spec")?;
+    spec.qwen4.as_ref().ok_or("direct wide prompt step requires a Qwen4 spec")?;
     let hid = spec.hidden;
-    let hc = q4.hc_count;
-    let lr = q4.hc_lowrank;
 
     let mut gb = GraphBuilder::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
     gb.set_fp8_weights(false);
@@ -3185,20 +3188,15 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
         rp_first: None,
         ns: 1,
     }];
-    let (layer_out, pending_xn) = append_q4_decoder_trunk_slots_mode(
+    append_q4_decoder_trunk_slots_mode(
         &mut gb, spec, x0, rope_c, rope_s, &slot, nch, lmax, false, true, Some(grouped),
     );
-    let r = *layer_out.last().expect("at least one trunk layer");
-    gb.set_fp8_weights(false);
-    gb.set_mme_wave(false);
-
-    let (h_final, _) = match pending_xn {
-        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, rows),
-        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, rows),
-    };
-    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, rows, "logits", false);
-    let tokens = gb.add_intermediate("tokens", i32s, &[1, rows]);
-    gb.op_argmax_bf16("argmax", logits, tokens, 0);
+    // What a prompt tile leaves behind: the K/V, the recurrent state and the drafter's residuals.
+    // The last layer's block search, attention product and experts feed none of them. (The expert
+    // router's tables are scratch of the layer that writes them.)
+    gb.retain_leading_to(|name, persistent| {
+        (persistent && !name.contains("_mme_")) || Q4_DRAFT_TAPS.contains(&name)
+    });
     Ok(gb)
 }
 

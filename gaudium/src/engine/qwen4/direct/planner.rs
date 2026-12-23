@@ -39,7 +39,15 @@ pub struct Shape {
     pub k: u64,
     pub n: u64,
     pub transpose_b: bool,
+    /// `"bf16"` operands, unit-scale `"fp8"` codes (the consumer applies the
+    /// folded scale) or `"fp8_scaled"` with a per-output-channel table.
+    pub operands: &'static str,
     pub output: &'static str,
+}
+
+/// The MME products of a Direct step: BF16 GEMMs and FP8 E4M3 products.
+pub(super) fn is_product(guid: &str) -> bool {
+    matches!(guid, "gemm" | "batch_gemm" | "fp8_gemm_bf16")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,8 +139,6 @@ impl DecodePlan {
             || q4.ple_embed_dim != 2048
             || (0..40).any(|l| spec.is_full_attention_layer(l) != ((l + 1) % 4 == 0))
             || !spec.moe_routed
-            || spec.has_fp8_moe()
-            || spec.fp8_weights
             || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16
             || (
                 spec.hidden,
@@ -143,7 +149,7 @@ impl DecodePlan {
                 spec.vocab,
             ) != (2048, 40, 512, 256, 8, 248320)
         {
-            return Err("direct plan requires routed Qwen4-35B-A3B BF16".into());
+            return Err("direct plan requires routed Qwen4-35B-A3B with a BF16 prediction head".into());
         }
         let graph = graphs::build_q4_decode_step_graph_mode(spec, KV_CHUNK, 1, true, true, &[]);
         Ok(graph)
@@ -492,7 +498,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
     let order = schedule(g, &nodes, &views)?;
     let mut matrices = BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        if matches!(node.guid, "gemm" | "batch_gemm") {
+        if is_product(node.guid) {
             matrices.insert(i, geometry(g, i, node)?);
         }
     }
@@ -511,8 +517,9 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
             shape.batch,
             shape.n,
             shape.transpose_b,
+            shape.operands,
             shape.output,
-        ) != (1, u64::from(K), 1, u64::from(N / 2), true, "bf16")
+        ) != (1, u64::from(K), 1, u64::from(N / 2), true, "bf16", "bf16")
             || a.persistent
             || !b.persistent
             || c.persistent
@@ -644,7 +651,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
         if views.contains(&i) {
             continue;
         }
-        if !matches!(node.guid, "gemm" | "batch_gemm") {
+        if !is_product(node.guid) {
             if let Some(op) = super::hc::Node::from_graph(g, node)? {
                 plan.hc.push(op);
             }
@@ -677,13 +684,17 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
 }
 
 // TODO(rusty-bends-overhaul): Validate A/B/C in FCD order before using the declared transpose flags.
+// TODO(rusty-bends-overhaul): an FP8 product has FP8 A and B, a BF16 output,
+// one activation scale and exactly one weight scale per output channel.
 fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
-    let ([a, b], [c]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-        return Err("unexpected GEMM arity".into());
-    };
     let ty = |t: &TensorView<'_>| g.tensor_dtype(TensorId(t.id));
-    let transpose_b = match g.node_attributes(NodeId(i)) {
-        [0, x @ 0..=1] => *x != 0,
+    let (a, b, c, scales) = match (node.guid, node.inputs.as_slice(), node.outputs.as_slice()) {
+        ("fp8_gemm_bf16", [a, b, sa, sb], [c]) => (a, b, c, Some((sa, sb))),
+        ("gemm" | "batch_gemm", [a, b], [c]) => (a, b, c, None),
+        _ => return Err(format!("unexpected GEMM arity at {}", node.name)),
+    };
+    let transpose_b = match (scales.is_some(), g.node_attributes(NodeId(i))) {
+        (false, [0, x @ 0..=1]) | (true, [0, x @ 0..=1, 0, 0, 0, 0, 0, 0]) => *x != 0,
         _ => return Err(format!("unsupported GEMM parameters at {}", node.name)),
     };
     let output = match ty(c) {
@@ -693,7 +704,7 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
     };
     let rows = |t: &TensorView<'_>| -> Result<(u64, u64, u64)> {
         match (node.guid, t.dims) {
-            ("gemm", [x, y]) => Ok((*x, *y, 1)),
+            ("gemm" | "fp8_gemm_bf16", [x, y]) => Ok((*x, *y, 1)),
             ("batch_gemm", [x, y, z]) => Ok((*x, *y, *z)),
             _ => Err(format!("unsupported matrix dimensions at {}", node.name)),
         }
@@ -705,12 +716,23 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
     } else {
         (n, k, batch)
     };
-    if ty(a) != SynDataType::Bf16
-        || ty(b) != SynDataType::Bf16
-        || [k, m, batch, n].contains(&0)
-        || (m, batch) != (cm, cb)
-        || rows(b)? != want
-    {
+    let operands = match (ty(a), ty(b), scales) {
+        (SynDataType::Bf16, SynDataType::Bf16, None) => "bf16",
+        (SynDataType::Fp8_143, SynDataType::Fp8_143, None) if output == "bf16" => "fp8",
+        (SynDataType::Fp8_143, SynDataType::Fp8_143, Some((sa, sb)))
+            if output == "bf16"
+                && sa.dims == [1]
+                && sb.dims == [n]
+                && ty(sa) == SynDataType::Float
+                && ty(sb) == SynDataType::Float
+                && sa.persistent
+                && sb.persistent =>
+        {
+            "fp8_scaled"
+        }
+        _ => return Err(format!("inconsistent GEMM at {}", node.name)),
+    };
+    if [k, m, batch, n].contains(&0) || (m, batch) != (cm, cb) || rows(b)? != want {
         return Err(format!("inconsistent GEMM at {}", node.name));
     }
     Ok(Shape {
@@ -719,6 +741,7 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
         k,
         n,
         transpose_b,
+        operands,
         output,
     })
 }
@@ -742,7 +765,9 @@ impl DecodePlan {
         } else {
             shape.n
         };
-        if (shape.m, shape.batch, shape.transpose_b, shape.output) != (1, 1, true, "bf16")
+        // FP8 products stay unsupported here until their descriptors exist.
+        if (shape.m, shape.batch, shape.transpose_b, shape.operands, shape.output)
+            != (1, 1, true, "bf16", "bf16")
             || !(64..=8192).contains(&shape.k)
             || !shape.k.is_multiple_of(64)
             || (a.persistent && a.name != "L1_ple_emb")

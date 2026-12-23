@@ -457,7 +457,7 @@ fn print_usage() {
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
          \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
          \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
-         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -491,7 +491,8 @@ fn print_usage() {
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
-         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
+         \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16\n\
+         \x20                       (Qwen3-8B: 144).\n\
          \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
@@ -1316,7 +1317,11 @@ fn print_usage() {
          \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
-         \x20                       steps keep replay. The default is 0.\n\
+         \x20                       steps keep replay. Long prompts then read in tiles of\n\
+         \x20                       512 rows (256 or 128 where 512 do not fit). Where command\n\
+         \x20                       pages are left, a second program reads the first quarter\n\
+         \x20                       of the context without scoring the rest of it: same\n\
+         \x20                       output, sooner. The default is 0.\n\
          \x20                       On a routed server it applies to the one-lane aliases\n\
          \x20                       with a drafter, at any context, and changes no other alias.\n\
          \x20 GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct\n\
@@ -1363,7 +1368,9 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
-         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
+         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.\n\
+         \x20                       Qwen3-8B so far runs in BF16 on one lane.\n\
+         \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
          \x20                       262144; above 4096 it runs the 262144-position programs,\n\
@@ -1371,12 +1378,13 @@ fn print_usage() {
          \x20                       Images are encoded on\n\
          \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
-         \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
+         \x20                       to run the target alone (K=0), or with\n\
+         \x20                       --dfusion-file to learn a seed (K=7 or 15).\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
-         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
-         \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
-         \x20                       DSpine and --model-vision id=<N>, host or off. A staged\n\
+         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by\n\
+         \x20                       ID. Repeat for BF16 and FP8. Use --draft-model id=path\n\
+         \x20                       for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged\n\
          \x20                       --direct-nic profile is needed for NIC taps only.\n\
          \x20 --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --direct-nic-profile preflight <dir>    Verify a staged profile offline.\n\
@@ -1416,7 +1424,11 @@ fn print_usage() {
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
-         \x20 --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.\n\
+         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a\n\
+         \x20                       drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
+         \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
+         \x20                       BF16's (experts only: 0.7 %). FP8 reads prompts slower:\n\
+         \x20                       it has no wide prompt tiles yet.\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
          \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\
@@ -1971,7 +1983,9 @@ fn print_usage() {
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
-         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
+         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
+         \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
+         \x20                       after it generate freely\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines\n\
@@ -2417,7 +2431,7 @@ fn check_direct_options(
                 *f,
                 "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
                     | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--force-tokens-file" | "--sample-check"
+                    | "--sample-check"
             )
         });
         if incompatible {
@@ -2443,6 +2457,7 @@ fn check_direct_options(
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if verify => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--fp8-act" | "--fp8-cache" if verify => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -2482,11 +2497,12 @@ fn check_direct_options(
     if !temperature.is_finite()
         || temperature < 0.0
         || (!direct && !resume && !steps && temperature != 0.0)
-        || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+        || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+            || (verify && matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8)))
         || (ctx != KV_CHUNK && !(verify && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16, context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (FP8 with block verification), context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())
@@ -3939,7 +3955,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         .flat_map(|(p, s)| forced.iter().map(move |&f| (p, s, f)))
         .collect();
     for (prompt_idx, set_idx, force_k) in runs {
-        let mut run_params = settings[set_idx].clone();
+        let mut run_params = prompt_params(&settings[set_idx], prompt_idx);
         run_params.force_draft_k = force_k;
         let (prompt_ids, params) = (&all_prompts[prompt_idx], &run_params);
         if width_sweep {
@@ -3981,9 +3997,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             .iter()
             .find(|(k, _)| *k == k0_key)
             .map(|(_, v)| v.clone());
-        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| compare_k0) {
+        // (a forced run is a K=0 run itself)
+        let wants_k0 = compare_k0 && params.force_tokens.is_none();
+        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| wants_k0) {
             Some(known)
-        } else if compare_k0 {
+        } else if wants_k0 {
             let mut p0 = params.clone();
             p0.non_speculative = true;
             // the reference is the plain K=0 loop, also for a non-speculative engine (whose
@@ -4302,6 +4320,18 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         };
     }
     Ok(())
+}
+
+/// The parameters prompt `idx` of a command runs under. A `--force-tokens-file` is the reference
+/// stream of the first prompt, read to its end; the prompts after it generate freely.
+fn prompt_params(base: &Qwen3GenParams, idx: usize) -> Qwen3GenParams {
+    let mut p = base.clone();
+    if idx > 0 {
+        p.force_tokens = None;
+    } else if p.force_tokens.is_some() {
+        p.stop_on_eos = false;
+    }
+    p
 }
 
 /// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
@@ -7083,7 +7113,7 @@ mod tests {
     fn q4_direct_requires_the_qualified_text_path() {
         use super::{
             check_direct_options as check,
-            WeightPrecision::{Bf16, Fp8},
+            WeightPrecision::{self, Bf16, Fp8},
         };
         assert!(check(
             &[
@@ -7115,6 +7145,14 @@ mod tests {
         let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
         assert!(check(&verify, 0., Bf16, 4096).is_ok());
         assert!(check(&verify, 0.25, Bf16, 4096).is_ok());
+        // Converted FP8 runs only on the block verifier.
+        let mut fp8 = verify.to_vec();
+        fp8.extend(["--fp8-act", "--fp8-cache"]);
+        for p in [Fp8, WeightPrecision::HybridMoeFp8] {
+            assert!(check(&fp8, 0., p, 8192).is_ok());
+            assert!(check(&[direct], 0., p, 4096).is_err());
+        }
+        assert!(check(&[direct, "--fp8-act"], 0., Bf16, 4096).is_err());
         for flag in ["--sampling", "--top-p", "--top-k", "--min-p"] {
             let mut sampled = verify.to_vec();
             sampled.push(flag);
@@ -7124,8 +7162,12 @@ mod tests {
         for flag in ["--draft-model", "--draft-k", "--compare-k0"] {
             assert!(check(&[direct, flag], 0., Bf16, 4096).is_err());
         }
+        // A reference stream is scored on the verifier at K=0.
+        let mut scored = fp8.clone();
+        scored.extend(["--force-tokens-file", "--prompt-ids-file", "--no-eos"]);
+        assert!(check(&scored, 0., Fp8, 4096).is_ok());
         for flag in ["--prefix-cache", "--q4-direct-nic", "--q4-save-readout",
-            "--profile-steps", "--force-tokens-file"]
+            "--profile-steps", "--sample-check"]
         {
             let mut disallowed = verify.to_vec();
             disallowed.push(flag);
@@ -7252,6 +7294,16 @@ mod tests {
         tap.push(entry(-0.1));
         tap.push(entry(-0.2));
         assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn a_forced_stream_belongs_to_the_first_prompt() {
+        let base = Qwen3GenParams { stop_on_eos: true, force_tokens: Some(vec![1, 2]), ..Default::default() };
+        let (first, next) = (super::prompt_params(&base, 0), super::prompt_params(&base, 1));
+        assert!(first.force_tokens.is_some() && !first.stop_on_eos);
+        assert!(next.force_tokens.is_none() && next.stop_on_eos);
+        let free = Qwen3GenParams { force_tokens: None, ..base };
+        assert!(super::prompt_params(&free, 0).stop_on_eos);
     }
 
     #[test]

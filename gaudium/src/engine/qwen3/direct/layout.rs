@@ -1,12 +1,14 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
-use super::cast_shape;
+use crate::engine::direct_fp8;
+use super::geometry::Geometry;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const LAYERS: usize = 64;
+/// The most layers a name can carry; a model's own are in its [`Geometry`].
+const LAYERS: usize = 64;
 pub(super) const SECTION_LAYERS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -18,8 +20,7 @@ enum Life {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Feed {
     Plain,
-    Cast { scale: String, lanes: u32 },
-    Channel { input: String, columns: String },
+    Derived(direct_fp8::Derived),
 }
 #[derive(Clone, Debug)]
 pub(super) struct Field {
@@ -51,7 +52,13 @@ pub(super) struct Layout {
     /// The target's K/V caches hold FP8 (long layouts only), see [`Self::kv8`].
     kv8: bool,
     /// The dense weights are FP8.
-    fp8: bool,
+    pub(super) fp8: bool,
+    /// The BF16 weights their products read transposed, as `(k, n)` (`product::keeps_rows`).
+    pub(super) kn: BTreeMap<String, (u32, u32)>,
+    /// The model's own sizes.
+    pub(super) geom: Geometry,
+    /// The command pages of its programs, where none were measured (`commands::measured`).
+    pub(super) bill: Option<super::step::Bill>,
 }
 #[derive(Default)]
 struct Declare {
@@ -80,7 +87,7 @@ fn parity(name: &str, t: u32) -> Option<(&str, bool)> {
         "rpg_out" => ("rpg", true),
         _ => return None,
     };
-    if layer[1..].parse::<usize>().ok()? >= 64 {
+    if layer[1..].parse::<usize>().ok()? >= LAYERS {
         return None;
     }
     Some(enc)
@@ -118,9 +125,7 @@ fn launch_input(name: &str) -> bool {
 /// Storage that only a drafter reads or writes: its weights, caches, rings,
 /// rotary tables, proposal block and readouts.
 pub(super) fn drafter_field(name: &str) -> bool {
-    let name = name
-        .strip_prefix("#table.")
-        .or_else(|| name.strip_prefix("#cast."))
+    let name = direct_fp8::table_source(name)
         .or_else(|| name.strip_prefix("#raw."))
         .or_else(|| name.strip_prefix("#late."))
         .unwrap_or(name);
@@ -291,50 +296,31 @@ impl Declare {
                     self.work(t, v.name, v.bytes, outer.contains(v.name))?;
                 }
             }
+            if n.guid == "gemm" {
+                let ([_, w], [_]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
+                    return Err("projection signature".into());
+                };
+                let [k, cols] = *w.dims else {
+                    return Err("bad weight shape".into());
+                };
+                let (k, cols) = (u32::try_from(k)?, u32::try_from(cols)?);
+                if !super::product::keeps_rows(k, cols) {
+                    self.layout.kn.insert(w.name.into(), (k, cols));
+                }
+            }
             if n.guid == "fp8_gemm_bf16" {
-                let ([_, w, a, b], [v]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
+                let [.., v] = n.outputs.as_slice() else {
                     return Err("FP8 signature".into());
                 };
-                let [channels, _] = *v.dims else {
-                    return Err("bad product shape".into());
-                };
-                if b.dims != [channels] || a.dims != [1] {
-                    return Err("misaligned per-channel table".into());
-                }
                 self.work(
                     t,
                     &format!("#raw.{}", v.name),
                     v.bytes,
                     layer(v.name) != layer(n.name),
                 )?;
-                self.constant(
-                    &format!("#table.{}", w.name),
-                    channels * 2,
-                    Feed::Channel {
-                        input: a.name.into(),
-                        columns: b.name.into(),
-                    },
-                )?;
             }
-            if n.guid == "convert_to_fp8_bf16" {
-                let ([x, cs], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
-                    return Err("conversion signature".into());
-                };
-                let [k, r] = *x.dims else {
-                    return Err("conversion extent".into());
-                };
-                if cs.dims != [1] || x.dims != y.dims {
-                    return Err("bad cast input".into());
-                }
-                let c = cast_shape(r.try_into()?, k.try_into()?)?;
-                self.constant(
-                    &format!("#cast.{}", cs.name),
-                    2 * u64::from(c.lanes),
-                    Feed::Cast {
-                        scale: cs.name.into(),
-                        lanes: c.lanes,
-                    },
-                )?;
+            if let Some((name, bytes, d)) = direct_fp8::Derived::of_node(n)? {
+                self.constant(&name, bytes, Feed::Derived(d))?;
             }
         }
         Ok(())
@@ -364,9 +350,9 @@ impl Layout {
     // decode. A tap shared by both graphs can also contain a full prompt
     // tile. Its leading decode plane is disjoint from state and weights.
     pub(super) fn decode_plane(&self, slab: Span, name: &str) -> Result<Span> {
-        use crate::nic::layout::{OBS_ROWS, OBS_STRIDE};
+        use crate::nic::layout::OBS_ROWS;
         let f = self.fields.get(name).ok_or("missing Direct output")?;
-        let row = u64::from(OBS_STRIDE);
+        let row = self.hidden_row();
         let bytes = u64::from(OBS_ROWS) * row;
         // TODO(rusty-bends-overhaul): a tapped layer output is a full-width
         // field of the widest prompt tile. Any other output is the decode plane.
@@ -417,6 +403,25 @@ impl Layout {
         }
     }
 
+    /// Bytes of the workspace of the prompts' recurrence (none in a model of attention alone).
+    pub(super) fn recurrence_bytes(&self) -> u64 {
+        if self.geom.recurrent().next().is_some() {
+            super::step::chunk::storage(self.prompt_rows)
+        } else {
+            0
+        }
+    }
+
+    /// The model's vocabulary, as the programs' ids count it.
+    pub(super) fn vocab(&self) -> u32 {
+        self.geom.vocab as u32
+    }
+
+    /// Bytes of one hidden row in BF16.
+    pub(super) fn hidden_row(&self) -> u64 {
+        self.geom.hidden * 2
+    }
+
     /// Rows of each attention layer's K/V cache: one page at 4,096 positions, and on the long
     /// programs the whole 16,384-row groups of paged attention that cover the served context.
     pub(super) fn kv_rows(&self) -> u64 {
@@ -446,13 +451,9 @@ impl Layout {
         self.fp8 && !self.kv8
     }
 
-    /// Bytes of one row (four heads of 256 channels) of a target K or V cache.
+    /// Bytes of one row (every head's channels) of a target K or V cache.
     pub(super) fn kv_row(&self) -> u64 {
-        if self.kv8 {
-            1024
-        } else {
-            2048
-        }
+        self.geom.kv_width() * if self.kv8 { 1 } else { 2 }
     }
 
     /// The layout of `graphs` at all the positions their programs reach.
@@ -471,6 +472,7 @@ impl Layout {
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
     // cache, ring or workspace, and every other field keeps its DSpine rule.
     /// The layout of a DFusion seed verifier's target-only graphs.
+    #[cfg(test)]
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
         Self::plan_for(graphs, cache, true, None, false)
     }
@@ -483,11 +485,19 @@ impl Layout {
     // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
     // reach, and the long programs serve exactly the contexts above one page.
     fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>, kv8: bool) -> Result<Self> {
+        let mut geom = Geometry::of(&graphs.first().ok_or("no Direct programs")?.1)?;
         let mut d = Declare::default();
         for (t, g) in graphs {
+            let own = Geometry::of(g)?;
+            // (a drafter is only in the wider programs)
+            geom.draft_layers = geom.draft_layers.max(own.draft_layers);
+            let own = Geometry { draft_layers: geom.draft_layers, ..own };
+            if own != geom {
+                return Err(format!("the T{t} program is of another model").into());
+            }
             d.inspect(*t, g)?;
             if matches!(*t, 1 | 8 | 16) {
-                d.inspect(*t, &super::sampler::graph(*t))?;
+                d.inspect(*t, &super::sampler::graph(*t, geom.vocab))?;
             }
         }
         // TODO(rusty-bends-overhaul): two T256 prompt tiles use opposite
@@ -541,7 +551,7 @@ impl Layout {
             return Err("a DFusion seed layout cannot hold drafter storage".into());
         }
         if long && !seed {
-            for i in 0..5 {
+            for i in 0..geom.draft_layers {
                 for part in 0..2 {
                     d.field(
                         &format!("#draft_pv.{i}.{part}"),
@@ -552,11 +562,12 @@ impl Layout {
             }
         }
         if kv8 {
-            for i in (3..LAYERS).step_by(4) {
+            for i in &geom.attention {
                 d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
             }
         }
         let mut a = d.layout;
+        a.geom = geom.clone();
         a.kv8 = kv8;
         a.fp8 = fp8;
         a.seed = seed;
@@ -579,10 +590,10 @@ impl Layout {
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
                 let extent = kv_rows * a.kv_row();
-                for i in (3..LAYERS).step_by(4) {
+                for i in &geom.attention {
                     for suffix in ["kcache", "vcache"] {
                         let name = format!("L{i}_{suffix}");
-                        if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * 2048)) {
+                        if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * geom.kv_width() * 2)) {
                             return Err(format!("missing Direct KV page for {name}").into());
                         }
                         reserve(&mut a.fields, &mut a.bytes, &name, extent)?;
@@ -637,7 +648,7 @@ impl Layout {
                 &mut a.fields,
                 &mut a.bytes,
                 "#attention",
-                super::step::pages::bytes(a.prompt_rows, kv_rows),
+                super::step::pages::bytes(a.prompt_rows, kv_rows, geom.heads()),
             )?;
         }
         if cache {
@@ -716,6 +727,8 @@ pub(super) struct Local {
     /// The bank holds every input of a tile, not only those of the attention or recurrence
     /// output and of the MLP.
     all: bool,
+    /// Channels of the attention output, of the model and of the MLP's middle.
+    widths: [u64; 3],
 }
 impl Local {
     /// Bytes of the bank of a load with FP8 or BF16 weights. The bank of BF16 weights holds a
@@ -728,11 +741,11 @@ impl Local {
             (false, true) => 11 << 20,
         }
     }
-    pub(super) fn new(area: Span, fp8: bool, half: bool) -> Result<Self> {
+    pub(super) fn new(area: Span, fp8: bool, half: bool, geom: &Geometry) -> Result<Self> {
         if area.bytes() != Self::bytes(fp8, half) || !area.address().is_multiple_of(128) {
             return Err("invalid prompt SRAM extent".into());
         }
-        Ok(Self { area, fp8, rows: 256, all: fp8 || !half })
+        Ok(Self { area, fp8, rows: 256, all: fp8 || !half, widths: [geom.core(), geom.hidden, geom.inter] })
     }
     // TODO(rusty-bends-overhaul): one writer and a complete last
     // read before the same physical slice is assigned to the next layer.
@@ -763,12 +776,13 @@ impl Local {
             return Ok(None);
         };
         let suffix = name.split_once('_').ok_or("missing activation suffix")?.1;
+        let [core, hidden, inter] = self.widths;
         let (base, width) = match (self.fp8, suffix) {
-            (false, "core") | (true, "core_xq") => (0, 6144),
-            (false, "h2") => (6144, 5120),
+            (false, "core") | (true, "core_xq") => (0, core),
+            (false, "h2") => (core, hidden),
             (false, "h" | "m") if !self.all => return Ok(None),
-            (false, "h") => (28672 + (index as u64 % 2) * 5120, 5120),
-            (false, "m") | (true, "m_xq") => (6144 + 5120, 17408),
+            (false, "h") => (core + hidden + inter + (index as u64 % 2) * hidden, hidden),
+            (false, "m") | (true, "m_xq") => (core + hidden, inter),
             _ => return Ok(None),
         };
         let pitch = self.rows * if self.fp8 {1} else {2};
@@ -830,9 +844,9 @@ impl Views<'_> {
                 .strip_prefix('L')
                 .and_then(|s| s.strip_suffix("_out"))
                 .and_then(|s| s.parse::<usize>().ok())
-                .is_some_and(|i| i < LAYERS)
+                .is_some_and(|i| i < self.layout.geom.layers)
         {
-            let row = u64::from(crate::nic::layout::OBS_STRIDE);
+            let row = self.layout.hidden_row();
             let plane = self.layout.decode_plane(self.slab, name)?;
             return Ok(plane.subspan(u64::from(self.odd) * row, row)?);
         }
@@ -953,19 +967,42 @@ impl Layout {
 }
 
 #[cfg(test)]
+impl std::fmt::Debug for Layout {
+    /// Every address and size of the layout, for `step::identity`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} {:?} {:?} {:?}", self.fields, self.prompt, self.pool, self.constants)?;
+        write!(
+            f,
+            " {} {} {} {} {} {} {} {} {}",
+            self.weight_bytes,
+            self.pinned_kv,
+            self.kv_bytes,
+            self.state_end,
+            self.bytes,
+            self.prompt_rows,
+            self.served,
+            self.program,
+            u8::from(self.seed) * 4 + u8::from(self.kv8) * 2 + u8::from(self.fp8),
+        )
+    }
+}
+
+#[cfg(test)]
 mod local_tests {
     use super::*;
     use g2cf_exec::arena::Arena;
 
     #[test]
     fn local_inputs_are_disjoint_until_their_last_reader() -> Result<()> {
+        let (model, draft) = super::super::tests::model(false);
+        let geom = Geometry::of(&super::super::graphs(&model, &draft)[0].1)?;
         for (fp8, half) in [(false, false), (false, true), (true, true)] {
             let mut a = Arena::sram(48 << 20)?;
             let bytes = Local::bytes(fp8, half);
             let span = a.persistent(bytes + 128, CACHE_LINE)?;
-            let bank = Local::new(span.subspan(0, bytes)?, fp8, half)?;
-            assert!(Local::new(span, fp8, half).is_err());
-            assert!(Local::new(span.subspan(1, bytes)?, fp8, half).is_err());
+            let bank = Local::new(span.subspan(0, bytes)?, fp8, half, &geom)?;
+            assert!(Local::new(span, fp8, half, &geom).is_err());
+            assert!(Local::new(span.subspan(1, bytes)?, fp8, half, &geom).is_err());
             assert!(!bank.area_contains(span.subspan(bytes - 128, 256)?));
             for name in ["L64_h", "L0_w", "L0_kcache", "D1_h", "L0_core_cat"] {
                 assert!(bank.input(name)?.is_none());

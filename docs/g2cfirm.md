@@ -8,8 +8,8 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports on-card or host vision and up to 1048576 positions on one lane. |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B in BF16 on one lane), K=0, DSpine or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports on-card or host vision and up to 1048576 positions on one lane, and is what `--precision fp8` and `hybrid-moe-fp8` need: they convert the same BF16 checkpoint. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -475,6 +475,19 @@ on this ID, add `--draft-model "q4-direct=$DRAFT"`, where `DRAFT` is the
 matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
+
+An ID with a drafter also takes `--precision q4-direct=fp8` or
+`hybrid-moe-fp8` with `--fp8-act q4-direct=<table>` and
+`--fp8-cache q4-direct=<dir>`, the same table and code cache Wave reads.
+Full FP8 converts the dense projections and the routed experts, the hybrid
+form the experts only. K/V, recurrent state, the prediction head and the
+drafter stay BF16. Several lanes, plain K=0 loads and FP8 checkpoints are
+refused before the card opens.
+
+BF16 is the default. Perplexity is 2.9 % above BF16's with full FP8 and 0.7 %
+above it with the experts only. Both forms read prompts slower than BF16,
+which has wide prompt tiles that FP8 does not have yet. See the
+[measurements](measurements/qwen4-direct-token/precision.md#fp8-on-the-block-verifier).
 
 With DFlash2 or a DFusion seed, this ID also takes images and larger
 contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes

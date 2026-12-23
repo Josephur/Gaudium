@@ -30,7 +30,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         assert!(RowsPlan::build(&spec, rows).is_err());
     }
     let mut fp8 = spec.clone();
-    fp8.fp8_moe_experts = true;
+    fp8.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(RowsPlan::build(&fp8, 2).is_err());
 
     let plans = plans();
@@ -539,6 +539,29 @@ fn prompt_buffers_keep_every_live_view_disjoint() {
     }
 }
 
+/// A prompt tile writes the state of every layer and the drafter's residuals, and leaves out only
+/// what the last layer computes for a next token.
+#[test]
+fn a_wide_prompt_tile_writes_all_state_and_computes_no_next_token() {
+    let spec = spec_35b();
+    let wide = graphs::build_q4_direct_prompt_step_graph(&spec, 8192, 2, 256).unwrap();
+    let nodes = wide.node_io_views();
+    let written: BTreeSet<&str> = nodes.iter().flat_map(|n| &n.outputs)
+        .filter(|t| t.persistent && !t.name.contains("_mme_")).map(|t| t.name).collect();
+    let mut state = BTreeSet::from(["L1_ps_out".to_owned(), "L1_ps_ck".to_owned()]);
+    for l in 0..40 {
+        let of: &[&str] = if spec.is_full_attention_layer(l) { &["kcache", "vcache", "ikcache", "ibcache"] } else { &["S_out", "S_ckpt", "cs_out", "cs_ckpt"] };
+        state.extend(of.iter().map(|n| format!("L{l}_{n}")));
+    }
+    assert_eq!(written, state.iter().map(String::as_str).collect());
+    for tap in graphs::Q4_DRAFT_TAPS {
+        assert!(nodes.iter().any(|n| n.outputs.iter().any(|t| t.name == tap)), "{tap}");
+    }
+    let last: Vec<&str> = nodes.iter().map(|n| n.name).filter(|n| split_layer(n).is_some_and(|(l, _)| l == 39)).collect();
+    assert!(!last.is_empty() && !last.iter().any(|n| n.contains("_mw_") || n.contains("softmax")));
+    assert!(!nodes.iter().any(|n| n.name.starts_with("F_") || matches!(n.name, "logits_gemm" | "argmax")));
+}
+
 #[test]
 fn prompt_lifetimes_include_aliased_readers_and_host_access() {
     use super::super::Block;
@@ -550,7 +573,7 @@ fn prompt_lifetimes_include_aliased_readers_and_host_access() {
         block(vec![("L3_kg", 0, 128), ("L23_vg", 128, 128)]),
         block(vec![("L9_R_out", 0, 128)]),
         block(vec![("L1_ple_emb", 0, 128)]),
-        block(vec![("logits", 0, 128)]),
+        block(vec![("x0", 0, 128)]),
     ];
     prompt_lifetimes(&nodes, &mut blocks, 4).unwrap();
     assert_eq!(blocks.map(|b| (b.first, b.last)), [(0, 2), (0, 1), (0, 3), (0, 3)]);
@@ -560,7 +583,7 @@ fn prompt_lifetimes_include_aliased_readers_and_host_access() {
         block(vec![("L3_kg", 0, 128), ("L23_vg", 128, 128)]),
         block(vec![("L3_R_out", 0, 128)]),
         block(vec![("L1_ple_emb", 0, 128)]),
-        block(vec![("logits", 0, 128)]),
+        block(vec![("x0", 0, 128)]),
     ];
     prompt_lifetimes(&nodes256, &mut blocks256, DRAINED_SECTIONS).unwrap();
     assert_eq!(
@@ -592,6 +615,14 @@ fn a_wide_prompt_plan_refuses_an_unknown_expert_layout_with_an_error() {
     let mut fp8 = spec_35b();
     fp8.fp8_moe_experts = true;
     assert!(graphs::build_q4_direct_prompt_step_graph(&fp8, 4096, 1, 128).is_err());
+    // A load asks for a wide tile exactly where its plan can be built.
+    use super::super::super::wide_prompt::reads_wide;
+    let mut dense = spec_35b();
+    (dense.fp8_weights, dense.fp8_moe_experts) = (true, true);
+    for (spec, wide) in [(spec_35b(), true), (fp8, false), (dense, false)] {
+        assert_eq!(reads_wide(&spec), wide);
+        assert_eq!(RowsPlan::build_wide_prompt_ctx(&spec, 256, 8192).is_ok(), wide);
+    }
     assert!(graphs::build_q4_direct_prompt_step_graph(&spec_35b(), 4096, 1, 64).is_err());
 }
 

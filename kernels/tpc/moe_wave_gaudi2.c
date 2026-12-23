@@ -645,8 +645,15 @@ __local__ float64 HV[32];
 // Rows with `amax <= W4_AMIN` (`2^-100`, ~7.89e-31f in `moe_w4_common.h`) are zeroed with unit
 // scale `1.0f` to avoid reciprocal overflow.
 // Index space {B}: one point per wave slot.
+// -DSLOT_WORDS (Direct): `slot_exp` is the aligned view of the published compact route words
+// (`rows << 16 | expert`, slot `b` at word `word0 + b`); the expert is the low half.
+#ifdef SLOT_WORDS
+void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_exp,
+          tensor act8, tensor a_scale, int word0)
+#else
 void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_exp,
           tensor act8, tensor a_scale)
+#endif
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
     const int EF = get_dim_size(act8, 0);
@@ -660,7 +667,11 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
         int cnt = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_cnt));
         if (cnt <= 0) continue;
         if (cnt > C) cnt = C;
+#ifdef SLOT_WORDS
+        int e = s_i32_ld_g(gen_addr(((int5){word0 + b, 0, 0, 0, 0}), slot_exp)) & 0xffff;
+#else
         int e = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_exp));
+#endif
         if (e < 0 || e >= NE) e = 0;
 
         for (int v = 0; v < NV; ++v) {

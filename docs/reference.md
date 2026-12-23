@@ -452,7 +452,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
                         Gemma 4 Direct (whole 4,096-row chunks) and
-                        Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
                         chunks, copied by eDMA programs prepared at load), and Qwen4
                         Direct one row at a time (4,096 positions, a whole prompt in a
                         219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
@@ -486,7 +486,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-save <last|N>
                         Also save prompts there: at the last position before the end
                         the engine can resume from, or at the last one up to row N.
-                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.
+                        Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16
+                        (Qwen3-8B: 144).
                         Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the
                         prompt is read and not saved. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
@@ -1311,7 +1312,11 @@ Qwen prefill environment variables:
   GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
-                        steps keep replay. The default is 0.
+                        steps keep replay. Long prompts then read in tiles of
+                        512 rows (256 or 128 where 512 do not fit). Where command
+                        pages are left, a second program reads the first quarter
+                        of the context without scoring the rest of it: same
+                        output, sooner. The default is 0.
                         On a routed server it applies to the one-lane aliases
                         with a drafter, at any context, and changes no other alias.
   GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct
@@ -1358,7 +1363,9 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
+  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
+                        Qwen3-8B so far runs in BF16 on one lane.
+                        For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
                         262144; above 4096 it runs the 262144-position programs,
@@ -1366,12 +1373,13 @@ Generate options:
                         Images are encoded on
                         the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
-                        with --dfusion-file to learn a seed (K=7 or 15).
+                        to run the target alone (K=0), or with
+                        --dfusion-file to learn a seed (K=7 or 15).
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
-  --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.
-                        Repeat for BF16 and FP8. Use --draft-model id=path for
-                        DSpine and --model-vision id=<N>, host or off. A staged
+  --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by
+                        ID. Repeat for BF16 and FP8. Use --draft-model id=path
+                        for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged
                         --direct-nic profile is needed for NIC taps only.
   --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --direct-nic-profile preflight <dir>    Verify a staged profile offline.
@@ -1411,7 +1419,11 @@ Generate options:
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
-  --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.
+  --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane with a
+                        drafter also converts to fp8 or hybrid-moe-fp8). Repeatable.
+                        BF16 is the default. FP8's perplexity is 2.9 % above
+                        BF16's (experts only: 0.7 %). FP8 reads prompts slower:
+                        it has no wide prompt tiles yet.
                         Use reports and token. Supply a staged --q4-direct-nic
                         profile for NIC taps. On one lane, --draft-model id=dir
                         selects adaptive DFlash2. With --dfusion-file and no
@@ -1966,7 +1978,9 @@ Generate options:
   --dump-tokens         Print generated token IDs to stderr
   --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)
                         and report every position where greedy K=0 disagrees, with logits,
-                        and, greedy, the forced tokens' NLL / perplexity (full-row softmax)
+                        and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
+                        It belongs to the first prompt and runs past EOS; the prompts
+                        after it generate freely
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
 FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
@@ -2112,13 +2126,13 @@ or reads it to rewrite a file.
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
-| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_QWEN4_DIR` and the release kernels) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`, or of the Qwen4 drafter whose Direct verifier plans are checked: at every context the verify widths load and the widest prompt tile that fits the HBM budget joins them. |
+| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_QWEN4_DIR` and the release kernels); `engine::qwen4::direct::decode::speculative::verifier_plans_every_target_format_on_the_release_objects` (`--ignored`, with `GAUDIUM_QWEN4_DIR` and the release kernels) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`, or of the Qwen4 drafter whose Direct verifier plans are checked: at every context the verify widths load and the widest prompt tile that fits the HBM budget joins them. |
 | `GAUDIUM_DFLASH2_GGUF` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A BF16 GGUF file of a DFlash2 drafter (architecture `dflash`): the drafter configuration read from its metadata must equal the checkpoint's, and every checkpoint tensor must come out of the GGUF store under its name, shape and dtype, byte for byte, with nothing left over. |
 | `GAUDIUM_QWEN_DIR` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_GGUF`) | The checkpoint directory of the Qwen3.5 / 3.8 model in `GAUDIUM_QWEN_GGUF`. |
 | `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
 | `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
 | `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
-| `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. Also the Qwen4-35B-A3B checkpoint whose Direct verifier plans that test builds. |
+| `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`); `engine::qwen4::direct::multi::live::setup_tests::dflash2_verifiers_take_the_widest_prompt_tiles_that_fit` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`); `engine::qwen4::direct::decode::speculative::verifier_plans_every_target_format_on_the_release_objects` (`--ignored`, with `GAUDIUM_DFLASH2_DIR` and the release kernels) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. Also the Qwen4-35B-A3B checkpoint whose Direct verifier plans that test builds. |
 | `GAUDIUM_MG_MODEL` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | A Muse Glimmer checkpoint directory used by the ignored vision encoder reference tests. |
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |

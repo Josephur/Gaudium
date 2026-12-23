@@ -11,7 +11,7 @@
 //!   combine    yb {H, 8T * T}, pos, w {8, T}, add {H, T} -> out {H, T}
 //! Slot s holds one expert and owns positions s * T .. s * T + count[s].
 //! Nothing returns to the host between the publisher and the combine.
-use super::{abi::grid, combine, experts, point, Program, EXPERTS};
+use super::{abi::grid, combine, experts, point, replay::boxes, Program, EXPERTS};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{dag::CompactTrain, PacketError},
@@ -397,6 +397,171 @@ pub(super) fn programs(rows: Rows) -> Result<[Program; 3], String> {
     ])
 }
 
+pub(super) const GATHER_FP8: &str = "moe_wave_gather_fp8_gaudi2.o";
+pub(super) const SWIGLU_FP8: &str = "direct_swiglu_fp8_gaudi2.o";
+pub(super) const COMB_FP8: &str = "moe_wave_comb_fp8_gaudi2.o";
+
+impl Rows {
+    // One point per 128 hidden values and row: sixteen boxes of every row.
+    fn hidden_space(self) -> IndexSpace {
+        boxes([H / 128, self.0], [self.0, 1])
+    }
+}
+
+// TODO(rusty-bends-overhaul): every position of the FP8 gather owns one code
+// row of H bytes and one FP32 row scale, at the slot-major index of the BF16 path.
+fn validate_gather_fp8(
+    args: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    let rows = row_space(space)?;
+    let ([x, pos, xg, xs], [TOP]) = (args, scalars) else {
+        return Err(PacketError::Job);
+    };
+    dense(x, &[H, rows.get()], 2)?;
+    dense(pos, &[TOP, rows.get()], 4)?;
+    dense(xg, &[H, rows.positions()], 1)?;
+    dense(xs, &[1, rows.positions()], 4)
+}
+
+// TODO(rusty-bends-overhaul): slot b reads its expert from published word
+// `word0 + b` of the W12 interval and never past the published view.
+fn validate_swiglu_fp8(
+    args: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    let ([gu, s12, xs, count, words, act, scale], [word0]) = (args, scalars) else {
+        return Err(PacketError::Job);
+    };
+    let rows = Rows::new(gu.size[1]).map_err(|_| PacketError::Job)?;
+    let (t, slots) = (rows.get(), rows.slots());
+    if *space != rows.slot_space()
+        || *word0 >= 32
+        || words.size[0] != word0 + rows.slice().words
+        || rows.slice().words < slots
+    {
+        return Err(PacketError::Job);
+    }
+    dense(gu, &[2 * EF, t, slots], 2)?;
+    dense(s12, &[2 * EF, BANK], 4)?;
+    dense(xs, &[1, t, slots], 4)?;
+    dense(count, &[slots], 4)?;
+    dense(words, &[word0 + rows.slice().words], 4)?;
+    dense(act, &[EF, t, slots], 1)?;
+    dense(scale, &[1, t, slots], 4)
+}
+
+fn validate_comb_fp8(
+    args: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    let ([yb, s3, scale, pos, rid, w, add, out], [TOP]) = (args, scalars) else {
+        return Err(PacketError::Job);
+    };
+    let rows = Rows::new(pos.size[1]).map_err(|_| PacketError::Job)?;
+    if *space != rows.hidden_space() {
+        return Err(PacketError::Job);
+    }
+    dense(yb, &[H, rows.positions()], 2)?;
+    dense(s3, &[H, BANK], 4)?;
+    dense(scale, &[1, rows.positions()], 4)?;
+    dense(pos, &[TOP, rows.get()], 4)?;
+    dense(rid, &[TOP, rows.get()], 4)?;
+    dense(w, &[TOP, rows.get()], 4)?;
+    dense(add, &[H, rows.get()], 2)?;
+    dense(out, &[H, rows.get()], 2)
+}
+
+/// The FP8 gather, SwiGLU and combine. The gather quantizes each row with
+/// its own amax. The SwiGLU dequantizes with the row and expert channel
+/// scales and requantizes per row. The combine applies both W3 scales.
+pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
+    use g2cf_exec::tpc::{
+        Element::{Bf16, Fp8_143, F32, I32, U32},
+        Operand::{Input as In, Output as Out},
+    };
+    const GATHER: &[g2cf_exec::tpc::Operand] = &[In(Bf16), In(I32), Out(Fp8_143), Out(F32)];
+    const SWIGLU: &[g2cf_exec::tpc::Operand] = &[
+        In(Bf16),
+        In(F32),
+        In(F32),
+        In(I32),
+        In(U32),
+        Out(Fp8_143),
+        Out(F32),
+    ];
+    const COMB: &[g2cf_exec::tpc::Operand] = &[
+        In(Bf16),
+        In(F32),
+        In(F32),
+        In(I32),
+        In(I32),
+        In(F32),
+        In(Bf16),
+        Out(Bf16),
+    ];
+    let spec = |pin, operands, scalar_words, validate| KernelSpec {
+        text_sha384: pin,
+        operands,
+        scalar_words,
+        validate,
+    };
+    [
+        Program {
+            file: GATHER_FP8,
+            spec: spec(
+                const { super::abi::pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915") },
+                GATHER,
+                1,
+                validate_gather_fp8,
+            ),
+            scalars: &[TOP],
+            space: rows.row_space(),
+        },
+        Program {
+            file: SWIGLU_FP8,
+            spec: spec(
+                const { super::abi::pin("dd25607c0ac673e627f9937c557e85648e1a7858a79224c2289e6175d7c5988d31a157d1fe658cd221a1e1abcaa3ac0e") },
+                SWIGLU,
+                1,
+                validate_swiglu_fp8,
+            ),
+            // The word coordinate is bound per layer.
+            scalars: &[0],
+            space: rows.slot_space(),
+        },
+        Program {
+            file: COMB_FP8,
+            spec: spec(
+                const { super::abi::pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3") },
+                COMB,
+                1,
+                validate_comb_fp8,
+            ),
+            scalars: &[TOP],
+            space: rows.hidden_space(),
+        },
+    ]
+}
+
+/// The FP8 part of one layer: the row scales of the gathered input and of the
+/// activation, and the stacked per-channel FP32 scales of both expert banks.
+#[derive(Clone, Copy)]
+pub(super) struct Fp8 {
+    pub xs: Span,
+    pub scale: Span,
+    pub s12: Span,
+    pub s3: Span,
+    /// Private copy of the slot words, [`WORDS_BYTES`] long.
+    pub words: Span,
+}
+
+/// Positions, slot words and slot counts of the private publisher, 256 B each.
+pub(super) const WORDS_BYTES: u64 = 3 * 256;
+
 /// Caller-owned storage of one layer. No two layers of a program share
 /// a scratch byte.
 #[derive(Clone, Copy)]
@@ -414,15 +579,18 @@ pub(super) struct Layer {
     pub gu: Span,
     pub act: Span,
     pub yb: Span,
-    /// The 256-matrix BF16 banks.
+    /// The 256-matrix Kn banks: BF16, or FP8 codes with [`Fp8`] scales.
     pub w12: Span,
     pub w3: Span,
+    pub fp8: Option<Fp8>,
 }
 
 pub(super) enum Step {
     /// The publisher's views and its word coordinate.
     Publish(Vec<Tensor>, u32),
     Tpc(Program, Vec<Tensor>),
+    /// The FP8 SwiGLU and the coordinate of its first W12 route word.
+    Words(Program, Vec<Tensor>, u32),
     Compact(CompactTrain),
 }
 
@@ -472,19 +640,16 @@ pub(super) fn lower_with_mirror(
     ];
     validate_plan(&plan, &[offset], &experts::ONE)?;
     let train = |k: u32, n: u32, a, b, c, at| {
-        CompactTrain::new(
-            k,
-            n,
-            t,
-            slots,
-            &[(slots, Input::Bf16)],
-            a,
-            b,
-            BANK,
-            2 * k * n,
-            c,
-            routes.subspan(at, half).map_err(address)?,
-        )
+        let routes = routes.subspan(at, half).map_err(address)?;
+        // Both formats keep each expert as K rows of N, the only order the
+        // base Compact firmware capabilities route.
+        let (input, code) = if l.fp8.is_some() {
+            let (bias_a, bias_b) = (crate::engine::direct_fp8::FP8_BIAS, crate::engine::direct_fp8::FP8_BIAS);
+            (Input::Fp8_143 { bias_a, bias_b }, 1)
+        } else {
+            (Input::Bf16, 2)
+        };
+        CompactTrain::new(k, n, t, slots, &[(slots, input)], a, b, BANK, code * k * n, c, routes)
     };
     let [gather, swiglu, reduce] = programs(rows).map_err(|_| PacketError::Job)?;
     let tpc = |p: Program, args: Vec<Tensor>| {
@@ -515,6 +680,82 @@ pub(super) fn lower_with_mirror(
         ];
         validate_plan(&p2, &[off2], &experts::ONE)?;
         steps.push(Step::Publish(p2, off2));
+    }
+    if let Some(f) = l.fp8 {
+        let [gather, swiglu, reduce] = fp8_programs(rows);
+        if mirror.is_some_and(|m| [f.xs, f.scale, f.s12, f.s3].iter().any(|x| x.overlaps(m))) {
+            return Err(PacketError::Address);
+        }
+        // The published interval starts anywhere in a cache line, and a read
+        // may not mix words of this section with older ones. The SwiGLU
+        // reads a second, aligned copy that one publisher writes in full.
+        // TODO(rusty-bends-overhaul): both publishers have identical inputs
+        // and disjoint writes, so the copy equals the words of the W12 train.
+        let part = |i: u64, bytes: u32| f.words.subspan(i * 256, u64::from(bytes)).map_err(address);
+        if f.words.bytes() != WORDS_BYTES
+            || !f.words.address().is_multiple_of(CACHE_LINE)
+            || [
+                l.rid, l.rw, l.x, l.add, l.out, l.pos, l.count, l.xg, l.gu, l.act, l.yb, l.w12,
+                l.w3, f.xs, f.scale, f.s12, f.s3, storage,
+            ]
+            .iter()
+            .chain(&mirror)
+            .any(|x| x.overlaps(f.words))
+        {
+            return Err(PacketError::Address);
+        }
+        let (words, offset) = rows
+            .slice()
+            .descriptor(f.words, part(1, 4 * rows.slice().words)?)?;
+        if offset != 0 {
+            return Err(PacketError::Address);
+        }
+        let own = vec![
+            view(l.rid, &routed)?,
+            view(part(0, 32 * t)?, &routed)?,
+            words,
+            view(part(2, 4 * slots)?, &[slots])?,
+        ];
+        validate_plan(&own, &[offset], &experts::ONE)?;
+        steps.push(Step::Publish(own, offset));
+        let gu = vec![
+            view(l.gu, &[2 * EF, t, slots])?,
+            view(f.s12, &[2 * EF, BANK])?,
+            view(f.xs, &[1, t, slots])?,
+            view(l.count, &[slots])?,
+            words,
+            view(l.act, &[EF, t, slots])?,
+            view(f.scale, &[1, t, slots])?,
+        ];
+        (swiglu.spec.validate)(&gu, &[offset], &swiglu.space)?;
+        steps.extend([
+            tpc(
+                gather,
+                vec![
+                    view(l.x, &hidden)?,
+                    view(l.pos, &routed)?,
+                    view(l.xg, &all)?,
+                    view(f.xs, &[1, rows.positions()])?,
+                ],
+            )?,
+            Step::Compact(train(H, 2 * EF, l.xg, l.w12, l.gu, 0)?),
+            Step::Words(swiglu, gu, offset),
+            Step::Compact(train(EF, H, l.act, l.w3, l.yb, half)?),
+            tpc(
+                reduce,
+                vec![
+                    view(l.yb, &all)?,
+                    view(f.s3, &[H, BANK])?,
+                    view(f.scale, &[1, rows.positions()])?,
+                    view(l.pos, &routed)?,
+                    view(l.rid, &routed)?,
+                    view(l.rw, &routed)?,
+                    view(l.add, &hidden)?,
+                    view(l.out, &hidden)?,
+                ],
+            )?,
+        ]);
+        return Ok(steps);
     }
     steps.extend([
         tpc(

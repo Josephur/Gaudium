@@ -14,8 +14,8 @@
 //!   drafter's context rings, block state, activations and residual taps. A resume restores
 //!   all of it and clears nothing; on the host the cursor, the state copy in use, the replay
 //!   start and the PLE context come back with it.
-//! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-
-//!   and 256-row blocks leave the same bits in the state and give the same logits (measured on
+//! - **The state at a position does not depend on the blocks that led there.** Reads in 8-, 64-,
+//!   256- and 512-row blocks leave the same bits in the state and give the same logits (measured on
 //!   the card) with the row form of the recurrence. The block form rounds differently, so with it
 //!   the same rows go to blocks of 32 and more in every pass (`request::prompt_block`), in the
 //!   same groups of four. So a request may go on from a position that its cold read would cross
@@ -128,6 +128,14 @@ pub(super) fn grid(widths: impl Iterator<Item = u64>) -> u64 {
     widths.max().unwrap_or(8).min(RING)
 }
 
+/// The table of a load with these prompt widths: positions on the [`grid`], those well behind the
+/// prompt's end on whole blocks of the widest width.
+pub(super) fn table(widths: &[u64], slots: u64, slot_bytes: u64) -> PrefixCache {
+    let tile = grid(widths.iter().copied());
+    let wide = widths.iter().max().map_or(1, |w| w / tile);
+    PrefixCache::new(tile, slots, slot_bytes, true, 0).keep_behind_images().wide_blocks(wide)
+}
+
 /// The kept positions of a block verifier, and the host side of each: its lane.
 pub(super) struct Kept {
     snaps: Snapshots,
@@ -144,13 +152,13 @@ impl Kept {
     }
 
     /// `slots` positions, each a copy of `live`, or as many as the command space has room for.
-    /// They fall on multiples of `tile` rows, the load's [`grid`].
-    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], tile: u64) -> Result<Self> {
+    /// Where they fall follows from the prompt `widths` that loaded ([`table`]).
+    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], widths: &[u64]) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = PrefixCache::new(tile, slots, bytes, true, 0).keep_behind_images();
+        let table = table(widths, slots, bytes);
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.verify())?;

@@ -32,6 +32,12 @@ projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_h
 stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
 --mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
 
+Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
+`--config tools/quality/variants.qwen4-direct.json` and a `--gaudium` wrapper that appends
+`--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
+`fp8` variant converts the dense projections and the routed experts, `hybrid-moe-fp8` the experts
+only. K/V, recurrent state, the prediction head and the drafter stay BF16.
+
 Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
 and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to
 `--generate` commands (a DFusion seed without a learned head decodes at K = 0). It scores FP8
@@ -71,7 +77,9 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
 
 A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its
 top-1 agreement is below `agreement_min`, or it misses a needle (`bars` in `variants.json`;
-starting values, to tighten as results come in). The reference fails only on a missed needle.
+starting values, to tighten as results come in). Qwen4 Direct's `agreement_min` is 0.75, a
+guard against a broken format only: its BF16 form agrees with an FP32 reference at just
+[84 % of the greedy positions](measurements/qwen4-direct-token/precision.md#against-an-fp32-reference). The reference fails only on a missed needle.
 
 ## Running it
 

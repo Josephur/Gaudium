@@ -15,7 +15,7 @@ impl Scratch {
         let scores = self.scores.subspan(0, self.scores.bytes() / 2)?;
         let prob = self.prob.subspan(0, self.prob.bytes() / 2)?;
         let fp = |b: Span, p| Fp8Matrix::new(b.address(), b.bytes(), p, 7);
-        let packed = self.scores.subspan(scores.bytes(), BANK / 2)?;
+        let packed = self.scores.subspan(scores.bytes(), bank16(WIDE) / 2)?;
         if self.keys8.is_some() && self.values8.is_none() {
             return Err("FP8 keys without FP8 values".into());
         }

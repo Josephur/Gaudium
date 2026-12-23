@@ -4,7 +4,7 @@ use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
     tpc::{
-        Element::{Bf16, F32, I32, U32},
+        Element::{Bf16, Fp8_143, F32, I32, U32},
         IndexSpace, KernelSpec, Operand,
         Operand::{Input, Output},
         Tensor,
@@ -91,6 +91,7 @@ pub(super) fn check_views(
     }
     for ((arg, op), dims) in args.iter().zip(operands).zip(dims) {
         let bytes = match op {
+            Input(Fp8_143) | Output(Fp8_143) => 1,
             Input(Bf16) | Output(Bf16) => 2,
             Input(I32 | U32 | F32) | Output(I32 | U32 | F32) => 4,
             _ => return Err(PacketError::Job),

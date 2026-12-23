@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERG");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERH");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -184,6 +184,7 @@ pub(crate) fn start(
         return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
     }
     spec.moe_routed = true;
+    decode::resolve_formats(cfg, &mut spec)?;
     // Decide in the parent so per-alias declines appear in /props. Only
     // the features selected for this model may be configured in the child.
     let plan = DirectPlan::new(
@@ -238,6 +239,9 @@ fn spawn(
     };
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let mut link = Link::new(parent).map_err(|e| e.to_string())?;
+    if q3 {
+        link.set_vocab(spec.vocab).map_err(|e| e.to_string())?;
+    }
     // fd 0 is a private full-duplex socket, fd 1 a *read-only* duplicated
     // coefficient file. This supports the launcher's anonymous H6 memfd
     // without copying it to disk. All diagnostics go to the service stderr.
@@ -382,7 +386,7 @@ impl GenEngine for Worker {
         self.state != State::Idle
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
-        self.ds.as_ref().map(|ds| ds.spec_info())
+        self.ds.as_ref()?.spec_info()
     }
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         self.ds.as_ref()?.vision.as_ref()

@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{GenParams, GenReport};
+use crate::engine::{EngineConfig, GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};
 
 pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
@@ -11,6 +11,16 @@ pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
     d.fp8_head = fp8;
     d.nvd = if fp8 { s.vocab } else { 0 };
     d.plan_context(KV_CHUNK, 16, true);
+    d.check_target(&s).unwrap();
+    (s, d)
+}
+
+/// The 8B model of the family and its drafter, in BF16 at one page.
+pub(super) fn model_8b() -> (ModelSpec, DSpineCfg) {
+    use spec::dspine::tests::{target_8b, CFG_8B};
+    let s = target_8b();
+    let mut d = DSpineCfg::from_json(CFG_8B).unwrap();
+    plan_context(&mut d, KV_CHUNK).unwrap();
     d.check_target(&s).unwrap();
     (s, d)
 }
@@ -28,6 +38,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         }
         .choices()
         .unwrap()
@@ -93,6 +104,7 @@ fn slab_owns_all_views_in_both_precisions() {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         }
         .choices()
         .unwrap()
@@ -137,6 +149,10 @@ fn slab_owns_all_views_in_both_precisions() {
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
             assert!(parts.part_bytes("DSpine weights") > 0);
             assert!(parts.part_bytes("target KV") > 0);
+            // the drafter's own layers are the drafter's, weights and K/V
+            let own = |kv: bool| l.fields.iter().filter(|(n, f)| n.starts_with("D0_") && f.offset < l.state_end && (f.offset >= l.weight_bytes) == kv).map(|(_, f)| f.bytes).sum::<u64>();
+            assert!(own(false) > 0 && parts.part_bytes("DSpine weights") > 5 * own(false));
+            assert!(own(true) > 0 && parts.part_bytes("DSpine KV") >= 5 * own(true));
             for category in 0..expected.len() {
                 let mut wrong = expected;
                 wrong[category] += 1;
@@ -239,7 +255,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
         for t in [1, 8, 16] {
-            let g = super::sampler::graph(t);
+            let g = super::sampler::graph(t, l.geom.vocab);
             let v = l.bind(slab, t, false)?;
             let banks = step::lower(&g, v, &mut lib, dir.as_ref(), false)?;
             assert_eq!(banks.len(), 1);
@@ -265,7 +281,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
-                    assert_eq!(stages.len(), step::stagger::STAGES);
+                    assert_eq!(stages.len(), step::stagger::stages(&l));
                     let work =
                         Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                     assert!(
@@ -282,7 +298,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     }
                     assert_eq!(
                         stages.iter().filter(|s| s.has_attention()).count(),
-                        2 * (layout::LAYERS / 4)
+                        2 * l.geom.attention.len()
                     );
                 }
             }
@@ -461,19 +477,19 @@ fn prompt_width_covers_only_last_partial_tile() {
 #[test]
 fn shortlist_is_request_local_and_only_tracks_recent_ordinary_tokens() {
     use runtime::use_shortlist;
-    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077]));
-    assert!(!use_shortlist(&[DRAFT_PREFIX], &[]));
-    assert!(!use_shortlist(&[], &[248_043]));
+    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077], 248_044));
+    assert!(!use_shortlist(&[DRAFT_PREFIX], &[], 248_044));
+    assert!(!use_shortlist(&[], &[248_043], 248_044));
     let mut prompt = vec![DRAFT_PREFIX];
     prompt.extend([3; 95]);
-    assert!(!use_shortlist(&prompt, &[]));
+    assert!(!use_shortlist(&prompt, &[], 248_044));
     prompt.push(3);
-    assert!(use_shortlist(&prompt, &[]));
+    assert!(use_shortlist(&prompt, &[], 248_044));
     let mut reply = vec![DRAFT_PREFIX as i32];
     reply.extend([4; 31]);
-    assert!(!use_shortlist(&prompt, &reply));
+    assert!(!use_shortlist(&prompt, &reply, 248_044));
     reply.push(4);
-    assert!(use_shortlist(&prompt, &reply));
+    assert!(use_shortlist(&prompt, &reply, 248_044));
 }
 
 #[test]
@@ -765,13 +781,13 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         gs.retain(|(t, _)| wide || *t != 512);
         let l = layout::Layout::plan_ctx(&gs, true, context(&d), kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, counted: None }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
         let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
         let local = long
-            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention()))
+            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom))
             .transpose()?;
         let tall = l.tall();
         let prob = (tall && l.half_attention() && step::pages::sram_prob())
@@ -813,7 +829,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                 }
             }
             if matches!(w, 1 | 8 | 16) {
-                step::lower(&sampler::graph(w), l.bind(slab, w, false)?, &mut lib, dir, false)?;
+                step::lower(&sampler::graph(w, l.geom.vocab), l.bind(slab, w, false)?, &mut lib, dir, false)?;
             }
             for odd in [false, true] {
                 for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
@@ -885,7 +901,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0 }
+            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, counted: None }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
@@ -977,11 +993,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         )?;
                         assert_eq!(
                             paired.len(),
-                            if seed {
-                                step::stagger::TARGET
-                            } else {
-                                step::stagger::STAGES
-                            }
+                            step::stagger::stages(&l)
                         );
                     }
                 }
@@ -994,6 +1006,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?,
                         fp8,
                         l.half_attention(),
+                        &l.geom,
                     )?.rows(t)?);
                     v.native =
                         Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
@@ -1013,7 +1026,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                 let mut a = l.bind(slab, t, false)?;
                 a.pair = true;
                 a.local = Some(
-                    layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention())?
+                    layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom)?
                         .rows(t)?,
                 );
                 a.native =
@@ -1115,22 +1128,46 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     });
     assert!(engine::seed_shape(&cfg).is_err());
     assert!(engine::descriptor(&seed_config(KV_CHUNK, &[7])).is_err());
-    // Only the qualified dense target, at either supported precision.
+    // The measured target takes either precision, the other sizes with kernels BF16 only, and the
+    // rest are refused by their sizes.
     let target = spec::dspine::tests::target_27b;
     for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
         let mut cfg = seed_config(KV_CHUNK, &[15]);
         cfg.precision = precision;
-        assert_eq!(
-            engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights,
-            fp8
-        );
+        assert_eq!(engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights, fp8);
     }
-    let mut other = target();
-    other.n_layers = 32;
-    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
-    let mut other = target();
-    other.vocab -= 1;
-    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
+    let other = spec::dspine::tests::target_8b;
+    let asked = |change: &dyn Fn(&mut EngineConfig)| {
+        let mut cfg = seed_config(KV_CHUNK, &[7]);
+        cfg.precision = WeightPrecision::Bf16;
+        change(&mut cfg);
+        engine::qualify(other(), &cfg, "seed").map(|m| m.fp8_weights)
+    };
+    assert_eq!(asked(&|_| ()), Ok(false));
+    assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 4] = [
+        (&|c| c.precision = WeightPrecision::Fp8, "FP8 weights"),
+        (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+        (&|c| c.lanes = 2, "several lanes"),
+        (&|c| c.vision_max_patches = 4096, "images"),
+    ];
+    for (change, why) in refused {
+        let e = asked(change).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    let mut shorter = target();
+    shorter.vocab -= 1;
+    // (4B, 14B and 32B of the family)
+    let sized = |hidden, n_heads| ModelSpec { hidden, n_heads, ..other() };
+    for m in [shorter, sized(2560, 20), sized(5120, 40), sized(5120, 64)] {
+        let mut cfg = seed_config(KV_CHUNK, &[7]);
+        cfg.precision = WeightPrecision::Bf16;
+        let e = engine::qualify(m, &cfg, "seed").unwrap_err();
+        assert!(e.contains("has no kernels for a model of"), "{e}");
+    }
+    let mut moe = target();
+    moe.n_experts = 8;
+    assert!(engine::qualify(moe, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
 }
 
 #[test]
@@ -1209,35 +1246,35 @@ fn a_seed_request_is_the_loaded_width_or_true_k0() {
 fn a_seed_chain_keeps_the_anchor_the_width_and_the_vocabulary() {
     let chain: Vec<i32> = (5..21).collect();
     for rows in [8, 16] {
-        assert_eq!(runtime::seed_ids(&[5], 5, rows, false).unwrap(), [5]);
-        assert!(runtime::seed_ids(&[5], 5, rows, true).is_err());
-        assert!(runtime::seed_ids(&[6], 5, rows, false).is_err());
-        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false).is_err());
-        assert!(runtime::seed_ids(&[], 5, rows, false).is_err());
-        assert!(runtime::seed_ids(&[5, 6], 5, rows, false).is_err());
+        assert_eq!(runtime::seed_ids(&[5], 5, rows, false, 248_320).unwrap(), [5]);
+        assert!(runtime::seed_ids(&[5], 5, rows, true, 248_320).is_err());
+        assert!(runtime::seed_ids(&[6], 5, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[], 5, rows, false, 248_320).is_err());
+        assert!(runtime::seed_ids(&[5, 6], 5, rows, false, 248_320).is_err());
         assert_eq!(
-            runtime::seed_ids(&chain[..rows], 5, rows, false).unwrap(),
-            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap()
+            runtime::seed_ids(&chain[..rows], 5, rows, false, 248_320).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).unwrap()
         );
         assert_eq!(
-            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).unwrap(),
             (5..5 + rows as u32).collect::<Vec<_>>()
         );
-        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true).is_err());
-        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true).is_err());
+        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true, 248_320).is_err());
+        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true, 248_320).is_err());
         for bad in [-1, 248_320, i32::MAX] {
             let mut wrong = chain[..rows].to_vec();
             wrong[rows - 1] = bad;
-            assert!(runtime::seed_ids(&wrong, 5, rows, true).is_err());
+            assert!(runtime::seed_ids(&wrong, 5, rows, true, 248_320).is_err());
         }
     }
-    assert!(runtime::seed_ids(&chain[..8], 5, 16, true).is_err());
+    assert!(runtime::seed_ids(&chain[..8], 5, 16, true, 248_320).is_err());
     for rows in [0, 1, 2, 4, 7, 9, 15] {
-        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true).is_err(), "{rows}");
-        assert!(runtime::seed_ids(&[5], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true, 248_320).is_err(), "{rows}");
+        assert!(runtime::seed_ids(&[5], 5, rows, false, 248_320).is_err());
     }
     assert_eq!(
-        runtime::seed_ids(&[248_319; 8], 248_319, 8, true).unwrap(),
+        runtime::seed_ids(&[248_319; 8], 248_319, 8, true, 248_320).unwrap(),
         [248_319; 8]
     );
 }
@@ -1307,6 +1344,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         tall: l.tall(),
                         encoder: None,
                         park: 0,
+                        counted: None,
                     };
                     for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
                         for extra in [0, 1_918_976] {
@@ -1364,6 +1402,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         tall: false,
         encoder: None,
         park: 0,
+        counted: None,
     }
     .choices()
     .unwrap()
@@ -1470,7 +1509,7 @@ fn seed_lowering_has_target_sections_only() -> Result<()> {
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
                     let stages = step::stagger::sections(g, v, &mut lib, dir.as_ref())?;
-                    assert_eq!(stages.len(), step::stagger::TARGET);
+                    assert_eq!(stages.len(), step::stagger::stages(&l));
                 }
             }
         }
@@ -1495,11 +1534,72 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
     })?;
     Ok(())
 }
+/// A model whose command pages are counted loads with prompt reuse off, as the command line does
+/// by default, and then neither keeps a prompt nor bills one.
+#[test]
+fn the_8b_plans_with_and_without_prompt_reuse() -> Result<()> {
+    let (s, dc) = model_8b();
+    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        (cfg.max_ctx, cfg.vision_max_patches) = (KV_CHUNK, 0);
+        let mut plan = |slots: u64| -> Result<Vec<(u64, u64)>> {
+            cfg.prefix_slots = slots;
+            let plans = runtime::plans(&cfg, &s, &source, false, Some(false))?;
+            Ok(plans.iter().map(|r| (r.total_bytes(), r.part_bytes("resident prefix"))).collect())
+        };
+        let (without, with) = (plan(0)?, plan(1)?);
+        assert!(!without.is_empty() && without.iter().all(|p| p.1 == 0) && with.iter().all(|p| p.1 > 0), "{}", source.name());
+        assert!(without[0].0 < with[0].0);
+        // a card with room for the load alone drops the kept position
+        let total = |c: &EngineConfig| -> std::result::Result<u64, String> {
+            Ok(runtime::plans(c, &s, &source, false, Some(false)).map_err(|e| e.to_string())?.iter().map(|r| r.total_bytes()).max().unwrap())
+        };
+        cfg.prefix_slots = 0;
+        let room = total(&cfg)?;
+        cfg.prefix_slots = 1;
+        let kept = engine::settle(&cfg, false, || Some(room), total, |_| Ok(0))?;
+        assert_eq!((kept.prefix_slots, total(&kept)?), (0, room));
+    }
+    Ok(())
+}
+
+/// At its largest context the 8B keeps and parks conversations, and fits the card with room for
+/// them. Without a drafter all it has is in the pinned caches, and a kept
+/// position still holds a state (its hidden row).
+#[test]
+fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
+    let ctx = 131_072;
+    let (s, mut dc) = model_8b();
+    plan_context(&mut dc, ctx)?;
+    let card = crate::engine::direct_hbm::limit()?;
+    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+        let plain = matches!(source, engine::Proposals::Plain);
+        let (_, l) = source.layout(&s, ctx, true, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let live = reuse::live(&l, slab, true)?;
+        assert_eq!(live.iter().map(|x| x.bytes()).sum::<u64>(), reuse::state_bytes(&l)?);
+        assert_eq!(reuse::state_bytes(&l)? == l.hidden_row(), plain);
+        let rows = reuse::rows(&l, slab)?.ok_or("no pinned caches")?;
+        assert_eq!((rows.caches.len(), rows.chunks), (2 * s.n_layers as usize, 8));
+        assert!(live.iter().all(|a| rows.caches.iter().all(|b| !a.overlaps(*b))));
+
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        (cfg.max_ctx, cfg.vision_max_patches, cfg.direct_tall) = (ctx, 0, Some(true));
+        cfg.prefix_slots = 1;
+        cfg.park = Some(crate::prefix_park::Config { bytes: 40 << 30, rows: ctx, copy: Default::default() });
+        let park = runtime::park_plan(&cfg, &s, &source, false)?.ok_or("nothing parked")?;
+        assert!(park.slots > 0);
+        (cfg.park, cfg.park_told) = (None, Some((park.slots, park.slot_rows())));
+        let total = runtime::plans(&cfg, &s, &source, false, Some(false))?.iter().map(|r| r.total_bytes()).max().unwrap();
+        assert!(l.bytes + park.bytes() < total && total <= card, "{total}");
+    }
+    Ok(())
+}
+
 // The largest context of BF16 weights with FP8 K/V fits the card alone. Parking and a kept position
 // asked for on the command line must not take it away.
 #[test]
 fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
-    use crate::engine::EngineConfig;
     let (mut s, mut dc) = model(false);
     s.kv_dtype = crate::verified::KvDtype::KvFp8;
     plan_context(&mut dc, 4 * LONG)?;
@@ -1525,7 +1625,6 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     Ok(())
 }
 fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
-    use crate::engine::EngineConfig;
     let (mut s, mut dc) = model(fp8);
     if kv8 {
         s.kv_dtype = crate::verified::KvDtype::KvFp8;

@@ -3,7 +3,7 @@
 //! its even program: half the command pages, which is what decides the widths a load holds.
 //!
 //! After the copy the lane is where a reset lane is, apart from its cursor: even, at slot 0, with
-//! nothing to replay. That is also the only state a committed 128- or 256-row tile starts from.
+//! nothing to replay. That is also the only state a committed tile above 64 rows starts from.
 use super::*;
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 

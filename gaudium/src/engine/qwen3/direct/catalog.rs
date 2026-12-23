@@ -27,7 +27,7 @@ const DF_TOPK1_PIN:[u8;48]=pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2
 const DF_TOPK2_PIN:[u8;48]=pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");
 const DF_WALK_PIN:[u8;48]=pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951");
 const DIRECT_SWI_PIN:[u8;48]=pin("7b61736b36c88d5528802d295fd6a02cda3c171e30a5bc325d5a79c0fa9d3ff4debf735cc599302dc4a9460ae595e78d");
-const DIRECT_CHSCALE_PIN:[u8;48]=pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db");
+const DIRECT_CHSCALE_PIN:[u8;48]=pin(crate::engine::direct_fp8::CHSCALE_PIN);
 const DIRECT_DF_ADD_PIN:[u8;48]=pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d");
 pub(super) const DIRECT_DF_EMBED_PIN:[u8;48]=pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f");
 pub(super) const DIRECT_DF_MUL_PIN:[u8;48]=pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9");
@@ -263,6 +263,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(512u32),
 ];
 
+pub(super) mod made;
 mod paged;
 pub(super) use paged::{fold, LISTED_FOLD};
 

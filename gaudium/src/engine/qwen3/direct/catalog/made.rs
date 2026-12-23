@@ -1,0 +1,265 @@
+//! Contracts for the sizes of a checkpoint that `catalog.rs` lists nothing for: the listed text
+//! of a kernel, or its build for the model's heads, with the operands, scalars and index space
+//! its rule gives the node's own shapes. Each one is made once and kept, as the listed ones are.
+use super::*;
+use g2cf_exec::{
+    packets::PacketError,
+    tpc::{IndexSpace, KernelSpec, Operand, Tensor},
+};
+use crate::engine::{direct_abi::Sig, qwen3::direct::Result};
+use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
+
+const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
+const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
+// the same fold two rows at a time (-DROW_PAIR)
+const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
+const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
+const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
+// the taps kernel built for residual streams of 4,096 channels
+const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
+
+/// Whether the kernels that fix a size at their build (attention heads of 128 channels, eight of
+/// keys and values with four of queries each, and the drafter's taps) are built for `m`.
+// TODO(rusty-bends-overhaul): a model that passes has a contract for every node of its graphs.
+pub(in super::super) fn built(m: &crate::model_spec::ModelSpec) -> bool {
+    (m.hidden, m.head_dim, m.n_kv_heads, m.n_heads) == (4096, 128, 8, 32) && m.n_full_attention_layers() == m.n_layers as usize
+}
+
+/// How a kernel runs on one node's shapes.
+pub(in super::super) struct Shape {
+    pub file: &'static str,
+    pub text: [u8; 48],
+    pub ops: &'static [Operand],
+    pub scalars: Vec<u32>,
+    pub space: IndexSpace,
+}
+
+/// `n` steps over the TPCs, as evenly as whole steps go.
+fn line(n: u32) -> Option<IndexSpace> {
+    (n > 0).then(|| space([n, 1, 1, 1, 1], [n.div_ceil(24), 1, 1, 1, 1]))
+}
+
+/// `rows` rows of `heads` heads: a box is a block of rows of every head, or of one row and as few
+/// heads as the TPCs allow where there are fewer rows than TPCs.
+fn grid(rows: u32, heads: u32) -> Option<IndexSpace> {
+    if rows == 0 || heads == 0 {
+        return None;
+    }
+    let bx = if rows >= 24 { [rows.div_ceil(24), heads] } else { [1, (1..=heads).find(|by| rows * heads.div_ceil(*by) <= 24)?] };
+    Some(space([rows, heads, 1, 1, 1], [bx[0], bx[1], 1, 1, 1]))
+}
+
+macro_rules! ops {
+    ($($op:expr),+) => {{
+        const OPS: &[Operand] = &[$($op),+];
+        OPS
+    }};
+}
+
+/// Whether a flat or channel extent is whole 128-lane BF16 vectors.
+fn whole(n: u32) -> bool {
+    n > 0 && n.is_multiple_of(128)
+}
+
+/// The rule of each kernel: the relations of its operands' shapes it was written for, and the
+/// index space and scalars they give.
+// TODO(rusty-bends-overhaul): the index space of a rule covers exactly the elements of its
+// outputs, and the kernel reads no element outside its operands at these shapes and scalars.
+fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
+    const B: Operand = Input(Bf16);
+    const F: Operand = Input(F32);
+    const I: Operand = Input(I32);
+    const OB: Operand = Output(Bf16);
+    const OF: Operand = Output(F32);
+    const OI: Operand = Output(I32);
+    let shape = |file, text, ops, scalars: &[u32], space: Option<IndexSpace>| {
+        Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space? })
+    };
+    match (guid, params, dims) {
+        ("add_fwd_bf16", [], [&[n], &[a], &[b]]) if whole(n) && [a, b] == [n; 2] => {
+            shape("direct_df_add_gaudi2.o", DIRECT_DF_ADD_PIN, ops![B, B, OB], &[], line(n / 128))
+        }
+        ("mult_fwd_bf16", [], [&[n], &[a], &[b]]) if whole(n) && [a, b] == [n; 2] => {
+            shape("direct_df_mul_gaudi2.o", DIRECT_DF_MUL_PIN, ops![B, B, OB], &[], line(n / 128))
+        }
+        ("silu_fwd_bf16", [], [&[n], &[a]]) if whole(n) && a == n => {
+            shape("direct_silu_gaudi2.o", DIRECT_SILU_PIN, ops![B, OB], &[], line(n / 128))
+        }
+        ("scale", [], [&[n, t], &[w], &[a, b]]) if whole(n) && w == n && [a, b] == [n, t] => {
+            shape("direct_chscale_gaudi2.o", DIRECT_CHSCALE_PIN, ops![B, B, OB], &[t], line(n / 128))
+        }
+        ("gather_fwd_bf16", [1], [&[h, v], &[t], &[a, b]]) if whole(h) && v > 0 && [a, b] == [h, t] => {
+            shape("direct_df_embed_gaudi2.o", DIRECT_DF_EMBED_PIN, ops![B, I, OB], &[], line(t))
+        }
+        ("argmax_fwd_bf16", [0], [&[v, t], &[1, a]]) if whole(v) && a == t => {
+            shape("ga_argmax_gaudi2.o", GA_ARGMAX_PIN, ops![B, OI], &[], line(t))
+        }
+        ("rms_norm_fwd_bf16", [1, eps, 0, 0, 0, 0, 0, 0, 0 | 256], [&[h, t], &[w], &[a, b]]) if whole(h) && w == h && [a, b] == [h, t] => {
+            shape("ga_rmsnorm_gaudi2.o", GA_RMSNORM_PIN, ops![B, B, OB], &[*eps], line(t))
+        }
+        // the sum, and its norm by one plus the weight, or by the weight itself (a second parameter)
+        ("gaudium_fused_add_norm", [t] | [t, 1], [&[h, a], x, &[w], y, z]) if whole(h) && a == *t && w == h && [x, y, z].iter().all(|d| **d == [h, *t]) => {
+            let (file, text) = if params.len() == 1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
+            shape(file, text, ops![B, B, B, OB, OB], &[*t], line(*t))
+        }
+        // `n` pages of `keys` rows (one, or the four of a group of paged attention), or the one page
+        // `origin` rows after the cursor's
+        ("gaudium_attn_softmax_chunk", [t, n, 0, 0, 1, origin], [&[keys, rows, slots], &[1], out, stats])
+            if whole(keys) && rows.is_multiple_of(*t) && slots.is_multiple_of(*n) && (*n == 1 || *origin == 0)
+                && origin.is_multiple_of(4096) && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
+        {
+            shape("attn_softmax_chunkx_gaudi2.o", ATTN_SOFTMAX_CHUNKX_PIN, ops![F, I, OB, OF], &[*t, *n, keys, 0, 0, *origin], grid(rows, slots))
+        }
+        // the fold of `n` pages, one row at a time or (a second parameter of 2) two
+        ("gaudium_attn128_combine", [n, build @ (1 | 2)], [&[128, rows, slots], stats, &[128, r, heads]])
+            if r == rows && heads.checked_mul(*n) == Some(slots) && **stats == [64, 2, rows, slots] =>
+        {
+            let (file, text) = if *build == 1 { ("attn128_combinex_gaudi2.o", ATTN128_COMBINEX_PIN) } else { ("attn128_combine_pair_gaudi2.o", ATTN128_COMBINE_PAIR_PIN) };
+            shape(file, text, ops![F, F, OF], &[*n], grid(rows, heads))
+        }
+        // heads of 128 channels, eight of keys and values with four of queries each (the build)
+        ("gaudium_attn128_prep", [0], [&[4096, t], &[1024, k], &[1024, v], &[128], &[128], &[128, c], &[128, s], &[1], &[128, rows, 8], &[128, 4096, slots], &[128, 4096, n]])
+            if [k, v] == [t; 2] && c == s && c >= 4096 && rows == 4 * t && n == slots && slots > 0 && slots.is_multiple_of(8) =>
+        {
+            shape("attn128_prep_g8q4_gaudi2.o", ATTN128_PREP_PIN, ops![B, B, B, F, F, F, F, I, OB, OB, OB], &[t, 0, 1, 4096], line(40))
+        }
+        ("gaudium_attn128_post", [], [&[128, rows, 8], &[4096, t], &[4096, a]]) if a == t && rows == 4 * t => {
+            shape("attn128_post_g8q4_gaudi2.o", ATTN128_POST_PIN, ops![F, B, OB], &[t], line(32))
+        }
+        ("gaudium_df_ids", [mask], [&[1, t], &[1], &[16]]) if t > 0 => {
+            shape("df_ids_gaudi2.o", DF_IDS_PIN, ops![I, I, OI], &[*mask], line(1))
+        }
+        // the best of each 32nd of the vocabulary in every row, whole vectors at a time
+        ("gaudium_df_topk1", [], [&[v, 16], &[64, 32, 16], &[64, 32, 16]]) if whole(v) => {
+            shape("df_topk1_gaudi2.o", DF_TOPK1_PIN, ops![B, OF, OI], &[32, v / 128], line(512))
+        }
+        ("gaudium_ds_base", [], [&[h, 16], &[w], &[16, 16], &[a, _], &[16, 16]]) if whole(h) && [w, a] == [h; 2] => {
+            shape("ds_base_gaudi2.o", DS_BASE_PIN, ops![B, F, I, B, OF], &[h], line(15))
+        }
+        ("gaudium_ds_codes", [], [&[c, 16], &[a, _], &[16], &[b, 16]]) if whole(c) && [a, b] == [c; 2] => {
+            shape("ds_codes_gaudi2.o", DS_CODES_PIN, ops![B, B, I, OB], &[c, (c as f32).sqrt().to_bits()], line(16))
+        }
+        ("gaudium_ds_read", [], [&[h, 16], &[a, 16], &[64, 16]]) if whole(h) && a == h => {
+            shape("ds_read_gaudi2.o", DS_READ_PIN, ops![B, OB, OF], &[h], line(16))
+        }
+        ("gaudium_ds_finish", [], [&[h, 16], &[a, 16], &[64, 16], &[w], &[b, 16], &[c, 16]]) if whole(h) && [a, w, b, c] == [h; 4] => {
+            shape("ds_finish_gaudi2.o", DS_FINISH_PIN, ops![B, B, F, F, OB, OB], &[h], line(16))
+        }
+        ("gaudium_ds_score", [], [&[16, 16], &[16, 16], &[p, 16], &[64, 16], &[r], &[q, a], &[g, b], &[16], &[16, 16, 15]])
+            if whole(r) && r <= 512 && p == 3 * r && q == 2 * r && g == r && a == b =>
+        {
+            shape("ds_score_gaudi2.o", DS_SCORE_PIN, ops![I, F, B, F, F, B, B, I, OF], &[r], line(240))
+        }
+        ("concat", [0], [&[h, t], b, c, d, e, &[y, a]]) if a == t && y == 5 * h && [b, c, d, e].iter().all(|x| **x == [h, t]) => {
+            // (the width of a stream is built into the kernel)
+            let (file, text) = match h {
+                4096 => ("direct_ds_taps4096_gaudi2.o", DIRECT_DS_TAPS4096_PIN),
+                5120 => ("direct_ds_taps_gaudi2.o", DIRECT_DS_TAPS_PIN),
+                _ => return None,
+            };
+            shape(file, text, ops![B, B, B, B, B, OB], &[], line(h / 128))
+        }
+        _ => None,
+    }
+}
+type Key = (String, Vec<u32>, Vec<Vec<u32>>);
+#[derive(Default)]
+struct Made {
+    by_shape: BTreeMap<Key, &'static Entry>,
+}
+fn table() -> std::sync::MutexGuard<'static, Made> {
+    static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+    MADE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The contract the rule of `guid` gives a node of these parameters and operands, if it has one.
+// TODO(rusty-bends-overhaul): one node shape has one contract, whose operands are the node's.
+pub(in super::super) fn made(guid: &str, params: &[u32], args: &[(Operand, &[u32])]) -> Result<Option<Program>> {
+    let dims: Vec<&[u32]> = args.iter().map(|a| a.1).collect();
+    let Some(shape) = rule(guid, params, &dims).or_else(|| super::super::sampler::rule(guid, params, &dims)) else {
+        return Ok(None);
+    };
+    if !shape.ops.iter().copied().eq(args.iter().map(|a| a.0)) {
+        return Ok(None);
+    }
+    let key = (guid.to_owned(), params.to_vec(), dims.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
+    let mut table = table();
+    if let Some(e) = table.by_shape.get(&key) {
+        return Ok(Some(e.program));
+    }
+    let fixed: Vec<&'static [u32]> = key.2.iter().map(|d| &*Box::leak(d.clone().into_boxed_slice())).collect();
+    let scalars: &'static [u32] = Box::leak(shape.scalars.into_boxed_slice());
+    let sig: &'static Sig = Box::leak(Box::new(Sig { ops: shape.ops, dims: Box::leak(fixed.into_boxed_slice()), space: shape.space, scalars }));
+    let entry: &'static Entry = Box::leak(Box::new(Entry {
+        guid: Box::leak(guid.to_owned().into_boxed_str()),
+        params: Box::leak(params.to_vec().into_boxed_slice()),
+        program: Program {
+            file: shape.file,
+            spec: KernelSpec { text_sha384: shape.text, operands: sig.ops, scalar_words: scalars.len(), validate: check },
+            sig,
+        },
+    }));
+    table.by_shape.insert(key, entry);
+    Ok(Some(entry.program))
+}
+
+/// The operands, scalars and index space of a launch are those of a contract made here.
+fn check(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let table = table();
+    let mut found = table.by_shape.values().map(|e| e.program.sig).filter(|s| s.scalars == p && s.space == *g);
+    found.any(|s| s.validate(x, p, g).is_ok()).then_some(()).ok_or(PacketError::Job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Every listed contract of the 27B a rule covers is what the rule makes of its shapes: the
+    /// same text, operands, scalars and steps, each step in one of at most 24 boxes.
+    #[test]
+    fn the_rules_give_the_listed_contracts_at_the_listed_shapes() {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in entries().chain(super::super::super::sampler::entries()) {
+            let sig = e.program.sig;
+            if !sig.dims.iter().all(|d| crate::engine::direct_abi::fixed(d)) {
+                continue;
+            }
+            let Some(made) = rule(e.guid, e.params, sig.dims).or_else(|| super::super::super::sampler::rule(e.guid, e.params, sig.dims)) else {
+                continue;
+            };
+            let what = format!("{} {:?} {:?}", e.guid, e.params, sig.dims);
+            assert_eq!((made.file, made.text, made.ops, &*made.scalars), (e.program.file, e.program.spec.text_sha384, sig.ops, sig.scalars), "{what}");
+            assert_eq!((made.space.base, made.space.grid, made.space.first_tpc), (sig.space.base, sig.space.grid, sig.space.first_tpc), "{what}");
+            let boxes: u32 = (0..5).map(|i| made.space.grid[i].div_ceil(made.space.box_size[i])).product();
+            assert!((1..=24).contains(&boxes), "{what}: {:?}", made.space);
+            seen.insert(e.guid);
+        }
+        let want = "add_fwd_bf16 argmax_fwd_bf16 concat gather_fwd_bf16 gaudium_attn_softmax_chunk gaudium_df_ids gaudium_df_topk1 \
+            gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_fused_add_norm \
+            gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
+            mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
+    }
+
+    /// A contract is made once, holds for its own launch only, and never for shapes that disagree.
+    #[test]
+    fn a_made_contract_is_the_nodes_own() -> Result<()> {
+        use g2cf_exec::arena::Arena;
+        let io = |n: u32, out: u32| [(Input(Bf16), vec![n]), (Input(Bf16), vec![n]), (Output(Bf16), vec![out])];
+        let make = |a: &[(Operand, Vec<u32>)]| made("add_fwd_bf16", &[], &a.iter().map(|(o, d)| (*o, &d[..])).collect::<Vec<_>>());
+        let p = make(&io(4096, 4096))?.ok_or("no contract")?;
+        assert!(std::ptr::eq(p.sig, make(&io(4096, 4096))?.ok_or("no contract")?.sig));
+        assert_eq!((p.sig.space.grid[0], p.sig.space.box_size[0]), (32, 2));
+        assert!(make(&io(4096, 8192))?.is_none() && make(&io(4000, 4000))?.is_none());
+        let mut swapped = io(4096, 4096);
+        swapped.reverse();
+        assert!(make(&swapped)?.is_none());
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 1 << 20)?;
+        let views = [0; 3].map(|_| ar.persistent(8192, 128).unwrap());
+        let args = p.args(&views)?;
+        assert!((p.spec.validate)(&args, &[], &p.sig.space).is_ok());
+        assert!((p.spec.validate)(&args, &[1], &p.sig.space).is_err());
+        assert!((p.spec.validate)(&args[..2], &[], &p.sig.space).is_err());
+        assert!((p.spec.validate)(&args, &[], &line(33).unwrap()).is_err());
+        Ok(())
+    }
+}

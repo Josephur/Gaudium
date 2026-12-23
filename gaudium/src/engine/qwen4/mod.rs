@@ -2424,7 +2424,7 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
 /// Resolves Qwen4-MoE trunk weight precision through the verified `q4_decide_fp8` policy (or the
 /// hybrid BF16-dense + FP8-routed-MoE policy for `WeightPrecision::HybridMoeFp8`) and
 /// loads/validates the activation-scale table when needed. Runs before the card is opened.
-fn resolve_q4_precision(
+pub(in crate::engine::qwen4) fn resolve_q4_precision(
     cfg: &EngineConfig,
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {

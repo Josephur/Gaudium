@@ -235,6 +235,9 @@ struct Readout<'a> {
     remote: Option<&'a Remote>,
     local: Option<(crate::engine::qwen4::pick::Picker, &'a GenParams)>,
     position: u64,
+    /// Tokens emitted so far, which index a reference stream.
+    emitted: usize,
+    forks: Vec<crate::engine::qwen3::ForkRecord>,
 }
 
 impl<'a> Readout<'a> {
@@ -242,10 +245,12 @@ impl<'a> Readout<'a> {
         Self {
             remote: remote.filter(|host| host.needs_row()),
             // (penalties, logit_bias and a grammar are applied by the host's pick, at K=0)
-            local: (remote.is_none() && (p.temperature > 0. || p.host_picked())).then(|| {
-                (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)
-            }),
+            local: (remote.is_none()
+                && (p.temperature > 0. || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()))
+            .then(|| (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)),
             position: prompt.saturating_sub(1) as u64,
+            emitted: 0,
+            forks: Vec::new(),
         }
     }
 
@@ -260,8 +265,17 @@ impl<'a> Readout<'a> {
             host.pick(predicted, scores)?
                 .ok_or_else(|| PickRejected("host rejected Direct row".into()))?
         } else if let Some((picker, params)) = self.local.as_mut() {
-            let id = picker.pick(params, scores, self.position).map_err(PickRejected)?;
+            let id = if params.temperature > 0. || params.host_picked() {
+                picker.pick(params, scores, self.position).map_err(PickRejected)?
+            } else {
+                predicted
+            };
+            // (a reference token replaces the pick, and the row scores the token that is kept)
+            let id = crate::engine::qwen4::record_pick(
+                params, VOCAB as u64, self.emitted, id, Some(scores), &mut self.forks, false,
+            );
             self.position += 1;
+            self.emitted += 1;
             id
         } else {
             predicted
@@ -392,13 +406,14 @@ impl Resident<'_, '_> {
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
             && fusion.is_none() && images.is_empty() && wide.contains(&64)
             && s.pairs[0].plan.max_ctx == KV_CHUNK;
+        let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
                 if host {
-                    "K=0 BF16 Direct-SCAL host readout".into()
+                    format!("K=0 {format} Direct-SCAL host readout")
                 } else {
-                    "K=0 BF16 Direct-SCAL greedy".into()
+                    format!("K=0 {format} Direct-SCAL greedy")
                 }
             } else {
                 let mode = if host { "sampled" } else { "greedy" };
@@ -408,7 +423,7 @@ impl Resident<'_, '_> {
                     k.to_string()
                 };
                 let source = if use_lookup { "dflash2+lookup" } else if flash.is_some() { "dflash2" } else { "dfusion" };
-                format!("{source} K={widths} BF16 Direct-SCAL {mode}")
+                format!("{source} K={widths} {format} Direct-SCAL {mode}")
             },
             ..GenReport::default()
         };
@@ -518,15 +533,20 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let from = lane.pos;
-            let keep = if primed { kept.next(&plan, from) } else { None };
             let on_image = |pos: usize, n: usize| self.vision.as_ref().is_some_and(|v| v.overlaps(pos, n));
-            let (input, n) = next_block(prompt, from, lane.limit, &wide, lane.settled(), keep, on_image)?;
+            let block = |from: usize, settled: bool| {
+                let keep = if primed { kept.next(&plan, from) } else { None };
+                next_block(prompt, from, lane.limit, &wide, settled, keep, on_image)
+            };
+            let (input, n) = block(from, lane.settled())?;
             let residual = match self.vision.as_ref().filter(|v| v.overlaps(from, n)) {
                 Some(tower) => Some(tower.residual(s, from, &input)?),
                 None => None,
             };
             let last = lane.pos + n == prompt.len();
-            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n))?;
+            // The tile this one leads to when it settles the lane. Another one reads its own rows.
+            let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
+            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?;
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
@@ -826,6 +846,7 @@ impl Resident<'_, '_> {
                 pending_proposal = advance(s, &mut lane, &mut lookup)?;
             }
         }
+        report.forks = reader.forks;
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
         if count as u64 != report.launches + report.draft_accepted {
@@ -870,6 +891,15 @@ mod tests {
             assert_eq!(readout.position, input + 1);
         }
         assert!(!Readout::new(None, &GenParams::default(), 13).needs_row());
+        // a reference stream replaces each pick in order, and records where the target disagrees
+        let forced = GenParams { force_tokens: Some(vec![5, 9]), ..Default::default() };
+        let mut readout = Readout::new(None, &forced, 13);
+        assert!(readout.needs_row());
+        let mut row = vec![0u16; VOCAB as usize];
+        assert_eq!(readout.choose(5, &mut row)?, 5);
+        assert_eq!(readout.choose(3, &mut row)?, 9);
+        assert_eq!(readout.choose(4, &mut row)?, 4);
+        assert_eq!(readout.forks.iter().map(|f| (f.pos, f.engine_token)).collect::<Vec<_>>(), [(1, 3)]);
         Ok(())
     }
 
@@ -918,17 +948,17 @@ mod tests {
     }
 
     fn table(wide: &[usize]) -> PrefixCache {
-        PrefixCache::new(kept::grid(wide.iter().map(|&w| w as u64)), 8, 1, true, 0).keep_behind_images()
+        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), 8, 1)
     }
 
     // The state at a row does not depend on the widths that led there (measured on the card: 8-,
-    // 64- and 256-row blocks leave the same bits), so a request may go on at a position that its
+    // 64-, 256- and 512-row blocks leave the same bits), so a request may go on at a position that its
     // own cold read crosses inside a wide tile. What the blocks owe the table is to end on every
     // position it keeps, whatever the length, the widths and the resume point.
     #[test]
     fn every_position_the_plan_keeps_is_a_block_end() {
         for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[]),
-            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128])] {
+            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512])] {
             for short in (1..700).step_by(3).chain((limit - 300..limit).step_by(37)) {
                 for long in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().filter(|&l| l <= limit) {
                     let mut t = table(wide);
@@ -948,7 +978,7 @@ mod tests {
     #[test]
     fn a_prompt_is_saved_at_its_row_whatever_the_widths() {
         use crate::prompt_store::SaveAt;
-        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256]] {
+        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256], &[32, 64, 512]] {
             for len in (700..1_400).step_by(13).chain([9_974, 29_538]) {
                 for at in [SaveAt::Last, SaveAt::Row(100), SaveAt::Row(500), SaveAt::Row(20_100)] {
                     let mut t = table(wide);
@@ -1017,7 +1047,7 @@ mod tests {
     #[test]
     fn the_recurrence_reads_a_row_the_same_way_whatever_is_kept() {
         let limit = 8_192;
-        for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 128, 256]] {
+        for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 512], &[32, 64, 128, 256, 512]] {
             let grid = kept::grid(wide.iter().map(|&w| w as u64)) as usize;
             for (len, image) in (1..700).step_by(7).map(|n| (n, 0..0)).chain([(limit - 5, 0..0), (limit, 0..0)])
                 .chain((0..72).flat_map(|off| [(1_500 + off, 20 + off..420 + off), (1_203, 300 + off..1_100), (900, 100..801 + off)]))
@@ -1050,14 +1080,18 @@ mod tests {
         }
     }
 
-    /// What the kept positions cost a cold text read: the tiles it adds to a pass without a table.
+    /// What the kept positions cost a cold text read: from the first row of its last two wide
+    /// blocks on it goes in narrow tiles, before that in none, whatever its length.
     #[test]
     fn a_kept_position_costs_a_long_prompt_few_extra_tiles() {
-        let wide = [32, 64, 256];
-        for len in 28_000..28_300 {
-            let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
-            let narrow = blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>();
-            assert!(narrow <= 8 * 256, "{narrow} rows in narrow tiles, {len} rows");
+        for top in [256, 512] {
+            let wide = [32, 64, top];
+            for len in (1..5_000).step_by(7).chain(28_000..28_600) {
+                let (_, blocks) = read(&mut table(&wide), &vec![1; len], &[], &wide, 262_144);
+                let narrow = blocks.iter().find(|b| b.1 <= 64).map_or(len, |b| b.0);
+                assert!(narrow.is_multiple_of(top) && narrow + 2 * top >= len, "{len} rows, narrow tiles from {narrow}");
+                assert!(blocks.iter().filter(|b| b.1 <= 64).map(|b| b.2).sum::<usize>() < 3 * top / 2 + 64, "{len} rows");
+            }
         }
     }
 
@@ -1192,24 +1226,26 @@ mod tests {
         assert!(prompt_block(&[0; 8], 0, 4096, &[16], true, None).is_err());
     }
 
-    /// A committed 256-row tile runs only from a settled lane and only while more than its rows
+    /// A committed wide tile runs only from a settled lane and only while more than its rows
     /// are left, so the prompt's last row is always read by a width that can pick from it.
     #[test]
     fn a_wide_tile_takes_full_prompt_rows_from_a_settled_lane_only() {
-        let wide = [32, 64, 256];
-        for len in (1..=1100).chain([4095, 4096]) {
-            let prompt: Vec<_> = (0..len as i32).collect();
-            for settled in [true, false] {
-                let (mut cursor, mut widths) = (0, Vec::new());
-                while cursor < len {
-                    let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None).unwrap();
-                    assert!(b.len() < 256 || (b.len() == n && cursor + n < len), "len={len}");
-                    assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
-                    widths.push(b.len());
-                    cursor += n;
+        for top in [256, 512] {
+            let wide = [32, 64, top];
+            for len in (1..=1100).chain([4095, 4096]) {
+                let prompt: Vec<_> = (0..len as i32).collect();
+                for settled in [true, false] {
+                    let (mut cursor, mut widths) = (0, Vec::new());
+                    while cursor < len {
+                        let (b, n) = prompt_block(&prompt, cursor, 4096, &wide, settled || cursor > 0, None).unwrap();
+                        assert!(b.len() < top || (b.len() == n && cursor + n < len), "len={len}");
+                        assert!(cursor + b.len() <= 4096 && b[..n] == prompt[cursor..cursor + n]);
+                        widths.push(b.len());
+                        cursor += n;
+                    }
+                    assert_eq!(widths.contains(&top), len > if settled { top } else { top + 64 }, "len={len}");
+                    assert!(*widths.last().unwrap() <= 64);
                 }
-                assert_eq!(widths.contains(&256), len > if settled { 256 } else { 320 }, "len={len}");
-                assert!(*widths.last().unwrap() <= 64);
             }
         }
     }

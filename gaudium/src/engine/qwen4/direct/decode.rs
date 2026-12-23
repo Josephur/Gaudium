@@ -141,8 +141,9 @@ struct Load {
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
-    /// Prompts kept on disk (`--prompt-store`), of a block verifier.
-    store: Option<crate::prompt_store::Config>,
+    /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
+    /// the weights.
+    store: Option<(crate::prompt_store::Config, String)>,
     /// Prompts parked beside the held one (`--prefix-park-gb`).
     park: Option<ParkPlan>,
     stats: cache::Stats,
@@ -157,6 +158,60 @@ struct Load {
     verbose: bool,
     profile: Vec<ProfileWindow>,
     options: super::Options,
+    fp8: super::weights::packed::Fp8Source,
+}
+
+/// Resolve the requested weight formats before the card opens. FP8 codes
+/// come from the shared converter and run on the block verifier only.
+// TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
+// never a native FP8 checkpoint, and FP8 never reaches the resident step. A format setting
+// this load would not use is refused, never dropped.
+fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::weights::packed::Fp8Source> {
+    crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
+    if spec.fp8_quantized {
+        return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
+    }
+    if matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+        return Ok(Default::default());
+    }
+    if cfg.spec.is_none() {
+        return Err("Direct Qwen4 FP8 weights run on the block verifier; load a drafter".into());
+    }
+    let act = super::super::resolve_q4_precision(cfg, spec)?;
+    if spec.fp8_weights && act.is_empty() {
+        return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
+    }
+    Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
+}
+
+/// The weight format in the key of a load's saved prompts. The activation scales of FP8 weights
+/// decide the bytes of the state too.
+// TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
+// equal names.
+fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
+    let dense = crate::engine::direct_prefix::Disk::weights(cfg, spec.fp8_weights);
+    if spec.fp8_moe_experts && !spec.fp8_weights { format!("{dense} with FP8 experts") } else { dense }
+}
+
+/// What a load says about the measured quality of its converted weights.
+fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
+    match (spec.fp8_weights, spec.fp8_moe_experts) {
+        (true, _) => Some(
+            "FP8 weights: perplexity is 2.9 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
+             BF16 is the default",
+        ),
+        (false, true) => Some(
+            "FP8 experts: perplexity is 0.7 % above BF16's, and prompts read slower because FP8 has no wide prompt tiles yet. \
+             BF16 is the default",
+        ),
+        (false, false) => None,
+    }
+}
+
+/// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
+/// what that load refuses.
+pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
+    direct_precision(cfg, spec).map(|_| ()).map_err(|e| e.to_string())
 }
 
 struct Engine {
@@ -255,12 +310,15 @@ pub(super) fn load_with_transport(
         || !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
-        || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
     {
-        return Err("--q4-direct needs BF16 and one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
+        return Err("--q4-direct needs one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
+    let fp8 = direct_precision(cfg, &mut spec).map_err(|e| e.to_string())?;
+    if let Some(note) = quality_note(&spec) {
+        eprintln!("[gaudium] Qwen4 Direct: {note}");
+    }
     // (a worker is told what its parent decided)
     let stored;
     let cfg = if cfg.prompt_store.is_some() && cfg.spec.is_some() && remote.is_none() {
@@ -299,7 +357,7 @@ pub(super) fn load_with_transport(
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
-        store: cfg.prompt_store.clone(),
+        store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
         park,
         stats: stats.clone(),
         teardown: teardown.clone(),
@@ -313,6 +371,7 @@ pub(super) fn load_with_transport(
         save: cfg.q4_save_prefill.clone(),
         profile: cfg.step.profile.clone(),
         options,
+        fp8,
     };
     let config = spec.clone();
     let worker = thread::Builder::new()
@@ -1311,6 +1370,157 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     .is_err());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
+}
+
+#[cfg(test)]
+fn fp8_request(dir: &Path) -> EngineConfig {
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    std::fs::create_dir_all(dir).unwrap();
+    let act = dir.join("act.txt");
+    let mut txt = String::new();
+    for l in 0..40 {
+        for s in ["h", "core", "h2", "ms", "me"] {
+            txt.push_str(&format!("L{l}_{s} 2 30.0 1.0\n"));
+        }
+    }
+    std::fs::write(&act, txt).unwrap();
+    let mut cfg = EngineConfig::new(dir.into(), dir.into());
+    cfg.precision = WeightPrecision::Fp8;
+    cfg.fp8_act = Some(act);
+    cfg.spec = Some(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: dir.into() },
+        draft_k: vec![15],
+    });
+    cfg
+}
+
+/// The model as a load with `--precision fp8` (`dense`) or `hybrid-moe-fp8` resolves it, for
+/// tests that plan and lower what such a load runs.
+#[cfg(test)]
+pub(super) fn resolved_fp8_spec(dense: bool) -> ModelSpec {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("gaudium_q4_fp8_spec_{}_{n}", std::process::id()));
+    let mut cfg = fp8_request(&dir);
+    if !dense {
+        cfg.precision = WeightPrecision::HybridMoeFp8;
+    }
+    let mut spec = crate::engine::qwen4::tests::spec_35b();
+    resolve_formats(&cfg, &mut spec).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    spec
+}
+
+#[cfg(test)]
+#[test]
+fn fp8_formats_resolve_before_the_card() {
+    let dir = std::env::temp_dir().join(format!("gaudium_q4_direct_fp8_{}", std::process::id()));
+    let mut cfg = fp8_request(&dir);
+    let (act, drafter) = (cfg.fp8_act.take(), cfg.spec.take());
+    let base = crate::engine::qwen4::tests::spec_35b();
+    let run = |cfg: &EngineConfig, spec: &ModelSpec| {
+        let mut spec = spec.clone();
+        direct_precision(cfg, &mut spec).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
+    };
+    let note = |cfg: &EngineConfig| {
+        let mut spec = base.clone();
+        direct_precision(cfg, &mut spec).unwrap();
+        quality_note(&spec)
+    };
+    // BF16 needs no table and changes nothing. It is what an alias without a format gets.
+    for precision in [WeightPrecision::Auto, WeightPrecision::Bf16] {
+        cfg.precision = precision;
+        assert!(note(&cfg).is_none());
+    }
+    let (src, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(src.act.is_empty() && !dense && !experts);
+    // A BF16 load refuses the files only an FP8 load reads.
+    for precision in [WeightPrecision::Auto, WeightPrecision::Bf16] {
+        for (table, cache) in [(act.clone(), None), (None, Some(dir.clone()))] {
+            (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, table, cache);
+            let refusal = run(&cfg, &base).err().unwrap().to_string();
+            assert!(refusal.contains("FP8 activation scales, cache"), "{refusal}");
+        }
+    }
+    (cfg.fp8_act, cfg.fp8_cache) = (act.clone(), None);
+    // FP8 needs the block verifier.
+    cfg.precision = WeightPrecision::Fp8;
+    assert!(run(&cfg, &base).is_err());
+    cfg.spec = drafter;
+    let (src, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(dense && experts && src.act.len() == 200);
+    assert!(note(&cfg).unwrap().starts_with("FP8 weights: perplexity is 2.9 %"));
+    cfg.precision = WeightPrecision::HybridMoeFp8;
+    let (_, dense, experts) = run(&cfg, &base).unwrap();
+    assert!(!dense && experts);
+    // The key of a saved prompt names the format, and for FP8 the scales: another table counts
+    // as another load.
+    let mut stored = |precision| {
+        cfg.precision = precision;
+        cfg.fp8_act = act.clone().filter(|_| precision != WeightPrecision::Bf16);
+        let mut spec = base.clone();
+        direct_precision(&cfg, &mut spec).unwrap();
+        stored_weights(&cfg, &spec)
+    };
+    let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
+    assert_eq!((bf16.as_str(), hybrid.as_str()), ("BF16", "BF16 with FP8 experts"));
+    let table = dir.join("act.txt");
+    std::fs::write(&table, std::fs::read_to_string(&table).unwrap().replace("L7_h 2 30.0", "L7_h 3 20.0")).unwrap();
+    let other = stored(WeightPrecision::Fp8);
+    assert!(fp8.starts_with("FP8, activation table ") && other.starts_with("FP8, ") && fp8 != other);
+    cfg.precision = WeightPrecision::HybridMoeFp8;
+    assert!(note(&cfg).unwrap().starts_with("FP8 experts: perplexity is 0.7 %"));
+    // Native FP8 checkpoints and an FP8 head fail.
+    let mut native = base.clone();
+    native.fp8_quantized = true;
+    assert!(run(&cfg, &native).is_err());
+    cfg.precision = WeightPrecision::Fp8;
+    cfg.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
+    assert!(run(&cfg, &base).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Off-card: every weight of an FP8 verifier step, produced from the real
+/// checkpoint and the shared converter cache, has its planned bytes.
+#[cfg(test)]
+#[test]
+#[ignore = "needs GAUDIUM_QWEN4_DIR, GAUDIUM_DFLASH2_DIR and the model's FP8 table and cache"]
+fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
+    let model = var("GAUDIUM_QWEN4_DIR")?;
+    let mut cfg = EngineConfig::new(model.clone(), PathBuf::new());
+    cfg.spec = Some(SpecConfig { method: SpecMethod::DFlash2 { draft_model: var("GAUDIUM_DFLASH2_DIR")? }, draft_k: vec![] });
+    cfg.fp8_act = std::env::var("GAUDIUM_FP8_ACT").ok().map(PathBuf::from);
+    cfg.fp8_cache = std::env::var("GAUDIUM_FP8_CACHE").ok().map(PathBuf::from);
+    let store = SafetensorsStore::open(&model)?;
+    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+        cfg.precision = precision;
+        let mut spec = crate::engine::model_spec(&model)?;
+        spec.moe_routed = true;
+        let fp8 = direct_precision(&cfg, &mut spec)?;
+        let plan = super::planner::RowsPlan::build_ctx_capped(&spec, 1, 8192, 8)?;
+        // Globals, one recurrent layer and one attention layer.
+        let keep = |n: &str| crate::engine::qwen4::split_layer(n).is_none_or(|(l, _)| l == 0 || l == 3);
+        let (mut codes, mut bf16) = (0u64, 0u64);
+        let total = super::weights::packed::each_weight(&plan, &store, &spec, &fp8, keep, |name, m, data, _| {
+            match m {
+                Some(m) if m.fp8() => {
+                    codes += data.len() as u64;
+                    if data.iter().all(|&b| b == 0) {
+                        return Err(format!("{name}: all-zero FP8 codes").into());
+                    }
+                }
+                _ => bf16 += data.len() as u64,
+            }
+            Ok(())
+        })?;
+        eprintln!("PACK {precision:?}: {total} bytes, {codes} FP8 code bytes, {bf16} other");
+        if codes == 0 {
+            return Err("no FP8 codes packed".into());
+        }
+    }
+    Ok(())
 }
 
 // Parking bills its arena once, as K/V beside the kept positions, refuses a size that holds no

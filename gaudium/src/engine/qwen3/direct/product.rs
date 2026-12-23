@@ -5,7 +5,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
@@ -47,9 +47,7 @@ fn size(x: u32, y: u32, b: u32) -> Result<u64> {
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
 }
-fn fp(b: Span, pitch: u32) -> Fp8Matrix {
-    Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
-}
+use crate::engine::direct_fp8::fp8 as fp;
 
 // The sliding draft cache exceeds the single reduction limit. The
 // split adds one BF16 rounding to proposals only. Target verification
@@ -89,6 +87,14 @@ pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Opera
         }
     }
     Ok(ops)
+}
+
+/// Whether a BF16 projection of `k` to `n` channels reads its weight as the checkpoint has it, a
+/// row per output (`[n, k]`); any other reads it transposed.
+// TODO(rusty-bends-overhaul): the upload transposes exactly the weights whose products read them
+// transposed (`Layout::kn`).
+pub(super) const fn keeps_rows(k: u32, n: u32) -> bool {
+    k >= 4096 && (n.is_multiple_of(512) || n >= 8192)
 }
 
 impl Dense {
@@ -138,15 +144,14 @@ impl Dense {
         attention: Attention,
         input: Input,
     ) -> Result<Vec<Operation>> {
+        // TODO(rusty-bends-overhaul): a product off the SRAM bank walks panels, whose weight is read
+        // as the checkpoint has it.
         let local = input == Input::Sram;
         if local
             && !(matches!(self.m,256|512)
                 && self.batches == 1
-                && matches!(
-                    (self.k, self.n),
-                    (17408 | 6144, 5120)
-                        | (5120, 17408 | 16384 | 12288 | 10240 | 6144 | 1024 | 128)
-                ))
+                && self.k.max(self.n) <= 17408
+                && (keeps_rows(self.k, self.n) || (self.k, self.n) == (5120, 128)))
         {
             return Err(format!("unqualified SRAM projection {self:?}").into());
         }
@@ -165,18 +170,17 @@ impl Dense {
         // intermediate scores and probabilities are packed by active width.
         if attention != Attention::Full
             && matches!(self.kind, Format::Scores | Format::Values)
-            && self.batches == 4
         {
             let mut op = self;
             match (op.kind, op.k, op.n) {
-                (Format::Scores, 256, 4096) => op.n = attention.width(),
-                (Format::Values, 4096, 256) => op.k = attention.width(),
+                (Format::Scores, _, 4096) => op.n = attention.width(),
+                (Format::Values, 4096, _) => op.k = attention.width(),
                 _ => return Err(format!("unexpected attention shape {self:?}").into()),
             }
             op.batches = 1;
             let sizes = op.bytes()?;
             let mut out = Vec::new();
-            for i in 0..4u64 {
+            for i in 0..u64::from(self.batches) {
                 let batch = |j: usize| {
                     buffers[j].subspan(i * if j == 1 { bytes[1] } else { sizes[j] }, sizes[j])
                 };
@@ -276,34 +280,8 @@ impl Dense {
                                 bf(c, columns),
                             )?
                         } else if kind == Format::Quant {
-                            if k > 8192
-                                || columns == 248320
-                                || (rows <= 16
-                                    && k >= 4096
-                                    && columns >= 2048
-                                    && columns.is_multiple_of(512))
-                                || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512))
-                            {
-                                Gemm::fp8_143_long_nk(
-                                    rows,
-                                    k,
-                                    columns,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            } else {
-                                Gemm::fp8_143(
-                                    rows,
-                                    k,
-                                    columns,
-                                    BLayout::Nk,
-                                    fp(a, k),
-                                    fp(b, k),
-                                    bf(c, columns),
-                                )?
-                            }
-                        } else if k >= 4096 && columns.is_multiple_of(512) {
+                            crate::engine::direct_fp8::product(rows, k, columns, a, b, c)?
+                        } else if keeps_rows(k, columns) {
                             Gemm::bf16_long_nk(
                                 rows,
                                 k,

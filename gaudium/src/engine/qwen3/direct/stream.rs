@@ -2,9 +2,10 @@
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{
     layout::{Feed, Layout},
-    Error, ModelSpec, Result,
+    ModelSpec, Result,
 };
 use crate::engine::{
+    direct_fp8,
     fp8_pack::ExtPacker,
     packer::WeightPacker,
     qwen3::spec::dspine::{self, DSpine},
@@ -23,8 +24,8 @@ use std::{
 // The target's first RMSNorm rounds the incremented BF16 weight before
 // the product. A later add+norm takes its own unmodified coefficient.
 // TODO(rusty-bends-overhaul): only the single-use L0 target weight folds.
-fn offset_scale(bytes: &[u8]) -> Result<Vec<u8>> {
-    if bytes.len() != 10240 {
+fn offset_scale(bytes: &[u8], width: u64) -> Result<Vec<u8>> {
+    if bytes.len() as u64 != width {
         return Err("invalid input norm width".into());
     }
     let mut out = Vec::with_capacity(bytes.len());
@@ -38,19 +39,6 @@ fn offset_scale(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn transpose(name: &str) -> Option<(usize, usize)> {
-    match name {
-        n if n.starts_with('L') && n.ends_with("_W_ba") => Some((5120, 128)),
-        "ds_PW" => Some((1024, 1536)),
-        n if n
-            .strip_prefix("ds_W")
-            .is_some_and(|x| matches!(x, "0" | "1" | "2" | "3" | "4")) =>
-        {
-            Some((512, 5120))
-        }
-        _ => None,
-    }
-}
 // TODO(rusty-bends-overhaul): the Kn adapter permutes complete elements,
 // preserves every row and has exactly the same span as the Nk source.
 fn pack_kn(src: &[u8], k: usize, n: usize) -> Result<Vec<u8>> {
@@ -69,32 +57,6 @@ fn pack_kn(src: &[u8], k: usize, n: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn channel(data: &[u8]) -> Result<Vec<f32>> {
-    if data.is_empty() || data.len() % 4 != 0 {
-        return Err("invalid scale length".into());
-    }
-    data.chunks_exact(4)
-        .map(|b| {
-            let x = f32::from_le_bytes(b.try_into()?);
-            if !x.is_normal() || x <= 0.0 || x.to_bits() & 0x7fffff != 0 {
-                return Err(format!("non-binary scale: {x}").into());
-            }
-            Ok(x)
-        })
-        .collect()
-}
-fn encode(clones: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
-    let mut out = vec![];
-    for x in clones {
-        let v = x.to_bits();
-        if !x.is_normal() || x <= 0.0 || v & 0x7fffff != 0 {
-            return Err("unrepresentable FP8 scale".into());
-        }
-        out.extend_from_slice(&((v >> 16) as u16).to_le_bytes())
-    }
-    Ok(out)
-}
-
 pub(super) struct Weights<'a> {
     pub live: &'a crate::live_report::LiveReporter,
     pub model: &'a Path,
@@ -118,6 +80,8 @@ struct Uploader<'a> {
     copies: BTreeMap<String, Vec<f32>>,
     scales: BTreeSet<String>,
     written: u64,
+    /// The model's norm weights are offsets from one (`ModelSpec::norm_plus1`).
+    offset: bool,
     reader: super::checkpoint::Reader,
 }
 impl Uploader<'_> {
@@ -149,13 +113,13 @@ impl Uploader<'_> {
         if self.scales.contains(name) {
             self.copies.insert(
                 name.into(),
-                channel(data).map_err(|e| format!("{name}: {e}"))?,
+                direct_fp8::scales(data).map_err(|e| format!("{name}: {e}"))?,
             );
         }
-        let converted = if name == "L0_w_in" {
-            Some(offset_scale(data)?)
-        } else if let Some((k, n)) = transpose(name) {
-            Some(pack_kn(data, k, n)?)
+        let converted = if name == "L0_w_in" && self.offset {
+            Some(offset_scale(data, self.layout.hidden_row())?)
+        } else if let Some(&(k, n)) = self.layout.kn.get(name) {
+            Some(pack_kn(data, k as usize, n as usize)?)
         } else {
             None
         };
@@ -218,23 +182,12 @@ impl Uploader<'_> {
             self.copies
                 .get(k)
                 .map(Vec::as_slice)
-                .ok_or_else(|| Error::from(format!("missing scale: {k}")))
+                .ok_or_else(|| format!("missing scale: {k}"))
         };
         let mut values = vec![];
         for (name, feed) in &self.layout.constants {
             let bytes = match feed {
-                Feed::Cast { scale, lanes } => {
-                    let &[x] = get(scale)? else {
-                        return Err("activation scale rank".into());
-                    };
-                    encode(std::iter::repeat_n(x, *lanes as usize))?
-                }
-                Feed::Channel { input, columns } => {
-                    let &[x] = get(input)? else {
-                        return Err("activation inverse rank".into());
-                    };
-                    encode(get(columns)?.iter().map(|s| s * x))?
-                }
+                Feed::Derived(d) => d.bytes(get)?,
                 Feed::Plain => continue,
             };
             values.push((name, bytes));
@@ -312,16 +265,14 @@ impl Weights<'_> {
             copies: BTreeMap::new(),
             scales: BTreeSet::new(),
             written: 0,
+            offset: spec.norm_plus1,
             reader: Default::default(),
         };
         let mut weights = BTreeMap::new();
         for (name, feed) in &l.constants {
             match feed {
-                Feed::Cast { scale, .. } => {
-                    up.scales.insert(scale.clone());
-                }
-                Feed::Channel { input, columns } => {
-                    up.scales.extend([input.clone(), columns.clone()]);
+                Feed::Derived(d) => {
+                    up.scales.extend(d.sources().into_iter().map(str::to_owned));
                 }
                 Feed::Plain => {
                     weights.insert(name.clone(), l.fields[name].bytes);
@@ -401,9 +352,6 @@ mod tests {
         assert_eq!(pack_kn(&flipped, 7, 65).unwrap(), data);
         assert!(pack_kn(&data, 65, 8).is_err());
         assert!(pack_kn(&data, usize::MAX, 2).is_err());
-        assert!(channel(&3f32.to_le_bytes()).is_err());
-        assert!(encode([0.0, f32::NAN].into_iter()).is_err());
-        assert_eq!(encode([2.0].into_iter()).unwrap(), 0x4000u16.to_le_bytes());
     }
 }
 
@@ -416,9 +364,34 @@ fn input_scale_rounds_once_before_the_product() {
     {
         b[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
     }
-    let result = offset_scale(&b).unwrap();
+    let result = offset_scale(&b, 10240).unwrap();
     assert_eq!(&result[..6], &[0x80, 0x3f, 0x82, 0x3f, 0, 0]);
-    assert!(offset_scale(&b[2..]).is_err());
+    assert!(offset_scale(&b[2..], 10240).is_err());
     b[1] = 0x7f;
-    assert!(offset_scale(&b).is_err());
+    assert!(offset_scale(&b, 10240).is_err());
+}
+
+/// The products decide which weights go to the card transposed. For the 27B those are the ones a
+/// list named before, at every precision and context.
+#[test]
+fn the_27b_transposes_the_weights_it_always_did() -> Result<()> {
+    let listed = |name: &str| match name {
+        n if n.starts_with('L') && n.ends_with("_W_ba") => Some((5120, 128)),
+        "ds_PW" => Some((1024, 1536)),
+        n if n.strip_prefix("ds_W").is_some_and(|x| matches!(x, "0" | "1" | "2" | "3" | "4")) => Some((512, 5120)),
+        _ => None,
+    };
+    for fp8 in [false, true] {
+        for long in [false, true] {
+            let (s, mut d) = super::tests::model(fp8);
+            if long {
+                super::plan_context(&mut d, super::LONG)?;
+            }
+            let l = Layout::plan(&super::graphs(&s, &d), true)?;
+            let want: BTreeMap<_, _> = l.fields.keys().filter_map(|n| Some((n.clone(), listed(n)?))).collect();
+            assert!(want.len() > 6);
+            assert_eq!(l.kn, want, "fp8={fp8} long={long}");
+        }
+    }
+    Ok(())
 }

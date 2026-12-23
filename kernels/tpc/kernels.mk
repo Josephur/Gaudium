@@ -889,16 +889,22 @@ $(KDIR)/moe_wave_gather_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/mo
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_GATHER_FP8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_swiglu_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU_FP8 -DSLOT_WORDS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_wave_comb_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_COMB_FP8 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \
   $(KDIR)/moe_wave_plan_fp8_gaudi2.o $(KDIR)/moe_wave_gather_fp8_gaudi2.o \
-  $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o $(KDIR)/moe_wave_comb_fp8_gaudi2.o
+  $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o $(KDIR)/moe_wave_comb_fp8_gaudi2.o $(KDIR)/direct_swiglu_fp8_gaudi2.o
 $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
 $(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
 $(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum,$(eval $(call Q4X_RULE,$(k))))
+$(KDIR)/direct_ds_taps4096_gaudi2.o: $(TPC_SRC)/direct_ds_taps_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTAP_W=4096 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_ds_taps4096_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_ds_taps4096_gaudi2.asm
 $(KDIR)/direct_rows_group_wide_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_WIDE -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_group_wide_gaudi2.o
