@@ -361,7 +361,8 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
         (vec!["--draft-model", "w=d"], "applies to: no alias"),
         (vec!["--draft-model", "a=d", "--parallel", "b=2"], "applies to: a\n"),
         (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a\n"),
-        (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=8192"], "applies to: b\n"),
+        // A one-lane alias with a drafter takes it at any context (its verifier plans prompt tiles there).
+        (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], "applies to: a, b\n"),
         (vec!["--draft-model", "a=d", "--draft-model", "b=d"], "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], "needs an H6 file"),
     ] {

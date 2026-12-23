@@ -420,11 +420,13 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg]: [Option<&DirectAliases<'_>>; 3]
     Ok(())
 }
 
-/// Whether the process-wide prompt commit applies to an alias: one lane at 4,096 positions with
-/// a drafter. It is a speed option with the same tokens either way, so it never limits the
-/// context, lanes or drafter of an alias; the workers of the others run without it.
-fn prefill_commits(draft: bool, lanes: u64, ctx: u64) -> bool {
-    draft && lanes == 1 && ctx == KV_CHUNK
+/// Whether the process-wide prompt commit applies to an alias: one lane with a drafter, at any
+/// context. Its block verifier commits the 64-row prompt tiles where that width loads (#548). It
+/// is a speed option with the same tokens either way, so it never limits the context, lanes or
+/// drafter of an alias; the batch workers of the others run without it.
+// TODO(rusty-bends-overhaul): the switch applies exactly to one-lane aliases with a drafter, which route to the block verifier.
+fn prefill_commits(draft: bool, lanes: u64) -> bool {
+    draft && lanes == 1
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -438,11 +440,10 @@ fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
         prefill_commits(
             super::super::fusion::selected(cfg, id) || own.is_some_and(|o| o.draft_model.is_some()),
             own.and_then(|o| o.parallel).unwrap_or(cfg.parallel),
-            own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),
         )
     }).collect();
     eprintln!("[server] {}=1 applies to: {}", direct::PREFILL_COMMIT_ENV,
-        if on.is_empty() { "no alias (it needs one lane at 4096 positions with a drafter)".into() } else { on.join(", ") });
+        if on.is_empty() { "no alias (it needs one lane with a drafter)".into() } else { on.join(", ") });
     Ok(())
 }
 
@@ -767,9 +768,11 @@ mod tests {
 
     #[test]
     fn prefill_commit_applies_only_where_the_worker_can_honor_it() {
-        assert!(prefill_commits(true, 1, KV_CHUNK));
-        for (draft, lanes, ctx) in [(false, 1, KV_CHUNK), (true, 2, KV_CHUNK), (true, 1, 2 * KV_CHUNK), (true, 1, 1_048_576)] {
-            assert!(!prefill_commits(draft, lanes, ctx), "{draft} {lanes} {ctx}");
+        // Context no longer matters: a one-lane alias with a drafter is the block verifier at
+        // every context, and it plans its prompt tiles there.
+        assert!(prefill_commits(true, 1));
+        for (draft, lanes) in [(false, 1), (true, 2), (false, 4)] {
+            assert!(!prefill_commits(draft, lanes), "{draft} {lanes}");
         }
     }
 
