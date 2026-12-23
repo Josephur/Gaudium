@@ -88,6 +88,10 @@ pub struct DecodePlan {
     pub other_ops: BTreeMap<String, usize>,
 }
 
+/// Positions a query row of sparse attention picks, in blocks of [`RATIO`].
+pub(super) const BUDGET: u64 = 2048;
+pub(super) const RATIO: u64 = 4;
+
 impl DecodePlan {
     /// Construct the actual single-lane graph in memory. No model data, graph
     /// compiler, device acquisition, environment overrides or firmware required.
@@ -133,7 +137,7 @@ impl DecodePlan {
                 q4.hc_lowrank,
                 q4.indexer_budget,
                 q4.indexer_compress_ratio,
-            ) != (4, 256, 2048, 4)
+            ) != (4, 256, BUDGET, RATIO)
             || !q4.output_gate_sigmoid
             || q4.ple_layer_ids != [2]
             || q4.ple_embed_dim != 2048
