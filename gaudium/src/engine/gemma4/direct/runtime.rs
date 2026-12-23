@@ -475,50 +475,48 @@ impl Resident {
     }
 
     /// Runs a prompt from position 0 and its readout: the first token is then in `ids[0]`. Tiles
-    /// run two at a time where `paired` and there are two left. `progress` gets the positions done.
+    /// run two at a time where `paired`.
+    pub(crate) fn prefill(&mut self, ids: &[u32], paired: bool, lease: &Lease) -> Result<Prefill> {
+        let t0 = Instant::now();
+        let mut at = 0;
+        while at < ids.len().max(1) {
+            at = self.prompt_tiles(ids, at, paired, lease)?;
+        }
+        Ok(Prefill { tiles: ids.len().div_ceil(TILE as usize) as u32, ms: t0.elapsed().as_secs_f64() * 1e3 })
+    }
+
+    /// One submission of a prompt: the tile at row `at`, or two tiles where `paired` and more than
+    /// one is left. The one that ends the prompt runs its readout. Returns the rows done.
     // TODO(rusty-bends-overhaul): the tiles cover every prompt position once, in order, and the
     // readout takes the last one's row from the buffers its tile used.
-    pub(crate) fn prefill(&mut self, ids: &[u32], paired: bool, lease: &Lease, mut progress: impl FnMut(u64)) -> Result<Prefill> {
-        let t0 = Instant::now();
-        let n = ids.len();
-        if n == 0 || n as u64 > u64::from(self.layout.ctx) {
-            return Err(format!("a prompt of {n} tokens in a {}-position load", self.layout.ctx).into());
+    pub(crate) fn prompt_tiles(&mut self, ids: &[u32], at: usize, paired: bool, lease: &Lease) -> Result<usize> {
+        let (n, tile) = (ids.len(), TILE as usize);
+        if at >= n || n as u64 > u64::from(self.layout.ctx) {
+            return Err(format!("row {at} of a {n}-token prompt in a {}-position load", self.layout.ctx).into());
         }
-        let tile = TILE as usize;
+        let both = paired && n - at > tile;
+        let mut nch = Vec::with_capacity(2);
+        let mut done = at;
+        for (slot, rows) in ids[at..].chunks(tile).take(if both { 2 } else { 1 }).enumerate() {
+            let flow = self.layout.tile[slot].flow;
+            let mut words = rows.to_vec();
+            words.resize(tile, 0);
+            self.put_words(flow.ids, &words)?;
+            self.put_words(flow.cursor, &[done as u32])?;
+            nch.push(done / CHUNK as usize + 1);
+            done += rows.len();
+            self.put_words(self.layout.sel, &[rows.len() as u32 - 1])?;
+        }
+        lease.before_program()?;
         let units = units(&self.layout.d);
-        let mut at = 0;
-        while at < n {
-            let both = paired && n - at > tile;
-            let rows: Vec<&[u32]> = ids[at..].chunks(tile).take(if both { 2 } else { 1 }).collect();
-            let mut nch = Vec::with_capacity(2);
-            let mut done = at;
-            for (slot, r) in rows.iter().enumerate() {
-                let flow = self.layout.tile[slot].flow;
-                let mut words = r.to_vec();
-                words.resize(tile, 0);
-                self.put_words(flow.ids, &words)?;
-                self.put_words(flow.cursor, &[done as u32])?;
-                nch.push(done / CHUNK as usize + 1);
-                done += r.len();
-            }
-            let last = done == n;
-            if last {
-                let row = rows.last().map_or(1, |r| r.len()) as u32 - 1;
-                self.put_words(self.layout.sel, &[row])?;
-            }
-            lease.before_program()?;
-            let Self { session, progs, .. } = &mut *self;
-            let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-            let mut seq = pr.prompt(&units, &nch)?;
-            if last {
-                seq.push(&pr.readout[nch.len() - 1]);
-            }
-            crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
-            at = done;
-            progress(at as u64);
+        let Self { session, progs, .. } = &mut *self;
+        let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
+        let mut seq = pr.prompt(&units, &nch)?;
+        if done == n {
+            seq.push(&pr.readout[nch.len() - 1]);
         }
-        self.put_words(self.layout.sel, &[0])?;
-        Ok(Prefill { tiles: n.div_ceil(tile) as u32, ms: t0.elapsed().as_secs_f64() * 1e3 })
+        crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
+        Ok(done)
     }
 
     /// One decode step of the token in `ids[0]` at `pos`: the next token lands in `ids[0]` and

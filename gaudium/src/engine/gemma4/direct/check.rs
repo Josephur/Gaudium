@@ -379,7 +379,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
     for n in [past + 2 * TILE as usize - 60, past + 2 * TILE as usize + 60] {
         let long: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
         let mut read = |paired: bool| -> Reply<(Vec<u8>, f64)> {
-            let pf = res.prefill(&long, paired, lease, |_| {}).map_err(|e| format!("prompt of {n} (paired {paired}): {e}"))?;
+            let pf = res.prefill(&long, paired, lease).map_err(|e| format!("prompt of {n} (paired {paired}): {e}"))?;
             Ok((res.logits().map_err(|e| e.to_string())?, pf.ms))
         };
         let ((alone, ms1), (pairs, ms2)) = (read(false)?, read(true)?);
@@ -392,7 +392,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
     // The whole model, greedy, from position 0.
     let max_new = (max_new as usize).clamp(1, (res.layout.ctx as usize).saturating_sub(prompt.len()));
     let t0 = Instant::now();
-    let pf = res.prefill(&prompt, true, lease, |_| {}).map_err(|e| format!("prompt: {e}"))?;
+    let pf = res.prefill(&prompt, true, lease).map_err(|e| format!("prompt: {e}"))?;
     let mut tok = res.token().map_err(|e| e.to_string())?;
     let ttft = t0.elapsed().as_secs_f64() * 1e3;
     let mut out = vec![tok];

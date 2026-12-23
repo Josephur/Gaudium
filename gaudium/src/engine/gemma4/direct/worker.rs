@@ -120,14 +120,21 @@ impl BatchLaneServer for Server {
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         };
         let (r, owner) = (&mut self.resident, &mut self.owner);
-        // The input position whose readout picks the next token.
-        let at = lane.prompt.len() + lane.generated.len() - 1;
-        if lane.generated.is_empty() {
-            r.prefill(&lane.prompt, true, &owner.lease, |done| owner.live.prefill_progress(done)).map_err(|e| format!("prompt: {e}"))?;
-        } else {
-            r.step(at as u32, &owner.lease).map_err(|e| format!("decode position {at}: {e}"))?;
-        }
         lane.launches += 1;
+        if lane.pos < lane.prompt.len() {
+            // One submission of prompt tiles per call: a cancellation waits for no more than that.
+            lane.pos = r.prompt_tiles(&lane.prompt, lane.pos, true, &owner.lease).map_err(|e| format!("prompt row {}: {e}", lane.pos))?;
+            if lane.pos < lane.prompt.len() {
+                owner.advanced(0, lane.pos, lane.started.elapsed());
+                owner.completed();
+                return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
+            }
+        } else {
+            r.step(lane.pos as u32, &owner.lease).map_err(|e| format!("decode position {}: {e}", lane.pos))?;
+            lane.pos += 1;
+        }
+        // The input position whose readout picks the next token.
+        let at = lane.pos - 1;
         let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
         let mut picks = Picks::default();
         picks.add(0, lane, at, &host)?;
