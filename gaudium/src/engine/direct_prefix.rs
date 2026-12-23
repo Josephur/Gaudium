@@ -12,6 +12,10 @@
 //!   drained prompt tile and read before the first tile of a request that starts like the held
 //!   prompt.
 //!
+//! The block verifiers (Qwen4 DFlash2 and DFusion) read their prompt in blocks and keep a position
+//! only at the end of a full text block ([`block_captures`]), so every row and indexer block below
+//! it is what a cold read writes; they keep positions on the card and park nothing.
+//!
 //! What to keep, where to resume, which parked prompt to evict and when to copy one back are the
 //! shared planner's and the parking tier's decisions, the same as on the graph path; this file
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
@@ -47,7 +51,7 @@ pub(super) trait LiveState {
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]>;
 }
 
-/// Live state copied span by span in one pipelined program each way.
+/// Live state copied span by span in pipelined programs, [`PIPELINED_COPIES`] spans to a program.
 pub(super) struct Linear<'a>(pub &'a [Span]);
 
 impl LiveState for Linear<'_> {
@@ -57,7 +61,7 @@ impl LiveState for Linear<'_> {
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
         let parts = pieces(self.0, place, 1)?;
-        Ok([vec![copy(session, &parts[0], true)?], vec![copy(session, &parts[0], false)?]])
+        Ok([copy(session, &parts[0], true)?, copy(session, &parts[0], false)?])
     }
 }
 
@@ -676,22 +680,104 @@ fn pieces(live: &[Span], pool: Span, count: u64) -> Result<Vec<Vec<[Span; 2]>>> 
         .collect()
 }
 
-fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<PreparedDag> {
-    let nodes = pieces
-        .iter()
-        .map(|&[live, kept]| {
-            let (from, to) = if save { (live, kept) } else { (kept, live) };
-            // A copy of bytes: the state may mix formats.
-            let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
-            Ok(Node { op: Operation::Edma(op), after: vec![] })
+/// Copies one pipelined eDMA program takes: one sync counter each, and the pipeline has two.
+const PIPELINED_COPIES: usize = 2;
+
+/// The copies of `pieces` (live to kept: `save`) as the nodes of each pipelined program, in order.
+// TODO(rusty-bends-overhaul): every piece is in exactly one program, in order, and no program
+// holds more copies than the eDMA pipeline has counters.
+fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
+    let node = |&[live, kept]: &[Span; 2]| {
+        let (from, to) = if save { (live, kept) } else { (kept, live) };
+        // A copy of bytes: the state may mix formats.
+        let op = EdmaTransfer::linear(from, to, u32::try_from(from.bytes())?, Element::U32)?;
+        Ok(Node { op: Operation::Edma(op), after: vec![] })
+    };
+    pieces.chunks(PIPELINED_COPIES).map(|c| c.iter().map(node).collect()).collect()
+}
+
+fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
+    copy_nodes(pieces, save)?
+        .into_iter()
+        .map(|nodes| {
+            let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
+            if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
+                return Err("invalid Direct prefix transfer".into());
+            }
+            session.verify_program(&program)?;
+            Ok(program)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
-    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        return Err("invalid Direct prefix transfer".into());
+        .collect()
+}
+
+/// The kept positions a Direct load plans beside its context (`--prefix-cache`). An explicit count
+/// (`asked`) is kept as asked: a plan it does not fit is refused by its caller with the numbers.
+/// The default count gives way to the context: it shrinks to as many as fit beside the rest of
+/// the plan in the card's `usable` bytes (asked for only then), down to none, and logs how many
+/// it kept and why. A plan that does not fit even without them is left to its caller's refusal,
+/// which then names what the positions take. `plan(n)`: the plan's bytes with `n` positions.
+// TODO(rusty-bends-overhaul): the result is the ask when it was explicit, the plan fits, the
+// card is unknown or even no position fits; otherwise it is the most positions, at most the
+// ask, whose plan fits the usable bytes.
+pub(crate) fn fit_kept(
+    what: &str,
+    ask: u64,
+    asked: bool,
+    usable: impl FnOnce() -> Option<u64>,
+    plan: impl Fn(u64) -> std::result::Result<u64, String>,
+) -> std::result::Result<u64, String> {
+    if ask == 0 || asked {
+        return Ok(ask);
     }
-    session.verify_program(&program)?;
-    Ok(program)
+    let Some(usable) = usable() else { return Ok(ask) };
+    if plan(ask)? <= usable {
+        return Ok(ask);
+    }
+    let rest = plan(0)?;
+    if rest > usable {
+        return Ok(ask);
+    }
+    let each = plan(1)?.saturating_sub(rest);
+    let mut n = crate::core::hbm::grant_prefix_slots(ask, each, rest, usable).min(ask - 1);
+    // (the estimate assumes equal positions: a plan that pads them is checked whole)
+    while n > 0 && plan(n)? > usable {
+        n -= 1;
+    }
+    while n + 1 < ask && plan(n + 1)? <= usable {
+        n += 1;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    eprintln!(
+        "[gaudium] {what} prefix cache: {n} of {ask} kept prompt positions fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has){}; --prefix-cache N asks for an exact count",
+        gib(each),
+        gib(rest),
+        gib(usable),
+        if n == 0 { ", so every request reads its whole prompt" } else { "" },
+    );
+    Ok(n)
+}
+
+/// What a prompt block that drained the rows `from .. to` does with the positions `plan` keeps in
+/// tiles of `tile` rows: the slot to copy the state into (a position at the block's end, when the
+/// block is `eligible`), and the slots of the positions it went by or cannot keep, to drop.
+// TODO(rusty-bends-overhaul): a position is kept only at the end of an eligible block, every
+// position a block covers is either kept or dropped, and a position past the block is untouched.
+pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligible: bool) -> (Option<usize>, Vec<usize>) {
+    let tile = tile.max(1);
+    let mut keep = None;
+    let mut skip = Vec::new();
+    for &(k, slot) in &plan.captures {
+        let Some(at) = k.checked_mul(tile) else { continue };
+        if at <= from || at > to {
+            continue;
+        }
+        if at == to && eligible {
+            keep = Some(slot);
+        } else {
+            skip.push(slot);
+        }
+    }
+    (keep, skip)
 }
 
 impl Snapshots {
@@ -879,8 +965,33 @@ impl Snapshots {
         }
     }
 
+    /// A prompt block of an engine whose blocks need not end on tile boundaries drained the rows
+    /// `from .. to`: keep the state there if the plan asks for it and `eligible` (a cold read of
+    /// any longer prompt that starts the same way reaches the same state there), and drop every
+    /// other position the plan keeps in the block. Returns the slot the state went into.
+    pub(super) fn drained(
+        &mut self,
+        session: &mut DagSession,
+        plan: &Plan,
+        from: u64,
+        to: u64,
+        eligible: bool,
+        guard: Guard,
+    ) -> Result<Option<usize>> {
+        let (keep, skip) = block_captures(plan, self.table.tile(), from, to, eligible);
+        for slot in skip {
+            self.table.skip_capture(slot);
+        }
+        if let Some(slot) = keep {
+            self.run(session, slot, true, guard)?;
+        }
+        Ok(keep)
+    }
+
     /// A cancelled prompt pass, drained after `rows` rows: keep them, and the state behind them,
-    /// for the request that asks again. The live state must still be the one at `rows`.
+    /// for the request that asks again. The live state must still be the one at `rows`, unless
+    /// `consistent` is false (then the rows are held and no state behind them is kept). Returns
+    /// the slot the state went into.
     // TODO(rusty-bends-overhaul): a slot becomes readable only behind its finished copy.
     pub(super) fn stopped(
         &mut self,
@@ -888,17 +999,19 @@ impl Snapshots {
         prompt: &[i32],
         images: &[ImageId],
         rows: u64,
+        consistent: bool,
         guard: Guard,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let tiles = rows / self.table.tile().max(1);
         self.table.tiles_done(prompt, images, tiles);
         self.table.prefill_end(prompt, images, rows);
-        if let Some(index) = self.table.keep_stop(prompt, images) {
+        let kept = if consistent { self.table.keep_stop(prompt, images) } else { None };
+        if let Some(index) = kept {
             self.run(session, index, true, guard)?;
             self.table.tiles_done(prompt, images, tiles);
         }
         self.table.request_end(true, rows);
-        Ok(())
+        Ok(kept)
     }
 
     /// The request ran its whole prompt and wrote no row at or past `written`.
@@ -920,6 +1033,28 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The default count gives way to the context, down to none; an explicit count, a plan that
+    // fits, a card that is not known and a plan that fits no way are left as asked.
+    #[test]
+    fn the_default_kept_positions_give_way_to_the_context() {
+        // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count
+        let plan = |n: u64| Ok(100 + 10 * n + (n % 2) * 4);
+        let card = |b: u64| move || Some(b);
+        let fit = |ask, asked, usable| fit_kept("test", ask, asked, card(usable), plan).unwrap();
+        assert_eq!(fit(8, false, 1000), 8, "a plan that fits keeps the ask");
+        assert_eq!(fit(8, false, 160), 6, "the default shrinks to what fits");
+        assert_eq!(fit(8, false, 153), 4, "a padded count is checked whole");
+        assert_eq!(fit(8, false, 105), 0, "down to none");
+        assert_eq!(fit(8, false, 99), 8, "a plan that fits no way is the caller's refusal");
+        assert_eq!(fit(8, true, 160), 8, "an explicit count is kept as asked");
+        assert_eq!(fit_kept("test", 8, false, || None, plan).unwrap(), 8, "an unknown card");
+        // the card is asked only when the default count could have to give way
+        let never = || -> Option<u64> { panic!("the card was asked") };
+        assert_eq!(fit_kept("test", 8, true, never, plan).unwrap(), 8);
+        assert_eq!(fit_kept("test", 0, false, never, plan).unwrap(), 0);
+        assert!(fit_kept("test", 8, false, card(160), |_| Err("no plan".into())).is_err());
+    }
     use g2cf_exec::arena::Arena;
 
     #[test]
@@ -942,6 +1077,35 @@ mod tests {
         assert!(pieces(&live, pool, 2).is_err());
         assert!(pieces(&[], pool, 3).is_err());
         assert!(pieces(&[live[0], pool.subspan(0, b).unwrap()], pool, 3).is_err());
+    }
+
+    // The block verifiers' live state is five spans (the target's, the token lines and three of the
+    // drafter's), a single lane's one or two: the runtime's packet builder takes the programs of
+    // each, and refuses one program of more copies than PIPELINED_COPIES.
+    #[test]
+    fn a_live_state_of_any_number_of_spans_lowers_to_pipelined_programs() {
+        use g2cf_exec::packets::{dag::Dag, SyncPool};
+        let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+        let mut arena = Arena::hbm(0x1001_6001_0000_0000, 8 << 30).unwrap();
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        // the sizes of Qwen4-35B-A3B with DFlash2 at 131,072 positions
+        let sizes = [923_277_568, 1024, 13_107_968, 19_961_856, 1_310_720];
+        let live: Vec<Span> = sizes.iter().map(|&n| arena.persistent(n, CACHE_LINE).unwrap()).collect();
+        for n in 1..=live.len() {
+            let live = &live[..n];
+            let place = arena.persistent(slot_bytes(live), CACHE_LINE).unwrap();
+            let parts = pieces(live, place, 1).unwrap().remove(0);
+            let buffers: Vec<Span> = live.iter().copied().chain([place]).collect();
+            for save in [true, false] {
+                let programs = copy_nodes(&parts, save).unwrap();
+                assert_eq!(programs.iter().map(Vec::len).sum::<usize>(), n);
+                for nodes in &programs {
+                    Dag::new_edma_pipeline(nodes, &buffers, commands, &[], &sync).unwrap();
+                }
+                let all: Vec<_> = programs.into_iter().flatten().collect();
+                assert_eq!(Dag::new_edma_pipeline(&all, &buffers, commands, &[], &sync).is_ok(), n <= PIPELINED_COPIES, "{n}");
+            }
+        }
     }
 
     /// The `(from, to, bytes)` runs a list of transfers copies live to kept.
@@ -1038,12 +1202,28 @@ mod tests {
         rows: u64,
         single_row: bool,
         kept_rows: bool,
+        /// Rows of a full prompt block (0: the prompt runs row by row): a block verifier runs the
+        /// prompt in blocks of this width, a shorter tail and image blocks that move the blocks
+        /// off the tile boundaries ([`Engine::blocks`]).
+        block: u64,
     }
     /// Kept positions at tile boundaries, rows parked by chunks (Muse Glimmer, Qwen3.8 Direct).
-    const TILED: Shape = Shape { tile: TILE, chunk: CHUNK, rows: ROWS, single_row: false, kept_rows: false };
+    const TILED: Shape = Shape { tile: TILE, chunk: CHUNK, rows: ROWS, single_row: false, kept_rows: false, block: 0 };
     /// The position one row before the end, kept with every row, and all rows in one chunk
     /// (Qwen4 Direct one row at a time).
-    const WHOLE: Shape = Shape { tile: 1, chunk: ROWS, rows: ROWS, single_row: true, kept_rows: true };
+    const WHOLE: Shape = Shape { tile: 1, chunk: ROWS, rows: ROWS, single_row: true, kept_rows: true, block: 0 };
+    /// Kept positions at the ends of full prompt blocks, the rows (with their indexer entries)
+    /// in place and the drafter's context in the kept state (the Qwen4 Direct block verifiers).
+    const BLOCKS: Shape = Shape { tile: 8, chunk: ROWS, rows: ROWS, single_row: false, kept_rows: false, block: 8 };
+    /// A token of an image: the block that reaches it is an image block of [`IMAGE_ROWS`] rows.
+    const IMAGE: i32 = 77_777;
+    const IMAGE_ROWS: usize = 2;
+    /// Rows of one indexer entry: entry `b` is written with row `4 b + 3`, from rows `4 b ..`.
+    const INDEX_ROWS: usize = 4;
+
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x100_0000_01b3)
+    }
 
     /// The state after the first `k` tokens of `prompt`, and the K/V row of token `p`, as a
     /// prefill from scratch writes them.
@@ -1060,9 +1240,14 @@ mod tests {
         shape: Shape,
         rows: Vec<u64>,
         kept: Vec<u64>,
+        kept_draft: Vec<u64>,
         /// The rows a kept position copied with its state (`Shape::kept_rows`).
         kept_rows: Vec<Vec<u64>>,
         live: u64,
+        /// The drafter's context (rings and block state): kept and restored with the live state.
+        draft: u64,
+        /// The indexer entries of the rows, in place like them.
+        index: Vec<u64>,
         park_rows: Vec<Vec<u64>>,
         park_state: Vec<u64>,
         /// Chunks a copy moves before it fails (`None`: none fails).
@@ -1074,6 +1259,7 @@ mod tests {
         /// The live state (and, for a shape that keeps them, the rows) into kept slot `s`.
         fn keep(&mut self, s: usize) {
             self.kept[s] = self.live;
+            self.kept_draft[s] = self.draft;
             if self.shape.kept_rows {
                 self.kept_rows[s] = self.rows.clone();
             }
@@ -1082,6 +1268,7 @@ mod tests {
         /// Kept slot `s` back into the live state (and the rows).
         fn take(&mut self, s: usize) {
             self.live = self.kept[s];
+            self.draft = self.kept_draft[s];
             if self.shape.kept_rows {
                 self.rows = self.kept_rows[s].clone();
             }
@@ -1186,8 +1373,11 @@ mod tests {
                     shape,
                     rows: vec![0; shape.rows as usize],
                     kept: vec![0; kept as usize],
+                    kept_draft: vec![0; kept as usize],
                     kept_rows: vec![vec![0; shape.rows as usize]; kept as usize],
                     live: 0,
+                    draft: 0,
+                    index: vec![0; shape.rows as usize / INDEX_ROWS],
                     park_rows: vec![vec![0; plan.slot_rows() as usize]; park_slots as usize],
                     park_state: vec![0; park_slots as usize],
                     fail_after: None,
@@ -1232,6 +1422,9 @@ mod tests {
             if let Some(s) = plan.resume_slot {
                 self.dev.take(s);
             }
+            if self.dev.shape.block > 0 {
+                return Some(self.blocks(prompt, &plan, gen, cancel_at));
+            }
             // what the request takes over is what a prefill from scratch writes
             if resume > 0 {
                 assert_eq!(self.dev.live, state(prompt, resume), "resumed state at {resume}");
@@ -1275,6 +1468,138 @@ mod tests {
             self.table.request_end(true, written as u64);
             Some(plan.resume)
         }
+
+        /// [`Self::request`] on a block verifier, from its resume position: the prompt in blocks
+        /// (a cancel at `cancel_at` stops at the top of a block, or, inside one, after the
+        /// target wrote it and before the drafter read it), each block's kept position by
+        /// [`block_captures`], then generation. Returns the rows it took over.
+        fn blocks(&mut self, prompt: &[i32], plan: &Plan, gen: usize, cancel_at: Option<usize>) -> u64 {
+            let n = prompt.len();
+            let resume = plan.resume as usize;
+            let Shape { tile, block, rows: ctx, .. } = self.dev.shape;
+            if resume == 0 {
+                // a cold request starts from the reset state
+                (self.dev.live, self.dev.draft) = (0, 0);
+            } else {
+                // what the request takes over is what a cold pass of this prompt writes there:
+                // the rows, their indexer entries, the state and the drafter's context
+                let cold = cold_blocks(self.dev.shape, prompt, resume);
+                assert_eq!(&self.dev.rows[..resume], &cold.rows[..resume], "rows below {resume}");
+                let entries = resume / INDEX_ROWS;
+                assert_eq!(&self.dev.index[..entries], &cold.index[..entries], "indexer entries below {resume}");
+                assert_eq!(self.dev.live, cold.live, "state at {resume}");
+                assert_eq!(self.dev.draft, cold.draft, "drafter context at {resume}");
+            }
+            let mut pos = resume;
+            // the live state is the one a cold read of any longer prompt reaches at `pos`
+            let mut consistent = true;
+            while pos < n {
+                if cancel_at.is_some_and(|c| c <= pos) {
+                    return self.stop_blocks(prompt, plan, pos, consistent);
+                }
+                let (w, image) = next_block(prompt, pos, block as usize);
+                let last = pos + w == n;
+                target_block(&mut self.dev.rows, &mut self.dev.index, &mut self.dev.live, prompt, pos, w, image);
+                if cancel_at.is_some_and(|c| c < pos + w) {
+                    return self.stop_blocks(prompt, plan, pos, false);
+                }
+                draft_block(&mut self.dev.draft, &self.dev.rows, pos, w, last);
+                let eligible = !image && w == block as usize && !last;
+                let (keep, skip) = block_captures(plan, tile, pos as u64, (pos + w) as u64, eligible);
+                for slot in skip {
+                    self.table.skip_capture(slot);
+                }
+                if let Some(slot) = keep {
+                    self.dev.keep(slot);
+                }
+                consistent = eligible;
+                pos += w;
+            }
+            let written = (n + gen).min(ctx as usize);
+            for p in n..written {
+                self.dev.rows[p] = self.noise();
+                if p % INDEX_ROWS == INDEX_ROWS - 1 {
+                    self.dev.index[p / INDEX_ROWS] = index_entry(&self.dev.rows, p / INDEX_ROWS);
+                }
+            }
+            self.dev.live = self.noise();
+            self.dev.draft = self.noise();
+            self.table.tiles_done(prompt, &[], n as u64 / tile);
+            self.table.prefill_end(prompt, &[], n as u64);
+            self.table.request_end(true, written as u64);
+            plan.resume
+        }
+
+        /// `Snapshots::stopped` after `rows` rows of a block pass.
+        fn stop_blocks(&mut self, prompt: &[i32], plan: &Plan, rows: usize, consistent: bool) -> u64 {
+            let tiles = rows as u64 / self.dev.shape.tile;
+            self.table.tiles_done(prompt, &[], tiles);
+            self.table.prefill_end(prompt, &[], rows as u64);
+            if let Some(slot) = consistent.then(|| self.table.keep_stop(prompt, &[])).flatten() {
+                self.dev.keep(slot);
+                self.table.tiles_done(prompt, &[], tiles);
+            }
+            self.table.request_end(true, rows as u64);
+            plan.resume
+        }
+    }
+
+    /// The block a block verifier runs at `pos`, `(rows, image)`: a block that would reach an
+    /// image token is an image block of [`IMAGE_ROWS`] rows (the blocks after it are off the tile
+    /// boundaries); a text block is `block` rows while that many are left, then a narrower one
+    /// (not the last when more than half a block is left), then the tail of the prompt.
+    fn next_block(prompt: &[i32], pos: usize, block: usize) -> (usize, bool) {
+        let left = prompt.len() - pos;
+        let w = if left < block && left > block / 2 { block / 2 } else { left.min(block) };
+        if prompt[pos..pos + w].contains(&IMAGE) {
+            (IMAGE_ROWS.min(left), true)
+        } else {
+            (w, false)
+        }
+    }
+
+    fn index_entry(rows: &[u64], entry: usize) -> u64 {
+        rows[entry * INDEX_ROWS..(entry + 1) * INDEX_ROWS].iter().fold(0, |h, &r| mix(h, r))
+    }
+
+    /// The target's pass over a block: each row's arithmetic depends on the block it runs in, an
+    /// indexer entry is written with its last row, and the state reads every row.
+    #[allow(clippy::too_many_arguments)]
+    fn target_block(rows: &mut [u64], index: &mut [u64], live: &mut u64, prompt: &[i32], pos: usize, w: usize, image: bool) {
+        let arithmetic = mix(mix(pos as u64, w as u64), image as u64);
+        for p in pos..pos + w {
+            rows[p] = mix(row(prompt, p), arithmetic);
+            *live = mix(*live, rows[p]);
+            if p % INDEX_ROWS == INDEX_ROWS - 1 {
+                index[p / INDEX_ROWS] = index_entry(rows, p / INDEX_ROWS);
+            }
+        }
+    }
+
+    /// The drafter reads a block: a context pass, or behind the prompt's last block a proposal.
+    fn draft_block(draft: &mut u64, rows: &[u64], pos: usize, w: usize, last: bool) {
+        *draft = rows[pos..pos + w].iter().fold(mix(*draft, 1 + last as u64), |h, &r| mix(h, r));
+    }
+
+    struct Cold {
+        rows: Vec<u64>,
+        index: Vec<u64>,
+        live: u64,
+        draft: u64,
+    }
+
+    /// A cold block pass of `prompt` up to `upto` rows, which must be the end of one of its blocks.
+    fn cold_blocks(shape: Shape, prompt: &[i32], upto: usize) -> Cold {
+        let mut c = Cold { rows: vec![0; shape.rows as usize], index: vec![0; shape.rows as usize / INDEX_ROWS], live: 0, draft: 0 };
+        let mut pos = 0;
+        while pos < upto {
+            let (w, image) = next_block(prompt, pos, shape.block as usize);
+            target_block(&mut c.rows, &mut c.index, &mut c.live, prompt, pos, w, image);
+            draft_block(&mut c.draft, &c.rows, pos, w, pos + w == prompt.len());
+            pos += w;
+        }
+        assert_eq!(pos, upto, "a resume at {upto} inside a block of a cold pass");
+        c
     }
 
     #[test]
@@ -1313,6 +1638,9 @@ mod tests {
             (WHOLE, 1, 2, ROWS, 5),
             (WHOLE, 4, 3, ROWS, 6),
             (WHOLE, 2, 1, ROWS, 7),
+            (BLOCKS, 4, 0, ROWS, 8),
+            (BLOCKS, 8, 0, ROWS, 9),
+            (BLOCKS, 2, 0, ROWS, 10),
         ] {
             let mut e = Engine::with(shape, kept, parked, slot_rows);
             let mut rng = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
@@ -1334,7 +1662,9 @@ mod tests {
                     // the conversation's next turn: its prompt, the reply, the new message
                     let t = &mut talks[pick];
                     for _ in 0..1 + next(12) {
-                        t.push(1000 + next(50) as i32);
+                        // a block verifier also gets images, which move its blocks off the tiles
+                        let image = shape.block > 0 && next(30) == 0;
+                        t.push(if image { IMAGE } else { 1000 + next(50) as i32 });
                     }
                     if t.len() + 8 >= ROWS as usize {
                         *t = [system.clone(), vec![100 * (pick as i32 + 1)]].concat();
@@ -1358,7 +1688,7 @@ mod tests {
                 let s = e.tier.stats();
                 assert!(s.entries <= parked && s.evictions <= s.parks && s.restores <= s.parks + s.restores);
             }
-            assert!(hits > 100 && restores > 10, "{hits} hits, {restores} restores");
+            assert!(hits > 100 && (parked == 0 || restores > 10), "{hits} hits, {restores} restores");
         }
     }
 
@@ -1446,6 +1776,74 @@ mod tests {
         assert_eq!(e.request(&turn(&talks[0]), true, 3, None), Some(0), "evicted");
         assert_eq!(e.request(&turn(&talks[2]), true, 3, None), Some(39));
         assert!(e.tier.last().restored);
+    }
+
+    // A block verifier keeps a position only at the end of a full text block that is not the
+    // prompt's last: a next turn resumes there with the rows, the indexer entries below it, the
+    // state and the drafter's context of a cold read (`Engine::blocks` checks each of them).
+    #[test]
+    fn a_block_verifier_resumes_only_at_the_full_blocks_of_a_cold_read() {
+        let main: Vec<i32> = (1..=60).collect();
+        let turn = |p: &[i32], more: std::ops::Range<i32>| [p, &more.collect::<Vec<_>>()].concat();
+        // blocks 0..56 by 8 and a tail of 4: the anchor (48) and the ladder behind it are kept
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, None), Some(0));
+        assert_eq!(e.table.held_boundaries(), vec![24, 40, 48]);
+        assert_eq!(e.request(&turn(&main, 500..520), true, 5, None), Some(48));
+        // a prompt of 61 rows: generation completes the indexer entry of rows 60..64, and the
+        // next turn still resumes at a position the prompt pass wrote everything below
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        let odd = turn(&main, 61..62);
+        e.request(&odd, true, 7, None);
+        let next = turn(&odd, 900..930);
+        assert_eq!(e.request(&next, true, 3, None), Some(48));
+        // an image at row 20: the blocks behind it end off the tile boundaries, so the positions
+        // the plan keeps there are dropped, and the next turn reads its prompt again
+        let mut pic = main.clone();
+        pic[20] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&pic, true, 5, None);
+        assert_eq!(e.table.stats().held_positions, 0);
+        assert_eq!(e.request(&turn(&pic, 500..520), true, 5, None), Some(0));
+        // an image block that ends at a planned position (14..16, run because of the image at
+        // row 19) is no place to keep either: a next turn without that image runs 12..20 cold
+        let mut two: Vec<i32> = (1..=36).collect();
+        (two[2], two[19]) = (IMAGE, IMAGE);
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&two, true, 5, None);
+        assert_eq!(e.request(&turn(&two[..19], 500..531), true, 5, None), Some(0));
+        // with the image at row 60 every block before it is a full text block
+        let mut late = turn(&main, 61..90);
+        late[60] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&late, true, 5, None);
+        assert_eq!(e.request(&turn(&late, 500..520), true, 5, None), Some(56));
+    }
+
+    // A cancelled block pass keeps the state behind its last full block when it stops between
+    // blocks, and none when it stops inside one (the drafter has not read that block yet).
+    #[test]
+    fn a_cancelled_block_pass_keeps_only_a_state_a_cold_read_reaches() {
+        let main: Vec<i32> = (1..=60).collect();
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(24)), Some(0));
+        assert_eq!(e.table.held_boundaries(), vec![24]);
+        assert_eq!(e.request(&main, true, 5, None), Some(24));
+        // inside the block 16..24: the rows up to 16 are held, without a state to resume from
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        assert_eq!(e.request(&main, true, 5, Some(21)), Some(0));
+        assert_eq!(e.table.stats().held_positions, 0);
+        assert_eq!(e.request(&main, true, 5, None), Some(0));
+        // two image blocks, two full blocks, a narrower block 20..24 that is not the last, and a
+        // tail: a cancel at 24 stops behind the narrower block, which a cold read of a longer
+        // prompt does not run, so nothing is kept there (a longer prompt resumes nowhere)
+        let mut short: Vec<i32> = (1..=26).collect();
+        short[2] = IMAGE;
+        let mut e = Engine::with(BLOCKS, 4, 0, ROWS);
+        e.request(&short, true, 5, Some(24));
+        assert_eq!(e.table.stats().held_positions, 0);
+        let longer = [short.clone(), (100..120).collect()].concat();
+        assert_eq!(e.request(&longer, true, 5, None), Some(0));
     }
 
     #[test]

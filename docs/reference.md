@@ -455,8 +455,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         chunks, copied by eDMA programs prepared at load), and Qwen4
                         Direct one row at a time (4,096 positions, a whole prompt in a
                         219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
-                        block verifiers, which keep no prompt positions (see
-                        docs/prefix-park.md)
+                        block verifiers, which keep their prompt positions on the card
+                        only (see docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -548,7 +548,15 @@ Serve options:
                         card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
-                        prompt is in, 0.6 GiB, covers a long generation after it)
+                        prompt is in, 0.6 GiB, covers a long generation after it).
+                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
+                        a time, 913 MiB each with DFlash2 at 4,096 positions (the
+                        recurrent state with its replay copies and the drafter's
+                        context; the attention rows stay in place). On Qwen4 and
+                        Qwen3.8 Direct the context comes first: without this flag the
+                        default count shrinks to what fits beside the context, down
+                        to 0 (logged); an explicit N that does not fit is refused
+                        with the numbers and the count that fits
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models; pass <id>=<N> for a
                         single model on mixed servers): each in a
@@ -1358,7 +1366,8 @@ Generate options:
                         Standalone block verification excludes prefix caching,
                         NIC taps, captures and --profile-steps.
                         Plain Direct prefix reuse is off by default. With
-                        --prefix-cache 1..16 a state uses about 219 MiB per slot.
+                        --prefix-cache 1..16 a state uses about 219 MiB per slot
+                        (913 MiB with a served DFlash2 alias at 4096).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
