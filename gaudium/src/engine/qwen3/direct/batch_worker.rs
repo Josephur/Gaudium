@@ -65,7 +65,7 @@ pub(crate) fn start_with_grant(
     h6: &Path,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, grant, |cfg, lanes| {
+    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, lanes| {
         let spec = crate::engine::model_spec(&cfg.model_dir)?;
         let (mem_report, planned_total) =
             super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?;
