@@ -19,14 +19,23 @@ gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.
 
 | Option | Meaning |
 |---|---|
-| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model (needs `--nic-firmware`); taken before the mode |
+| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--nic-firmware`); taken before the mode |
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
-
 | `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
 | `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
 
-A server of several models needs a probes file per model shape: probes are rows as long as one model's hidden
-state, so one file cannot serve two shapes. For example
+Probes belong to one checkpoint: a file's rows are as long as one model's hidden state, read after one of its
+layers. In a server of several models the plain file therefore serves the models it was made for, and the
+server decides which those are from each checkpoint before it plans the model's memory:
+
+- the file does not fit (another row length, or a layer the model does not have), or it records that it was
+  calibrated for another checkpoint or precision: a one-lane Direct-SCAL model makes its own probes at its first
+  load, as with `auto`, and the start log says which model and why. A Wave model runs without the mind reader;
+- a file made by hand records no checkpoint and is taken wherever it fits;
+- a file named for one model (`<model id>=<file>`) is never replaced. If it does not fit, the mind reader is
+  off for that model.
+
+For example
 `--mind-reader qwen-27b=probes-27b.json --mind-reader qwen-35b=probes-35b.json`. Every file named is read at
 start, so a file that cannot be read fails the start, not the first request.
 

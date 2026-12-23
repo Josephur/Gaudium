@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `--context-radar` | a NIC core keeps a summary of every chunk of the context and scores each decode step's queries against them |
 //! | `--context-radar-layer <l>` | the full-attention layer (on a looped trunk: the application of a global layer) whose keys and queries the radar reads |
-//! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file fits |
+//! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file was made for; a Direct engine makes the probes of every other model itself |
 //! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
 //! | `--mind-reader` or `--mind-reader auto` | no file: a Direct engine makes the model's probes itself at its first load and keeps them beside the model (`<model id>=auto` for one model) |
 //! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
@@ -97,11 +97,32 @@ impl Options {
     }
 
     /// The probes file of model `id` (`None`: a model loaded without a server id, as by
-    /// `--generate`): the one named for it, else the one for every model.
+    /// `--generate`): the one named for it, else the one for every model, unless that one was
+    /// made for another checkpoint and the model makes its own ([`set_own_probes`]).
+    // TODO(rusty-bends-overhaul): a file named for a model is never replaced, and no model gets
+    // probes on a server that asked for none.
     pub fn probes_for(&self, id: Option<&str>) -> Option<PathBuf> {
-        id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id).map(|(_, p)| p.clone()))
-            .or_else(|| self.probes_file.clone())
+        if let Some((_, named)) = id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id)) {
+            return Some(named.clone());
+        }
+        let shared = self.probes_file.as_ref()?;
+        let own = id.is_some_and(|id| own_probes().contains(id));
+        Some(if own { PathBuf::from(PROBES_AUTO) } else { shared.clone() })
     }
+}
+
+static OWN_PROBES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    OWN_PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Says whether model `id` makes its own probes where one file is named for every model: the
+/// server decides it from the checkpoint before it plans the model's memory. Returns whether
+/// this changed.
+pub(crate) fn set_own_probes(id: &str, own: bool) -> bool {
+    let mut ids = own_probes();
+    if own { ids.insert(id.to_string()) } else { ids.remove(id) }
 }
 
 /// A step tensor a feature reads: a layer's output rows (the hidden state after the layer) or an
@@ -554,6 +575,25 @@ mod tests {
         let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "./auto"])).unwrap();
         assert!(o.probes_for(None).is_some_and(|p| !probes_auto(&p)));
         assert!(take_all(v(&["gaudium", PROBES_FLAG, "/x", PROBES_FLAG, "--serve"])).is_err());
+    }
+
+    #[test]
+    fn a_model_the_shared_file_was_not_made_for_makes_its_own_probes() {
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "/m/p.json", PROBES_FLAG, "own-named=/m/n.json"])).unwrap();
+        let auto = |id: &str| o.probes_for(Some(id)).is_some_and(|p| probes_auto(&p));
+        for id in ["own-other", "own-named"] {
+            assert!(set_own_probes(id, true) && !set_own_probes(id, true));
+        }
+        assert!(auto("own-other"));
+        // a file named for the model stays, as do the models the file is for
+        assert_eq!(o.probes_for(Some("own-named")), Some(PathBuf::from("/m/n.json")));
+        assert_eq!(o.probes_for(Some("own-same")), Some(PathBuf::from("/m/p.json")));
+        assert_eq!(o.probes_for(None), Some(PathBuf::from("/m/p.json")));
+        assert_eq!(Options::default().probes_for(Some("own-other")), None, "the mind reader is off");
+        for id in ["own-other", "own-named"] {
+            assert!(set_own_probes(id, false));
+        }
+        assert!(!auto("own-other"));
     }
 
     #[test]

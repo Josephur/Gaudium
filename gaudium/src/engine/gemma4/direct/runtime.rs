@@ -669,8 +669,7 @@ impl Resident {
             let taps = match tapping.and_then(|t| t.plan) {
                 Some(plan) => {
                     lease.before_program()?;
-                    let name = model_dir.file_name().map_or_else(|| "Gemma 4".into(), |n| n.to_string_lossy());
-                    Some(super::taps::bind(plan, &layout, &super::draft::step_rows(&ks), hbm, &name, &mut session, &arcs)?)
+                    Some(super::taps::bind(plan, &layout, &super::draft::step_rows(&ks), hbm, model_dir, &mut session, &arcs)?)
                 }
                 None => None,
             };

@@ -521,6 +521,35 @@ fn log_prefill_commit(cfg: &ServerConfig, q4: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Decides, before the memory of model `id` is planned, whether it runs the probes file named
+/// for every model or makes its own: a Direct model whose checkpoint the file was not made for
+/// calibrates at its first load, as with `--mind-reader <id>=auto`. A file named for this one
+/// model stays. The batched lanes run no taps, so nothing is made for them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> {
+    use crate::nic::options;
+    let o = options::configured();
+    let Some(file) = o.probes_file.as_deref().filter(|p| !options::probes_auto(p)) else {
+        return Ok(());
+    };
+    if o.probes_by_model.iter().any(|(m, _)| m == id) {
+        return Ok(());
+    }
+    let entry = cfg.models.iter().find(|m| m.id == id).ok_or("missing Direct alias")?;
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let why = if own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) == 1 {
+        let spec = crate::engine::model_spec(&entry.dir)?;
+        let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, served_max_ctx(cfg, id, &entry.dir));
+        crate::engine::insight::calibrate::foreign(&qcfg, file, crate::engine::insight::hidden_width(&spec), spec.n_layers)?
+    } else {
+        None
+    };
+    if let (true, Some(why)) = (options::set_own_probes(id, why.is_some()), why) {
+        eprintln!("[server] model {id}: {} {} is not for this model ({why}); it makes its own probes at its first load", options::PROBES_FLAG, file.display());
+    }
+    Ok(())
+}
+
 /// The owner of every alias, planned from `cfg`. `preflight` also opens the shared NIC profiles.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn routes_of(
@@ -533,6 +562,9 @@ fn routes_of(
     use crate::engine::qwen4::direct;
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
+    for id in [&q3, &q4, &mg, &g4].into_iter().flatten().flat_map(|a| a.ids) {
+        choose_probes(cfg, id).map_err(|e| format!("Direct alias {id}: {e}"))?;
+    }
     if let Some(DirectAliases { ids, h6, profile }) = q3 {
         if !h6.is_file() {
             return Err("--q3-direct-model needs an H6 file".into());

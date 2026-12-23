@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, fmt::Write as _, io::Read};
 
 pub(super) const REPORT: &str = "gaudium.observatory.report.v1";
 const MAX_FRAMES: usize = 4096;
+/// Widest step of any engine, with room.
+const MAX_ROWS: u64 = 64;
 const MAX_FILE: u64 = 32 << 20;
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -228,7 +230,7 @@ impl Run {
         if text(v, "schema")? != SCHEMA
             || text(v, "backend")? != "direct"
             || number(v, "arc")? != 49
-            || !matches!(precision, "FP8" | "BF16")
+            || !matches!(precision, "FP8" | "HYBRID-MOE-FP8" | "BF16")
             || model.is_empty()
             || !(1..=64).contains(&layers)
             || layer.is_some_and(|n| n >= layers as usize)
@@ -295,6 +297,17 @@ impl Run {
             read: number(v, "sample_us")?,
             host: v.get("host").map(Host::parse).transpose()?,
         };
+        // traces of before the frames named the kind are told apart by their samples
+        let kind = match v.get("kind").map(|k| k.as_str()) {
+            None => None,
+            Some(Some("routed")) => Some(true),
+            Some(Some("dense")) => Some(false),
+            Some(_) => return Err("Unknown observation kind"),
+        };
+        if kind.is_some() && self.routed.is_some() && kind != self.routed {
+            return Err("Mixed or out-of-order observations");
+        }
+        self.routed = kind.or(self.routed);
         let has_routes = v.get("routes").is_some();
         let has_peaks = v.get("bf16_peaks").is_some();
         let routed = if sample == "ok" {
@@ -320,8 +333,7 @@ impl Run {
             || (id == 0 && step.committed != 1)
             || id != 0
                 && (step.committed > step.rows
-                    || !matches!(step.rows, 1 | 8 | 16)
-                    || routed && step.rows != 1)
+                    || !(1..=MAX_ROWS).contains(&step.rows))
         {
             return Err("Invalid step bounds");
         }
@@ -762,6 +774,40 @@ mod tests {
         assert_eq!(s.outside(), None);
         assert_eq!(percentile(vec![], 95), "null");
         assert_eq!(percentile((1..=100).collect(), 95), "95");
+    }
+
+    /// A drafting step of a routed model runs 2, 4 or 8 rows, and the frames of any model name
+    /// what they sample.
+    #[test]
+    fn the_kind_a_frame_names_holds_for_its_run_whatever_the_model_or_width() {
+        let ok = REPLAY.lines().nth(2).unwrap().trim_end_matches(',');
+        let of = |line: &str, edit: &[(&str, Value)], drop: &[&str]| {
+            let mut v = parse_json(line).unwrap();
+            let Value::Object(fields) = &mut v else { unreachable!() };
+            fields.retain(|(k, _)| !drop.contains(&k.as_str()) && !edit.iter().any(|(e, _)| e == k));
+            fields.extend(edit.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            v.dump()
+        };
+        let name = |s: &str| Value::Str(s.into());
+        let kind = |k: &str| ("kind", name(k));
+        for rows in [2, 4, 8] {
+            let wide = [kind("routed"), ("rows", Value::Int(rows)), ("committed", Value::Int(2)), ("precision", name("HYBRID-MOE-FP8"))];
+            let v = run(&of(ok, &wide, &[]), None).unwrap();
+            let r = &v.get("runs").unwrap().as_array().unwrap()[0];
+            assert_eq!((number(r, "rows"), number(r, "committed")), (Ok(rows as u64), Ok(2)));
+        }
+        assert!(run(&of(ok, &[("rows", Value::Int(65))], &[]), None).is_err());
+        assert!(run(&of(ok, &[kind("dense")], &[]), None).is_err(), "routes in a dense frame");
+        assert!(run(&of(ok, &[kind("other")], &[]), None).is_err());
+        // a run whose every sample is a gap still says what its model is
+        let gap = |k: &str| of(ok, &[kind(k), ("sample", name("late")), ("model", name("any"))], &["routes"]);
+        for (k, member) in [("routed", "routing"), ("dense", "activation")] {
+            let v = run(&gap(k), None).unwrap();
+            assert!(v.get("runs").unwrap().as_array().unwrap()[0].get(member).is_some(), "{k}");
+        }
+        let next = of(&gap("dense"), &[("step", Value::Int(2))], &[]);
+        assert!(run(&format!("{}\n{next}", gap("routed")), None).is_err(), "one run is one kind");
+        assert!(run(&format!("{}\n{next}", gap("dense")), None).is_ok());
     }
 
     #[test]
