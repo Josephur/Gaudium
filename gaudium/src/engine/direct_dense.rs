@@ -4,13 +4,15 @@
 //!
 //! The walk depends on the row count only: whole 256-row panels up to 1,024 rows take the
 //! panel walk, other counts up to 256 the long walk, repeated across up to 32,768 columns for
-//! 16 rows or fewer. A product that cannot take its walk is refused, never run on a slower one.
+//! 16 rows or fewer from 2,048 columns. A product that cannot take its walk is refused, never run on a slower one.
 //! A row's result does not depend on how many rows share the product.
 use g2cf_exec::{arena::Span, packets::dag::Operation};
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, LayoutError, MAX_M};
 
 /// Widest column group of the repeated long walk.
 const REPEAT_COLUMNS: u32 = 32768;
+/// Fewest columns the long walk repeats over: a narrower product is one or two column blocks.
+const REPEAT_FROM: u32 = 2048;
 
 /// Whether the packed walks take K and N: K in `128..=32768` and N in `128..=262144`, both by
 /// 128. A width outside that runs zero-padded or on another walk.
@@ -40,7 +42,7 @@ pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Ge
         g.with_panel_walk(height, n.next_multiple_of(512).min(REPEAT_COLUMNS), false).ok_or(LayoutError::Columns)
     } else {
         let g = Gemm::bf16_long_nk(m, k, n, a, b, c)?;
-        if m <= 16 { g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns) } else { Ok(g) }
+        if m <= 16 && n >= REPEAT_FROM { g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns) } else { Ok(g) }
     }
 }
 
