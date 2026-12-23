@@ -22,6 +22,8 @@ struct Width {
 }
 pub(super) struct Device {
     mem: Carve,
+    /// The drafter's context rings and block state, which a request reset clears.
+    clear: Span,
     areas: [ResidentBuffer; 3],
     widths: Vec<Width>,
     reset: reset::Reset,
@@ -83,6 +85,11 @@ impl Plans {
             taps,
         })
     }
+    /// Bytes of [`Device::kept`].
+    pub(super) fn kept_bytes(&self) -> u64 {
+        let s = &self.networks[0].storage;
+        s.caches + s.state + self.tmp + self.taps
+    }
     pub(super) fn memory(&self) -> [u64; 3] {
         let weights = self.networks[0].storage.weights;
         [weights, self.slab - weights, self.tmp + self.taps]
@@ -111,6 +118,7 @@ impl Plans {
         let dev = Device {
             areas,
             mem,
+            clear,
             widths,
             reset,
             handles,
@@ -258,6 +266,10 @@ impl Device {
     }
     // TODO(rusty-bends-overhaul): padded cache rows and speculative
     // block state are finite even if this request never writes those rows.
+    /// What a kept prompt position holds of the drafter: everything a request reset clears.
+    pub(super) fn kept(&self) -> [Span; 3] {
+        [self.clear, self.mem.whole, self.mem.taps]
+    }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.run(s)?;
         Ok(Lane::new(s))

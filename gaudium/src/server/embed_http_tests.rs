@@ -154,6 +154,7 @@ pub(super) fn build_embed_harness(
         vision_host_mb: 0,
         audio_max_tokens: DEFAULT_AUDIO_MAX_TOKENS,
         prefix_slots: 0,
+        prefix_cache_asked: false,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
         tls_cert: None,

@@ -357,16 +357,9 @@ impl Profile {
         // paired one and their softmax is the split one.
         let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages(self.kv8);
         let extra = extra + usize::from(diagonal);
-        // Score halves in SRAM add descriptors to the 512-row attention jobs.
-        let split = if self.fp8
-            && super::step::pages::sram_prob()
-            && super::step::pages::fp8_values()
-            && super::step::pages::sram_scores()
-        {
-            super::step::pages::SPLIT_PAGES
-        } else {
-            0
-        };
+        // An FP8 load takes these with every form of its 512-row attention jobs: beside the paged
+        // attention the card used 13,960 pages at 32 groups, where the parts above bill 13,499.
+        let split = if self.fp8 { super::step::pages::SPLIT_PAGES } else { 0 };
         let kv8 = self.kv8;
         let compact = compacts(self.fp8, kv8, groups);
         // The staged diagonal page of the compact statistics follows the pages before it, so

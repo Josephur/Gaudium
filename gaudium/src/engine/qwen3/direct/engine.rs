@@ -456,13 +456,29 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    // Reserve the largest admissible plan for queue admission. The child
-    // reports exactly the allocation actually selected under the lease.
+    largest_plan(&kept_config(cfg, nic)?, nic)
+}
+
+// Reserve the largest admissible plan for queue admission. The child
+// reports exactly the allocation actually selected under the lease.
+fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(serving_plans(cfg, nic, None)?
         .iter()
         .map(|p| p.total_bytes())
         .max()
         .ok_or("missing Direct plans")?)
+}
+
+/// `cfg` with the prompt positions a load of it keeps (`direct_prefix::fit_kept`): the
+/// `--prefix-cache` ask, or the default one given up when it does not fit beside the context.
+/// The worker is told this and plans it as told.
+pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> {
+    let usable = || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0);
+    let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
+    let slots = crate::engine::direct_prefix::fit_kept("Qwen3.8 Direct", cfg.prefix_slots, cfg.prefix_cache_asked, usable, |n| {
+        largest_plan(&with(n), nic)
+    })?;
+    Ok(with(slots))
 }
 
 pub(super) fn publish(report: &MemReport, live: &LiveReporter) {

@@ -83,7 +83,7 @@ pub(in super::super) fn sram_scores() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_SRAM_SCORES")
 }
-/// Command pages the score halves add to the long attention programs.
+/// Command pages of an FP8 load beyond the measured total it had before the score halves.
 pub(in super::super) const SPLIT_PAGES: usize = 512;
 /// Retained FP8 copy of one attention layer's V cache of `kv_rows` rows (V / 2, in the PV row
 /// order) for the 512-row pipeline.
