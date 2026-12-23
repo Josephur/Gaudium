@@ -1942,7 +1942,8 @@ fn print_usage() {
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
          \x20                       Given several times: the n-th belongs to the n-th request, which\n\
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
-         \x20                       reply request n (from 0) got earlier in the run\n\
+         \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
+         \x20                       from the first prompt, then the token-ID ones, then the text ones\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\

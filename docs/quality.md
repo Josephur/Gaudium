@@ -17,7 +17,7 @@ A variant's optional `"gaudium"` key names the binary it runs instead of `--gaud
 | Process | Input | Scores |
 |---|---|---|
 | gen | the agreement prompt, and the needle prompts: a passkey hidden at 10 %, 50 % and 90 % of a seeded synthetic text full of decoy numbers, at about 8K and 28K tokens (`--full`: also 60K) | the greedy stream of the agreement prompt (the reference's is what the others are scored on); whether each answer holds its passkey |
-| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024) | perplexity, and top-1 accuracy on the text |
+| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024). The document starts with the begin token of a tokenizer that has one (`bos_token`, unless `add_bos_token` is false): Gemma 4 without it only repeats its input. Perplexities of such a model measured before this rule are not comparable | perplexity, and top-1 accuracy on the text |
 | agree | the reference's greedy stream of the agreement prompt, teacher-forced | top-1 agreement (the share of positions where the variant's own greedy choice is the reference's token) and the variant's mean NLL of that stream; the reference scores its own stream too, so `nll delta` is how much less likely the variant finds the reference's tokens |
 
 The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and

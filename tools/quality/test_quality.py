@@ -70,9 +70,10 @@ if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
     print("[gaudium] prefill: %d tok in 2000.0 ms (500.0 tok/s) | decode: 99 tok in 2.0 ms (50.00 tok/s, 20.00 ms/step) | eos=%s"
           % (len(text), "false" if os.environ.get("FAKE_CUT") else "true"), file=sys.stderr)
     sys.exit(0)
-files += [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-ids-file"]
+files[1:1] = [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-ids-file"]     # the engine's order
 if several:
     assert len(several) == len(files), (several, files)
+    assert all((".ids" in s) <= (".ids" in f or f.endswith("agree.txt")) for s, f in zip(several, files)), (several, files)
 for i, f in enumerate(files):
     text = open(f).read()
     m = re.search(r"the passkey is (\d+)", text)
@@ -150,6 +151,20 @@ class QualityTests(unittest.TestCase):
         rc, out = self.run_suite("--config", path)
         self.assertEqual(rc, 1, out)
         self.assertIn("tokens scored", out)
+
+    def test_a_text_starts_with_the_begin_token_its_tokenizer_has(self):
+        def start(config):
+            if config is not None:
+                with open(os.path.join(self.tmp, "tokenizer_config.json"), "w") as f:
+                    json.dump(config, f)
+            return quality.text_start(self.eng, self.tmp)
+        self.assertEqual(start(None), [])
+        for none in ({}, {"bos_token": None}, {"bos_token": "B", "add_bos_token": False}):
+            self.assertEqual(start(none), [], none)
+        for one in ({"bos_token": "B"}, {"bos_token": {"content": "B"}, "add_bos_token": True}):
+            self.assertEqual(start(one), [ord("B") % 97], one)
+        with self.assertRaises(SystemExit):
+            start({"bos_token": "BB"})
 
     def test_a_variant_can_run_its_own_build(self):
         other = os.path.join(self.tmp, "gaudium-branch")

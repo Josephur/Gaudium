@@ -101,6 +101,24 @@ def tokenize(gaudium, model_dir, text):
     return [int(x) for x in m.group(1).split(",") if x.strip()]
 
 
+def text_start(gaudium, model_dir):
+    """The tokens a text starts with: the begin token of a tokenizer that has one and does not say it adds none.
+    `--tokenize` leaves it out, and a model trained with it does not read a text without it."""
+    try:
+        with open(os.path.join(model_dir, "tokenizer_config.json"), encoding="utf-8") as f:
+            tc = json.load(f)
+    except FileNotFoundError:
+        return []
+    bos = tc.get("bos_token")
+    bos = bos.get("content") if isinstance(bos, dict) else bos
+    if not bos or tc.get("add_bos_token") is False:
+        return []
+    ids = tokenize(gaudium, model_dir, bos)
+    if len(ids) != 1:
+        raise SystemExit(f"quality: the begin token {bos!r} is {len(ids)} tokens")
+    return ids
+
+
 def write_ids(path, ids):
     with open(path, "w") as f:
         f.write(",".join(str(i) for i in ids) + "\n")
@@ -216,7 +234,7 @@ class Suite:
             ids += part[:a.ppl_tokens]
             names.append(name)
         pre, rest = os.path.join(self.inp, "texts.prefix.ids"), os.path.join(self.inp, "texts.rest.ids")
-        write_ids(pre, ids[:PREFIX_TOKENS])
+        write_ids(pre, text_start(a.gaudium, self.model_dir) + ids[:PREFIX_TOKENS])
         write_ids(rest, ids[PREFIX_TOKENS:])
         prep["texts"].append({"name": "+".join(names), "prefix": pre, "rest": rest, "scored": len(ids) - PREFIX_TOKENS})
         # the chars per token of this tokenizer on the haystack, measured on a sample
@@ -323,32 +341,33 @@ class Suite:
     def one_load(self, v, prep, ref_stream):
         """The three parts in one engine process: the free prompts, then the agreement prompt and the texts forced."""
         res = {"variant": v["name"], "failures": [], "ppl": []}
-        free, texts = 1 + len(prep["needles"]), prep["texts"]
+        needles, texts = prep["needles"], prep["texts"]
         ref = "@0"      # the reference scores the stream it has just written
         if ref_stream is not None:
             ref = os.path.join(self.inp, "reference-stream.ids")
             write_ids(ref, ref_stream)
         cmd = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
-               "--prompt-file", prep["agree"]] + [x for n in prep["needles"] for x in ("--also-prompt-file", n["path"])]
-        cmd += ["--also-prompt-file", prep["agree"]] + [x for t in texts for x in ("--also-prompt-ids-file", t["prefix"])]
-        cmd += [x for f in ["-"] * free + [ref] + [t["rest"] for t in texts] for x in ("--force-tokens-file", f)]
+               "--prompt-file", prep["agree"]] + [x for t in texts for x in ("--also-prompt-ids-file", t["prefix"])]
+        cmd += [x for f in [n["path"] for n in needles] + [prep["agree"]] for x in ("--also-prompt-file", f)]
+        # the engine's order of requests: the first, the token-ID ones, the text ones
+        cmd += [x for f in ["-"] + [t["rest"] for t in texts] + ["-"] * len(needles) + [ref] for x in ("--force-tokens-file", f)]
         rc, log = self.run(self.engine(v, cmd), f"{v['name']}-all")
         if self.a.dry_run:
             return res
         streams = [[int(x) for x in m.split(",") if x.strip()] for m in TOKENS_RE.findall(log)]
         forced = [(int(n), int(d)) for n, d in FORCED_RE.findall(log)]
         nll = [(float(a), float(b), int(n), float(t)) for a, b, n, t in NLL_RE.findall(log)]
-        want = [len(ref_stream if ref_stream is not None else streams[0] if streams else [])] + [t["scored"] for t in texts]
-        if rc != 0 or len(streams) != free + len(want) or [f[0] for f in forced] != want or [n[2] for n in nll] != want:
+        want = [t["scored"] for t in texts] + [len(ref_stream if ref_stream is not None else streams[0] if streams else [])]
+        if rc != 0 or len(streams) != 1 + len(needles) + len(want) or [f[0] for f in forced] != want or [n[2] for n in nll] != want:
             # a score counts only from a complete run
             res["failures"].append(f"exit {rc}, {len(streams)} streams, {[n[2] for n in nll]} of {want} tokens scored")
             return res
         res["stream"] = streams[0]
         res["needles"] = [{"tokens": n["tokens"], "depth": n["depth"], "found": any(contains(s, f) for f in n["forms"])}
-                          for n, s in zip(prep["needles"], streams[1:])]
-        res["agree"] = {"positions": want[0], "disagree": forced[0][1], "agreement": 1 - forced[0][1] / max(1, want[0]), "nll": nll[0][0]}
+                          for n, s in zip(needles, streams[1 + len(texts):])]
+        res["agree"] = {"positions": want[-1], "disagree": forced[-1][1], "agreement": 1 - forced[-1][1] / max(1, want[-1]), "nll": nll[-1][0]}
         res["ppl"] = [{"text": t["name"], "nll": a, "ppl": b, "tokens": n, "top1": top / 100}
-                      for t, (a, b, n, top) in zip(texts, nll[1:])]
+                      for t, (a, b, n, top) in zip(texts, nll)]
         return res
 
     def variant(self, v, prep, ref_stream):
