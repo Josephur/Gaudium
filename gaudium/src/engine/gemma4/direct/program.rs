@@ -4,10 +4,12 @@
 //! layer, and that layer. Each layer of a step has buffers of its own, so the only bytes a step
 //! program writes twice are the residual stream's. A step's programs exist once per width of a
 //! ladder of chunk counts ([`widths`]): the pass runs those of the narrowest width that holds its
-//! positions, and the softmax masks the keys past them. A prompt tile runs one program per layer,
-//! or per part of a global layer, over the tile's shared buffers; there a global layer's
-//! attention runs one program per chunk of its cache, and one program per chunk count merges the
-//! chunks.
+//! positions, and the softmax masks the keys past them. A prompt tile runs one program per unit
+//! ([`Unit`]: a sliding layer, or a global layer's front or tail) over buffers its layers share;
+//! programs of a few chunks each and one merge per chunk count run between a global layer's two
+//! units. Two tiles run as pairs: one program holds a unit of the first tile and the unit before
+//! it of the second, interleaved so that the kernels of one run beside the matrix work of the
+//! other ([`Prog::beside`]).
 //!
 //! The end of a sublayer (its norm and the residual) and the norm of the next one's input are one
 //! kernel, so a layer finds its normed input in `Acts::h` and leaves the next layer's there.
@@ -18,6 +20,7 @@
 use super::kernels::{rows, Bind, Front, Kernels};
 use super::plan::{Acts, Layout, CHUNK, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
+use crate::engine::direct_list::merge_pair_by;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Dag, Node, Operation},
@@ -44,7 +47,31 @@ pub(crate) struct Prog {
     /// Earlier accesses not yet covered by a later write: (bytes, operation, written).
     seen: Vec<(Span, usize, bool)>,
     marks: Vec<(usize, String)>,
+    /// Estimated duration of each operation in tenths of a microsecond.
+    time: Vec<u32>,
+    /// The first operation of the second of two tiles that share the program.
+    second: Option<usize>,
 }
+
+/// Estimated duration of an operation, in tenths of a microsecond, from the bytes it touches. The
+/// estimates only rank the ways to interleave two tiles; every order computes the same.
+fn estimate(op: &Operation, reads: &[Span], writes: &[Span]) -> u32 {
+    let bytes = |v: &[Span]| v.iter().map(|s| s.bytes() as f64).sum::<f64>();
+    let t = match op {
+        Operation::Tpc(_) => (bytes(reads) + bytes(writes)) / TPC_BYTES,
+        // C[n][m] = A[n][k] B[k][m] takes n k m products, the root of the three element counts'
+        // product. An f32 result has half the elements per byte.
+        _ => {
+            let wide = if matches!(op, Operation::Gemm(_)) { 8.0 } else { 16.0 };
+            (reads.iter().chain(writes).map(|s| s.bytes() as f64).product::<f64>() / wide).sqrt() / MME_PRODUCTS
+        }
+    };
+    (t as u32).max(1)
+}
+
+/// What the kernels and the matrix engines get through in a tenth of a microsecond.
+const TPC_BYTES: f64 = 1.0e5;
+const MME_PRODUCTS: f64 = 1.8e7;
 
 impl Prog {
     /// Names the operations from here on in a refused program's error.
@@ -68,13 +95,25 @@ impl Prog {
         self.seen.retain(|(s, _, _)| !writes.iter().any(|x| x.contains(*s)));
         self.seen.extend(reads.iter().map(|&s| (s, at, false)));
         self.seen.extend(writes.iter().map(|&s| (s, at, true)));
+        self.time.push(estimate(&op, reads, writes));
         self.nodes.push(Node { op, after });
     }
 
+    /// One matrix product that takes several operations.
     fn extend(&mut self, ops: Vec<Operation>, reads: &[Span], writes: &[Span]) {
+        let (at, parts) = (self.nodes.len(), ops.len().max(1) as u32);
         for op in ops {
             self.push(op, reads, writes);
         }
+        for t in &mut self.time[at..] {
+            *t = (*t / parts).max(1);
+        }
+    }
+
+    /// The operations from here on belong to a second tile: it shares no byte that either writes
+    /// with the first, and the two are interleaved to keep both engines busy.
+    pub(crate) fn beside(&mut self) {
+        self.second = Some(self.nodes.len());
     }
 
     /// Each operation's name for a timing report: the mark it falls under and its kind.
@@ -101,11 +140,27 @@ impl Prog {
     /// The program's nodes with the matrix engine's inferred edges added. `reuse` lists every
     /// span the program writes more than once.
     pub(crate) fn finish(self, b: Bind<'_, '_>, reuse: &[Span], what: &str) -> Result<Vec<Node>> {
-        use crate::engine::direct_trace::{edges, edges_by, skip, thin};
-        let nodes = match b {
-            Bind::Card(b) => edges(b, self.nodes, reuse, &self.marks, what)?,
-            Bind::Host(data) => edges_by(|n| Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()), self.nodes, &self.marks, what)?,
+        use crate::engine::direct_trace::{edges_by, skip, thin};
+        let infer = |n: Vec<Node>| match b {
+            Bind::Card(b) => b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()),
+            Bind::Host(data) => Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()),
         };
+        let Self { mut nodes, marks, mut time, second, .. } = self;
+        let Some(at) = second else {
+            return Ok(thin(edges_by(infer, nodes, &marks, what)?, skip()?));
+        };
+        let mut later = nodes.split_off(at);
+        for n in &mut later {
+            for a in &mut n.after {
+                *a = a.checked_sub(at).ok_or_else(|| format!("{what}: the second tile waits for the first"))?;
+            }
+        }
+        let late = time.split_off(at);
+        let (early_marks, late_marks): (Vec<_>, Vec<_>) = marks.into_iter().partition(|m| m.0 < at);
+        let late_marks: Vec<_> = late_marks.into_iter().map(|(i, m)| (i - at, m)).collect();
+        let streams = [(edges_by(infer, nodes, &early_marks, what)?, time), (edges_by(infer, later, &late_marks, what)?, late)];
+        let score = |_: &Operation, t: u32| t;
+        let nodes = merge_pair_by(infer, streams, Some(&score)).map_err(|e| format!("{what}: {e}"))?;
         Ok(thin(nodes, skip()?))
     }
 }
@@ -132,11 +187,17 @@ impl Emit<'_> {
         lead(s, u64::from(n) * u64::from(self.hp()) * 2)
     }
 
-    /// The spans a pass rewrites: the residual stream, a tile's normed layer input (the first
-    /// layer's program writes its own and the next one's) and the token ids.
+    /// The spans a program may write more than once: the residual stream, a tile's normed layer
+    /// input (the first layer's program writes its own and the next one's), the token ids, and the
+    /// score and weight buffers that consecutive chunks take in turn.
     pub(crate) fn reuse(&self) -> Vec<Span> {
-        let mut v = self.l.x.to_vec();
-        v.extend([self.l.tile.h, self.l.ids]);
+        let mut v = Vec::new();
+        for a in &self.l.tile {
+            v.extend(a.flow.x);
+            v.extend([a.h, a.flow.ids]);
+        }
+        v.extend(self.l.glob.scores);
+        v.extend(self.l.glob.probs);
         v
     }
 
@@ -153,8 +214,8 @@ impl Emit<'_> {
     pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark("embed");
         let l = self.l;
-        let ids = lead(l.ids, u64::from(n) * 4)?;
-        let (emb, x0) = (self.hidden(l.emb, n)?, self.hidden(l.x[0], n)?);
+        let ids = lead(a.flow.ids, u64::from(n) * 4)?;
+        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.flow.x[0], n)?);
         let op = self.k.embed(b, l.embed.span, ids, emb, self.hp(), l.embed.n, n)?;
         p.push(op, &[l.embed.span, ids], &[emb]);
         let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
@@ -203,7 +264,7 @@ impl Emit<'_> {
             qn: w.qn,
             kn,
             rope,
-            cursor: l.cursor,
+            cursor: a.flow.cursor,
             qb,
             kc: kv.k,
             vc: kv.v,
@@ -215,7 +276,7 @@ impl Emit<'_> {
             rv: pairs.div_ceil(128) as u32,
             positions: l.ctx,
         };
-        let cur = lead(l.cursor, 4)?;
+        let cur = lead(a.flow.cursor, 4)?;
         let mut reads = vec![qrows, krows, w.qn, kn, rope.0, rope.1, cur];
         reads.extend(vrows);
         let op = self.k.front(b, &f, n, 0)?;
@@ -241,7 +302,7 @@ impl Emit<'_> {
         let all = |s: Span, el: u64| lead(s, rs * u64::from(nkv) * el);
         let (sc, pr) = (all(rg.scores, 4)?, all(rg.probs, 2)?);
         let st = lead(rg.stats, u64::from(r) * u64::from(nkv) * 512)?;
-        let cur = lead(l.cursor, 4)?;
+        let cur = lead(a.flow.cursor, 4)?;
         let op = self.k.soft_ring(b, [sc, cur, pr, st], ring, r, nkv, n, d.window as u32)?;
         p.push(op, &[sc, cur], &[pr, st]);
         for g in 0..u64::from(nkv) {
@@ -256,33 +317,84 @@ impl Emit<'_> {
 
     /// `nch` chunks of a global layer's attention from chunk `first`: scores, weights, and each
     /// chunk's partial output and statistics. The scores and weights use the leading batches of
-    /// their buffers.
+    /// buffer pair `slot`.
     // TODO(rusty-bends-overhaul): chunk c of the cache meets score, weight, partial and statistics
     // batches of its own; partials and statistics are indexed by the chunk, not by the program.
-    pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, n: u32, first: u32, nch: u32) -> Result<()> {
-        p.mark(format!("layer {layer} chunks {first}..{}", first + nch));
-        let (l, d) = (self.l, &self.l.d);
-        let kv = l.kv[layer].ok_or("a global layer without a cache")?;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chunks(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, nch: u32) -> Result<()> {
+        self.score(p, layer, n, first, nch, 0)?;
+        self.weigh(p, b, a, n, first, nch, 0)?;
+        self.gather(p, layer, n, first, nch, 0)
+    }
+
+    /// A tile's chunks `first..first + count` of a global layer, one after the other: the matrix
+    /// engine scores a chunk in one buffer pair while the kernels weigh the chunk before it in the
+    /// other.
+    // TODO(rusty-bends-overhaul): chunk i uses pair i % 2, and is scored only after chunk i - 2's
+    // weights are gathered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chunk_run(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, count: u32) -> Result<()> {
+        let slot = |c: u32| ((c - first) % 2) as usize;
+        for c in first..first + count {
+            if c == first {
+                self.score(p, layer, n, c, 1, slot(c))?;
+            }
+            self.weigh(p, b, a, n, c, 1, slot(c))?;
+            if c + 1 < first + count {
+                self.score(p, layer, n, c + 1, 1, slot(c + 1))?;
+            }
+            self.gather(p, layer, n, c, 1, slot(c))?;
+        }
+        Ok(())
+    }
+
+    /// Bytes of one kv head's query rows (bf16), chunk keys (bf16) and scores (elements), the kv
+    /// heads and the query rows per head of an `n`-row pass over a global layer.
+    fn chunk_shape(&self, n: u32) -> ([u64; 3], [u32; 3]) {
+        let d = &self.l.d;
         let (nkv, dh) = d.heads(true);
         let (nkv, dh) = (nkv as u32, dh as u32);
-        let gq = d.nh as u32 / nkv;
-        let r = gq * n;
-        let (rq, rk, rs) = (u64::from(r) * u64::from(dh), u64::from(CHUNK) * u64::from(dh), u64::from(r) * u64::from(CHUNK));
-        let gl = l.glob;
-        let batches = u64::from(nkv) * u64::from(nch);
-        let at = u64::from(first) * u64::from(nkv);
-        for i in 0..batches {
+        let r = d.nh as u32 / nkv * n;
+        let (r64, dh64, c) = (u64::from(r), u64::from(dh), u64::from(CHUNK));
+        ([r64 * dh64 * 2, c * dh64 * 2, r64 * c], [nkv, dh, r])
+    }
+
+    fn score(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("layer {layer} chunks {first}..{} scores", first + nch));
+        let kv = self.l.kv[layer].ok_or("a global layer without a cache")?;
+        let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
+        let gl = self.l.glob;
+        let at = u64::from(first * nkv);
+        for i in 0..u64::from(nkv * nch) {
             let g = i % u64::from(nkv);
-            let (q, k, s) = (part(gl.qb, g * rq * 2, rq * 2)?, part(kv.k, (at + i) * rk * 2, rk * 2)?, part(gl.scores, i * rs * 4, rs * 4)?);
+            let (q, k, s) = (part(gl.qb, g * rq, rq)?, part(kv.k, (at + i) * rk, rk)?, part(gl.scores[slot], i * rs * 4, rs * 4)?);
             p.extend(f32_rows(r, dh, CHUNK, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
         }
-        let (sc, pr) = (lead(gl.scores, rs * batches * 4)?, lead(gl.probs, rs * batches * 2)?);
-        let st = part(gl.stats, at * u64::from(r) * 512, batches * u64::from(r) * 512)?;
-        let cur = lead(l.cursor, 4)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn weigh(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("chunks {first}..{} weights", first + nch));
+        let ([_, _, rs], [nkv, _, r]) = self.chunk_shape(n);
+        let gl = self.l.glob;
+        let batches = u64::from(nkv * nch);
+        let (sc, pr) = (lead(gl.scores[slot], rs * batches * 4)?, lead(gl.probs[slot], rs * batches * 2)?);
+        let st = part(gl.stats, u64::from(first * nkv) * u64::from(r) * 512, batches * u64::from(r) * 512)?;
+        let cur = lead(a.flow.cursor, 4)?;
         let op = self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, r, nkv, n, first * CHUNK, nch)?;
         p.push(op, &[sc, cur], &[pr, st]);
-        for i in 0..batches {
-            let (pg, v, o) = (part(gl.probs, i * rs * 2, rs * 2)?, part(kv.v, (at + i) * rk * 2, rk * 2)?, part(gl.part, (at + i) * rq * 4, rq * 4)?);
+        Ok(())
+    }
+
+    fn gather(&self, p: &mut Prog, layer: usize, n: u32, first: u32, nch: u32, slot: usize) -> Result<()> {
+        p.mark(format!("layer {layer} chunks {first}..{} values", first + nch));
+        let kv = self.l.kv[layer].ok_or("a global layer without a cache")?;
+        let ([rq, rk, rs], [nkv, dh, r]) = self.chunk_shape(n);
+        let gl = self.l.glob;
+        let at = u64::from(first * nkv);
+        for i in 0..u64::from(nkv * nch) {
+            let (pg, v, o) = (part(gl.probs[slot], i * rs * 2, rs * 2)?, part(kv.v, (at + i) * rk, rk)?, part(gl.part, (at + i) * rq * 2, rq * 2)?);
             p.extend(f32_rows(r, CHUNK, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
         }
         Ok(())
@@ -305,6 +417,26 @@ impl Emit<'_> {
         Ok(())
     }
 
+    /// One unit of a prompt tile on the buffers `a`.
+    pub(crate) fn unit(&self, p: &mut Prog, b: Bind<'_, '_>, u: Unit, a: &Acts) -> Result<()> {
+        let (Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer }) = u;
+        if layer == 0 && !matches!(u, Unit::Tail { .. }) {
+            self.embed(p, b, 0, a, TILE)?;
+        }
+        match u {
+            Unit::Sliding { .. } => {
+                self.pre(p, b, layer, a, TILE)?;
+                self.ring(p, b, layer, a, TILE)?;
+                self.post(p, b, layer, a, a.h, TILE)
+            }
+            Unit::Front { .. } => {
+                self.pre(p, b, layer, a, TILE)?;
+                self.chunk_run(p, b, layer, a, TILE, 0, 1)
+            }
+            Unit::Tail { .. } => self.post(p, b, layer, a, a.h, TILE),
+        }
+    }
+
     /// The rest of `layer` after its attention core (`a.core`): output projection and its
     /// residual, the MLP, its residual and the layer scalar into `x[0]`, and the next layer's
     /// input norm into `next` (after the last layer the final norm).
@@ -319,7 +451,7 @@ impl Emit<'_> {
         }
         let shape = [self.hid(), n, self.hp()];
         self.project(p, b, a.core, w.o, a.o, n)?;
-        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(l.x[0], n)?, self.hidden(l.x[1], n)?, self.hidden(a.h2, n)?);
+        let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.flow.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.hidden(a.h2, n)?);
         let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape)?;
         p.push(op, &[o, w.w_pa, x0, w.w_post], &[x1, h2]);
         self.project(p, b, a.h2, w.gate, a.gate, n)?;
@@ -337,11 +469,12 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// A tile's normed row `sel` (of the last layer's `tile.h`) as the readout's input.
-    pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
+    /// The normed row `sel` of a tile (the last layer leaves the tile's in `a.h`) as the readout's
+    /// input.
+    pub(crate) fn select(&self, p: &mut Prog, b: Bind<'_, '_>, a: &Acts) -> Result<()> {
         p.mark("select");
         let l = self.l;
-        let (h, sel, fin) = (self.hidden(l.tile.h, TILE)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
+        let (h, sel, fin) = (self.hidden(a.h, TILE)?, lead(l.sel, 4)?, self.hidden(l.fin, 1)?);
         let op = self.k.embed(b, h, sel, fin, self.hp(), TILE, 1)?;
         p.push(op, &[h, sel], &[fin]);
         Ok(())
@@ -357,7 +490,7 @@ impl Emit<'_> {
         let (lg, cp) = (lead(l.logits, u64::from(vocab) * 2)?, lead(l.capped, u64::from(vocab) * 2)?);
         let op = self.k.softcap(b, lg, cp, vocab, 1, self.cap)?;
         p.push(op, &[lg], &[cp]);
-        let id = lead(l.ids, 4)?;
+        let id = lead(l.tile[0].flow.ids, 4)?;
         let op = self.k.argmax(b, cp, id, vocab, 1)?;
         p.push(op, &[cp], &[id]);
         Ok(())
@@ -378,6 +511,44 @@ pub(crate) fn groups(d: &crate::engine::gemma4::G4Dims) -> Vec<std::ops::Range<u
         }
     }
     out
+}
+
+/// The chunks one prompt program covers after a global layer's first.
+pub(crate) const RUN: u32 = 4;
+
+/// A prompt tile's programs, in order. Between a global layer's front, which ends with chunk 0 of
+/// its cache, and its tail run the programs of its other chunks and their merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unit {
+    /// A sliding layer.
+    Sliding { layer: usize },
+    /// The `global`-th global layer.
+    Front { layer: usize, global: usize },
+    Tail { layer: usize },
+}
+
+// TODO(rusty-bends-overhaul): with the second tile one unit behind the first, a layer's keys and
+// values of the first tile are written before the second tile's rows read them, and the global
+// buffers are never held by both.
+pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
+    let mut global = 0;
+    let mut out = Vec::new();
+    for layer in 0..d.n_layers {
+        if d.is_global(layer) {
+            out.extend([Unit::Front { layer, global }, Unit::Tail { layer }]);
+            global += 1;
+        } else {
+            out.push(Unit::Sliding { layer });
+        }
+    }
+    out
+}
+
+/// The blocks that cover chunks `1..nch`, in order: each block's index and how many of its chunks.
+// TODO(rusty-bends-overhaul): block i covers chunks 1 + RUN i .. 1 + RUN i + len, and the blocks
+// cover 1..nch once each.
+pub(crate) fn chunk_blocks(nch: u32) -> impl Iterator<Item = (usize, usize)> {
+    (1..nch).step_by(RUN as usize).enumerate().map(move |(i, first)| (i, RUN.min(nch - first) as usize))
 }
 
 /// The chunk counts a step has programs for, ascending to `chunks`: every count up to 8, then
@@ -414,6 +585,32 @@ mod tests {
             let g = groups(&d);
             assert_eq!(g.iter().cloned().flatten().collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
             assert!(g.iter().all(|r| r.clone().filter(|&l| d.is_global(l)).count() <= 1));
+        }
+    }
+
+    #[test]
+    fn two_tiles_one_unit_apart_never_share_the_global_buffers_and_read_written_keys() {
+        for spec in [b12(), b31()] {
+            let d = super::super::plan::dims(&spec).unwrap();
+            let u = units(&d);
+            let layer = |u: Unit| match u {
+                Unit::Sliding { layer } | Unit::Front { layer, .. } | Unit::Tail { layer } => layer,
+            };
+            assert_eq!(u.iter().filter(|x| !matches!(x, Unit::Tail { .. })).map(|&x| layer(x)).collect::<Vec<_>>(), (0..d.n_layers).collect::<Vec<_>>());
+            for w in u.windows(2) {
+                // The first tile runs w[1] beside the second tile's w[0]: never two fronts, and
+                // the first tile wrote the keys of w[0]'s layer in an earlier program.
+                assert!(!matches!((w[0], w[1]), (Unit::Front { .. }, Unit::Front { .. })));
+                assert!(layer(w[0]) < layer(w[1]) || matches!((w[0], w[1]), (Unit::Front { .. }, Unit::Tail { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_blocks_cover_every_chunk_after_the_first_once() {
+        for nch in 1..=64u32 {
+            let got: Vec<u32> = chunk_blocks(nch).flat_map(|(i, len)| (0..len as u32).map(move |c| 1 + RUN * i as u32 + c)).collect();
+            assert_eq!(got, (1..nch).collect::<Vec<_>>(), "{nch}");
         }
     }
 

@@ -123,7 +123,7 @@ impl BatchLaneServer for Server {
         // The input position whose readout picks the next token.
         let at = lane.prompt.len() + lane.generated.len() - 1;
         if lane.generated.is_empty() {
-            r.prefill(&lane.prompt, &owner.lease, |done| owner.live.prefill_progress(done)).map_err(|e| format!("prompt: {e}"))?;
+            r.prefill(&lane.prompt, true, &owner.lease, |done| owner.live.prefill_progress(done)).map_err(|e| format!("prompt: {e}"))?;
         } else {
             r.step(at as u32, &owner.lease).map_err(|e| format!("decode position {at}: {e}"))?;
         }

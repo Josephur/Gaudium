@@ -3,8 +3,8 @@
 //! against a host reference computed in f32 from the checkpoint's own weights in their natural
 //! order (rounded to bf16 where the card stores bf16). Then the whole model generates greedily.
 use super::engine::admit;
-use super::plan::TILE;
-use super::program::{groups, Prog};
+use super::plan::{CHUNK, TILE};
+use super::program::{groups, units, Prog, Unit};
 use super::runtime::{Builder, Probe, Resident};
 use crate::engine::direct_owner::Owner;
 use crate::engine::qwen4::direct::device::Lease;
@@ -208,7 +208,7 @@ fn compare(card: &[Vec<f32>], want: &[Vec<f32>]) -> (f64, f64) {
 /// Rows `0..n` of `x[0]`, the hidden channels only.
 fn rows_of_x(res: &mut Resident, n: usize) -> Reply<Vec<Vec<f32>>> {
     let (hp, hid) = (res.layout.hp as usize, res.layout.d.hid as usize);
-    let raw = res.read(res.layout.x[0], (n * hp * 2) as u64).map_err(|e| e.to_string())?;
+    let raw = res.read(res.layout.tile[0].flow.x[0], (n * hp * 2) as u64).map_err(|e| e.to_string())?;
     Ok(raw.chunks(hp * 2).map(|row| bf16s(&row[..hid * 2])).collect())
 }
 
@@ -239,19 +239,21 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
 }
 
 /// The check's own programs: a tile and a step of sliding layer `sl`, and of global layer `gl`
-/// around the load's chunk and merge programs.
+/// (in a tile around the load's merge and tail programs).
 pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
     vec![
         (format!("check tile layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
-            let a = &e.l.tile;
+            let a = &e.l.tile[0];
             e.embed(p, b, sl, a, TILE)?;
             e.pre(p, b, sl, a, TILE)?;
             e.ring(p, b, sl, a, TILE)?;
             e.post(p, b, sl, a, a.h, TILE)
         })),
         (format!("check tile layer {gl} front"), Box::new(move |e, p: &mut Prog, b| {
-            e.embed(p, b, gl, &e.l.tile, TILE)?;
-            e.pre(p, b, gl, &e.l.tile, TILE)
+            let a = &e.l.tile[0];
+            e.embed(p, b, gl, a, TILE)?;
+            e.pre(p, b, gl, a, TILE)?;
+            e.chunk_run(p, b, gl, a, TILE, 0, 1)
         })),
         (format!("check step layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
             let a = &e.l.step[sl];
@@ -264,7 +266,7 @@ pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
             let a = &e.l.step[gl];
             e.embed(p, b, gl, a, 1)?;
             e.pre(p, b, gl, a, 1)?;
-            e.chunks(p, b, gl, 1, 0, 1)?;
+            e.chunks(p, b, gl, a, 1, 0, 1)?;
             e.merge(p, b, a, 1, 1)?;
             e.post(p, b, gl, a, e.l.fin, 1)
         })),
@@ -275,13 +277,17 @@ pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
 /// markers, and prints every dispatch with the operations it ran.
 fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]) {
     let last = groups(&res.layout.d).len() - 1;
+    let front = units(&res.layout.d).iter().position(|u| matches!(u, Unit::Front { .. })).unwrap_or(1);
     let named = |i: usize| (Probe::Own(&progs[i].0), Some(&progs[i].1));
     let runs = [
         ("step sliding layer", named(2)),
         ("step global layer", named(3)),
         ("tile sliding layer", named(0)),
         ("tile global front", named(1)),
-        ("tile chunk", (Probe::TileChunk { global: 0, chunk: 0 }, None)),
+        ("two tiles, sliding layers", (Probe::Pair(2), None)),
+        ("two tiles, global front beside sliding layer", (Probe::Pair(front), None)),
+        ("two tiles, global tail beside its front", (Probe::Pair(front + 1), None)),
+        ("tile run of 3 chunks", (Probe::Run(3), None)),
         ("step first program", (Probe::Step(0), None)),
         ("step last program", (Probe::Step(last), None)),
     ];
@@ -309,6 +315,7 @@ fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]
 #[allow(clippy::too_many_arguments)]
 fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, [sl, gl]: [usize; 2], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
     let lease = &owner.lease;
+    let tail = units(d).iter().position(|&u| u == Unit::Tail { layer: gl }).ok_or("no tail unit")?;
     let progs = res.probes(&cfg.kernels_dir, probes(sl, gl)).map_err(|e| e.to_string())?;
     let measured = (|| -> Reply<Vec<(usize, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         let mut out = Vec::new();
@@ -316,7 +323,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
             (sl, vec![Probe::Own(&progs[0].0)], vec![Probe::Own(&progs[2].0)]),
             (
                 gl,
-                vec![Probe::Own(&progs[1].0), Probe::TileChunk { global: 0, chunk: 0 }, Probe::TileMerge(1), Probe::TilePost(gl)],
+                vec![Probe::Own(&progs[1].0), Probe::TileMerge(1), Probe::Unit(tail)],
                 vec![Probe::Own(&progs[3].0)],
             ),
         ] {
@@ -364,11 +371,28 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
             }
         }
     }
-    // The whole model, greedy, from position 0.
     let prompt: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+    // Two tiles at once only reorder the work of each alone: the logits agree in every bit. The
+    // lengths end in the second tile of a pair and in a tile of its own, past the first chunk
+    // where the load has more.
+    let past = if res.layout.chunks() > 1 { CHUNK as usize } else { 0 };
+    for n in [past + 2 * TILE as usize - 60, past + 2 * TILE as usize + 60] {
+        let long: Vec<u32> = prompt.iter().copied().cycle().take(n).collect();
+        let mut read = |paired: bool| -> Reply<(Vec<u8>, f64)> {
+            let pf = res.prefill(&long, paired, lease, |_| {}).map_err(|e| format!("prompt of {n} (paired {paired}): {e}"))?;
+            Ok((res.logits().map_err(|e| e.to_string())?, pf.ms))
+        };
+        let ((alone, ms1), (pairs, ms2)) = (read(false)?, read(true)?);
+        let same = alone == pairs;
+        println!("[g4-direct-check] prompt of {n}: tiles alone {ms1:.1} ms, in pairs {ms2:.1} ms, logits {}", if same { "identical PASS" } else { "differ FAIL" });
+        if !same {
+            failed.push(format!("paired tiles over {n} tokens"));
+        }
+    }
+    // The whole model, greedy, from position 0.
     let max_new = (max_new as usize).clamp(1, (res.layout.ctx as usize).saturating_sub(prompt.len()));
     let t0 = Instant::now();
-    let pf = res.prefill(&prompt, lease, |_| {}).map_err(|e| format!("prompt: {e}"))?;
+    let pf = res.prefill(&prompt, true, lease, |_| {}).map_err(|e| format!("prompt: {e}"))?;
     let mut tok = res.token().map_err(|e| e.to_string())?;
     let ttft = t0.elapsed().as_secs_f64() * 1e3;
     let mut out = vec![tok];
