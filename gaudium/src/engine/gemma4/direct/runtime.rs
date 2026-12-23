@@ -435,6 +435,8 @@ pub(crate) struct Beside<'a> {
     /// The image input, with the embedder's sizes in the layout.
     pub(super) images: Option<(G4vDims, Soft)>,
     pub(super) draft: Option<(&'a G4SpecCfg, Draft)>,
+    /// The runs of tokens its readouts mask.
+    pub(super) suppress: Vec<[u32; 2]>,
 }
 
 /// Timing of one prompt.
@@ -453,9 +455,9 @@ impl Resident {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let Beside { bytes: beside, tapping, images, draft } = beside;
+        let Beside { bytes: beside, tapping, images, draft, suppress } = beside;
         let (drafter, draft) = draft.unzip();
-        let extra = Extra { soft: images.map(|(_, z)| z), draft };
+        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
@@ -887,7 +889,7 @@ mod tests {
         for (spec, ctx, soft, k) in [(b12(), 4096, None, 0), (b12(), 12288, soft, 4), (b31(), 8192, None, 0)] {
             let d = plan::dims(&spec).unwrap();
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist12().decoder_dims(&d), k });
-            let extra = Extra { soft, draft };
+            let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
             let ops = host_check(&d, ctx, &extra, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
             assert!(ops > 0);

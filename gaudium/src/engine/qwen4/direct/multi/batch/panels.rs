@@ -555,7 +555,7 @@ mod tests {
                     assert_eq!(plane, b.tensor(&name, true).unwrap());
                     assert!(plane.overlaps(scratch) && !plane.overlaps(model));
                     // Striped steps may reuse a plane only in a later drained section.
-                    let section = if p.striped_indexer { layer / 10 } else { 0 };
+                    let section = p.drained_sections().map_or(0, |n| layer / 40usize.div_ceil(n));
                     assert!(spans.iter().all(|&(part, s)| section != part || !plane.overlaps(s)));
                     spans.push((section, plane));
                 }

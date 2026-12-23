@@ -86,8 +86,8 @@ fn recorded(record: &[u8], read: &[i32], fresh: Lane) -> Result<Lane> {
     let [pos, odd, prev, slot, rp_first, ref rest @ ..] = n[..] else {
         return Err("a saved prompt without its lane".into());
     };
-    let ring = RING as usize;
-    if pos != read.len() || pos > fresh.limit || odd > 1 || !(1..=ring).contains(&prev) || slot >= prev || rp_first > pos || rest.iter().any(|&w| w != 0) {
+    // (a prompt block may be wider than the ring: its lane settled at slot 0)
+    if pos != read.len() || pos > fresh.limit || odd > 1 || !(1..=pos).contains(&prev) || slot >= prev.min(RING as usize) || rp_first > pos || rest.iter().any(|&w| w != 0) {
         return Err("the lane of a saved prompt is not one of this engine".into());
     }
     let mut lane = Lane { pos, odd: odd == 1, prev, slot, rp_first, device_rp_first: None, ..fresh };
@@ -289,12 +289,18 @@ mod tests {
             assert!(recorded(&record(&lane), &prompt[..64 * blocks], Lane::with_limit(&cfg, 32)).is_err());
             assert!(recorded(&record(&lane), &prompt[..64 * blocks + 1], fresh()).is_err());
         }
-        let good = record(&fresh());
+        // a tile wider than the ring, settled
+        let mut lane = fresh();
+        lane.advance(&prompt[..256], 256, true).unwrap();
+        (lane.odd, lane.slot) = (false, 0);
+        let (good, read) = (record(&lane), &prompt[..256]);
         assert_eq!(good.len(), RECORD);
-        for (word, value) in [(1, 2), (2, 0), (2, 65), (3, 1), (4, 1), (5, 1), (15, 1)] {
+        let back = recorded(&good, read, fresh()).unwrap();
+        assert_eq!((back.pos, back.odd, back.prev, back.slot, back.rp_first), (256, false, 256, 0, 256));
+        for (word, value) in [(0, 255), (1, 2), (2, 0), (2, 257), (3, 64), (4, 257), (5, 1), (15, 1u64)] {
             let mut bad = good.clone();
-            bad[8 * word] = value;
-            assert!(recorded(&bad, &[], fresh()).is_err(), "{word} {value}");
+            bad[8 * word..][..8].copy_from_slice(&value.to_le_bytes());
+            assert!(recorded(&bad, read, fresh()).is_err(), "{word} {value}");
         }
     }
 

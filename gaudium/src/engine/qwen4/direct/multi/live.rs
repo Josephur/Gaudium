@@ -3,9 +3,10 @@ mod image;
 mod kept;
 mod request;
 pub(super) mod reset;
+mod settle;
 mod speculate;
 mod taps;
-use super::super::planner::WIDTHS;
+use super::super::planner::{Commit, WIDTHS};
 use super::*;
 use crate::engine::direct_vit::qwen_vl::Site;
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
@@ -85,7 +86,7 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit)
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true])
     }
 
     fn with_vision(
@@ -96,6 +97,9 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         vision: bool,
         prefill_commit: bool,
+        // The state parities to prepare programs for ([`settle`]: a prompt width that commits
+        // its state needs only the even one).
+        parities: &[bool],
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
@@ -135,7 +139,7 @@ impl<'a> Pair<'a> {
         let mut pairs = [Vec::new(), Vec::new()];
         let prepared = (|| -> Result<_> {
             let mut counts = None;
-            for odd in [false, true] {
+            for &odd in parities {
                 lease.verify()?;
                 let b = Bound {
                     p,
@@ -273,6 +277,8 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
+    /// Set when the prompt widths hold only their even programs.
+    settle: Option<settle::Settle>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -358,7 +364,18 @@ impl Session<'_, '_> {
         if let Some(sl) = &self.shortlist {
             sl.verify(self.s)?;
         }
+        if let Some(settle) = &self.settle {
+            settle.verify(self.s)?;
+        }
         Ok(())
+    }
+    /// After a full prompt tile of `t` rows: the lane goes on even at slot 0, when the prompt
+    /// widths hold only their even programs. A tile that committed nothing stays as it is.
+    fn settle(&mut self, l: &mut Lane, t: usize, committed: bool) -> Result<()> {
+        match &self.settle {
+            Some(settle) if committed => settle.tile(self.s, l, t),
+            _ => Ok(()),
+        }
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
         self.step_with(l, input, None, None).map(|(r, _)| r)
@@ -369,6 +386,9 @@ impl Session<'_, '_> {
             return Err("stop requested between steps".into());
         }
         let t = input.len();
+        if l.odd && self.pairs.iter().any(|p| p.plan.rows == t as u64 && p.programs[1].is_empty()) {
+            self.settle.as_ref().ok_or("an odd lane on an even-only width")?.turn(self.s, l)?;
+        }
         let pair = self
             .pairs
             .iter()
@@ -561,7 +581,7 @@ impl Setup {
         })?;
         let Memory { draft, scratch, slot, config, report } = Memory::of(spec, pins, dir, &plans, taps, site, slots)?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
-        let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
+        let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest) && dir.is_some();
         let libraries = plans
             .iter()
             .map(|p| proof(p, pins, prefill_commit))
@@ -613,7 +633,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit)
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true])
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -652,6 +672,8 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
+            // Set once the prompt widths are in.
+            settle: None,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -866,31 +888,26 @@ fn short_of_pages(e: &str) -> bool {
 
 impl<'a, 'b> Resident<'a, 'b> {
     /// Adds the planned prompt widths after every other program of the load: widest first, each
-    /// kept only if both its parities find shared command pages, so a context whose programs
-    /// grow with it keeps the widest tiles that fit instead of failing. The GDN prefill commit
-    /// runs only with the 64-row width loaded. Returns the widths it loaded.
-    // TODO(rusty-bends-overhaul): a prompt width is loaded only if its whole pair prepared; a
-    // failed pair leaves no program behind, and a pair commits only if its own kernels do.
+    /// kept only if its programs find shared command pages, so a context whose programs grow
+    /// with it keeps the widest tiles that fit instead of failing. With the GDN prefill commit a
+    /// width needs its even program only ([`settle`]). Returns the widths it loaded.
+    // TODO(rusty-bends-overhaul): a prompt width is loaded only if every program of it prepared;
+    // a failed width leaves no program behind, and every loaded width commits its state or none.
     pub(in crate::engine::qwen4::direct) fn add_prompt_widths(&mut self, setup: &'b Setup) -> Result<Vec<u64>> {
         let vision = self.vision.is_some();
         let s = &mut self.session;
         let mut wide: Vec<(&'b RowsPlan, &'b Library)> =
             setup.plans.iter().zip(&setup.libraries).filter(|(p, _)| prompt_only(p.rows)).collect();
         wide.sort_by_key(|(p, _)| std::cmp::Reverse(p.rows));
-        let mut commit = setup.prefill_commit;
+        let commit = setup.prefill_commit;
+        let parities: &[bool] = if commit { &[false] } else { &[false, true] };
         let mut loaded = Vec::new();
-        for (p, planned) in wide {
+        for (p, lib) in wide {
             s.lease.verify()?;
-            let fresh;
-            let lib = if commit == setup.prefill_commit {
-                planned
-            } else {
-                fresh = proof(p, &setup.pins, commit)?;
-                &fresh
-            };
+            let before = s.s.free_command_pages();
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             // The target pair, then the drafter's programs for the same width: both or neither.
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit) {
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit, parities) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -909,7 +926,11 @@ impl<'a, 'b> Resident<'a, 'b> {
                 Err(e) => Err(e),
             };
             match added {
-                Ok(()) => loaded.push(p.rows),
+                Ok(()) => {
+                    loaded.push(p.rows);
+                    let pages = before.saturating_sub(s.s.free_command_pages());
+                    eprintln!("[gaudium] Qwen4 Direct T{} prompt tiles take {pages} command pages", p.rows);
+                }
                 Err(e) if short_of_pages(&e.to_string()) => eprintln!(
                     "[gaudium] Qwen4 Direct T{} prompt tiles: no room in the command pages ({} free), left out",
                     p.rows,
@@ -917,9 +938,9 @@ impl<'a, 'b> Resident<'a, 'b> {
                 ),
                 Err(e) => return Err(format!("Direct prompt width T{}: {e}", p.rows).into()),
             }
-            if p.rows == 64 && !loaded.contains(&64) {
-                commit = false;
-            }
+        }
+        if s.pairs.iter().any(|p| p.programs[1].is_empty()) {
+            s.settle = Some(settle::Settle::prepare(s, &loaded).map_err(|e| format!("Direct prompt state copies: {e}"))?);
         }
         eprintln!(
             "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
@@ -930,6 +951,8 @@ impl<'a, 'b> Resident<'a, 'b> {
                 "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
                 replay::GDN_F32RC_FILE
             );
+        }
+        if s.pairs.iter().any(|p| p.commits && p.plan.rows == 64) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
                 group::GROUP_TRIM,
@@ -1067,7 +1090,7 @@ mod setup_tests {
             }
         }
         // A served load also holds a card vision tower and the NIC observatory buffers: at 1M
-        // its prompt tile narrows to what fits beside them instead of the load failing.
+        // every prompt width still fits beside them.
         let vs = crate::vision::VisionSpec::from_model_dir(&model).unwrap();
         let tower = crate::engine::direct_vit::Tower {
             routed: true,
@@ -1080,6 +1103,6 @@ mod setup_tests {
         let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
         let planned = Memory::of(&spec, &pins, Some(&drafter), &s.plans, Some(&taps), Some(&site), 0).unwrap().planned();
         eprintln!("served ctx={ctx} widths={widths:?} planned={:.2}GiB", planned as f64 / (1u64 << 30) as f64);
-        assert!(planned <= hbm_limit().unwrap() && widths.len() < 6);
+        assert!(planned <= hbm_limit().unwrap() && widths == WIDTHS);
     }
 }
