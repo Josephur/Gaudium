@@ -164,8 +164,10 @@ pub(crate) struct Flow {
 pub(crate) struct Soft {
     /// Soft tokens of the largest image.
     pub(crate) budget: u32,
-    /// Values of one input row, and the embedder's width.
-    pub(crate) values: u32,
+    /// Values of one input row of the embedder's dense product. None behind a vision tower, whose
+    /// rows go straight to the projection.
+    pub(crate) values: Option<u32>,
+    /// The width of the projection's rows.
     pub(crate) hid: u32,
     /// Samples of a clip's soft token, on a load that takes audio.
     pub(crate) samples: Option<u32>,
@@ -178,18 +180,24 @@ impl Soft {
     }
 }
 
-/// The image embedder's two matrices and the rows between them. A clip's rows go through the same
+/// The first product of an embedder without a tower: its matrix `[hid][values]`, the normed input
+/// rows bf16 `[rows][values]` and their product f32 `[rows][hid]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dense {
+    pub(crate) w: Mat,
+    pub(crate) x: Span,
+    pub(crate) sum: Span,
+}
+
+/// The image embedder's matrices and the rows between them. A clip's rows go through the same
 /// buffers of the last product, with a matrix of their own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Embedder {
     pub(crate) size: Soft,
-    /// Dense `[hid][values]` and the projection to the decoder's width.
-    pub(crate) dense: Mat,
+    pub(crate) dense: Option<Dense>,
+    /// The projection to the decoder's width.
     pub(crate) proj: Mat,
     pub(crate) audio: Option<Mat>,
-    /// Normed input rows bf16 `[rows][values]` and their dense product f32 `[rows][hid]`.
-    pub(crate) x: Span,
-    pub(crate) sum: Span,
     /// Normed rows bf16 `[rows][proj.k]` and the soft tokens bf16 `[rows][proj.n]`.
     pub(crate) n: Span,
     pub(crate) out: Span,
@@ -563,8 +571,9 @@ impl Layout {
         // are as wide as the decoder's.
         let soft_w = match soft {
             Some(z) if z.budget > 0 && z.budget <= TILE => {
-                let (n, k) = (u64::from(z.hid), u64::from(z.values));
-                let dense = Mat { span: vec(&mut a, n * k * bf, &mut w)?, n: z.hid, k: z.values, src: [z.hid, z.values], fp8: false };
+                let n = u64::from(z.hid);
+                let mut whole = |k: u32| Ok::<_, String>(Mat { span: vec(&mut a, n * u64::from(k) * bf, &mut w)?, n: z.hid, k, src: [z.hid, k], fp8: false });
+                let dense = z.values.map(&mut whole).transpose()?;
                 let proj = mat(&mut a, hid, n, &mut w)?;
                 let audio = z.samples.map(|s| mat(&mut a, hid, u64::from(s), &mut w)).transpose()?;
                 if let Some(m) = audio.filter(|m| m.k > proj.k) {
@@ -657,7 +666,8 @@ impl Layout {
             .map(|(size, dense, proj, audio)| -> Result<Embedder, String> {
                 let r = u64::from(size.rows());
                 let mut rows = |w: u32, el: u64| vec(&mut a, r * u64::from(w) * el, &mut ab);
-                Ok(Embedder { size, dense, proj, audio, x: rows(size.values, bf)?, sum: rows(size.hid, 4)?, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
+                let dense = dense.map(|w| Ok::<_, String>(Dense { w, x: rows(w.k, bf)?, sum: rows(size.hid, 4)? })).transpose()?;
+                Ok(Embedder { size, dense, proj, audio, n: rows(proj.k, bf)?, out: rows(proj.n, bf)? })
             })
             .transpose()?;
         // A draft pass runs alone, one row on the first tile's flow, with buffers by layer.

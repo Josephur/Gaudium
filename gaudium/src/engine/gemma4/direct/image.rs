@@ -3,7 +3,9 @@
 //!
 //! The unified sizes (12B) have no vision tower: a soft token is a function of its own 48 x 48
 //! pixels. Its two matrix products run on the card, the norms and the position rows between them
-//! on the host, rounded where the reference rounds. A soft token of a clip is a frame of its samples,
+//! on the host, rounded where the reference rounds. The larger sizes put a vision tower in front:
+//! the shared encoder ([`crate::engine::direct_vit`]) runs its layers on the card, and the host
+//! embeds the patches and pools the rows. A soft token of a clip is a frame of its samples,
 //! through the same norm and one product.
 //!
 //! In the sliding layers the rows of an image attend each other both ways. A tile whose rows
@@ -14,22 +16,22 @@ use super::plan::{Embedder, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
 use crate::engine::direct_audio::Clip;
-use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, G4vGeo};
-use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, G4vDims, G4vKind};
+use crate::engine::direct_vit::{DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
+use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_tensor, G4vGeo};
+use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, G4vDims, G4vKind};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
-use crate::vision::host_vit::{host_vision_threads, layer_norm_rows, LayerNormWeights};
+use crate::vision::host_vit::{gemm_bf16_linear, host_vision_threads, layer_norm_rows, LayerNormWeights, PackedLinear};
 use crate::vision::PreparedImage;
+use g2cf_exec::runtime::dag::DagSession;
 use std::sync::Arc;
 
 /// The embedder's sizes on a load with the image input `geo`, and clips of `samples` a soft token.
 pub(super) fn sizes(geo: &G4vGeo, samples: Option<u64>) -> std::result::Result<Soft, String> {
-    if geo.d.kind != G4vKind::Unified {
-        return Err("Gemma 4 Direct runs the image input of the unified sizes; this one's vision tower is not there yet, so load it text only (--no-vision when serving)".into());
-    }
     let word = |n: u64| u32::try_from(n).map_err(|_| "Gemma 4 Direct image sizes past 32 bits".to_string());
-    let soft = Soft { budget: word(geo.budget)?, values: word(geo.d.row_len())?, hid: word(geo.d.hid)?, samples: samples.map(word).transpose()? };
+    let values = (geo.d.kind == G4vKind::Unified).then(|| word(geo.d.row_len())).transpose()?;
+    let soft = Soft { budget: word(geo.budget)?, values, hid: word(geo.d.hid)?, samples: samples.map(word).transpose()? };
     if soft.budget > TILE {
         return Err(format!(
             "Gemma 4 Direct reads an image inside one prompt tile of {TILE} rows; --vision-max-patches {} lets one take {} (at most {})",
@@ -41,52 +43,187 @@ pub(super) fn sizes(geo: &G4vGeo, samples: Option<u64>) -> std::result::Result<S
     Ok(soft)
 }
 
-/// The host's share of the embedder.
+/// The vision tower in front of the embedder, for the largest image of `geo`; none of the unified
+/// sizes.
+pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> {
+    let d = &geo.d;
+    if d.kind != G4vKind::Tower {
+        return Ok(None);
+    }
+    if d.clipped {
+        return Err("Gemma 4 Direct does not run a vision tower with clipped projections yet, so load this one text only (--no-vision when serving)".into());
+    }
+    let word = |n: u64| u32::try_from(n).map_err(|_| "Gemma 4 vision tower sizes past 32 bits".to_string());
+    let patches = geo.budget * d.ppt();
+    Tower::check_patches(patches)?;
+    Ok(Some(Tower {
+        form: Form::Sandwich,
+        width: word(d.hid)?,
+        heads: word(d.nh)?,
+        head_dim: word(d.dh)?,
+        // one half of a head turns with the patch's column, the other with its row
+        turns: 2,
+        mlp: word(d.inter)?,
+        whole: vec![true; d.layers as usize],
+        eps: d.eps,
+        gelu_tanh: true,
+        slots: Tower::loop_slots(patches),
+        merge: word(d.ppt())?,
+        adapter: vec![],
+        adapter_tanh: false,
+        activations: 0,
+        routed: false,
+        loops: true,
+    }))
+}
+
+type Reply<T> = std::result::Result<T, String>;
+
+fn bf16s(store: &SafetensorsStore, name: &str, n: u64) -> Reply<Vec<u16>> {
+    Ok(bf16_vals(&bf16_of(store, name, n)?).collect())
+}
+
+fn f32s(store: &SafetensorsStore, name: &str, n: u64) -> Reply<Vec<f32>> {
+    Ok(bf16s(store, name, n)?.into_iter().map(bf16_to_f32).collect())
+}
+
+/// Uploads the checkpoint's tower.
+pub(super) fn load_tower(vit: &DirectVit, session: &mut DagSession, store: &SafetensorsStore, d: &G4vDims) -> Result<()> {
+    let layer = |i: usize| -> Reply<LayerWeights> {
+        let name = |kind: &str| -> Reply<(String, u64)> {
+            let (name, n) = layer_tensor(d, kind).ok_or_else(|| format!("no vision tensor {kind}"))?;
+            Ok((format!("model.vision_tower.encoder.layers.{i}.{name}"), n))
+        };
+        let gain = |kind: &str| name(kind).and_then(|(name, n)| f32s(store, &name, n));
+        let norm = |kind: &str| Ok::<_, String>(Norm { weight: gain(kind)?, bias: vec![] });
+        let dense = |kind: &str, inputs: u64| {
+            let (name, n) = name(kind)?;
+            Projection::new(bf16s(store, &name, n)?, inputs as usize, vec![])
+        };
+        let h = d.hid;
+        Ok(LayerWeights {
+            norm1: norm("in_w")?,
+            qkv: [dense("q_W", h)?, dense("k_W", h)?, dense("v_W", h)?],
+            out: dense("o_W", h)?,
+            norm2: norm("pfin_w")?,
+            up: dense("up_W", h)?,
+            down: dense("down_W", d.inter)?,
+            sandwich: Some(SandwichWeights { query: gain("qn_w")?, key: gain("kn_w")?, attended: gain("pa_w")?, down: gain("pf_w")?, gate: dense("gate_W", h)? }),
+        })
+    };
+    vit.load(session, layer, None, &[])
+}
+
+/// The host's share of the image input.
 pub(super) struct Encoder {
     d: G4vDims,
-    norms: [LayerNormWeights; 3],
-    bias: Vec<f32>,
     positions: Vec<u16>,
+    share: Share,
+}
+
+enum Share {
+    /// The norms around the embedder's dense product, and its bias.
+    Unified { norms: [LayerNormWeights; 3], bias: Vec<f32> },
+    /// What comes before and behind the tower's layers: the patch projection, and the bias and scale
+    /// that standardise a pooled row.
+    Tower { patch: PackedLinear, standard: Option<[Vec<f32>; 2]> },
 }
 
 impl Encoder {
-    pub(super) fn load(store: &SafetensorsStore, d: G4vDims) -> std::result::Result<Self, String> {
-        let raw = |name: &str, n: u64| -> std::result::Result<Vec<u16>, String> { Ok(bf16_vals(&bf16_of(store, &format!("model.vision_embedder.{name}"), n)?).collect()) };
-        let f32s = |name: &str, n: u64| -> std::result::Result<Vec<f32>, String> { Ok(raw(name, n)?.into_iter().map(bf16_to_f32).collect()) };
-        let norm = |name: &str, n: u64| -> std::result::Result<LayerNormWeights, String> { Ok(LayerNormWeights { w: f32s(&format!("{name}.weight"), n)?, b: f32s(&format!("{name}.bias"), n)?, eps: LN_EPS }) };
-        Ok(Self {
-            norms: [norm("patch_ln1", d.row_len())?, norm("patch_ln2", d.hid)?, norm("pos_norm", d.hid)?],
-            bias: f32s("patch_dense.bias", d.hid)?,
-            positions: raw("pos_embedding", d.npos * 2 * d.hid)?,
-            d,
-        })
-    }
-
-    /// `bf16(LayerNorm(x))` of whole rows.
-    fn norm(&self, which: usize, x: &[u16]) -> Vec<u16> {
-        let ln = &self.norms[which];
-        let dim = ln.w.len();
-        let wide: Vec<f32> = x.iter().map(|&v| bf16_to_f32(v)).collect();
-        let mut out = vec![0f32; wide.len()];
-        layer_norm_rows(&wide, &mut out, ln, x.len() / dim, dim, host_vision_threads().min(16), &|| false);
-        out.into_iter().map(f32_to_bf16_rne).collect()
+    pub(super) fn load(store: &SafetensorsStore, d: G4vDims) -> Reply<Self> {
+        let (share, positions) = match d.kind {
+            G4vKind::Unified => {
+                let at = |name: &str| format!("model.vision_embedder.{name}");
+                let norm = |name: &str, n: u64| -> Reply<LayerNormWeights> {
+                    Ok(LayerNormWeights { w: f32s(store, &at(&format!("{name}.weight")), n)?, b: f32s(store, &at(&format!("{name}.bias")), n)?, eps: LN_EPS })
+                };
+                let norms = [norm("patch_ln1", d.row_len())?, norm("patch_ln2", d.hid)?, norm("pos_norm", d.hid)?];
+                (Share::Unified { norms, bias: f32s(store, &at("patch_dense.bias"), d.hid)? }, at("pos_embedding"))
+            }
+            G4vKind::Tower => {
+                let at = |name: &str| format!("model.vision_tower.{name}");
+                let w = bf16_of(store, &at("patch_embedder.input_proj.weight"), d.hid * d.row_len())?;
+                let patch = PackedLinear::from_bf16_bytes(&w, &vec![0; d.hid as usize * 2], d.hid as usize, d.row_len() as usize);
+                let standard = d.standardize.then(|| Ok::<_, String>([f32s(store, &at("std_bias"), d.hid)?, f32s(store, &at("std_scale"), d.hid)?])).transpose()?;
+                (Share::Tower { patch, standard }, at("patch_embedder.position_embedding_table"))
+            }
+        };
+        Ok(Self { positions: bf16s(store, &positions, 2 * d.npos * d.hid)?, share, d })
     }
 
     /// The soft tokens of `im`: bf16 rows as wide as the decoder's padded hidden rows.
     pub(super) fn encode(&self, r: &mut Resident, e: &Embedder, im: &PreparedImage, lease: &Lease) -> Result<Vec<u16>> {
-        let (rows, pool, hid) = (im.n_tokens(), self.d.pool as usize, self.d.hid as usize);
-        if rows == 0 || rows > e.size.budget as usize || im.pixels.len() != rows * e.size.values as usize {
+        let (rows, hid) = (im.n_tokens(), self.d.hid as usize);
+        // a tower reads patches, the unified sizes the merged patch of a soft token
+        let inputs = if self.d.kind == G4vKind::Tower { im.n_patches() } else { rows };
+        if rows == 0 || rows > e.size.budget as usize || im.pixels.len() != inputs * self.d.row_len() as usize {
             return Err(format!("an image of {rows} soft tokens and {} values for an embedder of {}", im.pixels.len(), e.size.budget).into());
         }
-        let sum = r.soft_dense(&self.norm(0, &im.pixels), lease)?;
-        let dense: Vec<u16> = sum[..rows * hid].iter().zip(self.bias.iter().cycle()).map(|(s, b)| f32_to_bf16_rne(s + b)).collect();
-        let at = merged_positions(&self.positions, self.d.npos as usize, hid, im.grid_h / pool, im.grid_w / pool)?;
-        let placed: Vec<u16> = self.norm(1, &dense).iter().zip(&at).map(|(&x, &p)| f32_to_bf16_rne(bf16_to_f32(x) + bf16_to_f32(p))).collect();
-        let normed = rms_norm(&self.norm(2, &placed), hid, self.d.eps, e.proj.k as usize);
-        let mut out = r.soft_project(&normed, lease)?;
+        let input = match &self.share {
+            Share::Unified { norms, bias } => {
+                let sum = r.soft_dense(&layer_norm(&norms[0], &im.pixels), lease)?;
+                let dense: Vec<u16> = sum[..rows * hid].iter().zip(bias.iter().cycle()).map(|(s, b)| f32_to_bf16_rne(s + b)).collect();
+                let pool = self.d.pool as usize;
+                let at = merged_positions(&self.positions, self.d.npos as usize, hid, im.grid_h / pool, im.grid_w / pool)?;
+                let placed: Vec<u16> = layer_norm(&norms[1], &dense).iter().zip(&at).map(|(&x, &p)| f32_to_bf16_rne(bf16_to_f32(x) + bf16_to_f32(p))).collect();
+                layer_norm(&norms[2], &placed)
+            }
+            Share::Tower { .. } => {
+                lease.before_program()?;
+                let Resident { session, vit, .. } = &mut *r;
+                self.tower_rows(session, vit.as_ref().ok_or("this load has no vision tower")?, im)?
+            }
+        };
+        let mut out = r.soft_project(&rms_norm(&input, hid, self.d.eps, e.proj.k as usize), lease)?;
         out.truncate(rows * e.proj.n as usize);
         finite(out)
     }
+
+    /// The pooled rows of `im` behind the tower's layers.
+    fn tower_rows(&self, session: &mut DagSession, vit: &DirectVit, im: &PreparedImage) -> Result<Vec<u16>> {
+        let Share::Tower { patch, standard } = &self.share else { return Err("this checkpoint has no vision tower".into()) };
+        let mut patches = Some(self.patches(patch, im)?);
+        let front = |_| patches.take().unwrap_or_else(|| unreachable!("one image a run"));
+        let pool = |_, rows: &[u16]| pooled(rows, self.d.hid as usize, self.d.ppt() as usize, standard.as_ref());
+        let done = vit.run(session, &[im.n_patches()], front, pool, &|| false)?;
+        Ok(done.and_then(|mut v| v.pop()).ok_or("the vision tower returned no rows")?)
+    }
+
+    /// The rows that enter the tower's first layer, in pooling order, and their rotations.
+    fn patches(&self, patch: &PackedLinear, im: &PreparedImage) -> Reply<Patches> {
+        let (n, d) = (im.n_patches(), &self.d);
+        let at = tower_positions(&self.positions, d.npos as usize, d.hid as usize, im.grid_h, im.grid_w, d.pool as usize)?;
+        let pixels: Vec<f32> = im.pixels.iter().map(|&v| bf16_to_f32(v)).collect();
+        let mut rows: Vec<f32> = at.into_iter().map(bf16_to_f32).collect();
+        gemm_bf16_linear(&pixels, patch, &mut rows, n, true, host_vision_threads().min(16), &|| false);
+        let [cos, sin] = tower_pairs(d, im.grid_h, im.grid_w);
+        Ok(Patches { rows, cos, sin, windows: vec![n] })
+    }
+}
+
+/// `bf16(LayerNorm(x))` of whole rows.
+fn layer_norm(ln: &LayerNormWeights, x: &[u16]) -> Vec<u16> {
+    let dim = ln.w.len();
+    let wide: Vec<f32> = x.iter().map(|&v| bf16_to_f32(v)).collect();
+    let mut out = vec![0f32; wide.len()];
+    layer_norm_rows(&wide, &mut out, ln, x.len() / dim, dim, host_vision_threads().min(16), &|| false);
+    out.into_iter().map(f32_to_bf16_rne).collect()
+}
+
+/// The mean of every `ppt` consecutive rows of `hid` values, times `sqrt(hid)`, then
+/// `(x - bias) scale` where the tower standardises its rows; BF16 where the reference rounds.
+// TODO(rusty-bends-overhaul): row i of the result is a function of rows i ppt .. (i + 1) ppt.
+fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>) -> Vec<u16> {
+    let root = (hid as f32).sqrt();
+    let mut out = Vec::with_capacity(rows.len() / ppt);
+    for block in rows.chunks_exact(hid * ppt) {
+        for c in 0..hid {
+            let sum: f32 = block[c..].iter().step_by(hid).map(|&v| bf16_to_f32(v)).sum();
+            let x = bf16_to_f32(f32_to_bf16_rne(sum / ppt as f32)) * root;
+            out.push(f32_to_bf16_rne(standard.map_or(x, |[bias, scale]| (x - bias[c]) * scale[c])));
+        }
+    }
+    out
 }
 
 /// The soft tokens of `clip`, as [`Encoder::encode`] gives an image's; `eps` is the norm's.
@@ -296,10 +433,77 @@ mod tests {
     }
 
     #[test]
-    fn a_tower_or_an_image_wider_than_a_tile_is_refused() {
-        let one = |kind| -> std::result::Result<Soft, String> { sizes(&super::super::tests::geo(kind, 280), Some(640)) };
-        assert_eq!(one(G4vKind::Unified).unwrap(), Soft { budget: 280, values: 6912, hid: 3840, samples: Some(640) });
-        assert!(one(G4vKind::Tower).unwrap_err().contains("tower"));
+    fn rows_are_pooled_by_soft_token_and_then_standardised() {
+        // two soft tokens of three rows of four values: means 2 and 20, times sqrt(4)
+        let rows: Vec<u16> = [1.0f32, 2.0, 3.0, 10.0, 20.0, 30.0].iter().flat_map(|&v| [f32_to_bf16_rne(v); 4]).collect();
+        let f = |v: Vec<u16>| v.into_iter().map(bf16_to_f32).collect::<Vec<_>>();
+        assert_eq!(f(pooled(&rows, 4, 3, None)), [[4.0; 4], [40.0; 4]].concat());
+        let standard = [vec![0.0, 1.0, 2.0, 3.0], vec![1.0, 2.0, 0.5, 4.0]];
+        assert_eq!(f(pooled(&rows, 4, 3, Some(&standard))), [4.0, 6.0, 1.0, 4.0, 40.0, 78.0, 19.0, 148.0]);
+    }
+
+    /// The tower on the card and the host's share against the rows of
+    /// `tests/data/vision/gemma4/make_gemma4_refs.py`, the embedder's matrix on the host. Needs
+    /// `GAUDIUM_VIT_MODEL`, `GAUDIUM_VIT_REFS` (its output directory), `GAUDIUM_KERNELS`,
+    /// `GAUDIUM_H6` and the card.
+    #[test]
+    #[ignore = "needs the card"]
+    fn card_tower_matches_a_reference() {
+        use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
+        use crate::vision::{preprocess::prepare_image, RgbImage};
+        let (model, refs, kernels) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_VIT_REFS"), path("GAUDIUM_KERNELS"));
+        let mut cfg = crate::engine::EngineConfig::new(model.clone(), kernels.clone());
+        cfg.vision_max_patches = 2520;
+        let geo = G4vGeo::plan(&cfg).unwrap().unwrap();
+        let (d, tower) = (geo.d.clone(), tower(&geo).unwrap().unwrap());
+        let store = SafetensorsStore::open(&model).unwrap();
+        let (k, n) = (d.hid as usize, crate::engine::model_spec(&model).unwrap().hidden as usize);
+        let w = bf16_of(&store, "model.embed_vision.embedding_projection.weight", (k * n) as u64).unwrap();
+        let project = PackedLinear::from_bf16_bytes(&w, &vec![0; n * 2], n, k);
+        let encoder = Encoder::load(&store, d.clone()).unwrap();
+        let mut images: Vec<_> = std::fs::read_dir(&refs).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "ppm")).collect();
+        images.sort();
+        assert!(!images.is_empty(), "no reference image");
+        let mut worst = 1f64;
+        on_card(&model, std::slice::from_ref(&tower), |session, live| {
+            let before = session.free_command_pages();
+            let vit = DirectVit::open(session, &kernels, tower.clone()).unwrap();
+            eprintln!("{} command pages", before - session.free_command_pages());
+            load_tower(&vit, session, &store, &d).unwrap();
+            live.set_phase("prefill", "encoding images");
+            for file in &images {
+                let im = prepare_image(&RgbImage::load_ppm(file).unwrap(), &geo.spec).unwrap();
+                let mut runs = (0..2).map(|_| {
+                    let t0 = std::time::Instant::now();
+                    let rows = encoder.tower_rows(session, &vit, &im).unwrap();
+                    let (all, Share::Tower { patch, .. }) = (t0.elapsed(), &encoder.share) else { panic!("no tower") };
+                    let t0 = std::time::Instant::now();
+                    encoder.patches(patch, &im).unwrap();
+                    eprintln!("{} patches in {:.1} ms, of which the host's rows for the first layer {:.1}", im.n_patches(), all.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+                    rows
+                });
+                let (first, again) = (runs.next().unwrap(), runs.next().unwrap());
+                assert!(first == again, "two runs of one image differ");
+                let normed: Vec<f32> = rms_norm(&first, k, d.eps, k).into_iter().map(bf16_to_f32).collect();
+                let mut out = vec![0f32; im.n_tokens() * n];
+                gemm_bf16_linear(&normed, &project, &mut out, im.n_tokens(), true, host_vision_threads().min(16), &|| false);
+                let got: Vec<u16> = out.into_iter().map(f32_to_bf16_rne).collect();
+                let want: Vec<u16> = std::fs::read(file.with_extension("soft.bf16")).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                let c = cosines(&got, &want, n);
+                eprintln!("{}: {} soft tokens, cosine mean {:.6} lowest {:.6}", file.display(), im.n_tokens(), c[0], c[1]);
+                std::fs::write(file.with_extension("got.bf16"), got.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                worst = worst.min(c[0]);
+            }
+            vit.release(session);
+        });
+        assert!(worst > 0.99, "{worst}");
+    }
+
+    #[test]
+    fn an_image_wider_than_a_tile_is_refused() {
+        let one = |kind, samples| sizes(&super::super::tests::geo(kind, 280), samples);
+        assert_eq!(one(G4vKind::Unified, Some(640)).unwrap(), Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
+        assert_eq!(one(G4vKind::Tower, None).unwrap(), Soft { budget: 280, values: None, hid: 1152, samples: None });
         assert!(sizes(&super::super::tests::geo(G4vKind::Unified, 1120), None).unwrap_err().contains("--vision-max-patches"));
     }
 }

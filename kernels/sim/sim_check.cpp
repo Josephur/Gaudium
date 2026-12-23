@@ -2161,7 +2161,148 @@ static std::string case_mg_sigmoid(Glue& g) {
     return "";
 }
 
+// ---- the vision encoder's kernels for layers with norms before and after each half (engine/direct_vit) --------------------
+// The f32 position of bf16 lane b of a 128-lane block in a converted pair of vectors.
+static size_t vit_lane(size_t b) { return b / 128 * 128 + (b & 1) * 64 + (b % 128) / 2; }
+
+static std::string vit_near(Buf& got, const std::vector<double>& want, const char* what) {
+    size_t off = 0;
+    int32_t worst = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const int32_t d = bf16_ulps(got.bf16()[i], f32_to_bf16(static_cast<float>(want[i])));
+        off += d != 0;
+        worst = std::max(worst, d);
+    }
+    // near a cancellation the f32 sum of two rotated products may land a few units off
+    if (off * 200 > want.size() || worst > 8)
+        return std::string(what) + ": " + std::to_string(off) + " of " + std::to_string(want.size()) + " values differ, by up to " + std::to_string(worst) + " units";
+    return "";
+}
+
+static std::string case_vit_normheads(Glue& g) {
+    constexpr size_t H = 16, N = 256, E = 72;  // heads, patches, elements of a head
+    constexpr double eps = 1e-6;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.f, 3.f);
+    for (uint32_t rows : {0u, 1u}) {
+        Buf y(DATA_BF16, {128 * H, N}), w(DATA_F32, {128}), cs(DATA_F32, {128, N}), o(DATA_BF16, {128, N, H});
+        std::vector<double> weight(128, 0.0);
+        for (size_t e = 0; e < E; ++e) w.f32()[vit_lane(e)] = weight[e] = 0.5 + 0.01 * e;
+        for (size_t n = 0; n < N; ++n)
+            for (size_t p = 0; p < 64; ++p) {
+                const double a = p < E / 2 ? 0.37 * n / (p + 1) : 0.0;
+                cs.f32()[n * 128 + p] = std::cos(a);
+                cs.f32()[n * 128 + 64 + p] = std::sin(a);
+            }
+        std::vector<double> want(128 * N * H, 0.0);
+        for (size_t n = 0; n < N; ++n)
+            for (size_t h = 0; h < H; ++h) {
+                uint16_t* row = y.bf16() + (n * H + h) * 128;
+                double sum = 0;
+                // one head of zeros: its norm is the epsilon's
+                for (size_t e = 0; e < E; ++e) {
+                    row[e] = n == 5 && h == 3 ? 0 : f32_to_bf16(normal(rng));
+                    sum += std::pow(double(bf16_to_f32(row[e])), 2);
+                }
+                const double r = 1.0 / std::sqrt(sum / E + eps);
+                const size_t l = n % 128, dst = !rows ? n : n - l + (l < 64 ? 2 * l : 2 * (l - 64) + 1);
+                for (size_t p = 0; p < 64; ++p) {
+                    const double c = cs.f32()[n * 128 + p], s = cs.f32()[n * 128 + 64 + p];
+                    const double a = bf16_to_f32(row[2 * p]) * r * weight[2 * p], b = bf16_to_f32(row[2 * p + 1]) * r * weight[2 * p + 1];
+                    want[(h * N + dst) * 128 + 2 * p] = a * c - b * s;
+                    want[(h * N + dst) * 128 + 2 * p + 1] = b * c + a * s;
+                }
+            }
+        const float inv = 1.f / E, e = float(eps);
+        uint32_t bits[2];
+        memcpy(bits, &inv, 4);
+        memcpy(bits + 1, &e, 4);
+        std::string err = simulate(g, "vit_normheads", {&y, &w, &cs}, {&o}, {bits[0], bits[1], rows}, nullptr, false, N);
+        if (err.empty()) err = vit_near(o, want, rows ? "rows in key order" : "rows in place");
+        if (!err.empty()) return err;
+    }
+    return "";
+}
+
+static std::string case_vit_sandwich(Glue& g) {
+    constexpr size_t C = 1152, N = 48;
+    constexpr double eps = 1e-6;
+    std::mt19937 rng(11);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    Buf x(DATA_F32, {C, N}), y(DATA_BF16, {C, N}), g1(DATA_F32, {C}), g2(DATA_F32, {C}), xo(DATA_F32, {C, N}), h(DATA_BF16, {C, N});
+    for (size_t c = 0; c < C; ++c) {
+        g1.f32()[vit_lane(c)] = 0.1f + 0.002f * c;
+        g2.f32()[vit_lane(c)] = 3.f - 0.002f * c;
+    }
+    std::vector<double> want(C * N);
+    double worst = 0;
+    std::vector<double> sums(C * N);
+    for (size_t n = 0; n < N; ++n) {
+        double yy = 0, xx = 0;
+        for (size_t c = 0; c < C; ++c) {
+            x.f32()[n * C + vit_lane(c)] = 40.f * normal(rng);
+            // a row of zeros leaves the stream as it was: the first norm runs that way
+            y.bf16()[n * C + c] = n == 1 ? 0 : f32_to_bf16(0.02f * (n + 1) * normal(rng));
+            yy += std::pow(double(bf16_to_f32(y.bf16()[n * C + c])), 2);
+        }
+        for (size_t c = 0; c < C; ++c) {
+            const double v = x.f32()[n * C + vit_lane(c)] + bf16_to_f32(y.bf16()[n * C + c]) / std::sqrt(yy / C + eps) * g1.f32()[vit_lane(c)];
+            sums[n * C + c] = v;
+            xx += v * v;
+        }
+        for (size_t c = 0; c < C; ++c) want[n * C + c] = sums[n * C + c] / std::sqrt(xx / C + eps) * g2.f32()[vit_lane(c)];
+    }
+    const float e = float(eps);
+    uint32_t bits;
+    memcpy(&bits, &e, 4);
+    std::string err = simulate(g, "vit_sandwich", {&x, &y, &g1, &g2}, {&xo, &h}, {bits}, nullptr, false, N);
+    if (!err.empty()) return err;
+    for (size_t n = 0; n < N; ++n)
+        for (size_t c = 0; c < C; ++c) worst = std::max(worst, std::fabs(xo.f32()[n * C + vit_lane(c)] - sums[n * C + c]));
+    if (worst > 1e-4) return "the stream is off by up to " + std::to_string(worst);
+    return vit_near(h, want, "normed rows");
+}
+
+// Both forms of the encoder's softmax on the same scores: the formula, zero outside a row's range, and the same bits.
+static std::string case_vit_softmax(Glue& g) {
+    constexpr size_t K = 2560, N = 24;
+    std::mt19937 rng(12);
+    std::normal_distribution<float> normal(0.f, 6.f);
+    Buf s(DATA_F32, {K, N}), r(DATA_I32, {2, N}), p(DATA_BF16, {K, N}), q(DATA_BF16, {K, N});
+    for (size_t i = 0; i < K * N; ++i) s.f32()[i] = normal(rng);
+    const int ranges[][2] = {{0, 2304}, {0, 1}, {1000, 1129}, {0, 2560}, {2559, 2560}, {64, 128}};
+    for (size_t n = 0; n < N; ++n)
+        for (int e = 0; e < 2; ++e) reinterpret_cast<int32_t*>(r.f32())[2 * n + e] = ranges[n % 6][e];
+    std::string err = simulate(g, "vit_softmax", {&s, &r}, {&p}, {}, nullptr, false, N);
+    if (err.empty()) err = simulate(g, "vit_softmax_held", {&s, &r}, {&q}, {}, nullptr, false, N);
+    if (!err.empty()) return err;
+    for (size_t n = 0; n < N; ++n) {
+        const size_t lo = ranges[n % 6][0], hi = ranges[n % 6][1];
+        double top = -1e30, sum = 0;
+        for (size_t k = lo; k < hi; ++k) top = std::max(top, double(s.f32()[n * K + k]));
+        for (size_t k = lo; k < hi; ++k) sum += std::exp(s.f32()[n * K + k] - top);
+        for (size_t k = 0; k < K; ++k) {
+            const size_t j = k % 128, at = n * K + k - j + (j < 64 ? 2 * j : 2 * j - 127);
+            const double want = k < lo || k >= hi ? 0 : std::exp(s.f32()[n * K + k] - top) / sum, got = bf16_to_f32(p.bf16()[at]);
+            if (p.bf16()[at] != q.bf16()[at]) return "the forms differ at key " + std::to_string(k) + " of row " + std::to_string(n);
+            if (std::fabs(got - want) > want * 0.0045 + 1e-30) return "key " + std::to_string(k) + " of row " + std::to_string(n) + " is " + std::to_string(got) + ", not " + std::to_string(want);
+        }
+    }
+    // the rows of one image alone, for the count
+    for (size_t n = 0; n < N; ++n) { reinterpret_cast<int32_t*>(r.f32())[2 * n] = 0; reinterpret_cast<int32_t*>(r.f32())[2 * n + 1] = 2304; }
+    err = simulate(g, "vit_softmax", {&s, &r}, {&p}, {}, nullptr, false, N);
+    const auto twice = g_cycles;
+    if (err.empty()) err = simulate(g, "vit_softmax_held", {&s, &r}, {&q}, {}, nullptr, false, N);
+    if (!err.empty()) return err;
+    if (p.bytes != q.bytes) return "the forms differ on whole blocks";
+    g_note = "24 rows of 2304 keys: " + std::to_string(g_cycles) + " cycles with the exponentials held, " + std::to_string(twice) + " without";
+    return "";
+}
+
 static const Case CASES[] = {
+    {"vit_softmax", case_vit_softmax},
+    {"vit_normheads", case_vit_normheads},
+    {"vit_sandwich", case_vit_sandwich},
     {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},

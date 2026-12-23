@@ -1,5 +1,5 @@
 //! The Qwen-VL towers (Qwen3.5 / 3.8, Qwen4) on the card.
-use super::{AdapterWeights, DirectVit, LayerWeights, Norm, Patches, Projection, Tower, VitTexts};
+use super::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
 use crate::vision::{
@@ -15,9 +15,11 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
     Tower::check_patches(max_patches)?;
     let n = |v: u64| u32::try_from(v).map_err(|_| "vision tower is too wide".to_string());
     Ok(Tower {
+        form: Form::PreNorm,
         width: n(vs.hidden)?,
         heads: n(vs.n_heads)?,
         head_dim: n(vs.head_dim())?,
+        turns: 1,
         mlp: n(vs.intermediate)?,
         whole: vec![true; vs.depth as usize],
         eps: LAYER_NORM_EPS,
@@ -28,6 +30,7 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         adapter_tanh: false,
         activations: 1,
         routed: false,
+        loops: false,
     })
 }
 
@@ -74,6 +77,7 @@ impl QwenVision {
                 norm2: norm(&format!("V{l}_n2"))?,
                 up: dense(&format!("V{l}_fc1"), h)?,
                 down: dense(&format!("V{l}_fc2"), vs.intermediate)?,
+                sandwich: None,
             })
         };
         let last = dense("V_m_fc2", vs.merged_width())?;
@@ -82,8 +86,8 @@ impl QwenVision {
             AdapterWeights { projection: dense("V_m_fc1", vs.merged_width())? },
             AdapterWeights { projection: last },
         ];
-        let vit = DirectVit::open(session, &VitTexts::load(kernels_dir)?, tower)?;
-        vit.load(session, layer, &norm("V_m_n")?, &adapter)?;
+        let vit = DirectVit::open(session, kernels_dir, tower)?;
+        vit.load(session, layer, Some(&norm("V_m_n")?), &adapter)?;
         Ok(Self { front: HostFront::load(&packer, vs)?, bias, vit, row: vs.patch_row() })
     }
 

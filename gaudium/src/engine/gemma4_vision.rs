@@ -599,6 +599,38 @@ pub fn merged_positions(table: &[u16], npos: usize, hid: usize, mh: usize, mw: u
     Ok(out)
 }
 
+/// The rotation `[cos, sin]` (BF16) of a head's channel for the patch at row `y`, column `x`.
+fn rope_turn(d: &G4vDims) -> impl Fn(u64, usize, usize) -> [u16; 2] {
+    let quart = g4v_rot_quarter(d.dh);
+    // the reference's frequencies, `theta^(-2 j / (dh / 2))` over the places of a quarter
+    let inv: Vec<f32> = (0..quart)
+        .map(|j| 1.0f32 / (d.theta as f32).powf((2 * j) as f32 / (d.dh / 2) as f32))
+        .collect();
+    move |k, y, x| {
+        let pos = if g4v_rope_row_axis(k, quart) { y } else { x } as f32;
+        let ang = pos * inv[g4v_rope_freq(k, quart) as usize];
+        [f32_to_bf16_rne(ang.cos()), f32_to_bf16_rne(ang.sin())]
+    }
+}
+
+/// The cosines and sines `[N, dh / 2]` of the rotation pairs of a head, for the tower's patches in
+/// pooling order: the pairs of the first half of the head (channels `j` and `j + dh / 4`), then
+/// those of the second.
+// TODO(rusty-bends-overhaul): both channels of a pair turn by the pair's angle in `tower_rope`.
+pub fn tower_pairs(d: &G4vDims, gh: usize, gw: usize) -> [Vec<f32>; 2] {
+    let (quart, turn) = (g4v_rot_quarter(d.dh), rope_turn(d));
+    let firsts: Vec<u64> = (0..quart).chain(2 * quart..3 * quart).collect();
+    let mut out = [Vec::new(), Vec::new()];
+    for (y, x) in pooling_order(gh, gw, d.pool as usize) {
+        for &k in &firsts {
+            for (to, v) in out.iter_mut().zip(turn(k, y, x)) {
+                to.push(crate::fp8::bf16_to_f32(v));
+            }
+        }
+    }
+    out
+}
+
 /// The tower's rotation tables `{dh, nh N}` (BF16, as the reference casts them) of its patches
 /// in pooling order: channel `k` of a head turns with the patch's column or row
 /// (`g4v_rope_row_axis`: the first half of the head the column, the second the row) by the
@@ -607,11 +639,7 @@ pub fn merged_positions(table: &[u16], npos: usize, hid: usize, mh: usize, mw: u
 /// `(cos, sin)`, each patch's row repeated for every head.
 pub fn tower_rope(d: &G4vDims, gh: usize, gw: usize) -> (Vec<u16>, Vec<u16>) {
     let dh = d.dh as usize;
-    let quart = g4v_rot_quarter(d.dh);
-    // the reference's frequencies, `theta^(-2 j / (dh / 2))` over the places of a quarter
-    let inv: Vec<f32> = (0..quart)
-        .map(|j| 1.0f32 / (d.theta as f32).powf((2 * j) as f32 / (dh / 2) as f32))
-        .collect();
+    let turn = rope_turn(d);
     let order = pooling_order(gh, gw, d.pool as usize);
     let nh = d.nh as usize;
     let mut cs = Vec::with_capacity(order.len() * nh * dh);
@@ -620,10 +648,7 @@ pub fn tower_rope(d: &G4vDims, gh: usize, gw: usize) -> (Vec<u16>, Vec<u16>) {
     let mut s1 = vec![0u16; dh];
     for &(y, x) in &order {
         for k in 0..dh {
-            let pos = if g4v_rope_row_axis(k as u64, quart) { y } else { x } as f32;
-            let ang = pos * inv[g4v_rope_freq(k as u64, quart) as usize];
-            c1[k] = f32_to_bf16_rne(ang.cos());
-            s1[k] = f32_to_bf16_rne(ang.sin());
+            [c1[k], s1[k]] = turn(k as u64, y, x);
         }
         for _ in 0..nh {
             cs.extend_from_slice(&c1);

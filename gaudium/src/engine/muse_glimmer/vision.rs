@@ -674,7 +674,7 @@ impl GlimmerVision {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod card {
     use super::*;
-    use crate::engine::direct_vit::{AdapterWeights, DirectVit, LayerWeights, Norm, Patches, Projection, Tower, VitTexts};
+    use crate::engine::direct_vit::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
     use g2cf_exec::runtime::dag::DagSession;
 
     type Error = Box<dyn std::error::Error>;
@@ -683,9 +683,11 @@ pub(super) mod card {
     pub(in super::super) fn tower(max_patches: u64) -> Result<Tower, String> {
         Tower::check_patches(max_patches)?;
         Ok(Tower {
+            form: Form::PreNorm,
             width: V_HIDDEN as u32,
             heads: V_HEADS as u32,
             head_dim: V_HEAD_DIM as u32,
+            turns: 1,
             mlp: V_INTER as u32,
             whole: (0..V_LAYERS).map(whole_frame).collect(),
             eps: EPS,
@@ -696,6 +698,7 @@ pub(super) mod card {
             adapter_tanh: false,
             activations: 2,
             routed: false,
+            loops: false,
         })
     }
 
@@ -725,7 +728,7 @@ pub(super) mod card {
             tower: Tower,
         ) -> Result<Self, Error> {
             let store = SafetensorsStore::open(model_dir).map_err(|e| e.to_string())?;
-            let vit = DirectVit::open(session, &VitTexts::load(kernels_dir)?, tower)?;
+            let vit = DirectVit::open(session, kernels_dir, tower)?;
             let layer = |i: usize| -> Result<LayerWeights, String> {
                 let p = format!("{TOWER}.layers.{i}");
                 let dense = |name: &str| projection(&store, &format!("{p}.{name}"), true);
@@ -736,13 +739,14 @@ pub(super) mod card {
                     norm2: card_norm(&store, &format!("{p}.norm2"))?,
                     up: dense("mlp.fc1")?,
                     down: dense("mlp.fc2")?,
+                    sandwich: None,
                 })
             };
             let adapter = ADAPTER
                 .iter()
                 .map(|name| Ok(AdapterWeights { projection: projection(&store, name, false)? }))
                 .collect::<Result<Vec<_>, String>>()?;
-            vit.load(session, layer, &card_norm(&store, &format!("{TOWER}.ln_post"))?, &adapter)?;
+            vit.load(session, layer, Some(&card_norm(&store, &format!("{TOWER}.ln_post"))?), &adapter)?;
             Ok(Self { front: Front::load(&store)?, vit })
         }
 

@@ -18,7 +18,7 @@
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Cast, Front, Kernels, Query, Sight};
-use super::plan::{Acts, Decoder, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
+use super::plan::{Acts, Decoder, Dense, Drafter, Embedder, Layout, CHUNK, STEP_ROWS, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_nk};
 use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
@@ -558,9 +558,9 @@ impl<'a> Emit<'a> {
     }
 
     /// The dense product of the image embedder, `sum = x dense^T` in f32.
-    pub(crate) fn soft_dense(&self, p: &mut Prog, e: &Embedder) -> Result<()> {
+    pub(crate) fn soft_dense(&self, p: &mut Prog, e: &Dense, rows: u32) -> Result<()> {
         p.mark("image dense");
-        p.extend(f32_rows(e.size.rows(), e.dense.k, e.dense.n, BLayout::Nk, [e.x, e.dense.span, e.sum])?, &[e.x, e.dense.span], &[e.sum]);
+        p.extend(f32_rows(rows, e.w.k, e.w.n, BLayout::Nk, [e.x, e.w.span, e.sum])?, &[e.x, e.w.span], &[e.sum]);
         Ok(())
     }
 

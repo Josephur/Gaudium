@@ -1505,10 +1505,11 @@ fn print_usage() {
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
          \x20                       inputs and shared-key layers, block drafters, drafters with\n\
-         \x20                       ordered embeddings (the E sizes), FP8 K/V, vision towers\n\
-         \x20                       and audio encoders are refused for now: 31B serves\n\
-         \x20                       text with --no-vision; 12B, which has neither, takes\n\
-         \x20                       images and audio clips. In --serve, a follow-up turn resumes at the\n\
+         \x20                       ordered embeddings (the E sizes), FP8 K/V and audio\n\
+         \x20                       encoders are refused for now. 31B takes images through\n\
+         \x20                       its vision tower (1.6 GiB of HBM; --no-vision leaves it\n\
+         \x20                       out); 12B, which has no towers, takes images and audio\n\
+         \x20                       clips. In --serve, a follow-up turn resumes at the\n\
          \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
          \x20                       at most 16, as many as fit behind the context; each holds the\n\
          \x20                       sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).\n\

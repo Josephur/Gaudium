@@ -220,7 +220,7 @@ fn u16_bytes(v: impl Iterator<Item = u16>) -> Vec<u8> {
 }
 
 /// The checkpoint tensor behind a per-layer kind, and how many values it has.
-fn layer_tensor(d: &G4vDims, kind: &str) -> Option<(&'static str, u64)> {
+pub(crate) fn layer_tensor(d: &G4vDims, kind: &str) -> Option<(&'static str, u64)> {
     let (h, dh, i) = (d.hid, d.dh, d.inter);
     Some(match kind {
         "in_w" => ("input_layernorm.weight", h),

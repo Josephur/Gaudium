@@ -1,9 +1,10 @@
 //! Checkpoint weights in the layouts the encoder's programs read.
 use super::kernels::LANES;
 use super::plan::Tower;
-use super::{is_panel, Result};
+use super::Result;
+use crate::fp8::f32_to_bf16_rne;
 
-/// A LayerNorm's weight and bias.
+/// A norm's weight, and its bias (empty where the tower's norms have none).
 pub(crate) struct Norm {
     pub(crate) weight: Vec<f32>,
     pub(crate) bias: Vec<f32>,
@@ -24,6 +25,19 @@ pub(crate) struct LayerWeights {
     pub(crate) norm2: Norm,
     pub(crate) up: Projection,
     pub(crate) down: Projection,
+    /// Of a layer of [`super::Form::Sandwich`].
+    pub(crate) sandwich: Option<SandwichWeights>,
+}
+
+/// What a layer with norms on both sides has beside [`LayerWeights`].
+pub(crate) struct SandwichWeights {
+    /// The norms of a head's queries and keys.
+    pub(crate) query: Vec<f32>,
+    pub(crate) key: Vec<f32>,
+    /// The norms behind the attention and behind the MLP.
+    pub(crate) attended: Vec<f32>,
+    pub(crate) down: Vec<f32>,
+    pub(crate) gate: Projection,
 }
 
 pub(crate) struct AdapterWeights {
@@ -53,6 +67,13 @@ pub(super) fn push_lanes(to: &mut Vec<u8>, row: &[f32]) {
     }
 }
 
+/// A row in lane order as BF16 values in channel order.
+pub(super) fn channels(row: &[f32]) -> impl Iterator<Item = u16> + '_ {
+    let half = LANES as usize / 2;
+    let of = move |c: usize| c / LANES as usize * LANES as usize + c % 2 * half + c % LANES as usize / 2;
+    (0..row.len()).map(move |c| f32_to_bf16_rne(row[of(c)]))
+}
+
 /// `v` padded with zeros to `width` values, in lane order.
 pub(super) fn lane_bytes(v: &[f32], width: u32) -> Result<Vec<u8>> {
     if v.len() > width as usize {
@@ -67,14 +88,28 @@ pub(super) fn lane_bytes(v: &[f32], width: u32) -> Result<Vec<u8>> {
 
 /// The lane of element `e` of a head: the two elements of a rotation pair lie side by side.
 // TODO(rusty-bends-overhaul): distinct elements of a head get distinct lanes below 128.
-fn lane(e: usize, head_dim: usize) -> usize {
-    let half = head_dim / 2;
-    if e < half { 2 * e } else { 2 * (e - half) + 1 }
+fn lane(e: usize, t: &Tower) -> usize {
+    let part = (t.head_dim / t.turns) as usize;
+    let (half, at) = (part / 2, e % part);
+    2 * (e / part * half + at % half) + at / half
 }
 
 /// The stored column of channel `c` of a projection to or from the heads.
-pub(super) fn column(c: usize, head_dim: usize) -> usize {
-    c / head_dim * LANES as usize + lane(c % head_dim, head_dim)
+pub(super) fn column(c: usize, t: &Tower) -> usize {
+    let hd = t.head_dim as usize;
+    c / hd * LANES as usize + lane(c % hd, t)
+}
+
+/// The weight of the norm of a head's elements; the unused lanes stay zero.
+pub(super) fn head_norm(weight: &[f32], t: &Tower) -> Result<Vec<u8>> {
+    if weight.len() != t.head_dim as usize {
+        return Err("vision head norm has the wrong width".into());
+    }
+    let mut out = [0f32; LANES as usize];
+    for (e, &v) in weight.iter().enumerate() {
+        out[lane(e, t)] = v;
+    }
+    lane_bytes(&out, LANES)
 }
 
 pub(super) fn head_bias(bias: &[f32], t: &Tower) -> Result<Vec<u8>> {
@@ -84,15 +119,15 @@ pub(super) fn head_bias(bias: &[f32], t: &Tower) -> Result<Vec<u8>> {
         return Err("vision head bias has the wrong width".into());
     }
     for (c, &v) in bias.iter().enumerate() {
-        out[column(c, hd)] = v;
+        out[column(c, t)] = v;
     }
     lane_bytes(&out, t.heads * LANES)
 }
 
 /// Where the program reads `weight[output][input]`: `[inputs][outputs]` for a short reduction,
 /// `[outputs][inputs]` for a panel.
-fn place(p: &Projection, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-    let panel = is_panel(k, n);
+fn place(p: &Projection, t: &Tower, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
+    let panel = t.is_panel(k, n);
     let (k, n) = (k as usize, n as usize);
     if p.inputs > k || p.outputs() > n {
         return Err("vision weight does not fit its product".into());
@@ -115,7 +150,7 @@ pub(super) fn to_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.outputs() != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, [t.width, t.heads * LANES], |i| i, |c| column(c, hd))
+    place(p, t, [t.width, t.heads * LANES], |i| i, |c| column(c, t))
 }
 
 /// The projection from the joined heads.
@@ -124,10 +159,10 @@ pub(super) fn from_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.inputs != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, [t.heads * LANES, t.width], |c| column(c, hd), |o| o)
+    place(p, t, [t.heads * LANES, t.width], |c| column(c, t), |o| o)
 }
 
 /// A projection padded with zeros to `[k, n]`.
-pub(super) fn stored(p: &Projection, k: u32, n: u32) -> Result<Vec<u8>> {
-    place(p, [k, n], |i| i, |o| o)
+pub(super) fn stored(p: &Projection, t: &Tower, [k, n]: [u32; 2]) -> Result<Vec<u8>> {
+    place(p, t, [k, n], |i| i, |o| o)
 }
