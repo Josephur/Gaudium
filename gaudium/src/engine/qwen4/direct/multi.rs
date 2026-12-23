@@ -63,6 +63,46 @@ pub(super) const fn route_batches(t: u64) -> u64 {
     }
 }
 
+/// HBM a single-card Direct load may plan, SDK reservations included (of the 95 GiB a device
+/// open leaves free).
+pub(super) const HBM_LIMIT: u64 = 93 << 30;
+
+/// Adds single-lane prompt widths to `taken` (whose first plan sets the model layout): from each
+/// tier, widest first, the first width whose replay plan shares that layout and packed weights
+/// and with which `fits` still admits the whole set. A tier whose widths all fail adds nothing,
+/// so a wider tile never makes a load fail that fits with narrower ones.
+// TODO(rusty-bends-overhaul): every plan in `taken` shares taken[0]'s layout and catalog, each
+// tier adds at most one width, and a width stays only if `fits` admitted the set holding it.
+pub(super) fn widen(
+    spec: &crate::engine::ModelSpec,
+    ctx: u64,
+    taken: &mut Vec<RowsPlan>,
+    tiers: &[&[u64]],
+    mut fits: impl FnMut(&[RowsPlan]) -> Result<bool>,
+) -> Result<()> {
+    let first = taken.first().ok_or("no base plan to widen")?;
+    let (layout, banks) = (first.layout.clone(), packed::catalog(first)?);
+    for tier in tiers {
+        for &t in *tier {
+            // A long replay step splits its indexer into row panels of 16 prompt positions or
+            // more. Each must fit one completion window.
+            if !super::planner::indexer_fits(t.min(16), ctx) {
+                continue;
+            }
+            let p = RowsPlan::build_replay_ctx(spec, t, ctx)?;
+            if p.layout != layout || packed::catalog(&p)? != banks {
+                return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
+            }
+            taken.push(p);
+            if fits(taken)? {
+                break;
+            }
+            taken.pop();
+        }
+    }
+    Ok(())
+}
+
 pub(super) const fn line_bytes(t: u64) -> u64 {
     if t >= 8 {
         t * CACHE_LINE + 512 * LAYERS as u64 * route_batches(t)
@@ -1004,6 +1044,32 @@ fn proof_with_taps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tier adds the first of its widths the budget admits beside what is taken, and a load
+    /// that fits only its fixed widths keeps them: a wide tile never costs the context.
+    #[test]
+    fn widen_takes_the_widest_tile_that_fits_and_never_drops_a_fixed_width() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let base = || vec![RowsPlan::build_replay_ctx(&spec, 1, 8192).unwrap()];
+        let rows = |v: &[RowsPlan]| v.iter().map(|p| p.rows).collect::<Vec<_>>();
+        let mut all = base();
+        widen(&spec, 8192, &mut all, &[&[8], &[64, 32]], |_| Ok(true)).unwrap();
+        assert_eq!(rows(&all), [1, 8, 64]);
+        // a budget that admits 32 rows of workspace but not 64
+        let cap = RowsPlan::build_replay_ctx(&spec, 32, 8192).unwrap().scratch_bytes;
+        let mut some = base();
+        widen(&spec, 8192, &mut some, &[&[8], &[64, 32]], |v| {
+            Ok(v.iter().all(|p| p.scratch_bytes <= cap))
+        })
+        .unwrap();
+        assert_eq!(rows(&some), [1, 8, 32]);
+        let mut none = base();
+        widen(&spec, 8192, &mut none, &[&[8], &[64, 32]], |v| Ok(v.len() == 1)).unwrap();
+        assert_eq!(rows(&none), [1]);
+        // every taken plan shares the base layout
+        assert!(all.iter().chain(&some).all(|p| p.layout == all[0].layout));
+        assert!(widen(&spec, 8192, &mut Vec::new(), &[&[8]], |_| Ok(true)).is_err());
+    }
     #[test]
     fn long_replay_stripes_whole_rows_and_drains_between_sections() {
         let spec = crate::engine::qwen4::tests::spec_35b();
