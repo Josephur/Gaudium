@@ -7,7 +7,7 @@ use std::path::PathBuf;
 mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
-pub(super) use aliases::admit;
+pub(super) use aliases::{admit, family_of};
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
 pub(super) enum Comparison {

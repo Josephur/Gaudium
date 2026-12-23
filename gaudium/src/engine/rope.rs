@@ -212,11 +212,10 @@ pub fn check_setting_taken(s: RopeScaling, name: &str) -> Result<(), String> {
     }
 }
 
-/// The longest context a model described by `facts` serves with `scaling` (`None`: none is
-/// stated). One that cannot take the setting keeps its stated context; its load then says what is
-/// wrong.
-pub fn context_limit(facts: &RopeFacts, scaling: RopeScaling) -> Option<u64> {
-    RopePlan::new(facts, scaling).map_or(facts.stated, |p| p.limit)
+/// The longest context a model of `spec` serves with `scaling` (`None`: none is stated). One that
+/// cannot take the setting keeps its stated context; its load then says what is wrong.
+pub fn context_limit(spec: &crate::model_spec::ModelSpec, scaling: RopeScaling) -> Option<u64> {
+    RopePlan::new(&spec.rope_facts(), scaling).map_or(spec.stated_ctx, |p| p.limit)
 }
 
 /// What a checkpoint and the models' cards say about a model's positions.

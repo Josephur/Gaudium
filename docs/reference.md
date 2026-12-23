@@ -841,6 +841,8 @@ Serve options:
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
                         if present, else analytical)
+  --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:
+                        auto (default), off, yarn or yarn:FACTOR, as for --generate
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
                         Only the Web UI's files, GET /health and OPTIONS go without it
   --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that
@@ -1808,6 +1810,15 @@ Generate options:
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
                         calibration-free analytical Cauchy-Schwarz V bounds (default:
                         <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
+  --rope-scaling <s>    Positions past the context the model was trained on: auto
+                        (default) runs a request that fits that context with the model's
+                        own positions and a longer one with the YaRN extension its model
+                        card gives (Qwen3: 4 x 32,768; Qwen3.5 / 3.6 / 3.8: 4 x 262,144),
+                        when --max-ctx allows more than the model's own context; off
+                        keeps the model's own positions and its own context; yarn runs
+                        every request extended, yarn:FACTOR with a factor of your own
+                        (yarn:2 suits texts of about twice the trained context). Qwen3,
+                        Qwen3.5, Qwen3.6 and Qwen3.8 models
   --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and
                         Qwen4-MoE when the geometry fits, else dense), dense (one
                         masked wide MLP per layer) or routed (only the selected experts

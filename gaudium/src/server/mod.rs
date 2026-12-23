@@ -351,6 +351,8 @@ pub struct ModelRunOptions {
     pub kv_dtype: Option<crate::verified::KvDtype>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
+    /// Positions past the model's own context (`--rope-scaling <id=s>`).
+    pub rope_scaling: crate::engine::rope::RopeScaling,
     /// Packed sequence batch budget for this embedding model (`--embed-batch <id=N>`).
     pub embed_batch: Option<u64>,
     /// Pooling strategy override for this embedding model (`--pooling <id=p>`).
@@ -385,6 +387,7 @@ impl Default for ModelRunOptions {
             effort_levels: None,
             kv_dtype: None,
             kv_scales: None,
+            rope_scaling: Default::default(),
             embed_batch: None,
             pooling: None,
             parallel: None,
@@ -420,6 +423,9 @@ struct RegisteredModel {
     vision: Option<VisionServe>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
     n_ctx_train: Option<u64>,
+    /// The longest context the model offers with its `--rope-scaling` (`engine::offered_ctx`):
+    /// past `n_ctx_train` for a model whose card extends it.
+    n_ctx_max: Option<u64>,
     /// Audio input: what the model's encoder is loaded for. `None`: no audio.
     audio: Option<audio_in::AudioServe>,
     /// Lanes the model is served with (`--parallel`; 1 = one request at a time).
@@ -1317,13 +1323,14 @@ impl AppState {
         drop(s);
 
         let n_ctx_train = m.n_ctx_train.map_or("null".to_string(), |n| n.to_string());
+        let n_ctx_max = m.n_ctx_max.map_or("null".to_string(), |n| n.to_string());
         // both API shapes in one object: `object`, `owned_by` and `created` (OpenAI), `type`,
         // `display_name` and `created_at` (Messages); the two share `id` and clash nowhere
         let mut out = format!(
             "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"gaudium\",\"created\":{MODEL_CREATED},\
              \"type\":\"model\",\"display_name\":{},\"created_at\":{},\
              \"context_length\":{},\"architecture\":{{\"input_modalities\":{}}},\
-             \"meta\":{{\"n_ctx_train\":{n_ctx_train},\"speculative\":{},\"precision\":{},\
+             \"meta\":{{\"n_ctx_train\":{n_ctx_train},\"n_ctx_max\":{n_ctx_max},\"speculative\":{},\"precision\":{},\
              \"greedy\":{},\"sampled\":{},\"family\":{},\"layers\":{},\"hidden\":{}",
             jq(&m.id),
             jq(&m.id),
@@ -2607,8 +2614,8 @@ fn template_family(family: ModelFamily) -> &'static str {
 
 /// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
 /// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
-/// KV chunks, clamped to the model's own limit. An embedding model's context is its input limit
-/// and is not split.
+/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`). An
+/// embedding model's context is its input limit and is not split.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
 }
@@ -2667,9 +2674,11 @@ fn served_max_ctx_over(
     // The configured context is the model's total; each parallel slot gets its share
     // (`ctx_budget`). A budget too small to split is refused at registration.
     let per_slot = budget.per_slot().unwrap_or(KV_CHUNK);
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     crate::engine::clamp_ctx_to_model(
         crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
         dir,
+        own.map_or_else(Default::default, |o| o.rope_scaling),
     )
 }
 
@@ -2936,6 +2945,7 @@ fn engine_config_of(
             qcfg.kv_dtype = d;
         }
         qcfg.kv_scales = opts.kv_scales.clone();
+        qcfg.rope_scaling = opts.rope_scaling;
         if let Some(p) = opts.precision {
             qcfg.precision = p;
         }
@@ -3415,6 +3425,10 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             );
         }
         let n_ctx_train = text.max_positions();
+        let n_ctx_max = crate::engine::offered_ctx(
+            &entry.dir,
+            cfg.per_model.iter().find(|(k, _)| *k == entry.id).map_or_else(Default::default, |(_, o)| o.rope_scaling),
+        );
         models.push(RegisteredModel {
             id: entry.id.clone(),
             dir: entry.dir.clone(),
@@ -3436,6 +3450,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
                 .unwrap_or(false),
             n_ctx_train,
+            n_ctx_max,
             audio,
             lanes,
             text,

@@ -163,6 +163,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if !super::supported_context(cfg.max_ctx)
         || cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
+        || matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_))
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
@@ -174,7 +175,7 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, extended positions, steering or patches".into());
     }
     Ok(())
 }
