@@ -312,6 +312,19 @@ impl RopePlan {
         self.long.as_ref().is_some_and(|&(_, own)| max_ctx > own)
     }
 
+    /// Which requests of a load with `max_ctx` positions run extended, for its log (`None`: none).
+    pub fn extended(&self, max_ctx: u64) -> Option<String> {
+        match &self.long {
+            Some((r, own)) if max_ctx > *own => {
+                Some(format!("requests past {own} positions run extended (YaRN, magnitude {:.4})", r.magnitude))
+            }
+            _ if self.native.magnitude != 1.0 => {
+                Some(format!("every request runs extended (YaRN, magnitude {:.4})", self.native.magnitude))
+            }
+            _ => None,
+        }
+    }
+
     /// What the load's positions multiply a rotated channel pair by, at most: an 8-bit K/V
     /// cache leaves room for it.
     pub fn gain(&self, max_ctx: u64) -> f32 {
@@ -610,6 +623,7 @@ mod tests {
         assert_eq!(p.limit, Some(1_048_576));
         let max = 1_000_000;
         assert!(p.two_forms(max) && !p.two_forms(262_144));
+        assert!(p.extended(max).unwrap().contains("past 262144 positions") && p.extended(262_144).is_none());
         let own = (Positions::Native, 262_144);
         assert_eq!(p.choose(1000, 512, max), own);
         // a huge reply limit does not move a short chat to the extended form

@@ -279,11 +279,16 @@ impl Lower<'_> {
     }
     /// Emit the products of one 256-row half of a 512-row FP8 projection.
     fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
-        if d.kind != Format::Quant || d.m != 512 || d.batches != 1 {
+        let input_bytes = match d.kind {
+            Format::Quant => 1,
+            Format::Bf16 => 2,
+            _ => 0,
+        };
+        if input_bytes == 0 || d.m != 512 || d.batches != 1 {
             return Err(format!("unsplittable projection {d:?}").into());
         }
         let half = Dense { m: 256, ..d };
-        let rows_in = 256 * u64::from(d.k);
+        let rows_in = input_bytes * 256 * u64::from(d.k);
         let rows_out = 2 * 256 * u64::from(d.n);
         if a.bytes() != 2 * rows_in || raw.bytes() != 2 * rows_out {
             return Err(format!("unexpected split projection buffers {d:?}").into());
@@ -507,7 +512,8 @@ impl Lower<'_> {
             }
             // Paired 512-row tiles with attention glue: the prep stores the
             // scaled queries straight into the attention workspace.
-            if self.v.pair && self.v.t == 512 && pages::tall_glue() && (kv8 || pages::fused_query()) {
+            let half = self.v.layout.half_attention();
+            if self.v.pair && self.v.t == 512 && half && pages::tall_glue() && (kv8 || pages::fused_query()) {
                 let query = pages::query(self.v.layout, self.v.slab)?;
                 if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
                     return Err("invalid paired attention query".into());
@@ -704,6 +710,12 @@ impl Lower<'_> {
             batches,
         };
         let front = self.front_halves() && n.name.ends_with("_qkvz_gemm");
+        if !quant && front && !small && (m, k, cols, batches) == (512, 5120, 16384, 1) {
+            for h in 0..2 {
+                self.half_gemm(d, a, b, raw, h)?;
+            }
+            return Ok(());
+        }
         if quant
             && !small
             && self.halves()
@@ -1364,7 +1376,7 @@ pub(super) fn lower(
             let mut audited = 0;
             for section in &parts {
                 audited +=
-                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some())?;
+                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some_and(|b| b.whole()))?;
             }
             assert_eq!(audited, l.split.ids.len());
         }
