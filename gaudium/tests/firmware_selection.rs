@@ -15,12 +15,12 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
         assert!(!out.status.success());
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    let store = ["--prompt-store", "/missing", "--prompt-save", "last"];
+    let store = ["--prompt-store", "/missing", "--prompt-save", "last", "--prompt-store-any-build"];
     let plain = run(&[]);
     assert!(plain.contains("/missing"), "{plain}");
     assert_eq!(run(&store), plain);
     assert!(run(&["--prefix-park-gb", "1"]).contains("without global runtime options"));
-    assert!(run(&store[2..]).contains("--prompt-save needs --prompt-store"));
+    assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
 #[test]

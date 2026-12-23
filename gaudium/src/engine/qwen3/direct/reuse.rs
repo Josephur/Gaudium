@@ -638,7 +638,7 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
             ("gaudium", env!("CARGO_PKG_VERSION").into()),
             ("kernels", kernels.clone()),
             ("prompt tiles", tiles.clone()),
-            ("switches", switches()),
+            ("switches", switches(&["GAUDIUM_DIRECT_"])),
             ("target", target.clone()),
             ("weights", weights.clone()),
             ("K/V", kv.clone()),

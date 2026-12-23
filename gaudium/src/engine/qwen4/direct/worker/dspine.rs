@@ -230,7 +230,8 @@ impl Client {
             Some(SaveAt::Last) => u64::MAX,
             Some(SaveAt::Row(n)) => n,
         })?;
-        w.send(store.map_or(0, |s| s.limit))
+        w.send(store.map_or(0, |s| s.limit))?;
+        w.tag(store.is_some_and(|s| s.any_build) as u8)
     }
     pub(super) fn spec_info(&self) -> SpecInfo {
         SpecInfo {
@@ -324,7 +325,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     cfg.park_told = Some(park);
     cfg.park = None;
     // ... and the prompts on disk are the ones it was asked for
-    let (dir, save, limit) = (w.recv_path()?, w.recv()?, w.recv()?);
+    let (dir, save, limit, any_build) = (w.recv_path()?, w.recv()?, w.recv()?, w.flag()?);
     cfg.prompt_store = (!dir.as_os_str().is_empty()).then(|| prompt_store::Config {
         dir,
         save: match save {
@@ -333,6 +334,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
             n => Some(SaveAt::Row(n)),
         },
         limit,
+        any_build,
     });
     Ok(images)
 }
@@ -1667,7 +1669,7 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let mut w = Link::new(a).unwrap();
             let mut cfg = EngineConfig::new("model".into(), "kernels".into());
-            cfg.prompt_store = Some(prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30 });
+            cfg.prompt_store = Some(prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: save.is_some() });
             dspine.open(&mut w, &cfg).unwrap();
             w.flush().unwrap();
             let mut child = EngineConfig::new("model".into(), "kernels".into());

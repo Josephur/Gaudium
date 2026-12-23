@@ -480,11 +480,11 @@ fn print_usage() {
          \x20                       for its user only) copies that part from disk and reads only\n\
          \x20                       the rest, in any later process. Direct Qwen3.8 with one lane\n\
          \x20                       and a context above 4,096. A file is taken only by a load of\n\
-         \x20                       the same checkpoint, drafter, kernels, weight and K/V formats,\n\
-         \x20                       positions and prompt tiles, and only when every checksum\n\
-         \x20                       holds; otherwise the log says why and the prompt is read. A\n\
-         \x20                       restored prompt skips the code that reads prompts: never use\n\
-         \x20                       one to qualify a change of that code (see\n\
+         \x20                       the same build of this program, checkpoint, drafter, kernels,\n\
+         \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
+         \x20                       when every checksum holds; otherwise the log says why and the\n\
+         \x20                       prompt is read. A restored prompt skips the code that reads\n\
+         \x20                       prompts: never use one to qualify a change of that code (see\n\
          \x20                       docs/prompt-store.md)\n\
          \x20 --prompt-save <last|N>\n\
          \x20                       Also save prompts there: at the last position before the end\n\
@@ -495,6 +495,11 @@ fn print_usage() {
          \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
          \x20                       make room for a new one. A save also leaves 5 GiB of the disk\n\
          \x20                       free; needs --prompt-store\n\
+         \x20 --prompt-store-any-build\n\
+         \x20                       Also take files another build of this program wrote, for tests\n\
+         \x20                       of what comes after the prompt (default: they are skipped). A\n\
+         \x20                       fault in how that build read prompts stays in them; needs\n\
+         \x20                       --prompt-store\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\

@@ -11,7 +11,7 @@ later process copies it back and reads only the rest. They are off by default.
 ```
 # read the prompt once and save it
 gaudium --prompt-store /data/prompts --prompt-save last --generate ... --q3-direct <H6>
-# any later process with the same model and formats
+# any later process of the same build with the same model and formats
 gaudium --prompt-store /data/prompts --generate ... --q3-direct <H6>
 ```
 
@@ -21,6 +21,7 @@ gaudium --prompt-store /data/prompts --generate ... --q3-direct <H6>
 | `--prompt-save last` | Also save each prompt there, at the last position before its end the engine can resume from. |
 | `--prompt-save <N>` | The same, at the last such position up to row `N`. A shorter prompt is not saved. |
 | `--prompt-store-gb <N>` | Size limit of the directory in GiB (default 64). The oldest files make room for a new one. |
+| `--prompt-store-any-build` | Also take files another build of gaudium wrote. |
 
 They go before the mode and work with `--generate` and `--serve`. With `--prompt-save` a server
 saves every text prompt it reads that allows prompt reuse, so use it for tests, not for service.
@@ -50,6 +51,8 @@ usual.
   with the same tiles. With FP8
   K/V the scale of the cache changes when a load also takes extended positions, and that is a
   difference.
+- **The same build.** The file states the size and checksum of the program that wrote it (see
+  below).
 - **An undamaged file.** The header and every 8 MiB block have a CRC-32C, checked before the block
   goes to the card. After a damaged block nothing of the file is used.
 - **Only this user can write it.**
@@ -59,12 +62,14 @@ found, so compare the reply with that of a full read once for each saved prompt.
 
 ## After a rebuild
 
-A rebuilt binary still takes the files of the one before it, unless the version, the format
-number, the kernels or the tiles changed too. That is the use of the store: a change of the
-decode path is tested behind a prompt an earlier build has read. Each file names the build that
-wrote it, and a restore of another build's file says so in the log. For a change of the code that
-reads prompts, leave the option out. Raise the number of the format in the engine's key when the
-order or the meaning of the state changes.
+A file of another build is skipped, and the log names the option that takes it. Nothing else in a
+file can tell that the build that read the prompt had a fault, and a server may run for weeks. A
+new save of the same prompt replaces the file.
+
+`--prompt-store-any-build` takes such files, with a warning in the log. Use it to test a change of
+the decode path behind a prompt an earlier build has read. All the other conditions still hold.
+For a change of the code that reads prompts, do not restore at all. Raise the number of the format
+in the engine's key when the order or the meaning of the state changes.
 
 ## Files
 

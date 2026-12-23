@@ -35,6 +35,7 @@ use std::{
 pub const FLAG_DIR: &str = "--prompt-store";
 pub const FLAG_SAVE: &str = "--prompt-save";
 pub const FLAG_LIMIT: &str = "--prompt-store-gb";
+pub const FLAG_ANY: &str = "--prompt-store-any-build";
 /// The size limit of a directory when none is given.
 pub const DEFAULT_LIMIT: u64 = 64 << 30;
 /// Bytes of the disk a save always leaves free.
@@ -69,6 +70,8 @@ pub struct Config {
     pub save: Option<SaveAt>,
     /// Bytes the files of the directory may take together.
     pub limit: u64,
+    /// Files another build of this program wrote are taken too.
+    pub any_build: bool,
 }
 
 /// The front options as they are taken (any order, before the mode).
@@ -77,11 +80,18 @@ pub struct FrontOptions {
     dir: Option<PathBuf>,
     save: Option<SaveAt>,
     limit: Option<u64>,
+    any_build: bool,
 }
 
 impl FrontOptions {
-    /// Takes one option and its value from `args[1..]`, and returns whether it took one.
+    /// Takes one option and its value, if it has one, from `args[1..]`, and returns whether it
+    /// took one.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
+        if args.get(1).is_some_and(|a| a == FLAG_ANY) {
+            self.any_build = true;
+            args.remove(1);
+            return Ok(true);
+        }
         let Some(name) = args.get(1).filter(|a| [FLAG_DIR, FLAG_SAVE, FLAG_LIMIT].contains(&a.as_str())).cloned() else {
             return Ok(false);
         };
@@ -109,9 +119,10 @@ impl FrontOptions {
 
     pub fn finish(self) -> Result<Option<Config>, String> {
         match (self.dir, self.save, self.limit) {
-            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT) })),
+            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT), any_build: self.any_build })),
             (None, Some(_), _) => Err(format!("{FLAG_SAVE} needs {FLAG_DIR} <dir>")),
             (None, _, Some(_)) => Err(format!("{FLAG_LIMIT} needs {FLAG_DIR} <dir>")),
+            (None, None, None) if self.any_build => Err(format!("{FLAG_ANY} needs {FLAG_DIR} <dir>")),
             (None, None, None) => Ok(None),
         }
     }
@@ -194,6 +205,7 @@ pub struct Store {
     reserve: u64,
     /// This program ([`build_id`]).
     build: String,
+    any_build: bool,
     key: Key,
 }
 
@@ -240,7 +252,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), key }
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key }
     }
 
     pub fn save_at(&self) -> Option<SaveAt> {
@@ -255,7 +267,8 @@ impl Store {
     /// multiple of `tile` rows. A file covers `rows` rows and names the `rows + 1` token ids it
     /// was read with, as the prefix table asks of a position it resumes from. A file with those
     /// ids that another load wrote is refused with a message that says what differs.
-    // TODO(rusty-bends-overhaul): a returned file states this load's key, and its token ids are a
+    // TODO(rusty-bends-overhaul): a returned file states this load's key and, unless any build is
+    // asked for, this build; and its token ids are a
     // prefix of the prompt with at least one row of the prompt left to read.
     pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
         let mut digests: HashMap<usize, String> = HashMap::new();
@@ -283,11 +296,19 @@ impl Store {
                 continue;
             }
             match self.open(&path, &prompt[..rows as usize + 1]) {
+                Ok((_, build)) if !self.takes(&build) => {
+                    eprintln!("[gaudium] saved prompt {} not used: another build of this program wrote it ({build}, this is {}); {FLAG_ANY} takes it", path.display(), self.build)
+                }
                 Ok((file, build)) => return Some(Saved { path, file, rows, other_build: build != self.build }),
                 Err(why) => eprintln!("[gaudium] saved prompt {} not used: {why}", path.display()),
             }
         }
         None
+    }
+
+    /// Whether a file `build` wrote may be used.
+    fn takes(&self, build: &str) -> bool {
+        self.any_build || build == self.build
     }
 
     /// Opens a file and checks all of it but its blocks. Returns the build that wrote it too.
@@ -334,11 +355,11 @@ impl Store {
     }
 
     /// Whether a state of `body` bytes behind the prompt `ids` can be written: `Ok(false)` when it
-    /// is there already, and an error with the numbers when there is no room for it even without
+    /// is there already (a file this load may not use is replaced), and an error with the numbers when there is no room for it even without
     /// the other files.
     pub fn room(&self, ids: &[i32], body: u64) -> Result<bool, String> {
         let path = self.path(ids);
-        if path.exists() && self.open(&path, ids).is_ok() {
+        if path.exists() && self.open(&path, ids).is_ok_and(|(_, build)| self.takes(&build)) {
             return Ok(false);
         }
         self.to_drop(ids, body).map(|_| true)
@@ -494,8 +515,8 @@ fn is_name(path: &Path) -> bool {
 /// Characters of [`build_id`].
 const BUILD: usize = 16;
 
-/// This program file: its size and checksum. A file another build wrote is used, and the log says
-/// so.
+/// This program file: its size and checksum.
+// TODO(rusty-bends-overhaul): a program that cannot read its file matches no other process.
 fn build_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -509,8 +530,13 @@ fn build_id() -> &'static str {
                 }
             }
         };
-        let (size, crc) = sum().unwrap_or_default();
-        format!("{:08x}{crc:08x}", size as u32)
+        match sum() {
+            Ok((size, crc)) => format!("{:08x}{crc:08x}", size as u32),
+            Err(_) => {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                format!("{:016x}", now ^ u64::from(std::process::id()) << 48)
+            }
+        }
     })
 }
 
@@ -533,12 +559,12 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
     Ok(digest(all.as_bytes()))
 }
 
-/// The switches of the Direct engines that are set, which may change the rounding of a prompt pass
-/// (not paths and what only measures).
-pub fn switches() -> String {
+/// The switches of a Direct engine that are set: the environment variables that start with one of
+/// `prefixes`, which may change the rounding of a prompt pass (not paths and what only measures).
+pub fn switches(prefixes: &[&str]) -> String {
     let mut set: Vec<String> = std::env::vars()
-        .filter(|(k, v)| k.starts_with("GAUDIUM_DIRECT_") && !v.starts_with('/') && !["GAUDIUM_DIRECT_STEP_PROF", "GAUDIUM_DIRECT_SOB_AUDIT"].contains(&k.as_str()))
-        .map(|(k, v)| format!("{}={}", &k["GAUDIUM_DIRECT_".len()..], v.trim()))
+        .filter(|(k, v)| prefixes.iter().any(|p| k.starts_with(p)) && !v.starts_with('/') && !["GAUDIUM_DIRECT_STEP_PROF", "GAUDIUM_DIRECT_SOB_AUDIT"].contains(&k.as_str()))
+        .map(|(k, v)| format!("{}={}", &k["GAUDIUM_".len()..], v.trim()))
         .collect();
     set.sort();
     if set.is_empty() { "none".into() } else { set.join(" ") }
@@ -656,7 +682,7 @@ mod tests {
         Key(vec![("target", "abc".into()), ("K/V", kv.into())])
     }
     fn store(d: &Path, kv: &str) -> Store {
-        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT };
+        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT, any_build: false };
         Store::check_dir(&cfg).unwrap();
         // (the disk of the tests may be nearly full)
         Store { reserve: 0, ..Store::new(&cfg, key(kv)) }
@@ -804,14 +830,13 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_file_is_written_again_and_a_file_of_another_build_is_named() {
+    fn a_damaged_file_is_written_again() {
         let d = dir("again");
         let s = store(&d, "FP8");
         let prompt: Vec<i32> = (0..40).collect();
         let save = |s: &Store| s.write(&prompt[..33], 4096, &mut Fake { state: vec![5; 4096], at: 0 }).unwrap();
         let path = save(&s);
         assert!(!s.find(&prompt, 0, 4).unwrap().other_build);
-        assert!(Store { build: "0123456789abcdef".into(), ..store(&d, "FP8") }.find(&prompt, 0, 4).unwrap().other_build);
         let good = fs::read(&path).unwrap();
         // in the header, and in the state
         for at in [40, good.len() - 100] {
@@ -826,12 +851,39 @@ mod tests {
         // what a killed save left is never read, and goes after a day
         let left = d.join(".saving-1-33");
         fs::write(&left, &good[..100]).unwrap();
-        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT };
+        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT, any_build: false };
         Store::check_dir(&cfg).unwrap();
         assert!(left.exists());
         OpenOptions::new().write(true).open(&left).unwrap().set_modified(SystemTime::now() - 2 * ABANDONED).unwrap();
         Store::check_dir(&cfg).unwrap();
         assert!(!left.exists() && path.exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_another_build_is_taken_only_when_asked_for() {
+        let d = dir("build");
+        let old = store(&d, "FP8");
+        let new = |any_build| Store { build: "0123456789abcdef".into(), any_build, ..store(&d, "FP8") };
+        let prompt: Vec<i32> = (0..40).collect();
+        let save = |s: &Store, rows: usize, v: u8| s.write(&prompt[..rows + 1], 4096, &mut Fake { state: vec![v; 4096], at: 0 }).unwrap();
+        save(&old, 32, 1);
+        // skipped, also when the file is the longest and this build has a shorter one
+        assert!(new(false).find(&prompt, 0, 4).is_none());
+        save(&new(false), 12, 2);
+        let found = new(false).find(&prompt, 0, 4).unwrap();
+        assert_eq!((found.rows, found.other_build), (12, false));
+        // taken when asked for, and named as another build's
+        let found = new(true).find(&prompt, 0, 4).unwrap();
+        assert_eq!((found.rows, found.other_build), (32, true));
+        assert_eq!(restore(&new(true), &prompt, 4096).unwrap(), [1; 4096]);
+        assert_eq!(new(true).room(&prompt[..33], 4096), Ok(false));
+        // a build that may not use it writes its own in its place
+        assert_eq!(new(false).room(&prompt[..33], 4096), Ok(true));
+        save(&new(false), 32, 3);
+        assert_eq!(restore(&new(false), &prompt, 4096).unwrap(), [3; 4096]);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        assert!(old.find(&prompt, 0, 4).is_none());
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -854,11 +906,12 @@ mod tests {
             f.finish().map(|c| (c, args.len()))
         };
         assert_eq!(take(&["--serve", FLAG_DIR, "/x"]), Ok((None, 4)));
-        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT }), 1)));
+        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT, any_build: false }), 1)));
         assert_eq!(take(&[FLAG_SAVE, "last", FLAG_DIR, "/x"]).unwrap().0.unwrap().save, Some(SaveAt::Last));
         assert_eq!(take(&[FLAG_DIR, "/x", FLAG_SAVE, "4096"]).unwrap().0.unwrap().save, Some(SaveAt::Row(4096)));
         assert_eq!(take(&[FLAG_DIR, "/x", FLAG_LIMIT, "1.5"]).unwrap().0.unwrap().limit, 3 << 29);
-        for bad in [&[FLAG_DIR][..], &[FLAG_LIMIT, "9"], &[FLAG_DIR, "/x", FLAG_LIMIT, "0"], &[FLAG_DIR, "/x", FLAG_LIMIT, "all"], &[FLAG_DIR, "x"], &[FLAG_SAVE, "last"], &[FLAG_DIR, "/x", FLAG_SAVE, "0"], &[FLAG_DIR, "/x", FLAG_SAVE, "end"]] {
+        assert!(take(&[FLAG_ANY, FLAG_DIR, "/x"]).unwrap().0.unwrap().any_build);
+        for bad in [&[FLAG_DIR][..], &[FLAG_ANY], &[FLAG_LIMIT, "9"], &[FLAG_DIR, "/x", FLAG_LIMIT, "0"], &[FLAG_DIR, "/x", FLAG_LIMIT, "all"], &[FLAG_DIR, "x"], &[FLAG_SAVE, "last"], &[FLAG_DIR, "/x", FLAG_SAVE, "0"], &[FLAG_DIR, "/x", FLAG_SAVE, "end"]] {
             assert!(take(bad).is_err(), "{bad:?}");
         }
     }
