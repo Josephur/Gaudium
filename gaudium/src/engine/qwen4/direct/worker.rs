@@ -42,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERG");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERH");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {

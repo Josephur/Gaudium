@@ -141,6 +141,9 @@ struct Load {
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
+    /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
+    /// the weights.
+    store: Option<(crate::prompt_store::Config, String)>,
     /// Prompts parked beside the held one (`--prefix-park-gb`).
     park: Option<ParkPlan>,
     stats: cache::Stats,
@@ -180,6 +183,18 @@ fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec) -> Result<super::w
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
     Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
+}
+
+/// The weight format in the key of a load's saved prompts. The activation scales of FP8 weights
+/// decide the bytes of the state too.
+// TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
+// equal names.
+fn stored_weights(spec: &ModelSpec, fp8: &super::weights::packed::Fp8Source) -> String {
+    match (spec.fp8_weights, spec.fp8_moe_experts) {
+        (true, _) => format!("FP8, activation table {}", crate::engine::fp8_pack::act_table_id(&fp8.act)),
+        (false, true) => "BF16 with FP8 experts".into(),
+        (false, false) => "BF16".into(),
+    }
 }
 
 /// What a load says about the measured quality of its converted weights.
@@ -309,6 +324,14 @@ pub(super) fn load_with_transport(
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");
     }
+    // (a worker is told what its parent decided)
+    let stored;
+    let cfg = if cfg.prompt_store.is_some() && cfg.spec.is_some() && remote.is_none() {
+        stored = options.kept_config(&spec, cfg, nic.is_some())?;
+        &stored
+    } else {
+        cfg
+    };
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
     let draft = speculative::validate(
@@ -316,6 +339,9 @@ pub(super) fn load_with_transport(
         options,
         readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
     )?;
+    if draft.is_none() {
+        crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
+    }
     let info = draft.as_ref().map(speculative::Config::info);
     let site = vision_site(cfg)?;
     if site.is_some() {
@@ -336,6 +362,7 @@ pub(super) fn load_with_transport(
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
+        store: cfg.prompt_store.clone().map(|store| (store, stored_weights(&spec, &fp8))),
         park,
         stats: stats.clone(),
         teardown: teardown.clone(),
@@ -597,6 +624,13 @@ impl super::Options {
     /// context in the card's HBM. The worker is told this count and plans it as told.
     /// `profile`: whether the load was given a staged NIC profile.
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
+        let mut cfg = cfg.clone();
+        if let Some(store) = cfg.prompt_store.as_ref().filter(|_| cfg.spec.is_some()) {
+            // a prompt on disk is a kept position, so the load keeps one where it has room for it
+            crate::prompt_store::Store::check_dir(store)?;
+            cfg.prefix_slots = cfg.prefix_slots.max(1);
+        }
+        let cfg = &cfg;
         // (the taps each plan below runs, as its load plans them)
         let reach = if cfg.spec.is_some() { cfg.max_ctx } else { KV_CHUNK };
         let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, reach)?;
@@ -1389,6 +1423,21 @@ fn fp8_formats_resolve_before_the_card() {
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
+    // The key of a saved prompt names the format, and for FP8 the scales: another table counts
+    // as another load.
+    let mut stored = |precision| {
+        cfg.precision = precision;
+        let mut spec = base.clone();
+        let fp8 = direct_precision(&cfg, &mut spec).unwrap();
+        stored_weights(&spec, &fp8)
+    };
+    let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
+    assert_eq!((bf16.as_str(), hybrid.as_str()), ("BF16", "BF16 with FP8 experts"));
+    let table = dir.join("act.txt");
+    std::fs::write(&table, std::fs::read_to_string(&table).unwrap().replace("L7_h 2 30.0", "L7_h 3 20.0")).unwrap();
+    let other = stored(WeightPrecision::Fp8);
+    assert!(fp8.starts_with("FP8, activation table ") && other.starts_with("FP8, ") && fp8 != other);
+    cfg.precision = WeightPrecision::HybridMoeFp8;
     assert!(note(&cfg).unwrap().starts_with("FP8 experts: perplexity is 0.7 %"));
     // Native FP8 checkpoints and an FP8 head fail.
     let mut native = base.clone();

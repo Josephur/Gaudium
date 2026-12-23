@@ -196,6 +196,9 @@ pub(super) fn run(
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
             .transpose()?;
         owner.add_prompt_widths(&setup)?;
+        if let Some((store, weights)) = &load.store {
+            owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root.as_deref())?;
+        }
         owner.verify()?;
         lease.verify()?;
         live.set_phase("idle", "Direct block verifier ready");

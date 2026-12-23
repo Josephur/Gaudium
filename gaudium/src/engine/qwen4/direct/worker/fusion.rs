@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use crate::engine::{direct_owner, fp8_graph::WeightPrecision};
+use crate::prompt_store::{self, SaveAt};
 use crate::verified::VisDevice;
 
 pub(super) const REFINE: u8 = 31;
@@ -19,6 +20,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(decode::prefix_slots(cfg))?;
     send_vision(w, cfg)?;
     direct_owner::send_weight_files(w, cfg, cfg.precision)?;
+    send_store(w, cfg)?;
     match &spec.method {
         SpecMethod::DFlash2 { draft_model } => {
             w.send(0)?;
@@ -46,6 +48,34 @@ pub(super) fn recv_vision(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()
     Ok(())
 }
 
+// TODO(rusty-bends-overhaul): the worker keeps prompts on disk where and as its parent was asked.
+pub(super) fn send_store(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+    let store = cfg.prompt_store.as_ref();
+    w.path(store.map_or(Path::new(""), |s| &s.dir))?;
+    w.send(match store.and_then(|s| s.save) {
+        None => 0,
+        Some(SaveAt::Last) => u64::MAX,
+        Some(SaveAt::Row(n)) => n,
+    })?;
+    w.send(store.map_or(0, |s| s.limit))?;
+    w.tag(store.is_some_and(|s| s.any_build) as u8)
+}
+
+pub(super) fn recv_store(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    let (dir, save, limit, any_build) = (w.recv_path()?, w.recv()?, w.recv()?, w.flag()?);
+    cfg.prompt_store = (!dir.as_os_str().is_empty()).then(|| prompt_store::Config {
+        dir,
+        save: match save {
+            0 => None,
+            u64::MAX => Some(SaveAt::Last),
+            n => Some(SaveAt::Row(n)),
+        },
+        limit,
+        any_build,
+    });
+    Ok(())
+}
+
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     let limit = w.recv()?;
     if !(4096..=1_048_576).contains(&limit) || !limit.is_multiple_of(4096) {
@@ -58,6 +88,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     }
     recv_vision(w, cfg)?;
     direct_owner::recv_weight_files(w, cfg)?;
+    recv_store(w, cfg)?;
     cfg.spec = Some(match w.recv()? {
         0 => SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -152,6 +183,8 @@ mod tests {
             cfg.max_ctx = 1_048_576;
             // the kept prompt positions the parent planned, clamped as it plans them
             cfg.prefix_slots = [0, 1, 8, 400][k as usize % 4];
+            let save = [None, Some(SaveAt::Last), Some(SaveAt::Row(9)), None][k as usize % 4];
+            cfg.prompt_store = (k != 0).then(|| prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: k == 1 });
             cfg.vision_max_patches = 8192;
             cfg.vision_max_tokens = 1024;
             cfg.vision_host_budget_bytes = 1 << 30;
@@ -185,6 +218,7 @@ mod tests {
             assert_eq!((&worker.fp8_act, &worker.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
             assert_eq!(worker.prefix_slots, decode::prefix_slots(&cfg));
             assert_eq!(decode::prefix_slots(&worker), decode::prefix_slots(&cfg));
+            assert_eq!(worker.prompt_store, cfg.prompt_store);
             assert_eq!(worker.vision_max_patches, 8192);
             assert_eq!(worker.vision_max_tokens, 1024);
             assert_eq!(worker.vision_host_budget_bytes, 1 << 30);

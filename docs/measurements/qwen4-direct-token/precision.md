@@ -95,10 +95,10 @@ FP32 stored values throughout. The table compares each card run with it.
 
 BF16 itself agrees with FP32 at only 84.0 % of the greedy positions. A 90 %
 bar there would reject BF16 too. The suite now asks for 75 % on this model,
-only to catch a broken format. The bar is perplexity: at most 1.03 times BF16's. Full FP8
-passes at 1.029, close to the limit, and the experts-only form at 1.007. Over
-the whole stream full FP8 agrees with FP32 3.0 points less often than BF16
-does, and the experts-only form 1.4 points less often.
+only to catch a broken format. The bar is perplexity: at most 1.03 times
+BF16's. Full FP8 passes at 1.029, close to the limit, and the experts-only
+form at 1.007. Over the whole stream full FP8 agrees with FP32 3.0 points
+less often than BF16 does, and the experts-only form 1.4 points less often.
 
 All positions are inside the assistant's turn of the chat template. The
 card's own pick at each position comes from the scoring log.
@@ -125,7 +125,16 @@ where the weight error is: everywhere alike. It is 2.66 % (RMS) per
 matrix type, 3.09 % in the worst expert matrix and 4.85 % in the worst
 row. No weight saturates and at most 0.07 % are subnormal. That is the
 rounding error of a format with three mantissa bits, so finer weight
-scales would not lower it. The error of the activations was not measured.
+scales would not lower it.
+
+No activation clips either. The CPU implementation recorded the largest
+input of all 160 sites that the activation table scales. On the scored
+stream none passes 90 % of what its scale can hold. The largest is 1.52
+times the value the table was calibrated on, and the scales leave more
+room than that. Eleven other texts, with user, assistant, mixed and no
+chat framing, clip nothing either (1,760 pairs of site and text). A new
+table would not bring the 3.0 points back. The rounding error of the
+activations was not measured on its own.
 
 ## Which answers changed
 

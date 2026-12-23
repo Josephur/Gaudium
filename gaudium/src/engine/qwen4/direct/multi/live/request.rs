@@ -400,7 +400,7 @@ impl Resident<'_, '_> {
         };
         // From here on the request ends the kept positions' table: finished, stopped or failed.
         let kept = &mut self.kept;
-        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
+        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt, flash.is_none() || k > 0)?;
         let mut lane = match restored {
             Some(lane) => lane,
             None => self.draft.fresh(s)?,
