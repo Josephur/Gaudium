@@ -555,7 +555,12 @@ pub(super) struct Fp8 {
     pub scale: Span,
     pub s12: Span,
     pub s3: Span,
+    /// Private copy of the slot words, [`WORDS_BYTES`] long.
+    pub words: Span,
 }
+
+/// Positions, slot words and slot counts of the private publisher, 256 B each.
+pub(super) const WORDS_BYTES: u64 = 3 * 256;
 
 /// Caller-owned storage of one layer. No two layers of a program share
 /// a scratch byte.
@@ -634,7 +639,6 @@ pub(super) fn lower_with_mirror(
         view(l.count, &[slots])?,
     ];
     validate_plan(&plan, &[offset], &experts::ONE)?;
-    let w12_words = plan[2];
     let train = |k: u32, n: u32, a, b, c, at| {
         let routes = routes.subspan(at, half).map_err(address)?;
         if l.fp8.is_some() {
@@ -709,12 +713,44 @@ pub(super) fn lower_with_mirror(
         if mirror.is_some_and(|m| [f.xs, f.scale, f.s12, f.s3].iter().any(|x| x.overlaps(m))) {
             return Err(PacketError::Address);
         }
+        // The published interval starts anywhere in a cache line, and a read
+        // may not mix words of this section with older ones. The SwiGLU
+        // reads a second, aligned copy that one publisher writes in full.
+        // TODO(rusty-bends-overhaul): both publishers have identical inputs
+        // and disjoint writes, so the copy equals the words of the W12 train.
+        let part = |i: u64, bytes: u32| f.words.subspan(i * 256, u64::from(bytes)).map_err(address);
+        if f.words.bytes() != WORDS_BYTES
+            || !f.words.address().is_multiple_of(CACHE_LINE)
+            || [
+                l.rid, l.rw, l.x, l.add, l.out, l.pos, l.count, l.xg, l.gu, l.act, l.yb, l.w12,
+                l.w3, f.xs, f.scale, f.s12, f.s3, storage,
+            ]
+            .iter()
+            .chain(&mirror)
+            .any(|x| x.overlaps(f.words))
+        {
+            return Err(PacketError::Address);
+        }
+        let (words, offset) = rows
+            .slice()
+            .descriptor(f.words, part(1, 4 * rows.slice().words)?)?;
+        if offset != 0 {
+            return Err(PacketError::Address);
+        }
+        let own = vec![
+            view(l.rid, &routed)?,
+            view(part(0, 32 * t)?, &routed)?,
+            words,
+            view(part(2, 4 * slots)?, &[slots])?,
+        ];
+        validate_plan(&own, &[offset], &experts::ONE)?;
+        steps.push(Step::Publish(own, offset));
         let gu = vec![
             view(l.gu, &[2 * EF, t, slots])?,
             view(f.s12, &[2 * EF, BANK])?,
             view(f.xs, &[1, t, slots])?,
             view(l.count, &[slots])?,
-            w12_words,
+            words,
             view(l.act, &[EF, t, slots])?,
             view(f.scale, &[1, t, slots])?,
         ];

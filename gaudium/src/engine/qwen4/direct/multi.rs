@@ -579,6 +579,7 @@ impl Bound<'_> {
                     scale: t("mw_AS3")?,
                     s12: self.b.bank(&key("EW12_scale"))?,
                     s3: self.b.bank(&key("EW3_scale"))?,
+                    words: self.t(&RowsPlan::fp8_words(l))?,
                 })
             } else {
                 None
@@ -744,6 +745,9 @@ impl Bound<'_> {
                                 labels.push(format!("L{l}_mw_{batch}_plan"));
                                 if t >= 8 {
                                     labels.push(format!("L{l}_mw_{batch}_duplicate"));
+                                }
+                                if fp8 {
+                                    labels.push(format!("L{l}_mw_{batch}_words"));
                                 }
                                 for s in ["gather", "W12", "swiglu", "W3", "combine"] {
                                     labels.push(format!("L{l}_mw_{batch}_{s}"));
@@ -1193,15 +1197,25 @@ mod tests {
                 for (part, section) in seq.sections(&p)?.into_iter().enumerate() {
                     // The device inference admits no rewrite (no reuse spans):
                     // a write may not touch bytes an earlier operation of the
-                    // same section read or wrote. This model covers the H6
-                    // kernels that cannot be bound on the host.
-                    let mut seen: Vec<(Span, usize)> = vec![];
+                    // same section read or wrote. A read that meets such a
+                    // write must be covered by writes of the section in full.
+                    // This model covers the H6 kernels that cannot be bound
+                    // on the host.
+                    let mut seen: Vec<(Span, bool, usize)> = vec![];
                     for (i, w) in section.ops.iter().enumerate() {
                         let mut views: Vec<(Span, bool)> = vec![];
                         match w {
-                            Work::Kernel(p, args, _) => {
+                            Work::Kernel(p, args, scalars) => {
+                                use g2cf_exec::tpc::{Element::U32, Operand::Output};
                                 for (a, o) in args.iter().zip(p.spec.operands) {
-                                    views.push((a.buffer, matches!(o, g2cf_exec::tpc::Operand::Output(_))));
+                                    // A publisher writes only from its word coordinate on.
+                                    let sliced = matches!(p.file, rows::PLAN | rows::PLAN8 | group::COPY);
+                                    let skip = match (o, scalars.as_slice()) {
+                                        (Output(U32), [v]) if sliced => 4 * u64::from(*v),
+                                        _ => 0,
+                                    };
+                                    let v = a.buffer.subspan(skip, a.buffer.bytes() - skip)?;
+                                    views.push((v, matches!(o, Output(_))));
                                 }
                             }
                             Work::Matrix(op) => {
@@ -1219,11 +1233,27 @@ mod tests {
                                 views.extend([(r.a(), false), (r.b(), false), (r.routes(), false), (r.c(), true)]);
                             }
                         }
-                        // Route words are written through sliced views, one
-                        // published range per layer; the device checks those.
-                        views.retain(|(v, _)| !routes.contains(*v));
                         for &(v, write) in &views {
-                            if let Some(&(_, j)) = write.then(|| seen.iter().find(|(o, _)| o.overlaps(v))).flatten() {
+                            if !write {
+                                let mut writers: Vec<_> =
+                                    seen.iter().filter(|(o, w, _)| *w && o.overlaps(v)).map(|(o, ..)| *o).collect();
+                                writers.sort_by_key(|o| o.address());
+                                let mut end = v.address();
+                                for o in &writers {
+                                    if o.address() <= end {
+                                        end = end.max(o.address() + o.bytes());
+                                    }
+                                }
+                                if !writers.is_empty() && end < v.address() + v.bytes() {
+                                    return Err(format!(
+                                        "T{t} part {part}: op {i} {} mixes older bytes with this section's",
+                                        section.labels.get(i).map_or("?", |l| l.as_str()),
+                                    )
+                                    .into());
+                                }
+                                continue;
+                            }
+                            if let Some(&(_, _, j)) = seen.iter().find(|(o, ..)| o.overlaps(v)) {
                                 return Err(format!(
                                     "T{t} part {part}: op {i} {} rewrites bytes of op {j} {}",
                                     section.labels.get(i).map_or("?", |l| l.as_str()),
@@ -1232,7 +1262,7 @@ mod tests {
                                 .into());
                             }
                         }
-                        seen.extend(views.into_iter().map(|(v, _)| (v, i)));
+                        seen.extend(views.into_iter().map(|(v, w)| (v, w, i)));
                     }
                     let mut nodes = vec![];
                     let mut h6 = false;

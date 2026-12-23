@@ -1547,9 +1547,15 @@ impl RowsPlan {
         format!("{output}#raw")
     }
 
+    /// The private slot words of one FP8 expert layer (`rows::Fp8::words`).
+    pub(in super::super) fn fp8_words(layer: usize) -> String {
+        format!("L{layer}_mw_words#raw")
+    }
+
     // TODO(rusty-bends-overhaul): every scaled FP8 product stages into its own
     // cache-line-aligned region of its output's extent, after every other
-    // activation and inside scratch_bytes, so the regions stay disjoint.
+    // activation and inside scratch_bytes, so the regions stay disjoint. The
+    // slot words of each routed layer up to eight rows follow the same rule.
     fn stage_fp8(&mut self) -> Result<()> {
         let scaled: Vec<(String, bool)> = self
             .dense
@@ -1557,12 +1563,20 @@ impl RowsPlan {
             .filter(|d| d.shape.operands == "fp8_scaled")
             .map(|d| (d.operands[2].clone(), d.sequence))
             .collect();
+        let mut staged = vec![];
         for (output, sequence) in scaled {
             let bytes = self
                 .activations
                 .get(&output)
                 .ok_or_else(|| format!("FP8 product output {output} outside scratch"))?
                 .bytes;
+            staged.push((Self::fp8_raw(&output), bytes, sequence));
+        }
+        if self.layout.fp8_experts() && self.rows <= 8 {
+            let bytes = super::super::rows::WORDS_BYTES;
+            staged.extend((0..super::LAYERS).map(|l| (Self::fp8_words(l), bytes, false)));
+        }
+        for (name, bytes, sequence) in staged {
             let size = bytes
                 .checked_next_multiple_of(CACHE_LINE)
                 .ok_or("FP8 staging alignment overflow")?;
@@ -1571,9 +1585,9 @@ impl RowsPlan {
                 bytes,
             };
             if !r.offset.is_multiple_of(CACHE_LINE)
-                || self.activations.insert(Self::fp8_raw(&output), r).is_some()
+                || self.activations.insert(name.clone(), r).is_some()
             {
-                return Err(format!("invalid FP8 staging for {output}"));
+                return Err(format!("invalid FP8 staging {name}"));
             }
             self.scratch_bytes = self
                 .scratch_bytes

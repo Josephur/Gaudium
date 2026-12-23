@@ -688,6 +688,7 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             scale: take(4 * all)?,
             s12: take(4 * 1024 * 256)?,
             s3: take(4 * 2048 * 256)?,
+            words: take(WORDS_BYTES)?,
         };
         let base = site.layers[0];
         let layer = Layer {
@@ -701,13 +702,17 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
         let mirror = (t == 8).then(|| take(rows.route_bytes()).unwrap());
         let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
         let tail = &steps[if t == 8 { 2 } else { 1 }..];
-        let [Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
+        let [Step::Publish(own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
             tail
         else {
             panic!("FP8 step order at T{t}");
         };
         assert_eq!((g.file, sw.file, c.file), (GATHER_FP8, SWIGLU_FP8, COMB_FP8));
         (sw.spec.validate)(args, &[*word0], &sw.space)?;
+        // The SwiGLU reads exactly the words the private publisher writes.
+        assert_eq!((*word0, args[4].buffer), (0, own[2].buffer));
+        assert_eq!(args[4].size[0], rows.slice().words);
+        assert!(!own[2].buffer.overlaps(site.storage));
         // A BF16-sized activation no longer fits the FP8 contract.
         let wide = Layer { act: base.act, ..layer };
         assert!(lower_with_mirror(rows, &wide, site.storage, 4 * 19, mirror).is_err());
