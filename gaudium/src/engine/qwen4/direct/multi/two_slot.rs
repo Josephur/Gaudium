@@ -198,7 +198,7 @@ pub(super) fn lower_taps(b: &RowsBindings<'_>, total_rows: u64, taps_span: Span)
         let dst = taps_span.subspan(i * plane_bytes, plane_bytes)?;
         args.push(Tensor::dense(dst, &[2048, rows_u32])?);
     }
-    Work::kernel(taps_program(total_rows)?, args, None)
+    Work::kernel(taps_program(total_rows)?, args)
 }
 
 /// Host-only plans for both [`TwoSlotStep::Verify4`] and [`TwoSlotStep::Single1`]

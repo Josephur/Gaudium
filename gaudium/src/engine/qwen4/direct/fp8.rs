@@ -1,8 +1,11 @@
 //! The two FP8 programs of a Qwen4 Direct step that come from the shared
 //! Direct FP8 pieces: the native activation cast and the per-channel scale
 //! after an FP8 product. Both keep the contracts of `engine::direct_fp8`.
-use super::{rows::dense, Program};
-use crate::engine::direct_fp8::{self, CastShape};
+use super::Program;
+use crate::engine::{
+    direct_abi::dense,
+    direct_fp8::{self, CastShape},
+};
 use g2cf_exec::{
     arena::Span,
     packets::PacketError,

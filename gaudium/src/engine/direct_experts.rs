@@ -1,10 +1,24 @@
-//! The routed experts of a Direct program: one node of the step graph, and the sizes of the pass
-//! it stands for. The node names what the pass reads and writes (rows, routes, banks, result) and
-//! one scratch tensor, so a model's layout gives the pass its memory without knowing what is in
-//! it. A model's lowering turns the node into programs.
+//! The routed experts of a Direct program, shared by the Direct model families: the size of a
+//! pass, the node of the step graph that stands for it, and the programs it lowers to.
+//!
+//! A caller gives a pass its rows, routes, expert banks and result, one scratch span and its place
+//! in the step's route table, and gets the steps back in issue order. What the pass keeps in its
+//! scratch and how its kernels are bound is this module's own ([`rows`] up to eight rows,
+//! [`group`] above).
+use crate::engine::direct_abi::{pin, Build, Pinned};
 use crate::model_spec::ModelSpec;
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
+use g2cf_exec::{
+    arena::{Span, CACHE_LINE},
+    packets::dag::CompactTrain,
+    tpc::{Tensor, U32Slice},
+};
+
+pub(crate) mod group;
+pub(crate) mod rows;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The node. Inputs: the rows, the route ids and weights, the shared expert's output, the banks
 /// `EW12` and `EW3` and, for FP8 banks, the scales of each. Outputs: the sum, and the scratch.
@@ -91,49 +105,222 @@ impl Pass {
         self.lists() * self.slots.list_rows()
     }
 
-    /// Bytes of the pass's scratch: of every slot's rows the collected input and the output
-    /// (`hidden` channels each), the two products of `EW12` and the input of `EW3` (`inter`
-    /// channels each), all in BF16 or smaller, and the slot of every route.
-    // TODO(rusty-bends-overhaul): the tensors of one pass are disjoint parts of these bytes.
-    pub(crate) const fn scratch(self, hidden: u64, inter: u64) -> u64 {
-        // (FP8 inputs come with a scale of four bytes a row on each side of the first product)
-        self.pooled_rows() * (2 * (2 * hidden + 3 * inter) + 8) + 4 * self.routes * self.rows
+    /// Route words of both expert products: one for each of their descriptors.
+    pub(crate) const fn route_words(self) -> u64 {
+        if self.rows <= 8 { 16 * self.rows } else { 2 * self.slots.per_list * self.lists() }
     }
 
-    /// Bytes the pass needs of the expert tensor `mw_<field>` of a graph with such tensors, at
-    /// 2,048 channels and 512 inside an expert; `None` for one that no program of the pass reads
-    /// or writes.
-    // TODO(rusty-bends-overhaul): these are all the expert tensors `multi::group` binds, each with
-    // exactly the bytes it binds.
-    pub(crate) fn view_bytes(self, field: &str, fp8: bool) -> Option<u64> {
-        let (lists, list, pooled) = (self.lists(), self.slots.list_rows(), self.pooled_rows());
-        Some(match field {
-            "pos" => 4 * self.routes * self.rows,
-            "scnt" => 4 * self.slots.per_list * lists,
-            "yb2" => 4096 * pooled,
-            "xg2" if !fp8 => 4096 * pooled,
-            // (FP8 experts: one byte an entry, and one scale a slot row on each side)
-            "xg8" if fp8 => 2048 * pooled,
-            "xs2" | "as2" if fp8 => 4 * pooled,
-            _ => {
-                let (n, field) = field.strip_prefix('w')?.split_once('_')?;
-                if n.parse::<u64>().ok()? >= lists {
-                    return None;
-                }
-                match field {
-                    "GU" => list * 2048,
-                    "ACT" if !fp8 => list * 1024,
-                    "ACT8" if fp8 => list * 512,
-                    _ => return None,
-                }
+    /// Bytes of the lines a pass publishes its slot words to before they reach the route table
+    /// (none up to four rows).
+    pub(crate) const fn line_bytes(self) -> u64 {
+        if self.rows < 8 { 0 } else { 512 * self.lists() }
+    }
+
+    /// The tensors the pass keeps for itself and the bytes of each, for BF16 or FP8 banks.
+    // TODO(rusty-bends-overhaul): these are all the tensors the programs of the pass bind beside
+    // those of [`Layer`], each with exactly the bytes they bind.
+    pub(crate) fn parts(self, fp8: bool) -> Vec<(Part, u64)> {
+        // (one list up to eight rows, of slots as high as the step has rows)
+        let small = self.rows <= 8;
+        let (lists, slots) = if small { (1, 8 * self.rows) } else { (self.lists(), self.slots.per_list) };
+        let list = slots * if small { self.rows } else { self.slots.rows };
+        let pooled = lists * list;
+        let code = if fp8 { 1 } else { 2 };
+        let mut out = vec![(Part::Input, code * HIDDEN * pooled), (Part::Output, 2 * HIDDEN * pooled)];
+        for n in 0..lists {
+            out.extend([(Part::GateUp(n), 4 * INTER * list), (Part::Activation(n), code * INTER * list)]);
+        }
+        out.extend([(Part::Places, 4 * self.routes * self.rows), (Part::Counts, 4 * slots * lists)]);
+        if fp8 {
+            out.extend([(Part::InputScales, 4 * pooled), (Part::ActivationScales, 4 * pooled)]);
+            if small {
+                out.push((Part::Words, rows::WORDS_BYTES));
             }
-        })
+        }
+        out
     }
 
-    /// Expert tensors of one layer that [`Self::view_bytes`] sizes.
-    pub(crate) const fn views(self, fp8: bool) -> u64 {
-        (if fp8 { 6 } else { 4 }) + 2 * self.lists()
+    /// Bytes of a scratch that [`Buffers::cut`] parts.
+    pub(crate) fn scratch(self, fp8: bool) -> u64 {
+        self.parts(fp8).iter().map(|p| p.1.next_multiple_of(CACHE_LINE)).sum()
     }
+
+    /// The names of the steps [`lower`] gives, in their order.
+    pub(crate) fn labels(self, fp8: bool) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        if self.rows > 8 {
+            out.extend(["group", "gather"].map(Into::into));
+            for n in 0..self.lists() {
+                out.extend(["pa", "pb", "W12", "swiglu", "W3"].map(|s| format!("{n}_{s}")));
+            }
+            out.push("combine".into());
+        } else {
+            out.push("0_plan".into());
+            if self.rows == 8 {
+                out.push("0_duplicate".into());
+            }
+            if fp8 {
+                out.push("0_words".into());
+            }
+            out.extend(["gather", "W12", "swiglu", "W3", "combine"].map(|s| format!("0_{s}")));
+        }
+        out
+    }
+}
+
+/// Channels of a row, and inside an expert, that the programs are written for.
+const HIDDEN: u64 = 2048;
+const INTER: u64 = 512;
+
+/// A tensor that a pass keeps for itself. A slot row is one row of one expert slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// The slot row of every route.
+    Places,
+    /// The rows in use of every slot.
+    Counts,
+    /// The input of every slot row, and with FP8 banks its scale.
+    Input,
+    InputScales,
+    /// Of one list: both halves of the first product, and their activation.
+    GateUp(u64),
+    Activation(u64),
+    /// With FP8 banks, the scale of every slot row of the activation.
+    ActivationScales,
+    /// The result of every slot row.
+    Output,
+    /// With FP8 banks and up to eight rows, the activation's own copy of the slot words.
+    Words,
+}
+
+/// The memory of [`Pass::parts`].
+#[derive(Clone, Debug)]
+pub(crate) struct Buffers(Vec<(Part, Span)>);
+
+impl Buffers {
+    /// Takes each part from the first bytes of the span `find` has for it.
+    pub(crate) fn find(pass: Pass, fp8: bool, mut find: impl FnMut(Part) -> Result<Span>) -> Result<Self> {
+        let part = |(part, bytes)| Ok((part, find(part)?.subspan(0, bytes)?));
+        pass.parts(fp8).into_iter().map(part).collect::<Result<_>>().map(Self)
+    }
+
+    /// Cuts the parts from one span of [`Pass::scratch`] bytes, which a step may use again once the
+    /// pass is over.
+    // TODO(rusty-bends-overhaul): the parts are disjoint, inside `scratch` and start at cache lines.
+    // (for the models whose graphs hold the pass as one node; Qwen4's name every tensor of it)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cut(pass: Pass, fp8: bool, scratch: Span) -> Result<Self> {
+        if !scratch.address().is_multiple_of(CACHE_LINE) {
+            return Err("unaligned expert scratch".into());
+        }
+        let mut at = 0;
+        let mut out = vec![];
+        for (part, bytes) in pass.parts(fp8) {
+            out.push((part, scratch.subspan(at, bytes)?));
+            at += bytes.next_multiple_of(CACHE_LINE);
+        }
+        Ok(Self(out))
+    }
+
+    fn get(&self, part: Part) -> Result<Span> {
+        let found = self.0.iter().find(|p| p.0 == part);
+        Ok(found.ok_or_else(|| format!("no expert tensor {part:?}"))?.1)
+    }
+}
+
+/// What the pass of one layer reads and writes.
+pub(crate) struct Layer {
+    /// Ids and FP32 weights of the routes.
+    pub rid: Span,
+    pub rw: Span,
+    /// The rows, the shared expert's output that the result adds, and the result.
+    pub x: Span,
+    pub add: Span,
+    pub out: Span,
+    /// The banks of both expert products and, for FP8 codes, the scales of their channels.
+    pub w12: Span,
+    pub w3: Span,
+    pub scales: Option<[Span; 2]>,
+    /// The step's row control, whose top byte counts its real rows, for a pass that leaves out the
+    /// padded ones ([`group::t64_route_trim`]): BF16 banks and 64 rows only.
+    pub real_rows: Option<Span>,
+    pub own: Buffers,
+    /// [`Pass::line_bytes`] bytes of the pass alone.
+    pub lines: Option<Span>,
+}
+
+/// One operation of a pass.
+pub(crate) enum Step {
+    /// A program, its operands and scalars.
+    Kernel(Pinned, Vec<Tensor>, Vec<u32>),
+    /// An expert product and its descriptors.
+    Routed(CompactTrain, u32),
+}
+
+impl Step {
+    /// A checked launch of `p`. The programs that address single slot words take the coordinate
+    /// `word` of their first one, all others their own scalars.
+    pub(crate) fn kernel(p: Pinned, args: Vec<Tensor>, word: Option<u32>) -> Result<Self> {
+        let scalars = match (addresses_words(p.file), word) {
+            (true, Some(word)) => vec![word],
+            (false, None) => p.scalars.to_vec(),
+            _ => return Err("invalid route publication".into()),
+        };
+        (p.spec.validate)(&args, &scalars, &p.space).map_err(|e| {
+            let views: Vec<_> = args.iter().map(|a| (&a.size, a.buffer.bytes())).collect();
+            format!("{}: {e}, tensors={views:?}", p.file)
+        })?;
+        Ok(Self::Kernel(p, args, scalars))
+    }
+}
+
+/// The builds that a pass of more than 64 rows launches in place of the ordinary objects.
+pub(crate) const WIDE_BUILDS: &[Build] = &[
+    (
+        rows::SWIGLU_FP8,
+        WIDE_SWIGLU_FP8,
+        pin("314907ec022695b243cd30726747d1dcda5fa6743c88f9f67418b0b3eedf11eb804da051426d942f8ad25318c603c91a"),
+    ),
+    (
+        rows::COMB_FP8,
+        "moe_wave_combp_fp8_gaudi2.o",
+        pin("ffb0819abfb7de19aeb86647c7546ec7ba948b28fb2b8ea195b0b99a0e45c40ddb615043dc85e4c8c0783d12d322c56e"),
+    ),
+    (
+        rows::SWIGLU,
+        "moe_wave_swiglup_gaudi2.o",
+        pin("3adf6eda1059154d670dd1b7d7c13bb1b154a3cb746bdd747a6b828ca90899af964ca720f554dc51f62634f8b59227fa"),
+    ),
+];
+const WIDE_SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
+
+/// Whether the scalar of a program is the coordinate of a slot word.
+fn addresses_words(file: &str) -> bool {
+    matches!(file, rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
+}
+
+/// The slot words that a publishing program writes in a step whose rows, or the first eight of
+/// them, are `width`: its object is authenticated by them. `None` for any other program.
+pub(crate) fn published(file: &str, width: rows::Rows) -> Result<Option<U32Slice>> {
+    Ok(match file {
+        group::COPY => Some(group::SLICE),
+        rows::PLAN | rows::PLAN8 if (file == rows::PLAN8) != (width.get() == rows::MAX_ROWS) => {
+            return Err("wrong publisher width".into())
+        }
+        rows::PLAN | rows::PLAN8 => Some(width.slice()),
+        _ => None,
+    })
+}
+
+/// The steps of a pass whose first descriptor takes the route word at byte `offset` of `storage`.
+// TODO(rusty-bends-overhaul): the steps issue exactly `route_words` descriptors, whose words are
+// the ones the pass publishes from `offset` on.
+pub(crate) fn lower(pass: Pass, layer: &Layer, storage: Span, offset: u64) -> Result<Vec<Step>> {
+    let line_bytes = layer.lines.map_or(0, |l| l.bytes());
+    if line_bytes != pass.line_bytes() || (pass.routes, pass.experts) != (8, 256) {
+        return Err(format!("expert lines of {line_bytes} bytes for {pass:?}").into());
+    }
+    if pass.rows > 8 { group::lower(pass, layer, storage, offset) } else { rows::steps(pass, layer, storage, offset) }
 }
 
 /// The pass over all `t` rows of a step.
@@ -156,7 +343,7 @@ pub(crate) fn append(gb: &mut GraphBuilder, spec: &ModelSpec, h2: TensorId, rid:
         }
     }
     let sum = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hidden, t]);
-    let words = pass(spec, t).scratch(hidden, inter).div_ceil(4);
+    let words = pass(spec, t).scratch(fp8) / 4;
     let scratch = gb.add_persistent_tensor(format!("{lpfx}experts"), SynDataType::Int32, &[words]);
     gb.add_node(NODE, format!("{lpfx}experts"), &inputs, &[sum, scratch], &[]);
     sum
@@ -165,6 +352,7 @@ pub(crate) fn append(gb: &mut GraphBuilder, spec: &ModelSpec, h2: TensorId, rid:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2cf_exec::{arena::Arena, tpc::Operand};
 
     fn of(rows: u64, slot_rows: u64) -> Pass {
         Pass { rows, routes: 8, experts: 256, slots: SlotShape::new(slot_rows, 64).unwrap() }
@@ -190,16 +378,87 @@ mod tests {
         assert_eq!([1, 64, 128, 2048].map(|t| SlotShape::of_rows(t).rows()), [8, 8, 64, 64]);
     }
 
-    /// The scratch holds the tensors of a pass in either precision.
+    /// The parts of a scratch are disjoint and fill it, at every width and in either precision.
     #[test]
-    fn the_scratch_holds_both_precisions() {
-        for (slot_rows, lists) in [(32, 6), (64, 5)] {
-            let p = of(512, slot_rows);
-            let rows = 64 * lists * slot_rows;
-            let bf16 = rows * (4096 + 2048 + 1024 + 4096) + 4 * 8 * 512;
-            let fp8 = rows * (2048 + 4 + 2048 + 512 + 4 + 4096) + 4 * 8 * 512;
-            assert!(p.scratch(2048, 512) >= bf16.max(fp8));
-            assert_eq!(p.scratch(2048, 512), bf16 + 8 * rows);
+    fn a_pass_parts_its_whole_scratch() {
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap().backing();
+        for t in [1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            for fp8 in [false, true] {
+                let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
+                let bytes = p.scratch(fp8);
+                let own = Buffers::cut(p, fp8, arena.subspan(128, bytes).unwrap()).unwrap();
+                let mut at = arena.address() + 128;
+                for ((part, span), (want, len)) in own.0.iter().zip(p.parts(fp8)) {
+                    assert_eq!((*part, span.address(), span.bytes()), (want, at, len), "T{t} fp8={fp8}");
+                    at += len.next_multiple_of(CACHE_LINE);
+                }
+                assert_eq!(at, arena.address() + 128 + bytes);
+                assert!(Buffers::cut(p, fp8, arena.subspan(128, bytes - 128).unwrap()).is_err());
+                assert!(Buffers::cut(p, fp8, arena.subspan(4, bytes).unwrap()).is_err());
+            }
+        }
+        // an input and an output row, both halves of the first product and their activation
+        let rows = 64 * 5 * 64;
+        assert_eq!(of(512, 64).scratch(false), rows * (4096 + 4096 + 2048 + 1024) + 4 * 8 * 512 + 4 * 64 * 5);
+        assert_eq!(of(512, 64).scratch(true), rows * (2048 + 4 + 4096 + 2048 + 512 + 4) + 4 * 8 * 512 + 4 * 64 * 5);
+    }
+
+    /// A pass lowers from one scratch at every width it serves, in either precision: its steps are
+    /// the named ones, issue one descriptor a route word, write nothing but the scratch, the lines,
+    /// the words and the result, and no two operands of the layer may be the same memory.
+    #[test]
+    fn a_pass_lowers_from_one_scratch_at_every_width() {
+        for t in [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            for fp8 in [false, true] {
+                let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
+                let mut arena = Arena::hbm(0x1001_6000_0000_0000, 4 << 30).unwrap();
+                let mut take = |bytes: u64| arena.persistent(bytes, CACHE_LINE).unwrap();
+                let code = if fp8 { 1 } else { 2 };
+                let (scratch, storage) = (take(p.scratch(fp8)), take(16384));
+                let mut layer = Layer {
+                    rid: take(32 * t),
+                    rw: take(32 * t),
+                    x: take(4096 * t),
+                    add: take(4096 * t),
+                    out: take(4096 * t),
+                    w12: take(code * (256 << 21)),
+                    w3: take(code * (256 << 20)),
+                    scales: fp8.then(|| [take(4 << 18), take(8 << 18)]),
+                    real_rows: None,
+                    own: Buffers::cut(p, fp8, scratch).unwrap(),
+                    lines: (p.line_bytes() > 0).then(|| take(p.line_bytes())),
+                };
+                let steps = lower(p, &layer, storage, 76).unwrap_or_else(|e| panic!("T{t} fp8={fp8}: {e}"));
+                assert_eq!(steps.len(), p.labels(fp8).len(), "T{t} fp8={fp8}");
+                let mut routed = storage.address() + 76;
+                let written = |s: Span| [Some(scratch), Some(storage), Some(layer.out), layer.lines].iter().flatten().any(|o| o.contains(s));
+                for (step, label) in steps.iter().zip(p.labels(fp8)) {
+                    match step {
+                        Step::Routed(train, n) => {
+                            assert!(label.ends_with("W12") || label.ends_with("W3"), "{label}");
+                            assert!(written(train.c()) && train.routes().bytes() == 4 * u64::from(*n));
+                            // (the lists alternate between the products, each with the next words)
+                            assert_eq!(train.routes().address(), routed, "{label}");
+                            routed += train.routes().bytes();
+                        }
+                        Step::Kernel(k, args, _) => {
+                            for (op, a) in k.spec.operands.iter().zip(args) {
+                                assert!(matches!(op, Operand::Input(_)) || written(a.buffer), "{label} of T{t}");
+                            }
+                        }
+                    }
+                }
+                assert_eq!(routed, storage.address() + 76 + 4 * p.route_words(), "T{t} fp8={fp8}");
+                // the other precision's tensors, lines of another width and other routes are refused
+                let mut other = p;
+                other.routes = 4;
+                assert!(lower(other, &layer, storage, 76).is_err());
+                let own = std::mem::replace(&mut layer.own, Buffers::cut(p, !fp8, take(p.scratch(!fp8))).unwrap());
+                assert!(lower(p, &layer, storage, 76).is_err(), "T{t} fp8={fp8}");
+                layer.own = own;
+                layer.lines = if layer.lines.is_some() { None } else { Some(take(512)) };
+                assert!(lower(p, &layer, storage, 76).is_err(), "T{t} fp8={fp8}");
+            }
         }
     }
 }

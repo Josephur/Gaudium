@@ -1,5 +1,5 @@
 //! Dense, statically pinned TPC programs for the one-token path.
-use super::{experts::ONE, Program};
+use super::Program;
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
@@ -13,17 +13,7 @@ use g2cf_exec::{
 
 // Keep pins readable as the SHA-384 of the entire executable .text section.
 // Decode literals at compile time, independently of the object being loaded.
-pub(super) use crate::engine::direct_abi::pin;
-
-// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
-pub(super) const fn grid([x, y]: [u32; 2], width: u32) -> IndexSpace {
-    assert!(x > 0 && y > 0 && width > 0 && x.is_multiple_of(width) && x / width <= 24 / y);
-    IndexSpace {
-        grid: [x, y, 1, 1, 1],
-        box_size: [width, 1, 1, 1, 1],
-        ..ONE
-    }
-}
+pub(super) use crate::engine::direct_abi::{grid, pin};
 
 pub(super) struct Signature {
     operands: &'static [Operand],
@@ -113,7 +103,7 @@ pub(super) fn check_views(
 // The SDK takes a plain function pointer. A local constant gives each
 // validator its own signature and keeps descriptors and checks in sync.
 macro_rules! program {
-    ($file:literal, $hash:literal, $space:expr, $scalars:expr,
+    ($file:expr, $hash:expr, $space:expr, $scalars:expr,
      $($op:expr => $dims:expr),+ $(,)?) => {{
         const ABI: super::abi::Signature = super::abi::Signature::new(
             &[$($op),+], &[$(&$dims),+], &$scalars, $space,

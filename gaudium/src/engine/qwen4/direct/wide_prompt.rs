@@ -20,6 +20,7 @@ use super::{
     replay::{boxes, row_box, split},
     Program,
 };
+use crate::engine::{direct_abi::Build, direct_experts};
 use g2cf_exec::{
     arena::Span,
     packets::PacketError,
@@ -52,19 +53,12 @@ pub(super) const fn is_wide_rows(rows: u64) -> bool {
     false
 }
 
-/// The FP8 activation of [`WIDE_BUILDS`]. Its slot word coordinate is bound per launch.
-pub(super) const SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
-
 /// Ordinary objects, and the build that prompt tiles above 64 rows launch in their place, with
 /// its text digest. A row of these kernels is a chain of dependent vector operations, so the
 /// ordinary loop of one row mostly waits for results. The wide builds hold two or four rows in
-/// flight: the same operations on the same values, and the same bits.
-const WIDE_BUILDS: &[(&str, &str, [u8; 48])] = &[
-    (
-        "direct_swiglu_fp8_gaudi2.o",
-        SWIGLU_FP8,
-        pin("314907ec022695b243cd30726747d1dcda5fa6743c88f9f67418b0b3eedf11eb804da051426d942f8ad25318c603c91a"),
-    ),
+/// flight: the same operations on the same values, and the same bits. The experts' own builds are
+/// [`direct_experts::WIDE_BUILDS`].
+const WIDE_BUILDS: &[Build] = &[
     (
         "gdn_gate_gaudi2.o",
         "gdn_gatep_gaudi2.o",
@@ -90,40 +84,27 @@ const WIDE_BUILDS: &[(&str, &str, [u8; 48])] = &[
         "hc_comb_normp_gaudi2.o",
         pin("75b77da4de54dd7275113a7f8a7c1af0d0f5b7d17acc87d180ef3859e006b84920694295592c9a65a0c14375b469bb62"),
     ),
-    (
-        "moe_wave_comb_fp8_gaudi2.o",
-        "moe_wave_combp_fp8_gaudi2.o",
-        pin("ffb0819abfb7de19aeb86647c7546ec7ba948b28fb2b8ea195b0b99a0e45c40ddb615043dc85e4c8c0783d12d322c56e"),
-    ),
-    (
-        "moe_wave_swiglu_gaudi2.o",
-        "moe_wave_swiglup_gaudi2.o",
-        pin("3adf6eda1059154d670dd1b7d7c13bb1b154a3cb746bdd747a6b828ca90899af964ca720f554dc51f62634f8b59227fa"),
-    ),
 ];
 
 /// `p` as a tile of `rows` rows launches it.
-// TODO(rusty-bends-overhaul): a wide build replaces the file and its digest together, never the
-// operands, scalars, index space or validation, and only at a width of WIDE_ROWS.
-pub(super) fn wide_build(mut p: Program, rows: u64) -> Program {
-    let build = WIDE_BUILDS.iter().find(|b| b.0 == p.file);
-    if let Some(&(_, file, text)) = build.filter(|_| is_wide_rows(rows)) {
-        p.file = file;
-        p.spec.text_sha384 = text;
-    }
-    p
+// TODO(rusty-bends-overhaul): a wide build is launched only at a width of WIDE_ROWS.
+fn wide_build(p: Program, rows: u64) -> Program {
+    if is_wide_rows(rows) { p.rebuilt(WIDE_BUILDS) } else { p }
+}
+
+fn builds() -> impl Iterator<Item = &'static Build> {
+    WIDE_BUILDS.iter().chain(direct_experts::WIDE_BUILDS)
 }
 
 /// The object a tile of `rows` rows launches for `file`.
 #[cfg(test)]
 pub(super) fn wide_file(file: &'static str, rows: u64) -> &'static str {
-    let build = WIDE_BUILDS.iter().find(|b| b.0 == file && is_wide_rows(rows));
-    build.map_or(file, |b| b.1)
+    builds().find(|b| b.0 == file && is_wide_rows(rows)).map_or(file, |b| b.1)
 }
 
-/// Whether `file` is one of the builds only [`wide_build`] launches.
+/// Whether `file` is a build that only wide prompt tiles launch.
 pub(super) fn is_wide_build(file: &str) -> bool {
-    WIDE_BUILDS.iter().any(|b| b.1 == file)
+    builds().any(|b| b.1 == file)
 }
 
 /// The block recurrence takes four rows a pass over the state, one point per
@@ -625,8 +606,8 @@ mod tests {
                 }
             }
         }
-        for (i, b) in WIDE_BUILDS.iter().enumerate() {
-            assert!(!is_wide_build(b.0) && WIDE_BUILDS[..i].iter().all(|a| a.0 != b.0 && a.1 != b.1));
+        for (i, b) in builds().enumerate() {
+            assert!(!is_wide_build(b.0) && builds().take(i).all(|a| a.0 != b.0 && a.1 != b.1));
         }
     }
 

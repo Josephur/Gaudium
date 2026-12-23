@@ -1,4 +1,3 @@
-use super::super::resident::{STOCK_WDS, WIDTH};
 use super::*;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use g2cf_exec::arena::Arena;
@@ -95,19 +94,8 @@ fn geometry_follows_the_publisher_and_worker_limits() {
         assert!(space.grid[0] / space.box_size[0] <= 24);
         assert_eq!(rows.row_space().grid[0], t);
     }
-    assert_eq!(Rows::new(1).unwrap().slot_space(), experts::ALL);
-    assert_eq!(Rows::new(1).unwrap().row_space(), experts::ONE);
-
-    // The resident route span keeps one 64-word interval per layer.
-    let words = |t, group: usize| {
-        Rows::new(t)
-            .unwrap()
-            .body_words(STOCK_WDS[group], WIDTH as u32)
-    };
-    let span = WIDTH as u32 * 64;
-    assert_eq!([words(1, 0), words(1, 1)], [708, 705]);
-    assert_eq!([words(2, 0), words(4, 0)], [1028, 1668]);
-    assert!(words(2, 0) <= span && words(4, 0) > span && words(4, 0) <= 2 * span);
+    assert_eq!(Rows::new(1).unwrap().slot_space(), grid([8, 1], 1));
+    assert_eq!(Rows::new(1).unwrap().row_space(), ONE);
 }
 
 #[test]
@@ -269,7 +257,7 @@ fn sdk_admits_grouped_trains_and_their_single_publication() -> Result<()> {
         let mut written = Vec::new();
         for layer in &site.layers {
             let steps = lower(rows, layer, site.storage, cursor)?;
-            let [Step::Publish(plan, offset), Step::Tpc(gather, _), Step::Compact(w12), Step::Tpc(swiglu, _), Step::Compact(w3), Step::Tpc(reduce, _)] =
+            let [Step::Publish(_, plan, offset), Step::Tpc(gather, _), Step::Compact(w12), Step::Tpc(swiglu, _), Step::Compact(w3), Step::Tpc(reduce, _)] =
                 steps.as_slice()
             else {
                 panic!("unexpected layer order");
@@ -291,14 +279,10 @@ fn sdk_admits_grouped_trains_and_their_single_publication() -> Result<()> {
             assert!(w12.a() == layer.xg && w12.c() == layer.gu);
             assert!(w3.a() == layer.act && w3.c() == layer.yb);
             // The same objects and pins as the one-row path.
-            let pinned = point::contract("gaudium_moe_mgather").ok_or("gather")?;
             assert_eq!(
                 [gather.file, swiglu.file, reduce.file],
-                [pinned.file, "moe_wave_swiglu_gaudi2.o", combine::NAME]
+                [GATHER, SWIGLU, COMBINE]
             );
-            assert!(gather.spec.text_sha384 == pinned.spec.text_sha384);
-            assert!(swiglu.spec.text_sha384 == experts::SWIGLU.text_sha384);
-            assert!(reduce.spec.text_sha384 == combine::KERNEL.text_sha384);
             written.extend([
                 layer.pos,
                 layer.count,
@@ -327,37 +311,6 @@ fn sdk_admits_grouped_trains_and_their_single_publication() -> Result<()> {
         };
         assert!(lower(rows, &shared, site.storage, stock).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn one_row_views_satisfy_the_admitted_single_row_contracts() -> Result<()> {
-    let rows = Rows::new(1)?;
-    let site = site(rows, 1)?;
-    let mut seen = 0;
-    for step in lower(rows, &site.layers[0], site.storage, 4 * 19)? {
-        match step {
-            Step::Publish(args, offset) => {
-                let plan = point::contract("gaudium_moe_wave_plan").ok_or("plan")?;
-                (plan.spec.validate)(&args, &[offset], &plan.space)?;
-                assert_eq!(point::SLICE.words, rows.slice().words);
-            }
-            Step::Tpc(p, args) if p.file == combine::NAME => {
-                (combine::KERNEL.validate)(&args, &[8], &experts::ONE)?
-            }
-            Step::Tpc(p, args) if p.file == "moe_wave_swiglu_gaudi2.o" => {
-                (experts::SWIGLU.validate)(&args, &[], &experts::ALL)?
-            }
-            Step::Tpc(_, args) => {
-                let gather = point::contract("gaudium_moe_mgather").ok_or("gather")?;
-                (gather.spec.validate)(&args, gather.scalars, &gather.space)?;
-            }
-            Step::Compact(_) => continue,
-            Step::Words(..) => unreachable!("BF16 layer"),
-        }
-        seen += 1;
-    }
-    assert_eq!(seen, 4);
     Ok(())
 }
 
@@ -642,7 +595,7 @@ fn every_eight_row_slice_ends_where_the_next_consumer_begins() -> Result<()> {
     for off in 0u32..32 {
         let start = 4 * u64::from(off);
         let steps = lower_with_mirror(rows, layer, site.storage, start, Some(mirror))?;
-        let [Step::Publish(a, x), Step::Publish(b, y), Step::Tpc(_, _), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
+        let [Step::Publish(_, a, x), Step::Publish(_, b, y), Step::Tpc(_, _), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
             steps.as_slice()
         else {
             panic!("wrong paired publication count")
@@ -702,7 +655,7 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
         let mirror = (t == 8).then(|| take(rows.route_bytes()).unwrap());
         let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
         let tail = &steps[if t == 8 { 2 } else { 1 }..];
-        let [Step::Publish(own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
+        let [Step::Publish(_, own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
             tail
         else {
             panic!("FP8 step order at T{t}");

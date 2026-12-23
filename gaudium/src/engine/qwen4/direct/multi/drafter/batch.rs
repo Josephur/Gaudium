@@ -299,7 +299,7 @@ impl TapAdapter {
             tap_views[i] = dst;
             args.push(Tensor::dense(dst, &[HIDDEN as u32, rows as u32])?);
         }
-        let work = Work::kernel(taps_program(rows)?, args, None)?;
+        let work = Work::kernel(taps_program(rows)?, args)?;
         Ok(Self {
             #[cfg(test)]
             rows,
@@ -853,7 +853,7 @@ fn kernel_work_batched(
         if draft::custom::contract_batched(k, g)?.is_some() {
             return Err("ambiguous batched drafter contract".into());
         }
-        return Work::kernel(launch.program, tensors, None);
+        return Work::kernel(launch.program, tensors);
     }
     let Some(p) = draft::custom::contract_batched(k, g)? else {
         return Err(format!("missing batched Direct contract {} {}", k.node, k.guid).into());
@@ -877,7 +877,7 @@ fn kernel_work_batched(
             Ok(Tensor::dense(part, &dims)?)
         })
         .collect::<Result<Vec<_>>>()?;
-    Work::kernel(p, args, None)
+    Work::kernel(p, args)
         .map_err(|e| format!("batched drafter {} {}: {e}", k.guid, k.node).into())
 }
 
