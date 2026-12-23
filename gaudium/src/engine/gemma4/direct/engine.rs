@@ -1,7 +1,8 @@
 //! What a Gemma 4 Direct load runs, decided from the checkpoint, the settings and the card
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
 use super::plan::{check_context, dims};
-use super::runtime::plan_for;
+use super::reuse::{plan_kept, Kept};
+use super::runtime::{plan_for, report};
 use crate::engine::gemma4::G4Dims;
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
@@ -16,6 +17,8 @@ pub(crate) struct Admitted {
     pub(crate) d: G4Dims,
     pub(crate) ctx: u32,
     pub(crate) eos: Vec<i32>,
+    /// What the load keeps of earlier prompts.
+    pub(crate) kept: Kept,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -51,24 +54,28 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>) -> Reply<Admitted> {
         return Err("Gemma 4 Direct has no calibration, weight patches, steering or probes yet".into());
     }
     crate::nic::options::untapped_reason("Gemma 4 Direct", "radar, observatory and mind reader come in a later step of this backend")?;
-    if cfg.prefix_slots > 1 {
-        return Err("Gemma 4 Direct keeps no prompt prefix yet".into());
-    }
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
-    let (_, report, total) = plan_for(&d, ctx, card)?;
+    let (layout, _, base) = plan_for(&d, ctx, card)?;
+    let kept = plan_kept(cfg, &layout, base, card)?;
+    let (report, total) = report(&layout, &kept)?;
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
         if !eos.contains(&id) {
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, report, total })
+}
+
+/// The card-memory size of this host's card, when it reports one.
+pub(super) fn card_bytes() -> Option<u64> {
+    crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0)
 }
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
 pub fn serving_bytes(cfg: &EngineConfig) -> Reply<u64> {
-    Ok(admit(cfg, None)?.total)
+    Ok(admit(cfg, card_bytes())?.total)
 }

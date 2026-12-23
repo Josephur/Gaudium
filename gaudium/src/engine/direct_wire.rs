@@ -1,5 +1,6 @@
 //! Shared transport for Direct workers. Model extensions follow the common
 //! frame and are decoded by the owner that negotiated them.
+use super::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use super::{direct_owner, GenParams, GenReport};
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
@@ -209,6 +210,55 @@ impl Link {
         report.tokens_per_launch = self.recv_f64()?;
         report.method = self.recv_text()?;
         Ok(report)
+    }
+}
+
+/// Prompt reuse: what a finished request took over, and the counters of the table behind it.
+impl Link {
+    pub(super) fn send_reuse(&mut self, report: &GenReport) -> io::Result<()> {
+        self.send_u64(report.reused_tokens)?;
+        self.send_u64(report.prefix_common)?;
+        self.tag(u8::from(report.park.is_some()))?;
+        for v in report.park.iter().flat_map(ParkReport::words) {
+            self.send_u64(v)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recv_reuse(&mut self, report: &mut GenReport) -> io::Result<()> {
+        report.reused_tokens = self.recv_u64()?;
+        report.prefix_common = self.recv_u64()?;
+        if report.reused_tokens > report.prefix_common || report.prefix_common > report.prompt_tokens as u64 {
+            return Err(bad("worker prompt reuse out of range"));
+        }
+        if self.code()? != 0 {
+            let mut words = [0; 11];
+            for v in &mut words {
+                *v = self.recv_u64()?;
+            }
+            report.park = Some(ParkReport::of_words(words));
+        }
+        Ok(())
+    }
+
+    /// The prompt reuse counters, behind the readiness and every finished request.
+    pub(super) fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
+        self.tag(u8::from(stats.is_some()))?;
+        for v in stats.iter().flat_map(PrefixStats::words) {
+            self.send_u64(v)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
+        if self.code()? == 0 {
+            return Ok(None);
+        }
+        let mut words = [0; 10];
+        for v in &mut words {
+            *v = self.recv_u64()?;
+        }
+        Ok(Some(PrefixStats::of_words(words)))
     }
 }
 

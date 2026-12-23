@@ -57,7 +57,6 @@ use crate::engine::direct_batch_pick::Control;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
-        park_tier::ParkReport,
         prefix_cache::PrefixStats,
         spec::{SpecConfig, SpecMethod},
     },
@@ -329,12 +328,7 @@ impl Link {
         self.send_base_report(report, include_tokens)?;
         self.send_u64(report.drafted)?;
         self.send_u64(report.draft_accepted)?;
-        self.send_u64(report.reused_tokens)?;
-        self.send_u64(report.prefix_common)?;
-        self.tag(u8::from(report.park.is_some()))?;
-        for v in report.park.iter().flat_map(ParkReport::words) {
-            self.send_u64(v)?;
-        }
+        self.send_reuse(report)?;
         let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
         self.send_u64(rows as u64)?;
         for &rate in &report.accept_per_pos[..rows] {
@@ -343,44 +337,11 @@ impl Link {
         Ok(())
     }
 
-    /// The prompt reuse counters, behind the readiness and every finished request.
-    fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
-        self.tag(u8::from(stats.is_some()))?;
-        for v in stats.iter().flat_map(PrefixStats::words) {
-            self.send_u64(v)?;
-        }
-        Ok(())
-    }
-
-    fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
-        if self.code()? == 0 {
-            return Ok(None);
-        }
-        let mut words = [0; 10];
-        for v in &mut words {
-            *v = self.recv_u64()?;
-        }
-        Ok(Some(PrefixStats::of_words(words)))
-    }
-
     fn recv_report(&mut self, generated: Option<Vec<i32>>) -> io::Result<GenReport> {
         let mut report = self.recv_base_report(generated)?;
         report.drafted = self.recv_u64()?;
         report.draft_accepted = self.recv_u64()?;
-        report.reused_tokens = self.recv_u64()?;
-        report.prefix_common = self.recv_u64()?;
-        if report.reused_tokens > report.prefix_common
-            || report.prefix_common > report.prompt_tokens as u64
-        {
-            return Err(bad("worker prompt reuse out of range"));
-        }
-        if self.code()? != 0 {
-            let mut words = [0; 11];
-            for v in &mut words {
-                *v = self.recv_u64()?;
-            }
-            report.park = Some(ParkReport::of_words(words));
-        }
+        self.recv_reuse(&mut report)?;
         let rows = self.recv_u64()? as usize;
         if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
             return Err(bad("worker acceptance report out of range"));

@@ -6,6 +6,7 @@ use crate::{
         direct_owner, mem_report::MemReport, EngineConfig, FeedHead, GenEngine, GenParams,
         GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
     },
+    engine::qwen3::prefix_cache::PrefixStats,
     model_spec::ModelSpec,
 };
 use std::{
@@ -112,6 +113,10 @@ pub(crate) trait BatchLaneServer: Sized {
         parent: Option<u32>,
     ) -> Reply<Self>;
     fn hbm_bytes(&self) -> [u64; 5];
+    /// Prompt reuse as of the last finished request (`None`: this load keeps no position).
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        None
+    }
     fn clear_all(&mut self);
     fn step_lanes(
         &mut self,
@@ -143,6 +148,7 @@ struct Proxy {
     max_ctx: u64,
     lanes: usize,
     ledger: [u64; 5],
+    prefix: Option<PrefixStats>,
     teardown: Teardown,
     broken: bool,
 }
@@ -203,6 +209,7 @@ where
         max_ctx: cfg.max_ctx,
         lanes: lanes as usize,
         ledger: [0; 5],
+        prefix: None,
         teardown,
         broken: false,
     };
@@ -213,6 +220,12 @@ where
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
         proxy.link.send_u64(lanes)?;
+        // The kept and the parked prompt positions the plan holds: a family that keeps none
+        // plans none and ignores them.
+        proxy.link.send_u64(cfg.prefix_slots)?;
+        let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
+        proxy.link.send_u64(park)?;
+        proxy.link.send_u64(park_rows)?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
         }
@@ -225,6 +238,7 @@ where
                 if proxy.link.recv_u64()? != profile.version {
                     return Ok(Err(format!("incompatible {} worker", profile.long_name)));
                 }
+                proxy.prefix = proxy.link.recv_prefix()?;
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -307,6 +321,9 @@ impl GenEngine for Proxy {
     fn lanes(&self) -> usize {
         self.lanes
     }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix
+    }
     fn is_poisoned(&self) -> bool {
         self.broken
     }
@@ -334,11 +351,7 @@ impl GenEngine for Proxy {
             } else {
                 GENERATE
             })?;
-            self.link.send_u64(prompt.len() as u64)?;
-            for &t in prompt {
-                self.link.send_i32(t)?;
-            }
-            self.link.send_params(p)?;
+            send_request(&mut self.link, prompt, p)?;
             self.link.flush()?;
             let mut generated = Vec::new();
             let mut stopped = false;
@@ -372,7 +385,9 @@ impl GenEngine for Proxy {
                         }
                     }
                     DONE => {
-                        let report = self.link.recv_base_report(Some(generated))?;
+                        let mut report = self.link.recv_base_report(Some(generated))?;
+                        self.link.recv_reuse(&mut report)?;
+                        self.prefix = self.link.recv_prefix()?;
                         return Ok(Ok(report));
                     }
                     ERROR => return Ok(Err(self.link.recv_text()?)),
@@ -527,11 +542,7 @@ impl GenEngine for Proxy {
                     for &idx in &admit_indices {
                         let job = active[idx].as_ref().unwrap();
                         self.link.send_u64(idx as u64)?;
-                        self.link.send_u64(job.prompt.len() as u64)?;
-                        for &t in &job.prompt {
-                            self.link.send_i32(t)?;
-                        }
-                        self.link.send_params(&job.params)?;
+                        send_request(&mut self.link, &job.prompt, &job.params)?;
                     }
                     self.link.send_u64(cancels.len() as u64)?;
                     for &idx in &cancels {
@@ -587,10 +598,12 @@ impl GenEngine for Proxy {
                         let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
                         for _ in 0..n_dones {
                             let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                            let report = self
+                            let mut report = self
                                 .link
                                 .recv_base_report(None)
                                 .map_err(|e| e.to_string())?;
+                            self.link.recv_reuse(&mut report).map_err(|e| e.to_string())?;
+                            self.prefix = self.link.recv_prefix().map_err(|e| e.to_string())?;
                             if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
                                 mask &= !(1u64 << idx);
                                 let error = controls[idx].take().and_then(|c| c.error);
@@ -599,7 +612,7 @@ impl GenEngine for Proxy {
                                 (job.out)(LaneOut::Done(Box::new(LaneDone {
                                     report: error.map_or(Ok(report), Err),
                                     vision: None,
-                                    prefix: None,
+                                    prefix: self.prefix,
                                     host_tier: None,
                                 })));
                             }
@@ -628,6 +641,29 @@ impl GenEngine for Proxy {
         }
         res
     }
+}
+
+/// A request as the worker reads it: the prompt, the sampler settings, and whether it may start
+/// from a kept position.
+fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams) -> io::Result<()> {
+    link.send_u64(prompt.len() as u64)?;
+    for &t in prompt {
+        link.send_i32(t)?;
+    }
+    link.send_params(p)?;
+    link.tag(u8::from(p.cache_prompt))
+}
+
+fn recv_request(link: &mut Link, lane: usize) -> io::Result<BatchLaneAdmit> {
+    let n = link.recv_u64()? as usize;
+    let prompt = (0..n).map(|_| link.recv_i32()).collect::<io::Result<_>>()?;
+    let mut params = link.recv_params()?;
+    params.cache_prompt = match link.code()? {
+        0 => false,
+        1 => true,
+        _ => return Err(bad("invalid worker flag")),
+    };
+    Ok(BatchLaneAdmit { lane, prompt, params })
 }
 
 pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<()> {
@@ -660,9 +696,14 @@ pub(super) fn serve_open<S: BatchLaneServer>(
         if !(1..=64).contains(&lanes) {
             return Err(bad("invalid batch lane count"));
         }
+        let prefix_slots = link.recv_u64()?;
+        let park = (link.recv_u64()?, link.recv_u64()?);
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
+        cfg.prefix_slots = prefix_slots;
+        // What the parent planned and admitted: nothing else is parked here.
+        cfg.park_told = Some(park);
         if profile.dense_conversion {
             direct_owner::recv_weight_files(link, &mut cfg)?;
         }
@@ -707,6 +748,7 @@ fn serve_on_link<S: BatchLaneServer>(
             link.send_u64(n)?;
         }
         link.send_u64(profile.version)?;
+        link.send_prefix(srv.prefix_stats())?;
         link.flush()
     })();
     if let Err(e) = ready {
@@ -775,17 +817,7 @@ fn serve_session<S: BatchLaneServer>(
                 let mut admits = Vec::with_capacity(n_admits);
                 for _ in 0..n_admits {
                     let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let plen = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let mut prompt = Vec::with_capacity(plen);
-                    for _ in 0..plen {
-                        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-                    }
-                    let params = link.recv_params().map_err(|e| e.to_string())?;
-                    admits.push(BatchLaneAdmit {
-                        lane,
-                        prompt,
-                        params,
-                    });
+                    admits.push(recv_request(link, lane).map_err(|e| e.to_string())?);
                 }
                 let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
                 let mut cancels = Vec::with_capacity(n_cancels);
@@ -811,6 +843,8 @@ fn serve_session<S: BatchLaneServer>(
                     for (lane, report) in &step.dones {
                         link.send_u64(*lane as u64)?;
                         link.send_base_report(report, true)?;
+                        link.send_reuse(report)?;
+                        link.send_prefix(srv.prefix_stats())?;
                     }
                     link.flush()
                 })();
@@ -848,18 +882,9 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
 }
 
 fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
-    let n = link.recv_u64().map_err(|e| e.to_string())? as usize;
-    let mut prompt = Vec::with_capacity(n);
-    for _ in 0..n {
-        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-    }
-    let params = link.recv_params().map_err(|e| e.to_string())?;
+    let first = recv_request(link, 0).map_err(|e| e.to_string())?;
     srv.clear_all();
-    let mut admits = vec![BatchLaneAdmit {
-        lane: 0,
-        prompt,
-        params,
-    }];
+    let mut admits = vec![first];
     let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
     loop {
         stop |= answers(link, &mut owed, ahead)?;
@@ -879,6 +904,8 @@ fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Re
         if let Some((_, report)) = step.dones.into_iter().next() {
             link.tag(DONE)
                 .and_then(|_| link.send_base_report(&report, false))
+                .and_then(|_| link.send_reuse(&report))
+                .and_then(|_| link.send_prefix(srv.prefix_stats()))
                 .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
             return answers(link, &mut owed, 0).map(drop);
@@ -1038,6 +1065,10 @@ mod tests {
             self.ledger
         }
 
+        fn prefix_stats(&self) -> Option<PrefixStats> {
+            Some(PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+        }
+
         fn clear_all(&mut self) {
             self.clears += 1;
         }
@@ -1060,6 +1091,9 @@ mod tests {
                 tokens.push((admit.lane, tok));
                 let mut r = GenReport::default();
                 r.prompt_tokens = admit.prompt.len();
+                // A stand-in for a reused prefix: all but the last token, when it may.
+                r.prefix_common = r.prompt_tokens as u64;
+                r.reused_tokens = if admit.params.cache_prompt { r.prefix_common - 1 } else { 0 };
                 r.generated_tokens = vec![tok];
                 r.stopped_by_eos = true;
                 r.method = "fake-batch".into();
@@ -1145,6 +1179,7 @@ mod tests {
         for _ in 0..6 {
             link.recv_u64().unwrap();
         }
+        assert!(link.recv_prefix().unwrap().is_none());
         let mut spec = crate::engine::gemma4::tests::b12();
         spec.vocab = 4;
         let mut proxy = Proxy {
@@ -1156,6 +1191,7 @@ mod tests {
             max_ctx: 4096,
             lanes: 1,
             ledger: [0; 5],
+            prefix: None,
             teardown: Teardown::default(),
             broken: false,
         };
@@ -1228,19 +1264,21 @@ mod tests {
         }
         assert_eq!(got_ledger, ledger);
         assert_eq!(client.recv_u64()?, PROFILE.version);
+        let reuse = PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
 
         // Single-shot GENERATE round trip.
         client.tag(GENERATE)?;
-        client.send_u64(2)?;
-        client.send_i32(4)?;
-        client.send_i32(9)?;
-        client.send_params(&GenParams::default())?;
+        send_request(&mut client, &[4, 9], &GenParams { cache_prompt: true, ..Default::default() })?;
         client.flush()?;
         assert_eq!(client.code()?, TOKEN);
         let tok = client.recv_i32()?;
         assert_eq!(tok, 10);
         assert_eq!(client.code()?, DONE);
-        let report = client.recv_base_report(Some(vec![tok]))?;
+        let mut report = client.recv_base_report(Some(vec![tok]))?;
+        client.recv_reuse(&mut report)?;
+        assert_eq!((report.reused_tokens, report.prefix_common), (1, 2));
+        assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
         assert_eq!(report.prompt_tokens, 2);
         assert_eq!(report.method, "fake-batch");
 
@@ -1249,9 +1287,7 @@ mod tests {
         client.tag(LANE_STEP)?;
         client.send_u64(1)?;
         client.send_u64(1)?;
-        client.send_u64(1)?;
-        client.send_i32(41)?;
-        client.send_params(&GenParams::default())?;
+        send_request(&mut client, &[41], &GenParams { cache_prompt: false, ..Default::default() })?;
         client.send_u64(1)?;
         client.send_u64(0)?;
         client.flush()?;
@@ -1261,10 +1297,15 @@ mod tests {
         assert_eq!(client.recv_i32()?, 42);
         assert_eq!(client.recv_u64()?, 2);
         assert_eq!(client.recv_u64()?, 0);
-        let cancelled = client.recv_base_report(None)?;
+        let mut cancelled = client.recv_base_report(None)?;
+        client.recv_reuse(&mut cancelled)?;
+        client.recv_prefix()?;
         assert!(cancelled.stopped_by_cancel);
         assert_eq!(client.recv_u64()?, 1);
-        let completed = client.recv_base_report(None)?;
+        let mut completed = client.recv_base_report(None)?;
+        client.recv_reuse(&mut completed)?;
+        client.recv_prefix()?;
+        assert_eq!(completed.reused_tokens, 0);
         assert_eq!(completed.generated_tokens, vec![42]);
 
         client.tag(LANE_SESSION_END)?;

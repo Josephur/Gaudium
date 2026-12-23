@@ -450,8 +450,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         left, a Direct engine refuses the load with the numbers when not
                         even one slot fits. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
-                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
-                        and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
+                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
+                        Gemma 4 Direct (whole 4,096-row chunks) and
+                        Qwen3.8 Direct at 262,144 positions (whole 16,384-row
                         chunks, copied by eDMA programs prepared at load), and Qwen4
                         Direct one row at a time (4,096 positions, a whole prompt in a
                         219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
@@ -468,7 +469,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         network DMA engines, several times faster; experimental, used
                         only with --no-comm-layer and after trial copies at load were
                         read back right, else the load says why and copies by d2d;
-                        Muse Glimmer Direct always copies by its own eDMA programs;
+                        the Direct engines always copy by their own eDMA programs;
                         needs --prefix-park-gb
 
 Serve options:
@@ -1413,8 +1414,11 @@ Generate options:
                         K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Per-layer
-                        inputs and shared-key layers, drafters, FP8, images and prefix
-                        reuse are refused for now.
+                        inputs and shared-key layers, drafters, FP8 and images are
+                        refused for now. In --serve, a follow-up turn resumes at the
+                        last kept multiple of 1024 tokens (--prefix-cache positions,
+                        at most 16, as many as fit behind the context; each holds the
+                        sliding-window K/V, 0.63 GiB on 12B).
                         Kernels come from --kernels.
                         With --serve, --g4-direct-model <id> selects a Gemma 4
                         alias it serves (repeatable). --g4-direct-worker is an

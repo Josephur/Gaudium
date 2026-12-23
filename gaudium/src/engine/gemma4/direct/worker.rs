@@ -4,14 +4,17 @@
 //! the CLI or a routed server, runs in a child process that holds the session. The parent owns
 //! penalties, grammars and log-probabilities: a request that uses them gets each logits row
 //! sent back to be picked there ([`HostRows`]).
-use super::engine::{admit, Admitted};
+use super::engine::{admit, card_bytes, Admitted};
+use super::reuse::snapshots;
 use super::runtime::{report, Resident};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
     self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Reply, WorkerProfile,
 };
 use crate::engine::direct_owner::{self, Owner};
-use crate::engine::{EngineConfig, GenEngine};
+use crate::engine::direct_prefix::Snapshots;
+use crate::engine::qwen3::prefix_cache::{Plan, PrefixStats};
+use crate::engine::{EngineConfig, GenEngine, GenReport};
 use std::path::Path;
 use std::time::Instant;
 
@@ -27,17 +30,14 @@ const PROFILE: WorkerProfile = WorkerProfile {
 
 const METHOD: &str = "k0";
 
-/// The card-memory size of this host's card, when it reports one.
-fn card_bytes() -> Option<u64> {
-    crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&b| b > 0)
-}
-
 /// Starts a Gemma 4 Direct worker for `cfg`; `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, _| {
-        let Admitted { spec, report, total, .. } = admit(cfg, card_bytes())?;
-        Ok((spec, report, total))
-    })
+    let Admitted { spec, report, total, kept, .. } = admit(cfg, card_bytes())?;
+    // The worker opens what was admitted here, not what it would plan itself.
+    let mut cfg = cfg.clone();
+    cfg.prefix_slots = kept.slots;
+    cfg.park_told = Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows())));
+    direct_batch_worker::start_with_grant(PROFILE, &cfg, h6, None, grant, |_, _| Ok((spec, report, total)))
 }
 
 /// Opens a Gemma 4 load on Direct-SCAL with the H6 tables at `h6`.
@@ -58,20 +58,63 @@ struct Server {
     eos: Vec<i32>,
     ctx: usize,
     vocab: usize,
-    lane: Option<Lane<u32>>,
+    lane: Option<Lane<u32, Reuse>>,
+    /// The positions of earlier prompts a request can start from.
+    kept: Snapshots,
+}
+
+/// A request's side of prompt reuse: its tokens as the table compares them, and its plan.
+struct Reuse {
+    ids: Vec<i32>,
+    plan: Plan,
+}
+
+impl Server {
+    /// Ends the request: its report, with what it took over from an earlier prompt.
+    fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> GenReport {
+        self.owner.retire(0);
+        let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
+        let mut r = lane.finish(METHOD, eos, cancelled);
+        r.reused_tokens = resume;
+        r.prefix_common = common;
+        r.park = self.kept.park_last();
+        if r.ttft_ms > 0.0 {
+            r.prefill_tok_s = (r.prompt_tokens as f64 - resume as f64) / (r.ttft_ms / 1000.0);
+        }
+        r
+    }
+
+    /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
+    fn prompt(&mut self) -> Reply<()> {
+        let lane = self.lane.as_mut().ok_or("inactive lane")?;
+        let (r, lease) = (&mut self.resident, &self.owner.lease);
+        let ran = (|| {
+            lane.pos = r.prompt_tiles(&lane.prompt, lane.pos, true, lease)?;
+            self.kept.capture(&mut r.session, &lane.auxiliary.plan, lane.pos as u64, &|| lease.verify())
+        })();
+        if let Err(e) = ran {
+            self.kept.failed();
+            return Err(format!("prompt row {}: {e}", lane.pos));
+        }
+        if lane.pos == lane.prompt.len() {
+            // Generation writes behind the prompt only, and never a kept position.
+            self.kept.finished(&lane.auxiliary.ids, &[], lane.pos as u64);
+        }
+        Ok(())
+    }
 }
 
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let adm = admit(cfg, card_bytes())?;
         let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, &owner.live, &owner.lease);
-        let resident = opened.map_err(|e| {
+        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, adm.kept.bytes(), &owner.live, &owner.lease);
+        let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
             format!("Gemma 4 Direct load: {e}")
         })?;
         // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout) {
+        match report(&resident.layout, &adm.kept) {
             Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
                 r.log_plan();
                 r.publish_live(&owner.live);
@@ -82,17 +125,31 @@ impl BatchLaneServer for Server {
                 return Err("Gemma 4 Direct memory plan changed during loading".into());
             }
         }
+        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.verify()) {
+            Ok(kept) => kept,
+            Err(e) => {
+                let _ = resident.close();
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err(format!("Gemma 4 Direct prompt reuse: {e}"));
+            }
+        };
         owner.live.set_phase("idle", "ready");
         let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept })
     }
 
     fn hbm_bytes(&self) -> [u64; 5] {
         self.owner.ledger
     }
 
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.kept.stats()
+    }
+
     fn clear_all(&mut self) {
-        self.lane = None;
+        if self.lane.take().is_some_and(|l| l.pos < l.prompt.len()) {
+            self.kept.failed();
+        }
         self.owner.clear();
     }
 
@@ -100,8 +157,15 @@ impl BatchLaneServer for Server {
         let mut dones = Vec::new();
         if cancels.contains(&0) {
             if let Some(lane) = self.lane.take() {
-                self.owner.retire(0);
-                dones.push((0, lane.finish(METHOD, false, true)));
+                if lane.pos < lane.prompt.len() {
+                    // Keep what was read for the request that asks again.
+                    let lease = &self.owner.lease;
+                    let ids = &lane.auxiliary.ids;
+                    let kept = self.kept.stopped(&mut self.resident.session, ids, &[], lane.pos as u64, &|| lease.verify());
+                    kept.map_err(|e| format!("keep a cancelled prompt: {e}"))?;
+                }
+                let report = self.finish(lane, false, true);
+                dones.push((0, report));
             }
         }
         for a in admits {
@@ -113,23 +177,36 @@ impl BatchLaneServer for Server {
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
             self.owner.admit(0, prompt.len());
-            self.lane = Some(Lane::new(prompt, params, ()));
+            let (started, lease) = (Instant::now(), &self.owner.lease);
+            let begun = self.kept.begin(&mut self.resident.session, &a.prompt, &[], params.cache_prompt, &|| lease.verify());
+            let plan = begun.map_err(|e| {
+                self.kept.failed();
+                format!("start from a kept prompt: {e}")
+            })?;
+            self.owner.live.set_cached(plan.resume);
+            let at = plan.resume as usize;
+            let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, plan });
+            (lane.pos, lane.started) = (at, started);
+            self.lane = Some(lane);
         }
         let Some(lane) = self.lane.as_mut() else {
             self.owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         };
-        let (r, owner) = (&mut self.resident, &mut self.owner);
         lane.launches += 1;
+        // One submission of prompt tiles per call: a cancellation waits for no more than that.
+        let reading = lane.pos < lane.prompt.len();
+        if reading {
+            self.prompt()?;
+        }
+        let lane = self.lane.as_mut().ok_or("inactive lane")?;
+        let (r, owner) = (&mut self.resident, &mut self.owner);
         if lane.pos < lane.prompt.len() {
-            // One submission of prompt tiles per call: a cancellation waits for no more than that.
-            lane.pos = r.prompt_tiles(&lane.prompt, lane.pos, true, &owner.lease).map_err(|e| format!("prompt row {}: {e}", lane.pos))?;
-            if lane.pos < lane.prompt.len() {
-                owner.advanced(0, lane.pos, lane.started.elapsed());
-                owner.completed();
-                return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
-            }
-        } else {
+            owner.advanced(0, lane.pos, lane.started.elapsed());
+            owner.completed();
+            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
+        }
+        if !reading {
             r.step(lane.pos as u32, &owner.lease).map_err(|e| format!("decode position {}: {e}", lane.pos))?;
             lane.pos += 1;
         }
@@ -151,9 +228,8 @@ impl BatchLaneServer for Server {
         owner.advanced(0, at + 1, now.duration_since(lane.started));
         if rejected {
             let lane = self.lane.take().ok_or("inactive host lane")?;
-            owner.retire(0);
-            dones.push((0, lane.finish(METHOD, false, true)));
-            owner.completed();
+            dones.push((0, self.finish(lane, false, true)));
+            self.owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
         }
         let tok = forced.unwrap_or(picked[0]);
@@ -170,10 +246,9 @@ impl BatchLaneServer for Server {
         let full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= self.ctx;
         if eos || full {
             let lane = self.lane.take().ok_or("inactive lane")?;
-            owner.retire(0);
-            dones.push((0, lane.finish(METHOD, eos, false)));
+            dones.push((0, self.finish(lane, eos, false)));
         }
-        owner.completed();
+        self.owner.completed();
         Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
     }
 

@@ -22,6 +22,7 @@
 pub(crate) mod kernels;
 pub(crate) mod plan;
 pub(crate) mod program;
+mod reuse;
 pub(crate) mod runtime;
 mod check;
 mod engine;

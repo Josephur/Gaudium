@@ -5,6 +5,7 @@
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
 use super::plan::{self, Acts, Layout, Mat, CHUNK, STEP_ROWS, TILE};
+use super::reuse::Kept;
 use super::program::{chunk_blocks, groups, units, width_for, widths, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
@@ -31,10 +32,10 @@ const STAGE: usize = 64 << 20;
 const READ_AHEAD: usize = 3;
 
 /// The memory report of a layout: the categories the ledger and the dashboard show, then the
-/// session's own reserve.
-// TODO(rusty-bends-overhaul): the report's total is the page-rounded layout plus the session
-// reserve, the bytes the load allocates.
-pub(crate) fn report(l: &Layout) -> std::result::Result<(MemReport, u64), String> {
+/// session's own reserve. `kept`: what the load keeps of earlier prompts beside the layout.
+// TODO(rusty-bends-overhaul): the report's total is the page-rounded layout, the kept prompts and
+// the session reserve, the bytes the load allocates.
+pub(crate) fn report(l: &Layout, kept: &Kept) -> std::result::Result<(MemReport, u64), String> {
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
@@ -42,17 +43,23 @@ pub(crate) fn report(l: &Layout) -> std::result::Result<(MemReport, u64), String
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
     r.add(CatKv, "target KV", "global caches", b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
+    if kept.slots > 0 {
+        r.add(CatKv, "kv-prefix", "sliding rings at kept prompt positions", kept.slots_bytes);
+    }
+    if kept.park.is_some() {
+        r.add(CatKv, "kv-park", "prompts parked beside the held one (--prefix-park-gb)", kept.park_bytes());
+    }
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096))
+    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes())
 }
 
-/// The memory plan of a load of `ctx` positions, refused with its numbers when it does not fit
+/// The memory plan of a load of `ctx` positions that keeps no earlier prompt, refused with its numbers when it does not fit
 /// `card` bytes.
 pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::Result<(Layout, MemReport, u64), String> {
     let l = Layout::plan(d, ctx)?;
-    let (r, total) = report(&l)?;
+    let (r, total) = report(&l, &Kept::default())?;
     if let Some(card) = card {
         plan::check_fit(&l, card)?;
     }
@@ -354,7 +361,7 @@ fn state_start(l: &Layout) -> Result<u64> {
 
 /// A resident Gemma 4 load.
 pub(crate) struct Resident {
-    session: DagSession,
+    pub(super) session: DagSession,
     hbm: ResidentBuffer,
     pub(crate) layout: Layout,
     progs: Option<Programs>,
@@ -371,15 +378,17 @@ pub(crate) struct Prefill {
 
 impl Resident {
     /// Opens the session, uploads the weights and prepares every program. `live` reports the
-    /// load; the caller already holds the card's grant.
-    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, live: &LiveReporter, lease: &Lease) -> Result<Self> {
+    /// load; the caller already holds the card's grant. `beside`: HBM the caller takes from the
+    /// session behind the layout.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, beside: u64, live: &LiveReporter, lease: &Lease) -> Result<Self> {
         let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
         let planned = Layout::plan(d, ctx)?;
         let arena = planned.total().next_multiple_of(4096);
-        let config = crate::engine::direct_owner::stock_config(arena)?;
+        let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
         live.set_phase("loading", "opening Gemma 4 Direct");
         let mut session = DagSession::open_stock_sram(config)?;
         let opened = (|| -> Result<(ResidentBuffer, Layout, Programs, (usize, usize))> {

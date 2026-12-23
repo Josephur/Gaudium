@@ -455,8 +455,9 @@ fn print_usage() {
          \x20                       left, a Direct engine refuses the load with the numbers when not\n\
          \x20                       even one slot fits. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
-         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct\n\
-         \x20                       and Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
+         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
+         \x20                       Gemma 4 Direct (whole 4,096-row chunks) and\n\
+         \x20                       Qwen3.8 Direct at 262,144 positions (whole 16,384-row\n\
          \x20                       chunks, copied by eDMA programs prepared at load), and Qwen4\n\
          \x20                       Direct one row at a time (4,096 positions, a whole prompt in a\n\
          \x20                       219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct\n\
@@ -473,7 +474,7 @@ fn print_usage() {
          \x20                       network DMA engines, several times faster; experimental, used\n\
          \x20                       only with --no-comm-layer and after trial copies at load were\n\
          \x20                       read back right, else the load says why and copies by d2d;\n\
-         \x20                       Muse Glimmer Direct always copies by its own eDMA programs;\n\
+         \x20                       the Direct engines always copy by their own eDMA programs;\n\
          \x20                       needs --prefix-park-gb\n\
          \n\
          Serve options:\n\
@@ -1418,8 +1419,11 @@ fn print_usage() {
          \x20                       K=0, greedy or sampled. --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Per-layer\n\
-         \x20                       inputs and shared-key layers, drafters, FP8, images and prefix\n\
-         \x20                       reuse are refused for now.\n\
+         \x20                       inputs and shared-key layers, drafters, FP8 and images are\n\
+         \x20                       refused for now. In --serve, a follow-up turn resumes at the\n\
+         \x20                       last kept multiple of 1024 tokens (--prefix-cache positions,\n\
+         \x20                       at most 16, as many as fit behind the context; each holds the\n\
+         \x20                       sliding-window K/V, 0.63 GiB on 12B).\n\
          \x20                       Kernels come from --kernels.\n\
          \x20                       With --serve, --g4-direct-model <id> selects a Gemma 4\n\
          \x20                       alias it serves (repeatable). --g4-direct-worker is an\n\
