@@ -27,3 +27,5 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
 // 1 / a with one Newton step on the table reciprocal
 #define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
+// 1 / sqrt(a) with one Newton step on the table's reciprocal root
+#define RSQRT(a_) ({ float64 _a = (a_); float64 _q = v_rsqrt_f32(_a); _q * (1.5f - 0.5f * _a * _q * _q); })

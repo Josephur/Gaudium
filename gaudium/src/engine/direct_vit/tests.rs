@@ -5,18 +5,20 @@ use g2cf_exec::{arena::Arena, tpc::Tensor};
 use std::cell::RefCell;
 
 /// The kernel launches of programs built without a card.
-#[derive(Default)]
-pub(super) struct Launches(RefCell<Vec<String>>);
+pub(super) struct Launches {
+    form: Form,
+    all: RefCell<Vec<String>>,
+}
 
 impl Launches {
     /// The launch passes its kernel's contract. A copy stands in for it: it completes with as many
     /// credits.
     pub(super) fn launch(&self, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace) -> Result<Operation> {
-        let def = &KERNELS[kernel];
+        let def = &kernels::table(self.form)[kernel];
         let tensors = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!((tensors.len(), scalars.len()), (def.operands.len(), def.scalars), "{}", def.file);
         (def.validate)(&tensors, scalars, &space).map_err(|e| format!("{}: {e}", def.file))?;
-        self.0.borrow_mut().push(format!("{} {tensors:?} {scalars:?} {space:?}", def.file));
+        self.all.borrow_mut().push(format!("{} {tensors:?} {scalars:?} {space:?}", def.file));
         let line = views[0].0.subspan(0, 128)?;
         Ok(Operation::Edma(EdmaTransfer::linear(line, line_beside(line), 128, Element::Bf16)?))
     }
@@ -33,7 +35,7 @@ fn programs(t: &Tower) -> String {
     let mode = Mode::of(t);
     let mut out = String::new();
     let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
-        let all = Launches::default();
+        let all = Launches { form: t.form, all: RefCell::default() };
         let mut g = Graph { mode, ..Graph::default() };
         build(&Bind::Host(&all), &mut g).unwrap_or_else(|e| panic!("{what}: {e}"));
         let mut cuts = vec![0];
@@ -45,9 +47,9 @@ fn programs(t: &Tower) -> String {
             Operation::Fp32(g) => format!("{g:?} {:?}", n.after),
             _ => format!("launch {:?}", n.after),
         });
-        out += &format!("{what} {cuts:?}\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.0.borrow().join("\n"));
+        out += &format!("{what} {cuts:?}\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"));
     };
-    add("start", &|b, g| residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, l.first_norm, [l.stream, l.h]));
+    add("start", &|b, g| residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, &l.first_norm, [l.stream, l.h]));
     match l.head {
         None => add("layer", &|b, g| whole_layer(b, g, t, &l)),
         Some(head) => {
@@ -56,8 +58,36 @@ fn programs(t: &Tower) -> String {
             add("back", &|b, g| finish_rows(b, g, t, &l));
         }
     }
-    add("adapter", &|b, g| adapter(b, g, t, &l));
+    if let Some(merged) = l.merged {
+        add("adapter", &|b, g| adapter(b, g, t, &l, merged));
+    }
     out
+}
+
+/// Every launch of the second layer form meets its kernel's contract, on either firmware.
+#[test]
+fn a_tower_with_norms_on_both_sides_has_its_programs() {
+    for routed in [false, true] {
+        let t = Tower { routed, ..sandwich() };
+        let all = programs(&t);
+        let count = |file: &str| all.matches(file).count();
+        let blocks = (t.slots / t.score_rows() * if routed { 1 } else { t.heads }) as usize;
+        assert_eq!(["vit_normheads", "vit_softmax", "vit_join", "vit_sandwich", "ga_gelu"].map(count), [3, blocks, 1, 3, 1]);
+        assert!(!all.contains("vit_heads") && !all.contains("adapter"));
+    }
+    // the exact form of GELU has no gated kernel
+    assert!(DirectVit::hbm_bytes(&Tower { gelu_tanh: false, ..sandwich() }).is_err());
+    assert!(DirectVit::hbm_bytes(&Tower { turns: 5, ..sandwich() }).is_err());
+}
+
+#[test]
+fn rows_come_back_from_lane_order() {
+    let row: Vec<f32> = (0..256).map(|v| v as f32).collect();
+    let mut bytes = Vec::new();
+    load::push_lanes(&mut bytes, &row);
+    let lanes: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+    assert_ne!(lanes, row);
+    assert!(load::channels(&lanes).eq(row.iter().map(|&v| f32_to_bf16_rne(v))));
 }
 
 /// The programs of the towers that were qualified on the card. A change here needs that again.
@@ -71,9 +101,11 @@ fn qualified_towers_keep_their_programs() {
 /// Two towers of different shape: windows and exact GELU, and neither.
 fn towers() -> [Tower; 2] {
     let a = Tower {
+        form: Form::PreNorm,
         width: 1536,
         heads: 16,
         head_dim: 96,
+        turns: 1,
         mlp: 8960,
         whole: (0..5).map(|i| i == 3).collect(),
         eps: 1e-5,
@@ -99,17 +131,22 @@ fn towers() -> [Tower; 2] {
     [a, b]
 }
 
+/// A tower with norms on both sides, a gated MLP and no adapter.
+fn sandwich() -> Tower {
+    Tower { form: Form::Sandwich, turns: 2, eps: 1e-6, slots: 4096, merge: 9, adapter: vec![], activations: 0, ..towers()[1].clone() }
+}
+
 #[test]
 fn heads_keep_every_element_and_pairs_lie_side_by_side() {
-    for t in towers() {
-        let hd = t.head_dim as usize;
+    for t in towers().into_iter().chain([sandwich()]) {
+        let (hd, part) = (t.head_dim as usize, (t.head_dim / t.turns) as usize);
         let mut seen = vec![false; (t.heads * LANES) as usize];
         for c in 0..t.heads as usize * hd {
-            let at = load::column(c, hd);
+            let at = load::column(c, &t);
             assert!(!std::mem::replace(&mut seen[at], true));
             assert_eq!(at / LANES as usize, c / hd);
-            if c % hd < hd / 2 {
-                assert_eq!(load::column(c + hd / 2, hd), at + 1);
+            if c % hd % part < part / 2 {
+                assert_eq!(load::column(c + part / 2, &t), at + 1);
             }
         }
     }
@@ -127,11 +164,11 @@ fn stored_weights_keep_their_products() {
     let at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
     let stored = load::to_heads(&make(12, 128), &t).unwrap();
     for (o, i) in [(0, 0), (4, 7), (11, 127)] {
-        assert_eq!(at(&stored, i * 256 + load::column(o, 6)), value(o, i));
+        assert_eq!(at(&stored, i * 256 + load::column(o, &t)), value(o, i));
     }
     let stored = load::from_heads(&make(128, 12), &t).unwrap();
     for (o, i) in [(0, 0), (4, 7), (127, 11)] {
-        assert_eq!(at(&stored, load::column(i, 6) * 128 + o), value(o, i));
+        assert_eq!(at(&stored, load::column(i, &t) * 128 + o), value(o, i));
     }
     // a long reduction is a panel, with its inputs together
     let long = load::stored(&make(3, 4096), 4096, 512).unwrap();
@@ -162,8 +199,8 @@ fn accesses_to_one_buffer_run_in_order() {
 }
 
 #[test]
-fn both_towers_have_a_layout_and_admissible_products() {
-    for (t, routed) in towers().iter().flat_map(|t| [(t, false), (t, true)]) {
+fn every_tower_has_a_layout_and_admissible_products() {
+    for (t, routed) in towers().iter().chain([&sandwich()]).flat_map(|t| [(t, false), (t, true)]) {
         let t = Tower { routed, ..t.clone() };
         let bytes = DirectVit::hbm_bytes(&t).unwrap();
         let [weights, scratch] = DirectVit::hbm_split(&t).unwrap();
@@ -174,7 +211,7 @@ fn both_towers_have_a_layout_and_admissible_products() {
         for layer in &l.layers {
             let nodes = copies(layer.block, l.live.block).unwrap();
             assert_eq!(nodes.len() as u64, layer.block.bytes().div_ceil(COPY_BYTES));
-            for (from, to) in [(layer.next[1], l.live.next[1]), (layer.qkv[0].0, l.live.qkv[0].0), (layer.down.1, l.live.down.1)] {
+            for (from, to) in [(layer.next[0], l.live.next[0]), (layer.qkv[0].0, l.live.qkv[0].0), (layer.down.1, l.live.down.1)] {
                 assert_eq!(from.address() - layer.block.address(), to.address() - l.live.block.address());
             }
         }
@@ -185,11 +222,11 @@ fn both_towers_have_a_layout_and_admissible_products() {
         assert_eq!(r.n, if routed { BLOCK_ROWS } else { t.slots });
         g.project([r.n, t.width, wide], r.h, w.qkv[0].0, r.flat[0]).unwrap();
         g.project([r.n, wide, t.width], r.joined, w.out.0, r.attended).unwrap();
-        g.project([r.n, t.width, t.inner()], r.h2, w.up.0, r.up).unwrap();
+        g.project([r.n, t.width, t.inner()], r.h2, w.up, r.up).unwrap();
         g.project([r.n, t.inner(), t.width], r.active, w.down.0, r.down).unwrap();
         for (i, a) in l.adapter.iter().enumerate() {
             let [k, out] = t.adapter_step(i);
-            g.project([t.tokens(), k, out], l.merged.subspan(0, u64::from(t.tokens() * k) * 2).unwrap(), a.weight, a.out).unwrap();
+            g.project([t.tokens(), k, out], l.merged.unwrap().subspan(0, u64::from(t.tokens() * k) * 2).unwrap(), a.weight, a.out).unwrap();
         }
         // a step of a program holds fewer than 128 tiles
         for node in &g.nodes {
@@ -206,7 +243,8 @@ fn both_towers_have_a_layout_and_admissible_products() {
         let out = rows_of(mixed, LANES, 2, 0, score).unwrap();
         Gemm::bf16(score, n, LANES, bf(l.weights[0], n), bf(keys, LANES), bf(out, LANES)).unwrap();
         // the buffers a layer works on are all distinct
-        let mut all = vec![l.stream, r.stream[1], l.input, l.h, r.h2, r.flat[0], l.heads[2], l.mixed, r.up, r.active, l.scores[2], l.weights[2], l.merged];
+        let mut all = vec![l.stream, r.stream[1], l.input, l.h, r.h2, r.flat[0], l.heads[2], l.mixed, r.up, r.active, l.scores[2], l.weights[2]];
+        all.extend(l.merged.into_iter().chain(r.gate));
         if routed {
             all.extend([r.h, r.next_h, r.turn, r.stream[0], r.stream[2], r.mixed, queries, mixed]);
             all.extend(r.heads);

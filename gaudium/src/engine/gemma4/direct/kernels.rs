@@ -76,6 +76,15 @@ pub(crate) struct Cast {
 pub(crate) const BAN_RUNS: usize = 4;
 pub(crate) const BAN_MAX: u32 = 1 << 15;
 
+/// `bf16(gelu_tanh(g)) u`. The shared vision encoder's gated MLP runs it as well.
+pub(crate) const GATED_GELU: TableKernel = TableKernel {
+    file: "ga_gelu_gaudi2.o",
+    pin: pin("a9348c01694ad09c107b4ed3f5c16123460689108316269078dbf7cee22ed1cc55b276b8818e1f785d39c35cbe6353cf"),
+    operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
+    scalars: 0,
+    validate: gelu,
+};
+
 pub(crate) static KERNELS: [TableKernel; 23] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
@@ -156,13 +165,7 @@ pub(crate) static KERNELS: [TableKernel; 23] = [
         scalars: 4,
         validate: core8,
     },
-    TableKernel {
-        file: "ga_gelu_gaudi2.o",
-        pin: pin("a9348c01694ad09c107b4ed3f5c16123460689108316269078dbf7cee22ed1cc55b276b8818e1f785d39c35cbe6353cf"),
-        operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
-        scalars: 0,
-        validate: gelu,
-    },
+    GATED_GELU,
     TableKernel {
         file: "ga_softcap_gaudi2.o",
         pin: pin("3f9bf5a7c3af81636e2568fcf8c9eed92928ba5478ee9b88fee14a4b92c98256a04fb0b5d5001d9ce8d3f08f8c590991"),

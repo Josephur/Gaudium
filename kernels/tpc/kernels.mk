@@ -987,7 +987,7 @@ $(eval $(call ATTN_COLS_RULE,finish,finish,))
 KERNEL_OBJS += $(ATTN_COLS_OBJS)
 
 # ---- shared vision encoder (engine/direct_vit)
-VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu)
+VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu normheads sandwich)
 $(VIT_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/vit_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(VIT_OBJS)

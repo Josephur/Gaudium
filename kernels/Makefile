@@ -59,7 +59,7 @@ $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
 sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
-         $(ATTN_COLS_OBJS) \
+         $(ATTN_COLS_OBJS) $(VIT_OBJS) \
          $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o \
          $(KDIR)/attn_softmax16_bf_gaudi2.o $(KDIR)/attn_softmax16_ring_gaudi2.o \
          $(KDIR)/attn128_combine_vp_gaudi2.o $(KDIR)/attn128_combine_vp_acc_gaudi2.o \

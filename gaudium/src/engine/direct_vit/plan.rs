@@ -16,13 +16,30 @@ const MAX_SLOTS: u32 = 8192;
 const OUTPUT_STEP: u32 = super::PANEL_OUTPUTS;
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 
-/// A vision tower: a stack of pre-norm transformer layers with rotary attention and a two-layer
-/// MLP, then dense steps on the merged patches.
+/// What the layers of a tower are made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// A LayerNorm in front of the attention and of the MLP, and one behind the last layer. Every
+    /// projection has a bias, scores are scaled by `1 / sqrt(head_dim)`, the MLP is
+    /// `down(gelu(up(x)))`.
+    PreNorm,
+    /// An RMS norm in front of and behind both. Queries, keys and values are normed per head, the
+    /// first two with a weight, and scores are not scaled. The MLP is `down(gelu(gate(x)) up(x))`.
+    /// No projection has a bias, and no norm follows the last layer.
+    Sandwich,
+}
+
+/// A vision tower: a stack of transformer layers with rotary attention, then dense steps on the
+/// merged patches.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Tower {
+    pub(crate) form: Form,
     pub(crate) width: u32,
     pub(crate) heads: u32,
     pub(crate) head_dim: u32,
+    /// Equal parts of a head that rotate on their own, element `i` of a part's first half with
+    /// element `i` of its second.
+    pub(crate) turns: u32,
     pub(crate) mlp: u32,
     /// For every layer: whether a patch attends to its whole image, or to its window only.
     pub(crate) whole: Vec<bool>,
@@ -33,7 +50,8 @@ pub(crate) struct Tower {
     pub(crate) slots: u32,
     /// Patches merged into one token.
     pub(crate) merge: u32,
-    /// Widths of the dense steps behind the merge: inputs, then the outputs of every step.
+    /// Widths of the dense steps behind the merge: inputs, then the outputs of every step. Empty:
+    /// a run ends with the merged rows, on the host.
     pub(crate) adapter: Vec<u32>,
     /// The tanh form of GELU behind those steps.
     pub(crate) adapter_tanh: bool,
@@ -97,25 +115,39 @@ impl Tower {
             && (1..=64).contains(&self.heads)
             && self.head_dim > 0
             && self.head_dim <= LANES
-            && self.head_dim.is_multiple_of(2)
+            && self.turns > 0
+            && self.head_dim.is_multiple_of(2 * self.turns)
             && self.mlp > 0
             && !self.whole.is_empty()
             && self.eps > 0.0
             && self.slots.is_multiple_of(SLOT_STEP)
             && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots)
             && self.merge > 0
-            && self.slots.is_multiple_of(self.merge * PANEL_ROWS)
             && self.slots.is_multiple_of(BLOCK_ROWS)
-            && steps >= 2
-            && self.activations < steps
-            && self.adapter[..steps - 1].iter().all(|&k| k >= PANEL_INPUTS && k.is_multiple_of(LANES))
-            && self.adapter[1..].iter().all(|&n| n.is_multiple_of(OUTPUT_STEP));
+            // the gated activation has the tanh form alone
+            && (self.form == Form::PreNorm || self.gelu_tanh)
+            && (steps == 0
+                || steps >= 2
+                    && self.slots.is_multiple_of(self.merge * PANEL_ROWS)
+                    && self.activations < steps
+                    && self.adapter[..steps - 1].iter().all(|&k| k >= PANEL_INPUTS && k.is_multiple_of(LANES))
+                    && self.adapter[1..].iter().all(|&n| n.is_multiple_of(OUTPUT_STEP)));
         if ok { Ok(()) } else { Err(Error::from("this vision tower has no on-card layout")) }
     }
 }
 
-/// A weight with its bias.
+/// A weight, and what the kernel behind its product takes with it: the bias, or the weight of the
+/// norm behind the projection ([`Form::Sandwich`]).
 type Dense = (Span, Span);
+
+/// What the MLP's activation takes beside the product of `up`.
+#[derive(Clone, Copy)]
+pub(super) enum Activation {
+    /// The bias of `up`.
+    Bias(Span),
+    /// The weight of the gate, whose product goes through the activation and multiplies `up`'s.
+    Gate(Span),
+}
 
 /// The weights of one layer, in one block. Every layer's block has the same shape, so one
 /// program serves them all: it reads the copy in [`Layout::live`].
@@ -123,11 +155,13 @@ pub(super) struct LayerSpans {
     pub(super) block: Span,
     pub(super) qkv: [Dense; 3],
     pub(super) out: Dense,
-    pub(super) norm2: [Span; 2],
-    pub(super) up: Dense,
+    /// A norm's weight, and its bias where the form has one.
+    pub(super) norm2: Vec<Span>,
+    pub(super) up: Span,
+    pub(super) act: Activation,
     pub(super) down: Dense,
     /// The norm behind the layer: the next layer's first, or the tower's last.
-    pub(super) next: [Span; 2],
+    pub(super) next: Vec<Span>,
 }
 
 pub(super) struct AdapterStep {
@@ -152,6 +186,8 @@ pub(super) struct Rows {
     pub(super) joined: Span,
     pub(super) attended: Span,
     pub(super) up: Span,
+    /// The gate's product, where the MLP has one.
+    pub(super) gate: Option<Span>,
     pub(super) active: Span,
     pub(super) down: Span,
     /// The residual stream in front of the layer, behind its attention and behind the layer, f32.
@@ -164,7 +200,7 @@ pub(super) struct Rows {
 pub(super) struct Layout {
     pub(super) layers: Vec<LayerSpans>,
     /// The first layer's first norm.
-    pub(super) first_norm: [Span; 2],
+    pub(super) first_norm: Vec<Span>,
     pub(super) adapter: Vec<AdapterStep>,
     pub(super) zero_bias: Span,
     pub(super) no_turn: Span,
@@ -189,7 +225,8 @@ pub(super) struct Layout {
     pub(super) head: Option<[Span; 4]>,
     pub(super) scores: [Span; SCORE_SLOTS],
     pub(super) weights: [Span; SCORE_SLOTS],
-    pub(super) merged: Span,
+    /// The adapter's input.
+    pub(super) merged: Option<Span>,
 }
 
 struct Take {
@@ -228,16 +265,20 @@ impl Layout {
         t.check()?;
         let mut p = Take { from, used: 0 };
         let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());
-        let norm = |p: &mut Take| -> Result<[Span; 2]> { Ok([p.take(c, 1, 4)?, p.take(c, 1, 4)?]) };
+        let sandwich = t.form == Form::Sandwich;
+        let norm = |p: &mut Take| -> Result<Vec<Span>> { (0..if sandwich { 1 } else { 2 }).map(|_| p.take(c, 1, 4)).collect() };
         let dense = |p: &mut Take, k: u32, n: u32| -> Result<Dense> { Ok((p.take(k, n, 2)?, p.take(n, 1, 4)?)) };
+        // one weight serves the norm of every head
+        let heads = |p: &mut Take| -> Result<Dense> { Ok((p.take(c, wide, 2)?, p.take(if sandwich { LANES } else { wide }, 1, 4)?)) };
         let layer = |p: &mut Take| -> Result<LayerSpans> {
             let at = p.used;
             let mut l = LayerSpans {
                 block: from,
-                qkv: [dense(p, c, wide)?, dense(p, c, wide)?, dense(p, c, wide)?],
+                qkv: [heads(p)?, heads(p)?, heads(p)?],
                 out: dense(p, wide, c)?,
                 norm2: norm(p)?,
-                up: dense(p, c, inner)?,
+                up: p.take(c, inner, 2)?,
+                act: if sandwich { Activation::Gate(p.take(c, inner, 2)?) } else { Activation::Bias(p.take(inner, 1, 4)?) },
                 down: dense(p, inner, c)?,
                 next: norm(p)?,
             };
@@ -247,7 +288,7 @@ impl Layout {
         let layers = (0..t.layers()).map(|_| layer(&mut p)).collect::<Result<Vec<_>>>()?;
         let first_norm = norm(&mut p)?;
         let mut held = Vec::new();
-        for i in 0..t.adapter.len() - 1 {
+        for i in 0..t.adapter.len().saturating_sub(1) {
             let [k, n] = t.adapter_step(i);
             held.push(dense(&mut p, k, n)?);
         }
@@ -284,6 +325,7 @@ impl Layout {
             joined: p.take(wide, block, 2)?,
             attended: p.take(c, block, 2)?,
             up: p.take(inner, block, 2)?,
+            gate: sandwich.then(|| p.take(inner, block, 2)).transpose()?,
             active: p.take(inner, block, 2)?,
             down: p.take(c, block, 2)?,
             stream: [part(&mut p, stream, c, 4)?, p.take(c, block, 4)?, part(&mut p, stream, c, 4)?],
@@ -311,7 +353,7 @@ impl Layout {
             head,
             scores: [p.take(n, score, 4)?, p.take(n, score, 4)?, p.take(n, score, 4)?],
             weights: three(&mut p, n, score)?,
-            merged: p.take(t.adapter[0], t.tokens(), 2)?,
+            merged: t.adapter.first().map(|&k| p.take(k, t.tokens(), 2)).transpose()?,
         };
         Ok((layout, weights, p.used))
     }

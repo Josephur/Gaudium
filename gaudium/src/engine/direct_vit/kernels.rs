@@ -2,7 +2,9 @@
 //!
 //! The kernels take their geometry from the tensors of each launch, so one text serves every
 //! tower. Each contract states what the reviewed text touches for a given launch.
+use super::plan::Form;
 use crate::engine::direct_abi::{pin, TableKernel};
+use crate::engine::gemma4::direct::kernels::GATED_GELU;
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
@@ -28,7 +30,51 @@ pub(super) const JOIN: usize = 2;
 pub(super) const RESIDUAL: usize = 3;
 pub(super) const GELU: usize = 4;
 
-pub(super) static KERNELS: [TableKernel; 5] = [
+/// The kernels of a tower's layers. Both tables name the same step in the same place.
+pub(super) fn table(form: Form) -> &'static [TableKernel] {
+    match form {
+        Form::PreNorm => &KERNELS,
+        Form::Sandwich => &SANDWICH,
+    }
+}
+
+const SOFTMAX_KERNEL: TableKernel = TableKernel {
+    file: "vit_softmax_gaudi2.o",
+    pin: pin("3c83eb6bc05b6e06a5d46018b123fb8e5ef23e461ee98fef849eaf4275d1b0ed7c2316e24ffe65d4e35f646408ff71a9"),
+    operands: &[Input(F32), Input(I32), Output(Bf16)],
+    scalars: 0,
+    validate: softmax,
+};
+
+const JOIN_KERNEL: TableKernel = TableKernel {
+    file: "vit_join_gaudi2.o",
+    pin: pin("9262cc393c683f469a01c7fbfd17a102fc4b8c678784240d1d4f89673b4d06589660720792b235ba1c4b7015e6a07f92"),
+    operands: &[Input(Bf16), Output(Bf16)],
+    scalars: 0,
+    validate: join,
+};
+
+static SANDWICH: [TableKernel; 5] = [
+    TableKernel {
+        file: "vit_normheads_gaudi2.o",
+        pin: pin("d871be9016be401046f7b50806d1be25c069805d653bbdfd136203a650689cd3fb648ec85bc5d36a68087bbed4d2d519"),
+        operands: &[Input(Bf16), Input(F32), Input(F32), Output(Bf16)],
+        scalars: 3,
+        validate: normheads,
+    },
+    SOFTMAX_KERNEL,
+    JOIN_KERNEL,
+    TableKernel {
+        file: "vit_sandwich_gaudi2.o",
+        pin: pin("886a01933ad65d2c90dcf906600298bd3e1073b2b77381418b56fd920172676260e1e977856b7c48ae04075c0d607e05"),
+        operands: &[Input(F32), Input(Bf16), Input(F32), Input(F32), Output(F32), Output(Bf16)],
+        scalars: 1,
+        validate: sandwich,
+    },
+    GATED_GELU,
+];
+
+static KERNELS: [TableKernel; 5] = [
     TableKernel {
         file: "vit_heads_gaudi2.o",
         pin: pin("b3d124c0e88b97c56e3e02037f850789b8d2a8ef47f35dd7a9e67450db00444b50a3eaea42cd1929e91fe4100585ef0b"),
@@ -36,20 +82,8 @@ pub(super) static KERNELS: [TableKernel; 5] = [
         scalars: 2,
         validate: heads,
     },
-    TableKernel {
-        file: "vit_softmax_gaudi2.o",
-        pin: pin("3c83eb6bc05b6e06a5d46018b123fb8e5ef23e461ee98fef849eaf4275d1b0ed7c2316e24ffe65d4e35f646408ff71a9"),
-        operands: &[Input(F32), Input(I32), Output(Bf16)],
-        scalars: 0,
-        validate: softmax,
-    },
-    TableKernel {
-        file: "vit_join_gaudi2.o",
-        pin: pin("9262cc393c683f469a01c7fbfd17a102fc4b8c678784240d1d4f89673b4d06589660720792b235ba1c4b7015e6a07f92"),
-        operands: &[Input(Bf16), Output(Bf16)],
-        scalars: 0,
-        validate: join,
-    },
+    SOFTMAX_KERNEL,
+    JOIN_KERNEL,
     TableKernel {
         file: "vit_residual_gaudi2.o",
         pin: pin("dc6548a867e9a65eeb0e91edea56992096750cc74b10ea3a024a7d9bfd00705f19a9ea492750430525527178557fd567"),
@@ -125,13 +159,24 @@ fn check(pass: bool) -> Result<(), PacketError> {
 // TODO(rusty-bends-overhaul): vit_heads reads y {128 H, N}, b {128 H}, cs {128, N} and writes every
 // row of o {128, N, H} once; with rows = 1 the row map is a permutation of every 128 rows.
 fn heads(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    check(s.len() == 2)?;
+    split(t, s[1], |h| LANES * h, sp)
+}
+
+// TODO(rusty-bends-overhaul): vit_normheads touches what vit_heads does, with a weight w {128}.
+fn normheads(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    check(s.len() == 3)?;
+    split(t, s[2], |_| LANES, sp)
+}
+
+/// A projection split into heads; `beside` gives the width of its second operand.
+fn split(t: &[Tensor], rows: u32, beside: impl Fn(u32) -> u32, sp: &IndexSpace) -> Result<(), PacketError> {
     let o = t.get(3).ok_or(PacketError::Job)?;
     let [_, n, h, ..] = o.size;
-    check(lanes(n) && (1..=64).contains(&h) && s.len() == 2 && s[1] <= 1)?;
-    let wide = LANES * h;
+    check(lanes(n) && (1..=64).contains(&h) && rows <= 1)?;
     exact(
         t,
-        &[(Bf16, &[wide, n]), (F32, &[wide]), (F32, &[LANES, n]), (Bf16, &[LANES, n, h])],
+        &[(Bf16, &[LANES * h, n]), (F32, &[beside(h)]), (F32, &[LANES, n]), (Bf16, &[LANES, n, h])],
         1,
         [n, 1],
         sp,
@@ -173,6 +218,13 @@ fn residual(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError>
         [n, 1],
         sp,
     )
+}
+
+// TODO(rusty-bends-overhaul): vit_sandwich touches what vit_residual does, with two C-wide weights.
+fn sandwich(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    let [c, n, ..] = t.first().ok_or(PacketError::Job)?.size;
+    check(lanes(c) && c <= MAX_WIDTH && s.len() == 1)?;
+    exact(t, &[(F32, &[c, n]), (Bf16, &[c, n]), (F32, &[c]), (F32, &[c]), (F32, &[c, n]), (Bf16, &[c, n])], 2, [n, 1], sp)
 }
 
 // TODO(rusty-bends-overhaul): vit_gelu maps every vector of y {F, N} once.
