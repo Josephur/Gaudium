@@ -231,7 +231,7 @@ fn command_sets_are_unchanged() -> Result<()> {
                     .into_iter()
                     .flat_map(move |(images, e)| [0, 3, 8, 16, 61].map(|groups| (prefix, images, e, groups)))
             }) {
-                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17 };
+                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17, counted: None };
                 match profile.for_context(groups) {
                     Ok(sets) => write!(p, "{sets:?}")?,
                     Err(e) => write!(p, "{e}")?,

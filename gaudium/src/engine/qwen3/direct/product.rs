@@ -91,6 +91,14 @@ pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Opera
     Ok(ops)
 }
 
+/// Whether a BF16 projection of `k` to `n` channels reads its weight as the checkpoint has it, a
+/// row per output (`[n, k]`); any other reads it transposed.
+// TODO(rusty-bends-overhaul): the upload transposes exactly the weights whose products read them
+// transposed (`Layout::kn`).
+pub(super) const fn keeps_rows(k: u32, n: u32) -> bool {
+    k >= 4096 && (n.is_multiple_of(512) || n >= 8192)
+}
+
 impl Dense {
     fn bytes(self) -> Result<[u64; 3]> {
         let Self {
@@ -165,18 +173,17 @@ impl Dense {
         // intermediate scores and probabilities are packed by active width.
         if attention != Attention::Full
             && matches!(self.kind, Format::Scores | Format::Values)
-            && self.batches == 4
         {
             let mut op = self;
             match (op.kind, op.k, op.n) {
-                (Format::Scores, 256, 4096) => op.n = attention.width(),
-                (Format::Values, 4096, 256) => op.k = attention.width(),
+                (Format::Scores, _, 4096) => op.n = attention.width(),
+                (Format::Values, 4096, _) => op.k = attention.width(),
                 _ => return Err(format!("unexpected attention shape {self:?}").into()),
             }
             op.batches = 1;
             let sizes = op.bytes()?;
             let mut out = Vec::new();
-            for i in 0..4u64 {
+            for i in 0..u64::from(self.batches) {
                 let batch = |j: usize| {
                     buffers[j].subspan(i * if j == 1 { bytes[1] } else { sizes[j] }, sizes[j])
                 };
@@ -303,7 +310,7 @@ impl Dense {
                                     bf(c, columns),
                                 )?
                             }
-                        } else if k >= 4096 && columns.is_multiple_of(512) {
+                        } else if keeps_rows(k, columns) {
                             Gemm::bf16_long_nk(
                                 rows,
                                 k,

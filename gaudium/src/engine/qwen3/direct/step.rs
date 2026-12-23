@@ -1,5 +1,6 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
+mod bill;
 pub(super) mod chunk;
 #[cfg(test)]
 mod identity;
@@ -31,6 +32,7 @@ use g2cf_exec::{
         Authenticated, Cache, Element, IndexSpace, Operand, Tensor,
     },
 };
+pub(super) use bill::{bill, Bill};
 use order::GateOrder;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -553,24 +555,24 @@ impl Lower<'_> {
             }
         }
         self.split.view(n, &mut args, self.v.t)?;
-        // The target input norm consumes the pre-rounded coefficient.
-        // Drafter RMS norms consume their original, unbiased weights.
+        // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
+        // weight itself. Drafter RMS norms consume their original, unbiased weights.
         if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
             if n.name != "L0_h_norm"
-                || params != [1, 1e-6f32.to_bits(), 0, 0, 0, 0, 0, 0, 256]
+                || !matches!(params, [1, eps, 0, 0, 0, 0, 0, 0, 0 | 256] if *eps == 1e-6f32.to_bits())
                 || args.len() != 3
                 || args[1].name != "L0_w_in"
                 || args[0].name != "x0"
                 || args[2].name != "L0_h"
             {
-                return Err("unqualified offset RMS norm".into());
+                return Err("unqualified input RMS norm".into());
             }
         }
         if self.v.shortlist && n.guid == "gaudium_df_topk1" {
             // TODO(rusty-bends-overhaul): the top-k reader and its only producer
             // have the same tight row stride, including the final proposal.
             let arg = args.first_mut().ok_or("missing proposal logits")?;
-            if arg.name != "blk_logits" || arg.dims != [248320, 16] || n.name != "blk_topk1" {
+            if arg.name != "blk_logits" || arg.dims != [self.v.layout.vocab(), 16] || n.name != "blk_topk1" {
                 return Err("unexpected draft readout".into());
             }
             arg.dims[0] = DRAFT_PREFIX;
@@ -582,7 +584,7 @@ impl Lower<'_> {
             let width = self.v.attention.width();
             for i in [0, 2] {
                 let a = &mut args[i];
-                if a.dims[0] != 4096 || a.dims[2] != 4 {
+                if a.dims[0] != 4096 || u64::from(a.dims[2]) != self.v.layout.geom.kv_heads {
                     return Err("unexpected softmax shape".into());
                 }
                 a.dims[0] = width;
@@ -695,7 +697,7 @@ impl Lower<'_> {
         // All target rows, including verification, still use the full head.
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
-            if (m, k, cols, batches) != (16, 5120, 248320, 1)
+            if (m, u64::from(k), cols, batches) != (16, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
                 || (quant && (n.name != "blk_logits_gemm8" || w.name != "ds_W_lmd_f8"))
                 || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
             {
@@ -704,7 +706,7 @@ impl Lower<'_> {
             let bytes_per_weight = if quant { 1 } else { 2 };
             (
                 DRAFT_PREFIX,
-                b.subspan(0, bytes_per_weight * 5120 * u64::from(DRAFT_PREFIX))?,
+                b.subspan(0, bytes_per_weight * u64::from(k) * u64::from(DRAFT_PREFIX))?,
                 raw.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
                 c.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
             )
@@ -784,7 +786,9 @@ impl Lower<'_> {
             } else {
                 Input::Hbm
             };
-            d.for_location([a, b, raw], self.v.attention, input)
+            // (a drafter's attention reads its own caches whole)
+            let view = if super::layout::layer(n.name).is_some() { self.v.attention } else { super::commands::Attention::Full };
+            d.for_location([a, b, raw], view, input)
                 .map_err(|e| format!("{d:?}: {e}"))?
         };
         self.calls.extend(ops.into_iter().map(Call::Project));
@@ -1222,6 +1226,37 @@ pub(super) fn lower(
                 (parts.len(), start..start + 1),
                 (parts.len(), start..start + 1),
             ]);
+            continue;
+        }
+        // The input norm of plain weights comes as a norm by ones and a product by the weight. The
+        // norm takes the weight itself, as the fused norms of the later layers do.
+        // TODO(rusty-bends-overhaul): the two values between the three nodes have no other reader.
+        if n.name == "L0_h_norm" && n.inputs.get(1).is_some_and(|w| w.name == "norm_ones") {
+            let group = nodes.get(j..j + 3).ok_or("short input norm")?;
+            let ([_, ones], [y, _], [w], [w2], [p, q], [out]) = (
+                group[0].inputs.as_slice(),
+                group[0].outputs.as_slice(),
+                group[1].inputs.as_slice(),
+                group[1].outputs.as_slice(),
+                group[2].inputs.as_slice(),
+                group[2].outputs.as_slice(),
+            ) else {
+                return Err("unexpected input norm signature".into());
+            };
+            if (group[1].guid, group[2].guid) != ("reshape", "mult_fwd_bf16")
+                || (p.id, q.id) != (y.id, w2.id)
+                || [y.id, w2.id].iter().any(|id| counts.get(id) != Some(&1))
+                || ones.dims != w.dims
+                || element(g, w)? != Element::Bf16
+                || y.dims != out.dims
+            {
+                return Err(format!("unexpected input norm at {}", n.name).into());
+            }
+            let mut fused = n.clone();
+            fused.inputs[1] = w.clone();
+            fused.outputs[0] = out.clone();
+            l.ordinary(&fused, &params)?;
+            bounds.extend((0..3).map(|_| (parts.len(), start..l.calls.len())));
             continue;
         }
         if n.guid == "fp8_gemm_bf16" && n.name.starts_with('L') && n.name.ends_with("_gate_gemm") {

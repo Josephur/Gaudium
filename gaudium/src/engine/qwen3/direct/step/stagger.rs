@@ -264,6 +264,11 @@ impl Stage {
         })
     }
 
+    /// At most the command pages of the stage's program.
+    pub(super) fn pages(&self) -> usize {
+        std::iter::once(&self.0).chain(&self.1).map(Section::pages).sum()
+    }
+
     pub(in super::super) fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let Stage(a, right) = self;
         let Some(b) = right else {

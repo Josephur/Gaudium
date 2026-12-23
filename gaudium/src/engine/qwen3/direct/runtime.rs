@@ -132,6 +132,21 @@ impl Pair {
             Self::Both
         }
     }
+
+    /// The kinds a load of `l` prepares. They differ in how the recurrence runs only.
+    fn kinds(l: &Layout) -> &'static [Self] {
+        match (l.geom.recurrent().next(), l.fp8) {
+            (None, _) => &[Self::Both],
+            (_, true) => &[Self::First, Self::Both],
+            (_, false) => &[Self::Serial, Self::Both],
+        }
+    }
+
+    /// The prepared kind that runs a pair of `rows` rows.
+    fn of(l: &Layout, rows: usize) -> Self {
+        let kind = Self::for_rows(rows, l.fp8);
+        if Self::kinds(l).contains(&kind) { kind } else { Self::Both }
+    }
 }
 
 /// End of the leading batched recurrence for a fresh text prompt. Each full
@@ -186,7 +201,6 @@ pub(super) struct Runner<'a> {
     pub lease: &'a Lease,
     // Only paired stages with attention need alternative views.
     paired: BTreeMap<Pair, Vec<PairStage>>,
-    fp8: bool,
     batched: BTreeMap<u32, Vec<Part>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
     pages: Option<step::pages::Bank<Compiled>>,
@@ -214,6 +228,8 @@ pub(super) struct Runner<'a> {
     // Prompt positions below this bound need no drafter context in this
     // request: later prompt rows overwrite their ring slots.
     draft_skip: usize,
+    /// The first of the tokenizer's added tokens (chat and media markers), all past its words.
+    first_special: u32,
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
@@ -370,7 +386,7 @@ impl Runner<'_> {
     // row count excludes padding. Both context passes run in order or neither
     // runs at K=0, and the next tile reads the original state bank.
     fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
-        let kind = Pair::for_rows(ids.len(), self.fp8);
+        let kind = Pair::of(self.layout, ids.len());
         // A seed's tiles end at the target: there is no context stage to run.
         let (target, stages) = (stagger::target(self.layout), stagger::stages(self.layout));
         if self.paired.get(&kind).map(Vec::len) != Some(stages)
@@ -731,7 +747,7 @@ impl Runner<'_> {
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         self.put("pf_rows", &[0, rows as u32])?;
-        let batched = !self.layout.kv8() && batch_prompt(pos, odd, w, rows);
+        let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
         self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
     }
@@ -928,9 +944,8 @@ impl Runner<'_> {
 // its contiguous prefix. Special chat and vision markers are not evidence
 // about the language being generated. An excluded token simply misses the
 // draft and is emitted by the full target.
-pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32]) -> bool {
-    const FIRST_SPECIAL: u32 = 248_044;
-    let outside = |id| (super::DRAFT_PREFIX..FIRST_SPECIAL).contains(&id);
+pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32], first_special: u32) -> bool {
+    let outside = |id| (super::DRAFT_PREFIX..first_special).contains(&id);
     !prompt.iter().rev().take(96).any(|&v| outside(v))
         && !reply.iter().rev().take(32).any(|&v| outside(v as u32))
 }
@@ -998,7 +1013,12 @@ fn command_profile(
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
         _ => 0,
     };
-    Ok(commands::Profile { fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
+    let counted = match l.bill {
+        Some(bill) => Some((bill, super::reuse::pages(l, None)?[0])),
+        None if commands::measured(model) => None,
+        None => return Err("the command pages of this model are not counted".into()),
+    };
+    Ok(commands::Profile { counted, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park })
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1009,7 +1029,7 @@ pub(super) fn memory(
     extra: u64,
     plan: StockCommandPlan,
 ) -> Result<(DagConfig, [u64; 5])> {
-    let native = step::chunk::storage(l.prompt_rows);
+    let native = l.recurrence_bytes();
     // Retained FP8 attention values, outside the layout's slab.
     let values8 = step::pages::values8_bytes(l);
     let room = l
@@ -1151,13 +1171,19 @@ pub(super) fn run(
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         crate::engine::direct_trace::configure_sob_audit(&mut s)?;
         let slab = s.alloc_hbm(layout.bytes)?;
-        let scratch = s.alloc_hbm(step::chunk::storage(layout.prompt_rows))?;
+        let scratch = match layout.recurrence_bytes() {
+            0 => None,
+            n => Some(s.alloc_hbm(n)?),
+        };
         let values8 = match step::pages::values8_bytes(&layout) {
             0 => None,
             n => Some(s.alloc_hbm(n)?.span()),
         };
-        lease.before_program()?;
-        s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
+        if let Some(scratch) = scratch {
+            lease.before_program()?;
+            s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
+        }
+        let scratch = scratch.map(|b| b.span());
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
@@ -1213,11 +1239,10 @@ pub(super) fn run(
                 continue;
             }
             if w == ROWS as u32 && !kv8 {
-                let partial = Pair::for_rows(ROWS + 1, load.model.fp8_weights);
-                for kind in [partial, Pair::Both] {
+                for &kind in Pair::kinds(&layout) {
                     let mut v = layout.bind(slab.span(), w, false)?;
-                    v.native = (kind != Pair::Serial).then_some(scratch.span());
-                    let second = (kind == Pair::Both).then_some(scratch.span());
+                    v.native = scratch.filter(|_| kind != Pair::Serial);
+                    let second = scratch.filter(|_| kind == Pair::Both);
                     let full = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
                     v.attention = Attention::Early;
                     let early = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
@@ -1251,7 +1276,7 @@ pub(super) fn run(
                 a.pair = true;
                 a.local = local.map(|l| l.rows(w)).transpose()?;
                 if batched_stream(layout.long(), w, Attention::Full) {
-                    a.native = Some(scratch.span());
+                    a.native = scratch;
                 }
                 let b = super::layout::Views {
                     odd: true,
@@ -1317,7 +1342,7 @@ pub(super) fn run(
                         views.local = local.map(|l| l.rows(w)).transpose()?;
                     }
                     if batched_stream(layout.long(), w, view) {
-                        views.native = Some(scratch.span());
+                        views.native = scratch;
                     }
                     let lower = |lib: &mut step::Library| {
                         step::lower(&g, views, lib, &cfg.kernels_dir, load.vision.is_some())
@@ -1341,7 +1366,7 @@ pub(super) fn run(
                             let slim = alt.pop().ok_or("missing small projection")?;
                             if !slim.is_readout()
                                 || slim.len() != full.len()
-                                || slim.tiles() + 6 != full.tiles()
+                                || slim.tiles() >= full.tiles()
                                 || alt.len() != parts.len()
                                 || !alt
                                     .iter()
@@ -1356,8 +1381,8 @@ pub(super) fn run(
                     if keep {
                         programs.push(((w, odd, view), false, parts));
                     }
-                    if matches!(w, 128 | 256) && view == Attention::Early && !odd {
-                        views.native = Some(scratch.span());
+                    if scratch.is_some() && matches!(w, 128 | 256) && view == Attention::Early && !odd {
+                        views.native = scratch;
                         let fast =
                             step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
                         programs.push(((w, odd, view), true, fast));
@@ -1508,8 +1533,8 @@ pub(super) fn run(
             }
             paired.insert(kind, stages);
         }
-        let expected = if kv8 { 0 } else { 2 };
-        if paired.len() != expected || batched.len() != expected {
+        let [pairs, batches] = if kv8 { [0; 2] } else { [Pair::kinds(&layout).len(), if scratch.is_some() { 2 } else { 0 }] };
+        if (paired.len(), batched.len()) != (pairs, batches) {
             return Err("missing prompt program".into());
         }
         let tall = match tall_stages {
@@ -1588,7 +1613,6 @@ pub(super) fn run(
             tall,
             glue,
             code,
-            fp8: load.model.fp8_weights,
             paired,
             batched,
             cost: Default::default(),
@@ -1610,6 +1634,7 @@ pub(super) fn run(
                 _ => 0,
             },
             draft_skip: 0,
+            first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
@@ -1642,7 +1667,7 @@ pub(super) fn run(
             let reply = request.reply.clone();
             live.begin_request(
                 request.prompt.len() as u64,
-                "Qwen3.8 Direct-SCAL",
+                super::engine::label(load.model.family),
                 if request.widths.is_empty() {
                     "K=0"
                 } else {
@@ -2381,7 +2406,7 @@ impl Runner<'_> {
                 continue;
             }
             let anchor = votes[committed - 1];
-            let shortlist = spine && use_shortlist(&r.prompt, &report.generated_tokens);
+            let shortlist = spine && use_shortlist(&r.prompt, &report.generated_tokens, self.first_special);
             previous = if prefill { 0 } else { (committed - 1) as u32 };
             let advance = |owner: &mut Self| -> Result<Vec<u32>> {
                 if seeded {

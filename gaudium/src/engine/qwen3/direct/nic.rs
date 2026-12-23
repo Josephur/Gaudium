@@ -20,17 +20,26 @@ use g2cf_exec::{
 use std::path::Path;
 pub(super) use crate::engine::insight::direct::stock::open;
 
+// TODO(rusty-bends-overhaul): only a model of measured sizes gets taps.
 pub(super) fn plan(
     model: &ModelSpec,
     probes: Option<&Path>,
     limit: u64,
 ) -> Result<Option<DirectPlan>> {
-    Ok(DirectPlan::new(
+    let plan = DirectPlan::new(
         tap_model(model, model.kv_dtype),
         limit,
         1,
         probes,
-    )?)
+    )?;
+    if plan.is_some() && !super::commands::measured(model) {
+        return Err(format!(
+            "Direct Qwen3 has no NIC taps yet for a model of {} layers and {} channels: leave out the observatory and the probe options",
+            model.n_layers, model.hidden
+        )
+        .into());
+    }
+    Ok(plan)
 }
 
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all

@@ -239,7 +239,19 @@ pub(super) struct Profile {
     pub encoder: Option<[usize; 2]>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
+    /// The pages counted for a model the sets were not measured with, and those of its prefix
+    /// copies.
+    pub counted: Option<(super::step::Bill, usize)>,
 }
+
+/// Whether the pages and windows in this file were measured with a model of these sizes.
+// TODO(rusty-bends-overhaul): a model of any other sizes is billed for a count of its own programs.
+pub(super) fn measured(m: &crate::model_spec::ModelSpec) -> bool {
+    (m.hidden, m.intermediate, m.vocab, m.head_dim, m.n_kv_heads) == (5120, 17_408, 248_320, 256, 4)
+        && (m.n_layers, m.n_full_attention_layers()) == (64, LAYERS)
+}
+/// Pages kept beside a count for the reset and the probes, which take about 950 in a measured load.
+const COUNTED_SPARE: usize = 1024;
 
 /// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
 /// At 262,144: three kept positions and the exact end of both banks, what the copies take
@@ -277,6 +289,12 @@ impl Profile {
     // Partial BF16 pairs use two serial tiles. The full, early and
     // middle views cost 1694, 1549 and 1662 pages respectively.
     fn required(self) -> CommandFootprint {
+        if let Some((bill, prefix)) = self.counted {
+            return CommandFootprint {
+                command_pages: bill.required + COUNTED_SPARE + if self.prefix { prefix + self.park } else { 0 },
+                kernel_windows: bill.windows,
+            };
+        }
         let commands = match (self.fp8, self.images) {
             (true, true) => 12988,
             (true, false) => 13000,
@@ -305,12 +323,25 @@ impl Profile {
         let order = [
             Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K, Tail2K,
         ];
-        std::array::from_fn(|i| (order[i], pages[i]))
+        std::array::from_fn(|i| (order[i], self.counted.map_or(pages[i], |(bill, _)| bill.groups[order[i] as usize])))
+    }
+
+    /// The measured pages of the required set and of each group, by `Group as usize`.
+    #[cfg(test)]
+    pub(super) fn required_pages(self) -> [usize; 9] {
+        let mut out = [self.required().command_pages; 9];
+        for (g, n) in self.groups() {
+            out[1 + g as usize] = n;
+        }
+        out
     }
 
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
+        if self.counted.is_some() && (self.kv8 || groups != 0) {
+            return Err("only a context of 4,096 positions with BF16 K/V is counted".into());
+        }
         if self.kv8 && groups == 0 {
             return Err("FP8 K/V has no programs for a single page".into());
         }
@@ -540,6 +571,7 @@ mod tests {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         })
     }
 

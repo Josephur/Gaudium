@@ -53,9 +53,13 @@ pub(super) struct Layout {
     /// The target's K/V caches hold FP8 (long layouts only), see [`Self::kv8`].
     kv8: bool,
     /// The dense weights are FP8.
-    fp8: bool,
+    pub(super) fp8: bool,
+    /// The BF16 weights their products read transposed, as `(k, n)` (`product::keeps_rows`).
+    pub(super) kn: BTreeMap<String, (u32, u32)>,
     /// The model's own sizes.
     pub(super) geom: Geometry,
+    /// The command pages of its programs, where none were measured (`commands::measured`).
+    pub(super) bill: Option<super::step::Bill>,
 }
 #[derive(Default)]
 struct Declare {
@@ -295,6 +299,18 @@ impl Declare {
                     self.work(t, v.name, v.bytes, outer.contains(v.name))?;
                 }
             }
+            if n.guid == "gemm" {
+                let ([_, w], [_]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
+                    return Err("projection signature".into());
+                };
+                let [k, cols] = *w.dims else {
+                    return Err("bad weight shape".into());
+                };
+                let (k, cols) = (u32::try_from(k)?, u32::try_from(cols)?);
+                if !super::product::keeps_rows(k, cols) {
+                    self.layout.kn.insert(w.name.into(), (k, cols));
+                }
+            }
             if n.guid == "fp8_gemm_bf16" {
                 let ([_, w, a, b], [v]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
                     return Err("FP8 signature".into());
@@ -421,6 +437,15 @@ impl Layout {
         }
     }
 
+    /// Bytes of the workspace of the prompts' recurrence (none in a model of attention alone).
+    pub(super) fn recurrence_bytes(&self) -> u64 {
+        if self.geom.recurrent().next().is_some() {
+            super::step::chunk::storage(self.prompt_rows)
+        } else {
+            0
+        }
+    }
+
     /// The model's vocabulary, as the programs' ids count it.
     pub(super) fn vocab(&self) -> u32 {
         self.geom.vocab as u32
@@ -481,6 +506,7 @@ impl Layout {
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
     // cache, ring or workspace, and every other field keeps its DSpine rule.
     /// The layout of a DFusion seed verifier's target-only graphs.
+    #[cfg(test)]
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
         Self::plan_for(graphs, cache, true, None, false)
     }

@@ -68,6 +68,8 @@ impl Kind {
 
 pub(super) struct Client {
     pub(super) kind: Kind,
+    /// The served model's family, for the live report.
+    family: crate::model_spec::ModelFamily,
     pub(super) max_ctx: u64,
     fp8: bool,
     /// FP8 K/V caches (`--kv-cache fp8`).
@@ -147,6 +149,7 @@ pub(crate) fn start_dspine(
     let park = ds::park_told(cfg, profile.is_some())?;
     let client = Client {
         kind: Kind::DSpine,
+        family: model.family,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
         kv8: matches!(model.kv_dtype, KvDtype::KvFp8),
@@ -186,6 +189,7 @@ impl Client {
         };
         Ok(Self {
             kind: Kind::DFlash2,
+            family: crate::model_spec::ModelFamily::Qwen4Moe,
             max_ctx: cfg.max_ctx,
             fp8: false,
             kv8: false,
@@ -493,7 +497,7 @@ fn request_seed(w: &mut Link, rows: usize) -> io::Result<Option<Vec<i32>>> {
     match w.code()? {
         SEED => {
             let ids = w.recv_ids(MAX_WIDTH)?;
-            if ids.len() != rows || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB) {
+            if ids.len() != rows || ids.iter().any(|&id| id < 0 || id as usize >= w.vocab()) {
                 return Err(bad("invalid DFusion seed chain"));
             }
             Ok(Some(ids))
@@ -526,13 +530,14 @@ impl Remote {
         }
         w.flush()?;
         let adjusted = w.recv_words(MAX_WIDTH)?;
+        let vocab = w.vocab();
         // TODO(rusty-bends-overhaul): the parent may choose only members of
         // the corresponding candidate set and cannot replace the anchor.
         if adjusted[0] != ids[0]
             || adjusted[1..]
                 .iter()
                 .zip(candidates.as_chunks::<MAX_WIDTH>().0.iter().skip(1))
-                .any(|(id, row)| *id as usize >= VOCAB || !row.contains(id))
+                .any(|(id, row)| *id as usize >= vocab || !row.contains(id))
         {
             return Err(bad("invalid DFusion proposal"));
         }
@@ -608,7 +613,8 @@ impl Remote {
             let prompt = w.recv_ids(engine.max_ctx() as usize)?;
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
-            let extra_eos_ids = w.recv_ids(VOCAB)?;
+            let vocab = w.vocab();
+            let extra_eos_ids = w.recv_ids(vocab)?;
             let cache_prompt = w.flag()?;
             let rows = w.flag()?;
             let shortlist = w.flag()?;
@@ -712,7 +718,7 @@ impl Client {
             || prompt
                 .iter()
                 .chain(p.force_tokens.iter().flatten())
-                .any(|&id| id < 0 || id as usize >= VOCAB)
+                .any(|&id| id < 0 || id as usize >= w.vocab())
         {
             return Err("Direct worker needs a nonempty prompt and valid token IDs".into());
         }
@@ -751,7 +757,7 @@ impl Client {
             if self.kind == Kind::DFlash2 {
                 "Qwen4 Direct-SCAL"
             } else {
-                "Qwen3.8 Direct-SCAL"
+                ds::label(self.family)
             },
             if pin == 0 {
                 "K=0"
@@ -802,7 +808,7 @@ impl Client {
     ) -> io::Result<(Result<GenReport, String>, State)> {
         let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p);
         let mut reader =
-            (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), VOCAB as u64));
+            (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), w.vocab() as u64));
         let mut q4 = (self.kind == Kind::DFlash2).then(|| Picker::begin(p, prompt.len()));
         let rows = reader
             .as_ref()
@@ -1463,6 +1469,7 @@ mod tests {
             );
         });
         let mut client = Client {
+            family: crate::model_spec::ModelFamily::Qwen35Dense,
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: true,
@@ -1576,6 +1583,7 @@ mod tests {
 
     fn seed_client() -> Client {
         Client {
+            family: crate::model_spec::ModelFamily::Qwen35Dense,
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: false,

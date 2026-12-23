@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{GenParams, GenReport};
+use crate::engine::{EngineConfig, GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};
 
 pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
@@ -11,6 +11,16 @@ pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
     d.fp8_head = fp8;
     d.nvd = if fp8 { s.vocab } else { 0 };
     d.plan_context(KV_CHUNK, 16, true);
+    d.check_target(&s).unwrap();
+    (s, d)
+}
+
+/// The 8B model of the family and its drafter, in BF16 at one page.
+pub(super) fn model_8b() -> (ModelSpec, DSpineCfg) {
+    use spec::dspine::tests::{target_8b, CFG_8B};
+    let s = target_8b();
+    let mut d = DSpineCfg::from_json(CFG_8B).unwrap();
+    plan_context(&mut d, KV_CHUNK).unwrap();
     d.check_target(&s).unwrap();
     (s, d)
 }
@@ -28,6 +38,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         }
         .choices()
         .unwrap()
@@ -93,6 +104,7 @@ fn slab_owns_all_views_in_both_precisions() {
             tall: true,
             encoder: None,
             park: 0,
+            counted: None,
         }
         .choices()
         .unwrap()
@@ -461,19 +473,19 @@ fn prompt_width_covers_only_last_partial_tile() {
 #[test]
 fn shortlist_is_request_local_and_only_tracks_recent_ordinary_tokens() {
     use runtime::use_shortlist;
-    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077]));
-    assert!(!use_shortlist(&[DRAFT_PREFIX], &[]));
-    assert!(!use_shortlist(&[], &[248_043]));
+    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077], 248_044));
+    assert!(!use_shortlist(&[DRAFT_PREFIX], &[], 248_044));
+    assert!(!use_shortlist(&[], &[248_043], 248_044));
     let mut prompt = vec![DRAFT_PREFIX];
     prompt.extend([3; 95]);
-    assert!(!use_shortlist(&prompt, &[]));
+    assert!(!use_shortlist(&prompt, &[], 248_044));
     prompt.push(3);
-    assert!(use_shortlist(&prompt, &[]));
+    assert!(use_shortlist(&prompt, &[], 248_044));
     let mut reply = vec![DRAFT_PREFIX as i32];
     reply.extend([4; 31]);
-    assert!(!use_shortlist(&prompt, &reply));
+    assert!(!use_shortlist(&prompt, &reply, 248_044));
     reply.push(4);
-    assert!(use_shortlist(&prompt, &reply));
+    assert!(use_shortlist(&prompt, &reply, 248_044));
 }
 
 #[test]
@@ -765,7 +777,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         gs.retain(|(t, _)| wide || *t != 512);
         let l = layout::Layout::plan_ctx(&gs, true, context(&d), kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, counted: None }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -885,7 +897,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0 }
+            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, counted: None }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
@@ -1111,22 +1123,38 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     });
     assert!(engine::seed_shape(&cfg).is_err());
     assert!(engine::descriptor(&seed_config(KV_CHUNK, &[7])).is_err());
-    // Only the qualified dense target, at either supported precision.
+    // The measured target takes either precision, a model of other sizes BF16 at one page only.
     let target = spec::dspine::tests::target_27b;
     for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
         let mut cfg = seed_config(KV_CHUNK, &[15]);
         cfg.precision = precision;
-        assert_eq!(
-            engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights,
-            fp8
-        );
+        assert_eq!(engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights, fp8);
     }
-    let mut other = target();
-    other.n_layers = 32;
-    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
-    let mut other = target();
-    other.vocab -= 1;
-    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
+    let mut shorter = target();
+    shorter.vocab -= 1;
+    for other in [shorter, spec::dspine::tests::target_8b()] {
+        let asked = |change: &dyn Fn(&mut EngineConfig)| {
+            let mut cfg = seed_config(KV_CHUNK, &[7]);
+            cfg.precision = WeightPrecision::Bf16;
+            change(&mut cfg);
+            engine::qualify(other.clone(), &cfg, "seed").map(|m| m.fp8_weights)
+        };
+        assert_eq!(asked(&|_| ()), Ok(false));
+        let refused: [(&dyn Fn(&mut EngineConfig), &str); 5] = [
+            (&|c| c.precision = WeightPrecision::Fp8, "FP8 weights"),
+            (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+            (&|c| c.lanes = 2, "several lanes"),
+            (&|c| c.max_ctx = 2 * KV_CHUNK, "context"),
+            (&|c| c.vision_max_patches = 4096, "images"),
+        ];
+        for (change, why) in refused {
+            let e = asked(change).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+    let mut moe = target();
+    moe.n_experts = 8;
+    assert!(engine::qualify(moe, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
 }
 
 #[test]
@@ -1303,6 +1331,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         tall: l.tall(),
                         encoder: None,
                         park: 0,
+                        counted: None,
                     };
                     for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
                         for extra in [0, 1_918_976] {
@@ -1360,6 +1389,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         tall: false,
         encoder: None,
         park: 0,
+        counted: None,
     }
     .choices()
     .unwrap()
@@ -1495,7 +1525,6 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
 // asked for on the command line must not take it away.
 #[test]
 fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
-    use crate::engine::EngineConfig;
     let (mut s, mut dc) = model(false);
     s.kv_dtype = crate::verified::KvDtype::KvFp8;
     plan_context(&mut dc, 4 * LONG)?;
@@ -1521,7 +1550,6 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     Ok(())
 }
 fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
-    use crate::engine::EngineConfig;
     let (mut s, mut dc) = model(fp8);
     if kv8 {
         s.kv_dtype = crate::verified::KvDtype::KvFp8;

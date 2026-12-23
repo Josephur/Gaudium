@@ -291,8 +291,8 @@ pub(crate) struct Texts {
     pub(crate) files: BTreeMap<&'static str, Vec<u8>>,
     slots: BTreeMap<(&'static str, usize), Slot>,
     packed: PackedWindows,
-    /// Take the programs without reading their objects: a lowering to compare, never to stage.
-    #[cfg(test)]
+    /// Take the programs without reading their objects: a lowering to compare or to count, never
+    /// to stage.
     pub(crate) unread: bool,
 }
 
@@ -309,7 +309,6 @@ impl Texts {
             files: BTreeMap::new(),
             slots: BTreeMap::new(),
             packed: PackedWindows::default(),
-            #[cfg(test)]
             unread: false,
         }
     }
@@ -323,7 +322,6 @@ impl Texts {
             }
             return Ok(slot);
         }
-        #[cfg(test)]
         if self.unread {
             self.programs.push(p);
             self.slots.insert(key, self.programs.len() - 1);

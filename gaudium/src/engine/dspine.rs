@@ -3193,6 +3193,39 @@ pub(crate) mod tests {
       "sliding_window": 8192, "vocab_size": 248320
     }"#;
 
+    /// A drafter of a dense model without recurrences, trained without a window.
+    pub(crate) const CFG_8B: &str = r#"{
+      "architectures": ["DFlashDraftModel"], "block_size": 16,
+      "dflash_config": {
+        "draft_block_causal": true, "mask_token_id": 151669,
+        "selected_prefix_code_bridge": {"code_size": 1024, "eps": 1e-06, "kappa": 10.0, "rank": 512},
+        "selected_prefix_decode_mode": "serial",
+        "selected_prefix_feature_layers": [1, 2, 3, 4, 5],
+        "selected_prefix_feature_write_mode": "independent",
+        "selected_prefix_feature_writes": true,
+        "selected_prefix_last_write_refine": {"head_topk": 16, "kind": "exact_sender", "version": 1, "weight": 1.0},
+        "selected_prefix_terminal": false,
+        "target_layer_ids": [1, 9, 17, 25, 33]
+      },
+      "head_dim": 128, "hidden_size": 4096, "intermediate_size": 12288,
+      "layer_types": ["full_attention", "full_attention", "full_attention", "full_attention", "full_attention"],
+      "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8, "num_target_layers": 36,
+      "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"},
+      "sliding_window": null, "tie_word_embeddings": false, "use_sliding_window": false, "vocab_size": 151936
+    }"#;
+
+    pub(crate) fn target_8b() -> ModelSpec {
+        ModelSpec::from_config_json(
+            r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "attention_bias": false,
+              "hidden_size": 4096, "intermediate_size": 12288, "num_hidden_layers": 36,
+              "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 151936,
+              "max_position_embeddings": 40960, "rms_norm_eps": 1e-6, "rope_scaling": null,
+              "rope_theta": 1000000, "sliding_window": null, "tie_word_embeddings": false,
+              "eos_token_id": 151645, "bos_token_id": 151643}"#,
+        )
+        .unwrap()
+    }
+
     pub(crate) fn target_27b() -> ModelSpec {
         ModelSpec::from_config_json(
             r#"{"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",

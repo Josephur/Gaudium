@@ -47,6 +47,8 @@ pub(super) enum CompactReply {
 pub(super) struct Link {
     read: BufReader<UnixStream>,
     write: BufWriter<UnixStream>,
+    /// Token ids of the served model, and values of a full row.
+    vocab: usize,
 }
 
 impl crate::engine::direct_owner::OwnerLink for Link {
@@ -70,7 +72,18 @@ impl Link {
         Ok(Self {
             read: BufReader::new(socket.try_clone()?),
             write: BufWriter::new(socket),
+            vocab: VOCAB,
         })
+    }
+    /// Both ends of the link serve a model of `vocab` token ids.
+    // TODO(rusty-bends-overhaul): both ends take the vocabulary from one checkpoint, before a token
+    // or a row crosses the link.
+    pub(super) fn set_vocab(&mut self, vocab: u64) -> io::Result<()> {
+        self.vocab = usize::try_from(vocab).ok().filter(|v| (1..=1 << 20).contains(v)).ok_or_else(|| bad("invalid worker vocabulary"))?;
+        Ok(())
+    }
+    pub(super) fn vocab(&self) -> usize {
+        self.vocab
     }
     pub(super) fn shutdown(&self) {
         let _ = self.read.get_ref().shutdown(Shutdown::Both);
@@ -221,13 +234,13 @@ impl Link {
     }
     pub(super) fn id(&mut self) -> io::Result<i32> {
         let id = self.recv()?;
-        if id >= VOCAB as u64 {
+        if id >= self.vocab as u64 {
             return Err(bad("worker token outside vocabulary"));
         }
         Ok(id as i32)
     }
     pub(super) fn row(&mut self, predicted: i32, row: &[u16]) -> io::Result<()> {
-        if row.len() != VOCAB {
+        if row.len() != self.vocab {
             return Err(bad("short Direct sampling row"));
         }
         self.tag(ROW)?;
@@ -269,6 +282,7 @@ impl Link {
         picker: &mut super::Picker,
     ) -> io::Result<CompactReply> {
         use super::super::shortlist::{pick_adjusted, pick_from_shortlist, Proof, ShortlistOutcome};
+        let vocab = self.vocab;
         let greedy = self.id()?;
         let row = self.recv_shortlist()?;
         let pos = prompt_len.checked_add(index).and_then(|x| x.checked_sub(1))
@@ -278,7 +292,7 @@ impl Link {
             let input = u32::try_from(pos).map_err(|_| bad("invalid Direct shortlist position"))?;
             let mut nonfinite = false;
             let proven = picker.pick_proven(p, |counts, mask| {
-                Ok(match pick_adjusted(p, VOCAB, &row, counts, mask, input + 1, input) {
+                Ok(match pick_adjusted(p, vocab, &row, counts, mask, input + 1, input) {
                     Proof::Token(id) => Some(id),
                     Proof::NeedRow => None,
                     Proof::NonFinite => {
@@ -290,7 +304,7 @@ impl Link {
             match proven {
                 _ if nonfinite => Ok(ShortlistOutcome::NonFinite),
                 Ok(Some(id)) => {
-                    let id = super::record_pick(p, VOCAB as u64, index, id, None, &mut report.forks, false);
+                    let id = super::record_pick(p, vocab as u64, index, id, None, &mut report.forks, false);
                     report.shortlist_rows += 1;
                     self.tag(TOKEN)?;
                     self.send(id as u64)?;
@@ -301,11 +315,11 @@ impl Link {
                 Err(reason) => Err(reason),
             }
         } else {
-            pick_from_shortlist(p, VOCAB, &row, pos as u64)
+            pick_from_shortlist(p, vocab, &row, pos as u64)
         };
         match outcome {
             Ok(ShortlistOutcome::Exact(draw)) => {
-                let id = super::record_pick(p, VOCAB as u64, index, draw.token as i32,
+                let id = super::record_pick(p, vocab as u64, index, draw.token as i32,
                                             None, &mut report.forks, false);
                 report.shortlist_rows += 1;
                 self.tag(TOKEN)?;
@@ -326,7 +340,7 @@ impl Link {
     }
 
     pub(super) fn recv_row(&mut self) -> io::Result<Vec<u16>> {
-        let mut bytes = vec![0; VOCAB * 2];
+        let mut bytes = vec![0; self.vocab * 2];
         self.read.read_exact(&mut bytes)?;
         super::super::finite(&[&bytes]).map_err(|e| bad(&e))?;
         Ok(bytes
@@ -350,7 +364,7 @@ impl Link {
     pub(super) fn recv_shortlist(
         &mut self,
     ) -> io::Result<super::super::shortlist::ShortlistRow> {
-        super::super::shortlist::ShortlistRow::read_wire(&mut self.read, VOCAB)
+        super::super::shortlist::ShortlistRow::read_wire(&mut self.read, self.vocab)
     }
     pub(super) fn frames(&mut self, tap: &InsightTap) -> io::Result<()> {
         self.send_frames(tap, false)

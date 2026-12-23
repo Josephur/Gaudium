@@ -88,12 +88,12 @@ impl Proposals {
     )> {
         let kv8 = kv8(model.kv_dtype);
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
-        match self {
+        let (gs, mut layout) = match self {
             Self::DSpine { dc, .. } => {
                 let mut gs = super::graphs_at(model, dc, super::program_context(ctx));
                 gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
-                Ok((gs, layout))
+                (gs, layout)
             }
             Self::Seed { .. } | Self::Plain => {
                 if !super::whole_pages(ctx) {
@@ -102,9 +102,13 @@ impl Proposals {
                 let mut gs = super::seed_graphs(model, super::program_context(ctx));
                 gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx, kv8)?;
-                Ok((gs, layout))
+                (gs, layout)
             }
+        };
+        if !super::commands::measured(model) {
+            layout.bill = Some(super::step::bill(&gs, &layout, |t| self.verifies(t))?);
         }
+        Ok((gs, layout))
     }
 }
 
@@ -273,25 +277,46 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
 }
 
+/// The name of a request of `model` in the live report.
+pub(crate) fn label(family: ModelFamily) -> &'static str {
+    match family {
+        ModelFamily::Qwen35Dense => "Qwen3.8 Direct-SCAL",
+        _ => "Qwen3 Direct-SCAL",
+    }
+}
+
+/// Refuses a target Direct Qwen3 has no programs or no memory figures for. The sizes measured on
+/// the card take every format, context and lane count of this engine. A model of other sizes runs
+/// in BF16 on one lane at one page of positions: its programs are counted from the checkpoint, and
+/// the plan refuses a shape no kernel takes, before the card is opened.
+// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 weights and K/V, one
+// lane and one page of positions only.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)
         .ok_or_else(|| format!("Direct {what} supports BF16 and FP8 weights"))?;
-    if !matches!(model.family, ModelFamily::Qwen35Dense)
-        || (
-            model.hidden,
-            model.n_layers,
-            model.intermediate,
-            model.vocab,
-            model.n_kv_heads,
-            model.head_dim,
-        ) != (5120, 64, 17408, 248320, 4, 256)
-        || cfg.step.draft_fp8.is_some_and(|v| v != fp8)
-    {
-        return Err(format!(
-            "Direct {what} needs Qwen3.8-27B and matching drafter precision"
-        ));
+    if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() || model.is_embedding {
+        return Err(format!("Direct {what} needs a dense Qwen3 or Qwen3.8 text model, not {:?}", model.family));
+    }
+    if cfg.step.draft_fp8.is_some_and(|v| v != fp8) {
+        return Err(format!("Direct {what} needs the drafter in the precision of the target"));
+    }
+    if !super::commands::measured(&model) {
+        let missing = [
+            (fp8, "FP8 weights"),
+            (kv8(cfg.kv_dtype), "FP8 K/V"),
+            (cfg.lanes != 1, "several lanes"),
+            (cfg.max_ctx != KV_CHUNK, "a context other than 4096"),
+            (cfg.vision_max_patches > 0, "images"),
+        ];
+        let missing: Vec<_> = missing.iter().filter(|(on, _)| *on).map(|(_, what)| *what).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Direct {what} does not support {} yet for a model of {} layers and {} channels",
+                missing.join(", "), model.n_layers, model.hidden
+            ));
+        }
     }
     model.fp8_weights = fp8;
     Ok(model)
@@ -428,7 +453,7 @@ pub(super) fn report(
         CatScratch,
         "FP32 prompt recurrence",
         "C64 workspace",
-        super::step::chunk::storage(l.prompt_rows),
+        l.recurrence_bytes(),
     );
     // Retained FP8 copy of the attention V caches for long prompts.
     let values8 = super::step::pages::values8_bytes(l);
@@ -438,7 +463,7 @@ pub(super) fn report(
     let raw = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(super::step::chunk::storage(l.prompt_rows)))
+        .and_then(|b| b.checked_add(l.recurrence_bytes()))
         .and_then(|b| b.checked_add(values8))
         .ok_or("Direct HBM sum overflow")?;
     let full = raw
