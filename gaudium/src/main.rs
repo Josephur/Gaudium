@@ -480,9 +480,9 @@ fn print_usage() {
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
          \x20                       the rest, in any later process. One lane of Direct Qwen3.8\n\
-         \x20                       with a context above 4,096, or of Direct Qwen4 with a drafter\n\
-         \x20                       or DFusion. A file is taken only by a load of the same build\n\
-         \x20                       of this program, checkpoint, drafter, kernels,\n\
+         \x20                       with a context above 4,096, of Direct Muse Glimmer, or of\n\
+         \x20                       Direct Qwen4 with a drafter or DFusion. A file is taken only\n\
+         \x20                       by a load of the same build, checkpoint, drafter, kernels,\n\
          \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
          \x20                       when every checksum holds; otherwise the log says why and the\n\
          \x20                       prompt is read. A restored prompt skips the code that reads\n\
@@ -492,7 +492,7 @@ fn print_usage() {
          \x20                       Also save prompts there: at the last position before the end\n\
          \x20                       the engine can resume from, or at the last one up to row N.\n\
          \x20                       Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16.\n\
-         \x20                       Direct Qwen4: 23 KiB. Without room the\n\
+         \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the\n\
          \x20                       prompt is read and not saved. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
          \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
@@ -3834,7 +3834,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
-    if mg_h6.is_some() || g4_h6.is_some() {
+    if g4_h6.is_some() {
         gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
     }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
