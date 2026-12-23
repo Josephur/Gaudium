@@ -9,7 +9,7 @@ use g2cf_exec::tpc::{
     Operand::{Input, Output},
 };
 const NV: u64 = 98304;
-const LAYERS_OF_INTEREST: [usize; 5] = [19, 23, 27, 31, 35];
+pub(super) const LAYERS_OF_INTEREST: [usize; 5] = [19, 23, 27, 31, 35];
 const TAPS: &str = "direct_q4_taps_gaudi2.o";
 const PIN:&str="46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae";
 pub(super) fn config(model: &ModelSpec, root: &Path, lmax: u64) -> Result<DFlash2Cfg> {

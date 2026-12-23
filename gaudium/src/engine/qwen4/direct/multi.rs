@@ -17,11 +17,11 @@ use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
-    packets::dag::{CompactTrain, Node, Operation},
+    packets::dag::{CompactTrain, Node, Operation, ParallelGemm},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
     tpc::{Authenticated, Cache, Tensor},
 };
-use g2cf_mme_desc::{Bf16Matrix, Gemm, PairedReduction};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Gemm, Input, PairedReduction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -666,8 +666,12 @@ struct Sequence {
     commits: bool,
     labels: Vec<String>,
     ops: Vec<Work>,
+    /// Products that run beside an operation of `ops` ([`pairs`]).
+    pairs: Vec<ParallelGemm>,
     stock: u32,
     published: Vec<u32>,
+    /// Kernels run beside the products they do not read ([`pairs`]).
+    beside: bool,
 }
 impl Bound<'_> {
     // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
@@ -678,16 +682,27 @@ impl Bound<'_> {
 
     /// The step for a tile that ends inside the first `front` positions.
     fn lower_front(&self, storage: Span, front: u64) -> Result<Sequence> {
-        self.lower_scan(storage, None, front)
+        self.lower_scan(storage, None, front, false)
+    }
+
+    /// [`Self::lower_front`] with narrow products in pairs where that pays, and kernels beside the
+    /// products they do not read ([`pairs`]).
+    fn lower_paired(&self, storage: Span, front: u64) -> Result<Sequence> {
+        let mut s = self.lower_scan(storage, None, front, pairs::pays(self.p))?;
+        s.beside = pairs::overlaps(self.p);
+        if s.beside {
+            pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
+        }
+        Ok(s)
     }
 
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
     // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
     fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
-        self.lower_scan(storage, taps, self.p.max_ctx)
+        self.lower_scan(storage, taps, self.p.max_ctx, false)
     }
 
-    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64) -> Result<Sequence> {
+    fn lower_scan(&self, storage: Span, taps: Option<Span>, positions: u64, join: bool) -> Result<Sequence> {
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         if storage.bytes() > ROUTE_ARENA
@@ -701,6 +716,7 @@ impl Bound<'_> {
             return Err("unaligned or overlapping row plan".into());
         }
         let mut ops = vec![];
+        let mut pairs = vec![];
         let mut labels = vec![];
         let mut cursor = 0u32;
         let mut published = vec![];
@@ -877,6 +893,9 @@ impl Bound<'_> {
                 }
             } else if let Some(d) = dense.remove(n.name) {
                 expected_split = self.dense_ops(d, &mut ops)?;
+                if join {
+                    pairs::join(&mut ops, &mut pairs, start)?;
+                }
             } else if attn.remove(n.name) {
                 for m in self.b.attention_front(n.name, positions)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
@@ -944,10 +963,12 @@ impl Bound<'_> {
         }
         Ok(Sequence {
             ops,
+            pairs,
             stock,
             published,
             labels,
             commits,
+            beside: false,
         })
     }
 }
@@ -966,8 +987,12 @@ fn edges(ops: &[Work]) -> Vec<Vec<usize>> {
 }
 struct Section<'a> {
     ops: &'a [Work],
+    /// The pairs of these operations, by their place in `ops`.
+    pairs: Vec<ParallelGemm>,
     labels: &'a [String],
     layers: u32,
+    /// [`Sequence::beside`].
+    beside: bool,
 }
 
 impl Sequence {
@@ -1048,8 +1073,10 @@ impl Sequence {
             }
             groups.push(Section {
                 ops,
+                pairs: self.pairs.iter().filter(|p| (start..end).contains(&p.node)).map(|p| ParallelGemm { node: p.node - start, ..*p }).collect(),
                 labels: &self.labels[start..end],
                 layers: layers as u32,
+                beside: self.beside,
             });
             start = end;
             prev_l = end_l;
@@ -1061,6 +1088,16 @@ impl Sequence {
 impl Section<'_> {
     fn controls(&self) -> Vec<Vec<usize>> {
         let mut mandatory = edges(self.ops);
+        // TODO(rusty-bends-overhaul): a publisher that reads and writes nothing of the products
+        // before it still follows every kernel and expert train they follow. What reads those
+        // products waits for them by their data.
+        if self.beside {
+            for i in 1..self.ops.len() {
+                if pairs::publishes_beside(&self.ops[..=i]) {
+                    mandatory[i] = mandatory[i - 1].clone();
+                }
+            }
+        }
         // Keep explicit order through the route publishers and each expert
         // group. Other data edges are inferred by the SDK for each launch.
         for (i, deps) in mandatory.iter_mut().enumerate() {
@@ -3358,8 +3395,11 @@ mod tests {
 }
 
 pub mod batch;
+#[cfg(test)]
+mod audit;
 mod cleanup;
 mod drafter;
+mod pairs;
 pub(super) mod live;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;

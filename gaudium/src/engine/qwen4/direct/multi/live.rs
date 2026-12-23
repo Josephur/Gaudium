@@ -52,10 +52,12 @@ pub(super) struct Buffers {
     pub(super) model: ResidentBuffer,
     pub(super) scratch: ResidentBuffer,
     pub(super) ids: ResidentBuffer,
+    /// On-chip memory for the scratch of the narrow steps ([`RowsPlan::bind_on_chip`]).
+    pub(super) sram: Option<ResidentBuffer>,
 }
 impl Buffers {
     pub(super) fn owner(self, part: Span) -> Result<(ResidentBuffer, u64)> {
-        for s in [self.model, self.scratch, self.ids] {
+        for s in [self.model, self.scratch, self.ids].into_iter().chain(self.sram) {
             if s.span().contains(part) {
                 return Ok((s, part.address() - s.address()));
             }
@@ -108,7 +110,7 @@ impl<'a> Pair<'a> {
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
         let storage = s.alloc_compact_routes(if until == p.max_ctx { route_bytes(p)? } else { front_route_bytes(p, until)? })?;
-        let bind = || p.bind(buf.model.span(), buf.scratch.span());
+        let bind = || p.bind_on_chip(buf.model.span(), buf.scratch.span(), buf.sram.map(|b| b.span()));
         let seq = Bound {
             p,
             b: bind()?,
@@ -116,7 +118,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower_front(storage.span(), until)?;
+        .lower_paired(storage.span(), until)?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut slots = BTreeMap::new();
@@ -151,7 +153,7 @@ impl<'a> Pair<'a> {
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower_front(storage.span(), until)?;
+                let seq = b.lower_paired(storage.span(), until)?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -184,27 +186,31 @@ impl<'a> Pair<'a> {
                 }
 
                     let mandatory = section.controls();
-                    let dag = s
-                        .prepare_tiled_mixed_pipeline(|binder| {
-                            let operations = section
-                                .ops
-                                .iter()
-                                .zip(mandatory)
-                                .enumerate()
-                                .map(|(i, (op, after))| {
-                                    Ok(Node {
-                                        op: op
-                                            .bind(binder, &set)
-                                            .map_err(|e| format!("node {i}: {e}"))?,
-                                        after,
-                                    })
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            let nodes = binder
-                                .with_tiled_dependencies(operations)
-                                .map_err(|e| format!("dependencies: {e}"))?;
-                            Ok(nodes)
+                    let nodes = |binder: &DagBinder<'_>| {
+                        section
+                            .ops
+                            .iter()
+                            .zip(mandatory)
+                            .enumerate()
+                            .map(|(i, (op, after))| {
+                                let op = op.bind(binder, &set).map_err(|e| format!("node {i}: {e}"))?;
+                                Ok(Node { op, after })
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    };
+                    let companions = section.pairs.clone();
+                    let dag = if companions.is_empty() {
+                        s.prepare_tiled_mixed_pipeline(|binder| {
+                            Ok(binder.with_tiled_dependencies(nodes(binder)?).map_err(|e| format!("dependencies: {e}"))?)
                         })
+                    } else {
+                        s.prepare_parallel_gemms(|binder| {
+                            let nodes = binder
+                                .with_parallel_dependencies(nodes(binder)?, &companions)
+                                .map_err(|e| format!("dependencies: {e}"))?;
+                            Ok((nodes, companions))
+                        })
+                    }
                         .map_err(|e| {
                             format!(
                                 "prepare T{t} odd={odd} part {} ({} nodes, {} pages available): {e}",
@@ -499,6 +505,9 @@ impl Session<'_, '_> {
         };
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
+        // TODO(rusty-bends-overhaul): the embedding rows are the one part of its scratch a step reads
+        // before it writes it, and a step of another width writes over them (`super::audit`): no
+        // step of another width runs between this upload and the step.
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
         if !wide {
             self.buf.put(self.s, span("ids")?, &ids(input))?;
@@ -721,6 +730,15 @@ impl Setup {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
             ids: s.alloc_hbm(staging(&self.plans))?,
+            sram: match self.plans.iter().map(RowsPlan::chip_bytes).max() {
+                None | Some(0) => None,
+                Some(bytes) => {
+                    let b = s.alloc_sram(bytes)?;
+                    // (every byte has been written before a partial write can read its line)
+                    s.upload(b, &vec![0; usize::try_from(b.bytes())?])?;
+                    Some(b)
+                }
+            },
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).

@@ -1,0 +1,252 @@
+//! Every byte a target step reads and writes, taken from its call lists, against the waits between
+//! the calls. This reads the declared operands: a kernel that touches bytes outside them is caught
+//! by its simulator test, not here.
+use super::*;
+use crate::model_spec::ModelSpec;
+use g2cf_exec::{arena::SRAM_BYTES, tpc::Operand};
+
+type Bytes = (u64, u64);
+
+struct Use {
+    call: usize,
+    at: Bytes,
+    write: bool,
+}
+
+/// What the call reads and writes, the bytes between strided rows included.
+fn uses(w: &Work) -> Vec<(Bytes, bool)> {
+    let span = |s: Span| (s.address(), s.bytes());
+    let product = |[a, b, c]: [Bytes; 3]| vec![(a, false), (b, false), (c, true)];
+    match w {
+        Work::Kernel(p, args, _) => {
+            assert_eq!(p.spec.operands.len(), args.len(), "{}", p.file);
+            args.iter().zip(p.spec.operands).map(|(t, role)| (span(t.buffer), matches!(role, Operand::Output(_)))).collect()
+        }
+        Work::Matrix(Operation::Gemm(g)) => product(g.matrix_spans()),
+        Work::Matrix(Operation::Fp32(g)) => product(g.matrix_spans()),
+        Work::Matrix(Operation::Reduction(g)) => product(g.matrix_spans()),
+        // (a bank is a weight, and no call writes one)
+        Work::Routed(t, _) => [(t.a(), false), (t.b(), false), (t.routes(), false), (t.c(), true)].map(|(s, w)| (span(s), w)).to_vec(),
+        Work::Matrix(_) => panic!("an operation without a footprint"),
+    }
+}
+
+/// The parts of `at` no span of `by` covers.
+fn holes(at: Bytes, mut by: Vec<Bytes>) -> Vec<Bytes> {
+    by.sort_unstable();
+    let (mut from, end) = (at.0, at.0 + at.1);
+    let mut out = vec![];
+    for (a, n) in by {
+        if a > from && from < end {
+            out.push((from, a.min(end) - from));
+        }
+        from = from.max(a + n);
+    }
+    if from < end {
+        out.push((from, end - from));
+    }
+    out
+}
+
+struct Audit {
+    /// Reads of bytes no earlier call of the step wrote.
+    before: Vec<(String, Bytes)>,
+    /// Two calls that touch the same bytes or the same cache line, one of them writing, with no
+    /// wait between them.
+    races: Vec<(String, String)>,
+    writes: Vec<Bytes>,
+    /// Calls that have no wait between them, neighbours in the list.
+    beside: usize,
+}
+
+/// `controls` are the explicit waits. The SDK adds a wait of each read for the earlier writes it
+/// overlaps, and none for a write, so this does the same.
+fn audit(ops: &[Work], pairs: &[ParallelGemm], labels: &[String], controls: &[Vec<usize>]) -> Audit {
+    let n = ops.len();
+    let mut all: Vec<Use> = vec![];
+    for (call, w) in ops.iter().enumerate() {
+        all.extend(uses(w).into_iter().map(|(at, write)| Use { call, at, write }));
+    }
+    for p in pairs {
+        all.extend(uses(&Work::Matrix(Operation::Gemm(p.second))).into_iter().map(|(at, write)| Use { call: p.node, at, write }));
+    }
+    all.retain(|u| u.at.1 > 0);
+    // (sorted by address, so a use meets only those that start before its end)
+    all.sort_by_key(|u| u.at.0);
+    let (mut meets, mut shares) = (vec![], vec![]);
+    let mut open: Vec<usize> = vec![];
+    let line = |x: u64| x / CACHE_LINE;
+    for (i, u) in all.iter().enumerate() {
+        open.retain(|&j| line(all[j].at.0 + all[j].at.1 - 1) >= line(u.at.0));
+        for &j in &open {
+            let v = &all[j];
+            if v.call == u.call || !(u.write || v.write) {
+                continue;
+            }
+            let (first, last) = if u.call < v.call { (i, j) } else { (j, i) };
+            if v.at.0 + v.at.1 > u.at.0 { &mut meets } else { &mut shares }.push((first, last));
+        }
+        open.push(i);
+    }
+    let mut waits: Vec<Vec<usize>> = controls.to_vec();
+    let mut written: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
+    for &(first, last) in &meets {
+        if all[first].write && !all[last].write {
+            waits[all[last].call].push(all[first].call);
+            written.entry(last).or_default().push(all[first].at);
+        }
+    }
+    let words = n.div_ceil(64);
+    let mut known = vec![vec![0u64; words]; n];
+    for i in 0..n {
+        for &j in &waits[i] {
+            assert!(j < i, "a call waits for a later one");
+            let (head, tail) = known.split_at_mut(i);
+            tail[0].iter_mut().zip(&head[j]).for_each(|(a, b)| *a |= b);
+            tail[0][j / 64] |= 1 << (j % 64);
+        }
+    }
+    let waited = |first: usize, last: usize| known[last][first / 64] >> (first % 64) & 1 == 1;
+    let label = |i: usize| labels[all[i].call].clone();
+    Audit {
+        before: all
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| !u.write)
+            .flat_map(|(i, u)| holes(u.at, written.remove(&i).unwrap_or_default()).into_iter().map(move |h| (i, h)))
+            .map(|(i, h)| (label(i), h))
+            .collect(),
+        races: meets.iter().chain(&shares).filter(|&&(a, b)| !waited(all[a].call, all[b].call)).map(|&(a, b)| (label(a), label(b))).collect(),
+        writes: all.iter().filter(|u| u.write).map(|u| u.at).collect(),
+        beside: (1..n).filter(|&i| !waited(i - 1, i)).count(),
+    }
+}
+
+
+const CONTEXTS: [u64; 2] = [4096, 262_144];
+
+/// One step as the live engine binds it: on the chip where the plan has places there.
+struct Bank {
+    model: Span,
+    slab: Span,
+    ids: Span,
+    routes: Span,
+    chip: Span,
+}
+
+fn bank(p: &RowsPlan) -> Result<Bank> {
+    let [model, slab, ids, routes] = storage(p)?;
+    Ok(Bank { model, slab, ids, routes, chip: Arena::sram(SRAM_BYTES)?.backing() })
+}
+
+fn inside(s: Span, b: Bytes) -> bool {
+    s.address() <= b.0 && b.0 + b.1 <= s.address() + s.bytes()
+}
+
+fn check(spec: &ModelSpec, ctx: u64, t: u64) -> Result<()> {
+    let p = RowsPlan::build_replay_ctx(spec, t, ctx)?;
+    let m = bank(&p)?;
+    let taps = crate::engine::qwen4::insight::tap_model(spec);
+    for odd in [false, true] {
+        let what = format!("T{t} context {ctx} odd {odd}");
+        let b = p.bind_on_chip(m.model, m.slab, (p.chip_bytes() > 0).then_some(m.chip))?;
+        let s = Bound { p: &p, b, odd, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, ctx)?;
+        let sections = s.sections(&p)?;
+        let [x] = sections.as_slice() else { return Err(format!("{what}: more than one program").into()) };
+        let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
+        assert!(a.beside > 500, "{what}: {} calls beside another", a.beside);
+        assert_eq!(a.races, vec![], "{what}");
+        // The step finds in its scratch what the host has just put there, nothing else.
+        let input = b.tensor("L1_ple_emb", odd)?;
+        let tokens = m.ids.subspan(0, t * CACHE_LINE)?;
+        for (call, at) in &a.before {
+            let given = inside(m.model, *at) || inside(tokens, *at) || inside(input, *at);
+            assert!(given, "{what}: {call} reads {at:x?} before the step writes it");
+        }
+        let weights = m.model.subspan(0, p.layout.weights)?;
+        for &w in &a.writes {
+            assert!(!overlap(w, weights) && !overlap(w, input) && !overlap(w, tokens), "{what}: writes {w:x?}");
+        }
+        // What the host, the drafter and the readouts take from the scratch after the step.
+        let layers = (0..taps.units).map(|l| (taps.hidden_name)(l));
+        let queries = taps.attention_units.iter().map(|&l| (taps.query_name)(l));
+        let rows = drafter::LAYERS_OF_INTEREST.iter().map(|l| format!("L{l}_R_out"));
+        for name in layers.chain(queries).chain(rows).chain(["tokens".into(), "logits".into()]) {
+            let at = b.tensor(&name, odd)?;
+            assert_eq!(holes((at.address(), at.bytes()), a.writes.clone()), vec![], "{what}: {name}");
+        }
+    }
+    Ok(())
+}
+
+fn overlap(a: Bytes, s: Span) -> bool {
+    a.0 < s.address() + s.bytes() && s.address() < a.0 + a.1
+}
+
+/// Every width and context of one format, a thread each.
+fn steps(spec: &ModelSpec) {
+    std::thread::scope(|scope| {
+        for ctx in CONTEXTS {
+            for t in [1, 2, 4, 8] {
+                scope.spawn(move || check(spec, ctx, t).unwrap());
+            }
+        }
+    });
+}
+
+#[test]
+fn every_read_of_a_bf16_step_follows_its_write() {
+    steps(&crate::engine::qwen4::tests::spec_35b());
+}
+
+#[test]
+fn every_read_of_an_fp8_step_follows_its_write() {
+    steps(&super::super::decode::resolved_fp8_spec(true));
+}
+
+#[test]
+fn every_read_of_a_step_with_fp8_experts_follows_its_write() {
+    steps(&super::super::decode::resolved_fp8_spec(false));
+}
+
+/// The narrow widths share the chip, so a step of one leaves its rows over the embedding rows the
+/// host gave another. `Session::step` uploads them right before every step.
+#[test]
+fn a_step_of_another_width_overwrites_the_embedding_rows_of_this_one() -> Result<()> {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let [one, two] = [1, 2].map(|t| RowsPlan::build_replay_ctx(&spec, t, 4096).unwrap());
+    let at = |p: &RowsPlan| -> Result<Span> {
+        let m = bank(p)?;
+        Ok(p.bind_on_chip(m.model, m.slab, Some(m.chip))?.tensor("L1_ple_emb", false)?)
+    };
+    let m = bank(&two)?;
+    let b = two.bind_on_chip(m.model, m.slab, Some(m.chip))?;
+    let s = Bound { p: &two, b, odd: false, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, 4096)?;
+    let writes = audit(&s.ops, &s.pairs, &s.labels, &vec![vec![]; s.ops.len()]).writes;
+    let input = at(&one)?;
+    assert!(inside(m.chip, (input.address(), input.bytes())));
+    assert!(writes.iter().any(|&w| overlap(w, input)));
+    Ok(())
+}
+
+#[test]
+fn the_audit_finds_a_missing_wait_and_a_missing_write() {
+    let at = 0x1001_6000_0000_0000;
+    let product = |a: u64, b: u64, c: u64| {
+        let g = Gemm::bf16(1, 512, 64, Bf16Matrix::new(at + a, 1024, 512), Bf16Matrix::new(at + b, 65_536, 64), Bf16Matrix::new(at + c, 128, 64));
+        Work::Matrix(Operation::Gemm(g.unwrap()))
+    };
+    let find = |ops: Vec<Work>, waits: &[Vec<usize>]| {
+        let labels: Vec<String> = (0..ops.len()).map(|i| i.to_string()).collect();
+        let a = audit(&ops, &[], &labels, waits);
+        (a.races.len(), a.before.iter().filter(|(l, _)| l == "1").map(|(_, at)| at.1).collect::<Vec<_>>())
+    };
+    let (free, held) = ([vec![], vec![]], [vec![], vec![0]]);
+    // the second reads 128 bytes the first wrote, and 896 nobody did; its weights are never written
+    assert_eq!(find(vec![product(0, 1 << 20, 4096), product(4096, 2 << 20, 8192)], &free), (0, vec![896, 65_536]));
+    // it writes what the first reads, and what the first writes
+    for c in [0, 4096] {
+        let ops = || vec![product(0, 1 << 20, 4096), product(16_384, 2 << 20, c)];
+        assert_eq!((find(ops(), &free).0, find(ops(), &held).0), (1, 0));
+    }
+}

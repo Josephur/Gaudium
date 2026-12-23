@@ -1438,18 +1438,24 @@ fn partial_build_failures_release_all_prepared_programs_and_preserve_errors() {
     let three_secs = [
         Section {
             ops: one_sec[0].ops,
+            pairs: vec![],
             labels: one_sec[0].labels,
             layers: one_sec[0].layers,
+            beside: false,
         },
         Section {
             ops: one_sec[0].ops,
+            pairs: vec![],
             labels: one_sec[0].labels,
             layers: one_sec[0].layers,
+            beside: false,
         },
         Section {
             ops: one_sec[0].ops,
+            pairs: vec![],
             labels: one_sec[0].labels,
             layers: one_sec[0].layers,
+            beside: false,
         },
     ];
     struct MultiSecOps {

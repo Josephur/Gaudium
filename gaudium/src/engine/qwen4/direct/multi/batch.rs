@@ -293,6 +293,7 @@ impl Q4BatchLaneServer {
                 model: session.alloc_hbm(plan.layout.bytes()).map_err(|e| e.to_string())?,
                 scratch: session.alloc_hbm(plans.scratch).map_err(|e| e.to_string())?,
                 ids: session.alloc_hbm(plans.ids).map_err(|e| e.to_string())?,
+                sram: None,
             };
             eprintln!(
                 "[q4-batch] layout ready: lanes={lanes} (width={t}) max_ctx={max_ctx} (nch={}) HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, recurrent={:.2} GiB, scratch={:.1} MiB)",
