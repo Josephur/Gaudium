@@ -295,9 +295,9 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
-    /// [fp8] The layers of an FP8 load whose feed-forward block runs in BF16, as the activation
-    /// table says.
-    pub bf16_mlp: std::collections::BTreeSet<usize>,
+    /// [fp8] The sites (`L3_h2`) of an FP8 load whose matrices stay in BF16, as the activation
+    /// table says. `h2` stands for the whole feed-forward block, `me` for the routed experts.
+    pub bf16_sites: std::collections::BTreeSet<String>,
     /// [fp8] Routed MoE experts run as per-output-channel `fp8_143` (Wave MME or `moe_hf8`).
     /// Set under `--precision fp8` (alongside `fp8_weights = true`) and under
     /// `--precision hybrid-moe-fp8` (`fp8_weights = false`, dense projections stay BF16).
@@ -1025,7 +1025,7 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
-            bf16_mlp: Default::default(),
+            bf16_sites: Default::default(),
             fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
@@ -1298,7 +1298,25 @@ impl ModelSpec {
     /// Whether an FP8 load runs the feed-forward block of the layer named by `prefix` (`L6_`) in
     /// BF16.
     pub fn mlp_in_bf16(&self, prefix: &str) -> bool {
-        matches!(crate::engine::fp8_graph::split_layer_name(prefix), Some((Some(l), _)) if self.bf16_mlp.contains(&l))
+        matches!(crate::engine::fp8_graph::split_layer_name(prefix), Some((Some(l), _)) if self.bf16_sites.contains(&format!("L{l}_h2")))
+    }
+
+    /// Whether the routed experts of layer `l` run as FP8.
+    // TODO(rusty-bends-overhaul): the graph, the memory plan and the packed bytes of a layer all
+    // follow this one answer.
+    pub fn fp8_experts_at(&self, l: usize) -> bool {
+        self.has_fp8_moe() && !self.bf16_sites.contains(&format!("L{l}_me"))
+    }
+
+    /// This model as the routed experts of the layer named by `prefix` (`L6_`) see it: in BF16
+    /// where the load keeps them there.
+    pub fn at_experts_of(&self, prefix: &str) -> std::borrow::Cow<'_, Self> {
+        match crate::engine::fp8_graph::split_layer_name(prefix) {
+            Some((Some(l), _)) if self.has_fp8_moe() && !self.fp8_experts_at(l) => {
+                std::borrow::Cow::Owned(Self { fp8_weights: false, fp8_moe_experts: false, ..self.clone() })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
     }
 
     /// Whether the load runs hybrid MoE precision: BF16 dense projections/MLP with FP8 routed

@@ -147,7 +147,7 @@ HTTP/SSE serving latency on dedicated Gaudi 2 Linux hosts.
 
 | Subsystem | Recommended Value | Why |
 |---|---|---|
-| CPU frequency governor | `performance` | Avoids frequency ramp-up jitter during token decode dispatch and host-side sampling/tokenization (recommended in Intel's Gaudi host setup docs, Tier B). |
+| CPU frequency governor | `performance` | Avoids frequency ramp-up jitter during token decode dispatch and host-side sampling/tokenization (recommended in Intel's Gaudi host setup docs, Tier B). Under `schedutil` the engine asks for the full clock of its own threads (`gaudium/src/host_clock.rs`); a host-picked token then costs the work, not the ramp. |
 | NVMe I/O scheduler | `none` | Eliminates software queue-scheduling overhead on multi-queue NVMe devices. |
 | NVMe `read_ahead_kb` | `1024`–`4096` (on buffered reads) | Improves sequential checkpoint read-ahead when reading weight shards through the page cache (note: Gaudium reads cold weight bytes via direct I/O unless `GAUDIUM_UPLOAD_DIRECT=0`). |
 | TCP queuing discipline & congestion control | `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr` | Smoother pacing and lower tail latency for streaming HTTP/SSE token responses. |

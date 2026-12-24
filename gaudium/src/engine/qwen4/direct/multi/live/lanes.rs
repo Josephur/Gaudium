@@ -529,7 +529,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let stepped = s.s.free_command_pages();
         let span = s.buf.model.span();
         // Before the optional prompt widths: without these copies there are no lanes.
-        let stage = LaneStage::prepare(s.s, plan.lanes, plan.chunk_rows() as usize, |lane| plan.pairs(one, span, lane), &plan.kept(one, span)?)?;
+        let stage = LaneStage::prepare(s.s, plan.lanes, 0, plan.chunk_rows() as usize, |lane| plan.pairs(one, span, lane), &plan.kept(one, span)?)?;
         let staged = s.s.free_command_pages();
         let loaded = model.add_prompt_widths(setup)?;
         if !loaded.contains(&RING) {
@@ -1063,7 +1063,7 @@ impl LaneServer for Server<'_, '_> {
 /// Loads the target with `cfg.lanes` lanes, hands them to `serve` and closes the card. `parent`: the
 /// process that holds the card's queue for this one.
 pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: Serve<'_>) -> Answered<()> {
-    use super::super::batch::{load_h6, open_compact_session, open_ple, verify_h6};
+    use super::super::batch::{firmware, load_h6, open_compact_session, open_ple, verify_h6};
     let (spec, fp8) = model_spec(cfg)?;
     let ple_prefix_reserve = crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg);
     crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
@@ -1074,11 +1074,13 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     let h6 = load_h6(h6)?;
     let coefficients = verify_h6(&h6)?;
     crate::signals::register_direct()?;
+    // (ahead of the grant: a refusal here leaves the card to the other models)
+    let firmware = firmware()?;
     let (_exclusive, lease) = direct_owner::acquire(parent)?;
     let live = LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", "opening Direct-SCAL lanes");
     setup.report.publish_live(&live);
-    let mut session = open_compact_session(setup.config, &lease)?;
+    let mut session = open_compact_session(firmware, setup.config, &lease)?;
     let served = (|| -> Result<()> {
         session.install_h6(&coefficients)?;
         let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &fp8, None, &cfg.kernels_dir)?;

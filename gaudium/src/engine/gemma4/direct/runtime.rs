@@ -16,6 +16,7 @@ use crate::engine::direct_calibrate::{Calibration, Site};
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
+use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::direct_load::{check_stop, load_h6, zero_spans, Card, Pool, Source, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
@@ -63,11 +64,14 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
     r.add(CatKv, "target KV", if l.d.kv8 { "global caches, FP8" } else { "global caches" }, b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
-    if let Some((_, b)) = &kept.lanes {
+    if let Some((.., b)) = &kept.lanes {
         r.add(CatKv, "lanes KV", "each lane's global caches", b.kv_global);
         r.add(CatKv, "lanes KV", "each lane's sliding rings", b.kv_ring);
         if b.kept > 0 {
             r.add(CatKv, "kv-prefix", "sliding rings at the lanes' kept prompt positions", b.kept);
+        }
+        if b.park > 0 {
+            r.add(CatKv, "kv-park", "prompts parked beside the lanes (--prefix-park-gb)", b.park);
         }
         r.add(CatScratch, "step workspace", "a step of all lanes", b.work);
     }
@@ -780,8 +784,8 @@ pub(crate) struct Beside<'a> {
     pub(super) fp8: Option<&'a Fp8Files>,
     /// The runs of tokens its readouts mask.
     pub(super) suppress: Vec<[u32; 2]>,
-    /// Several lanes, and the prompt positions each keeps.
-    pub(super) lanes: Option<(u32, u64)>,
+    /// Several lanes, and what they keep of their prompts.
+    pub(super) lanes: Option<(u32, LaneKeep)>,
 }
 
 /// Timing of one prompt.
@@ -1366,7 +1370,7 @@ impl Prepare for OnHost<'_, '_> {
 /// table order; `extra` are more programs to build the same way, and `spare` is how many spare
 /// programs there is room for. Returns the operations of all.
 #[cfg(test)]
-pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u32, u64)>, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>, spare: usize) -> Result<usize> {
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u32, LaneKeep)>, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>, spare: usize) -> Result<usize> {
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
     let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);

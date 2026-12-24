@@ -11,6 +11,8 @@ mod direct_list;
 mod direct_dense;
 mod direct_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_wait;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_feed;
@@ -21,7 +23,7 @@ mod direct_audio;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_lanes;
+pub(crate) mod direct_lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod lane_reuse;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -44,7 +46,8 @@ pub(crate) mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_host;
+pub(crate) mod direct_host;
+mod direct_files;
 mod direct_prefix;
 pub(crate) use direct_prefix::quietly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -17,18 +17,6 @@ use crate::engine::qwen4_ple::{
 };
 use crate::hostmem::{AnonMap, HostMemory};
 
-/// The host memory a resident table is admitted against.
-#[cfg(not(test))]
-pub(crate) fn host_memory() -> HostMemory {
-    HostMemory::read()
-}
-
-/// Tests load tiny tables, so they must not depend on what the build machine has free.
-#[cfg(test)]
-pub(crate) fn host_memory() -> HostMemory {
-    HostMemory::of_host(64 << 30)
-}
-
 /// Default chunk granularity (64 MiB): ~611 chunks for the 38.15 GiB Qwen4-35B table
 /// (well below Linux `vm.max_map_count`, and dropping one bad chunk loses only ~0.16% of RAM).
 pub(crate) const DEFAULT_CHUNK_BYTES: u64 = 64 << 20;
@@ -177,9 +165,18 @@ pub(crate) struct PleActivity {
     origin: Instant,
     last_lookup_ms: AtomicU64,
     last_disk_miss_ms: AtomicU64,
+    in_flight_misses: AtomicUsize,
     pub(crate) ram_rows: AtomicU64,
     pub(crate) disk_rows: AtomicU64,
     pub(crate) disk_wait_ns: AtomicU64,
+}
+
+pub(crate) struct DiskMissGuard<'a>(&'a PleActivity);
+
+impl Drop for DiskMissGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight_misses.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl PleActivity {
@@ -188,6 +185,7 @@ impl PleActivity {
             origin: Instant::now(),
             last_lookup_ms: AtomicU64::new(0),
             last_disk_miss_ms: AtomicU64::new(0),
+            in_flight_misses: AtomicUsize::new(0),
             ram_rows: AtomicU64::new(0),
             disk_rows: AtomicU64::new(0),
             disk_wait_ns: AtomicU64::new(0),
@@ -204,10 +202,16 @@ impl PleActivity {
         self.last_lookup_ms.store(self.now_ms(), Ordering::Relaxed);
     }
 
-    pub(crate) fn note_disk_miss(&self) {
+    pub(crate) fn begin_disk_miss(&self) -> DiskMissGuard<'_> {
         let now = self.now_ms();
         self.last_lookup_ms.store(now, Ordering::Relaxed);
         self.last_disk_miss_ms.store(now, Ordering::Relaxed);
+        self.in_flight_misses.fetch_add(1, Ordering::AcqRel);
+        DiskMissGuard(self)
+    }
+
+    fn has_in_flight_miss(&self) -> bool {
+        self.in_flight_misses.load(Ordering::Acquire) > 0
     }
 
     fn recent_disk_miss(&self, window_ms: u64) -> bool {
@@ -409,30 +413,70 @@ impl ResidentTable {
         prefix_reserve: Option<u64>,
         chunk_rows: u64,
     ) -> Arc<Self> {
+        Self::open_or_start_inner(key, backing, activity, target_bytes, prefix_reserve, chunk_rows, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_or_start_with_host(
+        key: TableKey,
+        backing: ResidentBacking,
+        activity: Arc<PleActivity>,
+        target_bytes: u64,
+        prefix_reserve: Option<u64>,
+        chunk_rows: u64,
+        host: HostMemory,
+    ) -> Arc<Self> {
+        Self::open_or_start_inner(key, backing, activity, target_bytes, prefix_reserve, chunk_rows, Some(host))
+    }
+
+    fn open_or_start_inner(
+        key: TableKey,
+        backing: ResidentBacking,
+        activity: Arc<PleActivity>,
+        target_bytes: u64,
+        prefix_reserve: Option<u64>,
+        chunk_rows: u64,
+        host_override: Option<HostMemory>,
+    ) -> Arc<Self> {
         let mut map = registry().lock().unwrap();
         map.retain(|_, v| v.strong_count() > 0);
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
-        let table = Arc::new(Self::start(
+        let table = Arc::new(Self::start_inner(
             backing,
             activity,
             target_bytes,
             prefix_reserve,
             chunk_rows,
             true,
+            host_override,
         ));
         map.insert(key, Arc::downgrade(&table));
         table
     }
 
-    pub(crate) fn start(
+    #[cfg(test)]
+    pub(crate) fn start_with_host(
         backing: ResidentBacking,
         activity: Arc<PleActivity>,
         target_bytes: u64,
         prefix_reserve: Option<u64>,
         chunk_rows: u64,
         pace_for_replies: bool,
+        host: HostMemory,
+    ) -> Self {
+        Self::start_inner(backing, activity, target_bytes, prefix_reserve, chunk_rows, pace_for_replies, Some(host))
+    }
+
+    fn start_inner(
+        backing: ResidentBacking,
+        activity: Arc<PleActivity>,
+        target_bytes: u64,
+        prefix_reserve: Option<u64>,
+        chunk_rows: u64,
+        pace_for_replies: bool,
+        host_override: Option<HostMemory>,
     ) -> Self {
         let total_rows = backing.shard_rows.saturating_mul(backing.split_parts);
         let row_width = backing.head_dim * 2;
@@ -467,6 +511,7 @@ impl ResidentTable {
                         target_chunks,
                         prefix_reserve,
                         pace_for_replies,
+                        host_override,
                     );
                 })
                 .ok()
@@ -594,6 +639,7 @@ fn advise_chunk_willneed(backing: &ResidentBacking, start_row: u64, end_row: u64
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_chunk_worker(
     worker_id: usize,
     inner: &ResidentInner,
@@ -605,6 +651,7 @@ fn load_chunk_worker(
     paused_reason: &Mutex<Option<String>>,
     prefix_reserve: Option<u64>,
     pace_for_replies: bool,
+    host_override: Option<&HostMemory>,
 ) {
     lower_thread_priority();
     let row_width = inner.row_width;
@@ -624,21 +671,13 @@ fn load_chunk_worker(
         {
             return;
         }
-        // Pause all background I/O while a live request is actively reading from disk;
-        // pause extra workers while any reply is active so decode keeps full core/bus headroom.
-        if pace_for_replies {
-            if activity.recent_disk_miss(150) {
-                if inner.wait_stop(Duration::from_millis(25)) {
-                    return;
-                }
-                continue;
+        // Pause extra workers while any reply is active so decode keeps full core/bus headroom;
+        // worker 0 continues loading in small slices between live disk misses.
+        if pace_for_replies && worker_id > 0 && (activity.recent_disk_miss(150) || activity.recent_lookup(150)) {
+            if inner.wait_stop(Duration::from_millis(25)) {
+                return;
             }
-            if worker_id > 0 && activity.recent_lookup(150) {
-                if inner.wait_stop(Duration::from_millis(25)) {
-                    return;
-                }
-                continue;
-            }
+            continue;
         }
 
         let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
@@ -661,7 +700,7 @@ fn load_chunk_worker(
         };
         // Re-check live host/cgroup availability before admitting each chunk, keeping the full
         // load headroom (16 GiB) and any explicit prompt-cache reserve on every check.
-        let mem = host_memory();
+        let mem = host_override.cloned().unwrap_or_else(HostMemory::read);
         let avail_for_ple = ple_storage::direct_ram_available(&mem, prefix_reserve);
         let reserved = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
         if mapped_bytes > avail_for_ple {
@@ -702,9 +741,15 @@ fn load_chunk_worker(
             }
         };
 
-        // Issue asynchronous kernel readahead for this chunk's shard spans (overriding FADV_RANDOM).
-        advise_chunk_willneed(backing, start_row, end_row);
+        // Issue asynchronous kernel readahead for this chunk's shard spans (overriding FADV_RANDOM)
+        // only when no reply is actively missing rows on disk.
+        if !pace_for_replies || !activity.recent_disk_miss(150) {
+            advise_chunk_willneed(backing, start_row, end_row);
+        }
 
+        // Smaller read slices (1 MiB) while replies miss on disk keep live reads first in line
+        // without halting table loading during a long first reply.
+        let reply_slice_rows = ((1usize << 20) / row_width.max(1)).max(1) as u64;
         let mut hasher = ChunkHasher::new();
         let mut cur_row = start_row;
         let mut dst_off = 0usize;
@@ -714,14 +759,32 @@ fn load_chunk_worker(
             if inner.stop.load(Ordering::Acquire) || crate::signals::term_requested() {
                 return;
             }
+            let mut active_slice_rows = slice_rows;
             if pace_for_replies {
                 if activity.recent_disk_miss(150) {
-                    if inner.wait_stop(Duration::from_millis(25)) {
+                    if worker_id > 0 {
+                        if inner.wait_stop(Duration::from_millis(25)) {
+                            return;
+                        }
+                        continue;
+                    }
+                    // Worker 0 keeps loading in 1 MiB slices between live disk misses so a long
+                    // first reply steadily shifts from disk to RAM without starving live misses.
+                    if activity.has_in_flight_miss() {
+                        if inner.wait_stop(Duration::from_millis(4)) {
+                            return;
+                        }
+                        if activity.has_in_flight_miss()
+                            && inner.wait_stop(Duration::from_millis(8))
+                        {
+                            return;
+                        }
+                    } else if inner.wait_stop(Duration::from_millis(2)) {
                         return;
                     }
-                    continue;
+                    active_slice_rows = reply_slice_rows;
                 } else if activity.recent_lookup(150) {
-                    let delay = if worker_id == 0 { 4 } else { 25 };
+                    let delay = if worker_id == 0 { 2 } else { 25 };
                     if inner.wait_stop(Duration::from_millis(delay)) {
                         return;
                     }
@@ -738,7 +801,7 @@ fn load_chunk_worker(
             };
             let take = (end_row - cur_row)
                 .min(backing.shard_rows - local)
-                .min(slice_rows) as usize;
+                .min(active_slice_rows) as usize;
             let s = backing.shards[shard as usize];
             let raw_len = take * raw_width;
             let raw_at = s.offset + local * raw_width as u64;
@@ -804,12 +867,14 @@ fn background_load_and_scrub(
     target_chunks: usize,
     prefix_reserve: Option<u64>,
     pace_for_replies: bool,
+    host_override: Option<HostMemory>,
 ) {
     let start_time = Instant::now();
     let next_chunk = AtomicUsize::new(0);
     let stop_loading = AtomicBool::new(false);
     let paused_reason: Mutex<Option<String>> = Mutex::new(None);
     let n_workers = target_chunks.min(LOADER_THREADS).max(1);
+    let host_ref = host_override.as_ref();
 
     thread::scope(|s| {
         for worker_id in 1..n_workers {
@@ -831,6 +896,7 @@ fn background_load_and_scrub(
                     paused_ref,
                     prefix_reserve,
                     pace_for_replies,
+                    host_ref,
                 );
             });
         }
@@ -845,6 +911,7 @@ fn background_load_and_scrub(
             &paused_reason,
             prefix_reserve,
             pace_for_replies,
+            host_ref,
         );
     });
 

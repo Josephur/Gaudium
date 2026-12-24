@@ -27,12 +27,13 @@ pub(crate) fn start_with_grant(
     h6: &Path,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, lanes| {
-        let cfg = engine::kept_config(&EngineConfig { lanes, ..cfg.clone() }, false)?;
-        let report = engine::serving_plans(&cfg, false, Some(false))?.pop().ok_or("missing Direct plan")?;
+    // (the worker keeps the positions and has the shelves it is told)
+    let cfg = &engine::kept_config(cfg, false)?;
+    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, _| {
+        let report = engine::serving_plans(cfg, false, Some(false))?.pop().ok_or("missing Direct plan")?;
         let total = report.total_bytes();
         // (the weights' format goes to the worker with it)
-        Ok((engine::proposals(&cfg)?.2, report, total))
+        Ok((engine::proposals(cfg)?.2, report, total))
     })
 }
 

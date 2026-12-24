@@ -6,7 +6,7 @@ use crate::{
         GenParams, GenReport,
     },
     grammar::constraint::Constraint,
-    logprobs::{row_logprobs_u16, TokenLogprob},
+    logprobs::TokenLogprob,
     sampler::{sample_row, DevSampleParams},
     sampler_penalty::{pick_masked, PenaltyState},
 };
@@ -94,7 +94,7 @@ impl<'a> Readout<'a> {
         let probabilities = p
             .logprobs
             .as_ref()
-            .map(|out| row_logprobs_u16(row, &self.device, token, out.top));
+            .map(|out| out.read_row(row, &self.device, token));
         Ok(Choice {
             token,
             probabilities,

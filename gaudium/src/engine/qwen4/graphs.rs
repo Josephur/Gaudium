@@ -1072,7 +1072,7 @@ fn append_q4_gdn_slots_cal_mode(
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
     let consumer_wo_fp8 =
-        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+        spfx == wpfx && gb.fp8_matrix(&format!("{wpfx}W_o"));
     let use_gdn_post_fp8 = crate::verified::fp8_gdn_post_eligible(
         gb.fp8_weights(),
         consumer_wo_fp8,
@@ -1514,7 +1514,7 @@ fn append_q4_qsa_slots_cal(
     };
 
     let consumer_wo_fp8 =
-        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+        spfx == wpfx && gb.fp8_matrix(&format!("{wpfx}W_o"));
     let use_attn_post_fp8 = crate::verified::fp8_attn_post_eligible(
         gb.fp8_weights(),
         consumer_wo_fp8,
@@ -1618,7 +1618,7 @@ fn append_q4_qsa_slots_cal(
     } else {
         // FP8 graphs derive static cast sites `<site>_cs`/`<site>_sa` from the W_o input's tensor
         // name (`L{l}_core`); BF16 keeps `core_cat` so cached BF16 fingerprints remain unchanged.
-        let core_name = if gb.fp8_weights() {
+        let core_name = if gb.fp8_matrix(&format!("{wpfx}W_o")) {
             format!("{spfx}core")
         } else {
             format!("{spfx}core_cat")
@@ -2418,7 +2418,7 @@ fn append_q4_decoder_slots_mode(
         ),
     };
     let consumer_wo_fp8 =
-        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+        spfx == wpfx && gb.fp8_matrix(&format!("{wpfx}W_o"));
     let fuse_wo_scale = crate::engine::fp8_graph::fp8_hc_combine_eligible(
         gb.fp8_weights(),
         consumer_wo_fp8,
@@ -2557,9 +2557,12 @@ fn append_q4_decoder_slots_mode(
         ),
     };
     // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
+    let kept = spec.at_experts_of(wpfx);
+    let experts_fp8 = (gb.fp8_weights() || spec.fp8_moe_experts) && matches!(kept, std::borrow::Cow::Borrowed(_));
+    let spec: &ModelSpec = &kept;
     let moe_mode = crate::verified::q4_routed_moe_mode(
         spec.moe_routed,
-        gb.fp8_weights() || spec.fp8_moe_experts,
+        experts_fp8,
         keep_cal,
         wpfx.starts_with('L'),
     );
@@ -3064,6 +3067,7 @@ fn append_q4_decoder_trunk_slots_mode(
     let total_t: u64 = slots.iter().map(|s| s.t).sum();
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
 
+    gb.keep_bf16_sites(&spec.bf16_sites);
     let mut r = gb.add_intermediate("R0", SynDataType::Bf16, &[rw, total_t]);
     let copies = vec![x0; hc as usize];
     gb.op_concat("hc_expand", &copies, r, 0);

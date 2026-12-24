@@ -10,14 +10,18 @@
 //!   (`--prefix-park-gb`), by whole chunks of the global caches.
 //! - With `--prompt-store` a file holds the rings behind a kept position and the chunks of the
 //!   global caches below it ([`disk`]).
-use super::plan::{Decoder, LaneBytes, Layout, CHUNK, TILE};
+use super::plan::{Decoder, LaneBytes, LaneLayout, Layout, CHUNK, TILE};
 use super::runtime::Resident;
 use crate::core::hbm::check_hbm_fit;
-use crate::engine::direct_host::SavedRows;
-use crate::engine::direct_prefix::{fit_kept, park_from, Disk, Linear, Rows, Snapshots, MAX_SLOTS};
+use crate::engine::direct_host::{LaneRows, SavedRows};
+use crate::engine::direct_files::{self, Contents, Disk};
+use crate::engine::direct_lanes::LaneKeep;
+use crate::engine::direct_prefix::{fit_kept, park_from, Linear, Rows, Snapshots, MAX_SLOTS};
 use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
 use crate::engine::EngineConfig;
-use crate::prompt_store::{Key, Store, FLAG_DIR};
+use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
+
+use g2cf_exec::arena::Span;
 
 /// Rows between two positions a request can resume at.
 pub(super) const INTERVAL: u64 = 2 * TILE as u64;
@@ -30,8 +34,9 @@ pub(crate) struct Kept {
     pub(crate) slots_bytes: u64,
     /// Whole prompts parked beside the held one.
     pub(crate) park: Option<ParkPlan>,
-    /// The lanes of a load that serves several, and their bytes; `slots` are then each lane's.
-    pub(crate) lanes: Option<(u32, LaneBytes)>,
+    /// The lanes of a load that serves several, what they keep and their bytes; `slots` are then each
+    /// lane's.
+    pub(crate) lanes: Option<(u32, LaneKeep, LaneBytes)>,
 }
 
 impl Kept {
@@ -40,7 +45,13 @@ impl Kept {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.slots_bytes + self.park_bytes() + self.lanes.map_or(0, |l| l.1.total())
+        self.slots_bytes + self.park_bytes() + self.lanes.map_or(0, |l| l.2.total())
+    }
+
+    /// The parked prompts of the load and their rows, as its worker is told them.
+    pub(crate) fn parked(&self) -> (u64, u64) {
+        let lanes = self.lanes.map_or((0, 0), |l| (l.1.shelves, l.1.rows));
+        self.park.map_or(lanes, |p| (p.slots, p.slot_rows()))
     }
 }
 
@@ -55,7 +66,7 @@ pub(super) fn rows(l: &Decoder) -> Rows {
 /// `rows` as the prompts saved in host memory see them. The bytes of a row follow the cache's format,
 /// and 256 rows are whole blocks of either format's row order.
 // TODO(rusty-bends-overhaul): a chunk is its heads' rows and nothing else, in either format.
-fn host_rows(l: &Layout, rows: &Rows) -> Result<SavedRows, Box<dyn std::error::Error>> {
+fn host_rows(l: &Decoder, rows: &Rows) -> Result<SavedRows, Box<dyn std::error::Error>> {
     let (heads, chunk) = (l.d.heads(true).0, rows.chunk_bytes()?.0);
     Ok(SavedRows { caches: rows.caches.clone(), chunk_rows: u64::from(CHUNK), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 })
 }
@@ -101,6 +112,20 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
     s.with_host(&mut r.session, &[host], &[r.hbm], guard)
 }
 
+/// Where lane `lane` of `lanes` keeps its prompts, of `slots` positions each.
+// TODO(rusty-bends-overhaul): the rows and the places are the lane's own, and no step of another lane
+// writes them.
+pub(super) fn lane_rows(lanes: &LaneLayout, lane: usize, slots: usize) -> super::runtime::Result<LaneRows> {
+    let l = &lanes.seats.get(lane).ok_or("a lane outside the load")?.dec;
+    let kept = lanes.kept.get(lane * slots..(lane + 1) * slots).ok_or("a lane without its kept positions")?;
+    Ok(LaneRows { rows: vec![host_rows(l, &rows(l))?], first: vec![], slots: kept.iter().map(|&s| vec![s]).collect() })
+}
+
+/// What a file holds of a prompt: its rows in the global caches and the rings behind them.
+pub(super) fn contents(rows: SavedRows, rings: Span) -> Contents {
+    Contents { rows: vec![rows], group: TILE.into(), state: vec![rings], drafter: Vec::new() }
+}
+
 /// Prompts of this load on disk, keyed by all that decides the bytes behind a prompt tile but the
 /// tokens. (A drafter reads the target's caches and leaves nothing in them: loads with and without
 /// one share their files.) `None`: `cfg` asks for none, or the load keeps no position to save.
@@ -112,15 +137,20 @@ pub(super) fn disk(r: &Resident, cfg: &EngineConfig, fp8: bool, kept: &Kept) -> 
         eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
         return Ok(None);
     }
-    let (live, rows) = (vec![r.layout.rings], rows(&r.layout));
-    let mut key = Disk::identity("Gemma 4 Direct 1", &cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &cfg.model_dir, None)?;
+    let of = contents(host_rows(&r.layout, &rows(&r.layout))?, r.layout.rings);
+    Disk::new(vec![store_of(store, &of, cfg, fp8)?], vec![r.hbm], of).map(Some)
+}
+
+/// The files of a load with one lane or several, which write the same bytes for a prompt.
+pub(super) fn store_of(store: &Config, of: &Contents, cfg: &EngineConfig, fp8: bool) -> super::runtime::Result<Store> {
+    let mut key = direct_files::identity("Gemma 4 Direct 2", &cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &cfg.model_dir)?;
     key.extend([
         ("prompt tiles", format!("pairs of {TILE} rows")),
-        ("weights", Disk::weights(cfg, fp8)),
+        ("weights", direct_files::weights(cfg, fp8)),
         ("K/V", format!("{:?}", cfg.kv_dtype)),
-        ("layout", Disk::layout(&live, &rows)?),
+        ("layout", of.layout()),
     ]);
-    Disk::new(vec![Store::new(store, Key(key))], vec![r.hbm], live, rows).map(Some)
+    Ok(Store::new(store, Key(key)))
 }
 
 #[cfg(test)]
@@ -171,6 +201,29 @@ mod tests {
                 assert!(h.caches.iter().all(|c| c.bytes() == 3 * 4096 * nkv * dh * el));
                 h.layout(u64::from(super::super::plan::TILE)).unwrap();
             }
+        }
+    }
+
+    /// Every lane's rows and positions are saved from its own caches, and a file of a lane has the layout
+    /// of one of the one-lane load.
+    #[test]
+    fn a_lane_saves_its_own_caches_in_the_layout_of_one_lane() {
+        for spec in [b12(), e4b()] {
+            let d = dims(&spec).unwrap();
+            let one = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
+            let lanes = LaneLayout::plan(&one, 3, LaneKeep { slots: 2, shelves: 1, rows: 8192 }).unwrap();
+            let alone = contents(host_rows(&one, &rows(&one)).unwrap(), one.rings);
+            let mut seen = std::collections::BTreeSet::new();
+            for lane in 0..3 {
+                let own = lane_rows(&lanes, lane, 2).unwrap();
+                own.layout(INTERVAL).unwrap();
+                assert_eq!((own.slots.len(), own.first.len()), (2, 0));
+                assert!(own.slots.iter().flatten().all(|s| s.bytes() == one.rings.bytes()));
+                assert!(own.slots.iter().flatten().chain(&own.rows[0].caches).all(|s| seen.insert(s.address())), "lane {lane}");
+                let of = contents(own.rows.into_iter().next().unwrap(), own.slots[0][0]);
+                assert_eq!(of.layout(), alone.layout());
+            }
+            assert!(lane_rows(&lanes, 3, 2).is_err());
         }
     }
 

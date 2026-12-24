@@ -9,7 +9,7 @@ use super::qwen3::prefix_cache::{pixel_digest, ImageId};
 use super::EngineConfig;
 use crate::audio::ClipFeatures;
 use crate::fp8::f32_to_bf16_rne;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 /// One clip: `tokens` rows of input values.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,14 +113,12 @@ impl Link {
     }
 
     pub(super) fn send_bf16(&mut self, values: &[u16]) -> io::Result<()> {
-        self.write.write_all(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+        self.write.write_all(crate::logit_row::as_bytes(values))
     }
 
     /// `n` BF16 values; the caller has checked `n`.
     pub(super) fn recv_bf16(&mut self, n: usize) -> io::Result<Vec<u16>> {
-        let mut bytes = vec![0u8; n * 2];
-        self.read.read_exact(&mut bytes)?;
-        Ok(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+        crate::logit_row::read(&mut self.read, n)
     }
 }
 

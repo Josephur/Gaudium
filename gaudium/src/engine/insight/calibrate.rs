@@ -485,7 +485,7 @@ fn answer(
         temperature: 0.0,
         cache_prompt: false,
         extra_eos_ids: chat.eos.to_vec(),
-        logprobs: logprobs.then(|| LogprobTap { top: 0, queue: Arc::clone(&queue) }),
+        logprobs: logprobs.then(|| LogprobTap { top: 0, queue: Arc::clone(&queue), rows: None }),
         // a request that asks for readouts is one the shared tap hook follows
         insight: Some(tap.clone()),
         ..GenParams::default()

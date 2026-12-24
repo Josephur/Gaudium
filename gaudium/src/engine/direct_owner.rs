@@ -182,19 +182,21 @@ pub(super) fn load_failed(why: String, close: Result<(), impl std::fmt::Display>
 }
 
 /// How a worker ends after its load failed with `why`, which its parent has been told. A load that
-/// was stopped and whose device closed without a complaint is an ordinary end; any other failure
-/// ends the worker with an error, and the parent then keeps the card closed.
-// TODO(rusty-bends-overhaul): a failed load counts as a clean end only if a stop was asked for, it
-// is what ended the load, and no close reported a failure.
+/// was stopped and whose device closed without a complaint is an ordinary end, and so is one that
+/// was refused before the worker was granted the card. Any other failure ends the worker with an
+/// error, and the parent then keeps the card closed.
+// TODO(rusty-bends-overhaul): a failed load counts as a clean end only if no close reported a
+// failure, and either the card was never granted or a stop was asked for and ended the load.
 pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option<String>>) -> Result<(), String> {
     let closed = match teardown.lock().unwrap_or_else(|p| p.into_inner()).take() {
         Some(e) => Err(e),
         None => g2cf_exec::runtime::signal_restore_status().map_err(String::from),
     };
-    failed_load(crate::signals::term_requested(), why, closed)
+    let untouched = super::qwen4::direct::device::card_untouched();
+    failed_load(crate::signals::term_requested(), untouched, why, closed)
 }
 
-fn failed_load(asked: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
+fn failed_load(asked: bool, untouched: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
     use super::qwen4::direct::device::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
     // A close that failed is written behind the reason, so the reason no longer ends the text.
     let stopped = asked
@@ -202,7 +204,7 @@ fn failed_load(asked: bool, why: String, closed: Result<(), String>) -> Result<(
             .iter()
             .any(|text| why.ends_with(text));
     match closed {
-        Ok(()) if stopped => Ok(()),
+        Ok(()) if stopped || untouched => Ok(()),
         closed => Err(load_failed(why, closed)),
     }
 }
@@ -662,11 +664,20 @@ mod tests {
     fn only_a_stopped_load_that_closed_its_device_ends_cleanly() {
         use crate::engine::direct_load::STOPPED;
         let why = || format!("Muse Glimmer Direct load: {STOPPED}");
-        assert_eq!(failed_load(true, why(), Ok(())), Ok(()));
-        assert_eq!(failed_load(false, why(), Ok(())), Err(why()));
-        assert!(failed_load(true, why(), Err("SCAL".into())).unwrap_err().ends_with("(close: SCAL)"));
+        assert_eq!(failed_load(true, false, why(), Ok(())), Ok(()));
+        assert_eq!(failed_load(false, false, why(), Ok(())), Err(why()));
+        assert!(failed_load(true, false, why(), Err("SCAL".into())).unwrap_err().ends_with("(close: SCAL)"));
         let unclosed = load_failed(why(), Err("SCAL"));
-        assert_eq!(failed_load(true, unclosed.clone(), Ok(())), Err(unclosed));
-        assert!(failed_load(true, "bad weights".into(), Ok(())).is_err());
+        assert_eq!(failed_load(true, false, unclosed.clone(), Ok(())), Err(unclosed));
+        assert!(failed_load(true, false, "bad weights".into(), Ok(())).is_err());
+    }
+
+    /// A refusal ahead of the card leaves it for the other models, unless a close complained.
+    #[test]
+    fn a_load_refused_before_the_card_was_granted_ends_cleanly() {
+        let why = || "unverified batch firmware".to_string();
+        assert_eq!(failed_load(false, true, why(), Ok(())), Ok(()));
+        assert_eq!(failed_load(false, false, why(), Ok(())), Err(why()));
+        assert!(failed_load(false, true, why(), Err("signals".into())).unwrap_err().ends_with("(close: signals)"));
     }
 }

@@ -970,7 +970,7 @@ mod tests {
         assert!(readout.choose(6, &mut row()).unwrap_err().to_string().contains("card 6, host 7"));
     }
 
-    use crate::engine::{direct_prefix::{block_captures, next_capture, save_row}, qwen3::prefix_cache::{ImageId, PrefixCache}};
+    use crate::engine::{direct_files::save_row, direct_prefix::{block_captures, next_capture}, qwen3::prefix_cache::{ImageId, PrefixCache}};
 
     /// Prompt tiles read this many positions in place in [`read`].
     const EDGE: usize = 4096;

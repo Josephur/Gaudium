@@ -200,6 +200,7 @@ same rows" scores an older file on the held-out rows of the calibration above it
 | Qwen3.8-27B FP8, 59, automatic | 119 s + 7.3 s | 0.916 | 0.999 | 0.996 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
 | the automatic BF16 file on the same rows | | 0.919 | 1.000 | 0.994 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
 | Qwen4-35B-A3B BF16, 37, automatic | 130 s + 10.4 s | 0.870 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Qwen4-35B-A3B FP8, 37, automatic (its lookup table on a busy disk) | 230 s + 11.7 s | 0.847 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | Muse Glimmer 1.5 30B BF16, 48, automatic | 287 s + 8.1 s | not made | dropped (0.971) | 0.999 | 0.986 | 0.999 | 0.999 | 0.991 | 1.000 |
 | Muse Glimmer 1.5 30B FP8 dense weights, 48, automatic | 204 s + 8.8 s | not made | dropped (0.947) | 1.000 | 0.977 | 0.999 | 0.998 | 0.981 | 1.000 |
 | the automatic BF16 file on the same rows | | | | 1.000 | 0.981 | 0.999 | 0.998 | 0.979 | 1.000 |

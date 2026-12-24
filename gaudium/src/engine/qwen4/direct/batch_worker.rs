@@ -63,5 +63,5 @@ fn batch_wire_qwen4_profile_preserved() {
     assert_eq!(PROFILE.worker_arg, "--q4-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen4 Direct batch");
     assert_eq!(PROFILE.short_name, "Q4");
-    assert!(!PROFILE.stock_environment);
+    assert!(PROFILE.dense_conversion && !PROFILE.stock_environment);
 }

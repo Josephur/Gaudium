@@ -406,7 +406,7 @@ impl<'p> Plan<'p> {
         items.push((CACHE_LINE * parts as u64, (0, end)));
         is.push(Is::Names(usize::MAX, vec![(CURSOR, 4)]));
         for (&layer, &at) in &pools {
-            for (i, bytes) in [experts.scratch(tile.layout.fp8_experts()), experts.line_bytes()].into_iter().enumerate() {
+            for (i, bytes) in [experts.scratch(tile.layout.fp8_experts(layer)), experts.line_bytes()].into_iter().enumerate() {
                 items.push((bytes, (at, at)));
                 is.push(Is::Pool(layer, i));
             }
@@ -519,7 +519,7 @@ impl<'p> Plan<'p> {
                     Piece::Experts(layer) => {
                         let first = at.next().ok_or("experts without words")?;
                         let steps = self.pass(&b, scratch, layer, routes, base + 4 * first).map_err(|e| format!("layer {layer} of a block: {e}"))?;
-                        labels.extend(self.experts.labels(self.tile.layout.fp8_experts()).iter().map(|s| format!("L{layer}_mw_{s}")));
+                        labels.extend(self.experts.labels(self.tile.layout.fp8_experts(layer)).iter().map(|s| format!("L{layer}_mw_{s}")));
                         ops.extend(steps.into_iter().map(Work::from));
                     }
                 }
@@ -543,7 +543,7 @@ impl<'p> Plan<'p> {
             Ok(scratch.subspan(first.0, first.1 * self.shape.parts as u64)?)
         };
         let bank = |field: &str| b.bank(&format!("L{layer}_{field}"));
-        let fp8 = self.tile.layout.fp8_experts();
+        let fp8 = self.tile.layout.fp8_experts(layer);
         let [own, lines] = self.pooled.get(&layer).ok_or("experts without scratch")?.map(|(at, bytes)| scratch.subspan(at, bytes));
         let layer = Layer {
             rid: all("rid")?,
@@ -853,23 +853,30 @@ mod tests {
 
     #[test]
     fn a_bf16_block_computes_what_its_tiles_compute_one_after_another() {
-        computes_the_same(None);
+        computes_the_same(&tile(None));
     }
     #[test]
     fn an_fp8_expert_block_computes_what_its_tiles_compute_one_after_another() {
-        computes_the_same(Some(false));
+        computes_the_same(&tile(Some(false)));
     }
     #[test]
     fn an_fp8_block_computes_what_its_tiles_compute_one_after_another() {
-        computes_the_same(Some(true));
+        computes_the_same(&tile(Some(true)));
+    }
+    #[test]
+    fn a_block_with_layers_of_both_formats_computes_what_its_tiles_compute_one_after_another() {
+        let mut spec = super::super::super::decode::resolved_fp8_spec(true);
+        spec.bf16_sites = ["L0_h", "L0_core", "L0_h2", "L0_me", "L1_me", "L20_core", "L39_me"].map(str::to_owned).into();
+        let p = RowsPlan::build_wide_prompt_ctx(&spec, 512, CTX).unwrap();
+        assert!([0, 1].iter().all(|&l| !p.layout.fp8_experts(l)) && [2, 20].iter().all(|&l| p.layout.fp8_experts(l)));
+        computes_the_same(&p);
     }
 
     /// A block leaves what its tiles leave one after another: the state on side 1, the rows of the
     /// caches and what the drafter reads. And up to its last part it leaves side 0 alone.
-    fn computes_the_same(dense: Option<bool>) {
+    fn computes_the_same(p: &RowsPlan) {
         let parts = 4;
-        let p = tile(dense);
-        let block = Plan::new(&p, parts).unwrap();
+        let block = Plan::new(p, parts).unwrap();
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 160 << 30).unwrap();
         let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
         let scratch = arena.persistent(block.bytes, CACHE_LINE).unwrap();
@@ -899,10 +906,10 @@ mod tests {
             }
             m
         };
-        for reach in [Reach::whole(&p), Reach { until: 32_768, in_place: true }] {
-            let bound = Bound { p: &p, b: p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap(), odd: false, id_lines, prefill_commit: false };
+        for reach in [Reach::whole(p), Reach { until: 32_768, in_place: true }] {
+            let bound = Bound { p, b: p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap(), odd: false, id_lines, prefill_commit: false };
             let seq = bound.lower_reach(words, reach).unwrap();
-            let sections = seq.split(&p).unwrap();
+            let sections = seq.split(p).unwrap();
             let layer_of = |label: &str| label.split_once("_mw_").and_then(|(l, _)| l.strip_prefix('L')?.parse::<usize>().ok());
             let own = |l: usize, field: &str| state(&format!("L{l}_{field}"));
             // tile after tile
@@ -961,7 +968,7 @@ mod tests {
                                     at += n;
                                 }
                                 Piece::Experts(l) => {
-                                    at += block.experts.labels(p.layout.fp8_experts()).len();
+                                    at += block.experts.labels(p.layout.fp8_experts(l)).len();
                                     for part in 0..parts {
                                         let own = |f: &str| block.tensor(scratch, part, &format!("L{l}_{f}")).unwrap();
                                         let inputs = ["rid", "rw", "h2", "mo"].map(own);
@@ -977,11 +984,11 @@ mod tests {
             }
             assert_eq!(before, reads.iter().map(|(_, s)| all.read(range(*s))).collect::<Vec<_>>(), "side 0 changed");
             for (name, s) in &writes {
-                assert_eq!(one.read(range(*s)), all.read(range(*s)), "{name} {dense:?} {reach:?}");
+                assert_eq!(one.read(range(*s)), all.read(range(*s)), "{name} {reach:?}");
             }
-            assert_eq!(one.rows, all.rows, "{dense:?} {reach:?}");
+            assert_eq!(one.rows, all.rows, "{reach:?}");
             let got: Vec<u64> = (0..parts).flat_map(|part| Q4_DRAFT_TAPS.map(|t| all.read(range(block.tensor(scratch, part, t).unwrap())))).collect();
-            assert_eq!(taps, got, "{dense:?} {reach:?}");
+            assert_eq!(taps, got, "{reach:?}");
             // (the tags do tell parts, taps and what they were computed from apart)
             assert_eq!(got.iter().collect::<BTreeSet<_>>().len(), got.len());
         }

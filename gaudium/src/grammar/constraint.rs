@@ -95,6 +95,23 @@ impl Mask {
         self.count
     }
 
+    // TODO(rusty-bends-overhaul): afterwards an entry holds `with` when its id is not admitted,
+    // past the mask's last id too, and its own value otherwise.
+    /// Writes `with` to every entry of `row`, one per token id, whose id is not admitted.
+    pub(crate) fn refuse(&self, row: &mut [u16], with: u16) {
+        for (part, admitted) in row.chunks_mut(64).zip(self.bits.iter().copied().chain(std::iter::repeat(0))) {
+            match admitted {
+                u64::MAX => {}
+                0 => part.fill(with),
+                _ => {
+                    for (i, slot) in part.iter_mut().enumerate() {
+                        *slot = if admitted >> i & 1 == 0 { with } else { *slot };
+                    }
+                }
+            }
+        }
+    }
+
     /// A mask of `len` ids admitting `ids` (tests of mask consumers).
     #[cfg(test)]
     pub(crate) fn of(len: usize, ids: impl IntoIterator<Item = u32>) -> Self {

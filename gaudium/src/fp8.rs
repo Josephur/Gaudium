@@ -243,12 +243,13 @@ pub fn note_unmarked_table(path: &Path, table: &str) {
     }
 }
 
-/// Stands in the place of the scale of a site whose usual values FP8 cannot hold beside its
-/// largest one: the layer's feed-forward block stays in BF16. A reader that does not know the word
-/// skips the line and then misses the site.
+/// Stands in the place of the scale of a site whose matrices stay in BF16: the calibration writes
+/// it for a feed-forward block whose usual values FP8 cannot hold beside its largest one, and
+/// [`keep_sites_in_bf16`] for any other. A reader that does not know the word skips the line and
+/// then misses the site.
 const KEPT: &str = "bf16";
 
-/// The scales of a calibration table. A table that keeps a block in BF16 is an error: only
+/// The scales of a calibration table. A table that keeps a site in BF16 is an error: only
 /// [`load_act_sites`] says which.
 // TODO(rusty-bends-overhaul): no engine runs a site in FP8 that its table keeps in BF16.
 pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
@@ -257,7 +258,7 @@ pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
         None => Ok(scales),
         Some(site) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("the table keeps the feed-forward blocks of {} sites in BF16 ({site} first), which this engine cannot do", kept.len()),
+            format!("the table keeps the matrices of {} sites in BF16 ({site} first), which this engine cannot do", kept.len()),
         )),
     }
 }
@@ -296,6 +297,55 @@ pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>, kept: 
         out.push_str(&format!("{site} {k} {} {}\n", a.amax, a.rms));
     }
     write_atomic(path, out.as_bytes())
+}
+
+/// The table `text` with some of its sites kept in BF16, and how many `keep` names. `keep` is a
+/// comma-separated list of kinds (what follows `L<layer>_` in a site's name), each with an optional
+/// range of layers: `core,me:0-3`. Every other line stays as it is.
+// TODO(rusty-bends-overhaul): the result has the lines of `text` in their order, and only the
+// scales of sites that `keep` names differ.
+pub fn keep_sites_in_bf16(text: &str, keep: &str) -> Result<(String, usize), String> {
+    let bad = |what: &str| format!("'{what}' is not a kind of matrix with an optional range of layers, like core or me:0-3");
+    let mut wanted = Vec::new();
+    for what in keep.split(',').map(str::trim) {
+        let (kind, layers) = match what.split_once(':') {
+            None => (what, 0..=u32::MAX),
+            Some((kind, range)) => {
+                let (first, last) = range.split_once('-').unwrap_or((range, range));
+                let layers = first.parse().ok().zip(last.parse().ok()).filter(|(a, b)| a <= b);
+                let (first, last) = layers.ok_or_else(|| bad(what))?;
+                (kind, first..=last)
+            }
+        };
+        if kind.is_empty() {
+            return Err(bad(what));
+        }
+        wanted.push((what, kind, layers, 0usize));
+    }
+    let (mut out, mut kept) = (String::with_capacity(text.len()), 0);
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let site = words.first().filter(|_| words.len() >= 4).and_then(|w| w.strip_prefix('L')?.split_once('_'));
+        let named = site.and_then(|(l, k)| Some((l.parse::<u32>().ok()?, k)));
+        let mut hit = false;
+        for (_, kind, layers, met) in &mut wanted {
+            if named.is_some_and(|(l, k)| k == *kind && layers.contains(&l)) {
+                (hit, *met) = (true, *met + 1);
+            }
+        }
+        if hit {
+            kept += 1;
+            out.push_str(&[&[words[0], KEPT], &words[2..]].concat().join(" "));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    // (a range that runs past the last layer is a mistake too)
+    match wanted.iter().find(|(.., layers, met)| *met == 0 || (*layers.end() != u32::MAX && *met != (layers.end() - layers.start()) as usize + 1)) {
+        Some((what, ..)) => Err(format!("the table does not have every site of '{what}'")),
+        None => Ok((out, kept)),
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -369,6 +419,28 @@ pub fn cache_map_fp8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_can_keep_kinds_and_layers_of_matrices_in_bf16() {
+        let text = "# texts: chat template\nL0_h 2 30 1.5\nL0_core -1 200 9\nL0_me 2 30 1\nL0_me17 2 30 1\nL1_me 1 60 1\nL1_core 3 20 0.5\n";
+        let (out, n) = keep_sites_in_bf16(text, "core, me:0-0").unwrap();
+        let want = "# texts: chat template\nL0_h 2 30 1.5\nL0_core bf16 200 9\nL0_me bf16 30 1\nL0_me17 2 30 1\nL1_me 1 60 1\nL1_core bf16 20 0.5\n";
+        assert_eq!((out.as_str(), n), (want, 3));
+        // what a load reads from it: the same scales, and the sites that stay in BF16
+        let path = std::env::temp_dir().join(format!("gaudium_keep_{}.txt", std::process::id()));
+        fs::write(&path, &out).unwrap();
+        let (act, kept) = load_act_sites(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(kept.iter().map(String::as_str).collect::<Vec<_>>(), ["L0_core", "L0_me", "L1_core"]);
+        assert_eq!((act.len(), act["L1_core"].amax), (6, 20.0));
+        // twice is once, overlaps count once, and one layer needs no range
+        assert_eq!(keep_sites_in_bf16(&out, "me:0,core").unwrap(), (want.to_owned(), 3));
+        assert_eq!(keep_sites_in_bf16(text, "core:0-1,core:1").unwrap().1, 2);
+        // a kind or a layer the table does not have, and a range that is none, are errors
+        for none in ["", "cor", "core,x", "17", "core,", ":0-1", "core:", "core:1-0", "core:0-2", "core:2", "core:a-b", "h:0-1"] {
+            assert!(keep_sites_in_bf16(text, none).is_err(), "{none}");
+        }
+    }
 
     #[test]
     fn a_table_says_how_its_texts_were_framed() {

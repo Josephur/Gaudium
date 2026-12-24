@@ -1,5 +1,6 @@
 //! Shared transport for Direct workers. Model extensions follow the common
 //! frame and are decoded by the owner that negotiated them.
+use super::direct_wait::Wait;
 use super::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use super::{direct_owner, GenParams, GenReport};
 use std::{
@@ -15,6 +16,7 @@ pub(super) fn bad(why: impl Into<String>) -> io::Error {
 pub(super) struct Link {
     pub(super) read: BufReader<UnixStream>,
     pub(super) write: BufWriter<UnixStream>,
+    pub(super) wait: Wait,
 }
 
 impl Link {
@@ -22,7 +24,12 @@ impl Link {
         Ok(Self {
             read: BufReader::new(socket.try_clone()?),
             write: BufWriter::new(socket),
+            wait: Wait::default(),
         })
+    }
+    /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
+    pub(super) fn stay_awake(&mut self, on: bool) {
+        self.wait = Wait::new(on);
     }
     /// Whether the peer has sent something that is not read yet, or has gone.
     // TODO(rusty-bends-overhaul): no byte is lost, and the socket blocks again afterwards.
@@ -90,8 +97,19 @@ impl Link {
         self.read.read_exact(&mut buf)?;
         String::from_utf8(buf).map_err(|_| bad("worker text not utf-8"))
     }
+    /// The first word of the peer's next message.
+    fn awaited<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.wait.socket(&self.read);
+        let word = self.word()?;
+        self.wait.over();
+        Ok(word)
+    }
     pub(super) fn code(&mut self) -> io::Result<u8> {
-        Ok(self.word::<1>()?[0])
+        Ok(self.awaited::<1>()?[0])
+    }
+    /// The peer's answer to a row.
+    pub(super) fn recv_pick(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.awaited()?))
     }
 
     pub(super) fn send_params(&mut self, p: &GenParams) -> io::Result<()> {

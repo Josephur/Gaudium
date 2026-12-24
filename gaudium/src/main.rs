@@ -59,6 +59,7 @@ fn print_usage() {
          \x20                                           contain it. Exit 0 identical, 2 different. Host only\n\
          \x20 gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json\n\
          \x20                                           (or a GGUF model's tokenizer metadata)\n\
+         \x20 gaudium --detokenize <model_dir> <ids>   Text of comma-separated token ids\n\
          \x20 gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test\n\
          \x20 gaudium --doctor                          Check Gaudi 2 host readiness without opening the\n\
          \x20                                           card (kernel >= 6.8 iommu=pt, wedged D-state\n\
@@ -91,9 +92,11 @@ fn print_usage() {
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
          \x20 gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>\n\
-         \x20                         preflight <dir> | probe <dir> <H6>\n\
+         \x20                         preflight <dir> | preflight-lanes | probe <dir> <H6>\n\
          \x20                       Stage a private stock-scheduler profile or verify its\n\
-         \x20                       process-local SCAL settings offline. Only probe opens\n\
+         \x20                       process-local SCAL settings offline. preflight-lanes\n\
+         \x20                       checks the firmware several Qwen4 lanes would open with\n\
+         \x20                       when no --q4-direct-nic is given. Only probe opens\n\
          \x20                       the leased card for NIC discovery and segmented HBM.\n\
          \x20 gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>\n\
          \x20                                           Check one BF16 expert layer and its sum on\n\
@@ -137,6 +140,13 @@ fn print_usage() {
          \x20 gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server\n\
          \x20 gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)\n\
          \x20 gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)\n\
+         \x20 gaudium --fp8-keep <what> <table> <new>   Copy an activation table so that an FP8 load keeps\n\
+         \x20                       some matrices in BF16 (host only). <what> is a list like\n\
+         \x20                       core,me:0-3: kinds of matrices, each with an optional range of\n\
+         \x20                       layers. h: attention inputs, core: attention output, h2: the\n\
+         \x20                       feed-forward block or shared expert, me: routed experts. Direct\n\
+         \x20                       Qwen4 takes them all, dense Direct Qwen3 takes h2. A load\n\
+         \x20                       refuses a table with a kind it cannot keep\n\
          \x20 gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables\n\
          \x20                                           are made from (BF16 caches, read back per prompt)\n\
          \x20 gaudium --vision-suite <suite.json> [options] [-- <generate options>]\n\
@@ -436,9 +446,10 @@ fn print_usage() {
          \x20 --circuit-breaker-snapshot <file>\n\
          \x20                       Append one JSON line per trip or nudge to <file>\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
-         \x20                       Prefix parking, opt-in (default: off). An engine with one lane\n\
-         \x20                       keeps up to <GiB> of device memory for prompts another\n\
-         \x20                       conversation pushed off the lane: before a request overwrites\n\
+         \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
+         \x20                       and several lanes of Direct Qwen3.8, Muse Glimmer and\n\
+         \x20                       Gemma 4, keep up to <GiB> of device memory for prompts another\n\
+         \x20                       conversation pushed off a lane: before a request overwrites\n\
          \x20                       the rows of the prompt the card holds, they are copied into a\n\
          \x20                       parking slot on the card, with the recurrent state and the\n\
          \x20                       drafter's context, and a later request of that conversation gets\n\
@@ -473,11 +484,14 @@ fn print_usage() {
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
-         \x20                       the rest, in any later process. One lane of Direct Qwen3.8\n\
-         \x20                       with a context above 4,096, of Direct Muse Glimmer, of\n\
-         \x20                       Direct Gemma 4, or of Direct Qwen4. A file is taken only\n\
+         \x20                       the rest, in any later process. Direct Qwen3.8 with a context\n\
+         \x20                       above 4,096, Direct Muse Glimmer and Direct Gemma 4, with\n\
+         \x20                       one or several lanes, and one lane of Direct Qwen4.\n\
+         \x20                       Several lanes save and restore through host memory\n\
+         \x20                       (--cache-ram) while the others reply. A file is taken only\n\
          \x20                       by a load of the same build, checkpoint, drafter, kernels,\n\
-         \x20                       weight and K/V formats, positions and prompt tiles, and only\n\
+         \x20                       weight and K/V formats, positions and prompt tiles (not:\n\
+         \x20                       the same context or number of lanes), and only\n\
          \x20                       when every checksum holds; otherwise the log says why and the\n\
          \x20                       prompt is read. A restored prompt skips the code that reads\n\
          \x20                       prompts: never use one to qualify a change of that code (see\n\
@@ -1156,6 +1170,10 @@ fn print_usage() {
          \x20                       workers of --q3-direct models that route experts. Unset:\n\
          \x20                       they inherit SCAL_CFG_OVERRIDE_PATH and\n\
          \x20                       HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.\n\
+         \x20 GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Muse Glimmer and\n\
+         \x20                       Gemma 4 keep their prompts in the lanes alone, not on the\n\
+         \x20                       card beside them (--prefix-park-gb), in host memory\n\
+         \x20                       (--cache-ram) or on disk (--prompt-store). Default: they do.\n\
          \x20 GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep\n\
          \x20                       prompts in. The server sets it for each worker it starts:\n\
          \x20                       what its other models have left of --cache-ram.\n\
@@ -1512,8 +1530,8 @@ fn print_usage() {
          \x20                       original Compact image.\n\
          \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16, or\n\
          \x20                       converted to fp8 or hybrid-moe-fp8). Repeatable.\n\
-         \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
-         \x20                       BF16's (experts only: 0.7 %).\n\
+         \x20                       BF16 is the default. FP8's perplexity is 1.9 % above\n\
+         \x20                       BF16's (experts only: 0.9 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. --draft-model id=dir selects\n\
          \x20                       adaptive DFlash2. With --dfusion-file, one lane and no\n\
@@ -1634,6 +1652,8 @@ fn print_usage() {
          \x20                       Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a\n\
          \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
+         \x20                       Qwen4 weights: --precision bf16 (default), fp8 or\n\
+         \x20                       hybrid-moe-fp8, with --fp8-act <file> and --fp8-cache <dir>.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
          \x20                       Supply an even request count. Each pair finishes before\n\
@@ -2117,6 +2137,10 @@ fn print_usage() {
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
          \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
          \x20                       from the first prompt, then the token-ID ones, then the text ones\n\
+         \x20 --score-rows <file>   Write the full logits row of every position a --force-tokens-file\n\
+         \x20                       forces to a new file, one after another as little-endian BF16:\n\
+         \x20                       tools/quality/rows.py compares two such files (KL divergence,\n\
+         \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens\n\
          \x20 --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability\n\
          \x20                       and the <n> likeliest tokens of its row (0 to 20) to stderr, to\n\
          \x20                       compare two runs along one stream row by row. Requests that\n\
@@ -2133,7 +2157,8 @@ fn print_usage() {
          \x20                       the model's answer and another user message (an embedding\n\
          \x20                       model: as an embedding request carries it)\n\
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
-         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
+         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
+         \x20                       longest prompt needs, with the engine's reserve)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
@@ -2143,6 +2168,9 @@ fn print_usage() {
          \x20 --q3-direct <H6>      Calibrate Qwen3.8-27B, Qwen3.6-35B-A3B or Qwen3-8B on its\n\
          \x20                       Direct-SCAL engine: the ordinary BF16 prompt programs, the\n\
          \x20                       same operands read back\n\
+         \x20 --q4-direct <H6>      Calibrate Qwen4-35B-A3B on its Direct-SCAL engine in the same\n\
+         \x20                       way. The table has no sites of the routed experts (`me`),\n\
+         \x20                       which scale their rows as they run there\n\
          \x20 --check <table>       Measure only: how many values of the prompts each scale of this\n\
          \x20                       table would clip. Fails when one clips or a site has no scale.\n\
          \x20                       (Without it the table at --out, where there is one, is held\n\
@@ -2371,6 +2399,7 @@ impl CliRequest {
 /// under the softmax of the whole row, from which its NLL is reported, with the `top` likeliest.
 fn tapped_params(
     params: &Qwen3GenParams,
+    rows: Option<&gaudium::logprobs::RowFile>,
     top: u64,
 ) -> (
     Qwen3GenParams,
@@ -2392,7 +2421,7 @@ fn tapped_params(
     if p.force_tokens.is_some() && p.temperature <= 0.0 && !p.host_picked() {
         nll_tap = Some(
             p.logprobs
-                .get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top))
+                .get_or_insert_with(|| gaudium::logprobs::LogprobTap { rows: rows.cloned(), ..gaudium::logprobs::LogprobTap::new(top) })
                 .clone(),
         );
     }
@@ -2662,6 +2691,7 @@ fn check_direct_options(
             | "--no-eos"
             | "--temperature"
             | "--force-tokens-file"
+            | "--score-rows"
             | "--sample-check"
             | "--dump-prompt-ids"
             | "--dump-tokens"
@@ -2813,6 +2843,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
+    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut scored_rows = 0u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3358,12 +3390,19 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
                 force_list.push(forced);
             }
+            "--score-rows" => {
+                let v = next_val(&mut i, "--score-rows")?;
+                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
+            }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
     }
 
+    if score_rows.is_some() && force_list.is_empty() {
+        return Err("--score-rows needs --force-tokens-file".into());
+    }
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();
@@ -4253,7 +4292,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
-        let (tapped, insight_tap, nll_tap) = tapped_params(params, dump_logprobs.unwrap_or(0));
+        let (tapped, insight_tap, nll_tap) = tapped_params(params, score_rows.as_ref(), dump_logprobs.unwrap_or(0));
         let params = &tapped;
         let mut report = gaudium::dfusion::generate_request(
             dfusion.as_ref(),
@@ -4320,6 +4359,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                     "[gaudium] teacher-forced NLL: not reported (only a greedy run with no penalty, \
                      bias or grammar reads the model's own distribution)"
                 );
+            }
+            if let Some(f) = &score_rows {
+                // TODO(rusty-bends-overhaul): the file holds one row a scored position, in order.
+                scored_rows += report.teacher_nll_count;
+                let rows = f.flush().map_err(|e| format!("write --score-rows: {e}"))?;
+                if rows != scored_rows {
+                    return Err(format!("--score-rows: this engine wrote {rows} rows for {scored_rows} scored positions"));
+                }
+                eprintln!("[gaudium] --score-rows: {rows} rows");
             }
             if report.teacher_nll_count > 0 {
                 let mean_nll = report.teacher_nll_sum / report.teacher_nll_count as f64;
@@ -4704,7 +4752,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
-            "--mg-direct" | "--q3-direct" | "--g4-direct" => {
+            "--mg-direct" | "--q3-direct" | "--g4-direct" | "--q4-direct" => {
                 if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
                     return Err("name one Direct engine, once".into());
                 }
@@ -4756,7 +4804,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
-    cfg.max_ctx = max_ctx;
+    cfg.max_ctx = calibration_ctx(max_ctx, &prompts);
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
@@ -4769,6 +4817,10 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         Some((flag, h6)) => match flag.as_str() {
             "--mg-direct" => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
             "--g4-direct" => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
+            "--q4-direct" => {
+                use gaudium::engine::qwen4::direct::{load_with_options, Options};
+                Box::new(load_with_options(&cfg, h6, None, Options::TOKEN)?)
+            }
             _ => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
         },
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -4901,17 +4953,9 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     if prompts.is_empty() {
         return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
-    let longest = prompts
-        .iter()
-        .map(|(_, ids)| ids.len() as u64)
-        .max()
-        .unwrap_or(1);
 
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
-    // room for the longest prompt, its one generated token and the engine's reserve (the
-    // engine rounds it up to whole chunks)
-    let need = gaudium::core::budget::ctx_for_prompt(longest);
-    cfg.max_ctx = max_ctx.unwrap_or(need).max(need);
+    cfg.max_ctx = calibration_ctx(max_ctx.unwrap_or(0), &prompts);
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
@@ -4977,6 +5021,14 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
         out.display()
     );
     Ok(())
+}
+
+/// The context of a calibration run: `asked` positions, or as many as its longest prompt needs, with
+/// one generated token and the engine's reserve, in whole chunks.
+// TODO(rusty-bends-overhaul): every prompt of a calibration is admitted by its context.
+fn calibration_ctx(asked: u64, prompts: &[(String, Vec<i32>)]) -> u64 {
+    let longest = prompts.iter().map(|(_, ids)| ids.len() as u64).max().unwrap_or(1);
+    asked.max(gaudium::core::budget::ctx_for_prompt(longest)).next_multiple_of(KV_CHUNK)
 }
 
 /// The prompts of a calibration run: token-id files as they are and text files as requests
@@ -6717,6 +6769,8 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    // ahead of the first thread, so that every thread and worker has it
+    gaudium::host_clock::ask();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Err(error) = gaudium::signals::register_direct() {
         eprintln!("Cannot register Direct-SCAL signal handling: {error}");
@@ -7204,6 +7258,39 @@ fn main() {
         }
         return;
     }
+    if args.len() == 4 && args[1] == "--detokenize" {
+        // the text of comma or whitespace separated token ids, special tokens written out
+        let run = || -> Result<String, String> {
+            let ids = parse_force_tokens(&args[3])?;
+            Ok(gaudium::model_text::ModelText::open(Path::new(&args[2]))?.tokenizer()?.decode(&ids, false))
+        };
+        match run() {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("DETOKENIZE FAIL: {e}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.len() == 5 && args[1] == "--fp8-keep" {
+        // an activation table with some kinds of matrices kept in BF16 (host only)
+        let run = || -> Result<usize, String> {
+            let text = std::fs::read_to_string(&args[3]).map_err(|e| format!("read {}: {e}", args[3]))?;
+            let (table, kept) = gaudium::fp8::keep_sites_in_bf16(&text, &args[2])?;
+            let mut out = std::fs::File::create_new(&args[4]).map_err(|e| format!("create {}: {e}", args[4]))?;
+            out.write_all(table.as_bytes()).map_err(|e| format!("write {}: {e}", args[4]))?;
+            Ok(kept)
+        };
+        match run() {
+            Ok(kept) => println!("FP8 TABLE OK: {kept} sites stay in BF16 -> {}", args[4]),
+            Err(e) => {
+                eprintln!("FP8 TABLE FAIL: {e}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
     if args.len() == 4 && args[1] == "--apply-template" {
         // the prompt a chat request renders to with the model's own template (host only)
         let run = || -> Result<String, String> {
@@ -7434,6 +7521,16 @@ mod tests {
     }
 
     #[test]
+    fn a_calibration_makes_room_for_its_longest_prompt() {
+        let prompts = |lens: &[usize]| lens.iter().map(|&n| (String::new(), vec![0; n])).collect::<Vec<_>>();
+        for (asked, lens, want) in [(0, vec![1], 4096), (4096, vec![5, 3967, 9], 4096), (4096, vec![4154, 9], 8192), (32_768, vec![4154], 32_768), (5000, vec![1], 8192)] {
+            let ctx = super::calibration_ctx(asked, &prompts(&lens));
+            assert_eq!(ctx, want, "{asked} positions for {lens:?}");
+            assert!(lens.iter().all(|&n| gaudium::core::budget::ctx_for_prompt(n as u64) <= ctx));
+        }
+    }
+
+    #[test]
     fn q4_direct_requires_the_qualified_text_path() {
         use super::{
             check_direct_options as check,
@@ -7589,26 +7686,26 @@ mod tests {
     fn a_teacher_forced_run_always_scores_from_the_requests_own_tap() {
         // no tap asked for: the run gets one, and the engine's entries reach the NLL
         let mut p = Qwen3GenParams::default();
-        assert!(tapped_params(&p, 3).2.is_none(), "an unforced run gets no NLL tap");
+        assert!(tapped_params(&p, None, 3).2.is_none(), "an unforced run gets no NLL tap");
         p.force_tokens = Some(vec![1, 2]);
-        let (q, _, nll) = tapped_params(&p, 3);
+        let (q, _, nll) = tapped_params(&p, None, 3);
         assert_eq!(q.logprobs.as_ref().unwrap().top, 3);
         q.logprobs.as_ref().unwrap().push(entry(-0.5));
         assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-0.5));
         // a tap another feature asked for (a capture) is the one scored, not replaced
         let other = LogprobTap::new(1);
         p.logprobs = Some(other.clone());
-        let (q, _, nll) = tapped_params(&p, 3);
+        let (q, _, nll) = tapped_params(&p, None, 3);
         assert_eq!(q.logprobs.as_ref().unwrap().top, 1);
         other.push(entry(-2.0));
         assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-2.0));
         // a sampled or penalised row's readout is not the model's own distribution: no NLL
         let mut s = p.clone();
         s.temperature = 0.7;
-        assert!(tapped_params(&s, 3).2.is_none(), "a sampled run is not scored");
+        assert!(tapped_params(&s, None, 3).2.is_none(), "a sampled run is not scored");
         let mut r = p.clone();
         r.penalties.repetition = 1.1;
-        assert!(tapped_params(&r, 3).2.is_none(), "a penalised run is not scored");
+        assert!(tapped_params(&r, None, 3).2.is_none(), "a penalised run is not scored");
     }
 
     #[test]

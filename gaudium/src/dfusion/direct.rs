@@ -2,7 +2,7 @@
 //! checkpoint binds the target, optional drafter, numerical path and vocabulary.
 use super::{Backend, Options};
 use crate::{
-    engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod, EngineConfig},
+    engine::{qwen3::spec::SpecMethod, EngineConfig},
     model_spec::ModelFamily,
 };
 
@@ -32,13 +32,9 @@ pub(super) fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, Stri
     }
     let seed = matches!(spec.method, SpecMethod::DFusion);
     let k = width(model.family, seed, &spec.draft_k)?;
-    // Muse Glimmer also verifies over FP8 dense weights; its descriptor below rejects the rest.
-    let bf16 = matches!(cfg.precision, WeightPrecision::Auto | WeightPrecision::Bf16);
-    if model.family == ModelFamily::Qwen4Moe && !bf16
-        || model.family != ModelFamily::Qwen35Dense && model.fp8_quantized
-    {
-        return Err("Direct Qwen4 DFusion requires BF16 target weights; Muse Glimmer takes the BF16 checkpoint with --precision bf16 or fp8".into());
-    }
+    // The target's own engine settles the weight formats, so a head learns over each it loads.
+    // TODO(rusty-bends-overhaul): no format its engine refuses is admitted here. The binding of the
+    // saved head names the format, so a head learned over one never resumes over another.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     match model.family {
         ModelFamily::Qwen35Dense => {
@@ -56,6 +52,7 @@ pub(super) fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, Stri
             {
                 return Err("DFusion needs the Direct Qwen4-35B target and a context of 1..=256 whole 4096-token chunks".into());
             }
+            crate::engine::qwen4::direct::resolve_formats(cfg, &mut model.clone())?;
         }
         _ => return Err("unsupported Direct DFusion family".into()),
     }
@@ -98,21 +95,22 @@ pub(super) fn admit_lanes(o: &mut Options, cfg: &EngineConfig) -> Result<Backend
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     // The standalone batch tools can also run the K=0 owner with one lane.
     if !(1..=64).contains(&cfg.lanes)
-        || !matches!(cfg.precision, WeightPrecision::Auto | WeightPrecision::Bf16)
-        || model.fp8_quantized
         || !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16)
         || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16)
         || cfg.spec.is_some()
     {
-        return Err("Direct lane training requires a BF16 target running K=0".into());
+        return Err("Direct lane training requires BF16 K/V and head and lanes running K=0".into());
     }
     let k = width(model.family, true, &[])?;
+    // (the weight formats are the engine's to settle, as for one lane)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     match model.family {
         ModelFamily::Qwen35Dense => {
             crate::engine::qwen3::direct::qualify_target(model, cfg, "lane teacher")?;
         }
-        ModelFamily::Qwen4Moe if crate::engine::mme_moe::v2_model(&model) => (),
+        ModelFamily::Qwen4Moe if crate::engine::mme_moe::v2_model(&model) => {
+            crate::engine::qwen4::direct::resolve_formats(cfg, &mut model.clone())?;
+        }
         ModelFamily::MuseGlimmer => {
             crate::engine::muse_glimmer::direct::descriptor(cfg)?;
         }
@@ -145,5 +143,62 @@ mod tests {
         assert!(width(Qwen35Dense, false, &[7]).is_err());
         assert!(width(Qwen4Moe, false, &[15]).is_err());
         assert!(width(Qwen3, true, &[]).is_err());
+    }
+
+    /// A single lane with a seed and the K=0 lanes that teach it take each weight format the
+    /// Qwen4 engine loads, and refuse with its words what it refuses.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_qwen4_head_learns_over_the_formats_its_engine_loads() {
+        use crate::engine::{
+            fp8_graph::WeightPrecision::*,
+            lm_head::LmHeadPrecision,
+            qwen3::spec::{SpecConfig, SpecMethod},
+            qwen4::direct::fp8_request,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("gaudium_dfusion_formats_{}", std::process::id()));
+        let mut one = fp8_request(&dir);
+        let act = one.fp8_act.take();
+        (one.max_ctx, one.lanes) = (4096, 1);
+        one.spec = Some(SpecConfig {
+            method: SpecMethod::DFusion,
+            draft_k: vec![],
+        });
+        let mut lanes = one.clone();
+        (lanes.lanes, lanes.spec) = (8, None);
+        let ask = |cfg: &super::EngineConfig| {
+            let mut args = crate::dfusion::Arguments::default();
+            args.set("--dfusion-file", dir.join("head.bin").display().to_string())
+                .unwrap();
+            let mut options = args.finish().unwrap().unwrap();
+            crate::dfusion::runtime::admit(&mut options, cfg, true)
+                .map(|kind| (kind.id(), options.width, options.seed_can_skip))
+        };
+        for cfg in [&mut one, &mut lanes] {
+            for precision in [Auto, Bf16, Fp8, HybridMoeFp8] {
+                cfg.precision = precision;
+                cfg.fp8_act = act
+                    .clone()
+                    .filter(|_| matches!(precision, Fp8 | HybridMoeFp8));
+                assert_eq!(
+                    ask(cfg),
+                    Ok(("seed", Some(7), true)),
+                    "{precision:?}, {} lanes",
+                    cfg.lanes
+                );
+            }
+            // (a BF16 load does not read a table, FP8 dense weights need one)
+            for (precision, table, why) in [
+                (Bf16, act.clone(), "activation scales"),
+                (Fp8, None, "activation-scale table"),
+            ] {
+                (cfg.precision, cfg.fp8_act) = (precision, table);
+                assert!(ask(cfg).unwrap_err().contains(why), "{:?}", ask(cfg));
+            }
+            (cfg.precision, cfg.fp8_act, cfg.lm_head) = (Fp8, act.clone(), LmHeadPrecision::Fp8);
+            assert!(ask(cfg).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

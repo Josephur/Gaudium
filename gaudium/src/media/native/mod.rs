@@ -6,6 +6,7 @@
 
 mod bits;
 mod h264;
+mod h264_check;
 mod h264_tables;
 mod hevc;
 mod jpeg;
@@ -32,6 +33,7 @@ use self::regs::Regs;
 use self::thunk::Thunk;
 use self::vcmd::{Core, Packer};
 pub(in crate::media) use self::h264::refuse_cabac;
+pub use self::h264::check_h264;
 pub use self::track::decode_track;
 use super::{Colour, MediaCodec, MediaDecoder, MediaError, MediaFrame};
 
@@ -191,6 +193,11 @@ impl Host {
             at += 4 + u.len();
         }
         self.stream.as_ref().unwrap().span(0, len)
+    }
+
+    /// The memory that the core reads the units from.
+    fn sent(&self) -> &[u8] {
+        self.stream.as_ref().map_or(&[], |b| b.bytes())
     }
 
     fn stream_room(&mut self, len: usize) -> Result<&mut [u8], String> {

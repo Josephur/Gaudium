@@ -1228,7 +1228,7 @@ fn add_linear_bf16_as(
     y_persistent: bool,
 ) -> TensorId {
     // [fp8 hook] the quantisable matrices of an FP8 graph: site cast + fp8_gemm (same names)
-    if gb.fp8_weights() && crate::engine::fp8_graph::is_fp8_matrix(w_name) {
+    if gb.fp8_matrix(w_name) {
         return if y_persistent {
             crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
         } else {

@@ -1,7 +1,8 @@
 # Prefix parking
 
 `--prefix-park-gb <GiB|id=GiB>` (off by default) lets an engine with one lane keep a few
-prompts on the card after another conversation has taken the lane.
+prompts on the card after another conversation has taken the lane. Several lanes of Direct
+Qwen3.8, Muse Glimmer and Gemma 4 do the same ([below](#several-lanes)).
 
 ## What it does
 
@@ -188,7 +189,7 @@ its start.
 The lanes of a load share one store (`engine/lane_reuse.rs`): a prompt that one lane saved comes back
 into the caches of whichever lane its next turn runs in, unless a lane still holds as much of it. They
 save while no lane has work, or when a request takes a lane whose conversation is worth it; the other
-lanes write nothing during such a copy. Glimmer and Qwen3.8, 3.6 and 3 have it.
+lanes write nothing during such a copy. Gemma 4, Glimmer and Qwen3.8, 3.6 and 3 have it.
 
 What to save, what to bring back and what to drop are the decisions of the shared host tier
 (`engine/host_tier.rs`). The store lies in the worker that owns the card: it lasts as long as the loaded
@@ -320,3 +321,26 @@ request is restored from; for the transport: whether it may open, range checks, 
 placement and wrap, submission size against the counter, completion, and the rule that
 nothing is freed under a copy that may still run) are in `gaudium/verified/prefix_park.bend`
 and `gaudium/verified/net_edma.bend`.
+
+## Several lanes
+
+`GAUDIUM_LANE_STORES=0` in the server's environment turns this section's shelves off, and with them
+the host memory (`--cache-ram`) and the saved prompts (`--prompt-store`) of several lanes. They then
+keep their prompts in the lanes alone, and the log says so. One lane is not affected.
+
+A Direct load of several lanes has *shelves*: places with a lane's K/V caches (whole chunks of
+`--prefix-park-rows` rows) and the state of one kept position, which no step reads or writes. A
+request goes on from a shelf exactly as it goes on from another lane that holds its prompt.
+
+- Before a request overwrites the prompt its lane holds, that prompt goes to a shelf, unless the
+  request goes on from it or another lane or shelf holds it too.
+- The shelf the request itself goes on from is never the one written. A shelf whose prompt
+  another place also holds is written first, then the one used longest ago. So `L` lanes and `N`
+  shelves keep `L + N - 1` conversations on the card in any order of their turns.
+- The copies go through the prompt staging of the lanes and run between two steps, so another
+  lane's reply waits for them.
+
+`--prefix-park-gb` is again a ceiling: the load plans as many shelves as fit in it and beside the
+lanes, their context and their kept positions, and logs the count. Shelves whose copies find no
+command space are left out, with a log line. The lanes of Direct Qwen4 have none yet, and the
+log says so.

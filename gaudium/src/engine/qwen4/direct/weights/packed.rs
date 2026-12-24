@@ -55,8 +55,8 @@ pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>
             add(name, d.shape.k, d.shape.n, 1, code)?;
         }
     }
-    let code = if p.layout.fp8_experts() { 1 } else { 2 };
     for l in 0..p.expert_layers() {
+        let code = if p.layout.fp8_experts(l) { 1 } else { 2 };
         add(&format!("L{l}_EW12"), 2048, 1024, 256, code)?;
         add(&format!("L{l}_EW3"), 512, 2048, 256, code)?;
     }

@@ -86,7 +86,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -148,10 +148,10 @@ const H6_PATH: &str = "/proc/self/fd/1";
 use crate::engine::direct_wire::{bad, Link};
 
 impl Link {
-    /// The next frame's tag, or `None` when none arrived within `timeout`.
-    /// Only the wait is timed: a frame's body is always read without one.
+    /// The next frame's tag, or `None` when none arrived within `timeout` (behind the look of a
+    /// side that stays awake). Only the wait is timed: a frame's body is always read without one.
     fn wait_code(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
-        if self.read.buffer().is_empty() {
+        if !self.wait.socket(&self.read) {
             self.read.get_ref().set_read_timeout(Some(timeout))?;
             let filled = self.read.fill_buf().map(|b| b.len());
             self.read.get_ref().set_read_timeout(None)?;
@@ -204,8 +204,7 @@ impl Link {
     fn send_row(&mut self, pos: u32, row: &[u16]) -> io::Result<()> {
         self.send_u32(pos)?;
         self.send_u64(row.len() as u64)?;
-        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.write.write_all(&bytes)
+        self.send_bf16(row)
     }
 
     // TODO(rusty-bends-overhaul): a received row holds exactly one entry per
@@ -215,10 +214,7 @@ impl Link {
         if self.recv_u64()? != VOCAB as u64 {
             return Err(bad("worker logits row of the wrong width"));
         }
-        let mut bytes = vec![0u8; 2 * VOCAB];
-        self.read.read_exact(&mut bytes)?;
-        let row = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
-        Ok((pos, row))
+        Ok((pos, self.recv_bf16(VOCAB)?))
     }
 
     fn send_block(&mut self, ids: &[i32; BLOCK]) -> io::Result<()> {
@@ -404,7 +400,7 @@ pub(crate) fn start_with_grant(
         let cfg = &super::engine::kept_config(cfg, false)?;
         return direct_batch_worker::start_with_grant(BATCH, cfg, h6, None, grant, |cfg, lanes| {
             let (report, total) = super::batch::plan_report_batch_mode(
-                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights, cfg.prefix_slots,
+                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights, crate::engine::direct_lanes::LaneKeep::of(cfg, crate::engine::qwen3::KV_CHUNK),
             )?;
             Ok((spec, report, total))
         });
@@ -645,6 +641,7 @@ fn drive(
     let mut host_err: Option<String> = None;
     let mut last_step: Option<u64> = None;
     let mut last_pick: Option<u32> = None;
+    link.stay_awake(picks.is_some());
     loop {
         if !cancel_sent && (host_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
         {
@@ -1024,6 +1021,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         return Err(format!("Muse Glimmer Direct worker ready: {e}"));
     }
     loop {
+        link.stay_awake(false);
         let code = match link.code() {
             Ok(c) => c,
             Err(_) => break,
@@ -1241,6 +1239,7 @@ impl Host for LinkHost<'_> {
 }
 
 fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
+    link.stay_awake(true);
     let frame = (|| -> io::Result<_> {
         let n = link.recv_u64()? as usize;
         if n > (1 << 21) {

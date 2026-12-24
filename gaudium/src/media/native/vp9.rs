@@ -12,8 +12,9 @@ use super::vp9_tables::{DEFAULT, KF_PARTITION, KF_UV_MODE, KF_Y_MODE};
 use super::{Coded, Host};
 use crate::media::{Colour, MediaFrame};
 
-/// With a side of this many pixels or less the core stalls or predicts wrong samples (measured).
-const SMALL: u32 = 64;
+/// With a side of 64 pixels or less the core stalls. Up to 74 it predicts slightly wrong samples where
+/// a block looks past the edge of a reference. From 76 on all is exact (measured; 75 was not tried).
+const SMALL: u32 = 75;
 /// The table memory: probabilities for the core, what it counted, the sizes of the tiles.
 const PROB_BYTES: usize = 0xea0;
 const COUNTS: usize = PROB_BYTES.next_multiple_of(ALIGN);
@@ -281,6 +282,7 @@ impl Stream {
             depth: format.depth,
             motion: h.superblocks().0 as usize * h.superblocks().1 as usize * 1024,
         };
+        seen(&h, &shape).check("VP9", SMALL, None)?;
         if self.frames.as_ref().is_none_or(|f| *f.shape() != shape) {
             host.check_size(&shape, "VP9", SMALL)?;
             self.frames = Some(Frames::new(shape));
@@ -482,6 +484,13 @@ impl Stream {
     }
 }
 
+/// The frame as it is seen, without the samples that fill up its last blocks. The limit of the core
+/// goes by this size, so frames of one coded size can lie on both sides of it.
+// TODO(rusty-bends-overhaul): no frame with a side of `SMALL` pixels or less reaches the core.
+fn seen(h: &Header, coded: &Shape) -> Shape {
+    Shape { width: h.width, height: h.height, ..*coded }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +578,22 @@ mod tests {
         kept.absolute = true;
         assert_eq!(segment(&on, &kept, 1), [0, 9, 3, 1]);
         assert_eq!(segment(&header(|_| ()), &kept, 1), [100, 60, 0, 0]);
+    }
+
+    #[test]
+    fn a_frame_too_small_for_the_core_is_refused_by_its_real_size() {
+        let ask = |width: u32, height: u32| {
+            let h = header(|h| (h.width, h.height) = (width, height));
+            let coded = Shape { width: width.next_multiple_of(8), height: height.next_multiple_of(8), depth: 8, motion: 0 };
+            seen(&h, &coded).check("VP9", SMALL, None)
+        };
+        for n in 1..=75 {
+            assert!(ask(n, 200).unwrap_err().contains(&format!("{n}x200")), "{n}");
+            assert!(ask(200, n).is_err(), "{n}");
+        }
+        for n in [76, 78, 80, 1080] {
+            assert_eq!(ask(n, 200), Ok(()));
+            assert_eq!(ask(200, n), Ok(()));
+        }
     }
 }

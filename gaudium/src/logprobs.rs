@@ -13,15 +13,17 @@
 //!   model's own distribution, the softmax of the whole row at temperature 1 with no truncation.
 //!
 //! The row is BF16, so every logit is one of 65 536 values. The sum is taken over a histogram of
-//! the row's BF16 values, each distinct value's `exp` once, in `f64`: one pass over the row and no
-//! rounding of the sum beyond `f64`'s. Two runs whose rows are bit-identical report bit-identical
+//! the row's BF16 values, each distinct value's `exp` once, the largest first, in `f64`: one pass
+//! over the row and no rounding of the sum beyond `f64`'s. Two runs whose rows are bit-identical report bit-identical
 //! numbers; rows that differ report numbers that differ by the change of the logits (scaled by
 //! `1 / T`) and nothing more.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::sampler::{key_of_bits, row_support, val_of_key, DevSampleParams, F_GREEDY};
+use crate::fp8::bf16_to_f32;
+use crate::logit_row::Row;
+use crate::sampler::{row_support, DevSampleParams, F_GREEDY};
 use crate::verified;
 
 /// Most alternatives one token may report (the request range of `top_logprobs`).
@@ -51,6 +53,45 @@ pub struct TokenLogprob {
 pub struct LogprobTap {
     pub top: u64,
     pub queue: Arc<Mutex<VecDeque<TokenLogprob>>>,
+    /// Where the raw rows go beside their readout (`--score-rows`).
+    pub rows: Option<RowFile>,
+}
+
+/// The raw logits rows of scored positions, one after another, little-endian BF16.
+#[derive(Clone)]
+pub struct RowFile(Arc<Mutex<Rows>>);
+
+struct Rows {
+    file: std::io::BufWriter<std::fs::File>,
+    /// Whole rows written, or the first write that failed.
+    done: std::io::Result<u64>,
+}
+
+impl RowFile {
+    /// A new file: an existing one is refused, never overwritten.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::create_new(path)?;
+        Ok(Self(Arc::new(Mutex::new(Rows { file: std::io::BufWriter::with_capacity(1 << 20, file), done: Ok(0) }))))
+    }
+
+    // TODO(rusty-bends-overhaul): the count is the number of whole rows handed to the file; no row
+    // follows one that failed.
+    fn write(&self, row: &[u16]) {
+        use std::io::Write;
+        let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut f = self.0.lock().unwrap();
+        if let Ok(n) = f.done {
+            f.done = f.file.write_all(&bytes).map(|()| n + 1);
+        }
+    }
+
+    /// Writes out what is still buffered. The number of rows written since the file was made.
+    pub fn flush(&self) -> Result<u64, String> {
+        use std::io::Write;
+        let mut f = self.0.lock().unwrap();
+        f.file.flush().map_err(|e| e.to_string())?;
+        f.done.as_ref().copied().map_err(|e| e.to_string())
+    }
 }
 
 impl std::fmt::Debug for LogprobTap {
@@ -66,7 +107,17 @@ impl LogprobTap {
         Self {
             top,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            rows: None,
         }
+    }
+
+    /// The readout of `token` from its full logits row. The row itself goes to the row file of a
+    /// scoring run.
+    pub fn read_row(&self, row: &[u16], dev: &DevSampleParams, token: i32) -> TokenLogprob {
+        if let Some(f) = &self.rows {
+            f.write(row);
+        }
+        row_logprobs_u16(row, dev, token, self.top)
     }
 
     pub fn push(&self, e: TokenLogprob) {
@@ -79,14 +130,43 @@ impl LogprobTap {
     }
 }
 
-const NBINS: usize = 1 << 16;
+/// How often each BF16 bit pattern occurs.
+type Counts = [u32; 1 << 16];
 
 thread_local! {
-    static COUNTS: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(vec![0u32; NBINS]);
+    static COUNTS: std::cell::RefCell<Box<Counts>> =
+        std::cell::RefCell::new(vec![0; 1 << 16].try_into().expect("one count per bit pattern"));
 }
 
-fn is_nan_bits(b: u16) -> bool {
-    (b & 0x7F80) == 0x7F80 && (b & 0x007F) != 0
+// TODO(rusty-bends-overhaul): every value above minus infinity that occurs is listed once with its
+// count, in strictly descending order (+0 before -0); minus infinity and NaN never are.
+/// The values above minus infinity that `each` counts, the largest first, with their counts.
+fn values(each: impl FnOnce(&mut Counts)) -> Vec<(u16, u32)> {
+    const PART: usize = 64;
+    COUNTS.with(|c| {
+        let mut counts = c.borrow_mut();
+        counts.fill(0);
+        each(&mut counts);
+        counts[0x7F81..0x8000].fill(0);
+        counts[0xFF80..].fill(0);
+        let mut out = Vec::new();
+        // the bits of a negative value grow with its size
+        let parts = (0..0x8000 / PART).rev().chain(0x8000 / PART..counts.len() / PART);
+        for part in parts {
+            let first = part * PART;
+            let of = &counts[first..first + PART];
+            if of.iter().fold(0, |any, n| any | n) == 0 {
+                continue;
+            }
+            let mut push = |i: usize| {
+                if of[i] > 0 {
+                    out.push(((first + i) as u16, of[i]));
+                }
+            };
+            if first < 0x8000 { (0..PART).rev().for_each(&mut push) } else { (0..PART).for_each(&mut push) }
+        }
+        out
+    })
 }
 
 /// The log-probability readout of one row of BF16 logits (`row`: the row's raw little-endian
@@ -108,104 +188,53 @@ pub fn row_logprobs_u16(
     token: i32,
     top: u64,
 ) -> TokenLogprob {
+    let mut out = TokenLogprob { token, logprob: f64::NEG_INFINITY, top: Vec::new() };
     if words.is_empty() {
-        return TokenLogprob {
-            token,
-            logprob: f64::NEG_INFINITY,
-            top: Vec::new(),
-        };
+        return out;
     }
-    let greedy = (dev.i[3] & F_GREEDY) != 0;
-    // (max logit, support threshold, 1 / T)
-    let (m, thr, inv_t) = if greedy {
-        let mut m = f32::NEG_INFINITY;
-        for &b in words {
-            if !is_nan_bits(b) {
-                m = m.max(f32::from_bits((b as u32) << 16));
-            }
+    let sampled = ((dev.i[3] & F_GREEDY) == 0).then(|| row_support(words, dev, 0, true));
+    let row = Row::new(words);
+    // The distribution: the entries of the support, or a greedy row's all. A token at -inf (banned
+    // by the logit bias, refused by the request's grammar) has probability 0 and is never an
+    // alternative.
+    let (m, thr, inv_t, values) = match &sampled {
+        Some(sup) => {
+            let each = |n: &mut Counts| sup.near.logits.iter().for_each(|l| n[(l.to_bits() >> 16) as usize] += 1);
+            (sup.max_logit, sup.thr, dev.f[0] as f64, values(each))
         }
-        (m, f32::NEG_INFINITY, 1.0f64)
-    } else {
-        let sup = row_support(words, dev, 0, true);
-        (sup.max_logit, sup.thr, dev.f[0] as f64)
+        None => {
+            let each = |n: &mut Counts| words.iter().for_each(|&b| n[usize::from(b)] += 1);
+            (row.max(), f32::NEG_INFINITY, 1.0, values(each))
+        }
     };
-    COUNTS.with(|c| {
-        let mut counts = c.borrow_mut();
-        counts.iter_mut().for_each(|x| *x = 0);
-        for &b in words {
-            counts[key_of_bits(b as u32) as usize] += 1;
-        }
-        // in the support: a non-NaN value above -inf and at least the threshold (compared as
-        // values, so -0 and +0 are one value, as in the sampler). A token at -inf (banned by
-        // the logit bias, refused by the request's grammar) has probability 0 and is never an
-        // alternative, also under greedy, whose threshold is -inf.
-        let in_support = |k: usize| -> bool {
-            let v = val_of_key(k as i32);
-            !v.is_nan() && v != f32::NEG_INFINITY && v >= thr
-        };
-        let md = m as f64;
-        let mut sum = 0.0f64;
-        let mut support: u64 = 0;
-        for k in (0..NBINS).rev() {
-            let cnt = counts[k];
-            if cnt == 0 || !in_support(k) {
-                continue;
-            }
-            support += cnt as u64;
-            let x = (val_of_key(k as i32) as f64 - md) * inv_t;
-            sum += cnt as f64 * x.exp();
-        }
-        let lse = sum.ln();
-        let lp_of = |bits: u16| -> f64 {
-            let k = key_of_bits(bits as u32) as usize;
-            if !in_support(k) {
-                return f64::NEG_INFINITY;
-            }
-            (val_of_key(k as i32) as f64 - md) * inv_t - lse
-        };
-        let logprob = match usize::try_from(token).ok().and_then(|i| words.get(i)) {
-            Some(&b) => lp_of(b),
-            None => f64::NEG_INFINITY,
-        };
-        // the alternatives: the highest support bins holding the first `want` tokens
-        let want = verified::lp_top_count(top, support) as usize;
-        let mut alts: Vec<(i32, f64)> = Vec::new();
-        if want > 0 {
-            let mut seen = 0usize;
-            let mut kmin = NBINS - 1;
-            for k in (0..NBINS).rev() {
-                if counts[k] == 0 || !in_support(k) {
-                    continue;
-                }
-                seen += counts[k] as usize;
-                kmin = k;
-                if seen >= want {
-                    break;
-                }
-            }
-            let floor = val_of_key(kmin as i32);
-            let mut cand: Vec<(f32, i32)> = words
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &b)| {
-                    let v = f32::from_bits((b as u32) << 16);
-                    let k = key_of_bits(b as u32) as usize;
-                    (!is_nan_bits(b) && v >= floor && in_support(k)).then_some((v, i as i32))
-                })
-                .collect();
-            cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            cand.truncate(want);
-            alts = cand
-                .into_iter()
-                .map(|(_, id)| (id, lp_of(words[id as usize])))
-                .collect();
-        }
-        TokenLogprob {
-            token,
-            logprob,
-            top: alts,
-        }
-    })
+    let scaled = |v: f32| (v as f64 - m as f64) * inv_t;
+    let (mut sum, mut support) = (0.0f64, 0);
+    for &(bits, n) in &values {
+        support += u64::from(n);
+        sum += n as f64 * scaled(bf16_to_f32(bits)).exp();
+    }
+    let lse = sum.ln();
+    let own = usize::try_from(token).ok().and_then(|i| words.get(i)).map(|&b| bf16_to_f32(b));
+    if let Some(v) = own.filter(|&v| v != f32::NEG_INFINITY && v >= thr) {
+        out.logprob = scaled(v) - lse;
+    }
+    // the alternatives: the highest values that hold the first `want` tokens
+    let want = verified::lp_top_count(top, support);
+    let mut seen = 0;
+    let least = values.iter().find(|&&(_, n)| {
+        seen += u64::from(n);
+        seen >= want
+    });
+    if let Some(&(bits, _)) = least.filter(|_| want > 0) {
+        let floor = bf16_to_f32(bits);
+        let mut near = sampled.map_or_else(|| row.from(floor), |sup| sup.near);
+        near.raise(floor);
+        let mut best: Vec<(f32, u32)> = near.logits.into_iter().zip(near.ids).collect();
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        best.truncate(want as usize);
+        out.top = best.into_iter().map(|(v, id)| (id as i32, scaled(v) - lse)).collect();
+    }
+    out
 }
 
 /// The readout of the first `used` rows of a launch's logits copy (`copy`: `t` rows of `rb`
@@ -283,7 +312,7 @@ pub fn logprob_json(lp: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
+    use crate::fp8::f32_to_bf16_rne;
     use crate::sampler::{sample_row, SampleParams};
 
     fn row(vals: &[f32]) -> Vec<u16> {
@@ -401,6 +430,34 @@ mod tests {
             }
             let mass: f64 = want.iter().filter(|l| l.is_finite()).map(|l| l.exp()).sum();
             assert!((mass - 1.0).abs() < 1e-9);
+        }
+    }
+
+    /// The readout is that of every entry looked at by itself, bit for bit: the distinct values in
+    /// descending order make the sum, and the alternatives are the first of a sorted support.
+    #[test]
+    fn the_readout_is_that_of_every_entry_by_itself() {
+        let bits = |f: f64| if f.is_nan() { u64::MAX } else { f.to_bits() };
+        for (r, w) in crate::sampler::whole::rows().iter().enumerate() {
+            for sp in crate::sampler::whole::settings() {
+                let dev = sp.to_dev(w.len() as u64);
+                let (m, thr, inv_t) = match sp.is_greedy() {
+                    true => (w.iter().fold(f32::NEG_INFINITY, |m, &b| m.max(bf16_to_f32(b))), f32::NEG_INFINITY, 1.0),
+                    false => (sample_row(w, &dev, 0, 0, true).state.max_logit, sample_row(w, &dev, 0, 0, true).thr, dev.f[0] as f64),
+                };
+                let mut support: Vec<(f32, i32)> = w.iter().map(|&b| bf16_to_f32(b)).zip(0..).filter(|e| e.0 >= thr && e.0 > f32::NEG_INFINITY).collect();
+                support.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let scaled = |v: f32| (v as f64 - m as f64) * inv_t;
+                let same = support.chunk_by(|a, b| a.0.to_bits() == b.0.to_bits());
+                let lse = same.fold(0.0f64, |sum, c| sum + c.len() as f64 * scaled(c[0].0).exp()).ln();
+                let want: Vec<_> = support.iter().take(5).map(|&(v, id)| (id, bits(scaled(v) - lse))).collect();
+                for token in [support.first().map_or(0, |e| e.1), 0, w.len() as i32 - 1, w.len() as i32, -1] {
+                    let got = row_logprobs_u16(w, &dev, token, 5);
+                    let own = support.iter().find(|e| e.1 == token).map_or(f64::NEG_INFINITY, |e| scaled(e.0) - lse);
+                    assert_eq!(bits(got.logprob), bits(own), "row {r}, token {token}, {sp:?}");
+                    assert_eq!(got.top.iter().map(|&(id, lp)| (id, bits(lp))).collect::<Vec<_>>(), want, "row {r}, {sp:?}");
+                }
+            }
         }
     }
 
@@ -541,5 +598,21 @@ mod tests {
         assert!(verified::lp_src_fits(16, rb, 16 * rb));
         assert!(!verified::lp_src_fits(16, rb, 16 * rb - 1));
         assert!(!verified::lp_src_fits(2, rb, rb));
+    }
+
+    #[test]
+    fn a_row_file_holds_every_scored_row_once() {
+        let path = std::env::temp_dir().join(format!("gaudium-rows-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(0) };
+        assert!(RowFile::create(&path).is_err(), "an existing file is never overwritten");
+        let dev = crate::engine::qwen3::samp_rt::dev_params(&Default::default(), 2);
+        let rows = [[0x3f80u16, 0], [0, 0x4000]];
+        for row in &rows {
+            assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));
+        }
+        assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(2));
+        assert_eq!(std::fs::read(&path).unwrap(), rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        std::fs::remove_file(&path).unwrap();
     }
 }

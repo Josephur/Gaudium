@@ -633,6 +633,7 @@ impl GenEngine for Proxy {
         let mut control = Control::new(p, prompt.len());
         let drafting = !request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?.is_empty();
         self.feed.begin(prompt.len(), self.profile.long_name, if drafting { "drafting" } else { "K=0" });
+        self.link.stay_awake(control.is_some());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
                 HOST_GENERATE
@@ -888,6 +889,7 @@ impl GenEngine for Proxy {
                 // and a lane whose rows the parent picks emits no token it did not pick.
                 let mut picked = vec![0u64; b];
                 let most = self.drafter.as_ref().and_then(|d| d.draft_k.iter().max()).map_or(1, |k| k + 1);
+                self.link.stay_awake(mask != 0);
                 let code = loop {
                     let tag = self.link.code().map_err(|e| e.to_string())?;
                     if tag != ROW {
@@ -1245,6 +1247,7 @@ fn serve_on_link(
         ));
     }
     loop {
+        link.stay_awake(false);
         srv.idle(&mut || link.waiting())?;
         let code = match link.code() {
             Ok(c) => c,
@@ -1291,6 +1294,7 @@ fn serve_session(
     link: &mut Link,
     srv: &mut dyn LaneServer,
 ) -> Reply<()> {
+    link.stay_awake(true);
     loop {
         match link.code().map_err(|e| e.to_string())? {
             LANE_SESSION_END => {
@@ -1381,6 +1385,7 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
 }
 
 fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()> {
+    link.stay_awake(true);
     let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
     let (tap, shows) = (first.params.insight.clone(), first.params.ghost.is_some());
     let (started, mut begun, mut read) = (Instant::now(), false, None);

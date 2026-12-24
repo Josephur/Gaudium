@@ -783,6 +783,26 @@ impl PrefixCache {
         self.ctx_rows
     }
 
+    /// The device rows `lo..hi` now hold those of `tokens`, a prompt of which more may follow: the table
+    /// describes what the device has of it from its first row on without a gap. Kept positions stay as
+    /// in [`Self::adopt_restored`]. No drafter ring belongs to it.
+    // (with a gap the held rows end with a tile, so that a step of several rows behind them, which
+    // other lanes make, ends inside the tile in front of `lo`)
+    // TODO(rusty-bends-overhaul): every held token is that of the row on the device, no position past
+    // the rows both prompts share is readable, and no row of the tile behind the held ones is one of
+    // `lo..hi`.
+    pub fn rows_brought(&mut self, tokens: &[i32], images: &[ImageId], (lo, hi): (u64, u64)) {
+        let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
+        for s in &mut self.slots {
+            s.state = pc_retain(s.state, cap, self.tile);
+        }
+        let rows = if lo <= cap { hi.max(cap) } else { cap / self.tile * self.tile }.min(tokens.len() as u64);
+        self.held = tokens[..rows as usize].to_vec();
+        self.held_images = images.iter().copied().filter(|im| im.start < rows).collect();
+        self.ring_from = rows;
+        self.cur_resume = 0;
+    }
+
     /// The device rows `[0, tokens.len())` are about to be replaced by a copy of the rows of
     /// `tokens` (a prompt kept in host memory): the table now describes that prompt. Kept
     /// positions stay where the old held prompt and the restored one are the same up to them

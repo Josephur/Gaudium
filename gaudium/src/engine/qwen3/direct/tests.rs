@@ -34,7 +34,7 @@ pub(super) fn model_8b_in(fp8: bool) -> (ModelSpec, DSpineCfg) {
 /// feed-forward blocks of some layers, the first and the last among them, in BF16.
 pub(super) fn forms_8b() -> [(&'static str, ModelSpec, DSpineCfg); 3] {
     let ((bf16, d16), (fp8, d8)) = (model_8b_in(false), model_8b_in(true));
-    let mixed = ModelSpec { bf16_mlp: [0, 6, 16, 35].into(), ..fp8.clone() };
+    let mixed = ModelSpec { bf16_sites: [0, 6, 16, 35].map(|l| format!("L{l}_h2")).into(), ..fp8.clone() };
     [("BF16", bf16, d16.clone()), ("FP8", fp8, d8), ("mixed", mixed, d16)]
 }
 

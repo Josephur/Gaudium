@@ -23,7 +23,7 @@ use super::super::{
     },
     Lease, Result,
 };
-use super::{load_h6, open_compact_session, open_ple, HIDDEN, VOCAB};
+use super::{firmware, load_h6, open_compact_session, open_ple, HIDDEN, VOCAB};
 use crate::engine::direct_owner::command::write_jsonl_result;
 use crate::engine::{mem_report::MemReport, qwen4::HostPle, qwen4_ple::PleContext, LaneView};
 use crate::live_report::LiveReporter;

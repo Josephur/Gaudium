@@ -21,7 +21,7 @@ is promoted. A positive `steps` count means learning has started. A positive
 | Direct target | Target weights | Single-lane context | With a draft checkpoint | Without one |
 | --- | --- | --- | --- | --- |
 | Qwen3.8-27B (`--q3-direct`) | BF16 or FP8 | any multiple of 4,096 up to 262,144 | Matching DSpine, K=7 or 15, or adaptive | Seed, K=7 or 15 |
-| Qwen4-35B-A3B (`--q4-direct`) | BF16 | Multiples of 4,096 through 1,048,576 | DFlash2, adaptive K=1, 3, 7 | Seed, K=1, 3 or 7 |
+| Qwen4-35B-A3B (`--q4-direct`) | BF16, FP8, or BF16 with FP8 experts | Multiples of 4,096 through 1,048,576 | DFlash2, adaptive K=1, 3, 7 | Seed, K=1, 3 or 7 |
 | Muse-Glimmer-1.5-30B (`--mg-direct`) | BF16, or FP8 dense weights | Up to 1,048,576 | Matching DFlash2 assistant, K=15 | Seed, K=15 |
 
 The limits are context capacities. The engine reserves 128 positions. At
@@ -239,9 +239,10 @@ than a short request on a server configured for the same capacity.
 
 ### Learn on parallel lanes
 
-The existing Direct BF16 text batch workers run at K=0. To collect verified
-training examples from several lanes, serve without a drafter, set
-`--parallel 2` or another supported lane count, and use a seed checkpoint.
+The Direct text batch workers run at K=0, over the weight formats their engine
+loads in several lanes. To collect verified training examples from several
+lanes, serve without a drafter, set `--parallel 2` or another supported lane
+count, and use a seed checkpoint.
 Each choice has its own history. A shared prompt is counted once. The runtime
 reports `teacher_only: true`, collects and trains, and can run autonomous
 lessons. It cannot measure speculative acceptance, validate, promote or

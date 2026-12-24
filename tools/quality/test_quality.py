@@ -163,6 +163,18 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("tokens scored", out)
 
+    def test_every_config_reads_and_the_shared_framed_texts_match_their_files(self):
+        here = os.path.dirname(os.path.abspath(quality.__file__))
+        shared = quality.read_config(os.path.join(here, "framed.json"))
+        for f in sorted(n for n in os.listdir(here) if n.startswith("variants") and n.endswith(".json")):
+            cfg = quality.read_config(os.path.join(here, f))
+            if cfg.get("framed"):
+                self.assertEqual([t["name"] for t in cfg["framed"]["texts"]], [t["name"] for t in shared["texts"]], f)
+        for t in shared["texts"]:
+            if not t["file"].startswith("{"):
+                with open(os.path.join(here, "data", t["file"]), "rb") as h:
+                    self.assertEqual(quality.hashlib.sha256(h.read()).hexdigest(), t["sha256"], t["name"])
+
     def test_framed_texts_are_pooled_and_known_ones_stand_beside_them(self):
         cfg = load_json(os.path.join(quality.HERE, "variants.json"))
         cfg["one_load"] = True

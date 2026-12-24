@@ -1350,9 +1350,9 @@ fn append_moe_sublayer_inner(
     };
 
     let consumer_fp8 = wpfx == lpfx
-        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_gate"))
-        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_up"))
-        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_down"));
+        && gb.fp8_matrix(&format!("{wpfx}W_gate"))
+        && gb.fp8_matrix(&format!("{wpfx}W_up"))
+        && gb.fp8_matrix(&format!("{wpfx}W_down"));
     let fuse_moe_act_fp8 = crate::engine::fp8_graph::fp8_moe_act_eligible(
         gb.fp8_weights(),
         consumer_fp8,
@@ -1509,7 +1509,7 @@ fn append_moe_sublayer_inner(
             None if use_mme_wave_fp8 => crate::engine::mme_moe::wave_geometry(ek, t, ne),
             None => None,
         };
-        if let Some(geom) = fp8_wave.filter(|_| gb.fp8_weights()) {
+        if let Some(geom) = fp8_wave.filter(|_| gb.fp8_matrix(&format!("{wpfx}W_down"))) {
             // Silicon A/B proved deferring FP8 `W_down` (`fp8_gemm_bf16`) after `last_w3` saves
             // 0.21-0.36 ms/step across K=0..7 by unblocking Wave 0 `W12` behind `moe_act_fp8`,
             // whereas BF16 `W_down` in `hybrid-moe-fp8` / BF16 already overlaps `mw_plan` +

@@ -1,4 +1,4 @@
-//! Direct-SCAL batch command of Qwen 4 35B-A3B (BF16): `--q4-direct-batch`, standalone JSONL.
+//! Direct-SCAL batch command of Qwen 4 35B-A3B (BF16 or converted FP8 weights): `--q4-direct-batch`, standalone JSONL.
 //! A single lane uses packed prompt rows and T=1 decode here. Two to 64 lanes are those of
 //! `--serve --parallel N` ([`super::live::lanes`]).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -11,6 +11,7 @@ use super::{line_bytes, packed, rows, Lease, Library, Result, RowsPlan};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane, Picks},
     direct_owner::Owner,
+    fp8_graph::WeightPrecision,
     host_pick::Picker,
     mem_report::MemReport,
     qwen4::{HostPle, KV_CHUNK},
@@ -58,7 +59,7 @@ fn ledger(plans: &Plans) -> (MemReport, u64) {
     r.add(
         crate::verified::HbmCat::CatWeights,
         "target-weights",
-        "qwen4 bf16 weights",
+        "qwen4 weights",
         layout.weights,
     );
     r.add(
@@ -188,31 +189,39 @@ pub(super) fn open_ple(
     Ok(ple)
 }
 
+/// The firmware several lanes open the card with.
+pub(in crate::engine::qwen4::direct) enum Firmware {
+    /// The staged profile of the alias, which the open verifies.
+    Staged(PathBuf),
+    Reports,
+    Compact,
+}
+
+/// Chooses the firmware from this process's environment. The card is not touched.
+// TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
+// a second device open after an authentication or initialization failure.
+pub(in crate::engine::qwen4::direct) fn firmware() -> std::result::Result<Firmware, String> {
+    if let Some(root) = crate::engine::direct_owner::staged_profile() {
+        return Ok(Firmware::Staged(root));
+    }
+    let Err(reports) = g2cf_exec::runtime::dag_report_preflight() else { return Ok(Firmware::Reports) };
+    g2cf_exec::runtime::dag_compact_preflight().map(|()| Firmware::Compact).map_err(|compact| {
+        format!("several Qwen4 lanes need --q4-direct-nic <profile directory>: unverified batch firmware (Reports: {reports}, Compact: {compact})")
+    })
+}
+
 pub(super) fn open_compact_session(
+    firmware: Firmware,
     dcfg: DagConfig,
     lease: &Lease,
 ) -> std::result::Result<DagSession, String> {
-    // A routed worker runs on its alias's staged profile, which `open` verifies.
-    let staged = crate::engine::direct_owner::staged_profile();
-    // TODO(rusty-bends-overhaul): Choose the firmware offline. Never attempt
-    // a second device open after an authentication or initialization failure.
-    let reports = staged.is_some() || match g2cf_exec::runtime::dag_report_preflight() {
-        Ok(()) => true,
-        Err(reports) => {
-            g2cf_exec::runtime::dag_compact_preflight().map_err(|compact|
-                format!("unverified batch firmware (Reports: {reports}, Compact: {compact})"))?;
-            false
-        }
-    };
     lease.before_program().map_err(|e| e.to_string())?;
     crate::engine::direct_hbm::check_free(dcfg.hbm_bytes.saturating_add(dcfg.shared_bytes))?;
-    let mut session = if let Some(root) = staged {
-        super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
-            &crate::engine::insight::direct::VerifiedArcs::default())
-    } else if reports {
-        DagSession::open_compact_mme_reports(dcfg)
-    } else {
-        DagSession::open_compact_mme(dcfg)
+    let mut session = match firmware {
+        Firmware::Staged(root) => super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
+            &crate::engine::insight::direct::VerifiedArcs::default()),
+        Firmware::Reports => DagSession::open_compact_mme_reports(dcfg),
+        Firmware::Compact => DagSession::open_compact_mme(dcfg),
     }.map_err(|e| format!("open batch SCAL session: {e}"))?;
     if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
         let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -252,7 +261,7 @@ impl Q4BatchLaneServer {
             ));
         }
         let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
-        spec.moe_routed = true;
+        let fp8 = super::super::decode::direct_precision(cfg, &mut spec, None).map_err(|e| e.to_string())?;
         let max_ctx = if cfg.max_ctx == 0 { KV_CHUNK } else { cfg.max_ctx };
         let plans = Plans::build(&spec, max_ctx, wide_prompt)?;
         let libraries = plans.libraries(&cfg.kernels_dir)
@@ -277,8 +286,9 @@ impl Q4BatchLaneServer {
             return Err("inconsistent Qwen4 batch memory plan".into());
         }
         crate::signals::register_direct()?;
+        let firmware = firmware()?;
         let mut owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, 1, &report, None)?;
-        let mut session = open_compact_session(dcfg, &owner.lease)?;
+        let mut session = open_compact_session(firmware, dcfg, &owner.lease)?;
         let mut panels = Vec::with_capacity(plans.steps.len());
         let opened = (|| -> std::result::Result<_, String> {
             session.install_h6(&coeffs).map_err(|e| e.to_string())?;
@@ -315,7 +325,7 @@ impl Q4BatchLaneServer {
             let t_up = Instant::now();
             owner.live.set_phase("loading", "uploading Direct-SCAL batch weights");
             let bindings = plan.bind(buf.model.span(), buf.scratch.span())?;
-            packed::upload(plan, &bindings, &store, &spec, &mut session, buf.model, &owner.lease, &owner.live)
+            packed::upload_with(plan, &bindings, &store, &spec, &fp8, &mut session, buf.model, &owner.lease, &owner.live)
                 .map_err(|e| format!("q4 batch upload weights: {e}"))?;
             eprintln!("[q4-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
 
@@ -674,6 +684,8 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let mut temperature: f32 = 0.0;
     let mut top_k: u64 = 0;
     let mut top_p: f32 = 1.0;
+    let mut precision = WeightPrecision::Bf16;
+    let (mut fp8_act, mut fp8_cache) = (None, None);
     let mut seed: u64 = 42;
     let mut seed_set = false;
     let mut dfusion_set = false;
@@ -717,6 +729,12 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 seed_set = true;
             }
             "--no-eos" => stop_on_eos = false,
+            "--precision" => {
+                let v = next(&mut i, a)?;
+                precision = WeightPrecision::parse(&v).ok_or_else(|| format!("unknown --precision value: {v}"))?;
+            }
+            "--fp8-act" => fp8_act = Some(PathBuf::from(next(&mut i, a)?)),
+            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next(&mut i, a)?)),
             "--q4-prompt-128" => {
                 if wide_prompt == WidePrompt::Rows256 {
                     return Err("cannot combine --q4-prompt-128 and --q4-prompt-256".into());
@@ -738,6 +756,9 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             return Err(
                 "paired Qwen4 DFlash2 refuses --q4-prompt-128/256 and --dfusion-* options".into(),
             );
+        }
+        if precision != WeightPrecision::Bf16 || fp8_act.is_some() || fp8_cache.is_some() {
+            return Err("paired Qwen4 DFlash2 runs BF16 weights: leave out --precision, --fp8-act and --fp8-cache".into());
         }
         return spec::run_cli(spec::SpecCliArgs {
             model_dir,
@@ -804,6 +825,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     let mut cfg = EngineConfig::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
     cfg.lanes = u64::from(lanes);
+    (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
     let teacher = BatchTeacher::open(df_args, &cfg, None)?;
     let drive = |srv: &mut dyn LaneServer| -> std::result::Result<(), String> {
         let mut replies = crate::engine::direct_owner::command::Replies::new(
@@ -890,6 +912,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    use super::super::super::decode::resolved_fp8_spec;
 
     #[test]
     fn prompt_and_teacher_forced_ids_fit_every_lane() {
@@ -956,11 +979,13 @@ mod admission_tests {
     #[test]
     fn one_lane_memory_includes_every_session_reservation() {
         let spec = crate::engine::qwen4::tests::spec_35b();
-        let plans = Plans::build(&spec, 4096, WidePrompt::Off).unwrap();
-        let (report, total) = ledger(&plans);
-        assert!(total == plans.reserved() && report.matches_plan(total));
-        let [weights, kv, state, scratch, other] = report.totals();
-        assert!(weights > 0 && kv > 0 && state > 0 && scratch > 0);
-        assert!(other >= (80 << 20) + H6_BYTES);
+        for spec in [spec, resolved_fp8_spec(false), resolved_fp8_spec(true)] {
+            let plans = Plans::build(&spec, 4096, WidePrompt::Off).unwrap();
+            let (report, total) = ledger(&plans);
+            assert!(total == plans.reserved() && report.matches_plan(total));
+            let [weights, kv, state, scratch, other] = report.totals();
+            assert!(weights > 0 && kv > 0 && state > 0 && scratch > 0);
+            assert!(other >= (80 << 20) + H6_BYTES);
+        }
     }
 }

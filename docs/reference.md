@@ -66,6 +66,7 @@ Usage:
                                             contain it. Exit 0 identical, 2 different. Host only
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
+  gaudium --detokenize <model_dir> <ids>   Text of comma-separated token ids
   gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
   gaudium --doctor                          Check Gaudi 2 host readiness without opening the
                                             card (kernel >= 6.8 iommu=pt, wedged D-state
@@ -98,9 +99,11 @@ Usage:
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
   gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>
-                          preflight <dir> | probe <dir> <H6>
+                          preflight <dir> | preflight-lanes | probe <dir> <H6>
                         Stage a private stock-scheduler profile or verify its
-                        process-local SCAL settings offline. Only probe opens
+                        process-local SCAL settings offline. preflight-lanes
+                        checks the firmware several Qwen4 lanes would open with
+                        when no --q4-direct-nic is given. Only probe opens
                         the leased card for NIC discovery and segmented HBM.
   gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
                                             Check one BF16 expert layer and its sum on
@@ -144,6 +147,13 @@ Usage:
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
   gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
+  gaudium --fp8-keep <what> <table> <new>   Copy an activation table so that an FP8 load keeps
+                        some matrices in BF16 (host only). <what> is a list like
+                        core,me:0-3: kinds of matrices, each with an optional range of
+                        layers. h: attention inputs, core: attention output, h2: the
+                        feed-forward block or shared expert, me: routed experts. Direct
+                        Qwen4 takes them all, dense Direct Qwen3 takes h2. A load
+                        refuses a table with a kind it cannot keep
   gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables
                                             are made from (BF16 caches, read back per prompt)
   gaudium --vision-suite <suite.json> [options] [-- <generate options>]
@@ -443,9 +453,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --circuit-breaker-snapshot <file>
                         Append one JSON line per trip or nudge to <file>
   --prefix-park-gb <GiB|id=GiB>
-                        Prefix parking, opt-in (default: off). An engine with one lane
-                        keeps up to <GiB> of device memory for prompts another
-                        conversation pushed off the lane: before a request overwrites
+                        Prefix parking, opt-in (default: off). An engine with one lane,
+                        and several lanes of Direct Qwen3.8, Muse Glimmer and
+                        Gemma 4, keep up to <GiB> of device memory for prompts another
+                        conversation pushed off a lane: before a request overwrites
                         the rows of the prompt the card holds, they are copied into a
                         parking slot on the card, with the recurrent state and the
                         drafter's context, and a later request of that conversation gets
@@ -480,11 +491,14 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
-                        the rest, in any later process. One lane of Direct Qwen3.8
-                        with a context above 4,096, of Direct Muse Glimmer, of
-                        Direct Gemma 4, or of Direct Qwen4. A file is taken only
+                        the rest, in any later process. Direct Qwen3.8 with a context
+                        above 4,096, Direct Muse Glimmer and Direct Gemma 4, with
+                        one or several lanes, and one lane of Direct Qwen4.
+                        Several lanes save and restore through host memory
+                        (--cache-ram) while the others reply. A file is taken only
                         by a load of the same build, checkpoint, drafter, kernels,
-                        weight and K/V formats, positions and prompt tiles, and only
+                        weight and K/V formats, positions and prompt tiles (not:
+                        the same context or number of lanes), and only
                         when every checksum holds; otherwise the log says why and the
                         prompt is read. A restored prompt skips the code that reads
                         prompts: never use one to qualify a change of that code (see
@@ -1163,6 +1177,10 @@ Engine environment variables:
                         workers of --q3-direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
                         HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
+  GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Muse Glimmer and
+                        Gemma 4 keep their prompts in the lanes alone, not on the
+                        card beside them (--prefix-park-gb), in host memory
+                        (--cache-ram) or on disk (--prompt-store). Default: they do.
   GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep
                         prompts in. The server sets it for each worker it starts:
                         what its other models have left of --cache-ram.
@@ -1519,8 +1537,8 @@ Generate options:
                         original Compact image.
   --q4-direct-model <id> With --serve, select a Direct alias (BF16, or
                         converted to fp8 or hybrid-moe-fp8). Repeatable.
-                        BF16 is the default. FP8's perplexity is 2.9 % above
-                        BF16's (experts only: 0.7 %).
+                        BF16 is the default. FP8's perplexity is 1.9 % above
+                        BF16's (experts only: 0.9 %).
                         Use reports and token. Supply a staged --q4-direct-nic
                         profile for NIC taps. --draft-model id=dir selects
                         adaptive DFlash2. With --dfusion-file, one lane and no
@@ -1641,6 +1659,8 @@ Generate options:
                         Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a
                         larger workspace.
                         Short tails use the regular panels. Off by default.
+                        Qwen4 weights: --precision bf16 (default), fp8 or
+                        hybrid-moe-fp8, with --fp8-act <file> and --fp8-cache <dir>.
                         For paired Qwen4 greedy DFlash2, add --draft-model <dir>
                         --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.
                         Supply an even request count. Each pair finishes before
@@ -2124,6 +2144,10 @@ Generate options:
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
                         from the first prompt, then the token-ID ones, then the text ones
+  --score-rows <file>   Write the full logits row of every position a --force-tokens-file
+                        forces to a new file, one after another as little-endian BF16:
+                        tools/quality/rows.py compares two such files (KL divergence,
+                        top token, margins). About 0.5 MB a position at 248,320 tokens
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that
@@ -2140,7 +2164,8 @@ and a `# texts:` line that says how the prompts were framed):
                         the model's answer and another user message (an embedding
                         model: as an embedding request carries it)
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
-  --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
+  --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
+                        longest prompt needs, with the engine's reserve)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache
   --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
@@ -2150,6 +2175,9 @@ and a `# texts:` line that says how the prompts were framed):
   --q3-direct <H6>      Calibrate Qwen3.8-27B, Qwen3.6-35B-A3B or Qwen3-8B on its
                         Direct-SCAL engine: the ordinary BF16 prompt programs, the
                         same operands read back
+  --q4-direct <H6>      Calibrate Qwen4-35B-A3B on its Direct-SCAL engine in the same
+                        way. The table has no sites of the routed experts (`me`),
+                        which scale their rows as they run there
   --check <table>       Measure only: how many values of the prompts each scale of this
                         table would clip. Fails when one clips or a site has no scale.
                         (Without it the table at --out, where there is one, is held

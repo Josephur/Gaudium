@@ -335,11 +335,14 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     // the plan, the programs and the weights keep the same blocks in BF16.
     if model.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
-        model.bf16_mlp = crate::engine::fp8_pack::load_act_table_kept(&path, &super::emitted(&model))
+        model.bf16_sites = crate::engine::fp8_pack::load_act_table_kept(&path, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
-        if model.is_moe() && !model.bf16_mlp.is_empty() {
+        if model.is_moe() && !model.bf16_sites.is_empty() {
             return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
+        }
+        if let Some(site) = model.bf16_sites.iter().find(|s| !s.ends_with("_h2")) {
+            return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
         }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
@@ -676,7 +679,12 @@ pub(crate) fn serving_plans(
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
+// TODO(rusty-bends-overhaul): the worker of several lanes is told the shelves its parent admitted.
 pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
+    if cfg.lanes > 1 {
+        // (their shelves are settled: `direct_lanes::lanes_config`)
+        return Ok(cfg.park_told.unwrap_or_default());
+    }
     let (source, _, model) = proposals(cfg)?;
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
@@ -742,6 +750,8 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
 
 /// `cfg` for several lanes ([`direct_lanes::lanes_config`]).
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
+    // (a prompt on disk is a kept position)
+    let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
     let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
     crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
@@ -843,8 +853,8 @@ pub(crate) fn load_with_transport(
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     let calib = Calibration::of(cfg, model.fp8_weights)?.map(|c| if model.is_moe() { c } else { c.keeping_mlp() });
-    if cfg.verbose && !model.bf16_mlp.is_empty() {
-        eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of layers {:?} stay in BF16, as the activation table says", model.bf16_mlp);
+    if cfg.verbose && !model.bf16_sites.is_empty() {
+        eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of {:?} stay in BF16, as the activation table says", model.bf16_sites);
     }
     let load = Load {
         remote,

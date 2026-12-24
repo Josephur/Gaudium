@@ -40,6 +40,15 @@ pub(crate) const STOPPED_BEFORE_OPEN: &str = "stop requested before Direct SCAL 
 pub(crate) const STOPPED_BETWEEN_PROGRAMS: &str = "stop requested between Direct SCAL programs";
 
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Set with the first [`Lease`] of this process, and never taken back.
+static GRANTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process never held a [`Lease`]. Every opener of the card holds one from before the
+/// open, so such a process has not touched the card.
+// TODO(rusty-bends-overhaul): a process that opened a card is never called untouched.
+pub(crate) fn card_untouched() -> bool {
+    !GRANTED.load(Ordering::Acquire)
+}
 pub(crate) struct Exclusive;
 
 impl Drop for Exclusive {
@@ -126,6 +135,7 @@ impl Lease {
             return Err(reason);
         }
         lease.verify()?;
+        GRANTED.store(true, Ordering::Release);
         Ok((exclusive, lease))
     }
 

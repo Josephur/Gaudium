@@ -119,6 +119,8 @@ pub struct GraphBuilder {
     /// [fp8] The quantisable weight matrices of this graph are `fp8_143` (`engine/fp8_graph.rs`).
     /// A build-time switch only: the tensors and nodes it leads to are what the fingerprint covers.
     fp8_weights: bool,
+    /// [fp8] The sites whose matrices stay in BF16 in an FP8 graph (`ModelSpec::bf16_sites`).
+    bf16_sites: std::collections::BTreeSet<String>,
     /// Rows the next decoder layer adds to its result (DeepStack).
     deep_rows: Option<String>,
     /// [mme-wave] Routed MoE layers of this graph use `G2CF_MME_INDIRECT_V1` Wave MME scheduling
@@ -186,6 +188,7 @@ impl GraphBuilder {
             user_exec_group: None,
             node_exec_orders: Vec::new(),
             fp8_weights: false,
+            bf16_sites: Default::default(),
             deep_rows: None,
             mme_wave: false,
             mme_rtr_sec: None,
@@ -258,6 +261,18 @@ impl GraphBuilder {
     /// [fp8] Whether the quantisable weight matrices of this graph are built as `fp8_143`.
     pub fn fp8_weights(&self) -> bool {
         self.fp8_weights
+    }
+
+    /// [fp8] The sites whose matrices this graph keeps in BF16 when the others are FP8.
+    pub fn keep_bf16_sites(&mut self, sites: &std::collections::BTreeSet<String>) {
+        self.bf16_sites.clone_from(sites);
+    }
+
+    /// [fp8] Whether this graph runs matrix `name` (`L3_W_o`) as `fp8_143`.
+    // TODO(rusty-bends-overhaul): a matrix is FP8 in the graph iff its packed bytes are.
+    pub fn fp8_matrix(&self, name: &str) -> bool {
+        use crate::engine::fp8_graph::{is_fp8_matrix, kept_in_bf16};
+        self.fp8_weights && is_fp8_matrix(name) && !kept_in_bf16(&self.bf16_sites, name)
     }
 
     /// [mme-wave] Selects Wave MME routed-MoE graph lowering (`engine/mme_moe.rs`).

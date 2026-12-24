@@ -54,7 +54,7 @@ impl Row for Draw {
             .copied()
             .map(u16::from_le_bytes)
             .collect();
-        if logits.iter().any(|x| x & 0x7f80 == 0x7f80) {
+        if !crate::logit_row::finite(&logits) {
             return Err("non-finite Direct batch logits".into());
         }
         let dev = self.params.to_dev(logits.len() as u64);
@@ -94,17 +94,16 @@ pub(super) fn sample_from(
     {
         return Err("invalid Direct batch logit rows".into());
     }
+    let pick = |r: usize| {
+        let start = (requests[r].lane() - first) * bytes;
+        requests[r].pick(&raw[start..start + vocab * 2])
+    };
+    // This thread draws as well: a draw is over before a thread has started on an idle core.
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(requests.len());
-        for request in requests {
-            let start = (request.lane() - first) * bytes;
-            let row = &raw[start..start + vocab * 2];
-            handles.push(scope.spawn(move || request.pick(row)));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().map_err(|_| "Direct sample thread failed")?)
-            .collect()
+        let others: Vec<_> = (1..requests.len()).map(|r| scope.spawn(move || pick(r))).collect();
+        let own = (!requests.is_empty()).then(|| pick(0));
+        let others = others.into_iter().map(|h| h.join().map_err(|_| "Direct sample thread failed")?);
+        own.into_iter().chain(others).collect()
     })
 }
 

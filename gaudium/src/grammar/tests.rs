@@ -1803,3 +1803,19 @@ fn many_literals_beside_a_pattern_compile_it_once() {
     assert!(accepts(&g, "\"k7\"") && refuses(&g, "\"k77\""));
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }
+
+/// Every id past the mask's own is refused too, and an admitted one keeps its logit.
+#[test]
+fn a_mask_refuses_every_id_it_does_not_admit() {
+    use super::constraint::Mask;
+    let admits: [fn(u32) -> bool; 4] = [|_| true, |_| false, |i| i % 3 == 1, |i| i / 64 % 2 == 0 && i != 70];
+    for admit in admits {
+        for (len, n) in [(200, 200), (128, 200), (200, 130), (64, 64)] {
+            let mask = Mask::of(len, (0..len as u32).filter(|&i| admit(i)));
+            let mut row: Vec<u16> = (0..n).collect();
+            mask.refuse(&mut row, 0xFF80);
+            let want = |i: u16| if mask.has(u32::from(i)) { i } else { 0xFF80 };
+            assert!(row.iter().zip(0..).all(|(&v, i)| v == want(i)), "{len} {n}");
+        }
+    }
+}

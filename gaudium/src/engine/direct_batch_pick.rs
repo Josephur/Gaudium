@@ -3,11 +3,11 @@
 use super::{
     direct_wire::{bad, Link},
     host_pick::Picker,
-    qwen3::ForkRecord,
+    qwen3::{park_tier::ParkReport, ForkRecord},
     teacher_force::Forcing,
     GenParams,
 };
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 pub(super) const ROW: u8 = 15;
 pub(super) struct Control {
@@ -36,7 +36,7 @@ impl Control {
     // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
     // there is one, and a fork is recorded exactly where the pick differs from it.
     pub fn pick_row(&mut self, p: &GenParams, row: &mut [u16], pos: u32, noise: u32) -> Result<i32, String> {
-        if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+        if !crate::logit_row::finite(row) {
             return Err("nonfinite logit row".to_owned());
         }
         let picked = self.picker.pick_at(p, row, pos, noise)?;
@@ -47,7 +47,7 @@ impl Control {
         }
         if let Some(tap) = &p.logprobs {
             let dev = super::qwen3::samp_rt::dev_params(p, row.len() as u64);
-            tap.push(crate::logprobs::row_logprobs_u16(row, &dev, token, tap.top));
+            tap.push(tap.read_row(row, &dev, token));
         }
         Ok(token)
     }
@@ -66,21 +66,7 @@ impl Control {
         if n == 0 || n != vocab || self.error.is_some() {
             return Err(bad("invalid batch host readout"));
         }
-        let mut bytes = vec![
-            0;
-            usize::try_from(n)
-                .ok()
-                .and_then(|n| n.checked_mul(2))
-                .ok_or_else(|| bad("row overflow"))?
-        ];
-        link.read.read_exact(&mut bytes)?;
-        let mut row: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
+        let mut row = link.recv_bf16(usize::try_from(n).map_err(|_| bad("row overflow"))?)?;
         let pos = u32::try_from(position).map_err(|_| bad("batch position overflow"))?;
         let noise = if predicted {
             pos
@@ -157,7 +143,7 @@ impl HostRows<'_> {
         w.send_u64(vocab as u64)?;
         w.write.write_all(row)?;
         w.flush()?;
-        match w.recv_i32()? {
+        match w.recv_pick()? {
             -1 => Ok(None),
             t if (t as usize) < vocab => Ok(Some(t)),
             _ => Err(bad("invalid host batch token")),
@@ -182,6 +168,8 @@ pub(super) struct Lane<T, A = ()> {
     /// Rows of the prompt that were not read again, and tokens it shared with the prompt they are of.
     pub reused: [usize; 2],
     pub drafts: Drafts,
+    /// What parking did for it (`None`: the load parks nothing).
+    pub park: Option<ParkReport>,
 }
 
 /// The drafts of a request, step by step.
@@ -218,6 +206,7 @@ impl<T, A> Lane<T, A> {
             steps: 0,
             reused: [0; 2],
             drafts: Drafts::default(),
+            park: None,
         }
     }
 
@@ -244,7 +233,7 @@ impl<T, A> Lane<T, A> {
             .first_tok_at
             .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
-        let mut r = GenReport::default();
+        let mut r = GenReport { park: st.park, ..GenReport::default() };
         r.prompt_tokens = st.prompt.len();
         r.ttft_ms = ttft_ms;
         r.prefill_tok_s = if ttft_ms > 0.0 {

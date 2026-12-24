@@ -291,21 +291,25 @@ pub(super) fn run(
                 cfg.max_ctx,
             )?;
             let ple_before = ple.direct_stats();
-            let done = owner.generate(
-                &request.prompt,
-                &request.images,
-                &request.params,
-                k,
-                cfg.pinned.is_none()
-                    && k != 0
-                    && request.params.force_draft_k.is_none()
-                    && request.params.spec_k.is_none(),
-                budget,
-                remote,
-                taps.as_mut(),
-                || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
-                |id| request.token(id),
-            );
+            let done = match &load.calib {
+                // (a calibration load reads its prompts and generates nothing)
+                Some(cal) => owner.calibrate(&request.prompt, cal, &request.cancel),
+                None => owner.generate(
+                    &request.prompt,
+                    &request.images,
+                    &request.params,
+                    k,
+                    cfg.pinned.is_none()
+                        && k != 0
+                        && request.params.force_draft_k.is_none()
+                        && request.params.spec_k.is_none(),
+                    budget,
+                    remote,
+                    taps.as_mut(),
+                    || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
+                    |id| request.token(id),
+                ),
+            };
             ple.log_direct_request_delta(&ple_before);
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
@@ -453,8 +457,14 @@ fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
     let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
     let (model, drafter, kernels) = (var("GAUDIUM_QWEN4_DIR")?, var("GAUDIUM_DFLASH2_DIR")?, var("GAUDIUM_KERNELS")?);
     let base = crate::engine::model_spec(&model)?;
-    for (label, dense, experts) in [("bf16", false, false), ("fp8", true, true), ("hybrid", false, true)] {
+    // FP8 with one kind of matrix, and with a few layers, in BF16
+    let every = |site: &str| (0..base.n_layers as usize).map(|l| format!("L{l}_{site}")).collect::<std::collections::BTreeSet<_>>();
+    let some = ["L0_h", "L0_core", "L0_h2", "L3_core", "L7_h2", "L39_h", "L0_me", "L5_me", "L39_me"].map(str::to_owned).into();
+    let forms = [("bf16", false, false, Default::default()), ("fp8", true, true, Default::default()), ("hybrid", false, true, Default::default()),
+        ("fp8, BF16 h", true, true, every("h")), ("fp8, BF16 core", true, true, every("core")), ("fp8, BF16 h2", true, true, every("h2")), ("fp8, some BF16", true, true, some)];
+    for (label, dense, experts, kept) in forms {
         let mut spec = base.clone();
+        spec.bf16_sites = kept;
         spec.moe_routed = true;
         spec.fp8_weights = dense;
         spec.fp8_moe_experts = experts;
