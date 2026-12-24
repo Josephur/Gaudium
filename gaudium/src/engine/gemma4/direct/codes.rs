@@ -7,7 +7,7 @@
 //! The embedding table, which is the readout, the norms, the image embedder and the drafter stay
 //! in BF16.
 use super::plan::Mat;
-use crate::engine::fp8_onescale::{layer_table, load_matrix, Fp8Files, LayerKb};
+use crate::engine::fp8_onescale::{layer_table, load_matrix, Codes, Fp8Files, LayerKb};
 use crate::engine::fp8_pack::layer_act;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::Gemma4Packer;
@@ -47,14 +47,14 @@ fn own(ka: i32) -> LayerKb {
 }
 
 /// Hands the codes of layer `l`'s matrices to `put` and returns the layer's scale table.
-pub(super) fn layer(files: &Fp8Files, d: &G4Dims, l: usize, mats: &[(Mat, &str)], pk: &Gemma4Packer<'_>, put: &mut dyn FnMut(Mat, &[u8]) -> Result<()>) -> Result<Vec<u8>> {
+pub(super) fn layer(files: &Fp8Files, d: &G4Dims, l: usize, mats: &[(Mat, &str)], pk: &Gemma4Packer<'_>, put: &mut dyn FnMut(&str, Mat, Codes) -> Result<()>) -> Result<Vec<u8>> {
     let ka = exponents(&files.act, d, l)?;
     let mut kb = own(ka[0]);
     for &(m, x) in mats {
         let name = format!("L{l}_{x}");
         let [n, k] = m.src.map(|v| v as usize);
         let (w8, e) = load_matrix(files.cache.as_deref(), &name, n, k, || pk.pack_weight(&name))?;
-        put(m, w8.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+        put(&name, m, w8)?;
         match x {
             "W_qg" => kb.q = e,
             "W_k" => kb.k = e,

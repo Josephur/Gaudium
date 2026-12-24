@@ -19,9 +19,12 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::base64;
 use crate::json::JsonValue;
 
+use super::chat::last_user;
 use super::conn::Conn;
+use super::documents::{last_own_message, newest_first, unread};
 use super::file_store::{is_media_type, FileError, FileMeta, FileStore, Owner};
 use super::multipart::{boundary, BodyReader, Multipart};
 use super::readout::jq;
@@ -601,29 +604,6 @@ fn send_content(stream: &mut Conn, m: &FileMeta, mut f: std::fs::File) {
 // file_id sources
 // ------------------------------------------------------------------------------------------------
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let v = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        s.push(B64[(v >> 18) as usize] as char);
-        s.push(B64[((v >> 12) & 63) as usize] as char);
-        s.push(if c.len() > 1 {
-            B64[((v >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        s.push(if c.len() > 2 {
-            B64[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    s
-}
 
 /// Whether `mime` (an essence, lower case) is a text type: the file is UTF-8 text.
 pub(super) fn is_text(mime: &str) -> bool {
@@ -707,7 +687,7 @@ impl Resolver<'_> {
             obj(vec![
                 ("type", s("base64")),
                 ("media_type", s(&meta.mime_type)),
-                ("data", JsonValue::Str(base64(&bytes))),
+                ("data", JsonValue::Str(base64::encode(&bytes))),
             ])
         } else {
             // a document of any type stays its bytes here: the request's document expansion
@@ -715,13 +695,14 @@ impl Resolver<'_> {
             obj(vec![
                 ("type", s("base64")),
                 ("media_type", s(&meta.mime_type)),
-                ("data", JsonValue::Str(base64(&bytes))),
+                ("data", JsonValue::Str(base64::encode(&bytes))),
             ])
         };
         Ok(())
     }
 
-    fn message_blocks(&self, blocks: &mut [JsonValue], path: &str) -> Result<(), String> {
+    /// `current`: the blocks came with the last user message; a tool's result never does.
+    fn message_blocks(&self, blocks: &mut [JsonValue], current: bool, in_results: bool, path: &str, told: &mut Vec<String>) -> Result<(), String> {
         for (i, b) in blocks.iter_mut().enumerate() {
             let p = format!("{path}.{i}");
             let kind = b
@@ -731,13 +712,14 @@ impl Resolver<'_> {
                 .to_string();
             match kind.as_str() {
                 "image" | "document" => {
-                    if let Some(src) = get_mut(b, "source") {
-                        self.message_source(src, kind == "image", &format!("{p}.source"))?;
+                    let read = get_mut(b, "source").map_or(Ok(()), |src| self.message_source(src, kind == "image", &format!("{p}.source")));
+                    if let Err(e) = read {
+                        unread(b, current, "text", e, told)?;
                     }
                 }
                 "tool_result" => {
                     if let Some(JsonValue::Array(inner)) = get_mut(b, "content") {
-                        self.message_blocks(inner, &format!("{p}.content"))?;
+                        self.message_blocks(inner, in_results, in_results, &format!("{p}.content"), told)?;
                     }
                 }
                 _ => {}
@@ -758,7 +740,7 @@ impl Resolver<'_> {
         };
         let (meta, bytes) = self.read(&id, path)?;
         *part = if meta.mime_type.starts_with("image/") {
-            let url = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let url = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("image_url")),
                 ("image_url", obj(vec![("url", JsonValue::Str(url))])),
@@ -766,13 +748,13 @@ impl Resolver<'_> {
         } else if is_text(&meta.mime_type) {
             // read by the request's document expansion, counted with its other documents;
             // without a filename, so its text reads as the file's text alone
-            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let data = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("file")),
                 ("file", obj(vec![("file_data", JsonValue::Str(data))])),
             ])
         } else {
-            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let data = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("file")),
                 (
@@ -800,7 +782,7 @@ impl Resolver<'_> {
         };
         let (meta, bytes) = self.read(&id, path)?;
         *part = if meta.mime_type.starts_with("image/") {
-            let url = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let url = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("input_image")),
                 ("image_url", JsonValue::Str(url)),
@@ -808,13 +790,13 @@ impl Resolver<'_> {
         } else if is_text(&meta.mime_type) {
             // read by the request's document expansion, counted with its other documents;
             // without a filename, so its text reads as the file's text alone
-            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let data = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("input_file")),
                 ("file_data", JsonValue::Str(data)),
             ])
         } else {
-            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            let data = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
             obj(vec![
                 ("type", s("input_file")),
                 ("filename", s(&meta.filename)),
@@ -833,22 +815,25 @@ fn resolver<'a>(state: &'a AppState, req: &HttpRequest) -> Resolver<'a> {
     }
 }
 
-/// A Messages request body with its `file` sources resolved.
+/// A Messages request body with its `file` sources resolved. Like the other two, it returns the files
+/// left out (`documents::unread`).
 pub(super) fn resolve_messages(
     state: &AppState,
     req: &HttpRequest,
     body: &mut JsonValue,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let r = resolver(state, req);
+    let mut told = Vec::new();
     let Some(JsonValue::Array(msgs)) = get_mut(body, "messages") else {
-        return Ok(());
+        return Ok(told);
     };
-    for (i, m) in msgs.iter_mut().enumerate() {
-        if let Some(JsonValue::Array(blocks)) = get_mut(m, "content") {
-            r.message_blocks(blocks, &format!("messages.{i}.content"))?;
+    let last = last_own_message(msgs);
+    for (i, current) in newest_first(msgs.len(), last) {
+        if let Some(JsonValue::Array(blocks)) = get_mut(&mut msgs[i], "content") {
+            r.message_blocks(blocks, current, last.is_none(), &format!("messages.{i}.content"), &mut told)?;
         }
     }
-    Ok(())
+    Ok(told)
 }
 
 /// A chat-completions request body with its `file_id` parts resolved.
@@ -856,21 +841,24 @@ pub(super) fn resolve_chat(
     state: &AppState,
     req: &HttpRequest,
     body: &mut JsonValue,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let r = resolver(state, req);
+    let mut told = Vec::new();
     let Some(JsonValue::Array(msgs)) = get_mut(body, "messages") else {
-        return Ok(());
+        return Ok(told);
     };
-    for (i, m) in msgs.iter_mut().enumerate() {
-        if let Some(JsonValue::Array(parts)) = get_mut(m, "content") {
+    for (i, current) in newest_first(msgs.len(), last_user(msgs)) {
+        if let Some(JsonValue::Array(parts)) = get_mut(&mut msgs[i], "content") {
             for (j, p) in parts.iter_mut().enumerate() {
                 if p.get("type").and_then(JsonValue::as_str) == Some("file") {
-                    r.chat_part(p, &format!("messages.{i}.content.{j}"))?;
+                    if let Err(e) = r.chat_part(p, &format!("messages.{i}.content.{j}")) {
+                        unread(p, current, "text", e, &mut told)?;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(told)
 }
 
 /// A Responses request body with its `input_file` parts that name uploaded files resolved.
@@ -878,21 +866,24 @@ pub(super) fn resolve_responses(
     state: &AppState,
     req: &HttpRequest,
     body: &mut JsonValue,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let r = resolver(state, req);
+    let mut told = Vec::new();
     let Some(JsonValue::Array(items)) = get_mut(body, "input") else {
-        return Ok(());
+        return Ok(told);
     };
-    for (i, item) in items.iter_mut().enumerate() {
-        if let Some(JsonValue::Array(parts)) = get_mut(item, "content") {
+    for (i, current) in newest_first(items.len(), last_user(items)) {
+        if let Some(JsonValue::Array(parts)) = get_mut(&mut items[i], "content") {
             for (j, p) in parts.iter_mut().enumerate() {
                 if p.get("type").and_then(JsonValue::as_str) == Some("input_file") {
-                    r.responses_part(p, &format!("input[{i}].content[{j}]"))?;
+                    if let Err(e) = r.responses_part(p, &format!("input[{i}].content[{j}]")) {
+                        unread(p, current, "input_text", e, &mut told)?;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(told)
 }
 
 #[cfg(test)]
@@ -927,13 +918,10 @@ mod tests {
     }
 
     #[test]
-    fn dates_and_base64() {
+    fn dates() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_744_742_244), "2025-04-15T18:37:24Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(base64(b"hello"), "aGVsbG8=");
-        assert_eq!(base64(b"hi!"), "aGkh");
-        assert_eq!(base64(b"h"), "aA==");
     }
 
     #[test]

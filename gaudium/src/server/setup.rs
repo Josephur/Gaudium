@@ -66,18 +66,30 @@ fn a_tap_is_offered_where_the_options_and_the_engine_give_it() {
     assert_eq!(spare_nic_bits(), 7, "each of the three runs on a NIC engine");
 }
 
+/// Names this server process: its first use in milliseconds since 1970. A process id would come
+/// back after a restart of the container.
+fn instance() -> u128 {
+    static AT: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+    })
+}
+
 pub(super) fn catalog(state: &AppState) -> String {
     let rows = state.models.iter().enumerate().map(|(idx, m)| {
         let (path, kind, _) = state.planned_drafter(idx).unwrap_or_default();
         // the size the picker changes: the model's total over its slots
         let budget = ctx_budget::CtxBudget::of(&state.cfg, &m.id);
         let total = if budget.slots > 1 { budget.total } else { m.max_ctx };
+        // the largest size that can be asked for (over the slots) and what the checkpoint offers one request
+        let cap = context::cap_of(registry::served(state), &m.id, m.n_ctx_max);
         let taps = available(state, idx);
         let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{},"slots":{}}}"#,
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
-            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps, total, budget.slots)
+            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps, total,
+            m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots)
     }).collect::<Vec<_>>();
-    format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), std::process::id())
+    format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), instance())
 }

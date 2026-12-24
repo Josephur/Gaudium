@@ -326,6 +326,7 @@ pub fn tiled_spec(
         temporal: 1,
         merge: d.merge,
         out_hidden: d.out,
+        deepstack: vec![],
         n_pos: d.grid * d.grid,
         gelu_tanh: false,
         gelu_bf16: false,

@@ -12,6 +12,9 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm, 
 
 /// Widest column group of the repeated long walk.
 const REPEAT_COLUMNS: u32 = 32768;
+/// Widest panel of a product beside routed experts: the matrix engine of an owner that routes them
+/// takes no wider one (`Gemm::requires_stock_tiling`).
+pub(crate) const ROUTED_COLUMNS: u32 = 8192;
 /// Fewest columns the long walk repeats over: a narrower product is one or two column blocks.
 const REPEAT_FROM: u32 = 2048;
 /// Lines of A a port of the matrix engine holds through a repeated walk, which gives each of its
@@ -49,24 +52,35 @@ fn codes(s: Span, pitch: u32) -> Fp8Matrix {
 }
 
 /// Plans one product over dense BF16 views: A `[m][k]`, B `[n][k]`, C `[m][n]`.
-pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
+pub(crate) fn bf16_nk(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<Gemm, LayoutError> {
+    bf16_nk_by(REPEAT_COLUMNS, m, k, n, spans)
+}
+
+/// [`bf16_nk`] in panels of at most `columns` columns.
+pub(crate) fn bf16_nk_by(columns: u32, m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
     let (a, b, c) = (view(a, k), view(b, k), view(c, n));
-    walk(if panel(m) { Gemm::bf16_panel_nk(m, k, n, a, b, c)? } else { Gemm::bf16_long_nk(m, k, n, a, b, c)? })
+    walk(if panel(m) { Gemm::bf16_panel_nk(m, k, n, a, b, c)? } else { Gemm::bf16_long_nk(m, k, n, a, b, c)? }, columns)
 }
 
 /// [`bf16_nk`] with A and B in FP8-143.
-pub(crate) fn fp8_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
-    let (a, b, c) = (codes(a, k), codes(b, k), view(c, n));
-    walk(if panel(m) { Gemm::fp8_143_panel_nk(m, k, n, a, b, c)? } else { Gemm::fp8_143_long_nk(m, k, n, a, b, c)? })
+pub(crate) fn fp8_nk(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<Gemm, LayoutError> {
+    fp8_nk_by(REPEAT_COLUMNS, m, k, n, spans)
 }
 
-/// The traversal of a panel or long product of `m` rows and `n` columns.
-fn walk(g: Gemm) -> Result<Gemm, LayoutError> {
+/// [`fp8_nk`] in panels of at most `columns` columns.
+pub(crate) fn fp8_nk_by(columns: u32, m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Gemm, LayoutError> {
+    let (a, b, c) = (codes(a, k), codes(b, k), view(c, n));
+    walk(if panel(m) { Gemm::fp8_143_panel_nk(m, k, n, a, b, c)? } else { Gemm::fp8_143_long_nk(m, k, n, a, b, c)? }, columns)
+}
+
+/// The traversal of a panel or long product of `m` rows and `n` columns, in panels of at most
+/// `columns`.
+fn walk(g: Gemm, columns: u32) -> Result<Gemm, LayoutError> {
     let [m, k, n] = g.dimensions();
     if panel(m) {
         let height = if m.is_multiple_of(512) { 512 } else { 256 };
         // The last column block clips to N.
-        g.with_panel_walk(height, n.next_multiple_of(512).min(REPEAT_COLUMNS), false).ok_or(LayoutError::Columns)
+        g.with_panel_walk(height, n.next_multiple_of(512).min(columns), false).ok_or(LayoutError::Columns)
     } else if repeats(m, k, n, g.input().bytes()) {
         g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns)
     } else {
@@ -96,10 +110,82 @@ pub(crate) fn f32_rows(m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [Span
     Ok(out)
 }
 
+/// The product of [`f32_rows`] as products of one tile each: at most `tile[0]` rows by `tile[1]`
+/// columns, all rows of the first columns, then all rows of the next. C holds the column blocks one
+/// after another, each a dense `[m][tile[1]]`; where one block holds all columns that is the plain
+/// `[m][n]`.
+///
+/// One-tile products share descriptor lists. A program outside a tiled window spends a list, a
+/// completion and at least one command page on every tile of a larger product.
+// TODO(rusty-bends-overhaul): the products cover every row and column once, no two write the same
+// bytes, each has one tile, and each reduces over the whole K.
+pub(crate) fn f32_tiles(m: u32, k: u32, n: u32, layout: BLayout, tile: [u32; 2], [a, b, c]: [Span; 3]) -> Result<Vec<Fp32Gemm>, LayoutError> {
+    let [rows, columns] = tile;
+    // (columns of a K x N operand B do not lie together)
+    if rows == 0 || columns == 0 || !n.is_multiple_of(columns) || layout == BLayout::Kn && columns != n {
+        return Err(LayoutError::Columns);
+    }
+    let part = |s: Span, first: u64, count: u64, bytes: u64| s.subspan(first * bytes, count * bytes).map_err(|_| LayoutError::Capacity);
+    let (row_a, row_c, pitch_b) = (u64::from(k) * 2, u64::from(columns) * 4, if layout == BLayout::Nk { k } else { n });
+    let mut out = Vec::with_capacity((m.div_ceil(rows) * (n / columns)) as usize);
+    for j in 0..n / columns {
+        let b = if layout == BLayout::Nk { part(b, u64::from(j * columns), columns.into(), row_a)? } else { b };
+        for first in (0..m).step_by(rows as usize) {
+            let own = rows.min(m - first);
+            let a = part(a, first.into(), own.into(), row_a)?;
+            let c = part(c, u64::from(j) * u64::from(m) + u64::from(first), own.into(), row_c)?;
+            let g = Fp32Gemm::new(own, k, columns, layout, view(a, k), view(b, pitch_b), Fp32Matrix::new(c.address(), c.bytes(), columns))?;
+            // Up to 64 rows are one tile as they are. More take the walk that reads them in one go.
+            let g = match layout {
+                _ if own <= 64 => g,
+                BLayout::Nk => g.with_row_block(own).ok_or(LayoutError::Columns)?,
+                BLayout::Kn => g.with_split_rows().ok_or(LayoutError::Columns)?,
+            };
+            if g.tile_count() != 1 {
+                return Err(LayoutError::Columns);
+            }
+            out.push(g);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use g2cf_exec::arena::Arena;
+
+    /// One tile each, in order, every row and column once and without a hole.
+    #[test]
+    fn a_product_in_one_tile_parts_covers_it_once() {
+        // (index scores, chunk scores, chunk values, a last block of fewer rows)
+        for (m, k, n, layout, tile) in [
+            (2048, 128, 65_536, BLayout::Nk, [64, 4096]),
+            (2048, 256, 4096, BLayout::Nk, [512, 4096]),
+            (2048, 4096, 256, BLayout::Kn, [512, 256]),
+            (100, 128, 8192, BLayout::Nk, [64, 4096]),
+        ] {
+            let [a, b, c] = f32_spans(m, k, n);
+            let parts = f32_tiles(m, k, n, layout, tile, [a, b, c]).unwrap_or_else(|e| panic!("{m}x{k}x{n}: {e:?}"));
+            assert_eq!(parts.len() as u32, m.div_ceil(tile[0]) * (n / tile[1]));
+            let mut end = c.address();
+            for (i, p) in parts.iter().enumerate() {
+                let [rows, _, columns] = p.dimensions();
+                let ([pa, pb, pc], i) = (p.matrix_spans(), i as u32);
+                let (row, column) = (i % m.div_ceil(tile[0]) * tile[0], i / m.div_ceil(tile[0]) * tile[1]);
+                assert_eq!((p.tile_count(), columns, rows), (1, tile[1], tile[0].min(m - row)));
+                assert_eq!(pa.0, a.address() + u64::from(row) * u64::from(k) * 2);
+                assert_eq!(pb.0, b.address() + u64::from(column) * u64::from(k) * 2);
+                assert_eq!(pc.0, end);
+                end += pc.1;
+            }
+            assert_eq!(end, c.address() + c.bytes());
+        }
+        let s = f32_spans(64, 4096, 256);
+        for (layout, tile) in [(BLayout::Kn, [64, 128]), (BLayout::Nk, [64, 100]), (BLayout::Nk, [0, 256])] {
+            assert!(f32_tiles(64, 4096, 256, layout, tile, s).is_err(), "{tile:?}");
+        }
+    }
 
     fn spans(m: u32, k: u32, n: u32) -> [Span; 3] {
         let a = u64::from(m) * u64::from(k) * 2;

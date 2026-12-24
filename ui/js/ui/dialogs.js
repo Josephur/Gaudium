@@ -172,12 +172,11 @@ function visionLine(props) {
   return parts.join(' · ');
 }
 
-export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose, onAction, onEngine, now, engineAt, desc, props }) {
+export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose, onAction, jobs, job, loading, online, now, engineAt, desc, props }) {
   const guard = useRef({});
   const confirm = useRef(null);
   const dismiss = () => {
     if (confirm.current?.open) { confirm.current.close(); return; }
-    if (guard.current.pending) return;
     if (guard.current.dirty) confirm.current.showModal();
     else onClose();
   };
@@ -199,7 +198,7 @@ export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose,
       <div class="df-row"><button class="btn primary" autofocus onClick=${() => confirm.current.close()}>Keep editing</button>
         <button class="btn" onClick=${() => { confirm.current.close(); onClose(); }}>Discard and return</button></div>
     </dialog>
-    ${e.models?.length ? html`<${ModelSetup} engine=${e} guard=${guard} onEngine=${onEngine} />` : null}
+    ${e.models?.length ? html`<${ModelSetup} engine=${e} guard=${guard} jobs=${jobs} job=${job} info=${loading} online=${online} now=${now} />` : null}
     ${e.last_error && st === 'failed' && html`<div role="alert">${e.last_error}</div>`}
     <details class="engine-details"><summary>Card & queue details</summary>
     <div class="df-row">${e.available ? html`

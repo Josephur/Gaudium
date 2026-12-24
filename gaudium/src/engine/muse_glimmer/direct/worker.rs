@@ -31,8 +31,20 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.hbm_bytes()
     }
 
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix_stats()
+    }
+
+    fn prefix_stats_of(&self, lane: usize) -> Option<PrefixStats> {
+        self.prefix_stats_of(lane)
+    }
+
     fn clear_all(&mut self) {
         self.clear_all();
+    }
+
+    fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
+        self.save_idle(stop).map_err(|e| e.to_string())
     }
 
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize],
@@ -378,9 +390,11 @@ pub(crate) fn start_with_grant(
 ) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
+        // (the worker keeps the positions it is told)
+        let cfg = &super::engine::kept_config(cfg, false)?;
         return direct_batch_worker::start_with_grant(BATCH, cfg, h6, None, grant, |cfg, lanes| {
             let (report, total) = super::batch::plan_report_batch_mode(
-                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights,
+                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights, cfg.prefix_slots,
             )?;
             Ok((spec, report, total))
         });
@@ -419,6 +433,7 @@ pub(crate) fn start_with_grant(
         None => direct_owner::stock_environment(&mut cmd)?,
     }
     let open = direct_owner::configure(&mut cmd, grant)?;
+    crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0);
     if cfg.load_stop.asked() {
         return Err(crate::engine::direct_load::STOPPED.into());
     }
@@ -504,7 +519,10 @@ pub(crate) fn start_with_grant(
     match init {
         // Ready in the moment it was asked to stop: the proxy closes it as it drops.
         Ok(Ok(())) if cfg.load_stop.asked() => Err(crate::engine::direct_load::STOPPED.into()),
-        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => {
+            crate::media::native::loan::offer(proxy.child.id());
+            Ok(Box::new(proxy))
+        }
         Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => Err(e),
         Err(e) => Err(format!("start Muse Glimmer Direct worker: {e}")),
@@ -513,6 +531,7 @@ pub(crate) fn start_with_grant(
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        crate::media::native::loan::withdraw(self.child.id());
         // A request left running by a broken link stops at its next boundary
         // (an idle one-lane child skips the stale cancel), so the child can
         // drain and close its device instead of being killed mid-launch.
@@ -706,8 +725,9 @@ fn drive(
                 insight.push(taps::read_frame(&mut link.read, kind, expect)?);
             }
             DONE => {
-                let report = link.recv_report(Some(generated))?;
+                let mut report = link.recv_report(Some(generated))?;
                 let prefix = link.recv_prefix()?;
+                report.host_tier = prefix.and_then(|p| p.tier());
                 return Ok(match host_err {
                     Some(e) => Ended::Rejected(format!("Muse Glimmer DFusion: {e}")),
                     None => Ended::Done(Box::new(report), prefix),

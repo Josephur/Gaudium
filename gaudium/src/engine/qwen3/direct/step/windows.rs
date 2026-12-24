@@ -87,7 +87,11 @@ impl Library {
                     let p = self.texts.programs[*i];
                     (Member::Elf(p.spec.text_sha384), p.sig.space)
                 }
-                Call::Project(_) => continue,
+                Call::Expert(i, ..) => {
+                    let p = self.texts.pinned[*i].0;
+                    (Member::Elf(p.spec.text_sha384), p.space)
+                }
+                Call::Project(_) | Call::Routed(..) | Call::Waiting(_) => continue,
             };
             let workers = grid
                 .grid
@@ -119,6 +123,7 @@ impl Library {
         let mut windows = vec![vec![]; bank.windows.len()];
         let mut single = BTreeMap::new();
         let texts = self.texts.programs.iter().map(|p| (Member::Elf(p.spec.text_sha384), p.file.to_string()));
+        let texts = texts.chain(self.texts.pinned.iter().map(|(p, _)| (Member::Elf(p.spec.text_sha384), p.file.to_string())));
         let casts = self.casts.keys().map(|&l| (Member::Cast(l), format!("cast of {l} lanes")));
         for (key, name) in texts.chain(casts) {
             let list = match bank.slot.get(&key) {

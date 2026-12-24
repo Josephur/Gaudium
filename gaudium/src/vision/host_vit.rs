@@ -132,7 +132,7 @@ impl HostSlabPlan {
 /// Output embedding bytes (BF16) for `image_tokens` decoder tokens.
 pub fn host_emb_bytes(vs: &VisionSpec, image_tokens: u64) -> Option<u64> {
     image_tokens
-        .checked_mul(vs.out_hidden)?
+        .checked_mul(vs.token_row())?
         .checked_mul(2)
 }
 
@@ -433,6 +433,71 @@ impl HostFront {
     }
 }
 
+/// Norm, projection, exact GELU and projection: a token's rows of patches to a decoder row.
+#[derive(Clone)]
+struct Merger {
+    norm: LayerNormWeights,
+    fc1: PackedLinear,
+    fc2: PackedLinear,
+}
+
+impl Merger {
+    fn load(packer: &VisionPacker, vs: &VisionSpec, name: &str, normed: usize) -> Result<Self, String> {
+        let (mw, out) = (vs.merged_width() as usize, vs.out_hidden as usize);
+        let pack = |what: &str| packer.pack(&format!("{name}_{what}"));
+        Ok(Self {
+            norm: LayerNormWeights::from_f32_bytes(&pack("n_w")?, &pack("n_b")?, normed),
+            fc1: PackedLinear::from_bf16_bytes(&pack("fc1_W")?, &pack("fc1_b")?, mw, mw),
+            fc2: PackedLinear::from_bf16_bytes(&pack("fc2_W")?, &pack("fc2_b")?, out, mw),
+        })
+    }
+
+    fn host_bytes(&self) -> u64 {
+        self.norm.host_bytes() + self.fc1.host_bytes() + self.fc2.host_bytes()
+    }
+
+    /// Projects the rows `x [n, hidden]` into part `part` of every token row of `out`. False when the
+    /// request was cancelled.
+    // TODO(rusty-bends-overhaul): a merger writes its own part of every token row and no other.
+    fn project(
+        &self,
+        x: &[f32],
+        [norm_x, strip, merge_out]: [&mut [f32]; 3],
+        (out, row, part): (&mut [u16], usize, usize),
+        threads: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let (tokens, width) = (out.len() / row, self.norm.w.len());
+        let (mw, out_h) = (x.len() / tokens, merge_out.len() / MERGE_STRIP_TOKENS.min(tokens));
+        layer_norm_rows(x, norm_x, &self.norm, x.len() / width, width, threads, is_cancelled);
+        for (s, to) in out.chunks_mut(MERGE_STRIP_TOKENS * row).enumerate() {
+            let (t0, m) = (s * MERGE_STRIP_TOKENS, to.len() / row);
+            if is_cancelled() {
+                return false;
+            }
+            let m_buf = &mut strip[..m * mw];
+            gemm_bf16_linear(&norm_x[t0 * mw..(t0 + m) * mw], &self.fc1, m_buf, m, false, threads, is_cancelled);
+            if is_cancelled() {
+                return false;
+            }
+            // Merger ALWAYS uses exact GELU (matching `vit.rs`).
+            apply_gelu_inplace(m_buf, false, threads, is_cancelled);
+            if is_cancelled() {
+                return false;
+            }
+            let rows = &mut merge_out[..m * out_h];
+            gemm_bf16_linear(m_buf, &self.fc2, rows, m, false, threads, is_cancelled);
+            if is_cancelled() {
+                return false;
+            }
+            for (to, from) in to.chunks_exact_mut(row).zip(rows.chunks_exact(out_h)) {
+                to[part * out_h..][..out_h].iter_mut().zip(from).for_each(|(o, &v)| *o = f32_to_bf16_rne(v));
+            }
+        }
+        true
+    }
+}
+
 /// Host-resident vision tower weights and per-request BF16 output embeddings.
 /// Holds zero per-image working buffers at rest.
 pub struct HostVision {
@@ -440,10 +505,10 @@ pub struct HostVision {
     budget_bytes: u64,
     front: HostFront,
     blocks: Vec<BlockWeights>,
-    m_norm: LayerNormWeights,
-    m_fc1: PackedLinear,
-    m_fc2: PackedLinear,
-    /// Current request's merged embeddings `[total_tokens * out_hidden]` BF16, allocated on
+    merger: Merger,
+    /// The mergers behind the blocks of `VisionSpec::deepstack`.
+    deep: Vec<Merger>,
+    /// Current request's merged embeddings `[total_tokens * token_row]` BF16, allocated on
     /// demand for an image request and cleared afterwards.
     request_emb: Vec<u16>,
     request_tokens: usize,
@@ -466,7 +531,6 @@ impl HostVision {
         let h = vs.hidden as usize;
         let inter = vs.intermediate as usize;
         let mw = vs.merged_width() as usize;
-        let out = vs.out_hidden as usize;
         let front = HostFront::load(&packer, vs)?;
 
         let mut blocks = Vec::with_capacity(vs.depth as usize);
@@ -521,32 +585,16 @@ impl HostVision {
             });
         }
 
-        let m_norm = LayerNormWeights::from_f32_bytes(
-            &packer.pack("V_m_n_w")?,
-            &packer.pack("V_m_n_b")?,
-            h,
-        );
-        let m_fc1 = PackedLinear::from_bf16_bytes(
-            &packer.pack("V_m_fc1_W")?,
-            &packer.pack("V_m_fc1_b")?,
-            mw,
-            mw,
-        );
-        let m_fc2 = PackedLinear::from_bf16_bytes(
-            &packer.pack("V_m_fc2_W")?,
-            &packer.pack("V_m_fc2_b")?,
-            out,
-            mw,
-        );
+        let merger = Merger::load(&packer, vs, "V_m", h)?;
+        let deep = (0..vs.deepstack.len()).map(|k| Merger::load(&packer, vs, &format!("V_d{k}"), mw)).collect::<Result<_, _>>()?;
 
         Ok(Self {
             vs: vs.clone(),
             budget_bytes,
             front,
             blocks,
-            m_norm,
-            m_fc1,
-            m_fc2,
+            merger,
+            deep,
             request_emb: Vec::new(),
             request_tokens: 0,
             row_valid: Vec::new(),
@@ -559,9 +607,7 @@ impl HostVision {
         let blocks: u64 = self.blocks.iter().map(BlockWeights::host_bytes).sum();
         self.front.host_bytes()
             + blocks
-            + self.m_norm.host_bytes()
-            + self.m_fc1.host_bytes()
-            + self.m_fc2.host_bytes()
+            + std::iter::once(&self.merger).chain(&self.deep).map(Merger::host_bytes).sum::<u64>()
     }
 
     pub fn budget_bytes(&self) -> u64 {
@@ -588,7 +634,7 @@ impl HostVision {
             self.release_request_embeddings();
             return Ok(());
         }
-        let out_h = self.vs.out_hidden as usize;
+        let out_h = self.vs.token_row() as usize;
         let need_elems = total_tokens
             .checked_mul(out_h)
             .ok_or("host vision embedding buffer size overflow")?;
@@ -645,7 +691,7 @@ impl HostVision {
     /// Refuses with an explicit error if any row in the range was not populated (e.g. skipped by
     /// prefix reuse after embeddings were released, or cancelled mid-encode).
     pub fn embeddings_bytes_slice(&self, emb_row: usize, n_rows: usize) -> Result<&[u8], String> {
-        let out_h = self.vs.out_hidden as usize;
+        let out_h = self.vs.token_row() as usize;
         let end_row = emb_row
             .checked_add(n_rows)
             .ok_or("host vision embedding row end overflow")?;
@@ -698,7 +744,7 @@ impl HostVision {
         }
         let n = img.n_patches();
         let m_tok = img.n_tokens();
-        let out_h = self.vs.out_hidden as usize;
+        let out_h = self.vs.token_row() as usize;
         if img.row_len as u64 != self.vs.patch_row() || img.pixels.len() != n * img.row_len {
             return Err("prepared image does not match this model's patch layout".into());
         }
@@ -762,8 +808,7 @@ impl HostVision {
         let nh = vs.n_heads as usize;
         let dh = vs.head_dim() as usize;
         let half = dh / 2;
-        let mw = vs.merged_width() as usize;
-        let out_h = vs.out_hidden as usize;
+        let token_row = vs.token_row() as usize;
 
         // Consume the exact verified layout shared with `check_host_vision_admit`.
         let plan = HostSlabPlan::build(vs, n as u64, m_tok as u64)
@@ -877,7 +922,7 @@ impl HostVision {
         let inter = vs.intermediate as usize;
 
         // 3. Transformer blocks (reusing the same slab across all `depth` blocks)
-        for blk in &self.blocks {
+        for (l, blk) in self.blocks.iter().enumerate() {
             if is_cancelled() {
                 return Ok(HostEncodeOutcome::Cancelled);
             }
@@ -982,47 +1027,20 @@ impl HostVision {
                 );
                 p0 += m;
             }
+            if let Some(k) = vs.deepstack.iter().position(|&b| b == l as u64) {
+                let scratch = [&mut *norm_x, &mut *strip, &mut *merge_out];
+                if !self.deep[k].project(x, scratch, (&mut *out_bf16, token_row, 1 + k), threads, is_cancelled) {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
+            }
         }
         if is_cancelled() {
             return Ok(HostEncodeOutcome::Cancelled);
         }
 
         // 4. Merger: LayerNorm -> zero-copy 2x2 merge view [M, 4H] -> fc1 -> exact GELU -> fc2 -> BF16
-        layer_norm_rows(x, norm_x, &self.m_norm, n, h, threads, is_cancelled);
-        let mut t0 = 0usize;
-        while t0 < m_tok {
-            if is_cancelled() {
-                return Ok(HostEncodeOutcome::Cancelled);
-            }
-            let m = MERGE_STRIP_TOKENS.min(m_tok - t0);
-            let m_buf = &mut strip[..m * mw];
-            gemm_bf16_linear(
-                &norm_x[t0 * mw..(t0 + m) * mw],
-                &self.m_fc1,
-                m_buf,
-                m,
-                false,
-                threads,
-                is_cancelled,
-            );
-            if is_cancelled() {
-                return Ok(HostEncodeOutcome::Cancelled);
-            }
-            // Merger ALWAYS uses exact GELU (matching `vit.rs:366`).
-            apply_gelu_inplace(m_buf, false, threads, is_cancelled);
-            if is_cancelled() {
-                return Ok(HostEncodeOutcome::Cancelled);
-            }
-            let out_f32 = &mut merge_out[..m * out_h];
-            gemm_bf16_linear(m_buf, &self.m_fc2, out_f32, m, false, threads, is_cancelled);
-            if is_cancelled() {
-                return Ok(HostEncodeOutcome::Cancelled);
-            }
-            let dst = &mut out_bf16[t0 * out_h..(t0 + m) * out_h];
-            for (o, &v) in dst.iter_mut().zip(out_f32.iter()) {
-                *o = f32_to_bf16_rne(v);
-            }
-            t0 += m;
+        if !self.merger.project(x, [norm_x, strip, merge_out], (out_bf16, token_row, 0), threads, is_cancelled) {
+            return Ok(HostEncodeOutcome::Cancelled);
         }
 
         // `slab` drops here -> `munmap` immediately returns all working pages to the OS.
@@ -2034,6 +2052,7 @@ mod tests {
         vs.out_hidden = 40;
         vs.n_pos = 16; // 4 x 4
         vs.gelu_tanh = true;
+        vs.deepstack = vec![0]; // a second row per token, taken behind the first block
 
         let h = vs.hidden as usize;
         let nh = vs.n_heads as usize;
@@ -2069,14 +2088,15 @@ mod tests {
             })
             .collect();
 
+        let merger = Merger { norm: mk_ln(80, h), fc1: mk_lin(81, mw, mw), fc2: mk_lin(82, out_h, mw) };
+        let deep = Merger { norm: mk_ln(90, mw), fc1: mk_lin(91, mw, mw), fc2: mk_lin(92, out_h, mw) };
         let mut hv = HostVision {
             vs: vs.clone(),
             budget_bytes: 0,
             front: HostFront { vs: vs.clone(), patch: mk_lin(2, h, row), pos_table: pos_table.clone() },
             blocks: blocks.clone(),
-            m_norm: mk_ln(80, h),
-            m_fc1: mk_lin(81, mw, mw),
-            m_fc2: mk_lin(82, out_h, mw),
+            merger: merger.clone(),
+            deep: vec![deep.clone()],
             request_emb: Vec::new(),
             request_tokens: 0,
             row_valid: Vec::new(),
@@ -2150,6 +2170,7 @@ mod tests {
             y
         };
         let ln_ref = |x: &[f32], rows: usize, ln: &LayerNormWeights| -> Vec<f32> {
+            let h = ln.w.len();
             let mut y = vec![0.0f32; rows * h];
             for r in 0..rows {
                 let mean = x[r * h..(r + 1) * h].iter().sum::<f32>() / h as f32;
@@ -2181,7 +2202,16 @@ mod tests {
             }
             r
         };
-        for blk in &blocks {
+        let merge_ref = |x: &[f32], m: &Merger| -> Vec<f32> {
+            let tokens = img.n_tokens();
+            let mut y = lin_ref(&ln_ref(x, x.len() / m.norm.w.len(), &m.norm), tokens, &m.fc1);
+            for v in &mut y {
+                *v = gelu_scalar(*v, false);
+            }
+            lin_ref(&y, tokens, &m.fc2)
+        };
+        let mut parts = Vec::new();
+        for (l, blk) in blocks.iter().enumerate() {
             let h1 = ln_ref(&x, n, &blk.n1);
             let qkv = lin_ref(&h1, n, &blk.qkv);
             let mut q = vec![0.0f32; n * h];
@@ -2243,14 +2273,17 @@ mod tests {
             for (xv, fv) in x.iter_mut().zip(&f2) {
                 *xv += fv;
             }
+            if l == 0 {
+                parts.push(merge_ref(&x, &deep));
+            }
         }
-        let mn = ln_ref(&x, n, &hv.m_norm);
-        let mut mf1 = lin_ref(&mn, img.n_tokens(), &hv.m_fc1);
-        for v in &mut mf1 {
-            *v = gelu_scalar(*v, false);
-        }
-        let mf2 = lin_ref(&mf1, img.n_tokens(), &hv.m_fc2);
-        let want: Vec<f32> = mf2.into_iter().map(|v| bf16_to_f32(f32_to_bf16_rne(v))).collect();
+        parts.insert(0, merge_ref(&x, &merger));
+        // a token's embedding, then its DeepStack rows
+        let want: Vec<f32> = (0..img.n_tokens())
+            .flat_map(|t| parts.iter().flat_map(move |p| &p[t * out_h..(t + 1) * out_h]))
+            .map(|&v| bf16_to_f32(f32_to_bf16_rne(v)))
+            .collect();
+        assert_eq!(got.len(), want.len());
 
         let max_diff = got
             .iter()

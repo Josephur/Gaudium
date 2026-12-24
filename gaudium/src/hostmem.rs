@@ -34,6 +34,25 @@ unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
 
+/// Host memory that stays free beside a table and saved prompts, for loading a model and for
+/// everything else on the host.
+pub const ROOM: u64 = 16 << 30;
+
+/// How a load shares the `free` bytes of the host between a `table` it wants in memory and prompts
+/// that may take up to `prompts`: whether the table goes to memory, and the most the prompts may
+/// take beside it. The table comes first, and the prompts give way to it, unless their budget is
+/// `named` by the user: that one stays whole.
+// TODO(rusty-bends-overhaul): a table in memory, the prompts beside it and ROOM fit in `free`; the
+// prompts never get more than `prompts`, and all of it without a table or with a named budget.
+pub fn share(free: u64, table: u64, prompts: u64, named: bool) -> (bool, u64) {
+    let kept = if named { prompts } else { 0 };
+    let left = free.checked_sub(ROOM).and_then(|n| n.checked_sub(table)).and_then(|n| n.checked_sub(kept));
+    match left {
+        Some(n) if table > 0 => (true, if named { prompts } else { prompts.min(n) }),
+        _ => (false, prompts),
+    }
+}
+
 /// Leave to take host memory now: so many bytes, asked for against what was available at that
 /// moment. The one way this code maps or pins host memory of its own ([`AnonMap::new`] and the
 /// pinned transfer ring draw from one); nothing but [`Admitted::ask`] makes one.
@@ -1018,6 +1037,23 @@ mod tests {
         "35 27 0:29 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:8 - cgroup2 cgroup2 rw,nsdelegate\n";
     const V1_MOUNT: &str =
         "40 30 0:35 / /sys/fs/cgroup/memory rw,nosuid,nodev,noexec,relatime shared:15 - cgroup cgroup rw,memory\n";
+    #[test]
+    fn a_table_comes_before_prompts_whose_budget_nobody_named() {
+        let (free, table) = (83 * GIB, 38 * GIB);
+        // both fit: 83 - 38 - 20 leaves 25
+        assert_eq!(share(free, table, 20 * GIB, false), (true, 20 * GIB));
+        // the prompts give way down to nothing, then the table stays out
+        assert_eq!(share(60 * GIB, table, 20 * GIB, false), (true, 6 * GIB));
+        assert_eq!(share(54 * GIB, table, 20 * GIB, false), (true, 0));
+        assert_eq!(share(54 * GIB - 1, table, 20 * GIB, false), (false, 20 * GIB));
+        // a named budget stays whole
+        assert_eq!(share(74 * GIB, table, 20 * GIB, true), (true, 20 * GIB));
+        assert_eq!(share(74 * GIB - 1, table, 20 * GIB, true), (false, 20 * GIB));
+        // no table, no change; and nothing overflows
+        assert_eq!(share(1, 0, 20 * GIB, false), (false, 20 * GIB));
+        assert_eq!(share(u64::MAX, u64::MAX, u64::MAX, true), (false, u64::MAX));
+    }
+
     /// What the kernel shows for a version 1 group without a limit.
     const V1_UNLIMITED: u64 = 9_223_372_036_854_771_712;
 

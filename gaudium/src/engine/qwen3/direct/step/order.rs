@@ -2,7 +2,7 @@
 //! the accelerator computes the much larger QKVZ projection.
 //! With separate Z, the recurrence can start once QKV and the gate are ready.
 //! A prompt block uses one BA product per group of up to 64 rows.
-use super::{DagBinder, Geometry, Node, NodeIoView, Result, Section};
+use super::{Geometry, Infer, Node, NodeIoView, Result, Section};
 use std::borrow::Cow;
 #[derive(Default)]
 pub(super) struct GateOrder {
@@ -61,7 +61,7 @@ impl GateOrder {
         }
         Ok(dest)
     }
-    pub(super) fn apply(&self, b: &DagBinder<'_>, nodes: Vec<Node>) -> Result<Vec<Node>> {
+    pub(super) fn apply(&self, b: &impl Infer, nodes: Vec<Node>) -> Result<Vec<Node>> {
         if self.runs.is_empty() {
             return Ok(nodes);
         }
@@ -86,7 +86,7 @@ impl GateOrder {
         let edges = out.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
         // The SDK must still accept every view without adding a single
         // dependency. Equality here checks both control and tensor edges.
-        let again = b.with_tiled_dependencies(out)?;
+        let again = b.infer(out, &[])?;
         if again.iter().zip(&edges).any(|(n, e)| n.after != *e) {
             return Err("order changed dataflow".into());
         }

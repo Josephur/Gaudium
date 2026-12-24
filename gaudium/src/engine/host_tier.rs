@@ -59,8 +59,13 @@ use crate::verified::{
 /// Tiles whose rows one copy call takes (a waiting request is noticed between ring buffers
 /// inside a call; rows are committed tile by tile either way).
 const ROUND_TILES: u64 = 64;
+/// A prompt read once is saved on the next request's time when that takes at most the
+/// `1 / QUICK_SAVE`th part of reading it again.
+const QUICK_SAVE: u128 = 6;
 /// A copy below this does not update a measured rate (its fixed costs would dominate).
 const RATE_MIN_BYTES: u64 = 32 * 1024 * 1024;
+/// Bytes a copy must move to count as much as all the copies before it.
+const RATE_WEIGHT: u128 = 1 << 30;
 /// Bytes the rates are first measured with, when the engine is loaded.
 const CALIBRATE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -135,6 +140,8 @@ pub struct TierReport {
 pub struct SaveReport {
     pub bytes: u64,
     pub ms: f64,
+    /// Thread time of its checksums, beside the transfers.
+    pub sum_ms: f64,
     /// Everything the device held is in host memory now.
     pub complete: bool,
     /// A waiting request cut it short.
@@ -150,6 +157,15 @@ pub struct Rates {
     pub prefill_rows: u64,
 }
 
+/// `true`: copying `bytes` out takes at most `1 / QUICK_SAVE` of the time reading `rows` again
+/// would. `false` while a rate is not known.
+// TODO(rusty-bends-overhaul): exact in 128 bits, true only with both rates known, and never true
+// for a longer copy when it is false for a shorter one.
+fn quick_save(bytes: u64, rows: u64, rates: &Rates) -> bool {
+    let (save, read) = (u128::from(bytes) * u128::from(rates.prefill_rows), u128::from(rows) * u128::from(rates.to_host));
+    rates.to_host > 0 && rates.prefill_rows > 0 && save.saturating_mul(QUICK_SAVE) <= read
+}
+
 /// What a loaded engine's tier measured and what its entries cost, with its last request.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TierFacts {
@@ -161,6 +177,47 @@ pub struct TierFacts {
     pub last: TierReport,
 }
 
+/// One checksum for each piece a copy moved, in order, of the bytes as they came from the card
+/// (to host) or as they went to it (to the device): the same for the same bytes, however a copy
+/// cuts them. Empty: the copier takes none, and what it saves is not checked.
+pub type Sums = Vec<u64>;
+
+/// The checksum of a block of the store, which `pieces` pieces fill, from theirs at `from` on.
+// TODO(rusty-bends-overhaul): blocks that differ in the checksum of one piece differ in theirs.
+fn block_sum(sums: &[u64], from: usize, pieces: usize) -> Option<u64> {
+    let own = sums.get(from..from + pieces)?;
+    Some(own.iter().fold(pieces as u64, |all, &s| mix64(all ^ s)))
+}
+
+/// A bijection of 64 bits that spreads each of them over all.
+pub(crate) fn mix64(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The checksum of a run of bytes: eight sums side by side, each over every eighth word. A copy of
+/// gigabytes sums all it moves, so this runs at the speed of the memory, several times that of one
+/// CRC-32C after another.
+// TODO(rusty-bends-overhaul): every step is a bijection of the sum and of the word, so bytes that
+// differ within one word never have the same checksum.
+pub(crate) fn bytes_sum(data: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let step = |h: &mut u64, w: &[u8; 8]| *h = (*h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(29);
+    let mut sums: [u64; 8] = std::array::from_fn(|i| K.wrapping_mul(i as u64 + 1));
+    let (blocks, rest) = data.as_chunks::<64>();
+    for b in blocks {
+        let words = b.as_chunks::<8>().0;
+        for i in 0..8 {
+            step(&mut sums[i], &words[i]);
+        }
+    }
+    let mut last = [0; 64];
+    last[..rest.len()].copy_from_slice(rest);
+    sums.iter_mut().zip(last.as_chunks::<8>().0).for_each(|(h, w)| step(h, w));
+    sums.iter().fold(mix64(data.len() as u64), |all, &h| mix64(all ^ h))
+}
+
 /// The device side of a copy (the transfer ring on the card; a plain memory copy in tests).
 pub trait Copier {
     /// Device to host. `stop` is asked between ring buffers; returns the pieces complete.
@@ -168,9 +225,9 @@ pub trait Copier {
         &mut self,
         pieces: &[Piece],
         stop: &mut dyn FnMut() -> bool,
-    ) -> Result<(usize, XferStats), String>;
+    ) -> Result<(usize, XferStats, Sums), String>;
     /// Host to device; complete on return.
-    fn to_device(&mut self, pieces: &[Piece]) -> Result<XferStats, String>;
+    fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String>;
 }
 
 /// The transfer ring of a loaded engine as a [`Copier`].
@@ -184,7 +241,7 @@ impl Copier for RingCopier<'_> {
         &mut self,
         pieces: &[Piece],
         stop: &mut dyn FnMut() -> bool,
-    ) -> Result<(usize, XferStats), String> {
+    ) -> Result<(usize, XferStats, Sums), String> {
         // a save reads rows the compute stream wrote: nothing may still be queued on it
         // SAFETY: the stream belongs to `dev`.
         unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
@@ -193,13 +250,15 @@ impl Copier for RingCopier<'_> {
         // store (held under its lock), device ranges inside this engine's planned buffers,
         // which no launch writes between requests.
         unsafe { self.ring.d2h(self.dev, pieces, stop) }
+            .map(|(done, st)| (done, st, Sums::new()))
             .map_err(|e| format!("host tier: copy to host: {e}"))
     }
 
-    fn to_device(&mut self, pieces: &[Piece]) -> Result<XferStats, String> {
+    fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
         // SAFETY: as above; nothing reads the device ranges until the request's prefill, which
         // is enqueued after this returns.
         unsafe { self.ring.h2d(self.dev, pieces) }
+            .map(|st| (st, Sums::new()))
             .map_err(|e| format!("host tier: copy to the device: {e}"))
     }
 }
@@ -220,6 +279,8 @@ pub struct RowLayout {
     pub heads: u64,
     pub row_bytes: u64,
     pub tile: u64,
+    /// Where row 0 of each cache and head is, when it is not at the start of its cache.
+    apart: Vec<u64>,
 }
 
 impl RowLayout {
@@ -290,7 +351,18 @@ impl RowLayout {
             heads,
             row_bytes,
             tile,
+            apart: Vec::new(),
         })
+    }
+
+    /// The same rows, but row 0 of every cache and head is at `apart` (per cache, per head): an
+    /// engine that uses the row at the start of a cache for something else keeps it there.
+    pub fn with_first_row(self, apart: Vec<u64>) -> Result<Self, String> {
+        let heads = self.caches.len() as u64 * self.heads;
+        if apart.len() as u64 != heads || self.tile < 2 {
+            return Err(format!("{} places for the first row of {heads} heads", apart.len()));
+        }
+        Ok(Self { apart, ..self })
     }
 
     /// Host bytes of one tile's rows.
@@ -303,9 +375,10 @@ impl RowLayout {
         )
     }
 
-    /// Device ranges of one tile: one per cache and head.
+    /// Device ranges of one tile: one per cache and head (two, its first row and the others, when
+    /// the first row of the caches lies apart).
     pub fn pieces_per_tile(&self) -> usize {
-        hc_pieces_per_tile(self.caches.len() as u64, self.heads) as usize
+        hc_pieces_per_tile(self.caches.len() as u64, self.heads) as usize * if self.apart.is_empty() { 1 } else { 2 }
     }
 
     /// Tiles the caches hold.
@@ -364,7 +437,14 @@ impl RowLayout {
                     self.tile,
                     self.row_bytes,
                 );
-                out.push((addr + dev_off, len));
+                let Some(&apart) = self.apart.get(cache * self.heads as usize + head as usize) else {
+                    out.push((addr + dev_off, len));
+                    continue;
+                };
+                // TODO(rusty-bends-overhaul): row 0 alone moves to its own place, and the two
+                // ranges are the bytes of the one they stand for, in its order.
+                out.push((if t == 0 { apart } else { addr + dev_off }, self.row_bytes));
+                out.push((addr + dev_off + self.row_bytes, len - self.row_bytes));
             }
         }
         Ok(out)
@@ -381,22 +461,26 @@ impl RowLayout {
         out: &mut Vec<Piece>,
     ) -> Result<(), String> {
         let ranges = self.tile_ranges(t)?;
+        let each = if self.apart.is_empty() { 1 } else { 2 };
         let mut pieces = Vec::with_capacity(ranges.len());
-        let mut at = ranges.iter();
+        let mut at = ranges.chunks_exact(each);
         for cache in 0..self.caches.len() as u64 {
             for head in 0..self.heads {
-                let Some(&(dev, len)) = at.next() else {
+                let Some(own) = at.next() else {
                     return Err(format!("host tier: tile {t} has fewer ranges than pieces"));
                 };
-                let host_off =
+                let mut host_off =
                     hc_piece_host_off(cache, head, self.heads, self.tile, self.row_bytes);
-                pieces.push(Piece {
-                    dev,
-                    // SAFETY: `host_off + len <= tile_bytes()`, the size of the tile's segment
-                    // (`hc_piece_within_segment`).
-                    host: unsafe { host.add(host_off as usize) },
-                    len: len as usize,
-                });
+                for &(dev, len) in own {
+                    pieces.push(Piece {
+                        dev,
+                        // SAFETY: `host_off + len <= tile_bytes()`, the size of the tile's segment
+                        // (`hc_piece_within_segment`; the ranges of a piece fill it in order).
+                        host: unsafe { host.add(host_off as usize) },
+                        len: len as usize,
+                    });
+                    host_off += len;
+                }
             }
         }
         out.extend(pieces);
@@ -450,6 +534,7 @@ impl RowSet {
 
     /// The device ranges `(address, bytes)` of tile `t` in every cache, in the order of the parts.
     /// An error names a tile some cache has no place for.
+    #[cfg(test)]
     pub(crate) fn tile_ranges(&self, t: u64) -> Result<Vec<(u64, u64)>, String> {
         let mut out = Vec::with_capacity(self.pieces_per_tile());
         for p in &self.parts {
@@ -684,9 +769,13 @@ impl HostTier {
         )
     }
 
+    /// A copy moves the rate it was measured at towards its own, the more the more it moved: a
+    /// short one, which a request cut or whose threads had just started, says little.
+    // TODO(rusty-bends-overhaul): the rate stays between the old one and the copy's.
     fn note_rate(slot: &mut u64, st: &XferStats) {
         if st.bytes >= RATE_MIN_BYTES && st.rate() > 0 {
-            *slot = st.rate();
+            let (old, new, n) = (u128::from(*slot), u128::from(st.rate()), u128::from(st.bytes));
+            *slot = if old == 0 { st.rate() } else { ((old * RATE_WEIGHT + new * n) / (RATE_WEIGHT + n)) as u64 };
         }
     }
 
@@ -710,8 +799,8 @@ impl HostTier {
             host: map.as_mut_ptr(),
             len: bytes as usize,
         }];
-        let (_, down) = copier.to_host(&pieces, &mut || false)?;
-        let up = copier.to_device(&pieces)?;
+        let (_, down, _) = copier.to_host(&pieces, &mut || false)?;
+        let (up, _) = copier.to_device(&pieces)?;
         self.rates.to_host = down.rate();
         self.rates.to_device = up.rate();
         Ok(())
@@ -742,6 +831,12 @@ impl HostTier {
                 hc_clean_hi(iv.0, iv.1, 0, tiles),
             );
         }
+    }
+
+    /// The row the store could take a request on from, for which nothing was moved yet (0: none).
+    pub(crate) fn offers(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> u64 {
+        let store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        store.find(self.id, self.rows.tile(), prompt, images, wanted, table.enabled()).map_or(0, |f| f.pos)
     }
 
     /// Start of a request, before its prefix plan. Copies out kept positions the request is
@@ -776,9 +871,19 @@ impl HostTier {
             self.last.save_ms = rep.ms;
             self.last.save_bytes = rep.bytes;
         } else if hc_loses_unsaved(self.unsaved, peek.cap, kept_rows) {
-            // The request drops kept positions of a prompt that was only ever prefilled once:
-            // it does not pay for their save. A save of them that a request cut short has left
-            // rows with no position to resume from; they go.
+            // The request drops kept positions of a prompt that was only ever prefilled once: it
+            // pays for their save only when that is quick (its rows and its last position), and
+            // for twice that time at most. A save that was cut short before its first position
+            // has left rows nothing can resume from; they go.
+            let least = (kept_rows / self.rows.tile()).saturating_mul(self.rows.tile_bytes());
+            let least = least.saturating_add(self.state_bytes).saturating_add(self.ring_bytes);
+            if quick_save(least, kept_rows, &self.rates) {
+                let most = 2.0 * kept_rows as f64 / self.rates.prefill_rows as f64 / QUICK_SAVE as f64;
+                let t0 = Instant::now();
+                let rep = self.save(table, copier, &mut || t0.elapsed().as_secs_f64() > most)?;
+                self.last.save_ms = rep.ms;
+                self.last.save_bytes = rep.bytes;
+            }
             if let Some(id) = self.partial.take() {
                 let mut store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
                 store.drop_unresumable(id);
@@ -863,8 +968,44 @@ impl HostTier {
             }
             Ok(pieces)
         })();
-        let res = pieces.and_then(|pieces| copier.to_device(&pieces));
+        let res = pieces.and_then(|pieces| {
+            let (st, sums) = copier.to_device(&pieces)?;
+            // every block that was copied against the checksum it was saved with
+            let per_tile = self.rows.pieces_per_tile();
+            let states = slot.map_or(0, |s| self.slots[s].len());
+            let behind = copy_tiles.len() * per_tile;
+            let same = |saved: Option<u64>, from, n| {
+                let now = block_sum(&sums, from, n);
+                saved.is_none() || now.is_none() || saved == now
+            };
+            let bad = copy_tiles
+                .iter()
+                .enumerate()
+                .find(|&(i, &t)| !same(view.row_sums[t as usize], i * per_tile, per_tile))
+                .map(|(_, &t)| format!("rows {} to {}", pc_boundary(t, tile), pc_boundary(t + 1, tile)))
+                .or_else(|| (states > 0 && !same(view.state_sum, behind, states)).then(|| format!("the state at row {}", found.pos)))
+                .or_else(|| (ring_copy && !same(view.ring_sum, behind + states, self.ring.len())).then(|| "the drafter's rings".into()));
+            Ok((st, bad))
+        });
         match res {
+            // TODO(rusty-bends-overhaul): no request resumes from a block whose checksum differs.
+            Ok((_, Some(what))) => {
+                // The card holds a part of a damaged copy: nothing of it counts, and the prompt is
+                // read from its first row, which writes over all of it.
+                eprintln!(
+                    "[cache-ram] entry {} is damaged: {what} changed in host memory since they were saved (checksum); the saved copy is dropped and the prompt is read again",
+                    found.entry
+                );
+                store.end_read(found.entry, false);
+                store.settle();
+                cache.publish(&store);
+                table.restore_done(0);
+                table.clear();
+                self.clean.clear();
+                self.ring_owner = None;
+                self.unsaved = false;
+                Ok(None)
+            }
             Err(e) => {
                 // nothing of a copy that failed may be read later: not the entry, not the
                 // device rows it was to fill
@@ -877,7 +1018,7 @@ impl HostTier {
                 self.ring_owner = None;
                 Err(e)
             }
-            Ok(st) => {
+            Ok((st, None)) => {
                 table.restore_done(found.tiles);
                 store.end_read(found.entry, true);
                 // the tiles just written are this entry's and no other's
@@ -916,7 +1057,7 @@ impl HostTier {
                 self.last.restore_rows = gained;
                 if self.verbose {
                     eprintln!(
-                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied, {:.1} MiB in {:.1} ms, {:.2} GiB/s; the device alone offered row {})",
+                        "[cache-ram] restored entry {}: resume at row {} ({} of {} tiles copied, {:.1} MiB in {:.1} ms, {:.2} GiB/s, {:.0} ms of thread time for checksums; the device alone offered row {})",
                         found.entry,
                         found.pos,
                         copy_tiles.len(),
@@ -924,6 +1065,7 @@ impl HostTier {
                         st.bytes as f64 / (1u64 << 20) as f64,
                         ms,
                         st.rate() as f64 / (1u64 << 30) as f64,
+                        st.sum_s * 1e3,
                         peek.resume,
                     );
                 }
@@ -1082,7 +1224,7 @@ impl HostTier {
                     return Err(fail(&mut store, self, e));
                 }
             }
-            let (done, st) = match copier.to_host(&pieces, stop) {
+            let (done, st, sums) = match copier.to_host(&pieces, stop) {
                 Ok(x) => x,
                 Err(e) => return Err(fail(&mut store, self, e)),
             };
@@ -1091,7 +1233,9 @@ impl HostTier {
                 .take_while(|&i| hc_tile_copied(i, per_tile as u64, done as u64))
                 .count() as u64;
             let now = store.end_rows(entry, have + done_tiles);
+            store.sum_rows(entry, have, (0..done_tiles as usize).map(|i| block_sum(&sums, i * per_tile, per_tile)));
             rep.bytes += st.bytes;
+            rep.sum_ms += st.sum_s * 1e3;
             Self::note_rate(&mut self.rates.to_host, &st);
             if hc_rows_added(have, now) {
                 let (lo, hi) = self.clean.get(&entry).copied().unwrap_or((have, have));
@@ -1120,7 +1264,8 @@ impl HostTier {
                 store.tiles_of(entry),
                 table.slot_count(),
             );
-            for &(k, slot) in &kept {
+            // (the furthest first: a save cut short then serves the conversation's next turn)
+            for &(k, slot) in kept.iter().rev() {
                 if !due.contains(&k) {
                     continue;
                 }
@@ -1137,12 +1282,14 @@ impl HostTier {
                     Ok(p) => p,
                     Err(e) => return Err(fail(&mut store, self, e)),
                 };
-                let (done, st) = match copier.to_host(&pieces, stop) {
+                let (done, st, sums) = match copier.to_host(&pieces, stop) {
                     Ok(x) => x,
                     Err(e) => return Err(fail(&mut store, self, e)),
                 };
+                store.sum_piece(entry, block_sum(&sums, 0, pieces.len()));
                 let whole = store.end_state(entry, k, done as u64, pieces.len() as u64);
                 rep.bytes += st.bytes;
+            rep.sum_ms += st.sum_s * 1e3;
                 if !whole {
                     complete = false;
                     rep.yielded = true;
@@ -1174,13 +1321,15 @@ impl HostTier {
                     Ok(p) => p,
                     Err(e) => return Err(fail(&mut store, self, e)),
                 };
-                let (done, st) = match copier.to_host(&pieces, stop) {
+                let (done, st, sums) = match copier.to_host(&pieces, stop) {
                     Ok(x) => x,
                     Err(e) => return Err(fail(&mut store, self, e)),
                 };
+                store.sum_piece(entry, block_sum(&sums, 0, pieces.len()));
                 let whole =
                     store.end_ring(entry, table.ring_from(), done as u64, pieces.len() as u64);
                 rep.bytes += st.bytes;
+            rep.sum_ms += st.sum_s * 1e3;
                 if whole {
                     self.ring_owner = Some(entry);
                 } else {
@@ -1218,13 +1367,14 @@ impl HostTier {
         }
         if self.verbose && (rep.bytes > 0 || !rep.complete) {
             eprintln!(
-                "[cache-ram] saved into entry {entry}: {} rows, {} kept position(s){}; {:.1} MiB copied in {:.1} ms ({:.2} GiB/s){}; the cache holds {:.2} of {:.2} GiB in {} entr{}",
+                "[cache-ram] saved into entry {entry}: {} rows, {} kept position(s){}; {:.1} MiB copied in {:.1} ms ({:.2} GiB/s, {:.0} ms of thread time for checksums){}; the cache holds {:.2} of {:.2} GiB in {} entr{}",
                 pc_boundary(store.tiles_of(entry), tile),
                 store.states_of(entry).len(),
                 if store.has_ring(entry) { ", drafter rings" } else { "" },
                 rep.bytes as f64 / (1u64 << 20) as f64,
                 rep.ms,
                 if rep.ms > 0.0 { rep.bytes as f64 / (1u64 << 30) as f64 / (rep.ms / 1e3) } else { 0.0 },
+                rep.sum_ms,
                 if rep.yielded {
                     " (a request took the card: the rest follows)"
                 } else if !rep.complete {
@@ -1412,7 +1562,7 @@ pub(crate) struct LaneLayout {
 }
 
 impl LaneLayout {
-    fn fingerprint(&self) -> String {
+    pub(crate) fn fingerprint(&self) -> String {
         layout_fingerprint(
             &self.names,
             &self.rows,
@@ -1928,6 +2078,11 @@ mod tests {
             out
         }
 
+        fn sums(pieces: &[Piece]) -> Sums {
+            let bytes = |p: &Piece| unsafe { std::slice::from_raw_parts(p.host as *const u8, p.len) };
+            pieces.iter().map(|p| u64::from(bytes_sum(bytes(p)))).collect()
+        }
+
         fn state_of(&mut self, slot: usize) -> Vec<u8> {
             let mut out = Vec::new();
             for (dev, bytes) in self.slots[slot].clone() {
@@ -1942,7 +2097,7 @@ mod tests {
             &mut self,
             pieces: &[Piece],
             stop: &mut dyn FnMut() -> bool,
-        ) -> Result<(usize, XferStats), String> {
+        ) -> Result<(usize, XferStats, Sums), String> {
             if std::mem::take(&mut self.fail_next) {
                 return Err("device error".into());
             }
@@ -1960,10 +2115,10 @@ mod tests {
             }
             self.down += st.bytes;
             st.wall_s = 1e-3;
-            Ok((done, st))
+            Ok((done, st, Self::sums(&pieces[..done])))
         }
 
-        fn to_device(&mut self, pieces: &[Piece]) -> Result<XferStats, String> {
+        fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
             if std::mem::take(&mut self.fail_next) {
                 return Err("device error".into());
             }
@@ -1975,7 +2130,7 @@ mod tests {
             }
             self.up += st.bytes;
             st.wall_s = 1e-3;
-            Ok(st)
+            Ok((st, Self::sums(pieces)))
         }
     }
 
@@ -2626,8 +2781,10 @@ mod tests {
     #[test]
     fn a_request_pays_for_a_save_only_of_a_conversation_that_went_on() {
         let mut r = rig(64 << 20, 4);
-        // a prompt that was prefilled once, then another conversation at once (no idle time):
-        // the request pays for nothing, and nothing of the first prompt is kept
+        let fast = r.tier.rates();
+        r.tier.set_rates(Rates { to_host: 1 << 20, ..fast });
+        // a prompt that was prefilled once and is slow to save, then another conversation at once
+        // (no idle time): the request pays for nothing, and nothing of the first prompt is kept
         let x = prompt(4 * 512 + 100, 7);
         r.request(&x, true);
         let b = prompt(2 * 512 + 50, 2);
@@ -2667,8 +2824,33 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_read_once_is_saved_for_the_next_request_when_that_is_quick() {
+        let mut r = rig(64 << 20, 4);
+        let a1 = prompt(4 * 512 + 100, 1);
+        r.request(&a1, true);
+        let b = prompt(2 * 512 + 50, 2);
+        let (_, rep) = r.request(&b, true);
+        assert!(rep.save_bytes >= 4 * r.dev.layout.tile_bytes() + 4608, "{rep:?}");
+        // its second turn comes back from host memory, exactly
+        let mut a2 = a1.clone();
+        a2.extend(prompt(300, 5));
+        let restored = r.tier.begin_request(&mut r.table, &mut r.dev, &a2, &[], true, false).unwrap();
+        let plan = r.table.plan_from(&a2, &[], true, false, restored);
+        assert_eq!(plan.resume, 4 * 512);
+        let (rows, state) = Rig::cold(&a2, plan.resume, 4);
+        assert!(r.dev.rows_of(0, plan.resume) == rows && r.resume_state(plan.resume) == state);
+        // the rule: a sixth of the time of reading it again, with both rates known
+        let rates = |to_host, prefill_rows| Rates { to_host, to_device: 1, prefill_rows };
+        assert!(quick_save(1000, 60, &rates(100, 1)) && !quick_save(1001, 60, &rates(100, 1)));
+        assert!(!quick_save(0, 80, &rates(0, 1)) && !quick_save(0, 80, &rates(100, 0)));
+        assert!(!quick_save(u64::MAX, 1, &rates(1, u64::MAX)));
+    }
+
+    #[test]
     fn a_save_that_was_cut_short_and_never_finished_leaves_no_rows_behind() {
         let mut r = rig(64 << 20, 4);
+        let fast = r.tier.rates();
+        r.tier.set_rates(Rates { to_host: 1 << 20, ..fast });
         let a1 = prompt(6 * 512 + 100, 1);
         r.request(&a1, true);
         // the idle save of a prompt that was prefilled once is cut short after some tiles
@@ -2748,6 +2930,51 @@ mod tests {
         assert_eq!(r2.cache.stats().entries, 0);
         assert!(r2.table.held_slots().is_empty());
         assert_eq!(r2.table.plan(&a2, &[], true, false).resume, 0);
+    }
+
+    #[test]
+    fn one_changed_bit_in_host_memory_drops_the_saved_copy_and_the_prompt_is_read_again() {
+        // a bit of the first tile's rows, of the last one's, of the state, and of the rings
+        for (n, place) in ["first rows", "last rows", "state", "rings"].into_iter().enumerate() {
+            let mut r = rig_on(Arc::new(SharedCache::new(64 << 20, 0, false, false)), 4, true, [7, 7]);
+            let a1 = prompt(4 * 512 + 100, 1);
+            r.request(&a1, true);
+            r.idle();
+            let mut a2 = a1.clone();
+            a2.extend(prompt(300, 5));
+            let flip = |bit: u8| {
+                let mut store = r.cache.inner.lock().unwrap();
+                let (id, tiles) = store.find(r.tier.id, T, &a2, &[], true, true).map(|f| (f.entry, f.tiles)).unwrap();
+                let v = store.begin_read(id, tiles).unwrap();
+                let at = [v.rows[0], v.rows[tiles as usize - 1], v.state, v.ring.unwrap().0][n] as *mut u8;
+                unsafe { *at.add(1000) ^= bit };
+                store.end_read(id, true);
+            };
+            // changed and changed back: the copy is whole, and it is used
+            flip(1 << 6);
+            flip(1 << 6);
+            let mut good = rig_on(Arc::clone(&r.cache), 4, true, [7, 7]);
+            assert_eq!(good.request(&a2, true).1.tier, Tier::Host, "{place}");
+            flip(1 << 6);
+            let mut bad = rig_on(Arc::clone(&r.cache), 4, true, [7, 7]);
+            let took = bad.tier.begin_request(&mut bad.table, &mut bad.dev, &a2, &[], true, false);
+            assert_eq!(took.unwrap(), None, "{place}");
+            assert_eq!((r.cache.stats().entries, r.cache.stats().held_bytes), (0, 0), "{place}");
+            assert!(bad.table.held_slots().is_empty());
+            assert_eq!(bad.table.plan(&a2, &[], true, false).resume, 0, "{place}");
+        }
+        let mut data: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        for n in [0, 1, 8, 63, 64, 65, 300] {
+            let sum = bytes_sum(&data[..n]);
+            assert!((0..n * 8).all(|bit| {
+                data[bit / 8] ^= 1 << (bit % 8);
+                let other = bytes_sum(&data[..n]);
+                data[bit / 8] ^= 1 << (bit % 8);
+                other != sum
+            }));
+            assert!(n == 300 || bytes_sum(&data[..n + 1]) != sum);
+        }
+        assert!(block_sum(&[1, 2, 3], 1, 2) != block_sum(&[1, 2, 7], 1, 2) && block_sum(&[1], 0, 2).is_none());
     }
 
     #[test]
@@ -3198,6 +3425,20 @@ mod tests {
             ]
         );
         assert_eq!(p[3].host as usize, 3 * 8192);
+        // row 0 of a cache and head at a place of its own: the same host bytes in the same order
+        let two = l.clone().with_first_row(vec![5, 6, 7, 8]).unwrap();
+        assert_eq!((two.pieces_per_tile(), two.tile_bytes()), (8, l.tile_bytes()));
+        for t in [0, 9] {
+            let (mut one, mut p) = (Vec::new(), Vec::new());
+            l.tile_pieces(t, std::ptr::null_mut(), &mut one).unwrap();
+            two.tile_pieces(t, std::ptr::null_mut(), &mut p).unwrap();
+            for (i, (whole, p)) in one.iter().zip(p.chunks(2)).enumerate() {
+                assert_eq!((p[0].dev, p[0].len), (if t == 0 { 5 + i as u64 } else { whole.dev }, 16));
+                assert_eq!((p[1].dev, p[0].len + p[1].len), (whole.dev + 16, whole.len));
+                assert_eq!((p[0].host as usize, p[1].host as usize), (whole.host as usize, whole.host as usize + 16));
+            }
+        }
+        assert!(l.clone().with_first_row(vec![5, 6, 7]).is_err());
         // layouts the copies cannot follow are refused with the reason
         assert!(RowLayout::new(vec![0], 2 * 2 * 4096 * 16, 2, 4096, 2, 16, 384).is_err());
         assert!(RowLayout::new(vec![0], 12345, 2, 4096, 2, 16, 512).is_err());

@@ -23,6 +23,8 @@ pub(in super::super) struct Bill {
     /// its eight-row, its short prompt programs and the shorter programs of one group add, each
     /// beside those before it.
     pub paged: [usize; 5],
+    /// The programs route experts, so their owner has less room (`commands::Profile`).
+    pub routed: bool,
 }
 
 impl Section {
@@ -35,7 +37,8 @@ impl Section {
             .map(|c| match c {
                 Call::Project(Operation::DenseF32(_)) => 2,
                 Call::Project(_) => c.tiles() as usize + 1,
-                Call::Cast(..) | Call::Kernel(..) => 3,
+                Call::Routed(_, n) | Call::Waiting(n) => *n as usize + 1,
+                Call::Cast(..) | Call::Kernel(..) | Call::Expert(..) => 3,
             })
             .sum()
     }
@@ -57,7 +60,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
         0 => None,
         n => Some(Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n)?.backing()),
     };
-    let mut out = Bill { required: 0, groups: [0; 8], windows: 0, paged: [0; 5] };
+    let mut out = Bill { required: 0, groups: [0; 8], windows: 0, paged: [0; 5], routed: l.geom.experts > 0 };
     // a load prepares equal sections once
     let mut bank: BTreeMap<String, Vec<Section>> = BTreeMap::new();
     let mut fresh = |parts: Vec<Section>| -> usize {
@@ -107,6 +110,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
                         out.required += 2 * head.pages();
                     }
                 }
+                parts.retain(|p| p.page().is_none() || !l.only_pages(t));
                 let pages = fresh(parts);
                 *group.map_or(&mut out.required, |g| &mut out.groups[g as usize]) += pages;
                 if native.is_some() && matches!(t, 128 | 256) && view == Attention::Early && !odd {
@@ -117,7 +121,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
         if l.packs() {
             out.required += fresh(lower(g, Views { attention: Attention::Early, packed: true, ..l.bind(slab, t, false)? }, lib, dir, false)?);
         }
-        if t as usize == stagger::ROWS {
+        if t as usize == stagger::ROWS && l.pairs() {
             // a pair whose recurrences run in one batch, and the tail pair of a recurrence
             for (kind, second, middle) in [(native.is_some(), None, Group::Tail2K), (true, native, Group::Paired2K)] {
                 if !kind {
@@ -153,7 +157,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
     for n in std::iter::once(&mut out.required).chain(&mut out.groups) {
         *n = n.div_ceil(SHARE);
     }
-    let texts: BTreeSet<_> = lib.texts.programs.iter().map(|p| p.spec.text_sha384).collect();
+    let texts: BTreeSet<_> = lib.texts.programs.iter().map(|p| p.spec.text_sha384).chain(lib.texts.pinned.iter().map(|p| p.0.spec.text_sha384)).collect();
     out.windows = texts.len() + lib.casts.len();
     Ok(out)
 }
@@ -171,7 +175,7 @@ mod tests {
             let gs = graphs(&s, &d);
             let l = Layout::plan(&gs, true)?;
             let b = bill(&gs, &l, |_| true)?;
-            let p = Profile { fp8, kv8: false, tall: false, prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: None };
+            let p = Profile { fp8, kv8: false, tall: false, prefix: false, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: None };
             eprintln!("27B fp8={fp8}: {b:?} for {:?}", p.required_pages());
             let [required, groups @ ..] = p.required_pages();
             for (count, measured) in [b.required].iter().chain(&b.groups).zip([required].iter().chain(&groups)) {
@@ -237,7 +241,7 @@ mod tests {
                 assert_eq!((l.long(), l.tall(), l.context()), (true, tall, ctx));
                 let b = bill(&gs, &l, |_| !seed)?;
                 let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
-                let p = Profile { fp8, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, prefix)) };
+                let p = Profile { fp8, kv8: false, tall, prefix: true, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: Some((b, prefix)) };
                 let sets = p.for_context(l.paged_groups())?;
                 let last = sets.last().ok_or("no set")?;
                 eprintln!("8B {ctx} {form} seed={seed} tall={tall}: {b:?}, prefix {prefix}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
@@ -274,34 +278,154 @@ mod tests {
         Ok(())
     }
 
-    /// The kernels as built carry the texts the 35B's programs name (its experts have none yet).
+    /// The 27B takes a DFlash2 drafter through the same programs. Its loads bill the pages and code
+    /// windows measured with the DSpine, so those of this drafter must not take more.
+    // TODO(rusty-bends-overhaul): a load never bills less command memory than its programs take.
+    fn dflash2_27b(fp8: bool, ctx: u64, lib: &mut Library, dir: &Path) -> Result<()> {
+        let (s, mut spine) = tests::model(fp8);
+        let program = program_context(ctx);
+        let narrow = |mut gs: Vec<(u32, GraphBuilder)>| {
+            // (a 512-row BF16 tile is two halves with a bill of its own)
+            gs.retain(|(t, _)| fp8 || *t != 512);
+            gs
+        };
+        let gs = narrow(crate::engine::qwen3::direct::drafter_graphs(&s, &tests::dflash2_27b(ctx), program));
+        let l = Layout::plan_ctx(&gs, true, ctx, false)?;
+        assert_eq!((l.geom.draft_layers, l.geom.draft_rows, l.geom.experts), (5, 8, 0));
+        let own = count(&gs, &l, |t| t == 8, lib, dir)?;
+        plan_context(&mut spine, ctx)?;
+        let gs = narrow(graphs_at(&s, &spine, program));
+        let k = Layout::plan_ctx(&gs, true, ctx, false)?;
+        let other = bill(&gs, &k, |_| true)?;
+        eprintln!("27B fp8={fp8} {ctx}: DFlash2 {:.2} GiB, {own:?}; DSpine {:.2} GiB, {other:?}", l.bytes as f64 / (1u64 << 30) as f64, k.bytes as f64 / (1u64 << 30) as f64);
+        assert!(own.required <= other.required && own.windows <= other.windows);
+        assert!(own.groups.iter().zip(&other.groups).chain(own.paged.iter().zip(&other.paged)).all(|(a, b)| a <= b));
+        Ok(())
+    }
+
+    #[test]
+    fn the_27b_lowers_with_a_dflash2_drafter() -> Result<()> {
+        // (the paired tiles of a long FP8 load have no count)
+        [(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144)].into_iter().try_for_each(|(fp8, ctx)| {
+            dflash2_27b(fp8, ctx, &mut Library::unread(), "".as_ref()).map_err(|e| format!("fp8={fp8} {ctx}: {e}").into())
+        })
+    }
+
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
-    fn the_kernels_of_the_35b_are_built() -> Result<()> {
+    fn the_27b_lowers_with_a_dflash2_drafter_and_the_built_kernels() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS")?;
-        for (fp8, ctx) in [(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)] {
-            let gs = seed_graphs(&tests::model_35b(fp8), program_context(ctx));
-            let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
-            let (mut named, mut read) = (Library::unread(), Library::new());
-            count(&gs, &l, |_| true, &mut named, Path::new(""))?;
-            for p in named.texts.programs {
-                read.texts.load(p, dir.as_ref())?;
+        [(true, KV_CHUNK), (false, 262_144)].into_iter().try_for_each(|(fp8, ctx)| dflash2_27b(fp8, ctx, &mut Library::new(), dir.as_ref()))
+    }
+
+    /// Every program of the 35B binds with the kernels as built: each launch under its kernel's
+    /// contract, and no program writes a byte twice, which an owner that routes experts refuses.
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn the_35b_binds_with_the_built_kernels() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        std::thread::scope(|s| {
+            let runs = LOADS_35B.map(|(fp8, ctx, drafts)| {
+                let dir = &dir;
+                s.spawn(move || bind_35b(fp8, ctx, drafts, dir.as_ref()).map_err(|e| format!("fp8={fp8} {ctx} drafts={drafts}: {e}")))
+            });
+            runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
+    }
+
+    /// The loads of the 35B: weights in FP8, context, and whether it has its drafter.
+    const LOADS_35B: [(bool, u64, bool); 7] = [
+        (false, KV_CHUNK, false), (true, KV_CHUNK, false), (false, 262_144, false), (true, 262_144, false),
+        (true, KV_CHUNK, true), (false, 262_144, true), (true, 262_144, true),
+    ];
+    /// The verify widths of a load of the 35B.
+    fn verifies_35b(drafts: bool) -> impl Fn(u32) -> bool {
+        move |t| drafts && t == 8
+    }
+
+    fn bind_35b(fp8: bool, ctx: u64, drafts: bool, dir: &Path) -> Result<()> {
+        use g2cf_exec::tpc::KERNEL_BYTES;
+        let (gs, l) = tests::load_35b(fp8, ctx, drafts)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
+        let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * KERNEL_BYTES)?.backing();
+        let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20)?.backing();
+        let mut lib = Library::new();
+        lib.route_into(routes);
+        let mut parts = vec![];
+        for (t, g) in &gs {
+            if *t <= 16 {
+                parts.extend(lower(&sampler::graph(*t, l.geom.vocab), l.bind(slab, *t, false)?, &mut lib, dir, false)?);
             }
-            // with kernels read, a program without its experts is refused
-            let e = count(&gs, &l, |_| true, &mut read, dir.as_ref()).err().ok_or("lowered without its experts")?;
-            assert!(e.to_string().contains("no programs for routed experts"), "{e}");
+            for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
+                if *t == 512 && (view != Attention::Full || !l.long()) || *t > 16 && !matches!(view, Attention::Full | Attention::Early) {
+                    continue;
+                }
+                for odd in [false, true] {
+                    let list = lower(g, Views { attention: view, ..l.bind(slab, *t, odd)? }, &mut lib, dir, false)?;
+                    parts.extend(list.into_iter().filter(|p| p.page().is_none() || !l.only_pages(*t)));
+                }
+            }
         }
+        let paged = if l.long() { Some(pages::Plan::new(&l, slab, &mut lib, dir, None, None, Forms::all(l.paged_groups()))?) } else { None };
+        if whole::applies(&l) {
+            // every whole one-row step, with the kernels of the paged one-row programs
+            let texts = (lib.texts.programs.len(), lib.texts.pinned.len());
+            let steps = whole::Steps::plan(&steps_35b(&gs, drafts), &l, slab, &mut lib, dir, Tables::default(), &[])?;
+            assert_eq!(steps.forms[0].steps.len(), 1 + usize::from(drafts));
+            assert_eq!(texts, (lib.texts.programs.len(), lib.texts.pinned.len()));
+            parts.extend(steps.forms.into_iter().flat_map(|f| f.steps).flat_map(|s| s.1).flatten());
+        }
+        let parts: Vec<&Section> = parts.iter().chain(paged.iter().flat_map(|p| p.sections()).map(|(_, s)| s)).collect();
+        let check = |parts: &[&Section]| -> Result<(usize, u32)> {
+            let host = host::Host::new(&lib, &[slab, routes], text, commands)?;
+            let (mut routed, mut most) = (0, 0);
+            for p in parts {
+                assert!(p.reuse.is_empty(), "{}", p.name);
+                assert!(!p.calls.iter().any(|c| matches!(c, Call::Project(Operation::DenseF32(_)))), "{}", p.name);
+                let nodes = host.check(p)?;
+                assert_eq!(nodes.len(), p.len());
+                if p.routed() > 0 {
+                    routed += 1;
+                    assert!(host::Host::routes_in_place(&nodes), "{} of {ctx}, fp8={fp8}", p.name);
+                } else {
+                    let n = host.completions(&nodes).map_err(|e| format!("{}: {e}", p.name))?;
+                    most = most.max(n);
+                }
+            }
+            Ok((routed, most))
+        };
+        // (the edges of a whole step take the SDK seconds, so several threads share the programs)
+        const THREADS: usize = 6;
+        let (routed, most) = std::thread::scope(|s| {
+            let runs = [(); THREADS].iter().enumerate().map(|(i, _)| {
+                let own: Vec<&Section> = parts.iter().skip(i).step_by(THREADS).copied().collect();
+                let check = &check;
+                s.spawn(move || check(&own).map_err(|e| e.to_string()))
+            });
+            runs.collect::<Vec<_>>().into_iter().try_fold((0, 0), |(routed, most), r| {
+                let (n, m) = r.join().map_err(|_| "a check panicked".to_owned())??;
+                Ok::<_, String>((routed + n, most.max(m)))
+            })
+        })?;
+        eprintln!("fp8={fp8} {ctx} drafts={drafts}: {routed} routed programs, at most {most} completions in another");
+        // (an owner that routes experts takes at most that many in a program without any)
+        assert!(most < 128, "{most}");
+        assert!(routed > 100, "{routed}");
         Ok(())
     }
 
     /// A load that embeds the texts of an 8B has prompt programs alone, in every width at every
     /// context, and they fit the command arena with every optional set.
-    fn embedding(ctx: u64, lib: &mut Library, dir: &Path) -> Result<()> {
+    fn embedding(ctx: u64, fp8: bool, lib: &mut Library, dir: &Path) -> Result<()> {
         use crate::engine::qwen3::direct::{engine::Proposals, layout::{Layout, PACK_BOUNDS, PACK_POS}, runtime};
-        let s = tests::model_8b().0;
-        let (gs, l) = Proposals::Embed.layout(&s, ctx, false, true)?;
+        let s = crate::model_spec::ModelSpec { fp8_weights: fp8, ..tests::model_8b().0 };
+        let (gs, l) = Proposals::Embed { deep: 0 }.layout(&s, ctx, false, true)?;
         assert_eq!(gs.iter().map(|g| g.0).collect::<Vec<_>>(), [64, 128, 256, 512]);
         assert_eq!((l.packs(), l.seed, l.tall(), l.context()), (true, true, ctx > KV_CHUNK, ctx));
+        // long texts of FP8 weights are read as a generating load reads its prompts
+        assert_eq!((l.half_attention(), crate::engine::qwen3::direct::step::pages::values8_bytes(&l) > 0), (fp8, fp8 && l.long()), "{:?}", l.geom.heads());
         for absent in ["W_lm", "logits", "tokens", "samp_f"] {
             assert!(!l.fields.contains_key(absent), "{absent}");
         }
@@ -325,13 +449,14 @@ mod tests {
             }
         }
         let b = count(&gs, &l, |_| false, lib, dir)?;
-        let p = Profile { fp8: false, kv8: false, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, 0)) };
+        let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: Some((b, 0)) };
         let sets = p.for_context(l.paged_groups())?;
         let last = sets.last().ok_or("no set")?;
-        eprintln!("embeddings {ctx}: {b:?}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
+        eprintln!("embeddings {ctx} fp8={fp8}: {b:?}, {:.2} GiB, {:?} {:?}", l.bytes as f64 / (1u64 << 30) as f64, last.forms, last.plan.footprint());
         // no width below 64 rows is billed or planned
         assert_eq!(b.paged[1..=2], [0, 0]);
-        assert_eq!(last.forms.short, l.long());
+        // the short views are optional: the FP8 tails of the longest context come first
+        assert_eq!(last.forms.short || last.forms.tails == 4, l.long());
         let (_, ledger) = runtime::memory(&l, 0, last.plan)?;
         crate::engine::qwen3::direct::engine::report(&l, 0, ledger, last.plan)?;
         // a generating load has no such inputs, so no packed program
@@ -346,14 +471,19 @@ mod tests {
 
     #[test]
     fn a_load_that_embeds_has_prompt_programs_alone() -> Result<()> {
-        [KV_CHUNK, 2 * KV_CHUNK, 40_960, 262_144].into_iter().try_for_each(|ctx| embedding(ctx, &mut Library::unread(), "".as_ref()).map_err(|e| format!("{ctx}: {e}").into()))
+        let one = |fp8: bool, ctx: u64| embedding(ctx, fp8, &mut Library::unread(), "".as_ref()).map_err(|e| format!("{ctx} fp8={fp8}: {e}"));
+        std::thread::scope(|s| {
+            let runs = [KV_CHUNK, 2 * KV_CHUNK, 40_960, 262_144].map(|ctx| [false, true].map(|fp8| s.spawn(move || one(fp8, ctx))));
+            runs.into_iter().flatten().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
     fn the_embedding_programs_lower_with_the_built_kernels() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS")?;
-        [KV_CHUNK, 262_144].into_iter().try_for_each(|ctx| embedding(ctx, &mut Library::new(), dir.as_ref()))
+        [(KV_CHUNK, false), (KV_CHUNK, true), (262_144, false), (262_144, true)].into_iter().try_for_each(|(ctx, fp8)| embedding(ctx, fp8, &mut Library::new(), dir.as_ref()))
     }
 
     /// A prompt tile keeps the inputs of its products in SRAM, as a load runs it, in each form.
@@ -387,7 +517,7 @@ mod tests {
             assert_eq!(l.recurrence_bytes(), 0);
             let b = bill(&gs, &l, |_| !seed)?;
             eprintln!("8B {form} seed={seed}: {b:?}, {} HBM", l.bytes);
-            let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, 200)) };
+            let p = Profile { fp8, kv8: false, tall: false, prefix: true, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: Some((b, 200)) };
             assert_eq!(p.choices()?.last().ok_or("no set")?.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
         }
         Ok(())
@@ -398,16 +528,16 @@ mod tests {
     #[test]
     fn the_programs_of_the_35b_lower() -> Result<()> {
         std::thread::scope(|s| {
-            let runs = [(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)].map(|(fp8, ctx)| s.spawn(move || lower_35b(fp8, ctx).map_err(|e| e.to_string())));
+            let runs = LOADS_35B.map(|(fp8, ctx, drafts)| s.spawn(move || lower_35b(fp8, ctx, drafts).map_err(|e| format!("fp8={fp8} {ctx} drafts={drafts}: {e}"))));
             runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
         })?;
         Ok(())
     }
 
-    fn lower_35b(fp8: bool, ctx: u64) -> Result<()> {
-        let s = tests::model_35b(fp8);
-        let gs = seed_graphs(&s, program_context(ctx));
-        let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+    fn lower_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<()> {
+        let (gs, l) = tests::load_35b(fp8, ctx, drafts)?;
+        let own = (l.geom.draft_layers, l.geom.draft_rows, l.geom.draft_context, l.geom.split_ring());
+        assert_eq!(own, if !drafts { (0, 0, 0, false) } else { (6, 8, if l.long() { 4352 } else { KV_CHUNK }, false) });
         assert_eq!((l.geom.recurrence, l.geom.recurrent_widths(), l.geom.experts), ([16, 32], [8192, 4096], 256));
         assert_eq!((l.geom.hidden, l.geom.inter, l.geom.layers, l.geom.attention.len()), (2048, 512, 40, 10));
         assert_eq!((l.geom.kv_heads, l.geom.queries, l.geom.head), (2, 8, 256));
@@ -415,18 +545,122 @@ mod tests {
         assert_eq!((l.recurrence_bytes(), l.paired(), l.half_attention()), (0, false, false));
         assert_eq!(l.tall(), ctx > KV_CHUNK);
         let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
-        let b = bill(&gs, &l, |_| true)?;
         let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
         eprintln!(
-            "35B fp8={fp8} {ctx}: {:.2} GiB, weights {:.2}, K/V {:.2}, state {:.2}, prefix {:.2}; {b:?}, prefix pages {prefix}",
+            "35B fp8={fp8} {ctx} drafts={drafts}: {:.2} GiB, weights {:.2}, K/V {:.2}, state {:.2}, prefix {:.2} in {prefix} pages",
             gib(l.bytes), gib(l.weight_bytes), gib(l.kv_bytes), gib(l.state_end - l.weight_bytes - l.kv_bytes), gib(crate::engine::qwen3::direct::reuse::size(&l)?),
         );
-        let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: true, images: false, encoder: None, park: 0, lanes: None, counted: Some((b, prefix)) };
-        let sets = if l.long() { p.for_context(l.paged_groups())? } else { p.choices()? };
-        let last = sets.last().ok_or("no set")?;
-        assert_eq!(last.coverage.mask(), 0xff & !(1 << Group::Tail2K as u16));
+        // (without a drafter of its own, also one that would verify in both widths)
+        for verifies in if drafts { vec![true] } else { vec![false, true] } {
+            let widths = |t: u32| verifies && (!drafts || t == 8);
+            let b = bill(&gs, &l, widths)?;
+            assert!(b.routed);
+            let p = Profile { fp8, kv8: false, tall: l.tall(), prefix: true, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: Some((b, prefix)) };
+            let sets = p.for_context(l.paged_groups());
+            eprintln!("35B fp8={fp8} {ctx} drafts={drafts} verifies={verifies}: {b:?}, {:?}", sets.as_ref().map(|s| s.last().map(|c| (c.coverage.mask(), c.forms, c.plan.footprint()))));
+            assert!(!sets?.is_empty());
+            let [pages, own] = tables_35b(&gs, &l, widths)?;
+            // TODO(rusty-bends-overhaul): the run tables of the programs a load prepares fit the
+            // SDK's pool. (Those of a drafter's verify widths do not yet, beside every other.)
+            assert!(verifies || pages <= 128, "{pages} pages of run tables");
+            // (without the separate one-row programs past the first page, room for whole steps)
+            assert!(verifies || !l.long() || pages - own <= 112, "{pages} pages of run tables, {own} of one-row steps");
+        }
         // 262,144 positions, one kept set and the scratch are below what the card has free
         assert!(l.bytes < 95 << 30, "{}", l.bytes);
+        Ok(())
+    }
+
+    /// The run tables of the programs every load prepares, those of steps past the first page by
+    /// themselves.
+    fn tables_35b(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<[usize; 2]> {
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let (mut lib, mut tables, mut line, mut own) = (Library::unread(), Tables::default(), String::new(), 0);
+        for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
+            for (t, g) in gs {
+                if matches!(t, 8 | 16) && !verifies(*t) || *t == 512 && view != Attention::Full || *t > 16 && !matches!(view, Attention::Full | Attention::Early) {
+                    continue;
+                }
+                let (mut most, before) = (0, tables.pages());
+                for odd in [false, true] {
+                    for p in &lower(g, Views { attention: view, ..l.bind(slab, *t, odd)? }, &mut lib, "".as_ref(), false)? {
+                        most = most.max(tables::runs(p)?.len());
+                        tables.add(p)?;
+                    }
+                }
+                let new = tables.pages() - before;
+                if view == Attention::Full && *t <= 16 {
+                    own += new;
+                }
+                line += &format!("; {view:?} T{t}: {new} new pages, at most {most} runs");
+            }
+        }
+        eprintln!("tables 35B {} drafter layers {}: {} pages, route words {}{line}", l.context(), l.geom.draft_layers, tables.pages(), lib.routes.taken());
+        Ok([tables.pages(), own])
+    }
+
+    /// The graphs of the whole steps of a load of the 35B, as a load names them.
+    fn steps_35b(gs: &[(u32, GraphBuilder)], drafts: bool) -> Vec<(u32, &GraphBuilder)> {
+        gs.iter().filter(|(t, _)| *t == 1 || verifies_35b(drafts)(*t)).map(|(t, g)| (*t, g)).rev().collect()
+    }
+
+    // Whole steps are lowered while the pool of run tables holds them: the one over the
+    // whole context first, so whatever else is left out, every position has one.
+    #[test]
+    fn the_whole_steps_of_the_35b_leave_out_what_has_no_run_table() -> Result<()> {
+        std::thread::scope(|s| {
+            let runs = [(true, 262_144, false), (false, 262_144, false), (true, 131_072, false), (false, 65_536, false), (true, 262_144, true), (false, 32_768, true)];
+            let runs = runs.map(|(fp8, ctx, drafts)| s.spawn(move || whole_35b(fp8, ctx, drafts).map_err(|e| format!("fp8={fp8} {ctx} drafts={drafts}: {e}"))));
+            runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
+    }
+
+    fn whole_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<()> {
+        let (gs, l) = tests::load_35b(fp8, ctx, drafts)?;
+        assert!(whole::applies(&l));
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let graphs = steps_35b(&gs, drafts);
+        let mut lib = Library::unread();
+        let mut alone = BTreeMap::new();
+        for (t, g) in &graphs {
+            for odd in [false, true] {
+                let mut parts = lower(g, l.bind(slab, *t, odd)?, &mut lib, "".as_ref(), false)?;
+                // the drafter's readout is prepared by itself
+                parts.truncate(parts.len() - usize::from(*t > 1));
+                alone.insert((*t, odd), parts);
+            }
+        }
+        let all = l.paged_groups() as u32;
+        for used in [0, 100, 112, 124, 126, 127, 128] {
+            let mut tables = Tables::default();
+            tables.fill(used);
+            let steps = whole::Steps::plan(&graphs, &l, slab, &mut lib, "".as_ref(), tables.clone(), alone.values().flatten())?;
+            let have: Vec<_> = steps.forms.iter().map(|f| (f.groups, f.steps.iter().map(|s| s.0).collect::<Vec<_>>())).collect();
+            // the first form has every width, the others one each, and what is not there is named
+            let widest = have.first().is_some_and(|f| f.0 == all);
+            assert!(!widest || have[0].1 == graphs.iter().map(|g| g.0).collect::<Vec<_>>(), "{have:?}");
+            assert!(have.iter().skip(1).all(|f| f.0 < all && f.1.len() == 1), "{have:?}");
+            assert_eq!(steps.left.is_empty(), have.len() == 1 + graphs.len() * (all as usize - 1), "{have:?}");
+            for f in &steps.forms {
+                let mut own = tables.clone();
+                assert!(own.fit(f.steps.iter().flat_map(|s| &s.1).flatten())?);
+                for (t, both) in &f.steps {
+                    for (odd, parts) in [false, true].into_iter().zip(both) {
+                        // one program for the target, and the last ones of the separate steps
+                        let same = &alone[&(*t, odd)];
+                        assert_eq!(parts.len(), if *t == 1 { 2 } else { 3 }, "T{t}");
+                        assert!(parts[1..].iter().rev().zip(same.iter().rev()).all(|(a, b)| a.identical(b)), "T{t}");
+                    }
+                }
+            }
+            if !drafts {
+                assert_eq!(widest, used <= 126, "{have:?}");
+                assert!(!widest || have.len() == (all as usize).min((128 - used) / 2), "{have:?} in {used}");
+                assert!(widest || have.is_empty(), "{have:?}");
+            }
+            eprintln!("35B fp8={fp8} {ctx} drafts={drafts}: whole steps {have:?} beside {used} pages of tables, {}; route words {}", steps.left, lib.routes.taken());
+        }
         Ok(())
     }
 }

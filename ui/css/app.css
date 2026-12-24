@@ -669,6 +669,11 @@ a { color: var(--link); }
 .setup-context > small { margin-top:4px; }
 .setup-wait { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .setup-wait .btn { flex:none; }
+.setup-status p { margin:0; padding:8px 12px; color:var(--fg2); font-size:var(--t-s); background:var(--sunk); border-radius:var(--r-l); overflow-wrap:anywhere; }
+.setup-status p + p { margin-top:8px; }
+.setup-status:empty { display:none; }
+.setup-status .setup-down { color:var(--bad); }
+.setup-context-facts b { color:var(--fg); font-weight:550; }
 .engine-details summary { cursor:pointer; color:var(--fg2); font-size:var(--t-m); }
 .engine-details[open] summary { margin-bottom:12px; }
 .dialog:has(.setup) .dlg-body { grid-template-columns:minmax(0,1fr); }

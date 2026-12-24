@@ -638,24 +638,6 @@ pub fn prepare_video(
     frame_of: impl Fn(usize, usize) -> usize,
     vs: &VisionSpec,
 ) -> Result<Vec<PreparedImage>, String> {
-    if vs.processor == ImageProcessor::Glimmer {
-        let mut out = Vec::with_capacity(groups);
-        for g in 0..groups {
-            let mut frames: Vec<&[u8]> = Vec::with_capacity(vs.temporal as usize);
-            for place in 0..vs.temporal as usize {
-                let k = frame_of(g, place);
-                let f = resized.get(k).ok_or_else(|| {
-                    format!("temporal patch {g} names frame {k} of {}", resized.len())
-                })?;
-                if f.len() != rw * rh * 3 {
-                    return Err("a resized video frame has the wrong size".into());
-                }
-                frames.push(f);
-            }
-            out.push(crate::engine::muse_glimmer::vision::glimmer_prepare(&frames, rw, rh, src));
-        }
-        return Ok(out);
-    }
     let lut = bf16_lut(vs);
     let t = vs.temporal as usize;
     let mut out = Vec::with_capacity(groups);
@@ -671,7 +653,15 @@ pub fn prepare_video(
             }
             frames.push(f);
         }
-        out.push(patch_rows_bf16(&frames, rw, rh, src, &lut, vs));
+        out.push(match vs.processor {
+            ImageProcessor::Glimmer => crate::engine::muse_glimmer::vision::glimmer_prepare(&frames, rw, rh, src),
+            // (one frame a patch)
+            ImageProcessor::Gemma4 { .. } => {
+                use crate::engine::gemma4::vision::{prepare_resized, Source};
+                prepare_resized(frames[0], rw, rh, src, vs, Source::Video)
+            }
+            _ => patch_rows_bf16(&frames, rw, rh, src, &lut, vs),
+        });
     }
     Ok(out)
 }

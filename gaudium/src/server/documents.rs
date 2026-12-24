@@ -68,8 +68,55 @@ fn s(v: &str) -> JsonValue {
     JsonValue::Str(v.to_string())
 }
 
+/// The places of a conversation's messages in the order their documents are read, and whether each is
+/// the last user message (`last`): that one first, then the newest, so that a request's budgets go to
+/// them. Without a user message every message counts as it.
+pub(super) fn newest_first(n: usize, last: Option<usize>) -> Vec<(usize, bool)> {
+    match last {
+        None => (0..n).map(|i| (i, true)).collect(),
+        Some(l) => std::iter::once((l, true)).chain((0..n).rev().filter(|&i| i != l).map(|i| (i, false))).collect(),
+    }
+}
+
+/// The last Messages request's message a user wrote: tool results are sent under the same role.
+pub(super) fn last_own_message(messages: &[JsonValue]) -> Option<usize> {
+    messages.iter().rposition(|m| {
+        m.get("role").and_then(JsonValue::as_str) == Some("user")
+            && match m.get("content") {
+                Some(JsonValue::Array(blocks)) => blocks.iter().any(|b| kind(b) != "tool_result"),
+                _ => true,
+            }
+    })
+}
+
+/// What becomes of a file or a document that cannot be read, by the rule of images, videos and clips
+/// (`MediaPart::unusable`): it refuses the request when it came with the last user message, else the
+/// model reads a note (a `text_type` part) in its place and the client is told why. A conversation
+/// repeats its documents with every turn, so a refusal would repeat too.
+// TODO(rusty-bends-overhaul): a document outside the last user message never refuses the request.
+pub(super) fn unread(part: &mut JsonValue, current: bool, text_type: &str, why: String, told: &mut Vec<String>) -> R<()> {
+    if current {
+        return Err(why);
+    }
+    let name = ["title", "filename"].iter().find_map(|k| part.get(k)).or_else(|| part.get("file")?.get("filename"));
+    let which = match name.and_then(JsonValue::as_str).filter(|n| !n.is_empty()) {
+        Some(n) => format!("The file \"{n}\""),
+        None => "A file".to_string(),
+    };
+    told.push(format!("file (left out: {why})"));
+    *part = obj(vec![
+        ("type", s(text_type)),
+        ("text", JsonValue::Str(format!("[{which} is not shown: this server could not read it.]"))),
+    ]);
+    Ok(())
+}
+
 /// Counts one more document of the request, before it is decoded or fetched.
 fn admit(req: &mut pdf::Request, path: &str) -> R<()> {
+    // once a budget ran out, the older documents are not even decoded
+    if req.is_full() {
+        return Err(format!("{path}: the request's newer documents take all it may hold"));
+    }
     req.admit().map_err(|e| format!("{path}: {e}"))
 }
 
@@ -213,21 +260,22 @@ fn not_utf8(media: &str, path: &str) -> String {
 }
 
 fn decode_base64(data: &str, path: &str) -> R<Vec<u8>> {
-    super::anthropic::base64_decode(data).ok_or_else(|| format!("{path}: invalid base64 data"))
+    crate::base64::decode(data).ok_or_else(|| format!("{path}: invalid base64 data"))
 }
 
 /// Rewrites the Messages request's document blocks whose source is a PDF or a text file
 /// (`base64`, or a `url`) into text sources, and counts the documents that carry their text
 /// (`text` and `content` sources) with them, so the translation decodes nothing. Returns the
-/// request fields accepted but not applied (`citations`).
+/// request fields accepted but not applied (`citations`) and the documents left out ([`unread`]).
 pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>> {
     let mut ignored = Vec::new();
     let req = &mut pdf::Request::new(&ctx.limits);
     let Some(JsonValue::Array(messages)) = field_mut(body, "messages") else {
         return Ok(ignored);
     };
-    for (i, m) in messages.iter_mut().enumerate() {
-        let Some(JsonValue::Array(blocks)) = field_mut(m, "content") else {
+    let last = last_own_message(messages);
+    for (i, current) in newest_first(messages.len(), last) {
+        let Some(JsonValue::Array(blocks)) = field_mut(&mut messages[i], "content") else {
             continue;
         };
         // the images of a document's scanned pages follow it
@@ -236,7 +284,7 @@ pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>>
             let p = format!("messages.{i}.content.{j}");
             match kind(b) {
                 "document" => {
-                    let images = document(b, &p, ctx, req, &mut ignored)?;
+                    let images = document_or_note(b, current, &p, ctx, req, &mut ignored)?;
                     if !images.is_empty() {
                         extra.push((j, images.iter().map(image_block).collect()));
                     }
@@ -247,7 +295,7 @@ pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>>
                         for (k, x) in inner.iter_mut().enumerate() {
                             if kind(x) == "document" {
                                 let p = format!("{p}.content.{k}");
-                                let images = document(x, &p, ctx, req, &mut ignored)?;
+                                let images = document_or_note(x, last.is_none(), &p, ctx, req, &mut ignored)?;
                                 if !images.is_empty() {
                                     inner_extra.push((k, images.iter().map(image_block).collect()));
                                 }
@@ -262,6 +310,22 @@ pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>>
         insert_after(blocks, extra);
     }
     Ok(ignored)
+}
+
+/// [`document`], and [`unread`] for one that cannot be read. The translation refuses some documents
+/// (a type this server does not read, a missing source); those are left out here too.
+fn document_or_note(b: &mut JsonValue, current: bool, path: &str, ctx: &Ctx, req: &mut pdf::Request, ignored: &mut Vec<String>) -> R<Vec<pdf::PageImage>> {
+    let read = document(b, path, ctx, req, ignored).and_then(|images| {
+        let is_text = b.get("source").is_some_and(|x| kind(x) == "text" && x.get("data").and_then(JsonValue::as_str).is_some());
+        if !current && !is_text {
+            super::anthropic::document_text(b, path)?;
+        }
+        Ok(images)
+    });
+    match read {
+        Ok(images) => Ok(images),
+        Err(e) => unread(b, current, "text", e, ignored).map(|()| Vec::new()),
+    }
 }
 
 /// Rewrites one document block's source into text; returns the images of its scanned pages.
@@ -356,15 +420,16 @@ fn document(
 
 /// Rewrites the chat request's `file` content parts that carry their data
 /// (`{"type":"file","file":{"file_data":"data:application/pdf;base64,...","filename":...}}`)
-/// into text parts. A part that names an uploaded file (`file_id`) is left for the renderer,
-/// which refuses it.
-pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
+/// into text parts. A part of the last user message that names an uploaded file (`file_id`) is left
+/// for the renderer, which refuses it. Returns the documents left out ([`unread`]).
+pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>> {
+    let mut told = Vec::new();
     let Some(JsonValue::Array(messages)) = field_mut(body, "messages") else {
-        return Ok(());
+        return Ok(told);
     };
     let req = &mut pdf::Request::new(&ctx.limits);
-    for (i, m) in messages.iter_mut().enumerate() {
-        let Some(JsonValue::Array(parts)) = field_mut(m, "content") else {
+    for (i, current) in newest_first(messages.len(), super::chat::last_user(messages)) {
+        let Some(JsonValue::Array(parts)) = field_mut(&mut messages[i], "content") else {
             continue;
         };
         let mut extra = Vec::new();
@@ -373,14 +438,20 @@ pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
                 continue;
             }
             let path = format!("messages[{i}].content[{j}].file");
-            let Some(file) = part.get("file").filter(|f| f.as_object().is_some()) else {
-                return Err(format!("{path}: a file content part needs a 'file' object"));
+            let file = part.get("file").filter(|f| f.as_object().is_some());
+            let read = match (file, file.and_then(|f| f.get("file_data")).and_then(JsonValue::as_str)) {
+                (None, _) => Err(format!("{path}: a file content part needs a 'file' object")),
+                (Some(file), Some(data)) => file_data_text(data, ctx, req, &path).map(|(text, images)| (named(file, text), images)),
+                (Some(_), None) if current => continue,
+                (Some(_), None) => Err(format!("{path}: {}", super::chat::NEEDS_FILE_DATA)),
             };
-            let Some(data) = file.get("file_data").and_then(JsonValue::as_str) else {
-                continue;
+            let (text, images) = match read {
+                Ok(x) => x,
+                Err(e) => {
+                    unread(part, current, "text", e, &mut told)?;
+                    continue;
+                }
             };
-            let (text, images) = file_data_text(data, ctx, req, &path)?;
-            let text = named(file, text);
             *part = obj(vec![("type", s("text")), ("text", JsonValue::Str(text))]);
             if !images.is_empty() {
                 let parts = images.iter().map(|im| {
@@ -394,7 +465,7 @@ pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
         }
         insert_after(parts, extra);
     }
-    Ok(())
+    Ok(told)
 }
 
 /// The text of a part's `file_data`: a base64 data URL (`data:<type>;base64,...`), or bare
@@ -439,14 +510,16 @@ fn named(part: &JsonValue, text: String) -> String {
 /// a base64 data URL, or `file_url`, fetched as a Messages document `url` is) into
 /// `input_text` parts, before the request is translated. A part that names an uploaded file
 /// (`file_id`) was given its `file_data` before (`files::resolve_responses`); one with none of
-/// them is left for the translation, which refuses it.
-pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
+/// them in the last user message is left for the translation, which refuses it. Returns the documents
+/// left out ([`unread`]).
+pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>> {
+    let mut told = Vec::new();
     let Some(JsonValue::Array(items)) = field_mut(body, "input") else {
-        return Ok(()); // a string input holds no parts
+        return Ok(told); // a string input holds no parts
     };
     let req = &mut pdf::Request::new(&ctx.limits);
-    for (i, item) in items.iter_mut().enumerate() {
-        let Some(JsonValue::Array(parts)) = field_mut(item, "content") else {
+    for (i, current) in newest_first(items.len(), super::chat::last_user(items)) {
+        let Some(JsonValue::Array(parts)) = field_mut(&mut items[i], "content") else {
             continue;
         };
         let mut extra = Vec::new();
@@ -455,20 +528,21 @@ pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
                 continue;
             }
             let path = format!("input[{i}].content[{j}]");
-            let (text, images) = if let Some(data) = part.get("file_data").and_then(JsonValue::as_str) {
-                file_data_text(data, ctx, req, &path)?
+            let read = if let Some(data) = part.get("file_data").and_then(JsonValue::as_str) {
+                file_data_text(data, ctx, req, &path)
             } else if let Some(url) = part.get("file_url").and_then(JsonValue::as_str) {
-                let Some(fetch) = ctx.fetch else {
-                    return Err(format!(
-                        "{path}.file_url: file urls are fetched through the server's outbound proxy, which is off (start the server with --mcp-proxy and an allow-list that names the host); send file_data"
-                    ));
-                };
-                admit(req, &path)?;
-                let (bytes, ctype) = fetch(url, ctx.limits.max_bytes)
-                    .map_err(|e| format!("{path}.file_url: {e}"))?;
-                bytes_text(&bytes, ctype.as_deref().unwrap_or(""), ctx, req, &path)?
-            } else {
+                file_url_text(url, ctx, req, &path)
+            } else if current {
                 continue;
+            } else {
+                Err(format!("{path}: an input_file part needs file_data, file_url or file_id"))
+            };
+            let (text, images) = match read {
+                Ok(x) => x,
+                Err(e) => {
+                    unread(part, current, "input_text", e, &mut told)?;
+                    continue;
+                }
             };
             let text = named(part, text);
             *part = obj(vec![("type", s("input_text")), ("text", JsonValue::Str(text))]);
@@ -484,7 +558,19 @@ pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
         }
         insert_after(parts, extra);
     }
-    Ok(())
+    Ok(told)
+}
+
+/// The text of a part's `file_url`, fetched as a Messages document `url` is.
+fn file_url_text(url: &str, ctx: &Ctx, req: &mut pdf::Request, path: &str) -> R<(String, Vec<pdf::PageImage>)> {
+    let Some(fetch) = ctx.fetch else {
+        return Err(format!(
+            "{path}.file_url: file urls are fetched through the server's outbound proxy, which is off (start the server with --mcp-proxy and an allow-list that names the host); send file_data"
+        ));
+    };
+    admit(req, path)?;
+    let (bytes, ctype) = fetch(url, ctx.limits.max_bytes).map_err(|e| format!("{path}.file_url: {e}"))?;
+    bytes_text(&bytes, ctype.as_deref().unwrap_or(""), ctx, req, path)
 }
 
 #[cfg(test)]
@@ -529,23 +615,7 @@ mod tests {
         .into_bytes()
     }
 
-    fn b64(b: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut o = String::new();
-        for c in b.chunks(3) {
-            let v = u32::from(c[0]) << 16
-                | u32::from(*c.get(1).unwrap_or(&0)) << 8
-                | u32::from(*c.get(2).unwrap_or(&0));
-            for k in 0..4 {
-                if k <= c.len() {
-                    o.push(A[(v >> (18 - 6 * k) & 63) as usize] as char);
-                } else {
-                    o.push('=');
-                }
-            }
-        }
-        o
-    }
+    use crate::base64::encode as b64;
 
     fn ctx() -> Ctx<'static> {
         Ctx {
@@ -560,6 +630,23 @@ mod tests {
             "{{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{{\"role\":\"user\",\"content\":[{block},{{\"type\":\"text\",\"text\":\"Summarise it.\"}}]}}]}}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_requests_budgets_go_to_the_last_user_message_and_then_to_the_newest() {
+        assert_eq!(newest_first(4, Some(2)), [(2, true), (3, false), (1, false), (0, false)]);
+        assert_eq!(newest_first(2, None), [(0, true), (1, true)]);
+        // one text file per message, two per request: the oldest does not fit
+        let file = |c: char| format!("data:text/plain;base64,{}", b64(c.to_string().repeat(40).as_bytes()));
+        let msgs: Vec<String> = "abc".chars().map(|c| format!(r#"{{"role":"user","content":[{{"type":"file","file":{{"filename":"{c}.txt","file_data":"{}"}}}}]}}"#, file(c))).collect();
+        let mut body = parse_json(&format!(r#"{{"messages":[{}]}}"#, msgs.join(","))).unwrap();
+        let mut c = ctx();
+        c.limits.max_docs = 2;
+        let told = expand_chat(&mut body, &c).unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let text = body.dump();
+        assert!(text.contains(&"b".repeat(40)) && text.contains(&"c".repeat(40)), "{text}");
+        assert!(text.contains("a.txt") && !text.contains(&"a".repeat(40)), "{text}");
     }
 
     #[test]
@@ -589,13 +676,12 @@ mod tests {
         let block = format!(
             "{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{{\"type\":\"document\",\"source\":{{\"type\":\"url\",\"url\":\"https://docs.example/a.pdf\"}}}}]}}"
         );
-        // no fetch: refused with what to do instead
+        // no fetch: left out (a tool's result is not the user's to correct), and the client is told
+        // what to do instead
         let mut body = messages_body(&block);
-        let e = expand_messages(&mut body, &ctx()).unwrap_err();
-        assert!(
-            e.starts_with("messages.0.content.0.content.0.source:"),
-            "{e}"
-        );
+        let e = expand_messages(&mut body, &ctx()).unwrap().concat();
+        assert!(e.starts_with("file (left out: messages.0.content.0.content.0.source:"), "{e}");
+        assert!(body.dump().contains("[A file is not shown"), "{}", body.dump());
         assert!(e.contains("--mcp-proxy") && e.contains("base64"), "{e}");
         // with a fetch: the fetched PDF's text, and the fetch gets the PDF size limit
         let bytes = pdf("Fetched");
@@ -623,7 +709,7 @@ mod tests {
             fetch: Some(&failing),
             page_images: None,
         };
-        let e = expand_messages(&mut messages_body(&block), &c).unwrap_err();
+        let e = expand_messages(&mut messages_body(&block), &c).unwrap().concat();
         assert!(e.contains("not listed"), "{e}");
     }
 
@@ -995,7 +1081,14 @@ mod tests {
             [content.clone(), two[0].clone()],
             [two[0].clone(), tool.clone()],
         ] {
-            let e = expand_messages(&mut messages_blocks(&pair), &one).unwrap_err();
+            // past the limit a tool's document is left out, any other refuses its message
+            let e = match expand_messages(&mut messages_blocks(&pair), &one) {
+                Err(e) => e,
+                Ok(told) => {
+                    assert!(pair[1] == tool, "{pair:?}");
+                    told.concat().trim_end_matches(')').to_string() + ")"
+                }
+            };
             assert!(e.ends_with("(--pdf-max-docs)"), "{pair:?}: {e}");
             for b in pair {
                 expand_messages(&mut messages_blocks(&[b]), &one).unwrap();

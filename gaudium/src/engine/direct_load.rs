@@ -1,5 +1,6 @@
-//! Loading helpers every Direct family uses: the verified H6 tables, weight uploads that stream
-//! from a mapped checkpoint, and zeroing device state with eDMA copies of an SRAM zero tile.
+//! Loading helpers every Direct family uses: the verified H6 tables, the weights ([`packing`]:
+//! read, packed and uploaded at the same time) and zeroing device state with eDMA copies of an
+//! SRAM zero tile.
 //!
 //! A load ends when the process is asked to stop. Every transfer and program here has completed
 //! when its call returns, so between two of them nothing is in flight: [`check_stop`] is asked
@@ -12,6 +13,11 @@ use g2cf_exec::{
     tpc::{Coefficients, Element, H6_VERSION},
 };
 use std::path::Path;
+
+mod kn;
+pub mod packing;
+pub(crate) use kn::Bank;
+pub(crate) use packing::{Card, Link, Pool, Source};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -58,56 +64,6 @@ pub(crate) fn load_h6(path: &Path) -> Result<Vec<u8>> {
     let _ = Coefficients::verify(H6_VERSION, &bytes)
         .map_err(|e| format!("verify H6 {}: {e}", path.display()))?;
     Ok(bytes)
-}
-
-/// Upload `src` to `dst`, a span of `hbm` (whose arena starts at `base`), streaming from the
-/// checkpoint file when `src` is a cold mapping of one.
-pub(crate) fn upload_chunked(
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
-    base: u64,
-    dst: Span,
-    src: &[u8],
-) -> Result<()> {
-    if src.len() as u64 != dst.bytes() {
-        return Err(format!(
-            "upload size mismatch: src {} bytes != dst {} bytes",
-            src.len(),
-            dst.bytes()
-        )
-        .into());
-    }
-    let start_off = dst.address() - base;
-    let from = crate::synapse::upload::cold_mapping(src);
-    if let Some((file, file_base)) = from.as_ref() {
-        let threads = crate::synapse::upload::H2dStreamer::default_threads();
-        let mut buf = vec![0u8; UPLOAD_CHUNK + 4095];
-        let start = buf.as_ptr().align_offset(4096);
-        let mut at = 0usize;
-        while at < src.len() {
-            check_stop()?;
-            let mut len = UPLOAD_CHUNK.min(src.len() - at);
-            let off = file_base + at as u64;
-            let lead = (4096 - (off as usize % 4096)) % 4096;
-            if lead != 0 {
-                len = len.min(lead);
-                session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-            } else if len >= 4096 {
-                len = (len / 4096) * 4096;
-                let slice = &mut buf[start..start + len];
-                if crate::synapse::upload::read_file_parallel(file, off, slice, threads) {
-                    session.upload_range(hbm, start_off + at as u64, slice)?;
-                } else {
-                    session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-                }
-            } else {
-                session.upload_range(hbm, start_off + at as u64, &src[at..at + len])?;
-            }
-            at += len;
-        }
-        return Ok(());
-    }
-    upload(session, hbm, start_off, src)
 }
 
 /// SRAM bytes [`zero_spans`] uses for its zero tile.

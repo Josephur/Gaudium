@@ -1,0 +1,761 @@
+//! Host memory behind the kept prompts of a Direct engine: conversations the card has lost come
+//! back from the worker's own memory instead of being read again.
+//!
+//! What to save, when a copy back is worth it and which conversation leaves when the budget is
+//! full are the shared tier's decisions ([`HostTier`], [`SharedCache`]), the same as on the graph
+//! path. This file is the Direct side of it: a [`Copier`] over the session's checked transfers,
+//! and [`HostSide`], which [`Snapshots`](super::direct_prefix::Snapshots) asks before it plans a
+//! request and tells when one ends. An engine only says how its append-only rows lie
+//! ([`SavedRows`]); the state of a kept position is the bytes of its slot.
+//!
+//! The store lives in the process that owns the card, so it lasts as long as the loaded model. Its
+//! budget is the server's `--cache-ram`, which the parent passes in [`BUDGET`].
+use super::qwen3::host_tier::{self, Copier, HostTier, LaneLayout, RowLayout, RowSet, Sums};
+use super::qwen3::prefix_cache::{HostStats, ImageId, PrefixCache};
+use crate::{cache_ram::SharedCache, hostmem};
+use crate::synapse::xfer::{Piece, XferStats};
+use g2cf_exec::{
+    arena::Span,
+    runtime::dag::{DagSession, ResidentBuffer},
+};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc::{sync_channel, Receiver, TryRecvError},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Guard<'a> = &'a dyn Fn() -> std::result::Result<(), String>;
+
+/// Bytes of host memory a Direct worker may keep prompts in, set by the server that starts it.
+pub(crate) const BUDGET: &str = "GAUDIUM_DIRECT_CACHE_RAM";
+
+/// The budget of a worker of a server whose store is `cache` (`None`: `--cache-ram 0`): what the
+/// prompts of the server's other engines have left of it, less what a `table` (bytes) of this load
+/// needs of the host's memory. Whether there is room for that table ([`hostmem::share`]).
+// TODO(rusty-bends-overhaul): the server's store and its worker's together hold at most the budget.
+pub(super) fn tell(cmd: &mut std::process::Command, cache: Option<&Arc<SharedCache>>, table: u64) -> bool {
+    let left = cache.map(|c| c.stats()).map_or(0, |s| s.budget_bytes.saturating_sub(s.held_bytes));
+    let named = cache.is_some_and(|c| c.is_budget_named());
+    let (fits, n) = if table == 0 { (false, left) } else { share_now(table, left, named) };
+    match n {
+        0 => cmd.env_remove(BUDGET),
+        n => cmd.env(BUDGET, n.to_string()),
+    };
+    fits
+}
+
+/// [`hostmem::share`] of what the host has now, with the numbers in the log.
+fn share_now(table: u64, prompts: u64, named: bool) -> (bool, u64) {
+    let host = hostmem::HostMemory::read();
+    let free = if host.limits_known() { host.available() } else { 0 };
+    let (fits, n) = hostmem::share(free, table, prompts, named);
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    eprintln!(
+        "[gaudium] host memory: {:.2} GiB available, {:.2} GiB stay free; the table of {:.2} GiB {}; saved prompts may take {:.2} GiB{}",
+        gib(free),
+        gib(hostmem::ROOM),
+        gib(table),
+        if fits { "goes to memory" } else { "does not fit and stays on disk" },
+        gib(n),
+        if n < prompts { format!(" instead of {:.2}", gib(prompts)) } else { String::new() },
+    );
+    (fits, n)
+}
+
+/// The budget this worker was told ([`tell`]).
+fn told() -> std::result::Result<u64, String> {
+    match std::env::var(BUDGET) {
+        Ok(v) => v.parse().map_err(|_| format!("{BUDGET} must be a number of bytes, not {v:?}")),
+        Err(_) => Ok(0),
+    }
+}
+
+/// Whether the server gave this worker host memory for prompts.
+pub(super) fn asked() -> bool {
+    told().is_ok_and(|n| n > 0)
+}
+
+/// Append-only K/V caches whose rows have one size: chunk after chunk of `chunk_rows` rows, and in
+/// a chunk each of `heads` heads holds its rows one after the other, `row_bytes` each. Rows may be
+/// permuted within aligned blocks of `block` of them.
+#[derive(Clone)]
+pub(super) struct SavedRows {
+    pub caches: Vec<Span>,
+    pub chunk_rows: u64,
+    pub heads: u64,
+    pub row_bytes: u64,
+    pub block: u64,
+}
+
+impl SavedRows {
+    pub(super) fn layout(&self, tile: u64) -> std::result::Result<RowLayout, String> {
+        let bytes = self.caches.first().ok_or("no K/V rows")?.bytes();
+        let chunk = self.chunk_rows * self.heads * self.row_bytes;
+        if chunk == 0 || self.caches.iter().any(|c| c.bytes() != bytes) {
+            return Err("its K/V caches differ in size".into());
+        }
+        let caches = self.caches.iter().map(|c| c.address()).collect();
+        RowLayout::with_block(caches, bytes, bytes / chunk, self.chunk_rows, self.heads, self.row_bytes, tile, self.block)
+    }
+}
+
+/// Where the kept prompts of one lane of a Direct engine lie.
+pub(super) struct LaneRows {
+    pub rows: Vec<SavedRows>,
+    /// Row 0 of every cache and head of `rows`, in their order, where the lane keeps it apart from
+    /// its caches (else none).
+    pub first: Vec<Span>,
+    /// The state behind each position the lane keeps, in the order of its table's slots.
+    pub slots: Vec<Vec<Span>>,
+}
+
+impl LaneRows {
+    pub(super) fn layout(&self, tile: u64) -> std::result::Result<LaneLayout, String> {
+        let mut first = self.first.iter().map(|s| s.address());
+        let part = |p: &SavedRows| {
+            let rows = p.layout(tile)?;
+            if self.first.is_empty() {
+                return Ok(rows);
+            }
+            rows.with_first_row(first.by_ref().take(p.caches.len() * p.heads as usize).collect())
+        };
+        let rows = RowSet::new(self.rows.iter().map(part).collect::<std::result::Result<_, String>>()?)?;
+        if first.next().is_some() {
+            return Err("more first rows than heads".into());
+        }
+        let slots = self.slots.iter().map(|s| s.iter().map(|s| (s.address(), s.bytes())).collect()).collect();
+        Ok(LaneLayout { names: Vec::new(), rows, slots, ring: Vec::new() })
+    }
+}
+
+/// Reads and writes of device memory while the card is idle.
+pub(super) trait Port {
+    /// Appends the `bytes` bytes at `dev` to `out`.
+    fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String>;
+    fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String>;
+}
+
+struct SessionPort<'a> {
+    session: &'a mut DagSession,
+    /// The allocations the rows and the slots lie in.
+    areas: &'a [ResidentBuffer],
+    guard: Guard<'a>,
+}
+
+impl SessionPort<'_> {
+    /// The allocation that holds the range, and where in it.
+    // TODO(rusty-bends-overhaul): a range is only moved inside the allocation that holds all of it.
+    fn at(&self, dev: u64, bytes: u64) -> std::result::Result<(ResidentBuffer, u64), String> {
+        let end = dev.checked_add(bytes).ok_or("a saved range overflows")?;
+        self.areas
+            .iter()
+            .map(|a| (*a, a.span()))
+            .find(|(_, s)| dev >= s.address() && end <= s.address() + s.bytes())
+            .map(|(a, s)| (a, dev - s.address()))
+            .ok_or_else(|| "a saved range lies outside its allocations".into())
+    }
+}
+
+impl Port for SessionPort<'_> {
+    fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+        (self.guard)()?;
+        let (area, at) = self.at(dev, bytes)?;
+        let take = |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            Ok(())
+        };
+        self.session.consume_range(area, at, bytes, take).map_err(|e| e.to_string())
+    }
+
+    fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String> {
+        (self.guard)()?;
+        let (area, at) = self.at(dev, data.len() as u64)?;
+        self.session.upload_range(area, at, data).map_err(|e| e.to_string())
+    }
+}
+
+/// Bytes one transfer moves at most: the session's staging buffer.
+const TRANSFER: u64 = 8 << 20;
+/// Bytes whose pieces are sorted and joined together. A waiting request is noticed between two
+/// of these windows, and what a finished one copied is kept.
+const WINDOW: u64 = 64 << 20;
+/// Bytes one checksum covers: a piece is cut at multiples of this from its own start, so that a
+/// save and a restore cut it alike.
+const ATOM: u64 = 1 << 20;
+
+/// The pieces `from..` of one window: at least one, and no more than [`WINDOW`] bytes otherwise.
+fn window(pieces: &[Piece], from: usize) -> usize {
+    let mut bytes = 0;
+    let n = pieces[from..].iter().take_while(|p| {
+        bytes += p.len as u64;
+        bytes <= WINDOW
+    });
+    from + n.count().max(1)
+}
+
+/// Bytes of piece `piece` from its byte `off` on, an [`ATOM`] at most.
+struct Part {
+    piece: usize,
+    off: u64,
+    host: *mut u8,
+    len: usize,
+}
+
+/// A device range and the parts of pieces that lie in it one after another.
+struct Run {
+    dev: u64,
+    bytes: u64,
+    parts: Vec<Part>,
+}
+
+/// `pieces` as device ranges of at most `most` bytes: neighbours on the card move together,
+/// wherever their host bytes are.
+// TODO(rusty-bends-overhaul): the runs cover each byte of the pieces once, and no other byte.
+fn runs(pieces: &[Piece], most: u64) -> Vec<Run> {
+    let mut order: Vec<(usize, &Piece)> = pieces.iter().enumerate().filter(|(_, p)| p.len > 0).collect();
+    order.sort_by_key(|(_, p)| p.dev);
+    let mut out: Vec<Run> = Vec::new();
+    for (piece, p) in order {
+        let mut off = 0;
+        while off < p.len as u64 {
+            let dev = p.dev + off;
+            let n = (p.len as u64 - off).min(ATOM);
+            if !out.last().is_some_and(|r| r.dev + r.bytes == dev && r.bytes + n <= most) {
+                out.push(Run { dev, bytes: 0, parts: Vec::new() });
+            }
+            let run = out.last_mut().expect("a run was just opened");
+            // SAFETY: `off + n <= p.len`, the bytes behind `p.host`.
+            run.parts.push(Part { piece, off, host: unsafe { p.host.add(off as usize) }, len: n as usize });
+            run.bytes += n;
+            off += n;
+        }
+    }
+    out
+}
+
+/// Threads that move bytes between the transfers' buffers and the store while the session's thread
+/// runs the next transfer: new store pages are touched for the first time here, which costs more
+/// than the transfer.
+const MOVERS: usize = 4;
+
+/// The tier's copies through a [`Port`].
+pub(super) struct PortCopier<P>(pub P);
+
+/// Runs `work` with the copies between host memory and the allocations `areas` of `session`, whose
+/// card is idle.
+pub(super) fn with_copies(session: &mut DagSession, areas: &[ResidentBuffer], guard: Guard, work: Copies) -> Result<()> {
+    work(&mut PortCopier(SessionPort { session, areas, guard }))
+}
+
+/// Work between two steps of a card that moves rows or states to or from host memory.
+pub(super) type Copies<'a> = &'a mut dyn FnMut(&mut dyn Copier) -> Result<()>;
+
+/// Host ranges on their way to another thread.
+struct Parts(Vec<Part>);
+// SAFETY: a piece's host range is live store memory that the caller of the copy holds, apart from
+// every other piece's, and is touched by the one thread that has the piece.
+unsafe impl Send for Parts {}
+
+/// The checksums of the pieces of one copy while its threads add to them, and the time that takes.
+// The bytes are summed outside the store: before they are written to it, and after they were read
+// from it. A sum of what the store holds would take a cell that always reads wrong for right.
+struct Summing {
+    pieces: Vec<AtomicU64>,
+    ns: AtomicU64,
+}
+
+impl Summing {
+    fn new(pieces: usize) -> Self {
+        Self { pieces: (0..pieces).map(|_| AtomicU64::new(0)).collect(), ns: AtomicU64::new(0) }
+    }
+
+    /// Adds the bytes of a part of the piece `first + p.piece`.
+    // TODO(rusty-bends-overhaul): the sum of a piece does not depend on the order of its parts, and
+    // changes when the checksum of one part does.
+    fn add(&self, first: usize, p: &Part, data: &[u8]) {
+        let t0 = Instant::now();
+        let sum = host_tier::mix64(p.off / ATOM ^ host_tier::bytes_sum(data));
+        self.pieces[first + p.piece].fetch_add(sum, Relaxed);
+        self.ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// The sums of the first `n` pieces, and the thread time they took in seconds.
+    fn done(self, n: usize) -> (Sums, f64) {
+        (self.pieces.into_iter().take(n).map(AtomicU64::into_inner).collect(), self.ns.into_inner() as f64 / 1e9)
+    }
+}
+
+impl Parts {
+    /// Writes `data`, the bytes of the parts one after another, to where they belong.
+    fn fill(&self, data: &[u8], sums: &Summing, first: usize) {
+        let mut at = 0;
+        for p in &self.0 {
+            let own = &data[at..at + p.len];
+            sums.add(first, p, own);
+            // SAFETY: see the type; `own` has the length of the part.
+            unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), p.host, p.len) };
+            at += p.len;
+        }
+    }
+
+    /// The bytes of the parts, one after another.
+    fn gather(&self, sums: &Summing, mut out: Vec<u8>) -> Vec<u8> {
+        for p in &self.0 {
+            let at = out.len();
+            // SAFETY: see the type; the store changes nothing while it is read.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(p.host as *const u8, p.len) });
+            sums.add(0, p, &out[at..]);
+        }
+        out
+    }
+}
+
+/// Buffers of the transfers that are done, for the next ones: a new one is touched page by page for
+/// the first time.
+#[derive(Default)]
+struct Buffers(Mutex<Vec<Vec<u8>>>);
+
+impl Buffers {
+    /// An empty buffer.
+    // TODO(rusty-bends-overhaul): a buffer is in one place at a time, and holds nothing when taken.
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Vec::with_capacity(TRANSFER as usize))
+    }
+
+    fn give(&self, mut buffer: Vec<u8>) {
+        buffer.clear();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(buffer);
+    }
+}
+
+// Both ways each mover has every [`MOVERS`]th run and a channel of its own, so the runs keep their
+// order without a lock, and at most two of them wait for each mover.
+impl<P: Port> Copier for PortCopier<P> {
+    // TODO(rusty-bends-overhaul): pieces are reported as copied only once their bytes lie in the
+    // store (the scope ends after its movers).
+    fn to_host(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(usize, XferStats, Sums), String> {
+        let (t0, mut st, mut done) = (Instant::now(), XferStats::default(), 0);
+        let summing = Summing::new(pieces.len());
+        let (sums, buffers) = (&summing, &Buffers::default());
+        std::thread::scope(|scope| {
+            let movers: Vec<_> = (0..MOVERS)
+                .map(|_| {
+                    let (tx, rx) = sync_channel::<(Vec<u8>, Parts, usize)>(1);
+                    scope.spawn(move || {
+                        rx.iter().for_each(|(data, parts, first)| {
+                            parts.fill(&data, sums, first);
+                            buffers.give(data);
+                        })
+                    });
+                    tx
+                })
+                .collect();
+            while done < pieces.len() && !stop() {
+                let end = window(pieces, done);
+                for run in runs(&pieces[done..end], TRANSFER) {
+                    let mut data = buffers.take();
+                    self.0.read(run.dev, run.bytes, &mut data)?;
+                    if data.len() as u64 != run.bytes {
+                        return Err("a device read came back short".to_string());
+                    }
+                    movers[st.commands as usize % MOVERS].send((data, Parts(run.parts), done)).map_err(|_| "a copy thread ended")?;
+                    st.bytes += run.bytes;
+                    st.commands += 1;
+                }
+                done = end;
+            }
+            Ok(())
+        })?;
+        st.wall_s = t0.elapsed().as_secs_f64();
+        let (sums, s) = summing.done(done);
+        st.sum_s = s;
+        Ok((done, st, sums))
+    }
+
+    fn to_device(&mut self, pieces: &[Piece]) -> std::result::Result<(XferStats, Sums), String> {
+        let (t0, mut st) = (Instant::now(), XferStats::default());
+        let summing = Summing::new(pieces.len());
+        let (sums, buffers) = (&summing, &Buffers::default());
+        std::thread::scope(|scope| {
+            let mut places = Vec::new();
+            let mut shares: Vec<Vec<Parts>> = (0..MOVERS).map(|_| Vec::new()).collect();
+            for (i, run) in runs(pieces, TRANSFER).into_iter().enumerate() {
+                places.push((run.dev, run.bytes));
+                shares[i % MOVERS].push(Parts(run.parts));
+            }
+            let movers: Vec<_> = shares
+                .into_iter()
+                .map(|share| {
+                    let (tx, rx) = sync_channel(1);
+                    // (a failed transfer closes the channels, and the movers end)
+                    scope.spawn(move || share.into_iter().try_for_each(|parts| tx.send(parts.gather(sums, buffers.take()))));
+                    rx
+                })
+                .collect();
+            for (i, (dev, bytes)) in places.into_iter().enumerate() {
+                let data = movers[i % MOVERS].recv().map_err(|_| "a copy thread ended")?;
+                self.0.write(dev, &data)?;
+                buffers.give(data);
+                st.bytes += bytes;
+                st.commands += 1;
+            }
+            Ok::<_, String>(())
+        })?;
+        st.wall_s = t0.elapsed().as_secs_f64();
+        let (sums, s) = summing.done(pieces.len());
+        st.sum_s = s;
+        Ok((st, sums))
+    }
+}
+
+/// The running request, for the tier's record of it.
+struct Running {
+    resume: u64,
+    started: Instant,
+    /// Rows of its prompt that were read, and in how long.
+    read: Option<(u64, f64)>,
+}
+
+/// The host side of one lane's kept prompts. The lanes of a load share one store.
+pub(super) struct HostSide {
+    tier: HostTier,
+    store: Arc<SharedCache>,
+    areas: Vec<ResidentBuffer>,
+    /// Rows the caches hold: generation may write any of them behind its prompt.
+    rows: u64,
+    run: Option<Running>,
+}
+
+impl HostSide {
+    /// The host side of an engine whose kept positions are the `slots`, in tiles of `tile` rows,
+    /// within the budget its server gave it. `None`, with a line that says why, when it has none.
+    /// `areas`: the allocations the rows and the slots lie in.
+    pub(super) fn open(
+        session: &mut DagSession,
+        parts: &[SavedRows],
+        slots: &[Span],
+        tile: u64,
+        areas: Vec<ResidentBuffer>,
+        guard: Guard,
+    ) -> Result<Option<Self>> {
+        let lane = LaneRows { rows: parts.to_vec(), first: Vec::new(), slots: slots.iter().map(|&s| vec![s]).collect() };
+        Ok(Self::open_lanes(session, &[lane], tile, areas, guard)?.and_then(|mut lanes| lanes.pop()))
+    }
+
+    /// The same for an engine of several lanes: one side for each, in lane order. A prompt that one
+    /// lane saved comes back into any of them.
+    pub(super) fn open_lanes(
+        session: &mut DagSession,
+        lanes: &[LaneRows],
+        tile: u64,
+        areas: Vec<ResidentBuffer>,
+        guard: Guard,
+    ) -> Result<Option<Vec<Self>>> {
+        let budget = told()?;
+        if budget == 0 {
+            return Ok(None);
+        }
+        let sides = Self::lanes_of(budget, lanes, tile, &areas, &mut PortCopier(SessionPort { session, areas: &areas, guard }));
+        // (a refused buffer leaves the card as it was; a failed copy taints the session, and the
+        // load's next step reports that)
+        Ok(sides.map_err(|why| eprintln!("[cache-ram] off for this engine: {why}")).ok())
+    }
+
+    // TODO(rusty-bends-overhaul): lanes share a store only when their rows and states are laid out
+    // alike, so that an entry means the same in each.
+    pub(super) fn lanes_of(
+        budget: u64,
+        lanes: &[LaneRows],
+        tile: u64,
+        areas: &[ResidentBuffer],
+        copier: &mut dyn Copier,
+    ) -> std::result::Result<Vec<Self>, String> {
+        let layouts = lanes.iter().map(|l| l.layout(tile)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let layout = layouts.first().ok_or("it has no lane")?.fingerprint();
+        if let Some(i) = layouts.iter().position(|l| l.fingerprint() != layout) {
+            return Err(format!("lane {i}'s caches differ from lane 0's"));
+        }
+        // (one engine fills this store, so its layout is all that tells entries apart)
+        let id = host_tier::identity_of("Direct", &layout);
+        let store = Arc::new(SharedCache::new(budget, 0, true, true).budget_named(true));
+        let mut sides: Vec<Self> = Vec::with_capacity(layouts.len());
+        for lane in layouts {
+            let rows = lane.rows.tiles() * tile;
+            let mut tier = HostTier::new(Arc::clone(&store), id, lane.rows, lane.slots, lane.ring, true);
+            match sides.first() {
+                Some(first) => {
+                    tier = tier.sharing_writes_of(&first.tier);
+                    tier.set_rates(first.tier.rates());
+                }
+                None => tier.calibrate(copier)?,
+            }
+            sides.push(Self { tier, store: Arc::clone(&store), areas: areas.to_vec(), rows, run: None });
+        }
+        let tier = &sides[0].tier;
+        let (per_row, per_state) = tier.bytes_per_row_and_state();
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let shared = if sides.len() > 1 { format!(", shared by {} lanes", sides.len()) } else { String::new() };
+        eprintln!(
+            "[cache-ram] on: {:.2} GiB of host memory for prompts the card no longer holds{shared}; {:.1} KiB per saved row + {:.1} MiB per kept position; measured {:.2} GiB/s to host, {:.2} GiB/s to the device",
+            gib(budget),
+            per_row as f64 / 1024.0,
+            per_state as f64 / (1u64 << 20) as f64,
+            gib(tier.rates().to_host),
+            gib(tier.rates().to_device),
+        );
+        Ok(sides)
+    }
+
+    /// Before the request's plan: [`HostTier::begin_request`], with the row a parked prompt
+    /// `offer`s to resume at. `may_save`: what the card holds is a state any later request can
+    /// take.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin(
+        &mut self,
+        session: &mut DagSession,
+        table: &mut PrefixCache,
+        prompt: &[i32],
+        images: &[ImageId],
+        wanted: bool,
+        may_save: bool,
+        offer: u64,
+        guard: Guard,
+    ) -> Result<Option<(u64, u64)>> {
+        if !may_save {
+            self.tier.leave_unsaved();
+        }
+        let areas = std::mem::take(&mut self.areas);
+        let brought = self.begin_with(&mut PortCopier(SessionPort { session, areas: &areas, guard }), table, prompt, images, wanted, offer);
+        self.areas = areas;
+        brought
+    }
+
+    /// The same, of rows any later request can take, through `copier`.
+    pub(super) fn begin_with(
+        &mut self,
+        copier: &mut dyn Copier,
+        table: &mut PrefixCache,
+        prompt: &[i32],
+        images: &[ImageId],
+        wanted: bool,
+        offer: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        self.run = None;
+        self.tier.set_park_offer(offer);
+        Ok(self.tier.begin_request(table, copier, prompt, images, wanted, false)?)
+    }
+
+    /// The row a saved prompt could take a request on from.
+    pub(super) fn offers(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> u64 {
+        self.tier.offers(table, prompt, images, wanted)
+    }
+
+    /// Rows on the card were just replaced by a copy from a parking slot or a file.
+    // TODO(rusty-bends-overhaul): after it no row on the card is taken to equal a saved one.
+    pub(super) fn rows_replaced(&mut self) {
+        self.tier.rows_replaced(self.rows);
+    }
+
+    /// The request reads its prompt from row `resume` on.
+    pub(super) fn started(&mut self, resume: u64) {
+        self.run = Some(Running { resume, started: Instant::now(), read: None });
+    }
+
+    /// The request's prompt is read up to `rows`: what follows is no prompt time.
+    pub(super) fn read(&mut self, rows: u64) {
+        if let Some(r) = self.run.as_mut().filter(|r| r.read.is_none()) {
+            r.read = Some((rows.saturating_sub(r.resume), r.started.elapsed().as_secs_f64()));
+        }
+    }
+
+    /// One more prompt tile, of `rows` rows, took `took`: of an engine that does other work between
+    /// two of them.
+    pub(super) fn read_tile(&mut self, rows: u64, took: Duration) {
+        if let Some(r) = &mut self.run {
+            let (n, s) = r.read.unwrap_or_default();
+            r.read = Some((n + rows, s + took.as_secs_f64()));
+        }
+    }
+
+    /// The request ended.
+    // TODO(rusty-bends-overhaul): every row from the resume position on counts as written, so no
+    // entry is taken to equal rows a prompt or an answer wrote over.
+    pub(super) fn ended(&mut self, ok: bool) {
+        let (resume, (rows, s)) = self.run.take().map_or((0, (0, 0.0)), |r| (r.resume, r.read.unwrap_or_default()));
+        self.tier.end_request(ok, resume, self.rows, rows, s);
+    }
+
+    /// While the card has nothing to do: saves what host memory lacks of the held prompt. Gives
+    /// way once `stop` says a request waits, and goes on at the next call.
+    pub(super) fn idle(&mut self, session: &mut DagSession, table: &PrefixCache, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
+        if self.has_unsaved() && host_tier::idle_long_enough(stop) {
+            self.tier.save(table, &mut PortCopier(SessionPort { session, areas: &self.areas, guard }), stop)?;
+        }
+        Ok(())
+    }
+
+    /// The card holds something host memory lacks.
+    pub(super) fn has_unsaved(&self) -> bool {
+        self.tier.has_unsaved()
+    }
+
+    /// Saves it, until `stop`: the caller has seen that the card is idle.
+    pub(super) fn save(&mut self, copier: &mut dyn Copier, table: &PrefixCache, stop: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.tier.save(table, copier, stop)?;
+        Ok(())
+    }
+
+    /// What the worker tells its server of its host memory.
+    pub(super) fn stats(&self) -> HostStats {
+        HostStats::new(&self.store.stats(), &self.tier.facts())
+    }
+}
+
+/// The next request of a card thread (`None`: no more will come). While none waits, `idle` runs;
+/// the test it is given says that one has arrived.
+// TODO(rusty-bends-overhaul): every request received is returned, once and in order.
+pub(super) fn next_request<T>(requests: &Receiver<T>, idle: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<()>) -> Result<Option<T>> {
+    let mut next = None;
+    let mut closed = false;
+    idle(&mut || {
+        if next.is_none() && !closed {
+            match requests.try_recv() {
+                Ok(r) => next = Some(r),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => closed = true,
+            }
+        }
+        next.is_some() || closed
+    })?;
+    Ok(match next {
+        None if !closed => requests.recv().ok(),
+        next => next,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+
+    /// Device memory from `base` on.
+    struct Memory {
+        base: u64,
+        bytes: Vec<u8>,
+        largest: u64,
+        moves: usize,
+    }
+
+    impl Port for &mut Memory {
+        fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+            (self.largest, self.moves) = (self.largest.max(bytes), self.moves + 1);
+            let at = (dev - self.base) as usize;
+            out.extend_from_slice(&self.bytes[at..at + bytes as usize]);
+            Ok(())
+        }
+        fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String> {
+            (self.largest, self.moves) = (self.largest.max(data.len() as u64), self.moves + 1);
+            let at = (dev - self.base) as usize;
+            self.bytes[at..at + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    const BASE: u64 = 0x1001_6000_8000_0000;
+
+    fn layout(tile: u64) -> RowSet {
+        let slab = Arena::hbm(BASE, 64 << 20).unwrap().backing();
+        // 2 chunks x 4,096 rows: two caches of 2 heads x 64 bytes, and two of 256 bytes in one run
+        let part = |from: u64, heads: u64, row: u64| {
+            let bytes = 2 * 4096 * heads * row;
+            let caches = (0..2).map(|i| slab.subspan(from + i * bytes, bytes).unwrap()).collect();
+            SavedRows { caches, chunk_rows: 4096, heads, row_bytes: row, block: 128 }.layout(tile).unwrap()
+        };
+        RowSet::new(vec![part(0, 2, 64), part(8 << 20, 1, 256)]).unwrap()
+    }
+
+    #[test]
+    fn copies_join_what_lies_together_on_the_card_and_bring_back_only_their_rows() {
+        let rows = layout(512);
+        let fill = |seed: usize| (0..64usize << 20).map(|i| (i.wrapping_mul(31) ^ (i >> 9) ^ seed) as u8).collect::<Vec<_>>();
+        let mut card = Memory { base: BASE, bytes: fill(1), largest: 0, moves: 0 };
+        // the first 11 of 16 tiles, their segments in any order in host memory
+        let bytes = rows.tile_bytes() as usize;
+        let mut host = vec![0u8; bytes * 11];
+        let mut pieces = Vec::new();
+        for t in 0..11u64 {
+            let at = (t as usize * 7 % 11) * bytes;
+            rows.tile_pieces(t, unsafe { host.as_mut_ptr().add(at) }, &mut pieces).unwrap();
+        }
+        let (done, st, saved_sums) = PortCopier(&mut card).to_host(&pieces, &mut || false).unwrap();
+        assert_eq!((done, st.bytes), (pieces.len(), host.len() as u64));
+        // a full chunk of every head is one move with its neighbours
+        assert!(card.moves <= 10 && card.largest <= TRANSFER, "{} moves", card.moves);
+        let saved = std::mem::replace(&mut card.bytes, fill(2));
+        // the checksums are the same in another order of the pieces, with other neighbours to join
+        let back: Vec<Piece> = pieces.iter().rev().copied().collect();
+        let mut sums = PortCopier(&mut card).to_device(&back).unwrap().1;
+        sums.reverse();
+        assert_eq!(sums, saved_sums);
+        // ... and one changed bit in the store changes the one of its piece, and no other
+        let hit = pieces.len() / 2;
+        unsafe { *pieces[hit].host.add(pieces[hit].len - 1) ^= 0x80 };
+        let sums = PortCopier(&mut Memory { base: BASE, bytes: fill(3), largest: 0, moves: 0 }).to_device(&pieces).unwrap().1;
+        assert!((0..pieces.len()).all(|i| (sums[i] == saved_sums[i]) == (i != hit)));
+        let mut mine = vec![false; card.bytes.len()];
+        for (dev, n) in (0..11).flat_map(|t| rows.tile_ranges(t).unwrap()) {
+            mine[(dev - BASE) as usize..(dev - BASE + n) as usize].fill(true);
+        }
+        let other = fill(2);
+        assert!((0..mine.len()).all(|i| card.bytes[i] == if mine[i] { saved[i] } else { other[i] }));
+    }
+
+    #[test]
+    fn a_save_gives_way_between_windows_and_large_pieces_are_split() {
+        let mut card = Memory { base: BASE, bytes: vec![7; 48 << 20], largest: 0, moves: 0 };
+        let mut host = vec![0u8; 48 << 20];
+        let mut piece = |at: usize, len: usize| Piece { dev: BASE + at as u64, host: unsafe { host.as_mut_ptr().add(at) }, len };
+        let pieces = [piece(0, 20 << 20), piece(20 << 20, 28 << 20)];
+        assert_eq!(PortCopier(&mut card).to_host(&pieces, &mut || true).unwrap().0, 0);
+        assert_eq!(PortCopier(&mut card).to_host(&pieces, &mut || false).unwrap().0, 2);
+        assert_eq!((card.moves, card.largest), (6, TRANSFER));
+        assert!(host.iter().all(|&b| b == 7));
+        let big = |len: u64| Piece { dev: 0, host: std::ptr::null_mut(), len: len as usize };
+        assert_eq!(window(&[big(WINDOW), big(1), big(1)], 0), 1);
+        assert_eq!(window(&[big(WINDOW), big(1), big(1)], 1), 3);
+        assert_eq!(window(&[big(2 * WINDOW), big(1)], 0), 1);
+    }
+
+    #[test]
+    fn a_request_that_arrives_while_the_card_copies_is_the_next_one() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        let seen = |r: &Receiver<i32>| {
+            next_request(r, |stop| {
+                assert!(stop() && stop());
+                Ok(())
+            })
+        };
+        assert_eq!(seen(&rx).unwrap(), Some(1));
+        // (one that never asks)
+        assert_eq!(next_request(&rx, |_| Ok(())).unwrap(), Some(2));
+        assert!(next_request(&rx, |stop| if stop() { Ok(()) } else { Err("the copy failed".into()) }).is_err());
+        drop(tx);
+        assert_eq!(seen(&rx).unwrap(), None);
+    }
+
+    #[test]
+    fn a_worker_is_told_what_the_other_engines_left() {
+        let mut cmd = std::process::Command::new("true");
+        let of = |cmd: &std::process::Command| cmd.get_envs().find(|(k, _)| *k == BUDGET).and_then(|(_, v)| v.map(|v| v.to_owned()));
+        tell(&mut cmd, Some(&Arc::new(SharedCache::new(5 << 30, 0, false, false))), 0);
+        assert_eq!(of(&cmd).unwrap(), (5u64 << 30).to_string().as_str());
+        tell(&mut cmd, None, 0);
+        assert_eq!(of(&cmd), None);
+    }
+}

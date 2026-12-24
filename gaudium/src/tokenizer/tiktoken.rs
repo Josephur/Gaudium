@@ -19,6 +19,7 @@ use super::{
     byte_level_tables, AddedToken, MergeCand, Pretok, Tokenizer, TokenizerError, FLAG_ADDED,
     FLAG_SPECIAL,
 };
+use crate::base64;
 use crate::json::{parse_json, JsonValue};
 
 /// Special-token slots after the base table (the reference tokenizer's
@@ -28,38 +29,6 @@ pub const RESERVED_SPECIAL_SLOTS: usize = 276;
 /// The rank file's name in a model directory.
 pub const TIKTOKEN_FILE: &str = "tiktoken.model";
 
-/// Standard base64 (with or without `=` padding) to bytes.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => (c - b'A') as u32,
-            b'a'..=b'z' => (c - b'a' + 26) as u32,
-            b'0'..=b'9' => (c - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        })
-    }
-    let b = s.trim_end_matches('=').as_bytes();
-    if b.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(b.len() * 3 / 4);
-    for chunk in b.chunks(4) {
-        let mut acc = 0u32;
-        for (k, &c) in chunk.iter().enumerate() {
-            acc |= val(c)? << (18 - 6 * k);
-        }
-        out.push((acc >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((acc >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(acc as u8);
-        }
-    }
-    Some(out)
-}
 
 /// The `(id, content, special)` entries of a `tokenizer_config.json`'s `added_tokens_decoder`.
 fn added_tokens_of_config(config: &JsonValue) -> Result<Vec<(i32, String, bool)>, TokenizerError> {
@@ -131,7 +100,7 @@ impl Tokenizer {
             }
             let bad = || TokenizerError::Format(format!("tiktoken line {}: '{line}'", lineno + 1));
             let (b64, rank) = line.split_once(' ').ok_or_else(bad)?;
-            let bytes = base64_decode(b64)
+            let bytes = base64::decode(b64)
                 .filter(|b| !b.is_empty())
                 .ok_or_else(bad)?;
             let rank: i32 = rank
@@ -327,24 +296,7 @@ pub(super) fn tiktoken_merge(ranks: &HashMap<Vec<u8>, i32>, raw: &[u8], out: &mu
 pub(crate) mod tests {
     use super::*;
 
-    /// base64 of `bytes` (test helper for writing rank tables).
-    pub(crate) fn b64(bytes: &[u8]) -> String {
-        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut o = String::new();
-        for chunk in bytes.chunks(3) {
-            let v = (chunk[0] as u32) << 16
-                | (*chunk.get(1).unwrap_or(&0) as u32) << 8
-                | *chunk.get(2).unwrap_or(&0) as u32;
-            for k in 0..4 {
-                if k <= chunk.len() {
-                    o.push(A[(v >> (18 - 6 * k) & 63) as usize] as char);
-                } else {
-                    o.push('=');
-                }
-            }
-        }
-        o
-    }
+    pub(crate) use crate::base64::encode as b64;
 
     /// A rank table of the 256 single bytes (ranks 0..=255, in byte order) followed by `merged`
     /// (ranks 256.. in the order given).
@@ -373,12 +325,12 @@ pub(crate) mod tests {
     #[test]
     fn base64_round_trips() {
         for s in [&b""[..], b"a", b"ab", b"abc", b"abcd", b"\x00\xff\x80 x"] {
-            assert_eq!(base64_decode(&b64(s)).unwrap(), s);
+            assert_eq!(base64::decode(&b64(s)).unwrap(), s);
         }
-        assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
-        assert_eq!(base64_decode("SGVsbG8").unwrap(), b"Hello");
-        assert!(base64_decode("S").is_none());
-        assert!(base64_decode("S$==").is_none());
+        assert_eq!(base64::decode("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(base64::decode("SGVsbG8").unwrap(), b"Hello");
+        assert!(base64::decode("S").is_none());
+        assert!(base64::decode("S$==").is_none());
     }
 
     #[test]

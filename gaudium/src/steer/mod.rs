@@ -718,18 +718,7 @@ pub fn project(h: &mut [f32], r: &[f32], alpha: f32) -> f32 {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn b64(d: &[u8]) -> String {
-        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut s = String::new();
-        for c in d.chunks(3) {
-            let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-            s.push(A[(v >> 18) as usize] as char);
-            s.push(A[((v >> 12) & 63) as usize] as char);
-            s.push(if c.len() > 1 { A[((v >> 6) & 63) as usize] as char } else { '=' });
-            s.push(if c.len() > 2 { A[(v & 63) as usize] as char } else { '=' });
-        }
-        s
-    }
+    pub(crate) use crate::base64::encode as b64;
 
     fn dir(hidden: usize, seed: usize) -> Vec<f32> {
         (0..hidden).map(|i| (((i * 37 + seed * 101) % 23) as f32 - 11.0) / 7.0).collect()

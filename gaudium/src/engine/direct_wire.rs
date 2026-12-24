@@ -3,7 +3,7 @@
 use super::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use super::{direct_owner, GenParams, GenReport};
 use std::{
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
 };
@@ -23,6 +23,15 @@ impl Link {
             read: BufReader::new(socket.try_clone()?),
             write: BufWriter::new(socket),
         })
+    }
+    /// Whether the peer has sent something that is not read yet, or has gone.
+    // TODO(rusty-bends-overhaul): no byte is lost, and the socket blocks again afterwards.
+    pub(super) fn waiting(&mut self) -> bool {
+        if !self.read.buffer().is_empty() || self.read.get_ref().set_nonblocking(true).is_err() {
+            return true;
+        }
+        let quiet = matches!(self.read.fill_buf(), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        self.read.get_ref().set_nonblocking(false).is_err() || !quiet
     }
     pub(super) fn tag(&mut self, code: u8) -> io::Result<()> {
         self.write.write_all(&[code])
@@ -305,7 +314,7 @@ impl Link {
         if self.code()? == 0 {
             return Ok(None);
         }
-        let mut words = [0; 10];
+        let mut words = [0; PrefixStats::WORDS];
         for v in &mut words {
             *v = self.recv_u64()?;
         }
@@ -329,5 +338,33 @@ impl direct_owner::OwnerLink for Link {
     }
     fn get_path(&mut self) -> io::Result<PathBuf> {
         self.recv_text().map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_waiting_message_is_noticed_and_still_read_whole() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = (Link::new(a).unwrap(), b);
+        assert!(!a.waiting());
+        b.write_all(b"xy").unwrap();
+        assert!(a.waiting() && a.waiting());
+        let mut got = [0; 2];
+        a.read.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"xy");
+        assert!(!a.waiting());
+        // the socket blocks again: a later message is waited for
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            b.write_all(b"z").unwrap();
+            b
+        });
+        a.read.read_exact(&mut got[..1]).unwrap();
+        assert_eq!(got[0], b'z');
+        drop(late.join().unwrap());
+        assert!(a.waiting(), "a peer that has gone is noticed");
     }
 }

@@ -444,6 +444,12 @@ fn a_long_context_grows_only_the_caches_the_tables_and_the_block_scores() {
                     panels.iter().map(|g| u64::from(g.tile_count())).sum::<u64>(),
                     tiles
                 );
+                if let Some(planes) = p.score_planes(ctx) {
+                    assert_eq!((panels.len() as u64, u64::from(planes)), (tiles, ctx / 16_384), "T{rows}");
+                    let written: u64 = panels.iter().map(|g| g.matrix_spans()[2].1).sum();
+                    assert_eq!(written, c.bytes());
+                    continue;
+                }
                 assert_eq!(panels.len() as u64, tiles.div_ceil(64), "T{rows}");
                 let mut at = [a.address(), c.address()];
                 for g in &panels {

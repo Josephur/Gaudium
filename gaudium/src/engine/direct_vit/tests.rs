@@ -1,32 +1,9 @@
 use super::*;
+use crate::engine::direct_graph::{credits_of, tests::{told, Launches}, COPY_BYTES, CREDITS};
 use crate::fp8::f32_to_bf16_rne;
 use crate::synapse::recipe_cache::sha256_hex;
 use g2cf_exec::{arena::Arena, tpc::Tensor};
 use std::cell::RefCell;
-
-/// The kernel launches of programs built without a card.
-pub(super) struct Launches {
-    form: Form,
-    all: RefCell<Vec<String>>,
-}
-
-impl Launches {
-    /// The launch passes its kernel's contract. A copy stands in for it: it completes with as many
-    /// credits.
-    pub(super) fn launch(&self, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace) -> Result<Operation> {
-        let def = &kernels::table(self.form)[kernel];
-        let tensors = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<std::result::Result<Vec<_>, _>>()?;
-        assert_eq!((tensors.len(), scalars.len()), (def.operands.len(), def.scalars), "{}", def.file);
-        (def.validate)(&tensors, scalars, &space).map_err(|e| format!("{}: {e}", def.file))?;
-        self.all.borrow_mut().push(format!("{} {tensors:?} {scalars:?} {space:?}", def.file));
-        let line = views[0].0.subspan(0, 128)?;
-        Ok(Operation::Edma(EdmaTransfer::linear(line, line_beside(line), 128, Element::Bf16)?))
-    }
-}
-
-fn line_beside(line: Span) -> Span {
-    Arena::hbm(line.address() ^ (1 << 38), 4096).unwrap().backing().subspan(0, 128).unwrap()
-}
 
 /// Every size of a tower with its buffers.
 fn sizes(t: &Tower) -> Vec<(Tower, Layout)> {
@@ -45,24 +22,10 @@ fn programs(t: &Tower) -> String {
 }
 
 fn programs_of(t: &Tower, l: &Layout) -> String {
-    let mode = Mode::of(t);
+    let mode = super::mode(t);
     let mut out = String::new();
-    let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
-        let all = Launches { form: t.form, all: RefCell::default() };
-        let mut g = Graph::default();
-        build(&Bind::Host(&all), &mut g).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let mut cuts = vec![0];
-        while mode == Mode::Cut && *cuts.last().unwrap() < g.nodes.len() {
-            cuts.push(g.cut(*cuts.last().unwrap()));
-        }
-        let products = g.nodes.iter().map(|n| match &n.op {
-            Operation::Gemm(g) => format!("{g:?} {:?}", n.after),
-            Operation::Fp32(g) => format!("{g:?} {:?}", n.after),
-            _ => format!("launch {:?}", n.after),
-        });
-        out += &format!("{what} {cuts:?}\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"));
-    };
-    add("start", &|b, g| residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, &l.first_norm, [l.stream, l.h]));
+    let mut add = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| out += &told(kernels::table(t), mode, what, build);
+    add("start", &|b, g| first_rows(b, g, t, l));
     match l.head {
         None => add("layer", &|b, g| whole_layer(b, g, t, l)),
         Some(head) => {
@@ -88,9 +51,41 @@ fn a_tower_with_norms_on_both_sides_has_its_programs() {
         assert_eq!(["vit_normheads", "vit_softmax", "vit_join", "vit_sandwich", "ga_gelu"].map(count), [3, blocks, 1, 3, 1]);
         assert!(!all.contains("vit_heads") && !all.contains("adapter"));
     }
+    // with bounds, the kernels that touch a projection's rows take a table more, and nothing else changes
+    for t in [with_slots(2560), with_slots(8192), Tower { routed: true, ..sandwich() }] {
+        let [plain, clips] = [false, true].map(|clips| Tower { clips, ..t.clone() });
+        let l = layout(&clips);
+        let (without, all) = (programs_of(&plain, &layout(&plain)), programs_of(&clips, &l));
+        assert_eq!((all.matches("_clip_").count(), without.matches("_clip_").count()), (3 + 1 + 3 + 1, 0));
+        assert_eq!(all.lines().count(), without.lines().count());
+        let table = l.live.bounds.unwrap();
+        assert_eq!(all.matches(&format!("{:?}", Tensor::dense(table, &[BOUNDS]).unwrap())).count(), 7, "every launch of the layer");
+        assert_eq!(l.layers[1].bounds.unwrap().address() - l.layers[1].block.address(), table.address() - l.live.block.address());
+        assert!(l.layers.iter().all(|w| w.block.contains(w.bounds.unwrap())));
+    }
+    assert!(DirectVit::hbm_bytes(&Tower { clips: true, ..towers()[0].clone() }).is_err());
     // the exact form of GELU has no gated kernel
     assert!(DirectVit::hbm_bytes(&Tower { gelu_tanh: false, ..sandwich() }).is_err());
     assert!(DirectVit::hbm_bytes(&Tower { turns: 5, ..sandwich() }).is_err());
+}
+
+/// Every kernel finds its bounds where the load wrote them.
+#[test]
+fn a_table_holds_the_bounds_of_a_layer_and_of_the_rows_behind_it() {
+    let pair = |v: f32| [-v, v];
+    let b = Bounds { heads_in: pair(1.0), heads: [2.0, 3.0, 4.0].map(pair), out: [5.0, 6.0].map(pair), mlp_in: pair(7.0), gate: pair(8.0), up: pair(9.0), down: [10.0, 11.0].map(pair) };
+    let read = |table: Vec<u8>, i: u32| [0, 4].map(|at| f32::from_le_bytes(table[8 * i as usize + at..][..4].try_into().unwrap()));
+    let next = Bounds { heads_in: pair(12.0), ..b };
+    let of = |i| read(load::bounds_table(Some(&b), Some(&next)).unwrap(), i);
+    assert_eq!([0, 1, 2].map(of), b.heads);
+    assert_eq!([of(PAIR_JOINED), of(PAIR_ATTENDED), of(PAIR_ATTENDED + 1)], [b.out[0], b.out[1], b.mlp_in]);
+    assert_eq!([of(PAIR_GATE), of(PAIR_GATE + 1), of(PAIR_GATE + 2)], [b.gate, b.up, b.down[0]]);
+    assert_eq!([of(PAIR_DOWN), of(PAIR_DOWN + 1)], [b.down[1], next.heads_in]);
+    // in front of the first layer: no output, and the first layer's input
+    let first = |i| read(load::bounds_table(None, Some(&b)).unwrap(), i);
+    assert_eq!([first(PAIR_DOWN), first(PAIR_DOWN + 1)], [pair(0.0), b.heads_in]);
+    assert_eq!(load::bounds_table(Some(&b), None).unwrap().len() as u64, layout(&Tower { clips: true, ..sandwich() }).live.bounds.unwrap().bytes());
+    assert!(load::bounds_table(Some(&Bounds { gate: [0.5, 1.0], ..b }), None).is_err());
 }
 
 #[test]
@@ -109,6 +104,9 @@ fn qualified_towers_keep_their_programs() {
     let all: Vec<String> = towers().iter().flat_map(|t| [false, true].map(|routed| programs(&Tower { routed, ..t.clone() }))).collect();
     let digest = |p: &String| sha256_hex(p.as_bytes())[..16].to_string();
     assert_eq!(all.iter().map(digest).collect::<Vec<_>>(), ["90b522648b1fb23c", "be0b95abcf672fe0", "2a31ba9d56fbb0b3", "4dabc74c3e735cdb"]);
+    // the tower of Gemma 4 E2B and E4B
+    let clipped = Tower { width: 768, heads: 12, head_dim: 64, mlp: 3072, whole: vec![true; 16], clips: true, slots: 2560, ..sandwich() };
+    assert_eq!(digest(&programs(&clipped)), "e399c6967254a01f");
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
@@ -123,10 +121,12 @@ fn towers() -> [Tower; 2] {
         whole: (0..5).map(|i| i == 3).collect(),
         eps: 1e-5,
         gelu_tanh: false,
+        clips: false,
         slots: 4096,
         merge: 4,
         adapter: vec![6144, 4096, 4096, 6656],
         adapter_tanh: false,
+        taps: vec![],
         activations: 2,
         routed: false,
     };
@@ -160,7 +160,7 @@ fn row_loops_need_few_commands() {
     let tiles = |t: &Tower| -> u32 {
         let l = layout(t);
         let mut g = Graph::default();
-        let all = Launches { form: t.form, all: RefCell::default() };
+        let all = Launches { table: kernels::table(t), all: RefCell::default() };
         whole_layer(&Bind::Host(&all), &mut g, t, &l).unwrap();
         g.nodes.iter().map(|n| match &n.op {
             Operation::Gemm(g) => g.tile_count(),
@@ -271,9 +271,9 @@ fn accesses_to_one_buffer_run_in_order() {
     let mut g = Graph::default();
     // write, read, write again, twice over two slots
     for i in 0..4 {
-        g.project(t, [512, t.width, 1024], x, w, rows_of(slots[i % 2], 1024, 2, 0, 512).unwrap()).unwrap();
+        project(&mut g, t, [512, t.width, 1024], x, w, rows_of(slots[i % 2], 1024, 2, 0, 512).unwrap()).unwrap();
         let from = rows_of(slots[i % 2], 1024, 2, 0, 512).unwrap();
-        g.project(t, [512, 1024, 512], from, w, l(4 + i as u64)).unwrap();
+        project(&mut g, t, [512, 1024, 512], from, w, l(4 + i as u64)).unwrap();
     }
     let after: Vec<_> = g.nodes.iter().map(|n| n.after.clone()).collect();
     // each read waits for its write, each rewrite for the last read, and slots stay independent
@@ -305,13 +305,13 @@ fn every_tower_has_a_layout_and_admissible_products() {
         let wide = t.heads * LANES;
         let (w, r) = (&l.live, &l.rows);
         assert_eq!(r.n, if routed { BLOCK_ROWS } else { t.slots });
-        g.project(&t, [r.n, t.width, wide], r.h, w.qkv[0].0, r.flat[0]).unwrap();
-        g.project(&t, [r.n, wide, t.width], r.joined, w.out.0, r.attended).unwrap();
-        g.project(&t, [r.n, t.width, t.inner()], r.h2, w.up, r.up).unwrap();
-        g.project(&t, [r.n, t.inner(), t.width], r.active, w.down.0, r.down).unwrap();
+        project(&mut g, &t, [r.n, t.width, wide], r.h, w.qkv[0].0, r.flat[0]).unwrap();
+        project(&mut g, &t, [r.n, wide, t.width], r.joined, w.out.0, r.attended).unwrap();
+        project(&mut g, &t, [r.n, t.width, t.inner()], r.h2, w.up, r.up).unwrap();
+        project(&mut g, &t, [r.n, t.inner(), t.width], r.active, w.down.0, r.down).unwrap();
         for (i, a) in l.adapter.iter().enumerate() {
             let [k, out] = t.adapter_step(i);
-            g.project(&t, [t.tokens(), k, out], l.merged.unwrap().subspan(0, u64::from(t.tokens() * k) * 2).unwrap(), a.weight, a.out).unwrap();
+            project(&mut g, &t, [t.tokens(), k, out], l.merged.unwrap().subspan(0, u64::from(t.tokens() * k) * 2).unwrap(), a.weight, a.out).unwrap();
         }
         // a step of a program holds fewer than 128 tiles
         for node in &g.nodes {
@@ -400,8 +400,8 @@ fn a_cut_graph_runs_every_node_once_in_order() {
     let mut g = Graph::default();
     for i in 0..40u64 {
         let slot = rows_of(l(2 + i % 3), 1024, 2, 0, 512).unwrap();
-        g.project(t, [512, t.width, 1024], x, w, slot).unwrap();
-        g.project(t, [512, 1024, 512], slot, w, l(5 + i)).unwrap();
+        project(&mut g, t, [512, t.width, 1024], x, w, slot).unwrap();
+        project(&mut g, t, [512, 1024, 512], slot, w, l(5 + i)).unwrap();
     }
     let (mut from, mut programs) = (0, 0);
     while from < g.nodes.len() {
@@ -430,7 +430,7 @@ fn a_cut_leaves_no_read_partly_written() {
     let whole = rows_of(l(2), 1024, 2, 0, 4096).unwrap();
     for i in 0..8 {
         let (to, x) = (rows_of(whole, 1024, 2, i * 512, 512).unwrap(), rows_of(l(1), t.width, 2, 0, 512).unwrap());
-        g.project(t, [512, t.width, 1024], x, l(0), to).unwrap();
+        project(&mut g, t, [512, t.width, 1024], x, l(0), to).unwrap();
     }
     let writers = g.nodes.iter().map(|n| credits_of(&n.op)).sum::<u32>();
     let op = g.nodes[0].op.clone();

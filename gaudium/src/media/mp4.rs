@@ -11,7 +11,12 @@ use std::fmt;
 use crate::media::MediaCodec;
 
 const MAX_SAMPLE_COUNT: usize = 2_000_000;
-const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+/// Most bytes of parameter sets of a track: they go in front of every key frame.
+const MAX_PARAMETER_SETS: usize = 64 << 10;
+/// How far the coded size of a stream may exceed the size its track says, for blocks that are cut
+/// off when a picture is shown.
+const CODED_SLACK: u32 = 64;
+pub(crate) const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mp4Error {
@@ -124,31 +129,9 @@ impl Mp4VideoTrack {
         mp4_bytes: &[u8],
         prepend_param_sets: bool,
     ) -> Result<Vec<u8>, Mp4Error> {
-        let sample = self
-            .samples
-            .get(index)
-            .ok_or(Mp4Error::SampleOutOfBounds {
-                index,
-                offset: 0,
-                size: 0,
-            })?;
-        let end = sample
-            .offset
-            .checked_add(sample.size)
-            .ok_or(Mp4Error::SampleOutOfBounds {
-                index,
-                offset: sample.offset,
-                size: sample.size,
-            })?;
-        let raw = mp4_bytes
-            .get(sample.offset..end)
-            .ok_or(Mp4Error::SampleOutOfBounds {
-                index,
-                offset: sample.offset,
-                size: sample.size,
-            })?;
-
-        let mut out = Vec::with_capacity(raw.len() + 64);
+        let units = self.units(index, mp4_bytes)?;
+        let sample = &self.samples[index];
+        let mut out = Vec::with_capacity(sample.size + 64);
         if prepend_param_sets && sample.is_keyframe {
             for vps in &self.params.vps {
                 out.extend_from_slice(&ANNEX_B_START_CODE);
@@ -164,42 +147,60 @@ impl Mp4VideoTrack {
             }
         }
 
+        for unit in units {
+            out.extend_from_slice(&ANNEX_B_START_CODE);
+            out.extend_from_slice(unit?);
+        }
+        Ok(out)
+    }
+
+    /// The NAL units of sample `index`, where they lie in the file.
+    pub fn units<'a>(
+        &self,
+        index: usize,
+        mp4_bytes: &'a [u8],
+    ) -> Result<impl Iterator<Item = Result<&'a [u8], Mp4Error>>, Mp4Error> {
+        let Mp4Sample { offset, size, .. } = *self.samples.get(index).ok_or(Mp4Error::SampleOutOfBounds { index, offset: 0, size: 0 })?;
+        let mut raw = offset
+            .checked_add(size)
+            .and_then(|end| mp4_bytes.get(offset..end))
+            .ok_or(Mp4Error::SampleOutOfBounds { index, offset, size })?;
         let len_size = usize::from(self.params.nal_length_size);
         if !matches!(len_size, 1 | 2 | 4) {
             return Err(Mp4Error::MalformedBox("invalid NALU length size"));
         }
-
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let len_end = pos
-                .checked_add(len_size)
-                .filter(|&e| e <= raw.len())
-                .ok_or(Mp4Error::InvalidNalLength {
-                    index,
-                    remaining: raw.len() - pos,
-                    nal_len: len_size,
-                })?;
-            let nal_len = match len_size {
-                1 => usize::from(raw[pos]),
-                2 => usize::from(u16::from_be_bytes([raw[pos], raw[pos + 1]])),
-                4 => u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
-                    as usize,
-                _ => unreachable!(),
+        Ok(std::iter::from_fn(move || {
+            if raw.is_empty() {
+                return None;
+            }
+            let Some((len, rest)) = raw.split_at_checked(len_size) else {
+                let remaining = std::mem::take(&mut raw).len();
+                return Some(Err(Mp4Error::InvalidNalLength { index, remaining, nal_len: len_size }));
             };
-            pos = len_end;
-            let nal_end = pos
-                .checked_add(nal_len)
-                .filter(|&e| e <= raw.len())
-                .ok_or(Mp4Error::InvalidNalLength {
-                    index,
-                    remaining: raw.len() - pos,
-                    nal_len,
-                })?;
-            out.extend_from_slice(&ANNEX_B_START_CODE);
-            out.extend_from_slice(&raw[pos..nal_end]);
-            pos = nal_end;
+            let nal_len = len.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
+            let Some((unit, rest)) = rest.split_at_checked(nal_len) else {
+                raw = &[];
+                return Some(Err(Mp4Error::InvalidNalLength { index, remaining: rest.len(), nal_len }));
+            };
+            raw = rest;
+            Some(Ok(unit))
+        }))
+    }
+
+    /// The largest coded picture this track may have: what a request may use was decided with the
+    /// track's size.
+    // TODO(rusty-bends-overhaul): no picture memory is larger than the track's size and the slack.
+    pub fn largest_picture(&self) -> (u32, u32) {
+        (self.width.saturating_add(CODED_SLACK), self.height.saturating_add(CODED_SLACK))
+    }
+
+    /// Refuses a decoded picture that is larger.
+    pub fn check_picture(&self, width: u32, height: u32) -> Result<(), String> {
+        let most = self.largest_picture();
+        if width > most.0 || height > most.1 {
+            return Err(format!("the video's pictures are {width}x{height} pixels, its header says {}x{}", self.width, self.height));
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -359,6 +360,16 @@ fn parse_trak(trak_payload: &[u8], full_file: &[u8]) -> Result<Option<Mp4VideoTr
             .payload,
     )?;
     let sample_count = sizes.len();
+    // TODO(rusty-bends-overhaul): the samples a track names add up to no more than the file, so that
+    // the work on them is bounded by it. (An empty one counts as a byte.)
+    let named = sizes.iter().fold(0usize, |n, &s| n.saturating_add(s.max(1)));
+    if named > full_file.len() {
+        return Err(Mp4Error::MalformedBox("the samples add up to more than the file"));
+    }
+    let sets = [&params.vps, &params.sps, &params.pps];
+    if sets.iter().flat_map(|s| s.iter()).map(Vec::len).sum::<usize>() > MAX_PARAMETER_SETS {
+        return Err(Mp4Error::MalformedBox("too many bytes of parameter sets"));
+    }
 
     let stts_deltas = parse_stts(
         find_box(&stbl_children, *b"stts")
@@ -1034,6 +1045,30 @@ mod tests {
         expected1.extend_from_slice(&ANNEX_B_START_CODE);
         expected1.extend_from_slice(s1);
         assert_eq!(annex1, expected1);
+    }
+
+    #[test]
+    fn samples_that_overlap_are_refused() {
+        // one chunk of 40 samples per entry, every chunk at the same place
+        let mp4 = build_synthetic_mp4(false, 64, 64, &[[0x65; 400].as_slice(); 2], None);
+        assert!(demux_mp4_video(&mp4).is_ok());
+        let sizes = mp4.windows(4).position(|w| w == b"stsz").unwrap() + 12;
+        let mut bad = mp4.clone();
+        // the first sample takes nearly the whole file, and the second comes on top
+        bad[sizes + 4..sizes + 8].copy_from_slice(&(mp4.len() as u32 - 300).to_be_bytes());
+        assert_eq!(demux_mp4_video(&bad), Err(Mp4Error::MalformedBox("the samples add up to more than the file")));
+        // one size for 2,000,000 samples, without a table
+        let mut many = mp4.clone();
+        many[sizes - 4..sizes].copy_from_slice(&404u32.to_be_bytes());
+        many[sizes..sizes + 4].copy_from_slice(&2_000_000u32.to_be_bytes());
+        assert_eq!(demux_mp4_video(&many), Err(Mp4Error::MalformedBox("the samples add up to more than the file")));
+    }
+
+    #[test]
+    fn a_picture_may_not_exceed_the_track() {
+        let track = demux_mp4_video(&build_synthetic_mp4(false, 1920, 1080, &[b"\x65"], None)).unwrap();
+        assert!(track.check_picture(1920, 1088).is_ok() && track.check_picture(640, 360).is_ok());
+        assert!(track.check_picture(4096, 1088).is_err() && track.check_picture(1920, 4096).is_err());
     }
 
     #[test]

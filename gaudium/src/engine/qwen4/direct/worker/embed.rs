@@ -3,6 +3,7 @@
 //! whether to go on.
 use super::*;
 use crate::model_spec::PoolingType;
+use crate::vision::{PreparedImage, VisionSpec};
 
 pub(super) const EMBED: u8 = 25;
 /// Texts of one exchange, far above what a request may hold.
@@ -47,11 +48,13 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
 
 pub(super) struct Job {
     texts: Vec<Vec<i32>>,
+    images: Vec<Vec<PreparedImage>>,
     opts: EmbedOpts,
     stop: bool,
 }
 
-fn send(w: &mut Link, texts: &[Vec<i32>], opts: &EmbedOpts, stop: bool) -> io::Result<()> {
+/// `images`: those of every text, or none at all.
+fn send(w: &mut Link, texts: &[Vec<i32>], images: Vec<Vec<PreparedImage>>, opts: &EmbedOpts, stop: bool) -> io::Result<()> {
     w.tag(EMBED)?;
     w.tag(pooling_code(opts.pooling))?;
     w.send(opts.dimensions.unwrap_or(0) as u64)?;
@@ -60,15 +63,23 @@ fn send(w: &mut Link, texts: &[Vec<i32>], opts: &EmbedOpts, stop: bool) -> io::R
     for ids in texts {
         w.ids(ids)?;
     }
+    w.tag(!images.is_empty() as u8)?;
+    for own in images {
+        dspine::send_images(w, own)?;
+    }
     w.respond(stop as u8)
 }
-pub(super) fn recv(w: &mut Link, max_ctx: usize) -> io::Result<Job> {
+pub(super) fn recv(w: &mut Link, max_ctx: usize, vs: Option<&VisionSpec>) -> io::Result<Job> {
     let pooling = recv_pooling(w)?;
     let dimensions = Some(w.count(1 << 20)?).filter(|&d| d != 0);
     let normalize = w.flag()?;
     let count = w.count(MAX_TEXTS)?;
-    let texts = (0..count).map(|_| w.recv_ids(max_ctx)).collect::<io::Result<_>>()?;
-    Ok(Job { texts, opts: EmbedOpts { pooling, dimensions, normalize }, stop: w.flag()? })
+    let texts: Vec<Vec<i32>> = (0..count).map(|_| w.recv_ids(max_ctx)).collect::<io::Result<_>>()?;
+    let images = match w.flag()? {
+        true => texts.iter().map(|ids| dspine::recv_images(w, vs, ids.len())).collect::<io::Result<_>>()?,
+        false => vec![],
+    };
+    Ok(Job { texts, images, opts: EmbedOpts { pooling, dimensions, normalize }, stop: w.flag()? })
 }
 
 /// One finite vector of `dims` channels for each text.
@@ -96,7 +107,7 @@ impl Remote {
     /// Answers one batch of texts. Returns whether the engine retired.
     pub(super) fn embed(&self, engine: &mut dyn GenEngine, job: Job) -> io::Result<bool> {
         let cancel = AtomicBool::new(job.stop);
-        let result = engine.embed_batch(&job.texts, &job.opts, Some(&cancel));
+        let result = engine.set_embed_images(job.images).and_then(|()| engine.embed_batch(&job.texts, &job.opts, Some(&cancel)));
         let mut w = self.link()?;
         match result {
             Ok(r) => send_vectors(&mut w, &r)?,
@@ -121,7 +132,8 @@ impl Worker {
         self.state = State::Busy;
         self.live.begin_request(tokens as u64, crate::engine::qwen3::direct::label(self.spec.family), "embeddings");
         let dims = opts.dimensions.unwrap_or(self.spec.hidden as usize);
-        let result = exchange(&mut self.link, texts, opts, dims, &stop, &mut |rows| self.live.prefill_progress(rows));
+        let images = std::mem::take(&mut self.ds.pending_texts);
+        let result = exchange(&mut self.link, texts, images, opts, dims, &stop, &mut |rows| self.live.prefill_progress(rows));
         self.live.end_request_with(match &result {
             Ok((Ok(_), _)) => "done",
             Ok((Err(why), _)) if why == crate::engine::embed::CANCELLED => "cancelled",
@@ -141,13 +153,14 @@ type Vectors = (usize, Vec<Vec<f32>>);
 fn exchange(
     w: &mut Link,
     texts: &[Vec<i32>],
+    images: Vec<Vec<PreparedImage>>,
     opts: &EmbedOpts,
     dims: usize,
     stop: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<(Result<Vectors, String>, State)> {
     let tokens = texts.iter().map(Vec::len).sum();
-    send(w, texts, opts, stop())?;
+    send(w, texts, images, opts, stop())?;
     let mut done = 0;
     loop {
         match w.code()? {
@@ -185,7 +198,7 @@ mod tests {
         let sent = texts.clone();
         let worker = std::thread::spawn(move || {
             assert_eq!(child.code().unwrap(), EMBED);
-            let job = recv(&mut child, 4096).unwrap();
+            let job = recv(&mut child, 4096, None).unwrap();
             assert_eq!((job.texts, job.stop), (sent, false));
             assert_eq!((job.opts.pooling, job.opts.dimensions, job.opts.normalize), (Some(PoolingType::Mean), Some(2), false));
             for (rows, stop) in [(0_u64, false), (4, true)] {
@@ -199,7 +212,7 @@ mod tests {
             send_vectors(&mut child, &r).unwrap();
         });
         let seen = std::cell::Cell::new(0);
-        let (reply, state) = exchange(&mut parent, &texts, &opts, 2, &|| seen.get() == 4, &mut |n| seen.set(n)).unwrap();
+        let (reply, state) = exchange(&mut parent, &texts, vec![], &opts, 2, &|| seen.get() == 4, &mut |n| seen.set(n)).unwrap();
         assert_eq!(reply.unwrap(), (3, vec![vec![0.5, -1.0], vec![2.0, 0.0]]));
         assert!(state == State::Idle && seen.get() == 4);
         worker.join().unwrap();
@@ -213,12 +226,12 @@ mod tests {
             let (mut parent, mut child) = pair();
             let worker = std::thread::spawn(move || {
                 child.code().unwrap();
-                recv(&mut child, 4096).unwrap();
+                recv(&mut child, 4096, None).unwrap();
                 reply(&mut child);
                 child.flush().unwrap();
                 // (what the parent answers is not read)
             });
-            let r = exchange(&mut parent, &[vec![7, 8]], &EmbedOpts::default(), 1, &|| false, &mut |_| ());
+            let r = exchange(&mut parent, &[vec![7, 8]], vec![], &EmbedOpts::default(), 1, &|| false, &mut |_| ());
             worker.join().unwrap();
             r
         };

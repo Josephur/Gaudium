@@ -2,7 +2,7 @@
 // capability is absent. Never send training samples or a checkpoint path.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { getDFusion, setDFusion } from '../lib/api.js';
+import { getDFusion, setDFusion, UNREACHABLE } from '../lib/api.js';
 import { labelCheck, modes, percent, phase, releaseNotice, toggleMode } from '../lib/dfusion.js';
 import { fmtInt } from '../lib/stats.js';
 
@@ -69,7 +69,7 @@ export function DFusionPanel({ resident, onUpdate }) {
       try {
         const result = await getDFusion();
         if (!alive) return;
-        if (v === version.current) setInfo(result);
+        if (v === version.current) { setInfo(result); setError((old) => (old === UNREACHABLE ? '' : old)); }
         if (!result?.enabled) return;
       } catch (e) {
         if (!alive || e.status === 404) return;

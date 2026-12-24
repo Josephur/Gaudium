@@ -15,9 +15,21 @@
 //      The value rows are stored in the interleaved row order VPERM inside each block of 128 rows (the softmax kernel's P pairs them so).
 //  index space {2 NKV}: the key heads, then the value heads.
 //  scalars: T, coff, C, NKV, ring, dyn, doff, isd (f32 bits), thr (f32 bits)
+//  -DSAVE build (Direct only): also the two launches before it (gaudium_ik_save of the key and of the value rows): it writes the
+//      pass's rows into the rings and takes them from kx / vx, so it reads only earlier passes' rows from the rings, which are its
+//      first two outputs:  in0 kx, in1 vx, in2 kcw, in3 vcw, in4 cursor;  out0 kraw, out1 vraw, out2 kcache, out3 vcache
 #include "ik_common.h"
+#ifdef SAVE
+#define RAW(x_, raw_) ({ bfloat128 _x; if (lag <= t) { int5 _c = {128 * g, t - lag, 0, 0, 0}; _x = v_bf16_ld_tnsr_b(_c, x_); } \
+    else _x = v_bf16_ld_tnsr_b(rc, raw_); v_convert_bf16_to_f32_all_b(_x); })
+#else
+#define RAW(x_, raw_) v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, raw_))
+#endif
 
-#ifdef KV8
+#ifdef SAVE
+void main(tensor kx, tensor vx, tensor kcw, tensor vcw, tensor cursor, tensor kraw, tensor vraw, tensor kcache, tensor vcache,
+          int T, int coff, int C, int NKV, int ring, int dyn, int doff, int isd_bits, int thr_bits)
+#elif defined(KV8)
 void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw, tensor cursor, tensor kcache, tensor vcache,
           int T, int coff, int C, int NKV, int ring, int dyn, int doff, int isd_bits, int thr_bits, int kmul_bits, int vmul_bits)
 #else
@@ -41,13 +53,20 @@ void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw
         for (int t = 0; t < T; ++t) {
             const int pos = cur + t;
             float64 a1 = 0.f, a2 = 0.f, x1 = 0.f, x2 = 0.f;
+#ifdef SAVE
+            {
+                int5 xc = {128 * g, t, 0, 0, 0}, sc = {128 * g, pos & M1, 0, 0, 0};
+                if (is_k) v_bf16_st_tnsr(sc, kraw, v_bf16_ld_tnsr_b(xc, kx));
+                else      v_bf16_st_tnsr(sc, vraw, v_bf16_ld_tnsr_b(xc, vx));
+            }
+#endif
             for (int lag = 0; lag < KW; ++lag) {
                 const int pp = pos - lag;
                 if (pp < 0) break;
                 int5 rc = {128 * g, pp & M1, 0, 0, 0}, wc = {128 * g, lag, 0, 0, 0};
                 float128 xv; float64 w1, w2;
-                if (is_k) { xv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, kraw)); w1 = v_f32_ld_tnsr_b(wc, kcw); wc[0] += 64; w2 = v_f32_ld_tnsr_b(wc, kcw); }
-                else      { xv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, vraw)); w1 = v_f32_ld_tnsr_b(wc, vcw); wc[0] += 64; w2 = v_f32_ld_tnsr_b(wc, vcw); }
+                if (is_k) { xv = RAW(kx, kraw); w1 = v_f32_ld_tnsr_b(wc, kcw); wc[0] += 64; w2 = v_f32_ld_tnsr_b(wc, kcw); }
+                else      { xv = RAW(vx, vraw); w1 = v_f32_ld_tnsr_b(wc, vcw); wc[0] += 64; w2 = v_f32_ld_tnsr_b(wc, vcw); }
                 if (dyn) {
                     int5 dc = {doff + KW * g + lag, t, 0, 0, 0};
                     float d;

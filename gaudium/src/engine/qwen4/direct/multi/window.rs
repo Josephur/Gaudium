@@ -81,6 +81,7 @@ fn standalone(name: &str) -> bool {
     ) || super::super::fp8::cast_lanes(name).is_some()
         || super::super::wide_prompt::is_wide_build(name)
         || in_place::is_kernel(name)
+        || name == replay::SCORE_PLANES
 }
 
 pub(super) struct Placement {

@@ -1,20 +1,19 @@
-//! Load the immutable part of a BF16 one-step plan. The checkpoint stays mapped.
-//! Only one packed B tile or expert is staged at a time, including for the head.
+//! Load the immutable part of a BF16 one-step plan. The checkpoint stays mapped, and
+//! `direct_load::packing` bounds what is staged at a time.
 use super::device::Lease;
 use super::planner::{DecodePlan, Tile};
+use crate::engine::direct_load::{Bank, Card, Link, Pool, Source};
 use crate::engine::fp8_pack::ExtPacker;
 use crate::engine::qwen4::{split_layer, Qwen4Packer, KV_CHUNK};
 use crate::model_spec::ModelSpec;
-use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
-use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
+use crate::safetensors::SafetensorsStore;
+use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-// Largest packed tile in the plan (4096 vocabulary rows by 2048 channels).
-const CHUNK: usize = 16 << 20;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload(
@@ -28,52 +27,8 @@ pub(super) fn upload(
     lease: &Lease,
     live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
-    lease.verify()?;
-    let mut progress = live.weight_upload();
-    stream(
-        plan,
-        token,
-        store,
-        spec,
-        hbm.span(),
-        sram.span(),
-        |name, bank, part, data| {
-            let buffer = if sram.span().contains(bank) {
-                sram
-            } else {
-                hbm
-            };
-            let offset = part.address() - buffer.address();
-            lease.before_program()?;
-            session
-                .upload_range(buffer, offset, data)
-                .map_err(|e| format!("upload {name} at byte {offset}: {e}"))?;
-            progress.completed(data.len());
-
-            // Sample both ends of each physical bank, including expert 255 and
-            // the short final vocabulary tile. Small constants are checked in full.
-            let n = part.bytes().min(CACHE_LINE);
-            let mut check = |start: u64| -> Result<()> {
-                lease.verify()?;
-                let actual = session.download_range(buffer, offset + start, n)?;
-                if actual != data[start as usize..][..n as usize] {
-                    return Err(format!(
-                        "direct weight readback mismatch: {name} at byte {}",
-                        offset + start
-                    )
-                    .into());
-                }
-                Ok(())
-            };
-            if part.address() == bank.address() {
-                check(0)?;
-            }
-            if part.address() + part.bytes() == bank.address() + bank.bytes() && bank.bytes() > n {
-                check(part.bytes() - n)?;
-            }
-            Ok(())
-        },
-    )
+    let spans = [hbm.span(), sram.span()];
+    Card { session, buffers: &[hbm, sram], lease: Some(lease), live }.load(|link| stream(plan, token, store, spec, spans, link))
 }
 
 /// The resident one-token plan has BF16 programs only. FP8 weights run on
@@ -156,41 +111,19 @@ fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) ->
     Ok(store.tensor_bytes(&full)?.ok_or("unmapped expert bank")?)
 }
 
-// Same permutation as Tile::pack for one unpaired N slice. Group eight
-// source rows so each strided store writes sixteen adjacent bytes.
-// TODO(rusty-bends-overhaul): The transpose preserves every BF16 bit and never crosses an N slice.
-pub(super) fn transpose(src: &[u8], dst: &mut [u8], k: usize, n: usize) -> Result<()> {
-    if k == 0
-        || n == 0
-        || !n.is_multiple_of(8)
-        || src.len() != dst.len()
-        || k.checked_mul(n).and_then(|x| x.checked_mul(2)) != Some(src.len())
-    {
-        return Err("invalid direct BF16 tile extent".into());
-    }
-    let src = src.as_chunks::<2>().0;
-    let dst = dst.as_chunks_mut::<2>().0;
-    for (block, group) in src.chunks_exact(8 * k).enumerate() {
-        let rows: [_; 8] = std::array::from_fn(|i| &group[i * k..][..k]);
-        for (j, out) in dst.chunks_exact_mut(n).enumerate() {
-            let values: [_; 8] = std::array::from_fn(|i| rows[i][j]);
-            out[block * 8..][..8].copy_from_slice(&values);
-        }
-    }
-    Ok(())
-}
-
 // TODO(rusty-bends-overhaul): The ordered B spans exactly partition the bank, with one stride per expert.
-fn matrices(
-    packer: &Qwen4Packer<'_>,
+fn matrices<'env>(
+    packer: &Qwen4Packer<'env>,
+    pool: &Pool<'_, 'env>,
+    name: &str,
     bank: Span,
-    tiles: &[&Tile],
-    source: &[u8],
-    scratch: &mut [u8],
-    mut emit: impl FnMut(Span, &[u8]) -> Result<()>,
+    tiles: Vec<&'env Tile>,
+    source: Source<'env>,
 ) -> Result<()> {
+    // One part of the bank per tile: where it starts in the bank (and in its source), its size.
+    let mut parts = Vec::with_capacity(tiles.len());
     let mut offset = 0;
-    for &tile in tiles {
+    for tile in tiles {
         // The first slot, bound to ID zero, describes the start and stride
         // of the entire bank. No routing decision is made at load time.
         let route = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -198,53 +131,52 @@ fn matrices(
         let b = tile.bind(bank, routed.then_some(&route))?;
         let [_, k, n] = b.dimensions();
         let (address, bytes) = b.matrix_spans()[1];
-        if address != bank.address() + offset || bytes > scratch.len() as u64 {
+        if address != bank.address() + offset || bytes == 0 {
             return Err(format!("invalid direct B partition in {}", tile.weight).into());
         }
-        if tile.second.is_some() || n < 8 {
-            let second = tile
-                .second
-                .as_ref()
-                .map(|(_, name)| packer.pack_weight(name))
-                .transpose()?;
-            let data = tile.pack(source, second.as_deref())?;
-            if data.len() as u64 != bytes {
-                return Err("incorrect paired or narrow tile size".into());
-            }
-            emit(bank.subspan(offset, bytes)?, &data)?;
-            offset += bytes;
-            continue;
-        }
-        if source.len() as u64 != bank.bytes() {
-            return Err(format!("incorrect checkpoint length for {}", tile.weight).into());
-        }
-        let out = &mut scratch[..bytes as usize];
         let count = if routed { bank.bytes() / bytes } else { 1 };
-        for _ in 0..count {
-            let part = bank.subspan(offset, bytes)?;
-            let src = &source[offset as usize..][..out.len()];
-            transpose(src, out, k as usize, n as usize)?;
-            emit(part, out)?;
-            offset += bytes;
-        }
+        parts.push((tile, offset as usize, Bank { k: k as usize, n: n as usize, count: count as usize, code: 2 }));
+        offset += bytes * count;
     }
     if offset != bank.bytes() {
         return Err("incomplete direct B bank".into());
+    }
+    // A bank in one part is packed in pieces. The tiles of the others are pieces of their own, which
+    // the bank's readback check takes as one weight each.
+    if let [(tile, _, matrix)] = parts[..] {
+        if tile.second.is_none() {
+            return pool.pack_kn(name, bank, source, matrix, super::finite_piece);
+        }
+    }
+    if parts[0].0.second.is_none() && source.bytes().len() as u64 != bank.bytes() {
+        return Err(format!("incorrect checkpoint length for {name}").into());
+    }
+    let source = Arc::new(source);
+    for (tile, at, matrix) in parts {
+        let bytes = matrix.bytes().ok_or("weight tile overflow")?;
+        let dst = bank.subspan(at as u64, bytes as u64)?;
+        let second = tile.second.as_ref().map(|(_, name)| packer.pack_weight(name)).transpose()?;
+        let source = source.clone();
+        // (a tile is at most 4,096 vocabulary rows of 2,048 channels, one piece)
+        pool.pack(name, dst, bytes, move |_, out| {
+            if second.is_some() {
+                let made = tile.pack(source.bytes(), second.as_deref())?;
+                if made.len() != out.len() {
+                    return Err("incorrect paired tile size".into());
+                }
+                out.copy_from_slice(&made);
+            } else {
+                matrix.rows(source.bytes().get(at..at + bytes).ok_or("weight tile outside matrix")?, 0, out);
+            }
+            super::finite_piece(out)
+        })?;
     }
     Ok(())
 }
 
 // Keep the pack/transfer boundary usable without a device for host checks.
 // TODO(rusty-bends-overhaul): Every physical weight is loaded once, entirely within its assigned owner.
-fn stream(
-    plan: &DecodePlan,
-    token: bool,
-    store: &SafetensorsStore,
-    spec: &ModelSpec,
-    hbm: Span,
-    sram: Span,
-    mut write: impl FnMut(&str, Span, Span, &[u8]) -> Result<()>,
-) -> Result<()> {
+fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &ModelSpec, [hbm, sram]: [Span; 2], link: &Link) -> Result<()> {
     fp8_unsupported(spec)?;
     let bindings = plan.bind_storage(hbm)?;
     if sram != Arena::sram(SRAM_BYTES)?.backing() {
@@ -265,7 +197,6 @@ fn stream(
     let mut packer = Qwen4Packer::new(store, spec);
     packer.base.ext = Some(&ext);
     let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
-    let mut scratch = vec![0; CHUNK];
     let mut matrices_by_name = BTreeMap::<&str, Vec<&Tile>>::new();
     let mut experts = BTreeMap::new();
     for tile in &plan.tiles {
@@ -289,71 +220,62 @@ fn stream(
     // Release mapped inputs of transformed weights (QKVZ, gated Q, etc.)
     // after each layer, including when the packer returns an owned buffer.
     names.sort_unstable_by_key(|name| split_layer(name).map(|(l, _)| l));
-    let mut previous = None;
-    for name in names {
-        let layer = split_layer(name).map(|(l, _)| l);
-        if previous != layer {
-            for shard in 0..store.shard_count() {
-                store.drop_shard_cache(shard);
+    link.pool(|pool| {
+        let mut previous = None;
+        for name in names {
+            let layer = split_layer(name).map(|(l, _)| l);
+            if previous != layer {
+                for shard in 0..store.shard_count() {
+                    store.drop_shard_cache(shard);
+                }
+                previous = layer;
             }
-            previous = layer;
-        }
-        let bank = bindings.tensor(name, false)?;
-        let tiles = matrices_by_name.remove(name).unwrap_or_default();
-        let routed = matches!(split_layer(name), Some((_, "EW12" | "EW3")));
-        let data: Cow<'_, [u8]> = match name {
-            "rope_c" => Cow::Borrowed(&cos),
-            "rope_s" => Cow::Borrowed(&sin),
-            _ if routed => Cow::Borrowed(
-                experts
-                    .remove(name)
-                    .ok_or_else(|| format!("unbound expert bank {name}"))?,
-            ),
-            _ => packer.pack_weight(name)?,
-        };
-        // The two vocabulary matrices and fused banks are mapped verbatim.
-        // Advise only these file-backed slices, never a packer allocation.
-        let mapped = if routed || matches!(name, "W_lm" | "embed_table") {
-            let Cow::Borrowed(src) = &data else {
-                return Err(format!("expected a mapped BF16 source for {name}").into());
+            let bank = bindings.tensor(name, false)?;
+            let tiles = matrices_by_name.remove(name).unwrap_or_default();
+            let data = match name {
+                "rope_c" => Source::from(&cos[..]),
+                "rope_s" => Source::from(&sin[..]),
+                _ if matches!(split_layer(name), Some((_, "EW12" | "EW3"))) => {
+                    Source::mapped(experts.remove(name).ok_or_else(|| format!("unbound expert bank {name}"))?)
+                }
+                // The two vocabulary matrices are mapped verbatim, never a packer allocation.
+                "W_lm" | "embed_table" => vocabulary(name, packer.pack_weight(name)?)?,
+                _ => packer.pack_weight(name)?.into(),
             };
-            advise_sequential(src);
-            Some(*src)
-        } else {
-            None
-        };
-        let mut emit = |part: Span, bytes: &[u8]| -> Result<()> {
-            if !tiles.is_empty() || name == "embed_table" {
-                super::finite(&[bytes]).map_err(|e| format!("{name}: {e}"))?;
+            if tiles.is_empty() {
+                let size = data.bytes().len() as u64;
+                if size != bank.bytes() {
+                    return Err(format!("{name}: packed {size} bytes, planned {}", bank.bytes()).into());
+                }
+                place(pool, name, bank, data)?;
+            } else {
+                matrices(&packer, pool, name, bank, tiles, data).map_err(|e| format!("packing {name}: {e}"))?;
             }
-            write(name, bank, part, bytes)?;
-            if let Some(src) = mapped {
-                let start = (part.address() - bank.address()) as usize;
-                advise_dontneed(&src[start..][..bytes.len()]);
-            }
-            Ok(())
-        };
-        if tiles.is_empty() {
-            if data.len() as u64 != bank.bytes() {
-                return Err(format!(
-                    "{name}: packed {} bytes, planned {}",
-                    data.len(),
-                    bank.bytes()
-                )
-                .into());
-            }
-            for (i, part) in data.chunks(CHUNK).enumerate() {
-                emit(bank.subspan((i * CHUNK) as u64, part.len() as u64)?, part)?;
-            }
-        } else {
-            matrices(&packer, bank, &tiles, &data, &mut scratch, emit)
-                .map_err(|e| format!("packing {name}: {e}"))?;
         }
-    }
+        Ok(())
+    })?;
     if !matrices_by_name.is_empty() {
         return Err("unbound direct weight tiles".into());
     }
     Ok(())
+}
+
+fn vocabulary<'env>(name: &str, data: Cow<'env, [u8]>) -> Result<Source<'env>> {
+    match data {
+        Cow::Borrowed(src) => Ok(Source::mapped(src)),
+        Cow::Owned(_) => Err(format!("expected a mapped BF16 source for {name}").into()),
+    }
+}
+
+/// A weight no matrix engine reads, as it is. The embedding rows are checked like the matrices.
+fn place<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, data: Source<'env>) -> Result<()> {
+    if name != "embed_table" {
+        return pool.copy(name, dst, data);
+    }
+    pool.pack(name, dst, 2, move |at, out| {
+        crate::engine::direct_load::packing::read(&data.bytes()[at..][..out.len()], out);
+        super::finite_piece(out)
+    })
 }
 
 #[cfg(test)]

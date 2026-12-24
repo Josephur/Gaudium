@@ -1,12 +1,11 @@
 //! Worker subprocess for routed multi-lane Qwen 4 35B-A3B Direct-SCAL serving (`--parallel 2..=64`).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::multi::batch::Q4BatchLaneServer;
+use super::multi::live::lanes;
 use crate::engine::{
-    direct_batch_worker::{
-        self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply, WorkerProfile,
-    },
-    direct_owner, EngineConfig, GenEngine,
+    direct_batch_worker::{self, Features, Reply, WorkerProfile},
+    direct_owner,
+    qwen3::spec::readout::SpecInfo, EngineConfig, GenEngine,
 };
 use std::path::Path;
 
@@ -20,43 +19,8 @@ const PROFILE: WorkerProfile = WorkerProfile {
     stock_environment: false,
 };
 
-struct Q4ServerAdapter(Q4BatchLaneServer);
-
-impl LaneServer for Q4ServerAdapter {
-    fn hbm_bytes(&self) -> [u64; 5] {
-        self.0.hbm_bytes()
-    }
-
-    fn clear_all(&mut self) {
-        self.0.clear_all();
-    }
-
-    fn step_lanes(
-        &mut self,
-        admits: Vec<BatchLaneAdmit>,
-        cancels: &[usize],
-        host: crate::engine::direct_batch_pick::HostRows<'_>,
-    ) -> Reply<BatchLaneStepResult> {
-        self.0
-            .step_with_host(admits, cancels, host)
-            .map_err(|e| e.to_string())
-    }
-}
-
-impl BatchLaneServer for Q4ServerAdapter {
-    fn open_with_parent(
-        cfg: &EngineConfig,
-        h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
-    ) -> Reply<Self> {
-        Q4BatchLaneServer::open_with_parent(cfg, h6, lanes, parent).map(Self)
-    }
-
-    fn close(self) -> Reply<()> {
-        self.0.close().map_err(|e| e.to_string())
-    }
-}
+/// The memory plan of the lanes of `cfg` and its total.
+pub(crate) use lanes::plan_report;
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
     start_with_grant(cfg, h6, None, None)
@@ -68,17 +32,20 @@ pub(crate) fn start_with_grant(
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, profile, grant, |cfg, lanes| {
-        let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
-        spec.moe_routed = true;
-        let (mem_report, planned_total) =
-            super::multi::batch::plan_report_batch(&spec, lanes as u32, cfg.max_ctx)?;
-        Ok((spec, mem_report, planned_total))
+    let mut cfg = cfg.clone();
+    let drafter = cfg.spec.as_mut().map(|spec| {
+        spec.draft_k = lanes::DRAFTS.to_vec();
+        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16) }
+    });
+    crate::nic::options::untapped_reason(PROFILE.long_name, "its step taps are not wired yet")?;
+    let features = Features { staged: profile, drafter, lanes_draft: true, ..Default::default() };
+    direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
+        lanes::report(&EngineConfig { lanes, ..cfg.clone() })
     })
 }
 
 pub fn serve_worker() -> Reply<()> {
-    direct_batch_worker::serve_worker::<Q4ServerAdapter>(PROFILE)
+    direct_batch_worker::serve_worker_in(PROFILE, |o, serve| lanes::serve(o.cfg, o.h6, o.parent, serve))
 }
 
 #[test]

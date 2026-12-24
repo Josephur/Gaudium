@@ -30,6 +30,7 @@ collects them over several calls.
 
 --long-score <lengths> scores the variants after long prompts: the first tokens of --long-text are the prompt, and what is
 scored is the text after them and then an exact quote from the middle of the prompt. The bars hold for each length by itself.
+Without "one_load" that is a check of its own, an engine process per length. With it they join the variant's one process.
 
 This opens the card: run it under the card lock of your site, with nothing else holding the device, by hand.
 """
@@ -397,7 +398,8 @@ class Suite:
     def one_load(self, v, prep, ref_stream):
         """The three parts in one engine process: the free prompts, then the agreement prompt and the texts forced."""
         res = {"variant": v["name"], "failures": [], "ppl": []}
-        needles, texts = prep["needles"], prep["texts"] + prep["framed"]
+        needles, long = prep["needles"], prep.get("long", [])
+        texts = prep["texts"] + prep["framed"] + long
         ref = "@0"      # the reference scores the stream it has just written
         if ref_stream is not None:
             ref = os.path.join(self.inp, "reference-stream.ids")
@@ -429,6 +431,8 @@ class Suite:
         first = len(prep["texts"])
         res["framed"] = [{"text": t["name"], "known": t["known"], "nll": n[0], "tokens": n[2], "forks": f}
                          for t, n, f in zip(prep["framed"], nll[first:], forks[first:])]
+        first += len(prep["framed"])
+        res["ppl"] += [self.long_part(x, n, f) for x, n, f in zip(long, nll[first:], forks[first:])]
         return res
 
     def long_text(self, need):
@@ -441,6 +445,28 @@ class Suite:
             ids += tokenize(self.a.gaudium, self.model_dir, text[at:end])
             at = end
         return ids
+
+    def long_inputs(self):
+        """The prompts of --long-score and the tokens forced after each."""
+        lengths = sorted(int(x) for x in self.a.long_score.split(","))
+        lead = tokenize(self.a.gaudium, self.model_dir, QUOTE_LEAD)
+        ids = self.long_text(lengths[-1] + self.a.long_positions)
+        inputs = []
+        for n in lengths:
+            prefix, forced, quote_at = long_score_ids(ids, lead, n, self.a.long_positions)
+            paths = [os.path.join(self.inp, f"long-score-{n}.{part}.ids") for part in ("prefix", "rest")]
+            for path, part in zip(paths, (prefix, forced)):
+                write_ids(path, part)
+            inputs.append({"prompt": n, "prefix": paths[0], "rest": paths[1], "forced": forced, "scored": len(forced), "quote_at": quote_at,
+                           "max_ctx": math.ceil((n + len(forced) + CTX_RESERVE) / 4096) * 4096})
+        return inputs
+
+    def long_part(self, x, nll, forks):
+        """The score of long prompt `x`: `nll` is (NLL, perplexity, tokens, top-1 %)."""
+        want, at = x["scored"], x["quote_at"]
+        return {"text": f"{x['prompt']} tokens", "nll": nll[0], "ppl": nll[1], "tokens": want, "top1": nll[3] / 100,
+                "quote": sum(i not in forks for i in range(at, want)) / (want - at),
+                "choices": [forks.get(i, tok) for i, tok in enumerate(x["forced"])]}
 
     def long_score(self, v, inputs):
         """`v` after each long prompt of `inputs`: one read of the prompt gives the NLL and every greedy choice."""
@@ -458,10 +484,7 @@ class Suite:
             if not (m and f and rc == 0 and int(m.group(3)) == int(f.group(1)) == want and len(forks) == int(f.group(2))):
                 res["failures"].append(f"long score {name}: exit {rc}, no complete score of {want} positions")
                 continue
-            quoted = want - x["quote_at"]
-            res["ppl"].append({"text": name, "nll": float(m.group(1)), "ppl": float(m.group(2)), "tokens": want,
-                               "top1": float(m.group(4)) / 100, "quote": sum(at not in forks for at in range(x["quote_at"], want)) / quoted,
-                               "choices": [forks.get(at, tok) for at, tok in enumerate(x["forced"])]})
+            res["ppl"].append(self.long_part(x, (float(m.group(1)), float(m.group(2)), want, float(m.group(4))), forks))
         return res
 
     def variant(self, v, prep, ref_stream):
@@ -661,17 +684,7 @@ def run_long(a, cfg, variants):
 
 def run_long_score(a, cfg, variants):
     suite = Suite(a, cfg)
-    lengths = sorted(int(x) for x in a.long_score.split(","))
-    lead = tokenize(a.gaudium, suite.model_dir, QUOTE_LEAD)
-    ids = suite.long_text(lengths[-1] + a.long_positions)
-    inputs = []
-    for n in lengths:
-        prefix, forced, quote_at = long_score_ids(ids, lead, n, a.long_positions)
-        paths = [os.path.join(suite.inp, f"long-score-{n}.{part}.ids") for part in ("prefix", "rest")]
-        for path, part in zip(paths, (prefix, forced)):
-            write_ids(path, part)
-        inputs.append({"prompt": n, "prefix": paths[0], "rest": paths[1], "forced": forced, "quote_at": quote_at,
-                       "max_ctx": math.ceil((n + len(forced) + CTX_RESERVE) / 4096) * 4096})
+    inputs = suite.long_inputs()
     results = []
     for v in variants:
         print(f"\n== {v['name']}", flush=True)
@@ -733,12 +746,15 @@ def main(argv=None):
         variants = [by[w] for w in want]
     if a.long_needles:
         return run_long(a, cfg, variants)
-    if a.long_score:
-        if not a.long_text:
-            ap.error("--long-score needs --long-text")
+    if a.long_score and not a.long_text:
+        ap.error("--long-score needs --long-text")
+    if a.long_score and not cfg.get("one_load"):
         return run_long_score(a, cfg, variants)
     suite = Suite(a, cfg)
     prep = suite.prepare()
+    if a.long_score:
+        prep["long"] = suite.long_inputs()
+        prep["max_ctx"] = max([prep["max_ctx"]] + [x["max_ctx"] for x in prep["long"]])
     print(f"quality: {len(variants)} variant(s) of {cfg['model']}, reference {variants[0]['name']}; "
           f"{len(prep['texts'])} texts, {len(prep['framed'])} framed, {len(prep['needles'])} needles up to {max(n['tokens'] for n in prep['needles'])} tokens; out {a.out}")
     results, ref_stream = [], None

@@ -36,8 +36,8 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
-pub(super) use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
-use crate::engine::direct_load::{self, check_stop, UPLOAD_CHUNK};
+pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::{check_stop, Card, Pool, Source};
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
@@ -95,48 +95,26 @@ pub(super) fn argmax_bf16(row: impl Iterator<Item = u16>) -> u32 {
     best_id
 }
 
-pub(super) fn build_rope_tables() -> (Vec<u8>, Vec<u8>) {
-    build_rope_tables_len(MAX_CTX)
-}
+/// Bytes of one position's row of a RoPE table.
+pub(super) const ROPE_ROW: usize = HEAD_DIM as usize * 2;
 
-pub(super) fn build_rope_tables_len(max_ctx: u32) -> (Vec<u8>, Vec<u8>) {
+/// The rows of the cosine or the sine table from position `first` on.
+pub(super) fn rope_rows(first: usize, sine: bool, out: &mut [u8]) {
     let half = (HEAD_DIM / 2) as usize;
-    let ctx = max_ctx as usize;
-    let mut inv_freq = Vec::with_capacity(half);
-    for i in 0..half {
-        inv_freq.push(1.0_f64 / ROPE_THETA.powf((2 * i) as f64 / f64::from(HEAD_DIM)));
-    }
-    let mut cos_bytes = Vec::with_capacity(ctx * HEAD_DIM as usize * 2);
-    let mut sin_bytes = Vec::with_capacity(ctx * HEAD_DIM as usize * 2);
-    for pos in 0..ctx {
-        let mut c_row = [0u16; HEAD_DIM as usize];
-        let mut s_row = [0u16; HEAD_DIM as usize];
-        for i in 0..half {
-            let angle = (pos as f64) * inv_freq[i];
-            let c = f32_to_bf16_bits(angle.cos() as f32);
-            let s = f32_to_bf16_bits(angle.sin() as f32);
-            c_row[i] = c;
-            c_row[i + half] = c;
-            s_row[i] = s;
-            s_row[i + half] = s;
-        }
-        for v in c_row {
-            cos_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in s_row {
-            sin_bytes.extend_from_slice(&v.to_le_bytes());
+    let inv_freq: Vec<f64> = (0..half).map(|i| 1.0 / ROPE_THETA.powf((2 * i) as f64 / f64::from(HEAD_DIM))).collect();
+    for (i, row) in out.chunks_exact_mut(ROPE_ROW).enumerate() {
+        let (low, high) = row.split_at_mut(half * 2);
+        for ((l, h), f) in low.chunks_exact_mut(2).zip(high.chunks_exact_mut(2)).zip(&inv_freq) {
+            let angle = (first + i) as f64 * f;
+            let v = f32_to_bf16_bits(if sine { angle.sin() } else { angle.cos() } as f32).to_le_bytes();
+            l.copy_from_slice(&v);
+            h.copy_from_slice(&v);
         }
     }
-    (cos_bytes, sin_bytes)
 }
 
-pub(super) fn upload_padded_vocab(
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
-    base: u64,
-    dst: Span,
-    src: &[u8],
-) -> Result<()> {
+/// The vocabulary matrix `src` at `dst`, zeros in the rows beyond it.
+fn upload_padded_vocab<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: &'env [u8]) -> Result<()> {
     let expected_src = VOCAB * HIDDEN as usize * 2;
     let expected_dst = VOCAB_PAD as usize * HIDDEN as usize * 2;
     if src.len() != expected_src || dst.bytes() as usize != expected_dst {
@@ -149,13 +127,30 @@ pub(super) fn upload_padded_vocab(
         )
         .into());
     }
-    advise_sequential(src);
-    let start_off = dst.address() - base;
-    for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        direct_load::upload(session, hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
-        advise_dontneed(chunk);
+    pool.copy(name, dst.subspan(0, expected_src as u64)?, Source::mapped(src))?;
+    pool.zeros(name, dst.subspan(expected_src as u64, (expected_dst - expected_src) as u64)?)
+}
+
+/// What every layout stores beside its layers: the vocabulary matrices, the final norm and the
+/// RoPE tables, whose rows the threads compute.
+// TODO(rusty-bends-overhaul): a RoPE table holds one row per position its span has room for.
+pub(super) fn upload_shared<'env>(
+    pool: &Pool<'_, 'env>,
+    store: &'env SafetensorsStore,
+    prefix: &str,
+    [embed_tokens, lm_head, final_norm, rope_cos, rope_sin]: [Span; 5],
+) -> Result<()> {
+    let (h, v) = (u64::from(HIDDEN), VOCAB as u64);
+    upload_padded_vocab(pool, "embed_tokens", embed_tokens, require_bf16(store, &format!("{prefix}embed_tokens.weight"), &[v, h])?)?;
+    upload_padded_vocab(pool, "lm_head", lm_head, require_bf16(store, "lm_head.weight", &[v, h])?)?;
+    pool.copy("norm", final_norm, require_bf16(store, &format!("{prefix}norm.weight"), &[h])?)?;
+    for (name, dst, sine) in [("rope_cos", rope_cos, false), ("rope_sin", rope_sin, true)] {
+        pool.pack(name, dst, ROPE_ROW, move |at, out| {
+            rope_rows(at / ROPE_ROW, sine, out);
+            Ok(())
+        })?;
     }
-    direct_load::upload(session, hbm, start_off + expected_src as u64, &vec![0u8; expected_dst - expected_src])
+    Ok(())
 }
 
 pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
@@ -180,234 +175,167 @@ pub(super) fn load_fp8_files(
     Fp8Files::of(cfg, spec, "Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`")
 }
 
-/// Permute each KV head's 128 output rows of `v_proj` (`[N_KV_HEADS * 128, K]`) into
-/// `[even 0..63, odd 64..127]` lane order so `PV256 -> combine_vp* -> mg_attn_gate_f32*`
-/// feeds `v_convert_f32_to_bf16_all_b` directly with zero extra deinterleave kernel.
-// TODO(rusty-bends-overhaul): prove permute_v_proj_lanes is a bijection on rows within each
-// 128-row KV head that maps row 2*i -> i and row 2*i+1 -> 64+i for i in 0..64.
-fn permute_v_proj_lanes(src: &[u8], elem_bytes: usize, k: usize) -> Result<Vec<u8>> {
-    let row_bytes = k * elem_bytes;
-    let expected = KV_DIM as usize * row_bytes;
-    if src.len() != expected {
-        return Err(format!("v_proj byte size {} != expected {}", src.len(), expected).into());
+/// The `v_proj` row that row `r` of its lane-ordered copy holds: each KV head's 128 output rows
+/// (`[N_KV_HEADS * 128, K]`) go into `[even 0..63, odd 64..127]` lane order, so
+/// `PV256 -> combine_vp* -> mg_attn_gate_f32*` feeds `v_convert_f32_to_bf16_all_b` directly with
+/// zero extra deinterleave kernel.
+// TODO(rusty-bends-overhaul): prove v_lane_row is a bijection on rows within each
+// 128-row KV head that maps row i -> 2*i and row 64+i -> 2*i+1 for i in 0..64.
+fn v_lane_row(r: usize) -> usize {
+    let head = HEAD_DIM as usize;
+    let i = r % head;
+    r - i + if i < head / 2 { 2 * i } else { 2 * (i - head / 2) + 1 }
+}
+
+/// `v_proj` in lane order ([`v_lane_row`]), from its rows of `row` bytes.
+fn upload_v_lanes<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: impl Into<Source<'env>>, row: usize) -> Result<()> {
+    let src = src.into();
+    let expected = KV_DIM as usize * row;
+    if src.bytes().len() != expected || dst.bytes() != expected as u64 {
+        return Err(format!("v_proj byte size {} != expected {expected}", src.bytes().len()).into());
     }
-    let mut out = vec![0u8; expected];
-    for g in 0..N_KV_HEADS as usize {
-        let base_row = g * HEAD_DIM as usize;
-        for i in 0..(HEAD_DIM as usize / 2) {
-            let even_src = (base_row + 2 * i) * row_bytes;
-            let odd_src = (base_row + 2 * i + 1) * row_bytes;
-            let even_dst = (base_row + i) * row_bytes;
-            let odd_dst = (base_row + 64 + i) * row_bytes;
-            out[even_dst..even_dst + row_bytes].copy_from_slice(&src[even_src..even_src + row_bytes]);
-            out[odd_dst..odd_dst + row_bytes].copy_from_slice(&src[odd_src..odd_src + row_bytes]);
+    pool.pack(name, dst, row, move |at, out| {
+        for (i, out) in out.chunks_exact_mut(row).enumerate() {
+            out.copy_from_slice(&src.bytes()[v_lane_row(at / row + i) * row..][..row]);
         }
-    }
-    Ok(out)
+        Ok(())
+    })
 }
 
 // Single and batched attention use different KV layouts but store the same weights;
 // single-lane paired-V sets `permute_v_lanes = true` after quantization (preserving `--fp8-cache`).
 // TODO(rusty-bends-overhaul): K and V partition the projection span at the resolved element size.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn upload_layer<S>(
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
-    base: u64,
-    store: &SafetensorsStore,
+pub(super) fn upload_layer<'env, S>(
+    pool: &Pool<'_, 'env>,
+    store: &'env SafetensorsStore,
     l: usize,
     lp: &str,
     ls: &super::layout::LayerSpans<S>,
     fp8: Option<(&Fp8Files, Span)>,
     permute_v_lanes: bool,
+    values8: bool,
 ) -> Result<()> {
     let h = u64::from(HIDDEN);
     let q = u64::from(Q_DIM);
     let kv = u64::from(KV_DIM);
     let inter = u64::from(INTER);
+    for (suffix, dst) in [
+        ("input_layernorm.weight", ls.in_norm),
+        ("post_attention_layernorm.weight", ls.post_attn_norm),
+        ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
+        ("post_feedforward_layernorm.weight", ls.post_ff_norm),
+    ] {
+        let name = format!("{lp}{suffix}");
+        pool.copy(&name, dst, require_bf16(store, &name, &[h])?)?;
+    }
+    let kv_part = |part: u64, code: u64| ls.kv_proj.subspan(part * kv * h * code, kv * h * code);
     if let Some((files, scale)) = fp8 {
-        for (suffix, dst) in [
-            ("input_layernorm.weight", ls.in_norm),
-            ("post_attention_layernorm.weight", ls.post_attn_norm),
-            ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
-            ("post_feedforward_layernorm.weight", ls.post_ff_norm),
-        ] {
-            let bytes = require_bf16(store, &format!("{lp}{suffix}"), &[h])?;
-            upload_chunked(session, hbm, base, dst, bytes)?;
-        }
+        let ka = fp8_pack::layer_act(&files.act, l)?;
+        let mut stored = None;
         let mut dense = |suffix: &str, dst: Span, shape: [u64; 2], permute_v: bool| -> Result<i32> {
             check_stop()?;
             let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
-            advise_sequential(bytes);
             let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
             let (n, k) = (shape[0] as usize, shape[1] as usize);
-            let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, || Ok(bytes.into()))?;
+            let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, || {
+                advise_sequential(bytes);
+                Ok(bytes.into())
+            })?;
             advise_dontneed(bytes);
+            if permute_v && values8 {
+                let norm = require_bf16(store, &format!("{lp}input_layernorm.weight"), &[h])?;
+                let gain: Vec<f32> = norm.as_chunks::<2>().0.iter().map(|&b| 1.0 + bf16_bits_to_f32(u16::from_le_bytes(b))).collect();
+                stored = Some(fp8_onescale::value_exponent(w8.as_bytes(), &gain, ka[0]).map_err(|e| format!("{name}: {e}"))?);
+            }
             if permute_v {
-                let perm = permute_v_proj_lanes(w8.as_bytes(), 1, k)?;
-                upload_chunked(session, hbm, base, dst, &perm)?;
+                upload_v_lanes(pool, &name, dst, w8, k)?;
             } else {
-                upload_chunked(session, hbm, base, dst, w8.as_bytes())?;
+                pool.copy(&name, dst, w8)?;
             }
             Ok(kb)
         };
-        let k_len = kv * h;
         let kb = fp8_onescale::LayerKb {
             q: dense("self_attn.q_proj.weight", ls.q_proj, [q, h], false)?,
-            k: dense("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h], false)?,
-            v: dense("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h], permute_v_lanes)?,
+            k: dense("self_attn.k_proj.weight", kv_part(0, 1)?, [kv, h], false)?,
+            v: dense("self_attn.v_proj.weight", kv_part(1, 1)?, [kv, h], permute_v_lanes)?,
             gate: dense("self_attn.gate_proj.weight", ls.gate_proj, [q, h], false)?,
             o: dense("self_attn.o_proj.weight", ls.o_proj, [h, q], false)?,
             mlp_gate: dense("mlp.gate_proj.weight", ls.mlp_gate, [inter, h], false)?,
             mlp_up: dense("mlp.up_proj.weight", ls.mlp_up, [inter, h], false)?,
             mlp_down: dense("mlp.down_proj.weight", ls.mlp_down, [h, inter], false)?,
         };
-        let table = fp8_onescale::layer_table(l, fp8_pack::layer_act(&files.act, l)?, kb)?;
+        let mut table = fp8_onescale::layer_table(l, ka, kb)?;
+        if let Some(vs) = stored {
+            fp8_onescale::store_values(l, &mut table, vs)?;
+        }
         let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-        upload_chunked(session, hbm, base, scale, &bytes)?;
+        pool.copy(&format!("L{l} scales"), scale, bytes)?;
         if std::env::var_os("GAUDIUM_MG_FP8_TRACE").is_some() {
-            eprintln!("[mg-direct] fp8 L{l} kb={kb:?} table={:?}", &table[..6]);
+            eprintln!("[mg-direct] fp8 L{l} kb={kb:?} table={:?}", &table[..7]);
         }
         return Ok(());
     }
 
     for (suffix, dst, shape) in [
-        ("input_layernorm.weight", ls.in_norm, &[h][..]),
-        ("post_attention_layernorm.weight", ls.post_attn_norm, &[h][..]),
-        ("pre_feedforward_layernorm.weight", ls.pre_ff_norm, &[h][..]),
-        ("post_feedforward_layernorm.weight", ls.post_ff_norm, &[h][..]),
-        ("self_attn.q_proj.weight", ls.q_proj, &[q, h][..]),
-        ("self_attn.gate_proj.weight", ls.gate_proj, &[q, h][..]),
-        ("self_attn.o_proj.weight", ls.o_proj, &[h, q][..]),
-        ("mlp.gate_proj.weight", ls.mlp_gate, &[inter, h][..]),
-        ("mlp.up_proj.weight", ls.mlp_up, &[inter, h][..]),
-        ("mlp.down_proj.weight", ls.mlp_down, &[h, inter][..]),
+        ("self_attn.q_proj.weight", ls.q_proj, [q, h]),
+        ("self_attn.gate_proj.weight", ls.gate_proj, [q, h]),
+        ("self_attn.o_proj.weight", ls.o_proj, [h, q]),
+        ("mlp.gate_proj.weight", ls.mlp_gate, [inter, h]),
+        ("mlp.up_proj.weight", ls.mlp_up, [inter, h]),
+        ("mlp.down_proj.weight", ls.mlp_down, [h, inter]),
+        ("self_attn.k_proj.weight", kv_part(0, 2)?, [kv, h]),
     ] {
-        let bytes = require_bf16(store, &format!("{lp}{suffix}"), shape)?;
-        advise_sequential(bytes);
-        upload_chunked(session, hbm, base, dst, bytes)?;
-        advise_dontneed(bytes);
+        let name = format!("{lp}{suffix}");
+        pool.copy(&name, dst, Source::mapped(require_bf16(store, &name, &shape)?))?;
     }
-
-    let k_bytes = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])?;
-    let v_bytes = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])?;
-    let k_span = ls.kv_proj.subspan(0, k_bytes.len() as u64)?;
-    let v_span = ls.kv_proj.subspan(k_bytes.len() as u64, v_bytes.len() as u64)?;
-    upload_chunked(session, hbm, base, k_span, k_bytes)?;
+    let name = format!("{lp}self_attn.v_proj.weight");
+    let v_proj = Source::mapped(require_bf16(store, &name, &[kv, h])?);
     if permute_v_lanes {
-        let v_perm = permute_v_proj_lanes(v_bytes, 2, HIDDEN as usize)?;
-        upload_chunked(session, hbm, base, v_span, &v_perm)?;
+        upload_v_lanes(pool, &name, kv_part(1, 2)?, v_proj, HIDDEN as usize * 2)
     } else {
-        upload_chunked(session, hbm, base, v_span, v_bytes)?;
+        pool.copy(&name, kv_part(1, 2)?, v_proj)
     }
-    advise_dontneed(k_bytes);
-    advise_dontneed(v_bytes);
-    Ok(())
 }
 
 pub(super) fn upload_all_weights(
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
+    card: Card<'_>,
     layout: &ModelLayout,
     store: &SafetensorsStore,
     spec: &ModelSpec,
     fp8: Option<&Fp8Files>,
-    live: &crate::live_report::LiveReporter,
 ) -> Result<Option<i32>> {
     if fp8.is_some() != layout.fp8.is_some() {
         return Err("FP8 weight upload needs the FP8 layout and its activation table".into());
     }
-    let mut progress = live.weight_upload();
-    let mut uploaded = 0u64;
     let p = &spec.text_prefix;
-    let base = layout.base;
-    let h = u64::from(HIDDEN);
-    let v = VOCAB as u64;
-
-    let emb = require_bf16(store, &format!("{p}embed_tokens.weight"), &[v, h])?;
-    upload_padded_vocab(session, hbm, base, layout.embed_tokens, emb)?;
-    uploaded += layout.embed_tokens.bytes();
-    progress.completed_through(uploaded);
-
-    // A mapped page counts as this process's memory until it is dropped.
-    advise_dontneed(emb);
-    let lm = require_bf16(store, "lm_head.weight", &[v, h])?;
-    upload_padded_vocab(session, hbm, base, layout.lm_head, lm)?;
-    uploaded += layout.lm_head.bytes();
-    progress.completed_through(uploaded);
-
-    let mut draft_lm_kb = None;
-    if layout.draft.present && layout.draft.fp8 {
-        check_stop()?;
-        let (w8, kb) = fp8_onescale::load_matrix(
-            fp8.and_then(|f| f.cache.as_deref()),
-            "draft_lm_head",
-            VOCAB,
-            HIDDEN as usize,
-            || Ok(lm.into()),
-        )?;
-        let raw_len = w8.as_bytes().len() as u64;
-        upload_chunked(
-            session,
-            hbm,
-            base,
-            layout.draft.lm_head_fp8.subspan(0, raw_len)?,
-            w8.as_bytes(),
-        )?;
-        let pad_len = layout.draft.lm_head_fp8.bytes() - raw_len;
-        if pad_len > 0 {
-            let zeros = vec![0u8; pad_len as usize];
-            upload_chunked(
-                session,
-                hbm,
-                base,
-                layout.draft.lm_head_fp8.subspan(raw_len, pad_len)?,
-                &zeros,
-            )?;
-        }
-        uploaded += layout.draft.lm_head_fp8.bytes();
-        progress.completed_through(uploaded);
-        draft_lm_kb = Some(kb);
-    }
-    advise_dontneed(lm);
-
-    let fnorm = require_bf16(store, &format!("{p}norm.weight"), &[h])?;
-    upload_chunked(session, hbm, base, layout.final_norm, fnorm)?;
-    uploaded += layout.final_norm.bytes();
-    progress.completed_through(uploaded);
-
-    let (cos_b, sin_b) = build_rope_tables();
-    upload_chunked(session, hbm, base, layout.rope_cos, &cos_b)?;
-    upload_chunked(session, hbm, base, layout.rope_sin, &sin_b)?;
-    uploaded += layout.rope_cos.bytes() + layout.rope_sin.bytes();
-    progress.completed_through(uploaded);
-
-    for l in 0..N_LAYERS {
-        let lp = format!("{p}layers.{l}.");
-        let ls = &layout.layers[l];
-
-        upload_layer(
-            session,
-            hbm,
-            base,
-            store,
-            l,
-            &lp,
-            ls,
-            fp8.map(|files| (files, ls.scale)),
-            true,
-        )?;
-        uploaded += ls.q_proj.bytes()
-            + ls.kv_proj.bytes()
-            + ls.gate_proj.bytes()
-            + ls.o_proj.bytes()
-            + ls.mlp_gate.bytes()
-            + ls.mlp_up.bytes()
-            + ls.mlp_down.bytes();
-        progress.completed_through(uploaded);
-    }
-
-    Ok(draft_lm_kb)
+    card.load(|link| {
+        link.pool(|pool| {
+            upload_shared(pool, store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin])?;
+            let mut draft_lm_kb = None;
+            if layout.draft.present && layout.draft.fp8 {
+                check_stop()?;
+                let lm = require_bf16(store, "lm_head.weight", &[VOCAB as u64, u64::from(HIDDEN)])?;
+                let (w8, kb) = fp8_onescale::load_matrix(
+                    fp8.and_then(|f| f.cache.as_deref()),
+                    "draft_lm_head",
+                    VOCAB,
+                    HIDDEN as usize,
+                    || Ok(lm.into()),
+                )?;
+                let (name, dst, raw) = ("draft_lm_head", layout.draft.lm_head_fp8, w8.as_bytes().len() as u64);
+                pool.copy(name, dst.subspan(0, raw)?, w8)?;
+                if dst.bytes() > raw {
+                    pool.zeros(name, dst.subspan(raw, dst.bytes() - raw)?)?;
+                }
+                draft_lm_kb = Some(kb);
+            }
+            for (l, ls) in layout.layers.iter().enumerate().take(N_LAYERS) {
+                upload_layer(pool, store, l, &format!("{p}layers.{l}."), ls, fp8.map(|files| (files, ls.scale)), true, layout.values8)?;
+            }
+            Ok(draft_lm_kb)
+        })
+    })
 }
 
 /// Number of consecutive full 16K KV chunks fused into one pipelined decode DAG (`quad_chunks`).
@@ -844,6 +772,7 @@ pub(super) fn attn_prep_vp_nope_args(
     q_buf: Span,
     kv_buf: Span,
     cursor: Span,
+    scale: Span,
     q_grouped: Span,
     k_cache: Span,
     v_cache: Span,
@@ -855,19 +784,25 @@ pub(super) fn attn_prep_vp_nope_args(
     let q_in = [Q_DIM, t];
     let kv_in = [2 * KV_DIM, t];
     let rope_dims = [HEAD_DIM, MAX_CTX];
-    prog.args_with_dims(
-        &[
-            (q_buf, &q_in),
-            (kv_buf, &kv_in),
-            (cursor, &[1]),
-            (layout.rope_cos, &rope_dims),
-            (layout.rope_sin, &rope_dims),
-            (q_grouped, q_dims),
-            (k_cache, &k_dims),
-            (v_cache, &v_dims),
-        ],
-        prog.sig.scalars,
-    )
+    let table = [64];
+    let mut args: Vec<(Span, &[u32])> = vec![
+        (q_buf, &q_in),
+        (kv_buf, &kv_in),
+        (cursor, &[1]),
+        (layout.rope_cos, &rope_dims),
+        (layout.rope_sin, &rope_dims),
+    ];
+    if layout.values8 {
+        args.push((scale, &table));
+    }
+    args.extend([(q_grouped, q_dims), (k_cache, &k_dims[..]), (v_cache, &v_dims)]);
+    prog.args_with_dims(&args, prog.sig.scalars)
+}
+
+/// Operands of a paired-KV prep of a sliding-window layer: `inputs` (Q, KV, cursor, RoPE cos and
+/// sin), the layer's scale table when the values are stored as FP8, `outputs` (Q rows, K and V caches).
+pub(super) fn attn_prep_vp_rope_views(values8: bool, inputs: [Span; 5], scale: Span, outputs: [Span; 3]) -> Vec<Span> {
+    inputs.into_iter().chain(values8.then_some(scale)).chain(outputs).collect()
 }
 
 /// Append input norm, Q/KV/gate projections, and Q/K norm + RoPE + paired-KV scatter for one decode layer.
@@ -907,21 +842,18 @@ fn append_decode_pre_nodes(
             v.q_buf,
             v.kv_buf,
             v.cursor,
+            ls.scale,
             v.q_grouped,
             ls.k_cache,
             ls.v_cache,
         )?
     } else {
-        texts.programs[prep_slot].args(&[
-            v.q_buf,
-            v.kv_buf,
-            v.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            v.q_grouped,
-            ls.k_cache,
-            ls.v_cache,
-        ])?
+        texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
+            layout.values8,
+            [v.q_buf, v.kv_buf, v.cursor, layout.rope_cos, layout.rope_sin],
+            ls.scale,
+            [v.q_grouped, ls.k_cache, ls.v_cache],
+        ))?
     };
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, prep_slot, &args)?), after: vec![] });
 
@@ -1743,21 +1675,18 @@ fn append_pf_attn_prep_tv(
             pf.q_buf,
             pf.kv_buf,
             pf.cursors[0],
+            ls.scale,
             tv.full_q_grouped,
             ls.k_cache,
             ls.v_cache,
         )?
     } else {
-        texts.programs[prep_slot].args(&[
-            pf.q_buf,
-            pf.kv_buf,
-            pf.cursors[0],
-            layout.rope_cos,
-            layout.rope_sin,
-            pf.q_grouped,
-            ls.k_cache,
-            ls.v_cache,
-        ])?
+        texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
+            layout.values8,
+            [pf.q_buf, pf.kv_buf, pf.cursors[0], layout.rope_cos, layout.rope_sin],
+            ls.scale,
+            [pf.q_grouped, ls.k_cache, ls.v_cache],
+        ))?
     };
     push_est(nodes, est, Operation::Tpc(bound.launch(b, prep_slot, &args)?), 550);
     Ok(())
@@ -2108,7 +2037,7 @@ fn prepare_pf_pages_dag(
     };
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut pipe = RowPipeline::new(rk, PF_M_ATTN, HEAD_DIM, pg.pf_scores, pg.pf_probs)?;
-        let mut nodes = Vec::with_capacity(pages * PF_UNITS as usize * 3 + 1);
+        let mut nodes = Vec::with_capacity(pages * (PF_UNITS as usize * 3 + 1) + 1);
         let cur_span = match src {
             Some((_, c)) => pg.group_cursor(c)?,
             None => pg.stage_cursor_scalar()?,
@@ -2525,6 +2454,21 @@ fn prepare_prefill_pair_dags(
     let r_aswa_bd0 = join_reuse(&r_a_swa, &r_b_d0);
     let r_ad0_bswa = join_reuse(&r_a_d0, &r_b_swa);
     let r_ad0_bd1 = join_reuse(&r_a_d0, &r_b_d1);
+
+    // (the streams of one tile's window layer and of the other's MLP and projections, for the timing run)
+    let streams = [("window", 0), ("post and pre", 0), ("page finish", 3)];
+    for (what, layer) in streams.into_iter().filter(|_| direct_trace::op_prof()) {
+        let mut seen = (Vec::new(), Vec::new());
+        let dag = session.prepare(|b| {
+            seen = match (what, layer) {
+                ("window", l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l)?,
+                (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, l, l == 3, Some(l + 1), None)?,
+            };
+            Ok(seen.0[..1].to_vec())
+        })?;
+        session.release(dag)?;
+        direct_trace::solo(session, what, &seen.0, &seen.1)?;
+    }
 
     let embed_pair = session.prepare(|b| {
         let a_args = texts.programs[slots.pf_embed]
@@ -2979,7 +2923,7 @@ impl ResidentModel {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
         let mut texts = Texts::new();
-        let mut slots = Slots::load_all(&mut texts, kernels_dir)?;
+        let mut slots = Slots::load_all(&mut texts, kernels_dir, super::layout::values8(fp8))?;
         let row_texts = RowPageTexts::load(kernels_dir)?;
         let select_texts = if with_draft {
             Some(SelectTexts::load(kernels_dir)?)
@@ -3037,7 +2981,7 @@ impl ResidentModel {
 
         texts.pack_windows(&[])?;
         let bound = texts.stage_packed(&mut session)?;
-        let row_kernels = row_texts.stage(&mut session)?;
+        let row_kernels = row_texts.stage(&mut session)?.with_fp8_values(layout.values8);
         let select_kernels = match select_texts.as_ref() {
             Some(st) => Some(st.stage(&mut session)?),
             None => None,
@@ -3121,7 +3065,7 @@ impl ResidentModel {
         let store = SafetensorsStore::open(model_dir)?;
         let t_up = std::time::Instant::now();
         let draft_lm_kb = if !timing_only {
-            upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_files, live)?
+            upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &store, spec, fp8_files)?
         } else if drafter.fp8() {
             Some(6)
         } else {
@@ -3829,25 +3773,11 @@ mod exact_tests {
     }
 
     #[test]
-    fn permute_v_proj_lanes_splits_even_and_odd_per_kv_head() {
-        let k = 4usize;
-        let mut src = vec![0u8; KV_DIM as usize * k * 2];
-        for row in 0..KV_DIM as usize {
-            for c in 0..k {
-                let off = (row * k + c) * 2;
-                let val = (row as u16) * 16 + c as u16;
-                src[off..off + 2].copy_from_slice(&val.to_le_bytes());
-            }
-        }
-        let perm = permute_v_proj_lanes(&src, 2, k).unwrap();
+    fn v_proj_lanes_split_even_and_odd_per_kv_head() {
         for g in 0..N_KV_HEADS as usize {
-            for i in 0..64usize {
-                let want_even = ((g * 128 + 2 * i) as u16) * 16;
-                let want_odd = ((g * 128 + 2 * i + 1) as u16) * 16;
-                let e_off = ((g * 128 + i) * k) * 2;
-                let o_off = ((g * 128 + 64 + i) * k) * 2;
-                assert_eq!(u16::from_le_bytes([perm[e_off], perm[e_off + 1]]), want_even);
-                assert_eq!(u16::from_le_bytes([perm[o_off], perm[o_off + 1]]), want_odd);
+            for i in 0..64 {
+                assert_eq!(v_lane_row(g * 128 + i), g * 128 + 2 * i);
+                assert_eq!(v_lane_row(g * 128 + 64 + i), g * 128 + 2 * i + 1);
             }
         }
     }

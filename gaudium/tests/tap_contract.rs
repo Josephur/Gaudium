@@ -355,8 +355,9 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         }
         if module == "qwen4/direct/worker" {
             let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
-            assert!(src.contains("DirectPlan::new(") && src.contains("tap.push(w.recv_frame("));
-            assert!(owner.contains("load_with_transport(") && owner.contains("w.frames("));
+            let blocks = fs::read_to_string(engine_dir.join(module).join("dspine.rs")).expect("Direct block protocol");
+            assert!(src.contains("DirectPlan::new(") && blocks.contains("tap.push(frame)"));
+            assert!(owner.contains("load_with_transport(") && blocks.contains("w.send_frames("));
             let delivery = fs::read_to_string(engine_dir.join(module).join("delivery.rs"))
                 .expect("Direct readout delivery");
             let (_, after_probe) = delivery.split_once("pending.finish()?")

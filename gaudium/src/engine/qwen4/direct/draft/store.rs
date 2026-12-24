@@ -359,7 +359,7 @@ impl Checkpoint {
 
     /// Hands `write` every weight of `plan`'s slab once, in address order:
     /// its name, its place in `slab` and its device bytes. `slab` is the
-    /// buffer the plan is bound to ([`DraftPlan::bind`]). `readout` is the
+    /// buffer the plan is bound to, or the part of it for the weights. `readout` is the
     /// target's readout matrix ([`readout`]), needed only with a draft
     /// vocabulary. The caches and the block state are not weights
     /// ([`DraftPlan::cleared`]).
@@ -371,7 +371,9 @@ impl Checkpoint {
         slab: Span,
         mut write: impl FnMut(&str, Span, &[u8]) -> Result<()>,
     ) -> Result<Loaded> {
-        plan.own(slab)?;
+        if slab.bytes() != plan.storage.weights || !slab.address().is_multiple_of(CACHE_LINE) {
+            plan.own(slab)?;
+        }
         let mut loaded = Loaded {
             tensors: 0,
             bytes: 0,

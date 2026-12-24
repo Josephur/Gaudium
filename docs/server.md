@@ -33,13 +33,25 @@ models, drafters, media and active NIC services.
   change the reply) refused with a 400 that names it. A field the server does not know is reported as
   `"<name> (unknown field)"`. The tables are `server/chat_fields.rs` and `server/responses.rs`.
 
-- **Images that are too large never block a conversation.** A chat client sends its earlier images
-  again with every turn, so refusing one would refuse every later turn too. Every model with a vision
-  tower resizes an image to the size its tower was planned for (`--vision-max-patches`). An image or
-  video that still cannot be used (a file or canvas over the decode limits, no host memory to encode
-  it) and the oldest ones of a conversation beyond `--vision-max-tokens` are left out: the prompt holds
-  a short note in their place, and `gaudium.ignored` names each one with the reason. Media that is
-  malformed, remote or of an unknown format is still a 400.
+- **Images, videos, audio clips and files never block a conversation.** A chat client sends its earlier media
+  again with every turn, also after the user picked another model, so refusing one would refuse every later turn too. What cannot be used is left
+  out instead: the prompt holds a short note in its place, and `gaudium.ignored` names it with the
+  reason. The same rule holds for every model:
+
+  | Media | In the last user message | In any other message |
+  |---|---|---|
+  | Malformed, remote or of an unknown format | 400 | left out |
+  | Images, videos or audio for a model that takes none | 400 | left out |
+  | A file or document that cannot be read, is no longer stored, or passes the document limits of a request | 400 | left out, the oldest first |
+  | An image or video over the decode limits, or with no host memory to encode it | left out | left out |
+  | An audio clip longer than the model takes | 400 | left out |
+  | More images and videos than `--vision-max-tokens` allows | the oldest are left out | the oldest are left out |
+  | More audio than `--audio-max-tokens` allows | 400 | the oldest are left out |
+
+  In the Messages API a tool's result comes in a `user` message; it counts as any other message.
+
+  Before that, every model with a vision tower resizes an image to the size its tower was planned for
+  (`--vision-max-patches`).
 
 ## 2. Routes
 
@@ -149,15 +161,31 @@ receives HTTP 400.
 **Compressed media.** Prompt counting and admission inspect image and
 video sizes without opening a compute device. CPU images, animations and
 frame lists can be prepared while waiting for the card. An MP4 video
-requires a supported model and the hardware decoder. With `--vdec auto`,
-JPEG stays on the CPU. `--vdec gaudi2` also permits hardware decode of
-eligible baseline JPEGs.
+requires a model that takes video and the card's video decoder. It may
+hold H.264 (progressive, 8-bit 4:2:0) or HEVC (Main and Main 10), up to
+4096 pixels a side. A file that cannot be decoded gets HTTP 400, and so
+does one whose samples add up to more bytes than the file, or whose
+pictures are larger than its header says. Decoding stops when the client
+hangs up, or with HTTP 400 after 120 seconds. Each frame is resized as
+soon as it is decoded, so host memory does not grow with the length of
+the video. With `--vdec auto`, JPEG stays on the CPU. `--vdec gaudi2`
+also permits hardware decode of eligible baseline JPEGs.
 
-The decoder borrows the resident model's Synapse device under the same
-lock used for inference and release. The server checks that the decoded
+Gemma 4 takes video on Direct-SCAL. As its own processor does, 32 frames
+are kept, the first of each of 32 equal parts of the clip, each resized
+to at most 70 tokens and written with its time (`mm:ss`). A clip with
+fewer frames shows each of them once. The sound of a video is not read;
+E2B, E4B and 12B take it as an audio clip beside the video. The model
+card gives 60 seconds as the longest clip, at one frame a second.
+
+A model on Direct-SCAL runs in a worker that has the card open. The
+server uses the decoder cores of that open card with its own driver, so
+no decoder library is needed. Other models lend their Synapse device to
+the vendor's decoder library. Both happen under the lock used for
+inference and release. The server checks that the decoded
 inputs still have the admitted prompt IDs and tower dimensions. With
 `--parallel`, the request returns its decode turn before joining the
-model's lanes. Direct-SCAL serving is text-only.
+model's lanes.
 
 Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
 the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names
@@ -187,7 +215,7 @@ Extensions:
 | `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
 | `gaudium_insight` | streamed chunks carry the NIC-core readouts of this request only, or the reason a step gives none (`unavailable`; `context-radar.md`, `mind-reader.md`, `steering.md`) |
 | `gaudium_steer` | `{"enabled"?, "mode"?, "alpha"?}`: the steering control of this request's lane only (`--steer`, `steering.md`); a 400 on a server or model without steering, or for a dose outside the patch's range |
-| `gaudium_a2ui` | the client's A2UI renderer (`--a2ui`): the model may answer with an interactive interface |
+| `gaudium_a2ui` | the client's A2UI renderer (`--a2ui`): the model may answer with an interactive interface. The protocol's renderer capabilities, `{"1.0":{"supportedCatalogIds":[...]}}`, or `true` for the basic catalog |
 | `gaudium_hidden_tools` | tools the template renders but the reply does not report as calls (used by the Messages translation) |
 
 The answer: `choices[].message` with `content`, `reasoning_content` (when the model reasoned) and
@@ -294,7 +322,7 @@ lanes: the verify runs one step at a time, the host reads each row the step emit
 with the same per-position pick as K = 0 (penalties, `logit_bias` and the grammar's mask, then greedy
 or the position's sample), stops the step at the first draft that differs from its pick, and resumes
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
-still runs it at K = 0. Qwen4 Direct with DFlash2 (one lane, in process or as a worker whose parent
+still runs it at K = 0. Qwen4 Direct with DFlash2 (one lane in process, or one or more lanes of a worker whose parent
 picks) keeps its drafter the same way: the request's picker picks each verified row in order and the
 block stops at the first draft that differs. A row is picked from the card's top-64 shortlist when
 the shortlist proves the whole row's pick and read in full otherwise (`shortlist_rows`, `full_rows`).
@@ -484,14 +512,24 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
   (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
   the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
-  model's run facts, `context_budget` and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
+  model's run facts, `context_budget` and `model_desc`), `load` (below), and `switching_to`: the model a switch is for, from the moment the
   old model starts releasing the card until the new one is ready (null otherwise). The `hello` names
   the model the card holds until the switch releases it, then the new one. A server started with `--card-queue` (8.1) adds the states
   `queued` (waiting for the card) and `stuck`, and the object `card_queue`.
 - `POST /gaudium/engine` with `{"action": ..., "model"?}`: `start` (also `unpark`, `load`) loads the
   model in the background; `park` (also `stop`) frees the card but keeps the server's own state;
   `release` gives the card up entirely; `hold` keeps the engine resident through idle time; `unhold`
-  ends that. The answer is `{"ok": true, "message", "status"}` or a 409.
+  ends that. The answer is `{"ok": true, "message", "status"}` or a 409. A `model` the server does not have
+  is a 400 and loads nothing. `client` (up to 64 letters, digits and `-`) names the page that asks.
+- `load` in the engine record is the load that runs, else the last one (null before the first): `model`,
+  `active`, `for_s` (seconds since its start, or since its end once `active` is false), `error`, `by`
+  (`screen`: the model screen of a page, `client` gives its name back; `program`: an engine action without
+  `client`, or `/models/load`; `request`: a chat or another request that needed the model; `start`: the
+  server's own start). The server log has the same in a line `loading model '...', asked by ...`.
+- `{"action": "setup"}` is the model screen's catalog. It is read from files and the configuration and, like the
+  other reads (`management`, `heads`, `context_limits`), never loads, stops or changes a model. Each
+  profile has `context` (what the entry is set to), `contextMax` (the largest total that can be asked for)
+  and `modelMax` (the checkpoint's own limit for one conversation, null when it states none).
 
 ### 8.1 Sharing the card with other jobs (`--card-queue`)
 
@@ -609,3 +647,28 @@ panel, the X-ray view) is drawn from these events (`ui.md`).
 - `POST /tokenize`: `parse_special` (default `true`) matches the template's added tokens in the text.
 - `POST /apply-template`: the prompt text a chat body renders to. `gaudium --apply-template <dir> <file>`
   does the same on the command line, and `gaudium --tokenize <dir> <text>` encodes without a server.
+
+## 11. Embeddings
+
+`POST /v1/embeddings` (and `/embeddings`) turns inputs into vectors. It needs an embedding checkpoint, or
+`--embeddings` for a model that is not marked as one.
+
+- `input`: a text, token ids, or a list of them. Each entry gives one vector, in order. An input may be as
+  long as the model's context; a longer one is refused with status 400.
+- `pooling` (`last`, `mean` or `cls`; default: the checkpoint's own), `normalize` (default `true`, length 1),
+  `dimensions` (the first N numbers, then normalized again) and `encoding_format` (`float` or `base64`).
+- A Direct model with a vision tower also takes objects in `input`: `text`, `image` and `video` (a data URL,
+  `{"url": ...}` or a list of either) and `instruction`, which replaces the checkpoint's own instruction.
+  An object may leave out any of the first three. `messages` in place of `input` embeds one chat
+  conversation. An image that cannot be read refuses the request; it is not left out.
+
+```json
+{"model": "my-embedder", "input": [
+  "a red bicycle against a wall",
+  {"image": "data:image/png;base64,...", "text": "photo from the shop"}
+]}
+```
+
+Short texts of one or several requests are read together. A text past 512 tokens, or one with images, is
+read alone. The other texts in a batch never change a vector, but the batch's size can change its last digits
+(cosine similarity 0.9999 or better), more with FP8 weights than with BF16.

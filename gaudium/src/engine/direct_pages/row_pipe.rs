@@ -19,13 +19,13 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession},
     tpc::{
         Element,
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         IndexSpace, Launch,
         Operand::{Input, Output},
         Tensor,
     },
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
 use std::path::Path;
 
 /// Queries-as-rows shared paged-attention TPC kernels.
@@ -43,9 +43,16 @@ pub(crate) enum RowKernel {
     CombineVpAcc = 4,
     /// Single-chunk final normalize `ao_acc / s_acc` (`attn128_combinex_gaudi2.o`, shared with Qwen3-8B).
     CombineFinish = 5,
+    /// The causal softmax with FP8 weights `128 P`, rounded straight to their codes (`attn_softmax8_gaudi2.o`).
+    SoftmaxF8 = 6,
+    /// The same over the slots of a window's ring (`attn_softmax8_ring_gaudi2.o`).
+    SoftmaxRingF8 = 7,
+    /// `CombineVpAcc` for the stats of the FP8 softmax: whole-octave page references, exact powers of
+    /// two between pages (`attn128_combine_vp_oct_gaudi2.o`).
+    CombineVpOct = 8,
 }
 
-const DEFS: [TableKernel; 6] = [
+const DEFS: [TableKernel; 9] = [
     TableKernel {
         file: "attn_cursors_gaudi2.o",
         pin: pin("2457deeb283cea0536f5af41683e3d4827424503335caad7fa46cb9caec81689bef1b0dbcc07f6eccfab118037dba64c"),
@@ -88,6 +95,27 @@ const DEFS: [TableKernel; 6] = [
         scalars: 1,
         validate: combine_finish_contract,
     },
+    TableKernel {
+        file: "attn_softmax8_gaudi2.o",
+        pin: pin("eda2c35f6ddb3817b872cb2e0ba5e15cf12c95bb927e7db6184ad1c5d6db8250ff516fc27b80f17a234d0d304725e5ad"),
+        operands: &[Input(Bf16), Input(I32), Output(Fp8_143), Output(F32)],
+        scalars: 4,
+        validate: softmax_f8_contract,
+    },
+    TableKernel {
+        file: "attn_softmax8_ring_gaudi2.o",
+        pin: pin("4020989d79ace4a20f4c4b68acf1e6d8540817340743b185c7fe77e5a8868f51d639bde054594080f5a72d680c148b11"),
+        operands: &[Input(Bf16), Input(I32), Output(Fp8_143), Output(F32)],
+        scalars: 4,
+        validate: softmax_ring_f8_contract,
+    },
+    TableKernel {
+        file: "attn128_combine_vp_oct_gaudi2.o",
+        pin: pin("3b5c1a099db9211dd852fea49c859cf194d234c5d370400cc1f32313cf0da59720071e6022cec0d6f85f599d63e53003"),
+        operands: &[Input(F32), Input(F32), Output(F32), Output(F32)],
+        scalars: 2,
+        validate: combine_vp_acc_contract,
+    },
 ];
 
 fn dims(t: &Tensor, el: Element, rank: usize) -> Option<[u32; 5]> {
@@ -128,14 +156,22 @@ fn cursors_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<()
         && disjoint(cur, lines))
 }
 
-// TODO(rusty-bends-overhaul): attn_softmax16_bf reads [C, R, B] scores and cursor[0] and
-// writes [C, R, B] BF16 weights and [64, 2, R, B] F32 stats within their dense views.
 fn softmax_bf_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    softmax_contract(Bf16, t, scalars, sp)
+}
+
+fn softmax_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    softmax_contract(Fp8_143, t, scalars, sp)
+}
+
+// TODO(rusty-bends-overhaul): attn_softmax16 and attn_softmax8 read [C, R, B] scores and cursor[0] and
+// write [C, R, B] weights of its build's element and [64, 2, R, B] F32 stats within their dense views.
+fn softmax_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [scores, cursor, probs, stats] = t else { return Err(PacketError::Job) };
     let (Some(sd), Some(cd), Some(pd), Some(td)) = (
         dims(scores, Bf16, 3),
         dims(cursor, I32, 1),
-        dims(probs, Bf16, 3),
+        dims(probs, weights, 3),
         dims(stats, F32, 4),
     ) else {
         return Err(PacketError::Job);
@@ -163,24 +199,34 @@ fn softmax_bf_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result
         && disjoint(cursor, stats))
 }
 
-// TODO(rusty-bends-overhaul): attn_softmax16_ring reads [ring, R, B] scores and cursor[0] and
-// writes [ring, R, B] BF16 weights and [64, 2, R, B] F32 stats within their dense views.
 fn softmax_ring_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    ring_contract(Bf16, t, scalars, sp)
+}
+
+fn softmax_ring_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    ring_contract(Fp8_143, t, scalars, sp)
+}
+
+// TODO(rusty-bends-overhaul): attn_softmax16_ring and attn_softmax8 -DRING read [ring, R, B] scores and cursor[0] and
+// write [ring, R, B] weights of its build's element and [64, 2, R, B] F32 stats within their dense views.
+fn ring_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [scores, cursor, probs, stats] = t else { return Err(PacketError::Job) };
     let (Some(sd), Some(cd), Some(pd), Some(td)) = (
         dims(scores, Bf16, 3),
         dims(cursor, I32, 1),
-        dims(probs, Bf16, 3),
+        dims(probs, weights, 3),
         dims(stats, F32, 4),
     ) else {
         return Err(PacketError::Job);
     };
     let &[block_t, _t0, window, ring] = scalars else { return Err(PacketError::Job) };
+    // (attn_softmax8 works through a row in blocks of 512 keys, attn_softmax16_ring in blocks of 256)
+    let step = if weights == Fp8_143 { 512 } else { 256 };
     ok(sd == pd
         && ring == sd[0]
         && ring > 0
         && ring <= 4096
-        && ring.is_multiple_of(256)
+        && ring.is_multiple_of(step)
         && window > 0
         && window <= ring
         && block_t > 0
@@ -289,13 +335,28 @@ impl RowPageTexts {
     }
 
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<RowPageKernels<'_>, Error> {
-        self.0.stage(session).map(RowPageKernels)
+        Ok(RowPageKernels { table: self.0.stage(session)?, fp8: false })
     }
 }
 
-pub(crate) struct RowPageKernels<'k>(TableKernels<'k>);
+pub(crate) struct RowPageKernels<'k> {
+    table: TableKernels<'k>,
+    fp8: bool,
+}
 
 impl RowPageKernels<'_> {
+    /// Multiply FP8 weights by values stored as FP8 in the row order of the weights
+    /// (`mg_attn_prep_v8_gaudi2.o`), in every pipeline and merge of this load: prompt tiles, single
+    /// rows, drafted blocks and lanes then compute a row the same way. The weights are `128 P`; the
+    /// softmax writes half their sum, so the division of the last merge gives twice the average of the
+    /// stored values: the output itself where `V / 2` is stored.
+    // TODO(rusty-bends-overhaul): one load never mixes the two weight forms, so the stats a merge
+    // reads always come from the softmax whose references it expects.
+    pub(crate) fn with_fp8_values(mut self, on: bool) -> Self {
+        self.fp8 = on;
+        self
+    }
+
     pub(crate) fn launch(
         &self,
         b: &DagBinder<'_>,
@@ -304,12 +365,16 @@ impl RowPageKernels<'_> {
         scalars: &[u32],
         sp: IndexSpace,
     ) -> Result<Launch, Error> {
-        self.0.launch(b, kernel as usize, views, scalars, sp)
+        self.table.launch(b, kernel as usize, views, scalars, sp)
     }
 }
 
 fn bf(s: Span, stride: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), stride)
+}
+
+fn fp8(s: Span, stride: u32) -> Fp8Matrix {
+    Fp8Matrix::new(s.address(), s.bytes(), stride, 7)
 }
 
 /// Device-side group cursor table launch (`attn_cursors_gaudi2.o`): fills `groups` 128-byte lines
@@ -356,7 +421,8 @@ pub(crate) fn combine_vp(
     )?))
 }
 
-/// Online group-accumulating paired-V combine (`attn128_combine_vp_acc_gaudi2.o`).
+/// Online group-accumulating paired-V combine (`attn128_combine_vp_acc_gaudi2.o`, or
+/// `attn128_combine_vp_oct_gaudi2.o` for FP8 weights).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn combine_vp_acc(
     b: &DagBinder<'_>,
@@ -373,7 +439,7 @@ pub(crate) fn combine_vp_acc(
     let bx = combine_box(rows, groups);
     Ok(Operation::Tpc(k.launch(
         b,
-        RowKernel::CombineVpAcc,
+        if k.fp8 { RowKernel::CombineVpOct } else { RowKernel::CombineVpAcc },
         &[
             (ao_part, &[256, rows, groups * nch]),
             (stats, &[64, 2, rows, groups * nch]),
@@ -447,18 +513,16 @@ pub(crate) fn stage_chunk_edma(
     Ok([Operation::Edma(kt), Operation::Edma(vt), Operation::Edma(ct)])
 }
 
-/// Box split across 24 TPC cores, keeping box row height even so `ROW_PAIR` pairs every row.
+/// The box of at most one box per core that leaves the fullest core the fewest rows, its row edge
+/// even so `ROW_PAIR` pairs every row.
+// TODO(rusty-bends-overhaul): the boxes are at most `CORES`, and every row pair lies in one box.
 fn combine_box(rows: u32, groups: u32) -> [u32; 2] {
-    if groups >= CORES {
-        [rows, box_edge(groups, CORES)]
-    } else {
-        let per = (CORES / groups.max(1)).max(1);
-        let mut r = box_edge(rows, per);
-        if rows >= 2 && r % 2 == 1 {
-            r += 1;
-        }
-        [r.min(rows), 1]
-    }
+    let edge = |strips: u32| box_edge(rows, strips).next_multiple_of(2).min(rows);
+    let boxes = (1..=CORES).map(|strips| {
+        let r = edge(strips);
+        [r, box_edge(groups, CORES / rows.div_ceil(r))]
+    });
+    boxes.min_by_key(|&[r, g]| r * g).unwrap_or([rows, groups])
 }
 
 /// Box split for softmax16 (even row height so the 2-row software pipeline hits every row).
@@ -495,7 +559,8 @@ pub(crate) enum RowMask {
     },
 }
 
-/// Operands of one queries-as-rows unit (`Q [rows, 128]`, `K [keys, 128]`, `V [keys, 256]`).
+/// Operands of one queries-as-rows unit (`Q [rows, 128]`, `K [keys, 128]`, `V [keys, 256]`). The values
+/// are BF16 in token order, or FP8 in the order [`RowPageKernels::with_fp8_values`] names.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowUnit {
     pub(crate) queries: Span,
@@ -521,6 +586,7 @@ pub(crate) struct RowPipeline<'a, 'k> {
     last_pv: [Option<usize>; 2],
     next: usize,
     held: Option<(Operation, usize, usize)>,
+    fp8: bool,
 }
 
 impl<'a, 'k> RowPipeline<'a, 'k> {
@@ -552,6 +618,7 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
             last_pv: [None; 2],
             next: 0,
             held: None,
+            fp8: kernels.fp8,
         })
     }
 
@@ -592,10 +659,11 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
         self.next ^= 1;
         let sc_bytes = matrix_bytes(self.rows, u.key_rows, 2);
         let sc = self.score_slots[slot].subspan(0, sc_bytes)?;
-        let pr = self.prob_slots[slot].subspan(0, sc_bytes)?;
+        let el: u64 = if self.fp8 { 1 } else { 2 };
+        let pr = self.prob_slots[slot].subspan(0, matrix_bytes(self.rows, u.key_rows, el))?;
         let q = u.queries.subspan(0, matrix_bytes(self.rows, self.dim, 2))?;
         let k = u.keys.subspan(0, matrix_bytes(u.key_rows, self.dim, 2))?;
-        let v = u.values_pair.subspan(0, matrix_bytes(u.key_rows, 256, 2))?;
+        let v = u.values_pair.subspan(0, matrix_bytes(u.key_rows, 256, el))?;
         let part_out = u.partial.subspan(0, matrix_bytes(self.rows, 256, 4))?;
         let stats_out = u.stats.subspan(0, 64 * 2 * u64::from(self.rows) * 4)?;
 
@@ -628,7 +696,7 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
         let sm_op = match u.mask {
             RowMask::Causal { cursor, block_t, coff, pbase } => Operation::Tpc(self.kernels.launch(
                 b,
-                RowKernel::SoftmaxBf,
+                if self.fp8 { RowKernel::SoftmaxF8 } else { RowKernel::SoftmaxBf },
                 &[
                     (sc, &[u.key_rows, self.rows, 1]),
                     (cursor, &[1]),
@@ -640,7 +708,7 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
             )?),
             RowMask::Ring { cursor, block_t, t0, window, ring } => Operation::Tpc(self.kernels.launch(
                 b,
-                RowKernel::SoftmaxRing,
+                if self.fp8 { RowKernel::SoftmaxRingF8 } else { RowKernel::SoftmaxRing },
                 &[
                     (sc, &[u.key_rows, self.rows, 1]),
                     (cursor, &[1]),
@@ -666,17 +734,17 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
         });
 
         // 4) Hold P V: prob_slots[slot] @ V_pair[keys, 256] -> partial[rows, 256] F32
-        let pv = Fp32Gemm::new(
-            self.rows,
-            u.key_rows,
-            256,
-            BLayout::Kn,
-            bf(pr, u.key_rows),
-            bf(v, 256),
-            Fp32Matrix::new(part_out.address(), part_out.bytes(), 256),
-        )
+        let out = Fp32Matrix::new(part_out.address(), part_out.bytes(), 256);
+        let pv = if self.fp8 {
+            Fp32Gemm::fp8_143(self.rows, u.key_rows, 256, BLayout::Kn, fp8(pr, u.key_rows), fp8(v, 256), out)
+        } else {
+            Fp32Gemm::new(self.rows, u.key_rows, 256, BLayout::Kn, bf(pr, u.key_rows), bf(v, 256), out)
+        }
         .map_err(|e| format!("row PV256 {}x{}x256: {e}", self.rows, u.key_rows))?;
-        let pv = if self.rows >= 1024 {
+        let pv = if self.fp8 && self.rows >= 1024 {
+            // (a page of FP8 values stays in the matrix engine's input buffers over all rows)
+            pv.with_split_loop(true).ok_or("FP8 value rows")?
+        } else if self.rows >= 1024 {
             pv.with_split_loop(false).or_else(|| pv.with_split_rows()).unwrap_or(pv)
         } else if self.rows >= 256 {
             pv.with_split_rows().unwrap_or(pv)
@@ -705,19 +773,74 @@ pub(crate) fn slice(span: Span, count: u64, index: u64) -> Result<Span, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2cf_exec::arena::Arena;
 
     #[test]
     fn boxes_cover_rows_in_even_strips_for_row_pair_kernels() {
         for (rows, groups) in [(16, 2), (256, 2), (1024, 16), (1024, 1)] {
-            let b = combine_box(rows, groups);
-            assert!(b[0] >= 2 && b[0] % 2 == 0 && b[0] <= rows, "combine ({rows},{groups}) -> {b:?}");
             let s = softmax_box(rows, groups);
             assert!(s[0] >= 2 && s[0] % 2 == 0 && s[0] <= rows, "softmax ({rows},{groups}) -> {s:?}");
         }
     }
 
     #[test]
-    fn all_six_row_kernel_pins_are_nonzero() {
+    fn merges_use_the_cores_in_even_strips() {
+        for (rows, groups, fullest) in [(1024, 16, 684), (16, 2, 2), (256, 2, 22), (16, 32, 22), (16, 8, 6), (1, 2, 1)] {
+            let [r, g] = combine_box(rows, groups);
+            assert!(rows.div_ceil(r) * groups.div_ceil(g) <= CORES, "({rows},{groups}) -> [{r},{g}]");
+            assert!(r <= rows && g <= groups && (r % 2 == 0 || r == rows), "({rows},{groups}) -> [{r},{g}]");
+            assert_eq!(r * g, fullest, "({rows},{groups}) -> [{r},{g}]");
+        }
+    }
+
+    /// A window's ring is whole blocks of its softmax: the last block of any other ring would end past the row.
+    #[test]
+    fn rings_are_whole_blocks_of_their_softmax() {
+        let slab = Arena::hbm(0x1001_6000_0000_0000, 1 << 26).unwrap().backing();
+        let takes = |weights: Element, ring: u32| {
+            let rows = 32u32;
+            let view = |i: u64, el: Element, dims: &[u32]| {
+                let bytes = dims.iter().fold(el.bytes(), |p, &d| p * u64::from(d));
+                Tensor::dense(slab.subspan(i << 24, bytes).unwrap(), dims).unwrap()
+            };
+            let t = [
+                view(0, Bf16, &[ring, rows, 1]),
+                view(1, I32, &[1]),
+                view(2, weights, &[ring, rows, 1]),
+                view(3, F32, &[64, 2, rows, 1]),
+            ];
+            ring_contract(weights, &t, &[16, 0, 256, ring], &space([rows, 1], [2, 1])).is_ok()
+        };
+        for ring in [512, 1024, 2560, 4096] {
+            assert!(takes(Bf16, ring) && takes(Fp8_143, ring), "{ring}");
+        }
+        for ring in [256, 768, 2304] {
+            assert!(takes(Bf16, ring) && !takes(Fp8_143, ring), "{ring}");
+        }
+        assert!(!takes(Bf16, 640) && !takes(Fp8_143, 640));
+    }
+
+    /// The FP8 value product of every page and window width stays one looped operation.
+    #[test]
+    fn fp8_values_multiply_in_one_loop() {
+        let at = 0x1001_6000_0000_0000;
+        for keys in [2560u32, 4096] {
+            let (m, k) = (u64::from(1024u32), u64::from(keys));
+            let g = Fp32Gemm::fp8_143(
+                1024,
+                keys,
+                256,
+                BLayout::Kn,
+                Fp8Matrix::new(at, m * k, keys, 7),
+                Fp8Matrix::new(at + (32 << 20), k * 256, 256, 7),
+                Fp32Matrix::new(at + (64 << 20), m * 256 * 4, 256),
+            );
+            assert!(g.unwrap().with_split_loop(true).is_some(), "{keys} keys");
+        }
+    }
+
+    #[test]
+    fn all_row_kernel_pins_are_nonzero() {
         for d in &DEFS {
             assert!(d.pin.iter().any(|&b| b != 0), "zero pin for {}", d.file);
         }

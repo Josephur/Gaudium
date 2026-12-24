@@ -154,7 +154,7 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
         // Direct-SCAL programs have no graph compiler glue. As in the resident
         // runtime, describe the index space and pass full tensor views.
         FILE* f = fopen((g_kdir + "/" + guid + "_gaudi2.o").c_str(), "rb");
-        if (!f) return "missing direct kernel ELF";
+        if (!f) return std::string("missing direct kernel ELF ") + guid + "_gaudi2.o (add it to sim-run in kernels/Makefile)";
         const size_t n = fread(elf.data(), 1, elf.size(), f);
         const bool valid = n > 0 && feof(f) && !ferror(f);
         fclose(f);
@@ -747,6 +747,71 @@ static float e4m3_to_f32(uint8_t c) {
     return (c & 0x80) ? -v : v;
 }
 
+// The chunk softmax on 256-lane vectors (attn_softmax8): every weight is the code its header describes, the statistics are the
+// reference and the sum of those weights, and each row is a softmax of its scores within the FP8 error.
+static std::string case_attn_softmax8(Glue& g) {
+    std::mt19937 rng(256);
+    constexpr size_t T = 16;
+    auto place = [](size_t k) { return (k & ~size_t(255)) + 2 * (k & 127) + ((k >> 7) & 1); };
+    unsigned cycles = 0;
+    double worst = 0, sum2 = 0, count = 0;
+    std::string rings;
+    struct Shape { size_t keys, rows, groups, chunks; int at; float centre, spread; int window = 0; };
+    for (const Shape& c : {Shape{4096, 32, 1, 1, 5000, 0.f, 4000.f}, {4096, 32, 1, 1, 700, -9000.f, 3000.f}, {512, 33, 2, 2, 800, 15000.f, 2500.f},
+                           {2560, 31, 1, 1, 9000, 40.f, 300.f}, {1024, 1, 1, 1, 9000, -300.f, 900.f}, {1024, 34, 1, 2, 1020, 0.f, 6000.f},
+                           {2560, 32, 1, 1, 9000, 0.f, 4000.f, 2048}, {2560, 35, 2, 1, 2300, 500.f, 900.f, 2048}, {2560, 32, 1, 1, 0, 0.f, 4000.f, 2048}, {2560, 32, 1, 1, 2550, 0.f, 4000.f, 2048}}) {
+        const size_t B = c.groups * c.chunks;
+        Buf scores(DATA_BF16, {c.keys, c.rows, B}), cursor(DATA_I32, {1}), p(DATA_F8_143, scores.sizes), st(DATA_F32, {64, 2, c.rows, B});
+        std::normal_distribution<float> score(c.centre, c.spread);
+        for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(score(rng));
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = c.at;
+        std::fill(p.bytes.begin(), p.bytes.end(), 0x7d);
+        const bool ring = c.window;
+        const std::vector<uint32_t> args = ring ? std::vector<uint32_t>{uint32_t(T), 0, uint32_t(c.window), uint32_t(c.keys)} : std::vector<uint32_t>{uint32_t(T), uint32_t(c.chunks), 0, 0};
+        std::string e = simulate(g, ring ? "attn_softmax8_ring" : "attn_softmax8", {&scores, &cursor}, {&p, &st}, args, nullptr, false, unsigned(c.rows), unsigned(B));
+        if (!e.empty()) return e;
+        if (!cycles) cycles = g_cycles;
+        if (ring && c.at == 9000) rings = ", ring of 2560 " + std::to_string(g_cycles);
+        for (size_t b = 0; b < B; ++b) for (size_t r = 0; r < c.rows; ++r) {
+            const std::string where = " at row " + std::to_string(r) + " batch " + std::to_string(b) + " of " + std::to_string(c.keys) + " keys";
+            const long at = c.at + long(r % T), seen = std::min(long(c.keys), at + 1 - long(b / c.groups * c.keys));
+            auto sees = [&](size_t k) {   // slot k of a ring holds the last position up to `at` that is k modulo the ring
+                if (!ring) return long(k) < seen;
+                const long back = ((at - long(k)) % long(c.keys) + long(c.keys)) % long(c.keys);
+                return back < c.window && back <= at;
+            };
+            const uint16_t* x = scores.bf16() + (b * c.rows + r) * c.keys;
+            const uint8_t* got = p.bytes.data() + (b * c.rows + r) * c.keys;
+            const float* stat = st.f32() + (b * c.rows + r) * 128;
+            for (size_t l = 1; l < 128; ++l) if (std::fabs(stat[l] - stat[l & 64]) > 2e-7f * std::fabs(stat[l])) return "statistics lanes differ" + where;
+            if (seen <= 0) {
+                if (stat[0] != -1e30f || stat[64] != 0.f || std::any_of(got, got + c.keys, [](uint8_t v) { return v; })) return "a row without keys has weights" + where;
+                continue;
+            }
+            const double reference = stat[0] * 512.0, shift = 248.0 - reference / 64.0;
+            double top = -1e30, total = 0, exact = 0;
+            for (size_t k = 0; k < c.keys; ++k) if (sees(k)) top = std::max(top, double(bf16_to_f32(x[k])));
+            if (top / 64.0 + shift > 255.001 || top / 64.0 + shift < 247.0 || stat[0] != std::rint(stat[0])) return "maximum at " + std::to_string(top / 64.0 + shift) + where;
+            for (size_t k = 0; k < c.keys; ++k) {
+                const uint8_t code = got[place(k)];
+                if (!sees(k)) { if (code) return "a hidden key has a weight" + where; continue; }
+                const double z = std::max(0.0, bf16_to_f32(x[k]) / 64.0 + shift);
+                bool fits = false;
+                for (long y : {long(std::floor(z)), long(std::ceil(z))})   // either neighbour of a tie; below 128 BF16 rounds first
+                    fits |= std::fabs(double(y) - z) <= (z < 128 ? 0.76 : 0.501) && code == std::max(std::max(std::max(y - 106, 0l), y >> 2) - 30, 0l);
+                if (!fits) return "weight " + std::to_string(code) + " for position " + std::to_string(z) + where;
+                const double w = e4m3_to_f32(code), want = 1.0406 * 128.0 * std::exp2((bf16_to_f32(x[k]) - reference) / 512.0);
+                total += 0.5 * w; exact += 0.5 * want;
+                if (z >= 144) { worst = std::max(worst, std::fabs(w / want - 1)); sum2 += (w / want - 1) * (w / want - 1); ++count; }
+            }
+            if (std::fabs(total - stat[64]) > 1e-3 * total) return "sum " + std::to_string(stat[64]) + " is not " + std::to_string(total) + where;
+            if (std::fabs(total / exact - 1) > 0.085) return "sum is off by " + std::to_string(total / exact - 1) + where;
+        }
+    }
+    g_note = std::to_string(cycles) + " cycles for 32 rows of 4096" + rings + ", weight error rms " + std::to_string(std::sqrt(sum2 / count)) + " max " + std::to_string(worst);
+    return "";
+}
+
 // The Direct attention preps with FP8 K/V: K is the BF16 prep's row times the table's K multiplier, V the retained FP8 copy
 // (gaudium_attn_vnat8) of the BF16 prep's row, and the queries give scores in 1/512 octaves against those keys. The decode
 // widths' FP8 queries are the prompt tiles' BF16 ones, rounded. Widening the keys and staging a page keep every value.
@@ -951,6 +1016,125 @@ static std::string case_ik_deq(Glue& /*tpc_glue*/) {
 }
 
 // The experts a pass expands: each once, every assignment pointing at the first entry that names its expert.
+// The merged Inkling 2 builds of Direct's decode step against the launches each one replaces: every byte they leave, rings and caches
+// included, for one row and for three, at the start of the rings, across their wrap and with every wiring the graph builds.
+static std::string case_ik_merged(Glue& g) {
+    constexpr uint64_t H = 2304, NKV = 8, K = 8, E = 128, KW = 4, RC = 256, C = 256;
+    std::mt19937 rng(77);
+    auto real = [&](float scale) { return (int(rng() % 20001) - 10000) * 1e-4f * scale; };
+    auto fill = [&](Buf& b, float scale) {
+        for (size_t i = 0; i < b.count(); ++i) {
+            if (b.dt == DATA_BF16) b.bf16()[i] = f32_to_bf16(real(scale));
+            else b.f32()[i] = real(scale);
+        }
+    };
+    auto word = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+    unsigned before = 0, after = 0;
+    auto run = [&](unsigned& cycles, const char* guid, std::vector<Buf*> in, std::vector<Buf*> out, std::vector<uint32_t> p, unsigned n, unsigned rows) {
+        std::string e = simulate(g, guid, in, out, p, nullptr, false, n, rows);
+        cycles += g_cycles;
+        return e.empty() ? e : std::string(guid) + ": " + e;
+    };
+    auto same = [](const Buf& a, const Buf& b) { return a.bytes == b.bytes; };
+    for (unsigned T : {1u, 3u}) {
+        for (int32_t at : {0, 2, 255, 5000}) {
+            const std::string where = " at position " + std::to_string(at) + ", " + std::to_string(T) + " rows";
+            Buf cur(DATA_I32, {1});
+            memcpy(cur.bytes.data(), &at, 4);
+            // mix + norm
+            for (int ns = 0; ns <= 4; ++ns) {
+                for (int flag = 0; flag < 2; ++flag) {
+                    for (bool f : {false, true}) {
+                        if (at != 0) continue;
+                        Buf s0(DATA_BF16, {H, T}), s1 = s0, s2 = s0, s3 = s0, xs = s0, w(DATA_BF16, {H}), part(f ? DATA_F32 : DATA_BF16, {H, T});
+                        Buf q(DATA_F32, {H, 1}), ctl(DATA_I32, {8}), mixed(DATA_F32, {H, T, 1}), y(DATA_BF16, {H, T}), z = y;
+                        for (Buf* b : {&s0, &s1, &s2, &s3, &xs, &w, &part, &q}) fill(*b, 2.0f);
+                        auto c = reinterpret_cast<int32_t*>(ctl.bytes.data());
+                        c[0] = ns; c[1] = f ? 0 : flag; c[2] = f ? flag : 0;
+                        std::vector<Buf*> in{&s0, &s1, &s2, &s3, &part, &q, &ctl};
+                        if (f) in.push_back(&xs);
+                        const uint32_t eps = word(1e-6f), scale = word(1.0f / 48.0f), neps = word(1e-5f);
+                        std::string e = run(before, f ? "ik_mixf" : "ik_mix", in, {&mixed}, {eps, scale}, T, 0);
+                        if (e.empty()) e = run(before, "ik_norm", {&mixed, &w}, {&y}, {0, neps}, T, 0);
+                        in.push_back(&w);
+                        if (e.empty()) e = run(after, f ? "ik_mixfn" : "ik_mixn", in, {&z}, {eps, scale, neps}, T, 0);
+                        if (!e.empty()) return e;
+                        if (!same(y, z)) return "mix and norm differ for " + std::to_string(ns) + " states, flag " + std::to_string(flag) + (f ? " (f32)" : "") + where;
+                    }
+                }
+            }
+            // message gate + norm
+            for (uint32_t slice = 0; slice < 4 && at == 0; ++slice) {
+                Buf h(DATA_F32, {H, T, 1}), m(DATA_F32, {H, T, 4}), fg(DATA_F32, {2 * H, T}), w(DATA_BF16, {H}), go(DATA_F32, {H, T, 1}), y(DATA_BF16, {H, T}), z = y;
+                for (Buf* b : {&h, &m, &fg, &w}) fill(*b, 3.0f);
+                const uint32_t neps = word(1e-5f);
+                std::string e = run(before, "ik_mgatef", {&h, &m, &fg}, {&go}, {0, slice}, H / 128, T);
+                if (e.empty()) e = run(before, "ik_norm", {&go, &w}, {&y}, {0, neps}, T, 0);
+                if (e.empty()) e = run(after, "ik_mgatefn", {&h, &m, &fg, &w}, {&z}, {0, slice, neps}, T, 0);
+                if (!e.empty()) return e;
+                if (!same(y, z)) return "gate and norm differ for message " + std::to_string(slice) + where;
+            }
+            const uint32_t isd = word(1.0f / std::sqrt(5.0f));
+            Buf cw(DATA_F32, {H, KW}), ring(DATA_BF16, {H, RC});
+            fill(cw, 1.0f); fill(ring, 1.0f);
+            // save + convolution after the attention
+            for (int boundary = 0; boundary < 2; ++boundary) {
+                Buf x(DATA_BF16, {H, T}), xin = x, ctl(DATA_I32, {8}), r1 = ring, r2 = ring, y(DATA_F32, {H, T}), z = y;
+                fill(x, 1.0f); fill(xin, 1.0f);
+                reinterpret_cast<int32_t*>(ctl.bytes.data())[2] = boundary;
+                std::string e = run(before, "ik_save", {&x, &cur}, {&r1}, {0}, H / 128, T);
+                if (e.empty()) e = run(before, "ik_conva", {&r1, &cw, &xin, &ctl, &cur}, {&y}, {0, isd}, H / 128, T);
+                if (e.empty()) e = run(after, "ik_convas", {&x, &cw, &xin, &ctl, &cur}, {&r2, &z}, {0, isd}, H / 128, T);
+                if (!e.empty()) return e;
+                if (!same(r1, r2) || !same(y, z)) return "save and convolution differ" + where;
+            }
+            // expert sum + save + convolution after the experts
+            {
+                Buf y(DATA_F32, {H, K, T}), w(DATA_F32, {K, T}), res(DATA_F32, {H, T}), x(DATA_BF16, {H, T}), r1 = ring, r2 = ring, o = x, z = x;
+                fill(y, 1.0f); fill(w, 1.0f); fill(res, 4.0f);
+                w.f32()[3] = 0.0f;   // a zero weight adds nothing, whatever its rows hold
+                y.f32()[3 * H + 5] = std::numeric_limits<float>::infinity();
+                std::string e = run(before, "ik_w4_comb", {&y, &w}, {&x}, {uint32_t(K)}, H / 128, T);
+                if (e.empty()) e = run(before, "ik_save", {&x, &cur}, {&r1}, {0}, H / 128, T);
+                if (e.empty()) e = run(before, "ik_convm", {&r1, &cw, &res, &cur}, {&o}, {0, isd}, H / 128, T);
+                if (e.empty()) e = run(after, "ik_convms", {&y, &w, &cw, &res, &cur}, {&r2, &z}, {0, isd, uint32_t(K)}, H / 128, T);
+                if (!e.empty()) return e;
+                if (!same(r1, r2) || !same(o, z)) return "expert sum, save and convolution differ" + where;
+            }
+            // the K and V saves + the K/V side
+            for (int global = 0; global < 2; ++global) {
+                const uint64_t width = 128 * NKV + 128, nch = global ? 20 : 1;
+                Buf kx(DATA_BF16, {width, T}), vx = kx, kcw(DATA_F32, {128 * NKV, KW}), vcw = kcw;
+                Buf kr(DATA_BF16, {128 * NKV, RC}), vr = kr, kc(DATA_BF16, {128, C, NKV * nch}), vc = kc;
+                for (Buf* b : {&kx, &vx, &kcw, &vcw, &kr, &vr, &kc, &vc}) fill(*b, 1.0f);
+                Buf kr2 = kr, vr2 = vr, kc2 = kc, vc2 = vc;
+                const std::vector<uint32_t> p{T, 0, uint32_t(C), uint32_t(NKV), uint32_t(!global), uint32_t(global), uint32_t(128 * NKV), isd, word(3.0f)};
+                std::string e = run(before, "ik_save", {&kx, &cur}, {&kr}, {0}, NKV, T);
+                if (e.empty()) e = run(before, "ik_save", {&vx, &cur}, {&vr}, {0}, NKV, T);
+                if (e.empty()) e = run(before, "ik_kvprep", {&kr, &vr, &kx, &vx, &kcw, &vcw, &cur}, {&kc, &vc}, p, 2 * NKV, 0);
+                if (e.empty()) e = run(after, "ik_kvpreps", {&kx, &vx, &kcw, &vcw, &cur}, {&kr2, &vr2, &kc2, &vc2}, p, 2 * NKV, 0);
+                if (!e.empty()) return e;
+                if (!same(kr, kr2) || !same(vr, vr2)) return "the history rings differ" + where;
+                if (!same(kc, kc2) || !same(vc, vc2)) return "the K/V rows differ" + where;
+            }
+            // selection + dispatch plan, one row
+            for (int tie = 0; tie < 2 && T == 1; ++tie) {
+                Buf logits(DATA_BF16, {E, 1}), rb(DATA_F32, {E}), ids(DATA_I32, {K, 1}), w1(DATA_F32, {K, 1}), w2 = w1, plan(DATA_I32, {64}), plan2 = plan;
+                fill(logits, 6.0f); fill(rb, 0.1f);
+                if (tie) for (size_t i = 0; i < E; ++i) { logits.bf16()[i] = f32_to_bf16(float(i % 5)); rb.f32()[i] = 0.0f; }
+                const uint32_t scale = word(1.5f);
+                std::string e = run(before, "ik_route_r", {&logits, &rb}, {&ids, &w1}, {uint32_t(K), scale}, 1, 0);
+                if (e.empty()) e = run(before, "ik_w4_plan", {&ids}, {&plan}, {uint32_t(K), 1, uint32_t(E)}, 1, 0);
+                if (e.empty()) e = run(after, "ik_route_rp", {&logits, &rb}, {&plan2, &w2}, {uint32_t(K), scale}, 1, 0);
+                if (!e.empty()) return e;
+                if (!same(w1, w2) || !same(plan, plan2)) return "selection and plan differ";
+            }
+        }
+    }
+    g_note = std::to_string(before) + " cycles in separate launches, " + std::to_string(after) + " merged";
+    return "";
+}
+
 static std::string case_moe_pack_ids(Glue& g) {
     std::mt19937 rng(8);
     for (uint64_t T : {1u, 4u, 9u, 16u}) {
@@ -1673,6 +1857,41 @@ static std::string case_attn_vpair(Glue& g) {
         if (!(worst < 2e-6f)) return "combine_vp_acc mismatch vs direct: " + std::to_string(worst);
     }
 
+    // 3b) attn128_combine_vp_oct: whole octaves; the weights are powers of two, so two passes add up like exact arithmetic
+    {
+        constexpr size_t R = 16, G = 2, P = 5;
+        std::uniform_int_distribution<int> oct(-140, 60);
+        Buf part(DATA_F32, {256, R, G * P}), st(DATA_F32, {64, 2, R, G * P}), ao(DATA_F32, {128, R, G}), sa(DATA_F32, {64, 2, R, G});
+        for (size_t i = 0; i < part.count(); ++i) part.f32()[i] = val_dist(rng);
+        for (size_t b = 0; b < G * P; ++b) for (size_t r = 0; r < R; ++r) {
+            const bool none = (r + b) % 7 == 0;
+            const float m = none ? -1e30f : float(oct(rng)), s = none ? 0.f : 1.0f + std::fabs(val_dist(rng));
+            for (size_t l = 0; l < 64; ++l) st.f32()[l + 64 * (2 * (r + R * b))] = m, st.f32()[l + 64 * (1 + 2 * (r + R * b))] = s;
+            if (none) for (size_t d = 0; d < 256; ++d) part.f32()[d + 256 * (r + R * b)] = 0.f;
+        }
+        Buf p1(DATA_F32, {256, R, G * 3}), s1(DATA_F32, {64, 2, R, G * 3}), p2(DATA_F32, {256, R, G * 2}), s2(DATA_F32, {64, 2, R, G * 2});
+        std::memcpy(p1.bytes.data(), part.bytes.data(), p1.bytes.size());
+        std::memcpy(p2.bytes.data(), part.bytes.data() + p1.bytes.size(), p2.bytes.size());
+        std::memcpy(s1.bytes.data(), st.bytes.data(), s1.bytes.size());
+        std::memcpy(s2.bytes.data(), st.bytes.data() + s1.bytes.size(), s2.bytes.size());
+        std::string e = simulate(g, "attn128_combine_vp_oct", {&p1, &s1}, {&ao, &sa}, {3, 1}, nullptr, false, R, G);
+        if (e.empty()) e = simulate(g, "attn128_combine_vp_oct", {&p2, &s2}, {&ao, &sa}, {2, 0}, nullptr, false, R, G);
+        if (!e.empty()) return "combine_vp_oct: " + e;
+        for (size_t q = 0; q < G; ++q) for (size_t r = 0; r < R; ++r) for (size_t d = 0; d < 129; ++d) {
+            float top = -1e30f;
+            for (size_t ch = 0; ch < P; ++ch) top = std::max(top, st.f32()[128 * (r + R * (ch * G + q))]);
+            double want = 0, size = 1;
+            for (size_t ch = 0; ch < P; ++ch) {
+                const size_t b = ch * G + q;
+                const double w = std::exp2(double(st.f32()[128 * (r + R * b)] - top));
+                const double x = w * (d == 128 ? st.f32()[64 + 128 * (r + R * b)] : part.f32()[(q & 1) * 128 + d + 256 * (r + R * b)]);
+                want += x, size += std::fabs(x);
+            }
+            const float got = d == 128 ? sa.f32()[64 + 128 * (r + R * q)] : ao.f32()[d + 128 * (r + R * q)];
+            if (std::fabs(got - want) > 3e-7 * size || sa.f32()[128 * (r + R * q)] != top) return "combine_vp_oct is off at row " + std::to_string(r);
+        }
+    }
+
     // 4) mg_attn_prep_vp: verify sequential paired V write matches mg_attn_prep Q/K/V
     {
         constexpr size_t T = 16, RING = 256;
@@ -1698,6 +1917,21 @@ static std::string case_attn_vpair(Glue& g) {
                 if (got != want) return "mg_attn_prep_vp V mismatch";
             }
         }
+        // the FP8 form: the same Q and K, and V times the layer's factor in the row order of the FP8 weights
+        Buf qo3(DATA_BF16, qo2.sizes), kc3(DATA_BF16, kc2.sizes), v8(DATA_F8_143, vc2.sizes), v8_want(DATA_F8_143, vc2.sizes);
+        Buf vs(DATA_F32, {64});
+        for (size_t i = 0; i < 64; ++i) vs.f32()[i] = i == 6 ? 0.125f : 1e9f;
+        e = simulate(g, "mg_attn_prep_v8", {&q, &kv, &cursor, &rc, &rs, &vs}, {&qo3, &kc3, &v8}, {uint32_t(T), eps, qks, 1, uint32_t(RING), 6}, nullptr, false, T);
+        if (!e.empty()) return "mg_attn_prep_v8: " + e;
+        Buf scaled(DATA_BF16, vc2.sizes);
+        for (size_t k = 0; k < RING; ++k) for (size_t c = 0; c < 256; ++c)
+            scaled.bf16()[((k & ~size_t(255)) + 2 * (k & 127) + ((k >> 7) & 1)) * 256 + c] = f32_to_bf16(0.125f * bf16_to_f32(vc2.bf16()[k * 256 + c]));
+        Glue vendor;
+        if (!vendor.open("libtpc_kernels.so")) return "cannot load the SDK's cast kernels";
+        e = simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&v8_want}, {0, 0, 1, 0});
+        if (!e.empty()) return "the cast of the scaled V: " + e;
+        if (qo3.bytes != qo2.bytes || kc3.bytes != kc2.bytes) return "mg_attn_prep_v8 Q/K mismatch";
+        if (v8.bytes != v8_want.bytes) return "mg_attn_prep_v8 V mismatch";
     }
     return "";
 }
@@ -2309,6 +2543,213 @@ static std::string case_vit_sandwich(Glue& g) {
     return vit_near(h, want, "normed rows");
 }
 
+// The kernels of towers with bounds around their projections: each gives what the plain one gives on inputs already held
+// inside the bounds, and its output is held inside its own.
+static std::string case_vit_clip(Glue& g) {
+    constexpr size_t H = 3, N = 48, C = 256;
+    constexpr uint32_t AT = 5;  // the first pair a kernel reads
+    std::mt19937 rng(17);
+    std::normal_distribution<float> normal(0.f, 2.f);
+    Buf bounds(DATA_F32, {64});
+    // no other pair keeps a value as it is
+    for (size_t i = 0; i < 64; ++i) bounds.f32()[i] = 1e-3f * float(i);
+    const float own[3][2] = {{-1.5f, 1.4375f}, {-0.75f, 0.78125f}, {-0.5f, 0.4375f}};
+    memcpy(bounds.f32() + 2 * AT, own, sizeof(own));
+    auto held = [&](float v, int pair) { return std::min(std::max(v, own[pair][0]), own[pair][1]); };
+    auto clip = [&](Buf b, int pair) {
+        for (size_t i = 0; i < b.count(); ++i) {
+            if (b.dt == DATA_F32) b.f32()[i] = held(b.f32()[i], pair);
+            else b.bf16()[i] = f32_to_bf16(held(bf16_to_f32(b.bf16()[i]), pair));
+        }
+        return b;
+    };
+    auto random = [&](Buf& b) {
+        for (size_t i = 0; i < b.count(); ++i) {
+            const float v = normal(rng);
+            if (b.dt == DATA_F32) b.f32()[i] = v; else b.bf16()[i] = f32_to_bf16(v);
+        }
+    };
+    auto same = [](const char* what, const Buf& a, const Buf& plain, const Buf& want) -> std::string {
+        if (want.bytes != a.bytes) return std::string(what) + " differs from the plain kernel on held values";
+        if (plain.bytes == a.bytes) return std::string(what) + " never met a bound";
+        return "";
+    };
+    const float e = 1e-6f, i64 = 1.f / 64;
+    uint32_t eps, inv;
+    memcpy(&eps, &e, 4);
+    memcpy(&inv, &i64, 4);
+    std::string err;
+    {   // queries, keys and values
+        Buf y(DATA_BF16, {128 * H, N}), w(DATA_F32, {128}), cs(DATA_F32, {128, N}), free(DATA_BF16, {128, N, H}), want = free, got = free;
+        random(y); random(w); random(cs);
+        Buf in = clip(y, 0);
+        err = simulate(g, "vit_normheads", {&y, &w, &cs}, {&free}, {inv, eps, 1}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "vit_normheads", {&in, &w, &cs}, {&want}, {inv, eps, 1}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "vit_normheads_clip", {&y, &w, &cs, &bounds}, {&got}, {inv, eps, 1, AT}, nullptr, false, N);
+        if (err.empty()) err = same("vit_normheads_clip", got, free, want);
+        if (!err.empty()) return err;
+    }
+    for (const bool wide : {false, true}) {   // the heads side by side
+        const std::string plain = wide ? "vit_join_wide" : "vit_join", with = plain + "_clip";
+        Buf a(wide ? DATA_F32 : DATA_BF16, {128, N, H}), free(DATA_BF16, {128 * H, N}), got = free;
+        random(a);
+        err = simulate(g, plain.c_str(), {&a}, {&free}, {}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, with.c_str(), {&a, &bounds}, {&got}, {AT}, nullptr, false, N);
+        if (err.empty()) err = same(with.c_str(), got, free, clip(free, 0));
+        if (!err.empty()) return err;
+    }
+    {   // a sublayer's output and the next one's input
+        Buf x(DATA_F32, {C, N}), y(DATA_BF16, {C, N}), g1(DATA_F32, {C}), g2 = g1, xo = x, h = y, xo2 = x, h2 = y;
+        random(x); random(y); random(g1); random(g2);
+        Buf in = clip(y, 0);
+        err = simulate(g, "vit_sandwich", {&x, &in, &g1, &g2}, {&xo, &h}, {eps}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "vit_sandwich_clip", {&x, &y, &g1, &g2, &bounds}, {&xo2, &h2}, {eps, AT}, nullptr, false, N);
+        if (err.empty() && xo.bytes != xo2.bytes) err = "vit_sandwich_clip: another stream than the plain kernel's on held values";
+        if (err.empty()) err = same("vit_sandwich_clip", h2, h, clip(h, 1));
+        if (!err.empty()) return err;
+    }
+    {   // the gated activation
+        Buf a(DATA_BF16, {C, N}), u = a, free = a, got = a;
+        random(a); random(u);
+        Buf a1 = clip(a, 0), u1 = clip(u, 1);
+        err = simulate(g, "ga_gelu", {&a1, &u1}, {&free}, {}, nullptr, false, C / 256, N);
+        if (err.empty()) err = simulate(g, "ga_gelu_clip", {&a, &u, &bounds}, {&got}, {AT}, nullptr, false, C / 256, N);
+        if (err.empty()) err = same("ga_gelu_clip", got, free, clip(free, 2));
+    }
+    return err;
+}
+
+// The Gemma 4 audio encoder's kernels: the forms with bounds against the plain ones on held values, the pieces of the
+// subsampling and of the output against the host.
+static std::string case_ga_audio(Glue& g) {
+    constexpr size_t N = 48, C = 1024;
+    constexpr uint32_t AT = 3;
+    std::mt19937 rng(23);
+    std::normal_distribution<float> normal(0.f, 1.5f);
+    auto random = [&](Buf& b) {
+        for (size_t i = 0; i < b.count(); ++i) {
+            const float v = normal(rng);
+            if (b.dt == DATA_F32) b.f32()[i] = v; else b.bf16()[i] = f32_to_bf16(v);
+        }
+    };
+    Buf bounds(DATA_F32, {64});
+    for (size_t i = 0; i < 64; ++i) bounds.f32()[i] = 1e-3f * float(i);
+    const float own[4][2] = {{-1.5f, 1.4375f}, {-0.75f, 0.78125f}, {-0.5f, 0.4375f}, {-0.25f, 0.21875f}};
+    memcpy(bounds.f32() + 2 * AT, own, sizeof(own));
+    auto clip = [&](Buf b, int pair) {
+        for (size_t i = 0; i < b.count(); ++i) b.bf16()[i] = f32_to_bf16(std::min(std::max(bf16_to_f32(b.bf16()[i]), own[pair][0]), own[pair][1]));
+        return b;
+    };
+    auto same = [](const std::string& what, const Buf& got, const Buf& want, const Buf* free = nullptr) -> std::string {
+        if (want.bytes != got.bytes) return what + " differs from what it stands for";
+        if (free && free->bytes == got.bytes) return what + " never met a bound";
+        return "";
+    };
+    const float e = 1e-6f, capf = 50.f, ksf = 1.8946f;
+    uint32_t eps, cap, ks;
+    memcpy(&eps, &e, 4); memcpy(&cap, &capf, 4); memcpy(&ks, &ksf, 4);
+    std::string err;
+    Buf w1(DATA_BF16, {C}), w2 = w1, ones = w1;
+    random(w1); random(w2);
+    for (size_t i = 0; i < C; ++i) ones.bf16()[i] = 0x3f80;
+    for (const uint32_t glu : {0u, 1u}) {
+        Buf x(DATA_BF16, {C << glu, N}), free(DATA_BF16, {C, N}), got = free;
+        random(x);
+        Buf in = clip(x, 0);
+        err = simulate(g, "ga_act", {&in}, {&free}, {glu}, nullptr, false, C / 128, N);
+        if (err.empty()) err = simulate(g, "ga_act_clip", {&x, &bounds}, {&got}, {glu, AT}, nullptr, false, C / 128, N);
+        if (err.empty()) err = same("ga_act_clip", got, clip(free, 1), &free);
+        if (!err.empty()) return err;
+    }
+    {
+        Buf q(DATA_BF16, {C, N}), k = q, v = q, r(DATA_F32, {C, 12}), qs(DATA_F32, {128}), free = q, got = q;
+        random(q); random(k); random(v); random(r); random(qs);
+        for (size_t i = 0; i < 128; ++i) qs.f32()[i] = 0.1f * std::fabs(qs.f32()[i]);
+        Buf q1 = clip(q, 0), k1 = clip(k, 1), v1 = clip(v, 2);
+        err = simulate(g, "ga_relattn", {&q1, &k1, &v1, &r, &qs}, {&free}, {cap, ks}, nullptr, false, C / 128, N);
+        if (err.empty()) err = simulate(g, "ga_relattn_clip", {&q, &k, &v, &r, &qs, &bounds}, {&got}, {cap, ks, AT}, nullptr, false, C / 128, N);
+        if (err.empty()) err = same("ga_relattn_clip", got, clip(free, 3), &free);
+        if (!err.empty()) return err;
+    }
+    {   // the end of a sublayer, with the norm of its output and without
+        Buf x(DATA_BF16, {C, N}), res = x, sum = x, free = x, sum2 = x, got = x;
+        random(x); random(res);
+        Buf in = clip(x, 0);
+        err = simulate(g, "ga_resnorm", {&in, &w1, &res, &w2}, {&sum, &free}, {eps}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "ga_resnorm_clip", {&x, &w1, &res, &w2, &bounds}, {&sum2, &got}, {eps, AT}, nullptr, false, N);
+        if (err.empty()) err = same("ga_resnorm_clip's sum", sum2, sum);
+        if (err.empty()) err = same("ga_resnorm_clip", got, clip(free, 1), &free);
+        if (!err.empty()) return err;
+        for (size_t i = 0; i < C * N; ++i) sum.bf16()[i] = f32_to_bf16(bf16_to_f32(in.bf16()[i]) + bf16_to_f32(res.bf16()[i]));
+        err = simulate(g, "ga_rmsnorm", {&sum, &w2}, {&free}, {eps}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "ga_resnorm_bare_clip", {&x, &res, &w2, &bounds}, {&sum2, &got}, {eps, AT}, nullptr, false, N);
+        if (err.empty()) err = same("ga_resnorm_bare_clip's sum", sum2, sum);
+        if (err.empty()) err = same("ga_resnorm_bare_clip", got, clip(free, 1), &free);
+        if (err.empty()) err = simulate(g, "ga_rmsnorm_clip", {&sum, &w2, &bounds}, {&got}, {eps, AT + 1}, nullptr, false, N);
+        if (err.empty()) err = same("ga_rmsnorm_clip", got, clip(free, 1), &free);
+        if (!err.empty()) return err;
+    }
+    {   // a product with a bias, then a norm without a weight
+        Buf x(DATA_F32, {C, N}), b(DATA_F32, {C}), v(DATA_BF16, {C, N}), want = v, got = v;
+        random(x); random(b);
+        for (size_t i = 0; i < C * N; ++i) v.bf16()[i] = f32_to_bf16(x.f32()[i] + b.f32()[i % C]);
+        err = simulate(g, "ga_rmsnorm", {&v, &ones}, {&want}, {eps}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "ga_biasnorm", {&x, &b}, {&got}, {eps}, nullptr, false, N);
+        if (err.empty()) err = same("ga_biasnorm", got, want);
+        if (!err.empty()) return err;
+    }
+    {   // the norm of a narrow stage, from padded rows
+        constexpr size_t W = 32;
+        Buf x(DATA_BF16, {W, N}), wide(DATA_BF16, {128, N}), n(DATA_F32, {128}), want = x, got = x;
+        random(x); random(wide); random(n);
+        for (size_t i = 0; i < N; ++i) memcpy(wide.bf16() + 128 * i, x.bf16() + W * i, 2 * W);
+        err = simulate(g, "ga_lnrelu", {&x, &n}, {&want}, {eps}, nullptr, false, N);
+        if (err.empty()) err = simulate(g, "ga_lnrelu_pad", {&wide, &n}, {&got}, {eps}, nullptr, false, N);
+        if (err.empty()) err = same("ga_lnrelu_pad", got, want);
+        if (!err.empty()) return err;
+    }
+    for (const size_t frames : {9, 10}) {   // the subsampling: an odd and an even length
+        constexpr size_t F = 16, F1 = F / 2;
+        const size_t T1 = (frames + 1) / 2;
+        auto lane = [](size_t c) { return c % 2 * 64 + c / 2; };
+        Buf x(DATA_BF16, {F, frames}), w(DATA_F32, {128, 9}), n(DATA_F32, {128}), y(DATA_BF16, {128, F1, T1});
+        random(x); random(w); random(n);
+        err = simulate(g, "ga_subsample", {&x, &w, &n}, {&y}, {eps}, nullptr, false, F1, T1);
+        if (!err.empty()) return err;
+        auto tap = [&](size_t t, size_t f, int i, long& a, long& b) {
+            a = 2 * long(t) - 1 + i / 3; b = 2 * long(f) - 1 + i % 3;
+            return a >= 0 && b >= 0;
+        };
+        long a, b;
+        for (size_t t = 0; t < T1; ++t)
+            for (size_t f = 0; f < F1; ++f) {
+                double v[128], mean = 0, var = 0;
+                for (size_t c = 0; c < 128; ++c) {
+                    float sum = 0;
+                    for (int i = 0; i < 9; ++i)
+                        if (tap(t, f, i, a, b) && a < long(frames) && b < long(F)) sum += w.f32()[i * 128 + lane(c)] * bf16_to_f32(x.bf16()[a * F + b]);
+                    v[c] = round_bf16(sum); mean += v[c] / 128;
+                }
+                for (double u : v) var += (u - mean) * (u - mean) / 128;
+                for (size_t c = 0; c < 128; ++c) {
+                    const double want = std::max(0.0, (v[c] - mean) / std::sqrt(var + e) * n.f32()[lane(c)]);
+                    const float got = bf16_to_f32(y.bf16()[(t * F1 + f) * 128 + c]);
+                    if (std::fabs(got - want) > 0.0045 * want + 1e-5) return "ga_subsample: channel " + std::to_string(c) + " of bin " + std::to_string(f) + ", frame " + std::to_string(t) + ": " + std::to_string(got) + ", not " + std::to_string(want);
+                }
+            }
+        Buf deep(DATA_BF16, {128, F, frames}), side(DATA_BF16, {128 * 9, F1, T1}), want = side;
+        random(deep); random(side);
+        for (size_t t = 0; t < T1; ++t)
+            for (size_t f = 0; f < F1; ++f)
+                for (int i = 0; i < 9; ++i)
+                    if (tap(t, f, i, a, b) && a < long(frames) && b < long(F)) memcpy(want.bf16() + ((t * F1 + f) * 9 + i) * 128, deep.bf16() + (a * F + b) * 128, 256);
+        err = simulate(g, "ga_subsample_taps", {&deep}, {&side}, {}, nullptr, false, F1, T1);
+        if (err.empty()) err = same("ga_subsample_taps", side, want);
+        if (!err.empty()) return err;
+    }
+    return "";
+}
+
 // The heads' f32 outputs side by side, each value rounded to the nearest bf16, ties to even.
 static std::string case_vit_join_wide(Glue& g) {
     constexpr size_t N = 48, H = 5;
@@ -2374,6 +2815,8 @@ static const Case CASES[] = {
     {"vit_join_wide", case_vit_join_wide},
     {"vit_normheads", case_vit_normheads},
     {"vit_sandwich", case_vit_sandwich},
+    {"vit_clip", case_vit_clip},
+    {"ga_audio", case_ga_audio},
     {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},
@@ -2390,7 +2833,7 @@ static const Case CASES[] = {
     {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
-    {"ik_deq", case_ik_deq},
+    {"ik_deq", case_ik_deq}, {"ik_merged", case_ik_merged},
     {"moe_expandd", case_moe_expandd},
     {"moe_ar_expand", [](Glue& g) { return case_moe_ar_expand(g, false); }},
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
@@ -2400,6 +2843,7 @@ static const Case CASES[] = {
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
     {"attn_vpair", case_attn_vpair},
+    {"attn_softmax8", case_attn_softmax8},
     {"draft_fp8", case_draft_fp8},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
@@ -3350,6 +3794,15 @@ int main(int argc, char** argv) {
     gsim::g_kdir = kdir;
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;
+    for (int i = 2; i < argc; ++i) {   // a name no case has: say which names exist instead of running nothing or half the list
+        bool known = false;
+        for (const gsim::Case& c : gsim::CASES) known |= c.name == std::string(argv[i]);
+        if (known) continue;
+        fprintf(stderr, "sim_check: no case '%s'. The cases are:", argv[i]);
+        for (const gsim::Case& c : gsim::CASES) fprintf(stderr, " %s", c.name);
+        fprintf(stderr, "\n");
+        return 2;
+    }
     int failed = 0, ran = 0;
     for (const gsim::Case& c : gsim::CASES) {
         bool want = argc == 2;

@@ -15,7 +15,7 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{
         Element::{Bf16, Fp8_143, F32, I32},
-        IndexSpace, Operand,
+        IndexSpace, KernelSpec, Operand,
         Operand::{Input, Output},
         Tensor,
     },
@@ -489,6 +489,31 @@ pub(super) fn score_space(chunks: u32, rows: u32) -> IndexSpace {
         box_size: [chunks.div_ceil(columns), height, 1, 1, 1],
         ..ONE
     }
+}
+
+/// The score sums on products that lie in planes ([`super::planner::RowsPlan::score_planes`]).
+pub(super) const SCORE_PLANES: &str = "qsa_scorep_gaudi2.o";
+const SCORE_PLANES_TEXT: [u8; 48] = super::abi::pin("d146905dc63e81d61f70152da90e3030ddd57e5a63be413b924c801b8e44b4f91c3ffecbdb9589f7f0201b5fb5ccb41c");
+
+/// The score program `p` of a step, reading planes.
+pub(super) fn score_planes(p: Program) -> Program {
+    Program { file: SCORE_PLANES, spec: KernelSpec { text_sha384: SCORE_PLANES_TEXT, validate: planes_fit, ..p.spec }, ..p }
+}
+
+// TODO(rusty-bends-overhaul): the planes hold four head rows for every row of the sums, each plane
+// whole, and the sums start each row of a tensor that is never narrower than the planes together.
+fn planes_fit(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
+    let [products, _, _, sums] = args else { return Err(PacketError::Job) };
+    let ([columns, _, planes, ..], [whole, rows, ..]) = (products.size, sums.size);
+    let chunks = (planes.checked_mul(columns / BLOCKS)).filter(|n| (1..=MAX_CHUNKS).contains(n)).ok_or(PacketError::Job)?;
+    let fits = columns == super::planner::INDEX_COLUMNS
+        && whole.is_multiple_of(BLOCKS)
+        && (chunks..=MAX_CHUNKS).contains(&(whole / BLOCKS))
+        && rows > 0;
+    if !fits || scalars != [0, 0, 512] || *space != score_space(chunks, rows) {
+        return Err(PacketError::Job);
+    }
+    views(args, &[Input(F32), Input(I32), Input(I32), Output(F32)], &[&[columns, 4 * rows, planes], &[1], &[1], &[whole, rows]])
 }
 
 /// The attention kernels whose views follow the context.

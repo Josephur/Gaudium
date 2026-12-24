@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::anthropic::Builder;
-use super::conn::Conn;
+use super::conn::{Conn, CLIENT_CHECK};
 use super::outparse::Delta;
 use super::readout::{jq, Timings};
 use crate::live_report::{LaunchEvent, LaunchKind};
@@ -151,24 +151,33 @@ impl SseSink {
     fn keep_alive_loop(&self, line: &[u8], every: Duration) {
         let every = every.max(Duration::from_millis(1));
         let mut s = self.state();
+        let mut probed = false;
         loop {
             if s.done || s.failed {
                 return;
             }
             let quiet = s.last_write.elapsed();
-            if quiet < every {
+            // A client that left is found at once, not a heartbeat later: the card may be reading
+            // a long prompt for it, with the next request waiting. One that closed only its
+            // sending side looks the same until something is written, so it gets one line early.
+            // TODO(rusty-bends-overhaul): at most one line goes out before its heartbeat, and only
+            // to a client whose sending side is closed.
+            let left = s.conn.dead();
+            let ask = !probed && s.conn.peer_closed();
+            if quiet < every && !left && !ask {
                 s = self
                     .inner
                     .1
-                    .wait_timeout(s, every - quiet)
+                    .wait_timeout(s, (every - quiet).min(CLIENT_CHECK))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
             }
+            probed |= ask;
             #[cfg(test)]
             s.log.push((Instant::now(), true));
             // under the lock: no other chunk is half written
-            if super::write_sse_chunk(&mut s.conn, line).is_err() {
+            if left || super::write_sse_chunk(&mut s.conn, line).is_err() {
                 s.failed = true;
                 if let Some(c) = &s.cancel {
                     c.cancel();
@@ -1237,6 +1246,44 @@ mod tests {
                 .and_then(JsonValue::as_str),
             Some(",")
         );
+    }
+
+    #[test]
+    fn a_client_that_leaves_is_found_long_before_the_heartbeat() {
+        let (tx, rx) = pair();
+        let sink = SseSink::new(tx.into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = sink.keep_alive(": ka\n\n".into(), Duration::from_secs(600), cancel.clone()).unwrap();
+        thread::sleep(CLIENT_CHECK * 2);
+        assert!(!cancel.load(Ordering::Relaxed) && !sink.failed());
+        assert_eq!(sink.state().log.len(), 1, "a client that stays gets no early line");
+        drop(rx);
+        let left = Instant::now();
+        while !cancel.load(Ordering::Relaxed) {
+            assert!(left.elapsed() < Duration::from_secs(20), "the client that left was not found");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sink.failed());
+    }
+
+    #[test]
+    fn a_client_that_closed_only_its_sending_side_keeps_its_stream() {
+        let (tx, mut rx) = pair();
+        rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let sink = SseSink::new(tx.into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = sink.keep_alive(": ka\n\n".into(), Duration::from_secs(600), cancel.clone()).unwrap();
+        rx.shutdown(std::net::Shutdown::Write).unwrap();
+        thread::sleep(CLIENT_CHECK * 4);
+        sink.write(b"data: here\n\n").unwrap();
+        sink.end();
+        // (the last handle closes the connection, which ends the read)
+        drop(guard);
+        drop(sink);
+        let mut raw = String::new();
+        rx.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("data: here") && raw.matches(": ka").count() <= 1, "{raw:?}");
+        assert!(!cancel.load(Ordering::Relaxed));
     }
 
     #[test]

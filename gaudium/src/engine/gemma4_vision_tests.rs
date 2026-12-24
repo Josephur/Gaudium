@@ -38,7 +38,7 @@ pub(crate) const TOWER_E2B: &str = r#"{
 pub(crate) const UNIFIED_12B: &str = r#"{
   "architectures": ["Gemma4UnifiedForConditionalGeneration"],
   "model_type": "gemma4_unified",
-  "image_token_id": 258880, "boi_token_id": 255999, "eoi_token_id": 258882,
+  "image_token_id": 258880, "boi_token_id": 255999, "eoi_token_id": 258882, "video_token_id": 258884,
   "text_config": {"hidden_size": 3840},
   "vision_config": {
     "model_type": "gemma4_unified_vision", "mm_embed_dim": 3840, "mm_posemb_size": 1120,
@@ -360,4 +360,23 @@ fn reference_pixel_rows_match_bit_for_bit() {
         checked += 1;
     }
     assert!(checked > 0, "no reference records in {}", dir.display());
+}
+
+#[test]
+fn the_video_settings_come_from_the_processor_file() {
+    let read = |vp: &str| vision_spec(TOWER_31B, Some(&format!(r#"{{"video_processor": {vp}}}"#)), None);
+    let v = read(r#"{"num_frames": 32, "max_soft_tokens": 70}"#).unwrap().video.unwrap();
+    assert_eq!((v.max_frames, v.max_pixels, v.spread), (32, 32 * 70 * 48 * 48, FrameSpread::PartStarts));
+    let v = read(r#"{"num_frames": 16, "max_soft_tokens": 140}"#).unwrap().video.unwrap();
+    assert_eq!((v.max_frames, v.max_pixels), (16, 16 * 140 * 48 * 48));
+    // a processor that works differently is refused, not run differently
+    for bad in [
+        r#"{"num_frames": 0}"#,
+        r#"{"resample": 2}"#,
+        r#"{"patch_size": 14}"#,
+        r#"{"do_sample_frames": false}"#,
+        r#"{"image_mean": [0.5, 0.5, 0.5]}"#,
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
 }

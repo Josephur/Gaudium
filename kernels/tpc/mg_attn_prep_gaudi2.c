@@ -8,6 +8,10 @@
 //   or {128, 1024, 2, 8} (T=512 SWA & global),
 // out1 k_cache bf16 {128, SWA_RING, 2} (ring > 0) or {128, 16384, 2, 64} (ring == 0),
 // out2 v_cache bf16 {128, SWA_RING, 2} (ring > 0) or {128, 8192, 2, 128} (ring == 0).
+// -DVPAIR: v_cache bf16 {256, 4096, pages} (or {256, SWA_RING}): both KV heads of a token side by side, the tokens in order.
+// -DVPAIR -DV8: v_cache fp8 of the same shape, V vs with vs = sc[sidx], token k of a 256-row block in row 2 (k & 127) + (k >> 7): the
+//   order of the FP8 weights of attn_softmax8. The page and ring value products read it as it is stored. One more input, in5 sc f32 {64}
+//   (the layer's scale slots; the outputs follow), and one more scalar, sidx. vs is the layer's power of two that no V passes 240 with.
 // index space {T}. scalars: T, eps_bits, qk_scale_bits, use_rope, ring (0=chunked 1M global, >0=SWA ring size).
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
@@ -20,8 +24,15 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 
 void main(
     tensor q, tensor kv, tensor cursor, tensor rope_c, tensor rope_s,
+#ifdef V8
+    tensor sc,
+#endif
     tensor q_out, tensor k_cache, tensor v_cache,
-    int T, int eps_bits, int qk_scale_bits, int use_rope, int ring)
+    int T, int eps_bits, int qk_scale_bits, int use_rope, int ring
+#ifdef V8
+    , int sidx
+#endif
+    )
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -34,6 +45,10 @@ void main(
     const float eps = *(float*)&eps_bits;
     const float qk_scale = *(float*)&qk_scale_bits;
     const float inv128 = 1.0f / 128.0f;
+#ifdef V8
+    float128 vs2; vs2.v1 = s_f32_ld_g((__global__ float*)gen_addr(((int5){sidx, 0, 0, 0, 0}), sc)); vs2.v2 = vs2.v1;
+    const bfloat128 vs = v_convert_f32_to_bf16_all_b(vs2);
+#endif
     const int subT = (T == 512) ? 64 : ((T == 256) ? ((ring > 0) ? 64 : 32) : T);
 
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
@@ -88,12 +103,22 @@ void main(
             }
             v_bf16_st_tnsr(((int5){0, k_slot, g, k_ch, 0}), k_cache, v_convert_f32_to_bf16_all_b(kn));
 
+#ifndef V8
             const bfloat128 vb = v_bf16_ld_tnsr_b(((int5){256 + g * 128, t, 0, 0, 0}), kv);
-#ifdef VPAIR
+#endif
+#ifdef V8
+#elif defined(VPAIR)
             v_bf16_st_tnsr(((int5){g * 128, v_slot, v_page, 0, 0}), v_cache, vb);
 #else
             v_bf16_st_tnsr(((int5){0, vp, g, v_ch, 0}), v_cache, vb);
 #endif
         }
+#ifdef V8
+        bfloat256 vh;
+        vh.v1 = v_bf16_mul_b(v_bf16_ld_tnsr_b(((int5){256, t, 0, 0, 0}), kv), vs);
+        vh.v2 = v_bf16_mul_b(v_bf16_ld_tnsr_b(((int5){384, t, 0, 0, 0}), kv), vs);
+        v_f8_st_tnsr(((int5){0, (v_slot & ~255) | ((v_slot & 127) << 1) | ((v_slot >> 7) & 1), v_page, 0, 0}), v_cache,
+                     convert_bfloat256_to_minifloat256(vh, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+#endif
     }
 }

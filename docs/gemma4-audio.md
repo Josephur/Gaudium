@@ -21,7 +21,12 @@ All three APIs accept base64 data or a data URL.
 The model's template writes `<|audio|>` for each clip, and the server puts the processor's run in
 its place (begin marker, one placeholder per 40 ms, end marker): the prompt ids equal the model's
 own processor's. `--audio-max-tokens <N>` (default 750, one 30 s clip; 0: no audio) bounds a
-request's audio soft tokens; a clip or a request over it is refused with both numbers.
+request's audio soft tokens; a clip or a request over it is refused with both numbers. One clip may
+be 30 s on E2B and E4B, whose processor reads no more, and as long as `--audio-max-tokens` allows on
+the 12B; a longer one gets a 400 with its length and the limit (10 ms over are cut, as recorders and
+resampling round). A conversation repeats its clips with every turn, so only the last user message's
+are refused: an earlier clip that is too long or cannot be read, and the oldest ones once they do not
+all fit, are left out with a note to the model and in the reply's `gaudium.ignored` (`docs/server.md`).
 `/props` says `modalities.audio` and `audio: {max_clip_s, max_clip_tokens, max_tokens, rate}`,
 `/v1/models` lists `audio` among a model's `input_modalities`, and `/gaudium/count_tokens` counts
 `audio_clips` and `audio_tokens`. The Web UI's recorder and file attach (shown when
@@ -36,9 +41,7 @@ gaudium --generate --model <E-size dir> --kernels <dir> --audio clip.wav [--audi
 ```
 
 - `--audio <wav>`: PCM (8 to 32 bit) or float WAV, any channel count (averaged) and rate
-  (resampled to 16 kHz). On the E sizes a clip is cut to 30 s, where their processor cuts it; the
-  12B's processor cuts nothing, so a clip longer than `--audio-max-tokens` allows is refused with
-  both lengths. A text prompt
+  (resampled to 16 kHz). A clip that is too long is refused with both lengths. A text prompt
   gets the processor's run for each clip (begin marker, one `<|audio|>` per soft token, end
   marker) where it writes `<|audio|>`, else in front of the text; a token-ID prompt
   (`--prompt-ids`) must carry the expanded runs itself.
@@ -78,8 +81,16 @@ on audio prompts as on text and image prompts (measured below).
   go into the prompt's tiles as an image's do, but a tile may end inside a clip, because its rows
   attend backwards only. A follow-up turn may start inside a clip it sends again; kept prompts tell
   two clips of one length apart by a digest of their samples. The K/V, the readout and both
-  embedders stay BF16 with FP8 weights. On Direct, E2B and E4B
-  take text only: their audio encoder does not run there yet.
+  embedders stay BF16 with FP8 weights.
+- E2B and E4B on Direct-SCAL (`engine/gemma4/direct/audio.rs`): the host makes the log-mel frames and
+  the card does the rest, in three programs: the two subsampling stages with the projection behind them
+  (`ga_subsample`, `ga_lnrelu`), one layer, launched once per layer over weights a copy brings to where
+  the program reads them, and the output projection with its bias, the weightless norm and the embedder
+  (`ga_biasnorm`). Every program exists for 128, 256, 384, 512 and as many rows as the longest clip takes,
+  rounded up to 256 (768 for 30 s). The encoder is causal, so the rows behind the clip are left unread. The
+  bounds the checkpoint sets on the inputs and outputs of its projections are applied by the kernels on
+  both sides of each product, from one table a layer. The soft tokens then take the 12B's way into the
+  prompt. The encoder needs the image path loaded.
 - Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
   size, a request's admission, the 12B's token count) are in `gaudium/verified/gemma4_audio.bend`.
 
@@ -153,6 +164,56 @@ of the CLI. The clip is the one above, and "22 s" is that clip twice.
 - Not measured: two clips of one length in place of each other in a kept prompt (the two replies
   were about the text around the clip, so they prove nothing; a host test covers the comparison),
   and contexts above 32,768 with a clip.
+
+### E2B and E4B on Direct-SCAL (2026-12-23)
+
+Context 131,072, weights and K/V in BF16, the model's own drafter, images and audio both loaded, one
+load of the server a size. The encoder's soft tokens are compared with the CPU reference above. Speeds
+are of one card in one server; another host changes the host's part.
+
+| what | E2B | E4B |
+|---|---|---|
+| soft tokens against the reference, 88 / 188 / 275 rows: mean cosine | 0.99995 / 0.99991 / 0.99987 | 0.99994 / 0.99991 / 0.99987 |
+| the lowest row (in the 11 s clip, the sensitive point named above) | 0.984 | 0.986 |
+| the encoder on the card, 88 / 188 / 275 / 450 / 750 rows | 7.0 / 9.4 / 13.1 / 16.7 / 23.1 ms | 6.7 / 9.0 / 13.5 / 17.3 / 24.7 ms |
+| the log-mel frames on the host, the same clips | 6.3 / 5.7 / 9.5 / 10.9 / 11.1 ms | 4.2 / 3.3 / 7.8 / 12.6 / 10.6 ms |
+| replies to the reference's prompts, 3.5 s and 11 s | the reference's text | the reference's text |
+| log-probabilities against the reference, mean difference | 0.0004 and 0.023 | 0.037 and 0.030 |
+| drafted = K = 0 | 3.5 s, 11 s, picture and clip, clip and picture, two clips, and one sampled prompt | the same six |
+| decode after the 11 s clip, K = 0 and drafted | 3.6 and 1.5 ms a token | 6.2 and 1.6 ms a token |
+| card memory planned | 12.19 GiB | 19.00 GiB |
+| of it: weights, audio weights, vision weights, RoPE, drafter | 8.62, 0.55, 0.35, 0.25, 0.14 | 13.90, 0.55, 0.35, 0.25, 0.15 |
+| K/V, kept prompts; step, vision and audio workspace; session | 0.76, 0.09; 0.75, 0.28, 0.20; 0.19 | 2.04, 0.31; 0.77, 0.28, 0.20; 0.19 |
+
+95.25 GiB of the card were free before each load. The encoder gives the same bits on every program size
+that holds the clip.
+
+Time to the first token of a clip the server has not seen, in ms, seen by the client (which sends the WAV)
+and, in brackets, the encoder and the prompt alone. "Before" is the graph path with the log-mel frames made
+on one thread, on the same card with the driver 1.24.1; "now" is Direct with the driver 1.24.2:
+
+| clip | E2B before | E2B now | E4B before | E4B now |
+|---|---|---|---|---|
+| 3.5 s | 38.8 (14.3) | 25.4 (12.6) | 47.3 (19.0) | 29.6 (19.9) |
+| 7.5 s | 76.4 (20.9) | 29.6 (16.7) | 72.7 (25.5) | 41.3 (25.4) |
+| 11 s | 114.4 (31.3) | 44.4 (25.2) | 120.1 (38.9) | 63.7 (39.8) |
+| 18 s | 177.9 (42.4) | 75.2 (33.2) | 187.5 (52.6) | 81.4 (46.2) |
+| 22 s | 218.6 (52.5) | 85.6 (44.4) | 188.1 (65.2) | 106.9 (63.4) |
+| 30 s | 291.4 (65.6) | 89.3 (43.3) | 304.8 (81.6) | 125.3 (70.3) |
+
+- Most of the gain is the host's: the frames now come from tables and are shared out over up to eight
+  threads, with the same bits as before.
+- A 30 s clip (750 rows) is read and its words come back. With 0.3 s more behind it (758 rows) the request
+  gets a 400 that names both numbers; so do an MP3, a file that is no WAV and a mu-law WAV, and the
+  conversation goes on. A 31 s clip in an earlier turn is left out and the reply goes on without it.
+- A follow-up after a kept prompt has the reply of a full read, also with another clip of the same length.
+- After 2,000 tokens of a logbook, E2B answers about the logbook and not about the clip. It gave the same
+  replies on the graph path, so this is the model's own; E4B answers about the clip.
+- With FP8 weights (`--precision fp8`, the encoder and the K/V in BF16), one more load a size passes the same
+  checks. The 11 s reply is the reference's on both. The 3.5 s reply is too on E2B; E4B leaves out its last
+  full stop, where the reference's lead is 0.125 in log-probability. Card memory planned: 10.48 GiB and 15.37 GiB.
+  First token of a new 11 s clip: 43.9 ms and 61.9 ms.
+- Not measured: more than 2,500 tokens around a clip, several lanes.
 
 ## Not yet
 - `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.

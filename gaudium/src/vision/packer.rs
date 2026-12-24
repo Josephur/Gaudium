@@ -8,6 +8,7 @@
 //!   flip, exact in BF16), so the rotary product needs no on-card lane shuffle.
 //! - `V<l>_o_W|b`, `V<l>_fc1_W|b`, `V<l>_fc2_W|b`.
 //! - `V_m_n_w|b` (F32), `V_m_fc1_W|b`, `V_m_fc2_W|b`: the merger.
+//! - `V_d<k>_...`: the same of DeepStack merger `k`, whose norm is over the merged row.
 //!
 //! Host tables per image grid: bilinear position rows and the tower's 2-D rotary tables, both
 //! in the processor's merge order (2x2 patch blocks adjacent).
@@ -104,6 +105,16 @@ impl<'a> VisionPacker<'a> {
         Cow::Owned(out)
     }
 
+    /// The merger a weight belongs to, the width of its norm, and which of its weights it is.
+    fn merger<'n>(&self, name: &'n str) -> Option<(String, u64, &'n str)> {
+        if let Some(what) = name.strip_prefix("V_m_") {
+            return Some(("merger".into(), self.vs.hidden, what));
+        }
+        let (k, what) = name.strip_prefix("V_d")?.split_once('_')?;
+        let k: usize = k.parse().ok().filter(|&k| k < self.vs.deepstack.len())?;
+        Some((format!("deepstack_merger_list.{k}"), self.vs.merged_width(), what))
+    }
+
     /// Device bytes of the named vision weight.
     pub fn pack(&self, name: &str) -> Result<Cow<'a, [u8]>, String> {
         let vs = self.vs;
@@ -119,17 +130,19 @@ impl<'a> VisionPacker<'a> {
                 return self.raw("patch_embed.proj.weight", &[h, row])
             }
             "V_patch_b" => return self.raw("patch_embed.proj.bias", &[h]),
-            "V_m_n_w" => return self.as_f32("merger.norm.weight", h),
-            "V_m_n_b" => return self.as_f32("merger.norm.bias", h),
-            "V_m_fc1_W" => {
-                return self.raw("merger.linear_fc1.weight", &[mw, mw])
-            }
-            "V_m_fc1_b" => return self.raw("merger.linear_fc1.bias", &[mw]),
-            "V_m_fc2_W" => {
-                return self.raw("merger.linear_fc2.weight", &[out, mw])
-            }
-            "V_m_fc2_b" => return self.raw("merger.linear_fc2.bias", &[out]),
             _ => {}
+        }
+        if let Some((merger, norm, what)) = self.merger(name) {
+            let raw = |leaf: &str, shape: &[u64]| self.raw(&format!("{merger}.{leaf}"), shape);
+            return match what {
+                "n_w" => self.as_f32(&format!("{merger}.norm.weight"), norm),
+                "n_b" => self.as_f32(&format!("{merger}.norm.bias"), norm),
+                "fc1_W" => raw("linear_fc1.weight", &[mw, mw]),
+                "fc1_b" => raw("linear_fc1.bias", &[mw]),
+                "fc2_W" => raw("linear_fc2.weight", &[out, mw]),
+                "fc2_b" => raw("linear_fc2.bias", &[out]),
+                _ => Err(format!("unknown vision weight tensor '{name}'")),
+            };
         }
         let (layer, what) = parse_block_weight(name)
             .ok_or_else(|| format!("unknown vision weight tensor '{name}'"))?;

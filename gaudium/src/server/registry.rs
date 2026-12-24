@@ -16,6 +16,11 @@ static EDIT: Mutex<()> = Mutex::new(());
 /// checked on it because the next start begins there too.
 static BASE: std::sync::OnceLock<ServerConfig> = std::sync::OnceLock::new();
 
+/// The configuration a change is made to and checked on.
+pub(super) fn served(state: &AppState) -> &ServerConfig {
+    BASE.get().unwrap_or(&state.cfg)
+}
+
 fn root() -> Option<PathBuf> {
     std::env::var_os("GAUDIUM_MODEL_REGISTRY")
         .map(PathBuf::from)
@@ -323,7 +328,7 @@ pub(super) fn commit() -> Result<(), String> {
     Ok(())
 }
 
-fn heads(state: &AppState, id: &str) -> Result<(PathBuf, Vec<(String, String)>), String> {
+pub(super) fn heads(state: &AppState, id: &str) -> Result<(PathBuf, Vec<(String, String)>), String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
     let mut cfg = state.cfg.clone();
@@ -437,7 +442,7 @@ pub(super) fn handle(
         slot.switching_for.is_none()
             && matches!(slot.lifecycle, Lifecycle::Ready(_) | Lifecycle::Parked | Lifecycle::Failed(_))
     };
-    let served = BASE.get().unwrap_or(&state.cfg);
+    let served = served(state);
     if action == "context_limits" {
         // (the checks note which features a model can take, as its load does)
         if !settled() {

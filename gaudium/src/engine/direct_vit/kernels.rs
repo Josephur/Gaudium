@@ -2,8 +2,11 @@
 //!
 //! The kernels take their geometry from the tensors of each launch, so one text serves every
 //! tower. Each contract states what the reviewed text touches for a given launch.
-use super::plan::Form;
+use super::plan::{Form, Tower};
 use crate::engine::direct_abi::{pin, TableKernel};
+use crate::engine::direct_graph::exact;
+#[cfg(test)]
+use crate::engine::direct_graph::{rows_space, space, CORES};
 use crate::engine::gemma4::direct::kernels::GATED_GELU;
 use g2cf_exec::{
     arena::CACHE_LINE,
@@ -17,8 +20,6 @@ use g2cf_exec::{
     },
 };
 
-/// TPC cores of a Gaudi 2.
-pub(super) const CORES: u32 = 24;
 /// Channels a head owns in the projections: a bf16 vector.
 pub(super) const LANES: u32 = 128;
 /// Widest residual stream `vit_residual` holds in its local memory.
@@ -36,11 +37,15 @@ pub(super) const WIDE_JOIN: usize = 6;
 /// Keys of a row whose exponentials fit the local memory of `vit_softmax_held`.
 pub(super) const HELD_KEYS: u32 = 4096;
 
-/// The kernels of a tower's layers. Both tables name the same step in the same place.
-pub(super) fn table(form: Form) -> &'static [TableKernel] {
-    match form {
-        Form::PreNorm => &KERNELS,
-        Form::Sandwich => &SANDWICH,
+/// Values of a layer's table of bounds, pairs of a low and a high one ([`Tower::clips`]).
+pub(super) const BOUNDS: u32 = 64;
+
+/// The kernels of a tower's layers. All tables name the same step in the same place.
+pub(super) fn table(t: &Tower) -> &'static [TableKernel] {
+    match (t.form, t.clips) {
+        (Form::PreNorm, _) => &KERNELS,
+        (Form::Sandwich, false) => &SANDWICH,
+        (Form::Sandwich, true) => &CLIPPED,
     }
 }
 
@@ -97,6 +102,48 @@ static SANDWICH: [TableKernel; 7] = [
     WIDE_JOIN_KERNEL,
 ];
 
+/// [`SANDWICH`] of a tower with bounds. Every kernel that touches a projection's input or output reads
+/// the layer's table behind its other inputs, and takes the first pair it wants as its last scalar.
+static CLIPPED: [TableKernel; 7] = [
+    TableKernel {
+        file: "vit_normheads_clip_gaudi2.o",
+        pin: pin("f3b053666177c0c3c47821204497ba83331a775208b85f8e345ac9dc7a72a7bee85acaa16a3d8418880dd98c2b00da6c"),
+        operands: &[Input(Bf16), Input(F32), Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: |t, s, sp| clipped(normheads, 3, 1, t, s, sp),
+    },
+    SOFTMAX_KERNEL,
+    TableKernel {
+        file: "vit_join_clip_gaudi2.o",
+        pin: pin("ac3b38b7f133428a3010a67345c244b0f509e03c0efd77284ee21dea806795a42ad2ccdc91adcef696ce7ef0a79f7ffe"),
+        operands: &[Input(Bf16), Input(F32), Output(Bf16)],
+        scalars: 1,
+        validate: |t, s, sp| clipped(join, 1, 1, t, s, sp),
+    },
+    TableKernel {
+        file: "vit_sandwich_clip_gaudi2.o",
+        pin: pin("2bc200c361e3a8fd4da41e54cde0d8b78b72026138a9cde7f47fa032d53a7cfa069caa94772d6144bb9aa660f7f00a10"),
+        operands: &[Input(F32), Input(Bf16), Input(F32), Input(F32), Input(F32), Output(F32), Output(Bf16)],
+        scalars: 2,
+        validate: |t, s, sp| clipped(sandwich, 4, 2, t, s, sp),
+    },
+    TableKernel {
+        file: "ga_gelu_clip_gaudi2.o",
+        pin: pin("8946c6f30cc366db2ce44242a450e4e2a35d7fe5274de1685ff3d230d8bfe4caae8b0aa43940430d969ef112601f9bf6"),
+        operands: &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)],
+        scalars: 1,
+        validate: |t, s, sp| clipped(GATED_GELU.validate, 2, 3, t, s, sp),
+    },
+    HELD_SOFTMAX_KERNEL,
+    TableKernel {
+        file: "vit_join_wide_clip_gaudi2.o",
+        pin: pin("8e150b8b723eeec8a13544f483ce15230d2541ba59b613885aadbf111436c315748aefef1b2ff7a8e7997936a073c503"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 1,
+        validate: |t, s, sp| clipped(join_wide, 1, 1, t, s, sp),
+    },
+];
+
 static KERNELS: [TableKernel; 7] = [
     TableKernel {
         file: "vit_heads_gaudi2.o",
@@ -132,46 +179,6 @@ static KERNELS: [TableKernel; 7] = [
     HELD_SOFTMAX_KERNEL,
     WIDE_JOIN_KERNEL,
 ];
-
-/// An index space over `grid` from its origin, in boxes of `bx`.
-pub(super) fn space(grid: [u32; 2], bx: [u32; 2]) -> IndexSpace {
-    IndexSpace {
-        base: [0; 5],
-        grid: [grid[0], grid[1], 1, 1, 1],
-        box_size: [bx[0], bx[1], 1, 1, 1],
-        first_tpc: 0,
-    }
-}
-
-/// The rows of a launch split over the cores.
-pub(super) fn rows_space(rows: u32) -> IndexSpace {
-    space([rows, 1], [rows.div_ceil(CORES), 1])
-}
-
-/// Each tensor is a dense, line-aligned view of the given dimensions, the index space covers
-/// exactly `grid`, and an output shares no byte with another operand.
-fn exact(
-    t: &[Tensor],
-    dims: &[(Element, &[u32])],
-    outputs: usize,
-    grid: [u32; 2],
-    sp: &IndexSpace,
-) -> Result<(), PacketError> {
-    let dense = |t: &Tensor, el: Element, d: &[u32]| {
-        let bytes = d.iter().try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)));
-        d.iter().all(|&s| s > 0)
-            && t.buffer.address().is_multiple_of(CACHE_LINE)
-            && bytes == Some(t.buffer.bytes())
-            && Tensor::dense(t.buffer, d).ok() == Some(*t)
-    };
-    let first_output = dims.len() - outputs;
-    let pass = t.len() == dims.len()
-        && t.iter().zip(dims).all(|(t, &(el, d))| dense(t, el, d))
-        && sp.base == [0; 5]
-        && sp.grid == [grid[0], grid[1], 1, 1, 1]
-        && (first_output..t.len()).all(|o| (0..o).all(|i| !t[o].buffer.overlaps(t[i].buffer)));
-    if pass { Ok(()) } else { Err(PacketError::Job) }
-}
 
 fn lanes(n: u32) -> bool {
     n > 0 && n.is_multiple_of(LANES)
@@ -267,6 +274,23 @@ fn sandwich(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError>
     let [c, n, ..] = t.first().ok_or(PacketError::Job)?.size;
     check(lanes(c) && c <= MAX_WIDTH && s.len() == 1)?;
     exact(t, &[(F32, &[c, n]), (Bf16, &[c, n]), (F32, &[c]), (F32, &[c]), (F32, &[c, n]), (Bf16, &[c, n])], 2, [n, 1], sp)
+}
+
+type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
+
+/// The contract of a kernel's form with bounds: the plain one's without the table at operand `at` and
+/// the last scalar, the first of the `pairs` it reads there.
+// TODO(rusty-bends-overhaul): the kernel reads floats 2 first .. 2 (first + pairs) of the table, all
+// below BOUNDS, and no output overlaps the table.
+fn clipped(plain: Contract, at: usize, pairs: u32, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    let (&first, rest) = s.split_last().ok_or(PacketError::Job)?;
+    let table = *t.get(at).ok_or(PacketError::Job)?;
+    let others: Vec<Tensor> = t.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, t)| *t).collect();
+    check(table.buffer.address().is_multiple_of(CACHE_LINE)
+        && Tensor::dense(table.buffer, &[BOUNDS]).ok() == Some(table)
+        && first.checked_add(pairs).is_some_and(|end| end <= BOUNDS / 2)
+        && t[at + 1..].iter().all(|o| !o.buffer.overlaps(table.buffer)))?;
+    plain(&others, rest, sp)
 }
 
 // TODO(rusty-bends-overhaul): vit_gelu maps every vector of y {F, N} once.

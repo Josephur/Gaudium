@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, contextLine, contextStops, features, nearestStop, parseContext, profiles, slotContext, whenFree } from '../js/lib/setup.js';
+import { choose, contextLine, contextStops, features, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
+import { setupJobs } from '../js/lib/setupjob.js';
+import { HttpError, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
+import { ENGINE_READS, readEngine } from '../js/lib/api.js';
 
 const ids = ['Base', 'Base-DFlash2', 'Base-Long', 'Base-FP8', 'Other'];
 const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16' })),
@@ -32,8 +35,8 @@ test('a load waits for a busy engine, can be stopped, and reports every other er
   const fail = status => Object.assign(new Error('HTTP ' + status), { status });
   const run = (answers, stopAfter = Infinity) => {
     let calls = 0, waits = 0;
-    const out = whenFree(async () => { const a = answers[calls++]; if (a instanceof Error) throw a; return a; },
-      { waiting:() => {}, stopped:() => waits >= stopAfter, pause:async () => { waits++; } });
+    const out = persist(async () => { const a = answers[calls++]; if (a instanceof Error) throw a; return a; },
+      { busy:true, stopped:() => waits >= stopAfter, pause:async () => { waits++; } });
     return out.then(value => ({ value, calls }), error => ({ status:error.status, calls }));
   };
   assert.deepEqual(await run([fail(409), fail(409), 'ok']), { value:'ok', calls:3 });
@@ -74,4 +77,131 @@ test('the slider holds the offered sizes and the running one, and follows a type
   assert.equal(nearestStop(stops, 8192), 1);
   assert.equal(nearestStop(stops, 200000), 2);
   assert.deepEqual(contextStops(null, 8192), [8192]);
+});
+
+// ---------------------------------------------------------------------------------------------- the server away
+const reply = (status, body) => async () => new Response(body, { status });
+test('an away server is said in plain words everywhere, and only its own message is passed on', async () => {
+  for (const [status, body] of [[502, '<html>Bad gateway</html>'], [503, ''], [504, 'x'], [530, 'x']]) {
+    const e = await requestJson('/x', {}, reply(status, body)).catch(e => e);
+    assert.equal(e.message, UNREACHABLE); assert.ok(isUnreachable(e)); assert.equal(e.status, status);
+  }
+  const dropped = await requestJson('/x', {}, async () => { throw new TypeError('Failed to fetch'); }).catch(e => e);
+  assert.equal(dropped.message, UNREACHABLE); assert.ok(isUnreachable(dropped));
+  const own = await requestJson('/x', {}, reply(503, '{"error":{"message":"engine is parked"}}')).catch(e => e);
+  assert.equal(own.message, 'engine is parked'); assert.ok(!isUnreachable(own));
+  for (const status of [400, 404, 418, 500, 502, 503, 504, 599]) assert.doesNotMatch(new HttpError(status, null).message, /HTTP/);
+  const aborted = await requestJson('/x', {}, async () => { throw Object.assign(new Error('x'), { name:'AbortError' }); }).catch(e => e);
+  assert.ok(!isUnreachable(aborted), 'a stop by the user is no outage');
+});
+test('no other file of the app builds a bare HTTP code message', () => {
+  for (const f of ['app.js', 'lib/api.js', 'lib/net.js', 'lib/mcp.js', 'lib/setupjob.js', 'ui/setup.js', 'ui/dialogs.js', 'ui/dfusion.js']) {
+    assert.doesNotMatch(readFileSync(new URL('../js/' + f, import.meta.url), 'utf8'), /HTTP \$\{|HTTP ' ?\+/, f);
+  }
+});
+test('the screen itself can only read: every change goes through the job of its button', async () => {
+  const screen = readFileSync(new URL('../js/ui/setup.js', import.meta.url), 'utf8');
+  assert.match(screen, /import \{ UNREACHABLE, getDFusion, readEngine \} from '\.\.\/lib\/api\.js'/);
+  assert.doesNotMatch(screen, /fetch\(|loadModel|changeEngine|engineAction|setDFusion/);
+  assert.equal(screen.match(/jobs\.start\(/g).length, 1);
+  assert.deepEqual(ENGINE_READS, ['setup', 'management', 'heads', 'context_limits']);
+  for (const action of ['load', 'start', 'park', 'set_context', 'select_head', 'register']) await assert.rejects(readEngine(action), /not a read/);
+});
+
+// ---------------------------------------------------------------------------------------------- the button's job
+// A server in a few lines: `down` answers 502, a load takes `slow` reads of the engine record, a change restarts it.
+function server(over = {}) {
+  const s = { instance:1, resident:'A', state:'ready', load:null, left:0, down:0, slow:2, busy:0, context:{ A:4096, B:8192 }, refuse:() => '', posts:[], loseAnswer:false, ...over };
+  const gate = () => { if (s.down > 0) { s.down--; throw new HttpError(502, null); } };
+  const no = (status, message) => { throw new HttpError(status, { error:{ message } }); };
+  const setup = () => ({ instance:s.instance, profiles:Object.entries(s.context).map(([id, context]) => ({ id, context })) });
+  const record = () => ({ state:s.state, resident:s.resident, load:s.load && { ...s.load } });
+  s.api = {
+    read:async action => { gate(); return action === 'setup' ? setup() : { heads:[] }; },
+    change:async (action, data) => { gate(); s.posts.push([action, data]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
+      s.context[data.id] = data.context; s.instance++; s.down = 2; s.state = 'parked';
+      if (s.loseAnswer) { s.loseAnswer = false; throw new HttpError(502, null); } return { restarting:true }; },
+    load:async (model, disabled) => { gate(); s.posts.push(['load', model, disabled]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
+      if (!(s.resident === model && s.state === 'ready')) { s.load = { model, active:true, error:'' }; s.left = s.slow; }
+      return { status:record() }; },
+    engine:async () => { gate();
+      if (s.load?.active && --s.left <= 0) { const error = s.refuse(s.load.model, s.context[s.load.model]);
+        s.load = { ...s.load, active:false, error }; if (error) s.state = 'failed'; else { s.resident = s.load.model; s.state = 'ready'; } }
+      return record(); },
+    fusion:async () => ({ model:s.resident }), setFusion:async mode => { s.posts.push(['mode', mode]); },
+  };
+  s.seen = [];
+  s.jobs = setupJobs({ api:s.api, pause:async () => { s.tick?.(); }, onChange:job => job && s.seen.push(job.waiting || job.step || job.ended) });
+  return s;
+}
+const planB = { target:'B', label:'B', disabled:0, instance:1, edits:{} };
+test('a load runs to its end without the screen, through a server that goes away and comes back', async () => {
+  let s = server();
+  await s.jobs.start({ ...planB });
+  assert.equal(s.jobs.get().ended, 'ok'); assert.equal(s.resident, 'B'); assert.deepEqual(s.posts, [['load', 'B', 0]]);
+
+  // down when the button is pressed: it waits, says so, and loads when the server is back
+  s = server({ down:3 });
+  await s.jobs.start({ ...planB });
+  assert.equal(s.jobs.get().ended, 'ok'); assert.ok(s.seen.includes('server'));
+
+  // stopped in the middle of the load: the restarted server has forgotten it, so it is asked for again
+  s = server({ slow:3 }); let once = true;
+  s.tick = () => { if (once && s.load?.active) { once = false; s.load = null; s.state = 'parked'; s.instance++; s.down = 2; } };
+  await s.jobs.start({ ...planB });
+  assert.equal(s.jobs.get().ended, 'ok'); assert.equal(s.posts.length, 2); assert.equal(s.resident, 'B');
+
+  // a second press while it runs starts nothing
+  s = server(); const first = s.jobs.start({ ...planB });
+  assert.equal(s.jobs.start({ ...planB }), null); await first;
+});
+test('a busy engine is waited for, and the wait can be ended', async () => {
+  let s = server({ busy:2 });
+  await s.jobs.start({ ...planB });
+  assert.equal(s.jobs.get().ended, 'ok'); assert.ok(s.seen.includes('busy'));
+  s = server({ busy:99 }); s.tick = () => { if (s.posts.length === 3) s.jobs.stop(); };
+  await s.jobs.start({ ...planB });
+  assert.equal(s.jobs.get().ended, 'stopped'); assert.equal(s.resident, 'A');
+});
+test('a context change is sent once even when its answer is lost in the restart', async () => {
+  const s = server({ loseAnswer:true });
+  await s.jobs.start({ ...planB, context:16384, before:8192 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']);
+  assert.equal(s.context.B, 16384);
+});
+test('a context that does not fit shows the engine\'s numbers and goes back to the old size', async () => {
+  const why = 'needs 120.00 GiB of 95.25 GiB of card memory';
+  const s = server({ refuse:(m, ctx) => ctx > 8192 ? why : '' });
+  await s.jobs.start({ ...planB, context:1048576, before:8192 });
+  const job = s.jobs.get();
+  assert.equal(job.ended, 'error'); assert.ok(job.error.startsWith(why)); assert.match(job.error, /back at 8,192 tokens/);
+  assert.equal(s.context.B, 8192); assert.equal(s.resident, 'B');
+});
+test('a load that somebody else replaced is named, not repeated', async () => {
+  const s = server({ slow:3 });
+  s.tick = () => { if (s.load?.active && s.load.model === 'B') { s.load = { model:'C', active:false, error:'' }; s.resident = 'C'; s.state = 'ready'; } };
+  await s.jobs.start({ ...planB });
+  assert.match(s.jobs.get().error, /^C was loaded in between, by someone else/);
+  assert.equal(s.posts.length, 1);
+});
+
+// ---------------------------------------------------------------------------------------------- what the screen says
+test('a load names its model, its start and who started it', () => {
+  const of = load => loadInfo({ load }, 'me', 1000000, 1005000);
+  const mine = of({ model:'M', by:'screen', client:'me', active:true, for_s:40 });
+  assert.deepEqual([mine.mine, mine.by, mine.seconds, mine.at], [true, 'here', 45, 960000]);
+  assert.match(of({ model:'M', by:'screen', client:'other', active:true }).by, /another tab or browser, not by this screen/);
+  assert.match(of({ model:'M', by:'request', client:'', active:true }).by, /chat message or another request, not by this screen/);
+  assert.match(of({ model:'M', by:'program', client:'', active:true }).by, /another program/);
+  assert.equal(of(null), null); assert.equal(loadInfo(null, 'me', 0), null);
+});
+test('the context set for an entry and the model\'s own maximum are two numbers', () => {
+  const f = contextFacts({ context:262144, contextMax:1048576, modelMax:1048576, slots:1 });
+  assert.equal(f.set, 'Set to 262,144 tokens.'); assert.equal(f.model, "This model's own maximum is 1,048,576 tokens."); assert.equal(f.less, '');
+  const stops = contextStops(f, 262144);
+  assert.equal(stops.at(-1), 1048576, 'the scale ends at the model\'s maximum'); assert.ok(nearestStop(stops, 262144) < stops.length - 1);
+  assert.match(contextFacts({ context:524288, contextMax:524288, modelMax:262144, slots:2 }).set, /for all 2 slots together/);
+  assert.match(contextFacts({ context:4096, contextMax:8192, modelMax:262144 }).less, /This backend can be set to 8,192 at most/);
+  assert.equal(contextFacts({ context:40960, contextMax:40960, modelMax:40961 }).less, '', 'whole chunks are no limit of the backend');
 });

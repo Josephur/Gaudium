@@ -84,9 +84,9 @@ pub(super) fn launch_lanes(eng: &mut Gemma4Engine) -> Launch {
 /// The first prompt row of an image or an audio clip (`u64::MAX`: none). Its rows' keys depend
 /// on the media, not on the placeholder ids, so the radar keeps no summary from there on.
 fn first_media(eng: &Gemma4Engine, ids: &[i32]) -> u64 {
-    let image_pad = eng.vision.as_ref().map(|v| v.spec().image_token_id);
+    let image_pads = eng.vision.as_ref().map_or([-1; 2], |v| v.spec().pads());
     let audio_pad = eng.audio.as_ref().and_then(|_| eng.spec.gemma4.as_ref()).map(|g| g.audio_token_id);
-    audio::media_runs(ids, image_pad, audio_pad).iter().map(|r| r.start as u64).min().unwrap_or(u64::MAX)
+    audio::media_runs(ids, &image_pads, audio_pad).iter().map(|r| r.start as u64).min().unwrap_or(u64::MAX)
 }
 
 /// A request begins on `lane` (`Taps::begin_request`), before its prefill writes the lane's

@@ -21,6 +21,8 @@ import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall 
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
+import { setupJobs } from './lib/setupjob.js';
+import { loadInfo } from './lib/setup.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
@@ -38,7 +40,7 @@ export const store = createStore({
   settings: settings0, props: null, propsError: null, needKey: false, keyError: '',
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
-  hello: null, engine: null, engineAt: 0, telemetry: null, live: null, waterfall: null, events: 'connecting',
+  hello: null, engine: null, engineAt: 0, downSince: 0, job: null, telemetry: null, live: null, waterfall: null, events: 'connecting',
   query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
@@ -237,10 +239,12 @@ function friendlyError(e, { canCompact = true } = {}) {
     if (e.status === 401 || e.status === 403 && e.type === 'authentication_error') { set({ needKey: true, keyError: 'The key was not accepted.' }); return { message: 'The server needs an API key.', code: e.status }; }
     if (b && b.type === 'exceed_context_size_error') return { message: `This conversation (${fmtInt(b.n_prompt_tokens)} tokens) is longer than the context (${fmtInt(b.n_ctx)} tokens).`, code: 400, overflow: true, canCompact,
       hint: canCompact ? 'Compact the conversation and send it again, or start a new chat.' : 'Nothing before this message is left to compact: it is too long for the context by itself. Shorten it or remove an attachment.' };
+    if (e.unreachable) return { message: e.message, code: e.status, hint: 'Nothing is lost: send it again when the server is back.' };
     if (e.status === 503) return { message: e.message, code: 503, hint: 'The engine is parked or loading. Open “Engine & Model” to see its state and start it.' };
     return { message: e.message, code: e.status };
   }
-  return { message: /Failed to fetch|NetworkError|network/i.test(String(e && e.message)) ? 'The connection to the server was lost.' : String((e && e.message) || e), hint: 'Check that gaudium-server is running (gaudium-serve status).' };
+  if (api.isUnreachable(e)) return { message: api.UNREACHABLE, hint: 'Nothing is lost: send it again when the server is back.' };
+  return { message: String((e && e.message) || e) };
 }
 
 function finishSegment(seg, live, offered) {
@@ -668,12 +672,32 @@ async function loadProps() {
     try { const p = await api.getProps(); set({ props: p, propsError: null, needKey: false }); return; }
     catch (e) {
       if (e.status === 401 || e.status === 403) { set({ needKey: true }); return; }
-      set({ propsError: e.status === 503 ? 'The server is loading the model…' : `Cannot reach the server (${e.message}).` });
+      set({ propsError: api.isUnreachable(e) ? `${api.UNREACHABLE} This page tries again by itself.` : e.status === 503 ? 'The server is loading the model…' : e.message });
       await new Promise((r) => setTimeout(r, Math.min(5000, 1000 + i * 500)));
     }
   }
 }
 let events = null;
+// The state of the event stream. A stream that is down for a few seconds means the server is away (a restart, a stop, the network).
+const DOWN_MS = 3500;
+function onStream(state) {
+  const down = state === 'error' ? S().downSince || Date.now() : 0;
+  set({ events: state, downSince: down, ...(down ? { now: Date.now() } : {}) });
+}
+const serverDown = (s) => !!s.downSince && Math.max(s.now || 0, Date.now()) - s.downSince > DOWN_MS;
+const engineMoves = (e) => !!e && (!!(e.load && e.load.active) || !!e.switching_to || ['queued', 'loading', 'stopping'].includes(e.state));
+const setEngine = (e) => set({ engine: e, engineAt: Date.now() });
+// What the button of Engine & Model started: it goes on when that screen is closed, and the header shows it (lib/setupjob.js)
+const jobs = setupJobs({
+  api: { read: api.readEngine, change: api.changeEngine, load: api.loadModel, engine: api.getEngine, fusion: api.getDFusion, setFusion: (mode) => api.setDFusion('modes', mode) },
+  onEngine: setEngine,
+  onChange: (job) => {
+    set({ job });
+    if (!job || S().dialog === 'card') return;
+    if (job.ended === 'error') toast(`${job.plan.label} did not load. Open “Engine & Model” for the reason.`);
+    else if (job.ended) jobs.clear();
+  },
+});
 const hasDecodeProfile = (r) => !!(r && r.profile && r.profile.hbm);
 let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply awaiting its final profile
 const jobById = new Map();   // req_id -> job number from `request` events (bounded)
@@ -744,13 +768,15 @@ export async function boot() {
   onLibsReady(() => set({ tick: S().tick + 1, libs: (S().libs || 0) + 1 }));
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   mq.addEventListener('change', () => set({ themeKey: effectiveDark() ? 'd' : 'l' }));
-  setInterval(() => { if (S().streaming || (S().engine && (S().engine.state !== 'ready' || S().engine.busy)) || S().dialog === 'card') set({ now: Date.now() }); }, 1000);
+  setInterval(() => { if (S().streaming || (S().engine && (S().engine.state !== 'ready' || S().engine.busy)) || S().dialog === 'card' || S().downSince || S().job) set({ now: Date.now() }); }, 1000);
+  // a load is followed also where the event stream is slow or cut (a proxy, a restart)
+  setInterval(async () => { if (!document.hidden && (engineMoves(S().engine) || serverDown(S()))) { try { setEngine(await api.getEngine()); } catch { /* shown by the stream's state */ } } }, 3000);
   document.addEventListener('click', (e) => {   // code-block copy buttons (rendered markdown)
     const b = e.target.closest && e.target.closest('[data-copy]'); if (!b) return;
     const code = b.closest('.code').querySelector('code');
     navigator.clipboard.writeText(code ? code.innerText : '').then(() => { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200); }, () => toast('The browser refused the clipboard.'));
   });
-  events = api.connectEvents(onEvent, (state) => set({ events: state }));
+  events = api.connectEvents(onEvent, onStream);
   loadProps();
   const list = await db.listConversations();
   set({ convs: list });
@@ -787,19 +813,23 @@ function Hello({ hello, props, onPick, desc }) {
   </div>`;
 }
 
-function CardPill({ engine, hello, events, onClick, now, engineAt, precision }) {
+function CardPill({ engine, down, load, job, events, onClick, now, engineAt, precision }) {
   const e = engine || {};
-  const st = e.state || (events === 'error' ? 'offline' : 'connecting');
+  const st = down ? 'offline' : e.state || (events === 'error' ? 'offline' : 'connecting');
   const elapsed = Math.round((e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000));
   const bi = busyInfo(engine, engineAt, now);
-  const text = bi && st === 'ready'
+  const wait = !down && job && !job.ended && (job.waiting || !(load && load.active));   // the button's own work before and between loads
+  const text = wait ? `${job.plan.label}: ${job.waiting ? 'waiting to load' : 'setting up'}`
+    : !down && load && load.active ? `loading ${load.model} ${load.seconds} s`
+    : bi && st === 'ready'
     ? `${bi.kind === 'compile' ? 'compiling' : 'busy'} ${Math.round(bi.elapsed)} s`
-    : ({ ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'no event stream', connecting: 'connecting' }[st] || st);
-  const cls = bi && st === 'ready' ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' || st === 'offline' ? 'bad' : 'warn';
-  const title = bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
+    : ({ ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'server not reachable', connecting: 'connecting' }[st] || st);
+  const moves = wait || (!down && load && load.active);
+  const cls = moves || (bi && st === 'ready') ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' || st === 'offline' ? 'bad' : 'warn';
+  const title = down ? `${api.UNREACHABLE} This page tries again by itself.` : load && load.active ? `Loading ${load.model} since ${load.clock}, started ${load.by}` : bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
   return html`<button class="cardpill" onClick=${onClick} title=${title}>
-    <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping' || !!bi) && 'pulse')}></span>
-    <span class="label">${text}</span>${precision && st === 'ready' && !bi ? html`<span class="mono">${precision}</span>` : null}
+    <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping' || moves || !!bi) && 'pulse')}></span>
+    <span class="label">${text}</span>${precision && st === 'ready' && !bi && !moves ? html`<span class="mono">${precision}</span>` : null}
   </button>`;
 }
 
@@ -811,6 +841,7 @@ export function App() {
   const path = activePath(s.messages, s.conv.root);
   const st = s.streaming && s.streaming.convId === s.conv.id ? s.streaming : null;
   const busy = !!s.streaming;
+  const down = serverDown(s) || !!(s.job && !s.job.ended && s.job.waiting === 'server'), loading = loadInfo(s.engine, api.tabId(), s.engineAt, Math.max(s.now || 0, s.engineAt || 0));
   const ei = engineInfo();
   const desc = useMemo(() => modelDesc(s.hello, s.engine), [s.hello, s.engine && s.engine.info]);
   setDfName(dfFamilyName(desc));   // the df family's name in every method label below (DFlash or DFlash2: the drafter this engine loaded)
@@ -898,7 +929,7 @@ export function App() {
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
         <div class="title">${s.saved ? s.conv.title : 'New chat'}<small>${s.hello ? s.hello.model : ''}</small></div>
         ${xrayOffered() ? html`<button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE placement)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>` : null}
-        <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
+        <${CardPill} engine=${s.engine} down=${down} load=${loading} job=${s.job} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
       </header>
@@ -938,9 +969,9 @@ export function App() {
         greedyOnlyList=${ei.greedyOnly}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
-    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
-        onEngine=${status => set({ engine:status, engineAt:Date.now() })}
-        onAction=${async (a, m) => { try { const r = await api.engineAction(a, m); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
+    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}
+        jobs=${jobs} job=${s.job} loading=${loading} online=${!down}
+        onAction=${async (a) => { try { const r = await api.engineAction(a); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
     ${s.dialog === 'shortcuts' ? html`<${ShortcutsDialog} onClose=${() => set({ dialog: null })} />` : null}
     ${s.confirm ? html`<${ConfirmDialog} ...${s.confirm} onClose=${() => set({ confirm: null })} />` : null}
     ${s.needKey ? html`<${KeyDialog} error=${s.keyError} onSave=${(k) => { setSetting('apiKey', k); set({ needKey: false, keyError: '' }); loadProps(); if (events) events.reopen(); }} />` : null}

@@ -16,21 +16,35 @@ pub(super) struct Plans {
 }
 struct Width {
     rows: usize,
-    all: ProgramSet,
-    context: ProgramSet,
+    /// The whole drafter (`None` on the staging of several lanes, which reads prompts only).
+    all: Option<ProgramSet>,
+    /// Its reading of committed rows alone (`None` on a lane, whose prompts the staging reads).
+    context: Option<ProgramSet>,
     io: BTreeMap<String, Span>,
 }
 pub(super) struct Device {
     mem: Carve,
     /// The drafter's context rings and block state, which a request reset clears.
     clear: Span,
-    areas: [ResidentBuffer; 3],
+    /// The allocations of the drafter's own (what lies in the target's is not among them).
+    areas: Vec<ResidentBuffer>,
     widths: Vec<Width>,
     /// The context programs of a prompt tile wider than the drafter's own widths, one per
     /// [`SLICE`] of its rows.
     wide: Vec<(usize, Vec<ProgramSet>)>,
-    reset: reset::Reset,
+    /// (`None`: the lanes of a load start from a state of zeros they keep)
+    reset: Option<reset::Reset>,
     handles: Handles,
+}
+
+/// Which programs a width of the drafter gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Both,
+    /// The staging of several lanes.
+    Context,
+    /// A lane.
+    Full,
 }
 /// Rows of one drafter context program of a wider prompt tile.
 const SLICE: u64 = 64;
@@ -107,14 +121,63 @@ impl Plans {
         let weights = self.networks[0].storage.weights;
         [weights, self.slab - weights, self.tmp + self.taps]
     }
+    /// Bytes of a lane's own part, its context rings and block state.
+    pub(super) fn own_bytes(&self) -> u64 {
+        self.networks[0].storage.own()
+    }
+
+    /// The drafter of a load of several lanes: the staging's device, whose context programs join
+    /// with the prompt widths, and one of each lane for its verify widths. `owns`: the places of
+    /// their own parts in the model buffer, the staging's first. They run one at a time and share
+    /// the weights, the activations and the taps.
+    // TODO(rusty-bends-overhaul): no device writes another's own part, and what they share is
+    // written by a program before that program reads it.
+    pub(super) fn prepare_lanes(&self, s: &mut Session<'_, '_>, owns: &[Span], pairs: &[Vec<Pair<'_>>]) -> Result<(Device, Vec<Device>)> {
+        if owns.len() != pairs.len() + 1 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
+            return Err("draft lanes without their own places".into());
+        }
+        let weights = s.s.alloc_hbm(self.networks[0].storage.weights)?;
+        let (whole, taps) = (s.s.alloc_hbm(self.tmp)?, s.s.alloc_hbm(self.taps)?);
+        for b in [whole, taps] {
+            s.lease.before_program()?;
+            let zeros = vec![0; b.bytes().min(8 << 20) as usize];
+            for at in (0..b.bytes()).step_by(8 << 20) {
+                s.s.upload_range(b, at, &zeros[..(b.bytes() - at).min(8 << 20) as usize])?;
+            }
+        }
+        let areas = vec![weights, whole, taps];
+        let device = |own: Span| Device {
+            mem: Carve { weights: weights.span(), own, whole: whole.span(), taps: taps.span() },
+            clear: own,
+            areas: areas.clone(),
+            widths: Vec::new(),
+            wide: Vec::new(),
+            reset: None,
+            handles: Handles::new(),
+        };
+        let (staging, mut handles) = (device(owns[0]), Handles::new());
+        let mut lanes = Vec::new();
+        for (&own, pairs) in owns[1..].iter().zip(pairs) {
+            let mut dev = device(own);
+            for p in self.networks.iter().filter(|p| !prompt_only(p.geometry.rows)) {
+                dev.widths.push(self.width(s, pairs, &mut handles, dev.mem, p, Need::Full)?);
+            }
+            dev.verify(s)?;
+            lanes.push(dev);
+        }
+        Ok((Device { handles, ..staging }, lanes))
+    }
     pub(super) fn prepare(&self, s: &mut Session<'_, '_>) -> Result<Device> {
         let areas = [
             s.s.alloc_hbm(self.slab)?,
             s.s.alloc_hbm(self.tmp)?,
             s.s.alloc_hbm(self.taps)?,
         ];
+        let weights = self.networks[0].storage.weights;
+        let clear = self.networks[0].cleared(areas[0].span())?;
         let mem = Carve {
-            slab: areas[0].span(),
+            weights: areas[0].span().subspan(0, weights)?,
+            own: clear,
             whole: areas[1].span(),
             taps: areas[2].span(),
         };
@@ -123,42 +186,53 @@ impl Plans {
         // Only the target widths already loaded: the prompt widths join through `add_width`.
         let loaded: Vec<u64> = s.pairs.iter().map(|v| v.plan.rows).collect();
         for p in self.networks.iter().filter(|p| loaded.contains(&p.geometry.rows)) {
-            widths.push(self.width(s, &mut handles, mem, p)?);
+            let pairs = std::mem::take(&mut s.pairs);
+            let made = self.width(s, &pairs, &mut handles, mem, p, Need::Both);
+            s.pairs = pairs;
+            widths.push(made?);
         }
-        let clear = self.networks[0].cleared(mem.slab)?;
         let reset = reset::Reset::new(s, [clear, mem.whole, mem.taps], areas)
             .map_err(|e| format!("DFlash2 reset: {e}"))?;
         let dev = Device {
-            areas,
+            areas: areas.to_vec(),
             mem,
             clear,
             widths,
             wide: Vec::new(),
-            reset,
+            reset: Some(reset),
             handles,
         };
         dev.verify(s)?;
         Ok(dev)
     }
 
-    /// Both programs of the drafter at one loaded target width; on failure none stays prepared.
-    fn width(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mem: Carve, p: &DraftPlan) -> Result<Width> {
-        let v = &s
-            .pairs
+    /// The programs of the drafter at one loaded target width, one of `pairs`; on failure none
+    /// stays prepared.
+    fn width(&self, s: &mut Session<'_, '_>, pairs: &[Pair<'_>], handles: &mut Handles, mem: Carve, p: &DraftPlan, need: Need) -> Result<Width> {
+        let v = &pairs
             .iter()
             .find(|v| v.plan.rows == p.geometry.rows)
             .ok_or("width drift")?
             .bindings;
         let free = s.s.free_command_pages();
-        let all = drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Full)
-            .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?;
+        let all = match need {
+            Need::Context => None,
+            Need::Both | Need::Full => Some(
+                drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Full)
+                    .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?,
+            ),
+        };
         let free = s.s.free_command_pages();
-        let context = match drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Context) {
-            Ok(c) => c,
-            Err(e) => {
-                let e = format!("context T{} ({free} pages available): {e}", p.geometry.rows);
-                return super::super::cleanup::finish(Err(e.into()), "release draft program", s.s.release(all.dag));
-            }
+        let context = match need {
+            Need::Full => None,
+            Need::Both | Need::Context => match drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Context) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let e = format!("context T{} ({free} pages available): {e}", p.geometry.rows);
+                    let cleanup = super::super::cleanup::release_all(all, |a| s.s.release(a.dag));
+                    return super::super::cleanup::finish(Err(e.into()), "release draft program", cleanup);
+                }
+            },
         };
         let io = drafter::buffers(p, v, mem)?;
         Ok(Width {
@@ -177,9 +251,14 @@ impl Plans {
         let Some(p) = self.networks.iter().find(|p| p.geometry.rows == rows) else {
             return Ok(());
         };
-        let w = self.width(s, &mut dev.handles, dev.mem, p)?;
-        s.s.verify_program(&w.all.dag)?;
-        s.s.verify_program(&w.context.dag)?;
+        let need = if dev.reset.is_some() { Need::Both } else { Need::Context };
+        let pairs = std::mem::take(&mut s.pairs);
+        let made = self.width(s, &pairs, &mut dev.handles, dev.mem, p, need);
+        s.pairs = pairs;
+        let w = made?;
+        for p in w.programs() {
+            s.s.verify_program(&p.dag)?;
+        }
         dev.widths.push(w);
         Ok(())
     }
@@ -220,17 +299,17 @@ impl Plans {
             plan,
             spec,
             Some(readout),
-            dev.mem.slab,
+            dev.mem.weights,
             |name, dst, bytes| {
                 let write = || -> Result<()> {
                     s.lease.verify()?;
                     if !parts.insert(name.to_owned())
                         || bytes.len() as u64 != dst.bytes()
-                        || !dev.mem.slab.contains(dst)
+                        || !dev.mem.weights.contains(dst)
                     {
                         return Err("invalid draft target".into());
                     }
-                    let base = dst.address() - dev.mem.slab.address();
+                    let base = dst.address() - dev.mem.weights.address();
                     if base + dst.bytes() > plan.storage.weights {
                         return Err("drafter load would overwrite state".into());
                     }
@@ -279,6 +358,9 @@ impl Width {
             .copied()
             .ok_or_else(|| format!("missing draft tensor {name}").into())
     }
+    fn programs(&self) -> impl Iterator<Item = &ProgramSet> {
+        self.all.iter().chain(&self.context)
+    }
 }
 impl Device {
     fn width(&self, t: usize) -> Result<&Width> {
@@ -289,10 +371,11 @@ impl Device {
     }
     pub(super) fn verify(&self, s: &mut Session<'_, '_>) -> Result<()> {
         s.lease.verify()?;
-        self.reset.verify(s)?;
-        for v in &self.widths {
-            s.s.verify_program(&v.all.dag)?;
-            s.s.verify_program(&v.context.dag)?;
+        if let Some(reset) = &self.reset {
+            reset.verify(s)?;
+        }
+        for p in self.widths.iter().flat_map(Width::programs) {
+            s.s.verify_program(&p.dag)?;
         }
         for c in self.wide.iter().flat_map(|(_, slices)| slices) {
             s.s.verify_program(&c.dag)?;
@@ -300,23 +383,30 @@ impl Device {
         Ok(())
     }
 
-    /// Reads a full prompt tile wider than the drafter's widths as context, slice by slice.
+    /// Reads a full prompt tile wider than the drafter's widths as context, slice by slice, or a
+    /// block of such tiles one after another.
     // TODO(rusty-bends-overhaul): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
-    // the slices cover the tile once, in order.
+    // the slices of all tiles cover the rows once, in order.
     fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, rows: usize) -> Result<()> {
-        let (_, slices) = self.wide.iter().find(|(t, _)| *t == rows).ok_or("missing wide draft context")?;
-        if slices.len() * SLICE as usize != rows || l.pos.checked_add(rows).is_none_or(|end| end > l.limit) {
+        let tile = s.block.as_ref().filter(|b| b.rows == rows).map_or(rows, |b| b.part);
+        let (_, slices) = self.wide.iter().find(|(t, _)| *t == tile).ok_or("missing wide draft context")?;
+        if slices.len() * SLICE as usize != tile || !rows.is_multiple_of(tile) || l.pos.checked_add(rows).is_none_or(|end| end > l.limit) {
             return Err("invalid wide draft tile".into());
         }
         let cursor = self.width(SLICE as usize)?.at("cursor")?;
-        for (i, c) in slices.iter().enumerate() {
-            s.buf.put(s.s, cursor, &control(l.pos + i * SLICE as usize)?)?;
-            self.run(s, c)?;
+        for part in 0..rows / tile {
+            if let Some(block) = s.block.as_ref().filter(|b| b.rows == rows) {
+                block.show(s.s, part)?;
+            }
+            for (i, c) in slices.iter().enumerate() {
+                s.buf.put(s.s, cursor, &control(l.pos + part * tile + i * SLICE as usize)?)?;
+                self.run(s, c)?;
+            }
         }
         Ok(())
     }
     fn get(&self, s: &mut Session<'_, '_>, x: Span) -> Result<Vec<u8>> {
-        for b in self.areas {
+        for &b in &self.areas {
             if b.span().contains(x) {
                 return s.s.download_range(b, x.address() - b.address(), x.bytes());
             }
@@ -330,11 +420,11 @@ impl Device {
         [self.clear, self.mem.whole, self.mem.taps]
     }
     /// The allocations [`Self::kept`] lies in.
-    pub(super) fn areas(&self) -> [ResidentBuffer; 3] {
-        self.areas
+    pub(super) fn areas(&self) -> &[ResidentBuffer] {
+        &self.areas
     }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
-        self.reset.run(s)?;
+        self.reset.as_ref().ok_or("the lanes of a load start their own prompts")?.run(s)?;
         Ok(Lane::new(s))
     }
     fn run(&self, s: &mut Session<'_, '_>, p: &ProgramSet) -> Result<()> {
@@ -412,10 +502,10 @@ impl Device {
         let v = self.width(t)?;
         self.before(s, v, l, r, n, prime)?;
         if context_only {
-            self.run(s, &v.context)?;
+            self.run(s, v.context.as_ref().ok_or("a lane's drafter reads no prompt")?)?;
             return Ok(Vec::new());
         }
-        self.run(s, &v.all)?;
+        self.run(s, v.all.as_ref().ok_or("the staging drafts nothing")?)?;
         let next = words(&self.get(s, v.at("next_ids")?)?)?;
         let anchor = r.tokens[n - 1];
         if next.len() != 8

@@ -59,7 +59,8 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
 }
 
 /// Why a batched lane refuses a request before it takes a lane: images or audio, an empty prompt, a
-/// prompt that leaves no row for a reply, or a setting the link cannot carry.
+/// prompt that leaves no row for a reply, or a setting the link cannot carry. `widths`: the draft
+/// widths the lanes are loaded with.
 // TODO(rusty-bends-overhaul): an admitted request has no media and 1 <= prompt length < max_ctx.
 pub(crate) fn lane_refusal(
     short: &str,
@@ -67,9 +68,12 @@ pub(crate) fn lane_refusal(
     prompt_len: usize,
     max_ctx: u64,
     params: &GenParams,
+    widths: &[u64],
 ) -> Option<String> {
-    if let Some(what) = untransmitted(params, false, false) {
+    if let Some(what) = untransmitted(params, false, !widths.is_empty()) {
         Some(format!("batched {short} Direct does not support {what}"))
+    } else if let Err(e) = request_widths(widths, params) {
+        Some(e)
     } else if has_media || prompt_len == 0 || prompt_len as u64 >= max_ctx {
         Some(format!("invalid prompt, or images or audio, for batched {short} Direct"))
     } else {
@@ -114,9 +118,12 @@ pub struct BatchLaneAdmit {
 }
 
 /// Tokens emitted and lanes completed by a single `step_lanes` call.
+#[derive(Default)]
 pub struct BatchLaneStepResult {
     pub tokens: Vec<(usize, i32)>,
     pub dones: Vec<(usize, GenReport)>,
+    /// The drafts each lane verified, where several lanes draft.
+    pub drafted: Vec<(usize, u64)>,
 }
 
 /// Model-specific batch server operations executed inside the worker subprocess.
@@ -125,6 +132,10 @@ pub(crate) trait LaneServer {
     /// Prompt reuse as of the last finished request (`None`: this load keeps no position).
     fn prefix_stats(&self) -> Option<PrefixStats> {
         None
+    }
+    /// The same with the reuse of lane `lane`'s own last request.
+    fn prefix_stats_of(&self, _lane: usize) -> Option<PrefixStats> {
+        self.prefix_stats()
     }
     /// The image input of this load (`None`: it takes none).
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
@@ -149,6 +160,10 @@ pub(crate) trait LaneServer {
         None
     }
     fn clear_all(&mut self);
+    /// Work for the time between two requests; it ends soon after `stop` says that one waits.
+    fn idle(&mut self, _stop: &mut dyn FnMut() -> bool) -> Reply<()> {
+        Ok(())
+    }
     fn step_lanes(
         &mut self,
         admits: Vec<BatchLaneAdmit>,
@@ -226,6 +241,9 @@ struct Proxy {
     lanes: usize,
     ledger: [u64; 5],
     prefix: Option<PrefixStats>,
+    /// Which lane keeps which conversation. The server ends a lane session whenever no request is
+    /// left, and the lanes keep their rows, so this outlives the sessions.
+    homes: LaneHomes,
     /// Whether the worker bound the shared taps.
     tapped: bool,
     /// The drafter it loaded.
@@ -261,6 +279,8 @@ pub(crate) struct Features<'a> {
     /// What it runs with the drafter of `cfg.spec`: a request may pin one of its widths, or ask
     /// for none.
     pub drafter: Option<SpecInfo>,
+    /// Whether several lanes draft too.
+    pub lanes_draft: bool,
 }
 
 /// Starts a worker whose family binds no taps and takes no images.
@@ -291,7 +311,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    let Features { staged, taps: ask, vision, audio, drafter } = features;
+    let Features { staged, taps: ask, vision, audio, drafter, lanes_draft } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
@@ -302,7 +322,7 @@ where
     if lanes > 1 && (vision.is_some() || audio.is_some()) {
         return Err(format!("{} takes images and audio on one lane", profile.long_name));
     }
-    if lanes > 1 && drafter.is_some() {
+    if lanes > 1 && drafter.is_some() && !lanes_draft {
         return Err(format!("{} drafts on one lane", profile.long_name));
     }
     let checkpoint = drafter.as_ref().map(|d| {
@@ -331,9 +351,8 @@ where
     if let Some(root) = staged {
         direct_owner::profile_environment(&mut cmd, root);
     }
-    // One-lane prompt tiles alone take this switch, which is set for the whole server.
-    cmd.env_remove(super::qwen4::direct::PREFILL_COMMIT_ENV);
     let open = direct_owner::configure(&mut cmd, grant)?;
+    super::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0);
     if cfg.load_stop.asked() {
         return Err(super::direct_load::STOPPED.into());
     }
@@ -354,6 +373,7 @@ where
         lanes: lanes as usize,
         ledger: [0; 5],
         prefix: None,
+        homes: LaneHomes::new(lanes as usize),
         tapped: ask.is_some(),
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
@@ -378,6 +398,11 @@ where
         let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
         proxy.link.send_u64(park)?;
         proxy.link.send_u64(park_rows)?;
+        let (dir, save, limit, any_build) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+        proxy.link.send_path(&dir)?;
+        for word in [save, limit, any_build.into()] {
+            proxy.link.send_u64(word)?;
+        }
         let images = proxy.images.spec.is_some();
         proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
@@ -410,7 +435,10 @@ where
     match init {
         // Ready in the moment it was asked to stop: the proxy closes it as it drops.
         Ok(Ok(())) if cfg.load_stop.asked() => Err(super::direct_load::STOPPED.into()),
-        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => {
+            crate::media::native::loan::offer(proxy.child.id());
+            Ok(Box::new(proxy))
+        }
         Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => Err(e),
         Err(e) => Err(format!("start {} worker: {e}", profile.long_name)),
@@ -419,6 +447,7 @@ where
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        crate::media::native::loan::withdraw(self.child.id());
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
         direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
@@ -515,7 +544,7 @@ impl GenEngine for Proxy {
             return Ok(());
         }
         let input = self.audio.as_ref().ok_or_else(|| format!("{} was loaded without audio input", self.profile.long_name))?;
-        let clips: Vec<Clip> = clips.into_iter().map(Clip::from).collect();
+        let clips = clips.into_iter().map(|c| input.clip(c)).collect::<Reply<Vec<Clip>>>()?;
         input.validate(&clips)?;
         self.clips = clips;
         Ok(())
@@ -565,7 +594,7 @@ impl GenEngine for Proxy {
         // So is a prompt whose placeholder rows are not its media's: a user can type a placeholder.
         let rows = |n: usize| n as u64;
         let (of_images, of_clips): (Vec<u64>, Vec<u64>) = (images.iter().map(|i| rows(i.n_tokens())).collect(), clips.iter().map(|c| rows(c.tokens)).collect());
-        paired_runs(prompt, self.images.spec.as_ref().map(|s| s.image_token_id), self.audio.map(|a| a.pad), &of_images, &of_clips)?;
+        paired_runs(prompt, &self.images.spec.as_ref().map_or([-1; 2], |s| s.pads()), self.audio.map(|a| a.pad), &of_images, &of_clips)?;
         let mut control = Control::new(p, prompt.len());
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
@@ -622,6 +651,7 @@ impl GenEngine for Proxy {
                         self.link.recv_acceptance(&mut report)?;
                         self.link.recv_reuse(&mut report)?;
                         self.prefix = self.link.recv_prefix()?;
+                        report.host_tier = self.prefix.and_then(|p| p.tier());
                         self.images.report = self.link.recv_vision_report()?;
                         return Ok(Ok(report));
                     }
@@ -670,8 +700,9 @@ impl GenEngine for Proxy {
         let mut prompt_lens = vec![0u64; b];
         let mut generated = vec![0u64; b];
         let mut lane_steps = vec![LaneSteps::default(); b];
+        // the drafts each lane verified and kept
+        let mut drafts = vec![[0u64; 2]; b];
         let mut exclusive_active = false;
-        let mut homes = LaneHomes::new(b);
 
         let res = (|| -> Reply<()> {
             self.link
@@ -732,6 +763,7 @@ impl GenEngine for Proxy {
                                 job.prompt.len(),
                                 self.max_ctx,
                                 &job.params,
+                                self.drafter.as_ref().map_or(&[], |d| &d.draft_k),
                             ) {
                                 (job.out)(LaneOut::Done(Box::new(LaneDone {
                                     report: Err(err),
@@ -743,9 +775,9 @@ impl GenEngine for Proxy {
                             }
                             // A conversation goes on in the lane that keeps its rows.
                             let free = |l: usize| active[l].is_none();
-                            let home = if self.prefix.is_some() { homes.choose(&job.prompt, free) } else { (0..b).find(|&l| free(l)) };
+                            let home = if self.prefix.is_some() { self.homes.choose(&job.prompt, free) } else { (0..b).find(|&l| free(l)) };
                             let free_idx = home.ok_or("no lane is free")?;
-                            homes.give(free_idx, &job.prompt);
+                            self.homes.give(free_idx, &job.prompt);
                             (job.out)(LaneOut::Started {
                                 lane: free_idx,
                                 steps: true,
@@ -753,6 +785,7 @@ impl GenEngine for Proxy {
                             prompt_lens[free_idx] = job.prompt.len() as u64;
                             generated[free_idx] = 0;
                             lane_steps[free_idx] = LaneSteps::default();
+                            drafts[free_idx] = [0; 2];
                             controls[free_idx] = Control::new(&job.params, job.prompt.len());
                             if controls[free_idx].is_some() {
                                 mask |= 1u64 << free_idx;
@@ -804,7 +837,11 @@ impl GenEngine for Proxy {
                 if let Err(e) = send_res {
                     return Err(format!("{short} batch worker send: {e}"));
                 }
-                let mut pending = mask;
+                // Rows picked of a lane whose tokens are still to come: a verify step has several.
+                // TODO(rusty-bends-overhaul): row i of a step is picked at output index generated + i,
+                // and a lane whose rows the parent picks emits no token it did not pick.
+                let mut picked = vec![0u64; b];
+                let most = self.drafter.as_ref().and_then(|d| d.draft_k.iter().max()).map_or(1, |k| k + 1);
                 let code = loop {
                     let tag = self.link.code().map_err(|e| e.to_string())?;
                     if tag != ROW {
@@ -815,10 +852,9 @@ impl GenEngine for Proxy {
                         .get(lane)
                         .and_then(Option::as_ref)
                         .ok_or("inactive readout lane")?;
-                    if pending & (1u64 << lane) == 0 {
+                    if mask & (1u64 << lane) == 0 || picked[lane] >= most {
                         return Err("unexpected host row".into());
                     }
-                    pending &= !(1u64 << lane);
                     controls[lane]
                         .as_mut()
                         .ok_or("missing host picker")?
@@ -826,24 +862,39 @@ impl GenEngine for Proxy {
                             &mut self.link,
                             &job.params,
                             self.spec.vocab,
-                            prompt_lens[lane] + generated[lane],
+                            prompt_lens[lane] + generated[lane] + picked[lane],
                             self.profile.predicted_position,
                         )
                         .map_err(|e| e.to_string())?;
+                    picked[lane] += 1;
                 };
                 match code {
                     LANE_STEP_RESULT => {
                         let n_toks = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        let mut stepped = vec![0u64; b];
                         for _ in 0..n_toks {
                             let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
                             let tok = self.link.recv_i32().map_err(|e| e.to_string())?;
                             if let Some(job) = active.get_mut(idx).and_then(|s| s.as_mut()) {
-                                if pending & (1u64 << idx) != 0 {
-                                    return Err("missing batch readout".into());
+                                if mask & (1u64 << idx) != 0 {
+                                    picked[idx] = picked[idx].checked_sub(1).ok_or("missing batch readout")?;
                                 }
                                 generated[idx] += 1;
+                                stepped[idx] += 1;
                                 (job.out)(LaneOut::Token(tok));
-                                lane_steps[idx].report(generated[idx], 0, 0, &mut job.out);
+                            }
+                        }
+                        let n_drafts = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        for _ in 0..n_drafts {
+                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                            let n = self.link.recv_u64().map_err(|e| e.to_string())?;
+                            let [tried, kept] = drafts.get_mut(idx).ok_or("drafts of no lane")?;
+                            *tried += n;
+                            *kept += n.min(stepped[idx].saturating_sub(1));
+                        }
+                        for (idx, slot) in active.iter_mut().enumerate().filter(|(idx, _)| stepped[*idx] > 0) {
+                            if let Some(job) = slot {
+                                lane_steps[idx].report(generated[idx], drafts[idx][0], drafts[idx][1], &mut job.out);
                             }
                         }
                         let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
@@ -856,6 +907,7 @@ impl GenEngine for Proxy {
                             self.link.recv_acceptance(&mut report).map_err(|e| e.to_string())?;
                             self.link.recv_reuse(&mut report).map_err(|e| e.to_string())?;
                             self.prefix = self.link.recv_prefix().map_err(|e| e.to_string())?;
+                            report.host_tier = self.prefix.and_then(|p| p.tier());
                             if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
                                 mask &= !(1u64 << idx);
                                 let error = controls[idx].take().and_then(|c| c.error);
@@ -1046,6 +1098,7 @@ fn serve_open_in(
         }
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
+        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? != 0);
         let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
         let audio_tokens = link.recv_u64()?;
         let ask = taps::Ask::read(&mut link.read)?;
@@ -1066,6 +1119,7 @@ fn serve_open_in(
         cfg.audio_max_tokens = audio_tokens;
         // What the parent planned and admitted: nothing else is parked here.
         cfg.park_told = Some(park);
+        cfg.prompt_store = crate::prompt_store::from_frame(store);
         if profile.dense_conversion {
             direct_owner::recv_weight_files(link, &mut cfg)?;
         }
@@ -1128,6 +1182,7 @@ fn serve_on_link(
         ));
     }
     loop {
+        srv.idle(&mut || link.waiting())?;
         let code = match link.code() {
             Ok(c) => c,
             Err(_) => break,
@@ -1214,13 +1269,18 @@ fn serve_session(
                         link.send_u64(lane as u64)?;
                         link.send_i32(tok)?;
                     }
+                    link.send_u64(step.drafted.len() as u64)?;
+                    for &(lane, n) in &step.drafted {
+                        link.send_u64(lane as u64)?;
+                        link.send_u64(n)?;
+                    }
                     link.send_u64(step.dones.len() as u64)?;
                     for (lane, report) in &step.dones {
                         link.send_u64(*lane as u64)?;
                         link.send_base_report(report, true)?;
                         link.send_acceptance(report)?;
                         link.send_reuse(report)?;
-                        link.send_prefix(srv.prefix_stats())?;
+                        link.send_prefix(srv.prefix_stats_of(*lane))?;
                     }
                     link.flush()
                 })();
@@ -1325,14 +1385,14 @@ mod tests {
     #[test]
     fn lanes_refuse_images_and_prompts_without_room_but_take_long_prompts() {
         let p = GenParams { max_new: 1, ..Default::default() };
-        let refuse = |images, len, ctx| lane_refusal("MG", images, len, ctx, &p);
+        let refuse = |images, len, ctx| lane_refusal("MG", images, len, ctx, &p, &[]);
         assert!(refuse(true, 10, 32_768).is_some_and(|e| e.contains("images or audio")));
         assert!(refuse(false, 0, 32_768).is_some());
         assert!(refuse(false, 32_768, 32_768).is_some());
         assert_eq!(refuse(false, 32_767, 32_768), None);
         assert_eq!(refuse(false, 131_071, 131_072), None);
         let spec = GenParams { spec_k: Some(2), ..p.clone() };
-        assert!(lane_refusal("MG", false, 10, 4096, &spec).is_some_and(|e| e.contains("K=0")));
+        assert!(lane_refusal("MG", false, 10, 4096, &spec, &[]).is_some_and(|e| e.contains("K=0")));
     }
 
     #[test]
@@ -1443,7 +1503,7 @@ mod tests {
         }
 
         fn prefix_stats(&self) -> Option<PrefixStats> {
-            Some(PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+            Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1)))
         }
 
         fn clear_all(&mut self) {
@@ -1476,7 +1536,7 @@ mod tests {
                 r.method = "fake-batch".into();
                 dones.push((admit.lane, r));
             }
-            Ok(BatchLaneStepResult { tokens, dones })
+            Ok(BatchLaneStepResult { tokens, dones, ..Default::default() })
         }
     }
 
@@ -1531,12 +1591,12 @@ mod tests {
             let end = |out: Vec<i32>, cancelled| GenReport { generated_tokens: out, stopped_by_cancel: cancelled, ..Default::default() };
             if cancels.contains(&0) {
                 let (_, _, out) = self.lane.take().ok_or("no lane to cancel")?;
-                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![(0, end(out, true))] });
+                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![(0, end(out, true))], ..Default::default() });
             }
             let (p, n, out) = self.lane.as_mut().ok_or("no lane")?;
             *n += 1;
             if *n <= self.quiet {
-                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![] });
+                return Ok(BatchLaneStepResult { tokens: vec![], dones: vec![], ..Default::default() });
             }
             let tok = if host.needs(0) {
                 let row: Vec<u8> = [0.0f32, 2.0, 1.0, 0.5].iter().flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes()).collect();
@@ -1553,8 +1613,161 @@ mod tests {
             }
             out.push(tok);
             let dones = if out.len() as u64 >= p.max_new { vec![(0, end(self.lane.take().unwrap().2, false))] } else { vec![] };
-            Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones })
+            Ok(BatchLaneStepResult { tokens: vec![(0, tok)], dones, ..Default::default() })
         }
+    }
+
+    /// The parent's side of a worker behind `link`, whose hello is read.
+    fn proxy_on(profile: WorkerProfile, link: Link, lanes: usize) -> Proxy {
+        let mut spec = crate::engine::gemma4::tests::b12();
+        spec.vocab = 4;
+        Proxy {
+            profile,
+            link,
+            // `Drop` waits for a child: one that has already ended.
+            child: Command::new("true").spawn().unwrap(),
+            spec,
+            max_ctx: 4096,
+            lanes,
+            ledger: [0; 5],
+            prefix: None,
+            homes: LaneHomes::new(lanes),
+            tapped: true,
+            drafter: None,
+            images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
+            audio: None,
+            clips: vec![],
+            teardown: Teardown::default(),
+            broken: false,
+        }
+    }
+
+    /// The server ends a session whenever no request is left: the next one still knows which lane keeps
+    /// which conversation, so a new one takes an empty lane and a follow-up goes home.
+    #[test]
+    fn a_later_session_knows_what_the_lanes_keep() {
+        struct Once(Option<LaneJob>);
+        impl LaneFeed for Once {
+            fn head(&mut self, _idle: bool) -> FeedHead {
+                if self.0.is_some() { FeedHead::Job { exclusive: false } } else { FeedHead::End }
+            }
+            fn take(&mut self) -> Option<LaneJob> {
+                self.0.take()
+            }
+            fn lanes(&mut self, _view: &[LaneView]) {}
+        }
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: 1,
+            worker_arg: "--test-batch-worker",
+            long_name: "Test Direct batch",
+            short_name: "TEST",
+            stock_environment: false,
+            dense_conversion: false,
+            predicted_position: false,
+        };
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut FakeServer { ledger: [0; 5], clears: 0 })
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+        let prefix = link.recv_prefix().unwrap();
+        let mut proxy = proxy_on(PROFILE, link, 3);
+        proxy.prefix = prefix;
+        let mut lane_of = |prompt: Vec<i32>| {
+            let at = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let seen = at.clone();
+            let out = Box::new(move |ev| match ev {
+                LaneOut::Started { lane, .. } => seen.store(lane, Ordering::SeqCst),
+                LaneOut::Done(d) => assert!(d.report.is_ok()),
+                _ => {}
+            });
+            let job = LaneJob { id: 1, prompt, params: GenParams::default(), images: None, audio: None, cancel: Arc::default(), out };
+            proxy.serve_lanes(&mut Once(Some(job))).unwrap();
+            at.load(Ordering::SeqCst)
+        };
+        let (a, b) = (vec![1; 900], vec![2; 800]);
+        assert_eq!([&a, &b].map(|p| lane_of(p.clone())), [0, 1]);
+        assert_eq!([[a, vec![3; 9]].concat(), [b, vec![3; 9]].concat(), vec![3; 700]].map(&mut lane_of), [0, 1, 2]);
+        drop(proxy);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// Lanes that draft have several tokens a step: the parent picks each of their rows at its own
+    /// place in the reply, and counts what was drafted and kept.
+    #[test]
+    fn a_step_of_a_drafting_lane_picks_several_rows_and_reports_its_drafts() {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: 1,
+            worker_arg: "--test-batch-worker",
+            long_name: "Test Direct batch",
+            short_name: "TEST",
+            stock_environment: false,
+            dense_conversion: false,
+            predicted_position: false,
+        };
+        /// Three rows a step, each picked by the parent.
+        struct Three;
+        impl LaneServer for Three {
+            fn hbm_bytes(&self) -> [u64; 5] {
+                [0; 5]
+            }
+            fn clear_all(&mut self) {}
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                assert_eq!(admits[0].params.spec_k, Some(3));
+                let row: Vec<u8> = [0.0f32, 2.0, 1.9, 1.8].iter().flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes()).collect();
+                let picks: Vec<i32> = (0..3).map(|_| host.pick_row(1, 0, &row, 4, 4).unwrap().unwrap()).collect();
+                let tokens = picks.iter().map(|&t| (1, t)).collect();
+                let report = GenReport { generated_tokens: picks, drafted: 3, draft_accepted: 2, ..Default::default() };
+                Ok(BatchLaneStepResult { tokens, dones: vec![(1, report)], drafted: vec![(1, 3)] })
+            }
+        }
+        struct Once(Option<LaneJob>);
+        impl LaneFeed for Once {
+            fn head(&mut self, _idle: bool) -> FeedHead {
+                if self.0.is_some() { FeedHead::Job { exclusive: false } } else { FeedHead::End }
+            }
+            fn take(&mut self) -> Option<LaneJob> {
+                self.0.take()
+            }
+            fn lanes(&mut self, _view: &[LaneView]) {}
+        }
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut Three));
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+        link.recv_prefix().unwrap();
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        // (lane 0 keeps another conversation, so this one takes lane 1)
+        proxy.homes.give(0, &[9; 600]);
+        proxy.prefix = Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1)));
+        proxy.drafter = Some(SpecInfo { method: "dflash2", draft_k: vec![1, 3, 7], samples: true, tree: None, drafter_matrix: None });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ask = |k: u64| {
+            let seen = events.clone();
+            let out = Box::new(move |ev| {
+                seen.lock().unwrap().push(match ev {
+                    LaneOut::Started { lane, .. } => format!("lane {lane}"),
+                    LaneOut::Token(t) => format!("token {t}"),
+                    LaneOut::Step { emitted, drafted, accepted } => format!("step {emitted} {drafted} {accepted}"),
+                    LaneOut::Done(d) => d.report.map_or_else(|e| e, |r| format!("done {:?}", r.generated_tokens)),
+                    LaneOut::PromptCached(n) => format!("cached {n}"),
+                });
+            });
+            // (a repetition penalty: the pick of a row depends on the rows before it)
+            let penalties = crate::sampler_penalty::Penalties { presence: 0.15, ..crate::sampler_penalty::Penalties::for_vocab(4) };
+            let params = GenParams { spec_k: Some(k), penalties, temperature: 0.0, ..Default::default() };
+            let job = LaneJob { id: 1, prompt: vec![0; 700], params, images: None, audio: None, cancel: Arc::default(), out };
+            proxy.serve_lanes(&mut Once(Some(job))).unwrap();
+            std::mem::take(&mut *events.lock().unwrap())
+        };
+        assert_eq!(ask(3), ["lane 1", "token 1", "token 2", "token 1", "step 2 3 2", "done [1, 2, 1]"]);
+        // A width that is not loaded is refused before the lane is taken.
+        assert!(matches!(&ask(2)[..], [e] if e.contains("draft width 2")));
+        drop(proxy);
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1581,26 +1794,7 @@ mod tests {
             link.recv_u64().unwrap();
         }
         assert!(link.recv_prefix().unwrap().is_none());
-        let mut spec = crate::engine::gemma4::tests::b12();
-        spec.vocab = 4;
-        let mut proxy = Proxy {
-            profile: PROFILE,
-            link,
-            // `Drop` waits for a child: one that has already ended.
-            child: Command::new("true").spawn().unwrap(),
-            spec,
-            max_ctx: 4096,
-            lanes: 1,
-            ledger: [0; 5],
-            prefix: None,
-            tapped: true,
-            drafter: None,
-            images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
-            audio: None,
-            clips: vec![],
-            teardown: Teardown::default(),
-            broken: false,
-        };
+        let mut proxy = proxy_on(PROFILE, link, 1);
         let plain = |max_new| GenParams { max_new, ..Default::default() };
         let penal = |max_new| GenParams {
             logprobs: Some(crate::logprobs::LogprobTap::new(1)),
@@ -1674,7 +1868,7 @@ mod tests {
         }
         assert_eq!(got_ledger, ledger);
         assert_eq!(client.recv_u64()?, PROFILE.version);
-        let reuse = PrefixStats::of_words([8, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let reuse = PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1));
         assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
 
         // Single-shot GENERATE round trip.
@@ -1707,6 +1901,7 @@ mod tests {
         assert_eq!(client.recv_u64()?, 1);
         assert_eq!(client.recv_u64()?, 1);
         assert_eq!(client.recv_i32()?, 42);
+        assert_eq!(client.recv_u64()?, 0);
         assert_eq!(client.recv_u64()?, 2);
         assert_eq!(client.recv_u64()?, 0);
         let mut cancelled = client.recv_base_report(None)?;

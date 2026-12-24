@@ -183,7 +183,7 @@ impl Conn {
     }
 
     /// The connection is dead in both directions: nobody can read a reply.
-    fn dead(&self) -> bool {
+    pub(super) fn dead(&self) -> bool {
         match &self.io {
             Io::Plain(s) => poll_now(s) & (POLLHUP | POLLERR) != 0,
             Io::Tls(s) => poll_now(lock(s).tcp()) & (POLLHUP | POLLERR) != 0,

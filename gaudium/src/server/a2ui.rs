@@ -23,6 +23,8 @@ use std::time::SystemTime;
 pub const REQUEST_FIELD: &str = "gaudium_a2ui";
 /// The protocol version the instructions teach.
 pub const VERSION: &str = "1.0";
+/// The media type of an A2UI message list.
+pub const MEDIA_TYPE: &str = "application/a2ui+json";
 /// The one catalog the instructions describe (the protocol's basic catalog).
 pub const BASIC_CATALOG_ID: &str =
     "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
@@ -233,8 +235,9 @@ pub enum Applied {
 }
 
 /// The client's catalog identifiers, or `None` when the request does not ask for A2UI.
-/// Accepted forms: `true` (the basic catalog), `{"supportedCatalogIds": [...]}`, and the
-/// protocol's capability object `{"1.0": {"supportedCatalogIds": [...]}}`.
+/// Accepted forms: the protocol's capability object `{"1.0": {"supportedCatalogIds": [...]}}`,
+/// its inner object alone, and `true` (the basic catalog). A capability object that names only
+/// other protocol versions shares no catalog with this server (an empty list).
 fn declared_catalogs(body: &JsonValue) -> Result<Option<Vec<String>>, String> {
     let bad = || {
         format!(
@@ -250,6 +253,7 @@ fn declared_catalogs(body: &JsonValue) -> Result<Option<Vec<String>>, String> {
     let caps = match field.get(VERSION) {
         Some(v @ JsonValue::Object(_)) => v,
         Some(_) => return Err(bad()),
+        None if only_other_versions(field) => return Ok(Some(Vec::new())),
         None => field,
     };
     let Some(ids) = caps.get("supportedCatalogIds").and_then(JsonValue::as_array) else {
@@ -263,6 +267,17 @@ fn declared_catalogs(body: &JsonValue) -> Result<Option<Vec<String>>, String> {
         }
     }
     Ok(Some(out))
+}
+
+/// Whether every key of a capability object is a protocol version (`0.9`, `v0.9.1`, `2.0`) with an
+/// object under it.
+fn only_other_versions(field: &JsonValue) -> bool {
+    let version = |k: &str| {
+        let k = k.strip_prefix('v').unwrap_or(k);
+        k.contains('.') && k.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(field, JsonValue::Object(entries) if !entries.is_empty()
+        && entries.iter().all(|(k, v)| version(k) && matches!(v, JsonValue::Object(_))))
 }
 
 fn is_system(msg: &JsonValue) -> bool {
@@ -303,7 +318,7 @@ pub fn apply(enabled: bool, body: &JsonValue) -> Result<Applied, String> {
     if policy.notes() {
         return Ok(Applied::Unchanged {
             note: Some(format!(
-                "{REQUEST_FIELD} (no catalog in common; this server writes for {BASIC_CATALOG_ID})"
+                "{REQUEST_FIELD} (no catalog in common; this server writes A2UI {VERSION} for {BASIC_CATALOG_ID})"
             )),
         });
     }
@@ -348,15 +363,20 @@ pub fn apply(enabled: bool, body: &JsonValue) -> Result<Applied, String> {
     Ok(Applied::Injected(new_body))
 }
 
-/// What the server offers (the protocol's agent capabilities, plus how to ask for them here), as
-/// the `a2ui` object of `/props` and the body of `GET /gaudium/a2ui`.
+/// What the server offers (the protocol's agent capabilities under the version's key, plus how to
+/// ask for them here), as the `a2ui` object of `/props` and the body of `GET /gaudium/a2ui`.
 pub fn capabilities_json(enabled: bool, with_instructions: bool) -> String {
+    let caps = format!(
+        "\"supportedCatalogIds\":[{}],\"acceptsInlineCatalogs\":false",
+        quote_json(BASIC_CATALOG_ID)
+    );
     let mut out = format!(
         "{{\"enabled\":{enabled},\"version\":{},\"request_field\":{},\"block_tag\":\"a2ui-json\",\
-         \"supportedCatalogIds\":[{}],\"acceptsInlineCatalogs\":false",
+         \"media_type\":{},{}:{{{caps}}},{caps}",
         quote_json(VERSION),
         quote_json(REQUEST_FIELD),
-        quote_json(BASIC_CATALOG_ID),
+        quote_json(MEDIA_TYPE),
+        quote_json(VERSION),
     );
     if with_instructions {
         out.push_str(",\"instructions\":");
@@ -506,6 +526,8 @@ mod tests {
             ",\"gaudium_a2ui\":{\"supportedCatalogIds\":\"basic\"}",
             ",\"gaudium_a2ui\":{\"supportedCatalogIds\":[1]}",
             ",\"gaudium_a2ui\":{\"1.0\":true}",
+            ",\"gaudium_a2ui\":{\"0.9\":true}",
+            ",\"gaudium_a2ui\":{\"0.9\":{},\"catalogs\":{}}",
         ] {
             assert!(apply(true, &body(extra, USER))
                 .unwrap_err()
@@ -522,6 +544,14 @@ mod tests {
         match apply(true, &body(other, USER)).unwrap() {
             Applied::Unchanged { note: Some(n) } => assert!(n.contains("no catalog in common")),
             other => panic!("{other:?}"),
+        }
+        // a client of another protocol version gets plain text, not an error
+        for v in ["0.9", "v0.9.1", "2.0"] {
+            let other = format!(",\"gaudium_a2ui\":{{\"{v}\":{{\"supportedCatalogIds\":[\"{BASIC_CATALOG_ID}\"]}}}}");
+            match apply(true, &body(&other, USER)).unwrap() {
+                Applied::Unchanged { note: Some(n) } => assert!(n.contains("A2UI 1.0")),
+                other => panic!("{v}: {other:?}"),
+            }
         }
         // only the first MAX_CATALOG_IDS identifiers are compared
         let many = format!(
@@ -547,6 +577,15 @@ mod tests {
         let caps = parse_json(&capabilities_json(true, true)).unwrap();
         assert_eq!(caps.get("enabled").unwrap().as_bool(), Some(true));
         assert_eq!(caps.get("instructions").unwrap().as_str(), Some(INSTRUCTIONS));
+        // the protocol's own form, and the same two fields as clients read them before
+        for c in [caps.get(VERSION).unwrap(), &caps] {
+            let ids = c.get("supportedCatalogIds").unwrap().as_array().unwrap();
+            assert_eq!(ids[0].as_str(), Some(BASIC_CATALOG_ID));
+            assert_eq!(c.get("acceptsInlineCatalogs").unwrap().as_bool(), Some(false));
+        }
+        assert_eq!(caps.get("media_type").unwrap().as_str(), Some(MEDIA_TYPE));
+        // they are sent with every request: keep them short (bytes)
+        assert!(INSTRUCTIONS.len() < 7500, "{}", INSTRUCTIONS.len());
         assert!(parse_json(&capabilities_json(false, false))
             .unwrap()
             .get("instructions")

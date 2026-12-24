@@ -6,7 +6,6 @@ const DRAFT_PREFIX: u32 = 98_304;
 mod abi;
 pub mod batch;
 pub mod batch_worker;
-mod checkpoint;
 mod clear;
 mod commands;
 mod layout;
@@ -17,12 +16,16 @@ type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 mod catalog;
 mod confidence;
+mod drafter;
 mod image;
 mod nic;
 pub(crate) mod sampler;
 mod step;
 use super::{ModelSpec, KV_CHUNK};
-use crate::engine::qwen3::spec::{self, dspine::DSpineCfg};
+#[cfg(test)]
+use crate::engine::qwen3::spec::dspine::DSpineCfg;
+use crate::engine::qwen3::spec;
+pub(crate) use drafter::Drafter;
 use crate::synapse::graph::GraphBuilder;
 // The 27B checkpoint's native RoPE limit. Each attention page is four
 // 4,096-row KV heads. The draft is a sliding-window model.
@@ -45,20 +48,13 @@ fn program_context(n: u64) -> u64 {
     }
 }
 
-// TODO(rusty-bends-overhaul): a ring retains the draft window, three
-// 512-row prefix marks, a pending prompt tile and the softmax guard.
-/// Plan the drafter of a served context `n` for its programs (any whole number of pages: the
-/// memory plan decides whether it fits, the load whether paged attention reaches it).
+/// [`Drafter::plan`] of a DSpine configuration.
+#[cfg(test)]
 fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
-    if !whole_pages(n) {
-        return Err(format!("unsupported Direct Qwen3.8 context {n}: a multiple of {KV_CHUNK}"));
-    }
-    let n = program_context(n);
-    let long = n > KV_CHUNK;
-    dc.window = dc.window.min(LOOK_BACK);
-    dc.plan_context(n, if long { 3 * 512 + 512 } else { 16 }, true);
-    if (long && (dc.window != LOOK_BACK || dc.ring != RING)) || (!long && dc.ring != 0) {
-        return Err("incompatible Direct DSpine window".into());
+    let mut d = Drafter::DSpine(dc.clone());
+    d.plan(n)?;
+    if let Drafter::DSpine(planned) = d {
+        *dc = planned;
     }
     Ok(())
 }
@@ -78,8 +74,14 @@ fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
     graphs_at(s, dc, context(dc))
 }
 
-/// The programs of a drafter planned for programs of `ctx` positions (`program_context`).
+/// The programs of a DSpine planned for programs of `ctx` positions (`program_context`).
+#[cfg(test)]
 fn graphs_at(s: &ModelSpec, dc: &DSpineCfg, ctx: u64) -> Vec<(u32, GraphBuilder)> {
+    drafter_graphs(s, &Drafter::DSpine(dc.clone()), ctx)
+}
+
+/// The programs of a drafter planned for programs of `ctx` positions (`program_context`).
+fn drafter_graphs(s: &ModelSpec, dc: &Drafter, ctx: u64) -> Vec<(u32, GraphBuilder)> {
     build_graphs(s, ctx, Some(dc))
 }
 
@@ -93,25 +95,35 @@ fn seed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
 }
 
 /// The programs of a load that embeds texts: prompt tiles that end at the normed last layer. The
-/// 512-row tile is there at every context, since a tile of packed texts reads no kept key.
-fn embed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
+/// 512-row tile is there at every context, since a tile of packed texts reads no kept key. `deep`:
+/// layers behind which the tiles add rows of the model's images ([`deep_rows`]).
+fn embed_graphs(s: &ModelSpec, ctx: u64, deep: usize) -> Vec<(u32, GraphBuilder)> {
     let s = &emitted(s);
-    [64, 128, 256, 512].map(|t| (t, prompt_tile(s, ctx, None, t.into()))).into()
+    [64, 128, 256, 512].map(|t| (t, tile_with(s, ctx, None, t.into(), deep))).into()
+}
+
+/// What a tile adds behind layer `layer`: a row for every image token (`VisionSpec::deepstack`), and
+/// zeros in every other row.
+fn deep_rows(layer: usize) -> String {
+    format!("deep{layer}")
 }
 
 // TODO(rusty-bends-overhaul): the graphs never depend on the K/V precision: the layout sizes FP8
 // caches and the lowering stores and reads them.
-fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, GraphBuilder)> {
+fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, GraphBuilder)> {
     let s = &emitted(s);
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
     let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
     for w in [8, 16] {
-        graphs.push((
-            w,
-            spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, dc, &hs),
-        ));
+        // (every verify width runs in the 16-row slots of the recurrent state)
+        let g = match dc {
+            Some(d) if w > d.rows() => continue,
+            Some(d) => d.step(s, ctx, w.into(), 16, &hs),
+            None => spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, None, &hs),
+        };
+        graphs.push((w, g));
     }
     for t in [64, 128, 256] {
         graphs.push((t, prompt_tile(s, ctx, dc, t.into())));
@@ -130,7 +142,11 @@ fn emitted(s: &ModelSpec) -> ModelSpec {
     ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, ..s.clone() }
 }
 
-fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> GraphBuilder {
+fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64) -> GraphBuilder {
+    tile_with(s, ctx, dc, rows, 0)
+}
+
+fn tile_with(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64, deep: usize) -> GraphBuilder {
     use crate::synapse::ffi::SynDataType::{Bf16, Float, Int32};
 
     let mut g = GraphBuilder::new("direct_prompt".to_owned());
@@ -152,6 +168,7 @@ fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> Gr
             (format!("L{}_w_in", l + 1), format!("L{}_h", l + 1))
         };
         let next = Some((wn.as_str(), hn.as_str()));
+        g.set_deep_rows((l < deep).then(|| deep_rows(l)));
         (x, norm) = if s.is_full_attention_layer(l) {
             super::append_attn_layer(&mut g, s, x, norm, cursor, c, r, &lp, rows, 1, true, next)
         } else {
@@ -161,12 +178,12 @@ fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> Gr
     }
     // A seed has no drafter context: the tile ends at the target's last layer.
     let Some(dc) = dc else { return g };
-    let hs = dc.taps.iter().map(|&l| taps[l]).collect::<Vec<_>>();
+    let hs = dc.taps().iter().map(|&l| taps[l]).collect::<Vec<_>>();
     let depth = g.add_persistent_tensor("sp_depth", Int32, &[rows]);
     let fix = g.add_persistent_tensor("df_nofix", Int32, &[2]);
     let rc = g.add_persistent_tensor("rope128_c", Float, &[128, ctx + 256]);
     let rs = g.add_persistent_tensor("rope128_s", Float, &[128, ctx + 256]);
-    spec::dspine::append_ctx_pass(&mut g, dc, &hs, rows, cursor, depth, fix, rc, rs, ctx);
+    dc.context(&mut g, &hs, rows, cursor, depth, fix, [rc, rs], ctx);
     g
 }
 use crate::engine::direct_fp8::CastShape;
@@ -176,6 +193,7 @@ mod geometry;
 mod runtime;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::qualify as qualify_target;
+pub(crate) use catalog::made::BLOCK_GDN_ENV;
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{

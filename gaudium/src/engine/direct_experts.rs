@@ -110,6 +110,19 @@ impl Pass {
         if self.rows <= 8 { 16 * self.rows } else { 2 * self.slots.per_list * self.lists() }
     }
 
+    /// Whether the descriptors the firmware took from their route words and those it skipped fit
+    /// `passes` passes like this one: every descriptor is one or the other, both products use the
+    /// same slots, and no route table fills fewer slots than its routes need or more than
+    /// [`Self::slots`].
+    // TODO(rusty-bends-overhaul): N routes to at least `routes` experts, in slots of c rows, fill
+    // between max(routes, ceil(N / c)) and D + floor((N - D) / c) slots.
+    pub(crate) fn ran(self, passes: u64, patched: u64, skipped: u64) -> bool {
+        let least = self.routes.max((self.routes * self.rows).div_ceil(self.slots.rows));
+        patched + skipped == passes * self.route_words()
+            && patched.is_multiple_of(2)
+            && (passes * 2 * least..=passes * 2 * self.slots()).contains(&patched)
+    }
+
     /// Bytes of the lines a pass publishes its slot words to before they reach the route table
     /// (none up to four rows).
     pub(crate) const fn line_bytes(self) -> u64 {
@@ -208,7 +221,6 @@ impl Buffers {
     /// pass is over.
     // TODO(rusty-bends-overhaul): the parts are disjoint, inside `scratch` and start at cache lines.
     // (for the models whose graphs hold the pass as one node; Qwen4's name every tensor of it)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cut(pass: Pass, fp8: bool, scratch: Span) -> Result<Self> {
         if !scratch.address().is_multiple_of(CACHE_LINE) {
             return Err("unaligned expert scratch".into());
@@ -343,7 +355,8 @@ pub(crate) fn append(gb: &mut GraphBuilder, spec: &ModelSpec, h2: TensorId, rid:
         }
     }
     let sum = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hidden, t]);
-    let words = pass(spec, t).scratch(fp8) / 4;
+    let pass = pass(spec, t);
+    let words = (pass.scratch(fp8) + pass.line_bytes()) / 4;
     let scratch = gb.add_persistent_tensor(format!("{lpfx}experts"), SynDataType::Int32, &[words]);
     gb.add_node(NODE, format!("{lpfx}experts"), &inputs, &[sum, scratch], &[]);
     sum
@@ -368,6 +381,21 @@ mod tests {
             let worst = (1..=n.min(256)).map(|d| d - 1 + (n - d + 1).div_ceil(slot_rows)).max().unwrap();
             assert!(worst <= p.slots() && p.slots() <= 64 * p.lists(), "{p:?}: {worst}");
         }
+    }
+
+    #[test]
+    fn a_run_accounts_for_every_descriptor() {
+        // four passes of a 256-row prompt tile, as the card reported them
+        let p = Pass { rows: 256, routes: 8, experts: 256, slots: SlotShape::of_rows(256) };
+        assert_eq!((4 * p.route_words(), p.slots()), (2560, 284));
+        assert!(p.ran(4, 1428, 1132));
+        assert!(!p.ran(4, 1428, 1131) && !p.ran(4, 1427, 1133) && !p.ran(3, 1428, 1132));
+        assert!(p.ran(4, 8 * 32, 2560 - 8 * 32) && !p.ran(4, 8 * 32 - 2, 2562 - 8 * 32));
+        assert!(p.ran(4, 8 * 284, 2560 - 8 * 284) && !p.ran(4, 8 * 284 + 2, 2558 - 8 * 284));
+        // one row opens eight slots, no fewer and no more
+        let one = Pass { rows: 1, slots: SlotShape::of_rows(1), ..p };
+        assert!(one.ran(10, 160, 0) && !one.ran(10, 158, 2) && !one.ran(10, 0, 160));
+        assert!(p.ran(0, 0, 0) && !p.ran(0, 2, 0));
     }
 
     #[test]

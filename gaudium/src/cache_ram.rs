@@ -93,6 +93,8 @@ pub fn digest128(bytes: &[u8]) -> [u64; 2] {
 #[derive(Debug)]
 struct Seg {
     map: AnonMap,
+    /// Checksum of what was copied here, taken before it was written (`None`: not known).
+    sum: Option<u64>,
 }
 
 impl Seg {
@@ -192,6 +194,10 @@ pub struct ReadView {
     /// K/V rows of tile `t` at index `t` (the first `tiles` of the entry).
     pub rows: Vec<*const u8>,
     pub state: *const u8,
+    /// The checksums the rows, the state and the ring image were saved with.
+    pub row_sums: Vec<Option<u64>>,
+    pub state_sum: Option<u64>,
+    pub ring_sum: Option<u64>,
     /// The drafter ring image and its first valid position.
     pub ring: Option<(*const u8, u64)>,
     pub tokens: Vec<i32>,
@@ -292,6 +298,10 @@ impl HostCache {
         if let HostSource::Live { budget_named } = &mut self.host {
             *budget_named = named;
         }
+    }
+
+    fn is_budget_named(&self) -> bool {
+        matches!(self.host, HostSource::Live { budget_named: true })
     }
 
     /// A made-up host for tests: `available` is asked with the bytes the store has mapped.
@@ -416,10 +426,10 @@ impl HostCache {
         self.ledger.alloc(charge).ok()?;
         // a spare segment of this size first: every byte a copy reads later is written by it
         if let Some(i) = self.spare.iter().position(|s| s.charged() == charge) {
-            return Some(self.spare.swap_remove(i));
+            return Some(Seg { sum: None, ..self.spare.swap_remove(i) });
         }
         match AnonMap::stored(bytes, leave) {
-            Ok(map) => Some(Seg { map }),
+            Ok(map) => Some(Seg { map, sum: None }),
             Err(e) => {
                 let _ = self.ledger.free_blocks(charge);
                 eprintln!("[cache-ram] {e}");
@@ -657,7 +667,8 @@ impl HostCache {
         if !hc_may_read(e.life, tiles) {
             return None;
         }
-        let state = e.states.iter().find(|(k, _)| *k == tiles)?.1.map.as_ptr();
+        let state = &e.states.iter().find(|(k, _)| *k == tiles)?.1;
+        let (state, state_sum) = (state.map.as_ptr(), state.sum);
         e.life = hc_begin_read(e.life);
         e.used = tick;
         let rows = pc_boundary(tiles, e.tile) as usize;
@@ -667,6 +678,9 @@ impl HostCache {
                 .map(|s| s.map.as_ptr())
                 .collect(),
             state,
+            row_sums: e.rows[..tiles as usize].iter().map(|s| s.sum).collect(),
+            state_sum,
+            ring_sum: e.ring.as_ref().and_then(|r| r.seg.sum),
             ring: e
                 .ring
                 .as_ref()
@@ -909,6 +923,22 @@ impl HostCache {
         keep
     }
 
+    /// The checksums of the rows of entry `id` from tile `from` on, taken as they were copied.
+    // TODO(rusty-bends-overhaul): a block has the checksum of its own copy, or none.
+    pub fn sum_rows(&mut self, id: u64, from: u64, sums: impl Iterator<Item = Option<u64>>) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.rows.iter_mut().skip(from as usize).zip(sums).for_each(|(s, sum)| s.sum = sum);
+        }
+    }
+
+    /// The checksum of the piece the save copies now (before [`Self::end_state`] or
+    /// [`Self::end_ring`] takes it).
+    pub fn sum_piece(&mut self, id: u64, sum: Option<u64>) {
+        if let Some(s) = self.entries.get_mut(&id).and_then(|e| e.pending.as_mut()) {
+            s.sum = sum;
+        }
+    }
+
     /// A save starts to copy one more piece of entry `id` (a state, or the ring image) of
     /// `bytes`: where it goes. `None`: no room.
     pub fn begin_piece(&mut self, id: u64, bytes: u64) -> Option<*mut u8> {
@@ -1101,6 +1131,11 @@ impl SharedCache {
             .unwrap_or_else(|e| e.into_inner())
             .set_budget_named(named);
         self
+    }
+
+    /// The user named the budget (`--cache-ram <GB>`): it is not made smaller for another use.
+    pub fn is_budget_named(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_budget_named()
     }
 
     /// The counters as of the last finished save or restore.

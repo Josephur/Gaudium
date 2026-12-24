@@ -131,12 +131,14 @@ impl Plan<'_> {
             }
         }
         let mut done = vec![0u64; n];
-        let mut placed = vec![false; n];
+        // The calls whose inputs are all placed; the key ends with the call, so their order here
+        // does not matter.
+        let mut ready: Vec<usize> = (0..n).filter(|&k| waiting[k] == 0).collect();
         let mut free = [0u64; 3];
         let mut picked = Vec::with_capacity(n);
         for _ in 0..n {
-            let mut best: Option<(i128, u64, Reverse<u64>, usize)> = None;
-            for k in (0..n).filter(|&k| !placed[k] && waiting[k] == 0) {
+            let mut best: Option<((i128, u64, Reverse<u64>, usize), usize)> = None;
+            for (at, &k) in ready.iter().enumerate() {
                 let begin = self.after[k]
                     .iter()
                     .fold(free[self.engine[k]], |t, &a| t.max(done[a] + self.latency(a, k)));
@@ -146,19 +148,22 @@ impl Plan<'_> {
                     Reverse(self.tail[k]),
                     k,
                 );
-                if best.is_none_or(|b| key < b) {
-                    best = Some(key);
+                if best.is_none_or(|b| key < b.0) {
+                    best = Some((key, at));
                 }
             }
-            let Some((_, begin, _, k)) = best else {
+            let Some(((_, begin, _, k), at)) = best else {
                 return (0..n).collect();
             };
-            placed[k] = true;
+            ready.swap_remove(at);
             done[k] = begin + self.time[k];
             free[self.engine[k]] = done[k];
             picked.push((begin, k));
             for &s in &succ[k] {
                 waiting[s] -= 1;
+                if waiting[s] == 0 {
+                    ready.push(s);
+                }
             }
         }
         picked.sort_unstable();
@@ -239,7 +244,7 @@ pub(crate) fn best_order(
 }
 
 /// The estimated best issue order, or `None` to keep the given order.
-fn choose(nodes: &[Node], time: &[u32]) -> Result<Option<Vec<usize>>> {
+pub(crate) fn choose(nodes: &[Node], time: &[u32]) -> Result<Option<Vec<usize>>> {
     let n = nodes.len();
     let plan = Plan::new(nodes, time)?;
     let original = (0..n).collect::<Vec<_>>();
@@ -255,21 +260,19 @@ fn choose(nodes: &[Node], time: &[u32]) -> Result<Option<Vec<usize>>> {
     Ok(best.1)
 }
 
-/// Reissue `nodes` in the estimated best order. The SDK must infer exactly
-/// the same predecessors from the new order, otherwise nothing changes.
-pub(crate) fn schedule(b: &DagBinder<'_>, nodes: Vec<Node>, time: &[u32]) -> Result<Vec<Node>> {
-    Ok(schedule_timed(b, nodes, time)?.0)
+/// The modelled time of `nodes` issued in `order`, dispatch barriers included.
+#[cfg(test)]
+pub(crate) fn estimate(nodes: &[Node], time: &[u32], order: &[usize]) -> Result<u64> {
+    Ok(Plan::new(nodes, time)?.simulate(order))
 }
 
-/// As `schedule`, also returning the estimate of every reissued call.
-pub(crate) fn schedule_timed(
-    b: &DagBinder<'_>,
-    nodes: Vec<Node>,
-    time: &[u32],
-) -> Result<(Vec<Node>, Vec<u32>)> {
-    let Some(order) = choose(&nodes, time)? else {
-        return Ok((nodes, time.to_vec()));
-    };
+/// `nodes` and their estimates in the issue order `order`, every wait renumbered.
+// TODO(rusty-bends-overhaul): Ok means order is a permutation that keeps every wait backwards,
+// and node k of the result is node order[k] waiting for the same operations.
+pub(crate) fn reissue(nodes: Vec<Node>, time: &[u32], order: &[usize]) -> Result<(Vec<Node>, Vec<u32>)> {
+    if order.len() != nodes.len() || time.len() != nodes.len() || order.iter().any(|&k| k >= nodes.len()) {
+        return Err("incomplete list order".into());
+    }
     let time = order.iter().map(|&old| time[old]).collect::<Vec<_>>();
     let mut at = vec![usize::MAX; nodes.len()];
     for (new, &old) in order.iter().enumerate() {
@@ -277,7 +280,7 @@ pub(crate) fn schedule_timed(
     }
     let mut input = nodes.into_iter().map(Some).collect::<Vec<_>>();
     let mut out = Vec::with_capacity(order.len());
-    for &old in &order {
+    for &old in order {
         let mut n = input[old].take().ok_or("repeated list entry")?;
         for a in &mut n.after {
             *a = at[*a];
@@ -288,9 +291,41 @@ pub(crate) fn schedule_timed(
         n.after.sort_unstable();
         out.push(n);
     }
+    Ok((out, time))
+}
+
+/// The SDK's inference of a program's edges: a session's, over the buffers it owns, or in a host
+/// check the SDK's own over the buffers a session would own.
+pub(crate) trait Infer {
+    /// `nodes` with every tensor edge added. `reuse` lists the spans a program may write again.
+    fn infer(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>>;
+}
+
+impl Infer for DagBinder<'_> {
+    fn infer(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>> {
+        Ok(if reuse.is_empty() { self.with_tiled_dependencies(nodes) } else { self.with_tiled_reuse(nodes, reuse) }?)
+    }
+}
+
+/// Reissue `nodes` in the estimated best order. The SDK must infer exactly
+/// the same predecessors from the new order, otherwise nothing changes.
+pub(crate) fn schedule(b: &impl Infer, nodes: Vec<Node>, time: &[u32]) -> Result<Vec<Node>> {
+    Ok(schedule_timed(b, nodes, time)?.0)
+}
+
+/// As `schedule`, also returning the estimate of every reissued call.
+pub(crate) fn schedule_timed(
+    b: &impl Infer,
+    nodes: Vec<Node>,
+    time: &[u32],
+) -> Result<(Vec<Node>, Vec<u32>)> {
+    let Some(order) = choose(&nodes, time)? else {
+        return Ok((nodes, time.to_vec()));
+    };
+    let (out, time) = reissue(nodes, time, &order)?;
     let edges = out.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
     let checked = b
-        .with_tiled_dependencies(out)
+        .infer(out, &[])
         .map_err(|e| format!("list dependencies: {e}"))?;
     if checked.len() != edges.len()
         || checked.iter().zip(&edges).any(|(n, e)| {
@@ -578,6 +613,26 @@ mod tests {
             .min()
             .unwrap();
         assert!(best <= base);
+    }
+    #[test]
+    fn a_reissue_is_a_permutation_with_backward_waits() {
+        use g2cf_exec::arena::Arena;
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 1 << 21).unwrap();
+        let mut m = || a.persistent(2 * 64 * 64, 128).unwrap();
+        let mut product = |after: Vec<usize>| {
+            let mut v = || {
+                let s = m();
+                g2cf_mme_desc::Bf16Matrix::new(s.address(), s.bytes(), 64)
+            };
+            Node { op: Operation::Gemm(g2cf_mme_desc::Gemm::bf16(64, 64, 64, v(), v(), v()).unwrap()), after }
+        };
+        let nodes = vec![product(vec![]), product(vec![0]), product(vec![]), product(vec![1, 2])];
+        let (out, time) = reissue(nodes.clone(), &[1, 2, 3, 4], &[2, 0, 1, 3]).unwrap();
+        assert_eq!(time, [3, 1, 2, 4]);
+        assert_eq!(out.iter().map(|n| n.after.clone()).collect::<Vec<_>>(), [vec![], vec![], vec![1], vec![0, 2]]);
+        for bad in [&[1, 0, 2, 3][..], &[0, 1, 1, 3], &[0, 1, 2], &[0, 1, 2, 4]] {
+            assert!(reissue(nodes.clone(), &[1, 2, 3, 4], bad).is_err(), "{bad:?}");
+        }
     }
     #[test]
     fn dispatches_drain_after_sixty_four_descriptors() {

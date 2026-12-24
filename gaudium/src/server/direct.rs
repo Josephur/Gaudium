@@ -40,24 +40,23 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
-    pub(super) fn q4_verifier(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
-            Some(aliases::Route::Qwen4 { verifier: true, .. })))
+    pub(super) fn q4_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::Qwen4 { .. })))
     }
 
     // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id) || self.q4_verifier(id)
+        self.dspine_worker(id) || self.q4_worker(id)
     }
 
-    // The DSpine owners and the Qwen4 block verifiers (in process, or a worker whose parent
+    // The DSpine owners and the one-lane Qwen4 owners (in process, or a worker whose parent
     // picks) compare each proposal with the actual target pick, including a grammar or
     // penalty applied on the host.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         matches!(self, Self::DSpine { .. } | Self::Direct(_))
             || self.dspine_worker(id)
-            || self.q4_verifier(id)
+            || self.q4_worker(id)
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -298,9 +297,7 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         resident_bytes: {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            let ask = crate::prefix_park::config_for(Some(&model.id));
-            let park = options.park_with(&spec, slots, ask.as_ref(), None, false, probes.as_deref(), nic.is_some())?;
-            options.serving_bytes(&spec, slots, park, probes.as_deref(), nic.is_some())?
+            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())?
         },
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -338,17 +335,6 @@ mod tests {
                 (
                     "dflash".into(),
                     Route::Qwen4 {
-                        verifier: true,
-                        h6: "coefficients".into(),
-                        profile: Some("reports".into()),
-                        bytes: 1,
-                        kept: [0; 2],
-                    },
-                ),
-                (
-                    "token".into(),
-                    Route::Qwen4 {
-                        verifier: false,
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
@@ -361,15 +347,13 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
-        assert!(routed.q4_verifier("dflash"));
-        for id in ["draft", "token", "wave", "DFLASH"] {
-            assert!(!routed.q4_verifier(id));
+        assert!(routed.q4_worker("dflash"));
+        for id in ["draft", "wave", "DFLASH"] {
+            assert!(!routed.q4_worker(id));
         }
         assert!(routed.preview_worker("dflash"));
         assert!(routed.verifies_host_picks("dflash"));
-        assert!(!routed.preview_worker("token"));
         assert!(!routed.preview_worker("wave"));
-        assert!(!routed.verifies_host_picks("token"));
         assert!(!routed.verifies_host_picks("wave"));
         assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
     }
@@ -443,7 +427,7 @@ pub fn run_dspine_server(
         return Err(format!("--serve --q3-direct does not support {flag}"))
     }
     let [model]=cfg.models.as_slice() else{
-        return Err("--serve --q3-direct needs one Qwen3 or Qwen3.8 model".into())
+        return Err("--serve --q3-direct needs one Qwen3, Qwen3.6 or Qwen3.8 model".into())
     };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
         cfg.turn_prefill||cfg.ghost_drafts||cfg.per_model.iter().any(|(key,o)|{
@@ -452,18 +436,21 @@ pub fn run_dspine_server(
         return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())
     }
     cfg.audio_max_tokens=0;
-    cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
+    // The vendor's decoder library would load libSynapse beside a Direct owner.
+    cfg.vdec.library=false;
     cfg.vdec.hbm_bps=0;
     cfg.prefix_slots=cfg.prefix_slots.min(1);
-    cfg.cache_ram_bytes=Some(0);
     cfg.recipe_preparation=super::RecipePreparation::OnDemand;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
-    if !aliases::embeds(&cfg, &model.id) {
+    let taps=aliases::takes_taps(&cfg, &model.id);
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    if taps {
         aliases::choose_probes(&cfg, &model.id)?;
     }
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
-    // an embedding model has no taps for a NIC profile
-    let nic=nic.filter(|_|!qcfg.embed_mode);
+    // (a model without taps opens no NIC profile)
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    let nic=nic.filter(|_|taps);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;

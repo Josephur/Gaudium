@@ -64,6 +64,15 @@ impl Kind {
     }
 }
 
+/// What proposes the blocks of a load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    /// The parent's learned head, or nothing. It has no checkpoint of its own.
+    Seed,
+    /// A block drafter of this name in the reports, and whether its weights are FP8.
+    Block { method: &'static str, fp8: bool },
+}
+
 pub(super) struct Client {
     pub(super) kind: Kind,
     /// The served model's family, for the live report.
@@ -75,6 +84,8 @@ pub(super) struct Client {
     /// The verify widths of the load (none without a drafter: every reply is K=0).
     widths: Vec<u64>,
     draft: PathBuf,
+    /// What proposes the blocks.
+    source: Source,
     // A DFusion seed verifier: no drafter checkpoint and one fixed width.
     // The parent's learned head supplies every chain over the link.
     seed: bool,
@@ -82,6 +93,7 @@ pub(super) struct Client {
     /// Patches of the largest image the encoder was planned for.
     pub(super) max_patches: u64,
     pending: Vec<PreparedImage>,
+    pub(super) pending_texts: Vec<Vec<PreparedImage>>,
     pub(super) last: Option<VisionReport>,
     /// Prompt reuse counters after the last request.
     pub(super) prefix: Option<PrefixStats>,
@@ -121,14 +133,14 @@ pub(crate) fn start_dspine(
         cfg.spec.as_ref().map(|s| &s.method),
         Some(SpecMethod::DFusion)
     );
-    let (draft, widths, model) = if seed {
+    let (draft, widths, model, source) = if seed {
         let (width, model) = ds::seed_descriptor(cfg)?;
-        (PathBuf::new(), vec![width], model)
+        (PathBuf::new(), vec![width], model, Source::Seed)
     } else if cfg.spec.is_none() {
-        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?)
+        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?, Source::Seed)
     } else {
-        let (draft, widths, model, _) = ds::descriptor(cfg)?;
-        (draft.to_owned(), widths, model)
+        let (draft, widths, model, block) = ds::descriptor(cfg)?;
+        (draft.to_owned(), widths, model, Source::Block { method: block.method(), fp8: block.fp8() })
     };
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
@@ -150,16 +162,18 @@ pub(crate) fn start_dspine(
         kv8: matches!(model.kv_dtype, KvDtype::KvFp8),
         widths,
         draft,
+        source,
         seed,
         vision,
         max_patches: cfg.vision_max_patches,
         pending: vec![],
+        pending_texts: vec![],
         last: None,
         prefix: None,
         park,
         embeds: model.is_embedding,
     };
-    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
+    let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
@@ -189,12 +203,14 @@ impl Client {
             kv8: false,
             widths,
             draft: draft.unwrap_or_default(),
+            source: if seed { Source::Seed } else { Source::Block { method: "dflash2", fp8: false } },
             seed,
             vision: (cfg.vision_max_patches > 0)
                 .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
                 .transpose()?,
             max_patches: cfg.vision_max_patches,
             pending: Vec::new(),
+            pending_texts: Vec::new(),
             last: None,
             prefix: None,
             park: (0, 0),
@@ -219,6 +235,7 @@ impl Client {
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
+        w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
         embed::open(w, self.embeds, cfg)?;
@@ -226,30 +243,38 @@ impl Client {
     }
     pub(super) fn spec_info(&self) -> Option<SpecInfo> {
         (!self.widths.is_empty()).then(|| SpecInfo {
-            method: if self.seed {
-                "dfusion"
-            } else if self.kind == Kind::DFlash2 {
-                "dflash2"
-            } else {
-                "dspine"
+            method: match self.source {
+                Source::Seed => "dfusion",
+                Source::Block { method, .. } => method,
             },
             draft_k: self.widths.clone(),
             samples: true,
             tree: None,
-            // A seed has no drafter checkpoint of its own.
-            drafter_matrix: (!self.seed).then_some(if self.fp8 {
-                SynDataType::Fp8_143
-            } else {
-                SynDataType::Bf16
-            }),
+            drafter_matrix: match self.source {
+                Source::Seed => None,
+                Source::Block { fp8: true, .. } => Some(SynDataType::Fp8_143),
+                Source::Block { .. } => Some(SynDataType::Bf16),
+            },
         })
     }
     pub(super) fn set_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
         self.pending.clear();
+        self.check_images(&images)?;
+        self.pending = images;
+        Ok(())
+    }
+    /// The images of every text of the next embedding batch.
+    pub(super) fn set_text_images(&mut self, images: Vec<Vec<PreparedImage>>) -> Result<(), String> {
+        self.pending_texts.clear();
+        images.iter().try_for_each(|own| self.check_images(own))?;
+        self.pending_texts = images;
+        Ok(())
+    }
+    fn check_images(&self, images: &[PreparedImage]) -> Result<(), String> {
         if !images.is_empty() {
             let vs = self.vision.as_ref().ok_or("Direct vision disabled")?;
             let mut remaining = self.max_ctx as usize;
-            for im in &images {
+            for im in images {
                 let size = checked_image(vs, im, &mut remaining).map_err(|e| e.to_string())?;
                 if size != im.pixels.len() {
                     return Err("incomplete Direct image".into());
@@ -263,7 +288,6 @@ impl Client {
                 }
             }
         }
-        self.pending = images;
         Ok(())
     }
 }
@@ -285,10 +309,10 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
-    let seed = w.flag()?;
+    let (seed, dflash2) = (w.flag()?, w.flag()?);
     // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
     let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
-    if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
+    if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) || dflash2 && (seed || ks != [7]) {
         return Err(bad("invalid worker draft widths"));
     }
     // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
@@ -298,6 +322,8 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
             return Err(bad("invalid worker seed verifier"));
         }
         SpecMethod::DFusion
+    } else if dflash2 {
+        SpecMethod::DFlash2 { draft_model }
     } else {
         SpecMethod::DSpine { draft_model }
     };
@@ -318,7 +344,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     Ok(images)
 }
 
-fn send_images(w: &mut Link, images: Vec<PreparedImage>) -> io::Result<()> {
+pub(super) fn send_images(w: &mut Link, images: Vec<PreparedImage>) -> io::Result<()> {
     w.send(images.len() as u64)?;
     for im in images {
         for n in [im.src_width, im.src_height, im.width, im.height] {
@@ -328,7 +354,7 @@ fn send_images(w: &mut Link, images: Vec<PreparedImage>) -> io::Result<()> {
     }
     Ok(())
 }
-fn recv_images(
+pub(super) fn recv_images(
     w: &mut Link,
     vs: Option<&VisionSpec>,
     prompt: usize,
@@ -430,6 +456,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<(Optio
     r.stopped_by_cancel = w.flag()?;
     r.park = w.recv_park()?;
     let prefix = w.recv_prefix()?;
+    r.host_tier = prefix.and_then(|p| p.tier());
     // TODO(rusty-bends-overhaul): all returned rows after the first are
     // either target anchors or accepted proposals in the reported launches.
     if r.launches != steps
@@ -578,7 +605,7 @@ impl Remote {
                 GENERATE => false,
                 GENERATE_DFUSION => true,
                 embed::EMBED => {
-                    let job = embed::recv(&mut w, engine.max_ctx() as usize)?;
+                    let job = embed::recv(&mut w, engine.max_ctx() as usize, engine.vision_spec())?;
                     // (the SCAL thread reports its tiles on this link)
                     drop(w);
                     let poisoned = self.embed(engine, job)?;
@@ -749,7 +776,7 @@ impl Client {
                 "K=0"
             } else if self.seed {
                 "DFusion seed"
-            } else if self.kind == Kind::DFlash2 {
+            } else if matches!(self.source, Source::Block { method: "dflash2", .. }) {
                 "DFlash2"
             } else {
                 "DSpine"
@@ -1463,11 +1490,13 @@ mod tests {
             kv8: false,
             widths: vec![15, 7],
             draft: PathBuf::new(),
+            source: Source::Block { method: "dspine", fp8: true },
             seed: false,
             embeds: false,
             vision: None,
             max_patches: 0,
             pending: Vec::new(),
+            pending_texts: Vec::new(),
             last: None,
             prefix: None,
             park: (0, 0),
@@ -1578,11 +1607,13 @@ mod tests {
             kv8: false,
             widths: vec![7],
             draft: PathBuf::new(),
+            source: Source::Seed,
             seed: true,
             embeds: false,
             vision: None,
             max_patches: 0,
             pending: Vec::new(),
+            pending_texts: Vec::new(),
             last: None,
             prefix: None,
             park: (0, 0),
@@ -1656,6 +1687,7 @@ mod tests {
         // The DSpine form is unchanged.
         let mut dspine = seed_client();
         dspine.seed = false;
+        dspine.source = Source::Block { method: "dspine", fp8: true };
         dspine.draft = "draft".into();
         dspine.widths = vec![15, 7];
         let spec = round(&dspine).unwrap().spec.unwrap();
@@ -1665,6 +1697,15 @@ mod tests {
         assert_eq!(spec.draft_k, [15, 7]);
         assert_eq!(dspine.spec_info().unwrap().method, "dspine");
         assert!(dspine.spec_info().unwrap().drafter_matrix.is_some());
+        // A DFlash2 drafter keeps its kind, its path and its one width.
+        let mut dflash2 = seed_client();
+        (dflash2.seed, dflash2.draft, dflash2.widths) = (false, "draft".into(), vec![7]);
+        dflash2.source = Source::Block { method: "dflash2", fp8: false };
+        let spec = round(&dflash2).unwrap().spec.unwrap();
+        assert!(matches!(&spec.method, SpecMethod::DFlash2 { draft_model } if draft_model == Path::new("draft")));
+        assert_eq!(spec.draft_k, [7]);
+        let info = dflash2.spec_info().unwrap();
+        assert_eq!((info.method, info.drafter_matrix.is_some()), ("dflash2", true));
         // Without a drafter: no width, no path, no speculation in the child or the properties.
         let mut plain = seed_client();
         (plain.seed, plain.widths) = (false, vec![]);

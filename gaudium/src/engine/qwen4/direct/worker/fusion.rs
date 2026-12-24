@@ -2,7 +2,7 @@
 //! owns the checkpoint and any training samples. Only token IDs cross here.
 use super::*;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-use crate::engine::{direct_owner, fp8_graph::WeightPrecision};
+use crate::engine::direct_owner;
 use crate::prompt_store;
 use crate::verified::VisDevice;
 
@@ -17,6 +17,9 @@ const ALONE: u64 = u64::MAX;
 pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(cfg.max_ctx)?;
     w.send(decode::prefix_slots(cfg))?;
+    let (slots, rows) = cfg.park_told.unwrap_or_default();
+    w.send(slots)?;
+    w.send(rows)?;
     send_vision(w, cfg)?;
     direct_owner::send_weight_files(w, cfg, cfg.precision)?;
     send_store(w, cfg)?;
@@ -71,6 +74,11 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     if cfg.prefix_slots > crate::engine::direct_prefix::MAX_SLOTS {
         return Err(bad("invalid Direct prefix positions"));
     }
+    let park = (w.recv()?, w.recv()?);
+    if (park.0 == 0) != (park.1 == 0) || park.1 > limit {
+        return Err(bad("invalid worker prefix parking"));
+    }
+    cfg.park_told = Some(park);
     recv_vision(w, cfg)?;
     direct_owner::recv_weight_files(w, cfg)?;
     recv_store(w, cfg)?;
@@ -155,6 +163,7 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fp8_graph::WeightPrecision;
     use crate::prompt_store::SaveAt;
 
     fn socket() -> (Link, Link) {
@@ -170,6 +179,7 @@ mod tests {
             cfg.max_ctx = 1_048_576;
             // the kept prompt positions the parent planned, clamped as it plans them
             cfg.prefix_slots = [0, 1, 8, 400][k as usize % 4];
+            cfg.park_told = [None, Some((2, 8192)), Some((0, 0))][k as usize % 3];
             let save = [None, Some(SaveAt::Last), Some(SaveAt::Row(9)), None][k as usize % 4];
             cfg.prompt_store = (k != 0).then(|| prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: k == 1 });
             cfg.vision_max_patches = 8192;
@@ -205,6 +215,7 @@ mod tests {
             assert_eq!((&worker.fp8_act, &worker.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
             assert_eq!(worker.prefix_slots, decode::prefix_slots(&cfg));
             assert_eq!(decode::prefix_slots(&worker), decode::prefix_slots(&cfg));
+            assert_eq!(worker.park_told, Some(cfg.park_told.unwrap_or_default()));
             assert_eq!(worker.prompt_store, cfg.prompt_store);
             assert_eq!(worker.vision_max_patches, 8192);
             assert_eq!(worker.vision_max_tokens, 1024);

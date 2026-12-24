@@ -17,10 +17,13 @@ use crate::{
 use g2cf_exec::runtime::dag::DagSession;
 use std::ops::Range;
 
-const ROW: usize = 5120 * 2;
 pub(super) struct Images {
     pub layout: PromptLayout,
-    pub content: Vec<u8>,
+    /// The rows of every image token: its embedding, then what is added behind each of the first
+    /// layers (`VisionSpec::deepstack`).
+    pub content: Vec<Vec<u8>>,
+    /// Bytes of one of those rows.
+    row: usize,
     /// The images as the prompt reuse table compares them.
     pub ids: Vec<ImageId>,
 }
@@ -37,22 +40,22 @@ impl Images {
         model: &VisionSpec,
         ids: &[u32],
         images: Vec<PreparedImage>,
-        limit: u64,
+        [vocab, limit]: [u64; 2],
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Self, Fault> {
         let grids = images
             .iter()
             .map(|img| (img.grid_h, img.grid_w))
             .collect::<Vec<_>>();
-        let layout = Self::plan(model, ids, &grids, limit).map_err(|e| e.to_string())?;
+        let layout = Self::plan(model, ids, &grids, [vocab, limit]).map_err(|e| e.to_string())?;
         if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
             return Err(Fault::Request("incomplete image encoding".into()));
         }
         let ids = image_ids(&images, &layout);
         let (rows, _) = kept.rows(images, |missing| encoder.encode(session, missing, stopped))?;
         // The spans follow the images in order, so their rows are consecutive.
-        let content = rows.iter().flat_map(|(_, rows)| rows.iter()).flat_map(|v| v.to_le_bytes()).collect();
-        let done = Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))?;
+        let rows: Vec<&[u16]> = rows.iter().map(|(_, rows)| rows.as_slice()).collect();
+        let done = Self::verified(layout, parts(&rows, model), 2 * model.out_hidden as usize).map_err(|e| Fault::Request(e.to_string()))?;
         Ok(Self { ids, ..done })
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
@@ -62,18 +65,17 @@ impl Images {
         model: &VisionSpec,
         ids: &[u32],
         grids: &[(usize, usize)],
-        limit: u64,
+        [vocab, limit]: [u64; 2],
     ) -> Result<PromptLayout> {
         if ids.is_empty()
             || ids.len() as u64 > limit
-            || model.out_hidden != 5120
             || model.merge != 2
             || grids.is_empty()
             || grids.len() > ids.len()
             || grids
                 .iter()
                 .any(|&(a, b)| !matches!(a.checked_mul(b), Some(1..=16384)))
-            || ids.iter().any(|&v| v >= 248320)
+            || ids.iter().any(|&v| u64::from(v) >= vocab)
         {
             return Err("unsupported image geometry".into());
         }
@@ -84,15 +86,15 @@ impl Images {
         }
         Ok(layout)
     }
-    pub(super) fn verified(layout: PromptLayout, content: Vec<u8>) -> Result<Self> {
-        if layout.image_tokens().checked_mul(ROW) != Some(content.len())
-            || content
-                .chunks_exact(2)
-                .any(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7f80 == 0x7f80)
-        {
+    pub(super) fn verified(layout: PromptLayout, content: Vec<Vec<u8>>, row: usize) -> Result<Self> {
+        let whole = |part: &Vec<u8>| {
+            layout.image_tokens().checked_mul(row) == Some(part.len())
+                && !part.chunks_exact(2).any(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7f80 == 0x7f80)
+        };
+        if content.is_empty() || !content.iter().all(whole) {
             return Err("bad projected image length or nonfinite value".into());
         }
-        Ok(Self { layout, content, ids: Vec::new() })
+        Ok(Self { layout, content, row, ids: Vec::new() })
     }
     /// Whether `rows` of the prompt hold a row of an image.
     pub(super) fn within(&self, rows: Range<usize>) -> bool {
@@ -116,18 +118,29 @@ impl Images {
             if lo >= hi {
                 continue;
             }
-            let begin = (span.emb_row + (lo - span.start)) * ROW;
-            let bytes = begin..begin + (hi - lo) * ROW;
-            if bytes.end > self.content.len() {
+            let begin = (span.emb_row + (lo - span.start)) * self.row;
+            let bytes = begin..begin + (hi - lo) * self.row;
+            if self.content.iter().any(|part| bytes.end > part.len()) {
                 return Err("image rows outside projection".into());
             }
             result.push(Replacement {
-                offset: ((lo - first) * ROW) as u64,
+                offset: ((lo - first) * self.row) as u64,
                 bytes,
             })
         }
         Ok(result)
     }
+}
+/// The token rows `rows` of consecutive images, one part of every row behind the other.
+// TODO(rusty-bends-overhaul): part `p` of token `t` is values `p * hidden..` of the encoder's row `t`.
+fn parts(rows: &[&[u16]], model: &VisionSpec) -> Vec<Vec<u8>> {
+    let (hidden, all) = (model.out_hidden as usize, 1 + model.deepstack.len());
+    (0..all)
+        .map(|p| {
+            let tokens = rows.iter().flat_map(|image| image.chunks_exact(all * hidden));
+            tokens.flat_map(|token| &token[p * hidden..][..hidden]).flat_map(|v| v.to_le_bytes()).collect()
+        })
+        .collect()
 }
 // Rebuild the full pair when entering or leaving an image request, or when a
 // request takes the other form of positions than the tables hold. This also
@@ -171,6 +184,24 @@ pub(super) fn positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ROW: usize = 5120 * 2;
+
+    /// Images whose tokens have the embedding alone.
+    fn verified(layout: PromptLayout, content: Vec<u8>) -> Result<Images> {
+        Images::verified(layout, vec![content], ROW)
+    }
+
+    #[test]
+    fn a_tokens_parts_stay_with_their_token() {
+        let mut vs = crate::vision::test_util::qwen38_vision_spec();
+        (vs.out_hidden, vs.deepstack) = (2, vec![3, 5]);
+        // token t of an image holds 10 t + part, twice
+        let image = |from: u16, n: u16| (from..from + n).flat_map(|t| [0, 1, 2].map(|p| [10 * t + p; 2])).flatten().collect::<Vec<u16>>();
+        let got = parts(&[&image(1, 2), &image(3, 1)], &vs);
+        let want = [0u16, 1, 2].map(|p| [1u16, 2, 3].iter().flat_map(|t| [10 * t + p; 2]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+        assert_eq!(got, want);
+    }
 
     /// Qwen3.8 27B as its checkpoint states it: 262,144 positions, which its card extends with
     /// YaRN (factor 4).
@@ -222,7 +253,7 @@ mod tests {
     fn image_rows_need_the_towers_sections() {
         use crate::engine::rope::Positions;
         let (s, plan) = qwen38();
-        let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
+        let v = verified(small(), vec![0; ROW * 15]).unwrap();
         assert!(positions(&s, plan.rope(Positions::Native), None, Some(&v), 0..4096, 4096).is_err());
         assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 10]), Some(&v), 0..4096, 4096).is_ok());
         assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 11]), Some(&v), 0..4096, 4096).is_err());
@@ -253,7 +284,7 @@ mod tests {
     }
     #[test]
     fn image_rows_are_replaced_at_every_step_boundary() {
-        let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
+        let v = verified(small(), vec![0; ROW * 15]).unwrap();
         for t in [1, 8, 16] {
             for pos in 0..32 {
                 let mut tags = [None; 16];
@@ -304,7 +335,7 @@ mod tests {
                 .collect(),
             delta: 0,
         };
-        let v = Images::verified(layout, vec![0; ROW * total]).unwrap();
+        let v = verified(layout, vec![0; ROW * total]).unwrap();
         for t in [64usize, 128, 256, 512] {
             let mut seen = vec![None; 6_144];
             for pos in (0..6_144).step_by(t) {
@@ -331,10 +362,10 @@ mod tests {
         let mut b = vec![0; ROW * 15];
         b[0] = 0x80;
         b[1] = 0x7f;
-        assert!(Images::verified(small(), b).is_err());
-        let v = Images::verified(small(), vec![0; ROW * 15]).unwrap();
+        assert!(verified(small(), b).is_err());
+        let v = verified(small(), vec![0; ROW * 15]).unwrap();
         let inside = [(0, 3), (3, 4), (8, 9), (9, 11), (10, 12), (20, 99)].map(|(a, b)| v.within(a..b));
         assert_eq!(inside, [false, true, true, false, true, false]);
-        assert!(Images::verified(small(), vec![0; ROW * 15 - 2]).is_err());
+        assert!(verified(small(), vec![0; ROW * 15 - 2]).is_err());
     }
 }

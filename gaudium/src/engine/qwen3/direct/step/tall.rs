@@ -148,7 +148,7 @@ fn joint(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Result<Vec
     let mut time = vec![];
     for part in parts {
         let start = nodes.len();
-        for mut n in part.gated(b, lib)? {
+        for mut n in part.gated(&Card(b, lib))? {
             for a in &mut n.after {
                 *a += start;
             }
@@ -207,9 +207,9 @@ fn scored_merge() -> bool {
 fn joint_queues(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Result<Vec<Node>> {
     let build = |part: &Section| -> Result<(Vec<Node>, Vec<u32>)> {
         if part.list {
-            list::schedule_timed(b, part.gated(b, lib)?, &part.gated_times()?)
+            list::schedule_timed(b, part.gated(&Card(b, lib))?, &part.gated_times()?)
         } else {
-            Ok((part.gated(b, lib)?, part.gated_times()?))
+            Ok((part.gated(&Card(b, lib))?, part.gated_times()?))
         }
     };
     let streams = [build(parts[0])?, build(parts[1])?];
@@ -237,6 +237,8 @@ impl Stage {
                         Ok(vec![Step::Run(Compiled {
                             program: p,
                             physical: a.tiles() + b.tiles(),
+                            routed: 0,
+                            pass: None,
                             page: None,
                             name,
                         })])
@@ -264,6 +266,7 @@ mod tests {
             reuse: vec![],
             cost: vec![],
             list: true,
+            pass: None,
         }
     }
 

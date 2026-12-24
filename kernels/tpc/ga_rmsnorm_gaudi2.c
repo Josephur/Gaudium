@@ -15,6 +15,9 @@
 //  in v2), so its lanes meet the row's by construction.
 //  -DFP8 (with -DPADDED): y is fp8 {C, P}, the row above times the power of two sc[cidx] (sc f32 {64}, the layer's factors), rounded
 //  half to even and clipped; C and N are multiples of 256.   scalars: eps, cidx
+//  -DCLIP (without the others): y is held inside pair `at` of the table bounds f32 {64} (clip_bounds.h), read behind w.   scalar: at,
+//  the last
+#include "clip_bounds.h"
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -26,6 +29,8 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #ifdef FP8
 #define TO_FP8(p_, q_) ({ bfloat256 _b; _b.v1 = (p_); _b.v2 = (q_); convert_bfloat256_to_minifloat256(_b, SW_LINEAR | SW_RHNE | SW_CLIP_FP); })
 void main(tensor x, tensor w, tensor sc, tensor y, int eps_bits, int cidx)
+#elif defined(CLIP)
+void main(tensor x, tensor w, tensor bounds, tensor y, int eps_bits, int at)
 #else
 void main(tensor x, tensor w, tensor y, int eps_bits)
 #endif
@@ -42,6 +47,7 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
     const int N = C;
 #endif
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)N;
+    CLIP_BOUNDS_BF16(y, at)
 #ifdef FP8
     const int5 fc = {cidx, 0, 0, 0, 0};
     const float cs = s_f32_ld_g(gen_addr(fc, sc));
@@ -73,10 +79,10 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
 #ifdef FP8
             c[0] = k; v_f8_st_tnsr(c, y, TO_FP8(v_convert_f32_to_bf16_all_b(o0), v_convert_f32_to_bf16_all_b(o1))); }
 #else
-            c[0] = k; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o0)); c[0] = k + 128; v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(o1)); }
+            c[0] = k; v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(o0))); c[0] = k + 128; v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(o1))); }
         for (; k < N; k += 128) { c[0] = k; wc[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)), g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
             float128 oo; oo.v1 = a.v1 * s * g.v1; oo.v2 = a.v2 * s * g.v2;
-            v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo)); }
+            v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(oo))); }
 #endif
 #ifdef FP8
         const minifloat256 zero = 0;

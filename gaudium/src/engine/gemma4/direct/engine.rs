@@ -1,14 +1,16 @@
 //! What a Gemma 4 Direct load runs, decided from the checkpoint, the settings and the card
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
+use super::audio::AudioTower;
 use super::codes::CALIBRATE;
 use super::image::{sizes, tower};
-use super::plan::{check_context, dims, prompt_layers, Draft, Extra, Soft};
+use super::plan::{check_context, dims, padded_hidden, prompt_layers, Draft, Extra, Soft};
 use super::reuse::{plan_kept, Kept};
-use super::runtime::{plan_for, report};
+use super::runtime::{plan_for, report, EncoderBytes};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
+use crate::engine::gemma4::audio::G4aKind;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
 use crate::engine::insight::direct::DirectPlan;
 use crate::engine::mem_report::MemReport;
@@ -30,11 +32,14 @@ pub(crate) struct Admitted {
     pub(crate) tap_bytes: u64,
     /// The image input, and the embedder's sizes in the layout.
     pub(crate) images: Option<(G4vGeo, Soft)>,
-    /// The vision tower in front of the embedder, and its weights and scratch in HBM.
+    /// The vision tower in front of the embedder.
     pub(crate) tower: Option<Tower>,
-    pub(crate) tower_bytes: [u64; 2],
-    /// The audio input (its matrix is in the image embedder's sizes).
+    /// The HBM of the tower and of the audio encoder.
+    pub(crate) encoder_bytes: EncoderBytes,
+    /// The audio input (without an encoder its matrix is in the image embedder's sizes).
     pub(crate) audio: Option<AudioInput>,
+    /// The audio encoder of the sizes that have one.
+    pub(crate) hearing: Option<AudioTower>,
     /// The drafter, and its sizes in the layout.
     pub(crate) draft: Option<(G4SpecCfg, Draft)>,
     /// The activation scales and the cache of a load with FP8 matrices.
@@ -46,7 +51,7 @@ pub(crate) struct Admitted {
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 K/V and readout and BF16 or FP8 matrices, no
-// block drafter, audio encoder, clipped vision tower, K/V calibration, steering or patches, at a context the model and the card hold.
+// block drafter, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -68,10 +73,16 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16) || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps K/V and the readout in BF16".into());
     }
-    let audio = AudioInput::of("Gemma 4", cfg, spec.gemma4.as_ref().map_or(-1, |g| g.audio_token_id))?;
-    let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo, audio.map(|a| a.dims.spt)).map(|z| (geo, z))).transpose()?;
+    let audio = AudioInput::of(cfg, spec.gemma4.as_ref().map_or(-1, |g| g.audio_token_id))?;
+    let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo, audio.filter(|a| a.dims.kind == G4aKind::Raw).map(|a| a.dims.spt)).map(|z| (geo, z))).transpose()?;
     let tower = images.as_ref().map(|(geo, _)| tower(geo)).transpose()?.flatten();
-    let tower_bytes = tower.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| format!("Gemma 4 vision tower: {e}"))?.unwrap_or_default();
+    let encoded = audio.filter(|a| a.dims.kind == G4aKind::Encoder);
+    let out = u32::try_from(padded_hidden(&d)).map_err(|_| "Gemma 4 rows past 32 bits")?;
+    let hearing = encoded.map(|a| AudioTower::new(a.dims, a.budget.clip_tokens, out)).transpose()?;
+    let encoder_bytes = [
+        tower.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| format!("Gemma 4 vision tower: {e}"))?.unwrap_or_default(),
+        hearing.as_ref().map(AudioTower::hbm_split).transpose().map_err(|e| format!("Gemma 4 audio encoder: {e}"))?.unwrap_or_default(),
+    ];
     if audio.is_some() && images.is_none() {
         return Err("Gemma 4 Direct takes audio on a load with its image input (--vision-max-patches)".into());
     }
@@ -97,17 +108,17 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let taps = taps::plan(&d, ctx, layout.rows, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
     if let Some(card) = card {
-        plan_fits(base, tap_bytes, tower_bytes, card)?;
+        plan_fits(base, tap_bytes, encoder_bytes, card)?;
     }
-    let kept = plan_kept(cfg, &layout, base + tap_bytes + tower_bytes.iter().sum::<u64>(), card)?;
-    let (report, total) = report(&layout, &kept, tap_bytes, tower_bytes)?;
+    let kept = plan_kept(cfg, &layout, base + tap_bytes + encoder_bytes.as_flattened().iter().sum::<u64>(), card)?;
+    let (report, total) = report(&layout, &kept, tap_bytes, encoder_bytes)?;
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
         if !eos.contains(&id) {
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, tower_bytes, audio, draft, fp8, suppress, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, report, total })
 }
 
 /// Refuses a decoder whose passes this backend does not have.
@@ -123,20 +134,22 @@ fn check_shape(d: &G4Dims) -> Reply<()> {
 impl Admitted {
     /// The HBM a load takes from its session behind the layout.
     pub(super) fn beside_bytes(&self) -> u64 {
-        self.kept.bytes() + self.tap_bytes + self.tower_bytes.iter().sum::<u64>()
+        self.kept.bytes() + self.tap_bytes + self.encoder_bytes.as_flattened().iter().sum::<u64>()
     }
 }
 
-/// Refuses a layout (`base` bytes with the session's own) that leaves the step taps and the vision
-/// tower no room.
-// TODO(rusty-bends-overhaul): an admitted load's layout, taps, tower and kept prompts together fit
+/// Refuses a layout (`base` bytes with the session's own) that leaves the step taps and the
+/// encoders no room.
+// TODO(rusty-bends-overhaul): an admitted load's layout, taps, encoders and kept prompts together fit
 // the usable HBM.
-fn plan_fits(base: u64, taps: u64, [weights, scratch]: [u64; 2], card: u64) -> Reply<()> {
-    let need = base + taps + weights + scratch;
+fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<()> {
+    let need = base + taps + encoders.as_flattened().iter().sum::<u64>();
+    let [[weights, scratch], [heard, heard_scratch]] = encoders;
     let short = |_| {
         format!(
             "Gemma 4 Direct needs {need} bytes of HBM (text and drafter {base}, step taps {taps}, vision tower weights {weights}, \
-             its scratch {scratch}), {card} usable: {} short; a shorter --max-ctx or --no-vision makes room",
+             its scratch {scratch}, audio encoder weights {heard}, its scratch {heard_scratch}), {card} usable: {} short; a shorter \
+             --max-ctx, --audio-max-tokens 0 or --no-vision makes room",
             need.saturating_sub(card)
         )
     };
@@ -173,6 +186,7 @@ mod tests {
         let tower = image::tower(&geo).unwrap().unwrap();
         assert_eq!((tower.slots, tower.merge, tower.turns), (2560, 9, 2));
         let split = DirectVit::hbm_split(&tower).unwrap();
+        let both = [split, [0; 2]];
         let of = |soft| {
             let draft = Draft { d: assist(&d).decoder_dims(&d), k: 4 };
             plan_for(&d, 262_144, &Extra { soft, draft: Some(draft), suppress: vec![[258_882, 2]] }, Some(card)).unwrap()
@@ -181,24 +195,44 @@ mod tests {
         let mut cfg = EngineConfig::new("model".into(), "kernels".into());
         cfg.prefix_slots = 8;
         let kept = |l: &Layout, base| plan_kept(&cfg, l, base, Some(card)).unwrap();
-        plan_fits(base, 0, split, card).unwrap();
+        plan_fits(base, 0, both, card).unwrap();
         let with = kept(&layout, base + split.iter().sum::<u64>());
         assert_eq!((kept(&text, without).slots, with.slots), (6, 5));
-        let (r, total) = report(&layout, &with, 0, split).unwrap();
+        let (r, total) = report(&layout, &with, 0, both).unwrap();
         assert!(r.matches_plan(total) && total <= card, "{total} of {card}");
         eprintln!("base {without} -> {base}, tower {split:?}, total {total} of {card}");
         // short by one byte: refused with every part, never a smaller context
         let need = base + split.iter().sum::<u64>();
-        plan_fits(base, 0, split, need).unwrap();
-        let e = plan_fits(base, 0, split, need - 1).unwrap_err();
+        plan_fits(base, 0, both, need).unwrap();
+        let e = plan_fits(base, 0, both, need - 1).unwrap_err();
         assert!([need, base, split[0], split[1]].iter().all(|n| e.contains(&n.to_string())) && e.contains(": 1 short"), "{e}");
     }
 
     #[test]
-    fn a_tower_with_clipped_projections_is_refused() {
+    fn a_plan_counts_both_encoders() {
+        let bytes = [[2000, 2096], [40_960, 4096]];
+        plan_fits(100_000, 10, bytes, 149_162).unwrap();
+        let e = plan_fits(100_000, 10, bytes, 149_161).unwrap_err();
+        assert!(["149162 bytes", "100000", "2000", "2096", "40960", "4096", ": 1 short", "--audio-max-tokens 0"].iter().all(|n| e.contains(n)), "{e}");
+        let (layout, ..) = plan_for(&dims(&b31()).unwrap(), 8192, &Extra::default(), None).unwrap();
+        let of = |encoders| report(&layout, &Kept::default(), 0, encoders).unwrap();
+        let ((_, text), (r, all)) = (of([[0; 2]; 2]), of(bytes));
+        assert!(r.matches_plan(all) && all == text + 49_152, "{text} {all}");
+    }
+
+    #[test]
+    fn the_tower_follows_the_checkpoint() {
         let mut geo = super::super::tests::geo(G4vKind::Tower, 280);
+        assert!(!image::tower(&geo).unwrap().unwrap().clips);
         geo.d.clipped = true;
-        assert!(image::tower(&geo).unwrap_err().contains("clipped"));
+        assert!(image::tower(&geo).unwrap().unwrap().clips);
+        // the small sizes' tower: a 768-wide row is three panels of 256, and its layers fit their buffers
+        geo.d = crate::engine::gemma4::vision::G4vDims::from_config_json(crate::engine::gemma4::vision::tests::TOWER_E2B).unwrap();
+        let small = image::tower(&geo).unwrap().unwrap();
+        assert!(small.clips && geo.d.clipped && !geo.d.standardize);
+        assert_eq!((small.width, small.heads, small.head_dim, small.whole.len(), small.slots), (768, 12, 64, 16, 2560));
+        let [weights, scratch] = DirectVit::hbm_split(&small).unwrap();
+        assert!(weights < 400 * MIB && scratch < 1024 * MIB, "{weights} {scratch}");
         assert!(image::tower(&super::super::tests::geo(G4vKind::Unified, 280)).unwrap().is_none());
     }
 }

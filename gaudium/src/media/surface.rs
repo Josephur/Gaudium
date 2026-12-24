@@ -562,6 +562,149 @@ pub fn record_vdec_in_mem_report(
     }
 }
 
+/// Converts a semi-planar NV12 buffer (`Y` plane of `stride * height` followed by interleaved `UV`
+/// plane of `stride * (height / 2)`) into packed 8-bit RGB (`width * height * 3`).
+pub fn nv12_to_rgb8(
+    nv12: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    colour: Colour,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || stride < width.next_multiple_of(2) || (height % 2) != 0 {
+        return Err(format!(
+            "invalid NV12 geometry {width}x{height} (stride {stride})"
+        ));
+    }
+    let y_bytes = stride
+        .checked_mul(height)
+        .ok_or_else(|| "NV12 Y plane size overflow".to_string())?;
+    let uv_rows = height / 2;
+    let uv_bytes = stride
+        .checked_mul(uv_rows)
+        .ok_or_else(|| "NV12 UV plane size overflow".to_string())?;
+    let total = y_bytes
+        .checked_add(uv_bytes)
+        .ok_or_else(|| "NV12 total size overflow".to_string())?;
+    if nv12.len() < total {
+        return Err(format!(
+            "NV12 buffer too short: need {total} bytes, got {}",
+            nv12.len()
+        ));
+    }
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "RGB8 output size overflow".to_string())?;
+    let mut rgb = vec![0u8; out_len];
+    let uv_plane = &nv12[y_bytes..total];
+    let k = colour.factors();
+    #[cfg(target_arch = "x86_64")]
+    let fast = std::arch::is_x86_feature_detected!("avx2");
+    for (r, out) in rgb.chunks_exact_mut(width * 3).enumerate() {
+        let ys = &nv12[r * stride..][..width];
+        let uvs = &uv_plane[r / 2 * stride..][..width.next_multiple_of(2)];
+        #[cfg(target_arch = "x86_64")]
+        if fast {
+            // SAFETY: the processor has AVX2.
+            unsafe { rgb_row_avx2(ys, uvs, out, &k) };
+            continue;
+        }
+        rgb_row(ys, uvs, out, &k);
+    }
+    Ok(rgb)
+}
+
+/// The same code as [`rgb_row`], compiled for wider vectors.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb_row_avx2(ys: &[u8], uvs: &[u8], out: &mut [u8], k: &Factors) {
+    rgb_row(ys, uvs, out, k)
+}
+
+/// One row of pixels, in blocks that the compiler turns into vector code.
+#[inline(always)]
+fn rgb_row(ys: &[u8], uvs: &[u8], out: &mut [u8], k: &Factors) {
+    const N: usize = 32;
+    for ((ys, uvs), out) in ys.chunks(N).zip(uvs.chunks(N)).zip(out.chunks_mut(3 * N)) {
+        let (mut y, mut uv) = ([0u8; N], [128u8; N]);
+        y[..ys.len()].copy_from_slice(ys);
+        uv[..uvs.len()].copy_from_slice(uvs);
+        let mut c = [[0u8; N]; 3];
+        for i in 0..N {
+            let (u, v) = (i32::from(uv[i & !1]) - 128, i32::from(uv[i | 1]) - 128);
+            let y = k.y * (i32::from(y[i]) - k.black) + 32_768;
+            c[0][i] = ((y + k.rv * v) >> 16).clamp(0, 255) as u8;
+            c[1][i] = ((y - k.gu * u - k.gv * v) >> 16).clamp(0, 255) as u8;
+            c[2][i] = ((y + k.bu * u) >> 16).clamp(0, 255) as u8;
+        }
+        for (i, px) in out.chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&[c[0][i], c[1][i], c[2][i]]);
+        }
+    }
+}
+
+/// How the samples of a YCbCr picture stand for colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colour {
+    pub matrix: YuvMatrix,
+    /// Samples use 0..=255 instead of 16..=235 (chroma 16..=240).
+    pub full: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YuvMatrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// Factors of 1/65536.
+struct Factors {
+    y: i32,
+    black: i32,
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl Colour {
+    /// A still picture file.
+    pub const JPEG: Self = Self { matrix: YuvMatrix::Bt601, full: true };
+    /// A video that does not say. Common software decoders take the same.
+    pub const VIDEO: Self = Self { matrix: YuvMatrix::Bt601, full: false };
+
+    /// From the matrix number that video streams carry (ITU-T H.273, table 4).
+    pub fn of_video(matrix: u32, full: bool) -> Self {
+        let matrix = match matrix {
+            1 => YuvMatrix::Bt709,
+            9 | 10 => YuvMatrix::Bt2020,
+            _ => YuvMatrix::Bt601,
+        };
+        Self { matrix, full }
+    }
+
+    fn factors(self) -> Factors {
+        let (kr, kb) = match self.matrix {
+            YuvMatrix::Bt601 => (0.299, 0.114),
+            YuvMatrix::Bt709 => (0.2126, 0.0722),
+            YuvMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let (y, c, black) = if self.full { (1.0, 1.0, 0) } else { (255.0 / 219.0, 255.0 / 224.0, 16) };
+        let q = |f: f64| (f * 65_536.0).round() as i32;
+        Factors {
+            y: q(y),
+            black,
+            rv: q(2.0 * (1.0 - kr) * c),
+            gu: q(2.0 * (1.0 - kb) * kb / kg * c),
+            gv: q(2.0 * (1.0 - kr) * kr / kg * c),
+            bu: q(2.0 * (1.0 - kb) * c),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,69 +839,32 @@ mod tests {
         let (w, h, stride) = (4, 4, 4);
         let mut nv12 = vec![128u8; stride * h * 3 / 2];
         // Neutral grey in BT.601 full/studio: Y=128, U=128, V=128 -> R=G=B=128
-        let rgb = nv12_to_rgb8(&nv12, w, h, stride).unwrap();
+        let rgb = nv12_to_rgb8(&nv12, w, h, stride, Colour::JPEG).unwrap();
         assert_eq!(rgb.len(), w * h * 3);
         for px in rgb.chunks_exact(3) {
             assert_eq!(px, &[128, 128, 128]);
         }
         // Truncated buffer must fail cleanly.
         nv12.pop();
-        assert!(nv12_to_rgb8(&nv12, w, h, stride).is_err());
+        assert!(nv12_to_rgb8(&nv12, w, h, stride, Colour::JPEG).is_err());
     }
-}
 
-/// Converts a semi-planar NV12 buffer (`Y` plane of `stride * height` followed by interleaved `UV`
-/// plane of `stride * (height / 2)`) into packed 8-bit RGB (`width * height * 3`).
-pub fn nv12_to_rgb8(
-    nv12: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || stride < width || (height % 2) != 0 {
-        return Err(format!(
-            "invalid NV12 geometry {width}x{height} (stride {stride})"
-        ));
-    }
-    let y_bytes = stride
-        .checked_mul(height)
-        .ok_or_else(|| "NV12 Y plane size overflow".to_string())?;
-    let uv_rows = height / 2;
-    let uv_bytes = stride
-        .checked_mul(uv_rows)
-        .ok_or_else(|| "NV12 UV plane size overflow".to_string())?;
-    let total = y_bytes
-        .checked_add(uv_bytes)
-        .ok_or_else(|| "NV12 total size overflow".to_string())?;
-    if nv12.len() < total {
-        return Err(format!(
-            "NV12 buffer too short: need {total} bytes, got {}",
-            nv12.len()
-        ));
-    }
-    let out_len = width
-        .checked_mul(height)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| "RGB8 output size overflow".to_string())?;
-    let mut rgb = vec![0u8; out_len];
-    let uv_plane = &nv12[y_bytes..total];
-    for row in 0..height {
-        let y_row = &nv12[row * stride..row * stride + width];
-        let uv_row = &uv_plane[(row / 2) * stride..(row / 2) * stride + width];
-        let out_row = &mut rgb[row * width * 3..(row + 1) * width * 3];
-        for col in 0..width {
-            let y = i32::from(y_row[col]);
-            let uv_idx = (col / 2) * 2;
-            let u = i32::from(uv_row[uv_idx]) - 128;
-            let v = i32::from(uv_row[uv_idx + 1]) - 128;
-            let r = (y + ((91_881 * v + 32_768) >> 16)).clamp(0, 255) as u8;
-            let g = (y - ((22_554 * u + 46_802 * v + 32_768) >> 16)).clamp(0, 255) as u8;
-            let b = (y + ((116_130 * u + 32_768) >> 16)).clamp(0, 255) as u8;
-            let dst = col * 3;
-            out_row[dst] = r;
-            out_row[dst + 1] = g;
-            out_row[dst + 2] = b;
+    /// Reference values: the matrix equations of BT.601 and BT.709 for limited range.
+    #[test]
+    fn video_colours_follow_the_matrix_and_range_of_the_stream() {
+        let one = |y, u, v, c| nv12_to_rgb8(&[y, y, y, y, u, v], 2, 2, 2, c).unwrap()[..3].to_vec();
+        let hd = Colour::of_video(1, false);
+        assert_eq!(hd.matrix, YuvMatrix::Bt709);
+        for c in [Colour::VIDEO, hd] {
+            assert_eq!(one(16, 128, 128, c), [0, 0, 0]);
+            assert_eq!(one(235, 128, 128, c), [255, 255, 255]);
         }
+        // pure red: Y, Cb, Cr of 255,0,0
+        let near = |a: Vec<u8>, b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(near(one(81, 90, 240, Colour::VIDEO), [255, 0, 0]));
+        assert!(near(one(63, 102, 240, hd), [255, 0, 0]));
+        assert!(near(one(76, 85, 255, Colour::JPEG), [255, 0, 0]));
+        // an odd width keeps its last column
+        assert_eq!(nv12_to_rgb8(&[128; 12], 3, 2, 4, Colour::JPEG).unwrap(), [128; 18]);
     }
-    Ok(rgb)
 }

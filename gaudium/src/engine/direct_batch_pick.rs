@@ -125,7 +125,7 @@ impl HostRows<'_> {
     }
 
     /// The row of a lane inside a transfer that need not start at lane zero.
-    fn pick_row(
+    pub(super) fn pick_row(
         &mut self,
         lane: usize,
         row: usize,
@@ -180,6 +180,28 @@ pub(super) struct Lane<T, A = ()> {
     pub launches: u64,
     /// Rows of the prompt that were not read again, and tokens it shared with the prompt they are of.
     pub reused: [usize; 2],
+    pub drafts: Drafts,
+}
+
+/// The drafts of a request, step by step.
+#[derive(Default)]
+pub(super) struct Drafts {
+    /// Drafts verified and kept, by their place in the step.
+    tried: Vec<u64>,
+    kept: Vec<u64>,
+}
+
+impl Drafts {
+    /// A step verified `drafted` drafts and kept the first `accepted`.
+    // TODO(rusty-bends-overhaul): no place keeps more drafts than it tried.
+    pub(super) fn step(&mut self, drafted: usize, accepted: usize) {
+        for (list, n) in [(&mut self.tried, drafted), (&mut self.kept, accepted.min(drafted))] {
+            if list.len() < drafted {
+                list.resize(drafted, 0);
+            }
+            list[..n].iter_mut().for_each(|v| *v += 1);
+        }
+    }
 }
 
 impl<T, A> Lane<T, A> {
@@ -194,6 +216,7 @@ impl<T, A> Lane<T, A> {
             first_tok_at: None,
             launches: 0,
             reused: [0; 2],
+            drafts: Drafts::default(),
         }
     }
 
@@ -241,6 +264,14 @@ impl<T, A> Lane<T, A> {
         } else {
             0.0
         };
+        let Drafts { tried, kept } = &st.drafts;
+        if !tried.is_empty() && st.launches > 0 {
+            // (the first token is the prompt's, every step after it verified drafts)
+            r.ms_per_step = decode_ms / st.launches as f64;
+            r.tokens_per_launch = st.generated.len().saturating_sub(1) as f64 / st.launches as f64;
+            (r.drafted, r.draft_accepted) = (tried.iter().sum(), kept.iter().sum());
+            r.accept_per_pos = kept.iter().zip(tried).map(|(&k, &n)| k as f64 / n.max(1) as f64).collect();
+        }
         r.generated_tokens = st.generated;
         r.method = method.to_owned();
         r
@@ -333,6 +364,30 @@ impl Picks {
     pub(super) fn needs_rows(&self) -> bool {
         !self.samples.is_empty() || !self.host.is_empty()
     }
+}
+
+/// The next token of lane `i` alone, from the row behind input row `position`: the one its request
+/// forces, or the pick of the host, the sampler or the card (`predicted`). `row` reads the logits and
+/// runs only where they are needed. `None`: the host refused the row, and the request ends.
+// TODO(rusty-bends-overhaul): the pick is the one a step of a row a lane makes of the same row.
+pub(super) fn pick_alone<T, A>(
+    i: usize,
+    lane: &Lane<T, A>,
+    position: usize,
+    predicted: i32,
+    [stride, vocab]: [usize; 2],
+    host: &mut HostRows<'_>,
+    row: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Option<i32>, String> {
+    let mut picks = Picks::default();
+    picks.add(i, lane, position, host)?;
+    let mut picked = vec![0; i + 1];
+    picked[i] = predicted;
+    if picks.needs_rows() && !picks.resolve_from(i, &row()?, stride, vocab, host, &mut picked)?.is_empty() {
+        return Ok(None);
+    }
+    let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len()));
+    Ok(Some(forced.copied().unwrap_or(picked[i])))
 }
 
 #[cfg(test)]

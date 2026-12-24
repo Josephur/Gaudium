@@ -120,7 +120,7 @@ impl Link {
         if !self.flag()? {
             return Ok(None);
         }
-        let mut words = [0; 10];
+        let mut words = [0; PrefixStats::WORDS];
         for v in &mut words {
             *v = self.recv()?;
         }
@@ -369,20 +369,11 @@ impl Link {
     ) -> io::Result<super::super::shortlist::ShortlistRow> {
         super::super::shortlist::ShortlistRow::read_wire(&mut self.read, self.vocab)
     }
-    pub(super) fn frames(&mut self, tap: &InsightTap) -> io::Result<()> {
-        self.send_frames(tap, false)
-    }
     pub(super) fn send_frames(&mut self, tap: &InsightTap, grouped: bool) -> io::Result<()> {
         shared::write_frames(&mut self.write, tap, grouped, |kind| match kind {
             shared::Kind::Radar => RADAR,
             shared::Kind::Probes => PROBES,
         })
-    }
-    pub(super) fn recv_frame(&mut self, code: u8, base: u64, pos: usize) -> io::Result<Item> {
-        let step = pos
-            .checked_sub(1)
-            .ok_or_else(|| bad("readout before first token"))? as u64;
-        self.receive(code, base, step, step, 1, false)
     }
     pub(super) fn receive(
         &mut self,

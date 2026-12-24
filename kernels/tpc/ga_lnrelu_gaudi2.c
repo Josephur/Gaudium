@@ -4,6 +4,7 @@
 // in f32 in torch layer_norm's operation order, one rounding. A position whose channels are all zero stays zero (the padding row).
 //  in0 x bf16 {C, P}   in1 g f32 {128}: the weight in the lane order of a converted bf16 block (f32 lane i < 64 is channel 2 i, lane
 //      64 + i is channel 2 i + 1), zero beyond C   out0 y bf16 {C, P}.   C <= 128 and even.   index space {P}.   scalar: eps (f32 bits)
+//  -DPADDED: x is {128, P} and its first C channels, as many as y has, are the ones
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -20,7 +21,11 @@ void main(tensor x, tensor g, tensor y, int eps_bits)
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
+#ifdef PADDED
+    const int C = get_dim_size(y, 0), HC = C / 2;
+#else
     const int C = get_dim_size(x, 0), HC = C / 2;   // the channels of a converted block: lanes 0 .. HC - 1 of each half
+#endif
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
     int5 z = {0, 0, 0, 0, 0};
     const float64 g1 = v_f32_ld_tnsr_b(z, g); z[0] = 64;

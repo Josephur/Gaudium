@@ -68,6 +68,15 @@ pub(crate) enum K {
     DeqW4GuB,
     DeqW8GuB,
     MoeActB,
+    /// Launches of a decode step merged with the ones that feed them ([`super::fuse`], Direct
+    /// only).
+    MixN,
+    MixFN,
+    ConvAS,
+    ConvMS,
+    KvPrepS,
+    RouteRP,
+    MGateFN,
 }
 
 type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
@@ -77,7 +86,13 @@ const fn def(file: &'static str, pin: [u8; 48], operands: &'static [Operand], sc
 }
 
 /// Pinned `.text` SHA-384 of every text (`tpc-clang -O2`, the flags of `kernels/tpc/kernels.mk`).
-pub(crate) const DEFS: [TableKernel; 36] = [
+/// The most keys of one softmax row: the text keeps a row's logits (4 bytes each) in vector
+/// memory and addresses them from its start, so the bound is the memory (32 KiB here), and one
+/// value product reduces over at most [`super::lower::MAX_K`] keys. The graph compiler's glue
+/// declares half of it.
+pub(crate) const MAX_CHUNK: u64 = 8192;
+
+pub(crate) const DEFS: [TableKernel; 43] = [
     def("ik_mix_gaudi2.o", pin("168dca44a24db946c6a74d907c565e2ecce75106d5b4ade355dbe6ea940636ab3cb0e169c89fec195e5017474cee3124"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
     def("ik_mixf_gaudi2.o", pin("afe2889ad40fbdb0dbd5d438b42647bbe4ab2b34dc57faa79f4270275729b6229317c9a7f916232f9b5755af9ab9cb98"),
@@ -150,6 +165,20 @@ pub(crate) const DEFS: [TableKernel; 36] = [
         &[Input(I8), Input(F16), Output(Bf16), Output(Bf16)], 2, structural::<2>),
     def("ik_moe_act_b_gaudi2.o", pin("18ef9bc39a3507cb1e1e0cd2bb23de64978dd302dcc35a1aa58605561ee1f789a5ddebf18b0509d0164309b4aa75b782"),
         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)], 4, structural::<3>),
+    def("ik_mixn_gaudi2.o", pin("4b1525262b14f1d9e0a4462584faaf6b77e8b3377663d67067c58931fab21593821c42ce7880ff5bdacd833b03a690c5"),
+        &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Input(Bf16), Output(Bf16)], 3, structural::<8>),
+    def("ik_mixfn_gaudi2.o", pin("62447795c56dac39d7ce8207bde0f0923bb6af99cc6d455a1fc5dbc8e818d361acc7928d7d3d417c9eabd823c765cfa2"),
+        &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Input(Bf16), Input(Bf16), Output(Bf16)], 3, structural::<9>),
+    def("ik_convas_gaudi2.o", pin("12831d34042b918ef23da3e9d9579d7747acd68f4a07ebf79c9f287b25582128c263804939e2c8528f4a4b105f2755b3"),
+        &[Input(Bf16), Input(F32), Input(Bf16), Input(I32), Input(I32), Output(Bf16), Output(F32)], 2, structural::<5>),
+    def("ik_convms_gaudi2.o", pin("c7f30d8e39963fcafd165cf525d4529c9a3e0d88637bbbb47d8875a4305992292e7b669ca3e336067eb6b71aeda61ed5"),
+        &[Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 3, structural::<5>),
+    def("ik_kvpreps_gaudi2.o", pin("447d191566ce48ead913c890fab6b4299edfeb0e71d203becea341ceb00ecea54c26bc8377ccf564a638708e1f0ad548"),
+        &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 9, structural::<5>),
+    def("ik_route_rp_gaudi2.o", pin("fbaeb8fcdcf5f881ac79e562b669e23014a4953ab7dbddf310e3b2777f24ca24c0966a608644f7a6f5835bc5ea3892d3"),
+        &[Input(Bf16), Input(F32), Output(I32), Output(F32)], 2, structural::<2>),
+    def("ik_mgatefn_gaudi2.o", pin("44bb2fd7c6d30eb8ec9e0228c9bf601afa2b26fca863967ee2867d6f722c21a1324280d21eada08de515d07b5f3d3e75"),
+        &[Input(F32), Input(F32), Input(F32), Input(Bf16), Output(Bf16)], 3, structural::<4>),
 ];
 
 /// The table's contract for every launch of a text with `INPUTS` inputs: each view is a dense,
@@ -458,7 +487,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 u64::from(p[6]),
             );
             want(
-                sc.rank() == 3 && c > 0 && c % 128 == 0 && c <= 4096 && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
+                sc.rank() == 3 && c > 0 && c % 128 == 0 && c <= MAX_CHUNK && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
                 guid,
                 "scores",
             )?;
@@ -720,9 +749,10 @@ mod tests {
 
     #[test]
     fn the_table_matches_the_kernel_order() {
-        assert_eq!(DEFS.len(), K::MoeActB as usize + 1);
+        assert_eq!(DEFS.len(), K::MGateFN as usize + 1);
         assert_eq!(DEFS[K::W4Gu as usize].file, "ik_w4_gu_d_gaudi2.o");
         assert_eq!(DEFS[K::RmsNorm as usize].file, "ga_rmsnorm_gaudi2.o");
         assert_eq!(operands(K::Embed).len(), 3);
+        assert_eq!(DEFS[K::MixN as usize].file, "ik_mixn_gaudi2.o");
     }
 }

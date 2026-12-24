@@ -1,6 +1,7 @@
 //! Geometry and HBM layout of an on-card vision encoder.
-use super::kernels::{LANES, MAX_WIDTH};
+use super::kernels::{BOUNDS, LANES, MAX_WIDTH};
 use super::{Error, Result, PANEL_INPUTS, PANEL_ROWS};
+use crate::engine::direct_graph::Take;
 use g2cf_exec::arena::{Arena, Span};
 
 /// Query rows of one score block, and the blocks in flight (matrix and vector engines work on
@@ -54,6 +55,9 @@ pub(crate) struct Tower {
     pub(crate) eps: f32,
     /// The tanh form of GELU (otherwise the exact one).
     pub(crate) gelu_tanh: bool,
+    /// Every projection of a [`Form::Sandwich`] layer holds its input and its output inside bounds the
+    /// checkpoint gives.
+    pub(crate) clips: bool,
     /// Patches a run holds.
     pub(crate) slots: u32,
     /// Patches merged into one token.
@@ -65,6 +69,9 @@ pub(crate) struct Tower {
     pub(crate) adapter_tanh: bool,
     /// How many of the steps are followed by the activation.
     pub(crate) activations: usize,
+    /// Layers whose rows leave the encoder too, as the residual stream behind them, each through
+    /// dense steps with weights of their own.
+    pub(crate) taps: Vec<usize>,
     /// For a session with routed matrix-engine firmware. It takes no hardware loops over rows and
     /// holds fewer commands: there every 64 rows and 128 outputs are a command, and programs over one
     /// block of rows and one head serve the whole layer. Any other session runs the products as loops
@@ -109,7 +116,7 @@ impl Tower {
 
     /// Its layers and patch slots: what the command budget of a load depends on.
     pub(crate) fn extent(&self) -> [usize; 2] {
-        [self.layers(), self.slots as usize]
+        [self.layers() + self.adapter_sets(), self.slots as usize]
     }
 
     /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so
@@ -146,6 +153,11 @@ impl Tower {
         self.slots / self.merge
     }
 
+    /// Sets of adapter weights beside the one the programs read; none where one set is all there is.
+    pub(super) fn adapter_sets(&self) -> usize {
+        if self.taps.is_empty() { 0 } else { self.taps.len() + 1 }
+    }
+
     pub(super) fn adapter_step(&self, i: usize) -> [u32; 2] {
         [self.adapter[i], self.adapter[i + 1]]
     }
@@ -164,6 +176,8 @@ impl Tower {
             && self.mlp > 0
             && !self.whole.is_empty()
             && self.eps > 0.0
+            && self.taps.is_sorted_by(|a, b| a < b)
+            && self.taps.last().is_none_or(|&l| l + 1 < self.layers() && steps > 0 && self.form == Form::PreNorm)
             && match self.routed {
                 false => self.slots.is_multiple_of(LOOP_STEP) && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots),
                 true => self.slots.is_multiple_of(SLOT_STEP) && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots) && self.slots.is_multiple_of(BLOCK_ROWS),
@@ -171,6 +185,7 @@ impl Tower {
             && self.merge > 0
             // the gated activation has the tanh form alone
             && (self.form == Form::PreNorm || self.gelu_tanh)
+            && (self.form == Form::Sandwich || !self.clips)
             && (steps == 0
                 || steps >= 2
                     && self.slots.is_multiple_of(self.merge * if self.routed { PANEL_ROWS } else { PANEL_STEP })
@@ -208,6 +223,26 @@ pub(super) struct LayerSpans {
     pub(super) down: Dense,
     /// The norm behind the layer: the next layer's first, or the tower's last.
     pub(super) next: Vec<Span>,
+    /// The table of bounds of a tower with [`Tower::clips`], by the pairs of [`super::load::Bounds`].
+    pub(super) bounds: Option<Span>,
+}
+
+/// One set of the adapter's weights, in one block.
+#[derive(Clone)]
+pub(super) struct AdapterSet {
+    pub(super) block: Span,
+    pub(super) steps: Vec<Dense>,
+}
+
+impl AdapterSet {
+    // TODO(rusty-bends-overhaul): every set has its steps at the same offsets of its block.
+    fn take(p: &mut Take, t: &Tower) -> Result<Self> {
+        let at = p.used;
+        let steps = (0..t.adapter.len().saturating_sub(1)).map(|i| t.adapter_step(i)).map(|[k, n]| dense(p, k, n)).collect::<Result<_>>()?;
+        // (a tower without adapter has no block: the whole region stands for it)
+        let block = if p.used > at { p.from.subspan(at, p.used - at)? } else { p.from };
+        Ok(Self { block, steps })
+    }
 }
 
 pub(super) struct AdapterStep {
@@ -247,7 +282,13 @@ pub(super) struct Layout {
     pub(super) layers: Vec<LayerSpans>,
     /// The first layer's first norm.
     pub(super) first_norm: Vec<Span>,
+    /// The bounds of the rows behind it.
+    pub(super) first_bounds: Option<Span>,
     pub(super) adapter: Vec<AdapterStep>,
+    /// The weights the adapter's programs read, and those copied there: behind the last layer, then
+    /// behind each of [`Tower::taps`]. Without taps there is only the first.
+    pub(super) adapter_live: AdapterSet,
+    pub(super) adapter_sets: Vec<AdapterSet>,
     pub(super) zero_bias: Span,
     pub(super) no_turn: Span,
     /// Rows as uploaded and the residual stream, f32.
@@ -276,31 +317,22 @@ pub(super) struct Layout {
     pub(super) merged: Option<Span>,
 }
 
-struct Take {
-    from: Span,
-    used: u64,
-}
-
-impl Take {
-    // TODO(rusty-bends-overhaul): spans handed out are disjoint, line-aligned and inside `from`.
-    fn take(&mut self, elements: u32, rows: u32, el: u64) -> Result<Span> {
-        let bytes = u64::from(elements) * u64::from(rows) * el;
-        let span = self.from.subspan(self.used, bytes)?;
-        self.used = (self.used + bytes).next_multiple_of(128);
-        Ok(span)
-    }
-}
-
 /// The weights of an encoder, in the order its load uploads them.
 struct Held {
     layers: Vec<LayerSpans>,
     first_norm: Vec<Span>,
-    adapter: Vec<Dense>,
+    first_bounds: Option<Span>,
+    adapter: AdapterSet,
+    sets: Vec<AdapterSet>,
     zero_bias: Span,
 }
 
 fn norm(p: &mut Take, t: &Tower) -> Result<Vec<Span>> {
     (0..if t.form == Form::Sandwich { 1 } else { 2 }).map(|_| p.take(t.width, 1, 4)).collect()
+}
+
+fn bounds(p: &mut Take, t: &Tower) -> Result<Option<Span>> {
+    t.clips.then(|| p.take(BOUNDS, 1, 4)).transpose()
 }
 
 fn dense(p: &mut Take, k: u32, n: u32) -> Result<Dense> {
@@ -322,6 +354,7 @@ impl LayerSpans {
             act: if sandwich { Activation::Gate(p.take(c, inner, 2)?) } else { Activation::Bias(p.take(inner, 1, 4)?) },
             down: dense(p, inner, c)?,
             next: norm(p, t)?,
+            bounds: bounds(p, t)?,
         };
         l.block = p.from.subspan(at, p.used - at)?;
         Ok(l)
@@ -330,11 +363,12 @@ impl LayerSpans {
 
 impl Held {
     fn take(p: &mut Take, t: &Tower) -> Result<Self> {
-        let steps = 0..t.adapter.len().saturating_sub(1);
         Ok(Self {
             layers: (0..t.layers()).map(|_| LayerSpans::take(p, t)).collect::<Result<_>>()?,
             first_norm: norm(p, t)?,
-            adapter: steps.map(|i| t.adapter_step(i)).map(|[k, n]| dense(p, k, n)).collect::<Result<_>>()?,
+            first_bounds: bounds(p, t)?,
+            adapter: AdapterSet::take(p, t)?,
+            sets: (0..t.adapter_sets()).map(|_| AdapterSet::take(p, t)).collect::<Result<_>>()?,
             zero_bias: p.take(t.width, 1, 4)?,
         })
     }
@@ -407,7 +441,7 @@ impl Layout {
     fn loops(p: &mut Take, t: &Tower, held: &Held, shared: &Shared) -> Result<Self> {
         let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());
         let first = |s: Span| -> Result<Span> { Ok(s.subspan(0, s.bytes() / u64::from(shared.slots) * u64::from(n))?) };
-        let steps = held.adapter.iter().enumerate().map(|(i, &(weight, bias))| {
+        let steps = held.adapter.steps.iter().enumerate().map(|(i, &(weight, bias))| {
             let [_, outputs] = t.adapter_step(i);
             Ok(AdapterStep { weight, bias, out: p.take(outputs, t.tokens(), 2)?, active: p.take(outputs, t.tokens(), 2)? })
         });
@@ -441,7 +475,10 @@ impl Layout {
         Ok(Self {
             layers: held.layers.clone(),
             first_norm: held.first_norm.clone(),
+            first_bounds: held.first_bounds,
             adapter,
+            adapter_live: held.adapter.clone(),
+            adapter_sets: held.sets.clone(),
             zero_bias: held.zero_bias,
             no_turn,
             input: first(input)?,
@@ -468,7 +505,7 @@ impl Layout {
         let (c, n, block, wide, inner) = (t.width, t.slots, BLOCK_ROWS, t.heads * LANES, t.inner());
         let no_turn = p.take(LANES, n, 4)?;
         let mut adapter = Vec::new();
-        for (i, (weight, bias)) in held.adapter.into_iter().enumerate() {
+        for (i, (weight, bias)) in held.adapter.steps.iter().copied().enumerate() {
             let [_, n] = t.adapter_step(i);
             adapter.push(AdapterStep { weight, bias, out: p.take(n, t.tokens(), 2)?, active: p.take(n, t.tokens(), 2)? });
         }
@@ -504,7 +541,10 @@ impl Layout {
         Ok(Self {
             layers: held.layers,
             first_norm: held.first_norm,
+            first_bounds: held.first_bounds,
             adapter,
+            adapter_live: held.adapter,
+            adapter_sets: held.sets,
             zero_bias: held.zero_bias,
             no_turn,
             input,

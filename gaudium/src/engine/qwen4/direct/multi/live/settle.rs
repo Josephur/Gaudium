@@ -5,6 +5,7 @@
 //! After the copy the lane is where a reset lane is, apart from its cursor: even, at slot 0, with
 //! nothing to replay. That is also the only state a committed tile above 64 rows starts from.
 use super::*;
+use super::super::super::planner::Layout;
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
 pub(super) struct Settle {
@@ -66,15 +67,35 @@ impl Settle {
     }
 
     /// A full prompt tile of `t` rows committed its state: go on from it as an even lane at slot 0.
+    /// `last` is the width whose tile wrote it: `t`, or the part a block of `t` rows is made of.
     // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, the lane
     // reads slot 0, and it has no row to replay.
-    pub(super) fn tile(&self, s: &mut DagSession, lane: &mut Lane, t: usize) -> Result<()> {
-        let (_, rows) = self.rows.iter().find(|(w, _)| *w == t).ok_or("no state copy for this prompt tile")?;
+    pub(super) fn tile(&self, s: &mut DagSession, lane: &mut Lane, t: usize, last: usize) -> Result<()> {
+        let (_, rows) = self.rows.iter().find(|(w, _)| *w == last).ok_or("no state copy for this prompt tile")?;
         if !lane.odd || lane.prev != t || lane.slot + 1 != t || lane.rp_first != lane.pos {
             return Err("only a full, committed even tile settles".into());
         }
         run(s, &self.state)?;
         run(s, rows)?;
+        (lane.odd, lane.slot) = (false, 0);
+        Ok(())
+    }
+
+    /// The last tile of a prompt committed the state behind `lane.slot + 1` of its rows: go on from it
+    /// as [`Self::tile`] does. A slot of its own has no program: its few rows go through the host.
+    // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, as behind
+    // a full tile.
+    pub(super) fn short(&self, s: &mut DagSession, model: ResidentBuffer, layout: &Layout, lane: &mut Lane) -> Result<()> {
+        if !lane.odd || lane.slot >= lane.prev || lane.rp_first != lane.pos {
+            return Err("only a committed even tile settles".into());
+        }
+        run(s, &self.state)?;
+        for c in split(layout.commits(lane.slot as u64)?).1 {
+            for row in (0..c.rows).map(|r| r * c.pitch) {
+                let bytes = s.download_range(model, c.from + row, c.bytes)?;
+                s.upload_range(model, c.to + row, &bytes)?;
+            }
+        }
         (lane.odd, lane.slot) = (false, 0);
         Ok(())
     }
@@ -97,7 +118,7 @@ fn split(copies: Vec<Commit>) -> (Vec<Commit>, Vec<Commit>) {
     copies.into_iter().partition(|c| !conv(c))
 }
 
-fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Result<()> {
+pub(super) fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Result<()> {
     for p in programs {
         let r = s.run(p)?;
         if r.compute_increments != p.increments() || (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (0, 0, 0) {

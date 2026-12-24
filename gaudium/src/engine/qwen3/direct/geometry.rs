@@ -25,6 +25,10 @@ pub(super) struct Geometry {
     pub experts: u64,
     /// The drafter's layers in the graphs (none without a drafter).
     pub draft_layers: usize,
+    /// Rows of the drafter's block, the anchor and its proposals (0 without a drafter).
+    pub draft_rows: u32,
+    /// Rows of the drafter's context caches.
+    pub draft_context: u64,
 }
 
 /// Channels of one head of a recurrence.
@@ -71,6 +75,7 @@ impl Geometry {
                     ("embed_table", &[hidden, vocab]) => (out.hidden, out.vocab) = (hidden, vocab),
                     ("L0_m" | "L0_ms", &[inter, t]) => (out.inter, rows) = (inter, t),
                     ("L0_S_in", &[_, _, values, ..]) => out.recurrence[1] = values,
+                    ("next_ids", &[n]) => out.draft_rows = u32::try_from(n)?,
                     ("L0_conv_w", &[channels, _]) => convolved = channels,
                     (name, &[_, n, _]) if name.starts_with('L') && name.ends_with("_qb") => {
                         if asked != 0 && asked != n {
@@ -78,7 +83,7 @@ impl Geometry {
                         }
                         asked = n;
                     }
-                    (name, &[head, _, heads]) if name.ends_with("_kcache") => {
+                    (name, &[head, rows_of_cache, heads]) if name.ends_with("_kcache") => {
                         if let Some(l) = layout::layer(name) {
                             if !out.attention.is_empty() && (out.head, out.kv_heads) != (head, heads) {
                                 return Err(format!("attention layers of two shapes at {name}").into());
@@ -89,6 +94,7 @@ impl Geometry {
                             }
                         } else if let Some(i) = name.strip_prefix('D').and_then(|r| r.split('_').next()?.parse::<usize>().ok()) {
                             out.draft_layers = out.draft_layers.max(i + 1);
+                            out.draft_context = rows_of_cache;
                         }
                     }
                     _ => {}
@@ -110,6 +116,24 @@ impl Geometry {
             return Err(format!("a recurrence of {keys} key and {values} value heads over {convolved} channels").into());
         }
         Ok(out)
+    }
+
+    /// The sizes of a model whose programs have these and `other`: only the wider ones hold the
+    /// drafter, and only the verify steps its block.
+    // TODO(rusty-bends-overhaul): two programs of one load differ in nothing but the drafter's parts
+    // one of them lacks.
+    pub(super) fn join(&mut self, other: Self) -> bool {
+        self.draft_layers = self.draft_layers.max(other.draft_layers);
+        self.draft_rows = self.draft_rows.max(other.draft_rows);
+        self.draft_context = self.draft_context.max(other.draft_context);
+        let Self { draft_layers, draft_rows, draft_context, .. } = *self;
+        *self == Self { draft_layers, draft_rows, draft_context, ..other }
+    }
+
+    /// Whether a drafter's attention sums its values in two halves: its rings hold more rows than
+    /// one product takes.
+    pub(super) fn split_ring(&self) -> bool {
+        self.draft_context == super::RING
     }
 
     /// The recurrent layers, in order.

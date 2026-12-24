@@ -33,7 +33,10 @@
     _p = v_f32_mac_b(_p, _r, (float64)1.0f, 0, 1, 0); \
     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
-#ifdef VENDOR_EXP
+#if defined(OCTAVES)
+// -DOCTAVES: m counts whole octaves (attn_softmax8), so a weight is 2^(m - M), exact, and 0 from 127 octaves down.
+#define DEXP(x) ({ int64 _n = v_convert_f32_to_i32_b(v_f32_max_b((x), -127.f), SW_RHNE); (float64)(v_i32_shl_b(_n, 23) + 0x3f800000); })
+#elif defined(VENDOR_EXP)
 #define DEXP(x) v_exp_f32(x)
 #else
 #define DEXP(x) EXPD(x)

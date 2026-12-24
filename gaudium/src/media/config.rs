@@ -18,6 +18,9 @@ pub struct VdecConfig {
     /// Fraction of the media pool placed in HBM, in basis points (`0..=10_000`).
     /// The remainder is placed in pinned/mapped host RAM (accessed via HMMU).
     pub hbm_bps: u64,
+    /// Whether to look for the vendor's decoder library. It opens its own Synapse device, so a
+    /// server whose model runs in a Direct worker leaves it out and uses the native driver.
+    pub library: bool,
 }
 
 impl Default for VdecConfig {
@@ -26,6 +29,7 @@ impl Default for VdecConfig {
             mode: VdecMode::VdecModeAuto,
             pool_bytes: DEFAULT_VDEC_POOL_BYTES,
             hbm_bps: DEFAULT_VDEC_HBM_BPS,
+            library: true,
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::model_spec::ModelSpec;
 // TODO(rusty-bends-overhaul): every site of every layer is in one section's list, the section that
 // writes it, and nothing later in that section writes over it.
 pub(in super::super) fn sites(g: &GraphBuilder, v: Views<'_>, parts: &[Section], model: &ModelSpec) -> Result<Vec<Vec<Site>>> {
+    let model = &super::super::emitted(model);
     let nodes = g.node_io_views();
     let mut starts = vec![];
     for p in parts {

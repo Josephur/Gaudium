@@ -9,6 +9,7 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 mod direct_list;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_dense;
+mod direct_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -27,18 +28,21 @@ pub(crate) mod direct_abi;
 pub(crate) mod direct_batch_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_calibrate;
+/// The kernels of a block drafter at the shapes of its own graph.
+mod direct_dflash2;
 mod direct_experts;
 mod graph_shared;
 mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_load;
+pub mod direct_load;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_order;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_owner;
+pub(crate) mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_host;
 mod direct_prefix;
 pub(crate) use direct_prefix::quietly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -47,6 +51,8 @@ mod direct_vit;
 mod direct_sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_select;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_spare;
 pub(crate) mod direct_hbm;
 mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -444,6 +450,14 @@ pub trait GenEngine: Send {
         _cancel: Option<&AtomicBool>,
     ) -> Result<EmbedReport, String> {
         Err("model does not support embeddings".into())
+    }
+
+    /// The images of every text of the next [`Self::embed_batch`], whose ids hold their pad tokens.
+    fn set_embed_images(&mut self, images: Vec<Vec<crate::vision::PreparedImage>>) -> Result<(), String> {
+        if images.iter().any(|own| !own.is_empty()) {
+            return Err("this engine embeds texts only".into());
+        }
+        Ok(())
     }
 
     /// The speculative runtime the engine was loaded with (`None`: every request is `K = 0`).

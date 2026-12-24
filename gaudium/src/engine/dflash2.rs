@@ -160,6 +160,22 @@ impl DFlash2Cfg {
         crate::verified::ds_step_ids(self.block, self.lookup.rows)
     }
 
+    /// Whether the checkpoint in `dir` is a drafter of this kind, readable or not. A DSpine
+    /// checkpoint has a `dflash_config` too: the block convolutions and the candidate selector
+    /// are this drafter's own.
+    // TODO(rusty-bends-overhaul): no checkpoint is taken for both a DSpine and a DFlash2 drafter.
+    pub fn names_itself(dir: &Path) -> bool {
+        crate::gguf::dflash2::is_dflash_gguf(dir)
+            || std::fs::read_to_string(dir.join("config.json"))
+                .ok()
+                .and_then(|text| parse_json(&text).ok())
+                .and_then(|j| {
+                    let own = j.get("dflash_config")?;
+                    Some(own.get("conv_group_size").is_some() || own.get("selector_rank").is_some())
+                })
+                .unwrap_or(false)
+    }
+
     /// The configuration of the drafter at `dir` as [`DFlash2::open`] reads it: a checkpoint
     /// directory's `config.json`, or the metadata of a GGUF drafter (a file or a directory of
     /// one). What a server plans for the drafter (its block, the lookup step) comes from here.

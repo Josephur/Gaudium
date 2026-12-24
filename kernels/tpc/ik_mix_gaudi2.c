@@ -16,7 +16,17 @@
 //  the mix in front of the experts: its partial state is the f32 residual stream, it never bypasses, and it reads one control tensor
 //  with the attention mix (ns is the count before the layer; a layer that opens a block adds its own input).
 //  index space {T}: one member = one row.   scalars: eps (f32 bits), scale (f32 bits of H^-1/2)
+//  -DNORM builds (Direct only, one query): also the norm that follows (ik_norm_gaudi2.c), with the same arithmetic:
+//      one more input before the output, w bf16 {H};  out0 y bf16 {H, T};  one more scalar, the norm's eps (f32 bits).
+//      The mixed row is computed twice, once for its sum of squares and once for the result: its blocks do not fit local memory.
 #include "ik_common.h"
+#ifdef NORM
+#define NARG tensor w,
+#define NSCALAR , int neps_bits
+#else
+#define NARG
+#define NSCALAR
+#endif
 #define NEG (-1.0e30f)
 #define ON(i_) ((i_) < ns || (i_) == 4 || ((i_) == 5 && extra))
 #ifdef PF32
@@ -32,15 +42,20 @@
     for (int j = 0; j < NQ; ++j) { O1[j] = O1[j] + _x.v1 * D[4 * (i_) + j]; O2[j] = O2[j] + _x.v2 * D[4 * (i_) + j]; } }
 
 #ifdef PF32
-void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query, tensor ctl, tensor xs, tensor out, int eps_bits, int scale_bits)
+void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query, tensor ctl, tensor xs, NARG tensor out, int eps_bits, int scale_bits NSCALAR)
 #else
-void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query, tensor ctl, tensor out, int eps_bits, int scale_bits)
+void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query, tensor ctl, NARG tensor out, int eps_bits, int scale_bits NSCALAR)
 #endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     IK_PATS
+#ifdef NORM
+    const int H = get_dim_size(out, 0), NB = H / 128, NQ = 1;
+    const float neps = *(float*)&neps_bits;
+#else
     const int H = get_dim_size(out, 0), NB = H / 128, NQ = get_dim_size(out, 2);
+#endif
     const float eps = *(float*)&eps_bits, scale = *(float*)&scale_bits, invh = 1.0f / (float)H;
     int5 zc = {0, 0, 0, 0, 0};
     const int ns = s_i32_ld_g(gen_addr(zc, ctl));
@@ -54,6 +69,7 @@ void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query,
     // sources: 0..3 the block states, 4 the partial state, 5 the layer's input (when it opened a block)
     float64 SS[6], D[24], Q1[4], Q2[4], O1[4], O2[4], R[6], SC[6];   // 58 vectors of local memory (the unit has 64)
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
+#ifndef NORM
         if (bypass) {
             for (int b = 0; b < NB; ++b) {
                 const float128 x = LDPART(b, t);
@@ -62,6 +78,7 @@ void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query,
             }
             continue;
         }
+#endif
         for (int i = 0; i < 6; ++i) SS[i] = 0.f;
         for (int i = 0; i < 24; ++i) D[i] = 0.f;
         for (int b = 0; b < NB; ++b) {
@@ -93,6 +110,10 @@ void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query,
             // the dot products of query j have been used: their places take the sources' coefficients
             for (int i = 0; i < 6; ++i) D[4 * i + j] = ON(i) ? SC[i] * inv * R[i] : (float64)0.f;
         }
+#ifdef NORM
+        float64 na = 0.f, nr = 0.f;
+        for (int pass = 0; pass < 2; ++pass)
+#endif
         for (int b = 0; b < NB; ++b) {
             for (int j = 0; j < NQ; ++j) { O1[j] = 0.f; O2[j] = 0.f; }
             if (ns > 0) ACC2(0, LDST(s0, b, t))
@@ -103,10 +124,24 @@ void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query,
 #ifdef PF32
             if (extra) ACC2(5, LDST(xs, b, t))
 #endif
+#ifdef NORM
+            if (bypass) { const float128 x = LDPART(b, t); O1[0] = x.v1; O2[0] = x.v2; }
+            if (pass == 0) {
+                na = na + O1[0] * O1[0] + O2[0] * O2[0];
+                if (b == NB - 1) nr = v_rsqrt_f32(REDUCE64(na, P8, P4, P2, P1) * invh + neps);
+            } else {
+                int5 wc = {128 * b, 0, 0, 0, 0};
+                const float128 g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
+                float128 o; o.v1 = O1[0] * nr * g.v1; o.v2 = O2[0] * nr * g.v2;
+                int5 oc = {128 * b, t, 0, 0, 0};
+                v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(o));
+            }
+#else
             for (int j = 0; j < NQ; ++j) {
                 int5 oc = {128 * b, t, j, 0, 0};
                 v_f32_st_tnsr(oc, out, O1[j]); oc[0] += 64; v_f32_st_tnsr(oc, out, O2[j]);
             }
+#endif
         }
     }
 }

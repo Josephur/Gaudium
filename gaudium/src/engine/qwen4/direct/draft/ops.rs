@@ -40,6 +40,7 @@ use crate::engine::qwen4::direct::{
     abi::{grid, pin, Signature},
     Program,
 };
+use crate::engine::direct_dflash2::CAST;
 use g2cf_exec::tpc::{
     Element::{Bf16, F32, I32},
     Operand::{Input, Output},
@@ -67,21 +68,20 @@ const LANES: u64 = 128;
 /// 1e-6 as FP32 bits: the epsilon of every drafter norm.
 const EPSILON: u32 = 0x3586_37bd;
 
-const FOLD_SUM_PIN: &str = "d1799d9f281433d26f4f3ca1d7ffd7da0f91032c911f2b9246e6165d467d77e7d62e4b8d827ed98b1fab5d6eda828520";
-const NORM_PIN: &str = "e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161";
-const EMBED_PIN: &str = "f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f";
-const DVMAP_PIN: &str = "8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313";
-const CAST_PIN: &str = "5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f";
-const ADD_PIN: &str = "16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d";
-const MUL_PIN: &str = "b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9";
-const SILU_PIN: &str = "22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5";
+const FOLD_SUM_PIN: [u8; 48] = pin("d1799d9f281433d26f4f3ca1d7ffd7da0f91032c911f2b9246e6165d467d77e7d62e4b8d827ed98b1fab5d6eda828520");
+const NORM_PIN: [u8; 48] = pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161");
+const EMBED_PIN: [u8; 48] = pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f");
+const DVMAP_PIN: [u8; 48] = pin("8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313");
+const ADD_PIN: [u8; 48] = pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d");
+const MUL_PIN: [u8; 48] = pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9");
+const SILU_PIN: [u8; 48] = pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5");
 
 // The SDK takes a plain function pointer. A local constant gives each
 // program its own validator and keeps descriptors and checks in sync.
 macro_rules! program {
     ($file:expr, $pin:expr, $space:expr, $scalars:expr, $($op:expr => $dims:expr),+ $(,)?) => {{
         const ABI: Signature = Signature::new(&[$($op),+], &[$(&$dims),+], &$scalars, $space);
-        ABI.program($file, const { pin($pin) }, |args, scalars, space| {
+        ABI.program($file, $pin, |args, scalars, space| {
             ABI.check(args, scalars, space)
         })
     }};
@@ -613,7 +613,7 @@ fn cast(kernel: &Kernel) -> Result<Lowered, String> {
     }
     debug_assert_eq!(COEFFICIENTS % LANES, 0);
     let program = program!(
-        "direct_df_cast_gaudi2.o", CAST_PIN, grid([32, 1], 2), [],
+        CAST.0, CAST.1, grid([32, 1], 2), [],
         Input(Bf16) => [4096],
         Output(F32) => [4096],
     );
@@ -712,7 +712,7 @@ fn cast_batched(kernel: &Kernel) -> Result<Lowered, String> {
     }
     debug_assert_eq!(B2_COEFFICIENTS % LANES, 0);
     let program = program!(
-        "direct_df_cast_gaudi2.o", CAST_PIN, grid([64, 1], 4), [],
+        CAST.0, CAST.1, grid([64, 1], 4), [],
         Input(Bf16) => [8192],
         Output(F32) => [8192],
     );

@@ -13,7 +13,9 @@ use super::{
 use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_load::check_stop;
+use crate::engine::direct_host;
 use crate::engine::direct_lanes::Stride;
+use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
     Step, Taps, VerifiedArcs,
@@ -55,18 +57,12 @@ const REPLAYED: &str = "a_in";
 const TILE_ROWS: &str = "pf_rows";
 const LATE_ROWS: &str = "#late.pf_rows";
 
-/// How many sections at the end of a program of `w` rows are the drafter's, without the draft
-/// head: its context pass at every width but the first, and its proposal block at a verify width.
+/// How many sections at the end of a program of `w` rows are the drafter's, without the draft head.
 fn draft_parts(l: &Layout, w: u32) -> Result<usize> {
-    let block = if l.long() { 6 } else { 1 };
-    Ok(match w {
-        1 => 0,
-        8 | 16 | 64 | 128 | 256 | 512 if l.seed => 0,
-        8 => block,
-        16 => block + 1,
-        64 | 128 | 256 | 512 => 1,
-        _ => return Err("unsupported program".into()),
-    })
+    if !matches!(w, 1 | 8 | 16 | 64 | 128 | 256 | 512) {
+        return Err("unsupported program".into());
+    }
+    Ok(step::draft_sections(&l.geom, w).len())
 }
 
 /// 512-row paged prompt tiles from the first prompt row (on by default).
@@ -256,6 +252,10 @@ pub(super) struct Runner<'a> {
     /// The tiles of packed texts of a load that embeds, by width.
     packed: BTreeMap<u32, Vec<Part>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
+    /// One-row steps in whole programs by the groups they attend over, for the two banks of the
+    /// recurrent state. They run every position past the short views that one of them holds.
+    /// The whole steps of a long context, by their rows and by the groups they attend over.
+    whole: BTreeMap<u32, ByWidth<[Vec<Part>; 2]>>,
     pages: Option<step::pages::Bank<Compiled>>,
     // Two 512-row prompt tiles, one layer apart (step/tall.rs).
     tall: Option<Vec<step::tall::Step>>,
@@ -323,9 +323,22 @@ fn place_images(
         return Err("invalid embedding activation".into());
     }
     for r in images.overlap(pos, rows, layout.context())? {
-        s.upload_range(slab, dst.offset + r.offset, &images.content[r.bytes])?;
+        s.upload_range(slab, dst.offset + r.offset, &images.content[0][r.bytes])?;
     }
     Ok(())
+}
+
+/// The rows the tile of `rows` rows from `pos` adds behind layer `layer`: those of its image tokens,
+/// and zeros.
+// TODO(rusty-bends-overhaul): every row of the tile is written, so none is left of an earlier tile.
+fn deep_tile(images: &Images, layer: usize, pos: u32, [rows, row]: [usize; 2], limit: u64) -> Result<Vec<u8>> {
+    let mut tile = vec![0; rows * row];
+    let part = images.content.get(layer + 1).ok_or("missing DeepStack rows")?;
+    for r in images.overlap(pos, u32::try_from(rows)?, limit)? {
+        let from = &part[r.bytes];
+        tile[r.offset as usize..][..from.len()].copy_from_slice(from);
+    }
+    Ok(tile)
 }
 
 /// GAUDIUM_DIRECT_DRAFT_SKIP=0 computes the drafter context of every
@@ -421,6 +434,84 @@ pub(super) struct ReadTile {
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
+/// The programs of `parts` of a step of `w` rows from bank `odd`. Only the synchronous owner may
+/// run a shared program: equal sections of the load refer to the same kernels and data arena.
+#[allow(clippy::too_many_arguments)]
+fn prepare_parts<'p>(
+    s: &mut DagSession,
+    kernels: &step::Ready<'_>,
+    lease: &Lease,
+    bank: &mut Vec<(&'p step::Section, Rc<Compiled>)>,
+    (w, odd): (u32, bool),
+    only_pages: bool,
+    parts: &'p [step::Section],
+    verbose: bool,
+) -> Result<Vec<Part>> {
+    let mut list = vec![];
+    for p in parts {
+        lease.before_program()?;
+        if let Some(layer) = p.page().filter(|_| only_pages) {
+            list.push(Part::Pages(layer));
+            continue;
+        }
+        if let Some((_, program)) = bank.iter().find(|(earlier, _)| p.identical(earlier)) {
+            list.push(Part::Run(Rc::clone(program)));
+            continue;
+        }
+        let prepared = p.build(s, kernels).map_err(|e| {
+            format!("T{w} parity {} section {}: {e}", u8::from(odd), list.len())
+        })?;
+        if verbose {
+            eprintln!(
+                "[gaudium] Direct T{w} parity {} section {}: {} nodes, {} MME descriptors, {:?} credits",
+                u8::from(odd),
+                list.len(),
+                p.len(),
+                p.tiles(),
+                prepared.program.window_increments()
+            );
+        }
+        let prepared = Rc::new(prepared);
+        bank.push((p, Rc::clone(&prepared)));
+        list.push(Part::Run(prepared));
+    }
+    Ok(list)
+}
+
+/// Whole steps over the same groups, by their rows, each for the two banks of the recurrent state, or
+/// `None` without room for all of them.
+// TODO(rusty-bends-overhaul): steps without room give back whatever they took.
+fn whole_steps<'p>(
+    s: &mut DagSession,
+    kernels: &step::Ready<'_>,
+    lease: &Lease,
+    bank: &mut Vec<(&'p step::Section, Rc<Compiled>)>,
+    steps: &'p [(u32, [Vec<step::Section>; 2])],
+) -> Result<Option<Vec<(u32, [Vec<Part>; 2])>>> {
+    let kept = bank.len();
+    let mut lists: Vec<_> = steps.iter().map(|(t, _)| (*t, [vec![], vec![]])).collect();
+    for (list, parts) in lists.iter_mut().flat_map(|(_, l)| l).zip(steps.iter().flat_map(|(_, both)| both)) {
+        for p in parts {
+            lease.before_program()?;
+            if let Some((_, program)) = bank.iter().find(|(earlier, _)| p.identical(earlier)) {
+                list.push(Part::Run(Rc::clone(program)));
+                continue;
+            }
+            let Some(made) = p.spare(s, kernels)? else {
+                drop(lists);
+                for (_, c) in bank.drain(kept..) {
+                    s.release(Rc::into_inner(c).ok_or("a program without room is in use")?.program)?;
+                }
+                return Ok(None);
+            };
+            let made = Rc::new(made);
+            bank.push((p, Rc::clone(&made)));
+            list.push(Part::Run(made));
+        }
+    }
+    Ok(Some(lists))
+}
+
 impl Runner<'_> {
     /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
     fn image_within(&self, pos: usize) -> bool {
@@ -438,7 +529,7 @@ impl Runner<'_> {
             return if two { NextTile::Tall } else { NextTile::One(512) };
         }
         match pair_len(pos, prompt.min(MAX as usize), odd, self.image_within(pos)) {
-            Some(rows) if !self.layout.kv8() => NextTile::Pair(rows),
+            Some(rows) if self.layout.pairs() => NextTile::Pair(rows),
             _ => NextTile::One(prompt_width(prompt - pos)),
         }
     }
@@ -529,20 +620,19 @@ impl Runner<'_> {
         self.images = images;
         Ok(rows)
     }
+    /// Other rows are in the caches than the last tile left there: the next tile makes the FP8 copies
+    /// of their values again.
+    // TODO(rusty-bends-overhaul): no tile reads an FP8 value of another prompt's row.
+    pub(super) fn rows_replaced(&mut self) {
+        self.values8_done = step::pages::Values8::default();
+    }
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
     pub(super) fn reset(&mut self) -> Result<()> {
         self.clear.run(self.s, self.lease)?;
         // Restored or rewritten rows are converted again by the next tile.
-        self.values8_done = step::pages::Values8::default();
-        if self.code.contains_key(&(8, false, Attention::Full))
-            || self.code.contains_key(&(16, false, Attention::Full))
-        {
-            let width = if self.code.contains_key(&(16, false, Attention::Full)) {
-                16
-            } else {
-                8
-            };
+        self.rows_replaced();
+        if let Some(width) = self.code.keys().map(|k| k.0).filter(|w| matches!(w, 8 | 16)).max() {
             // The drafter context pass of the widest prompt tile reads every
             // depth. A seed has no such pass: only its verify rows read one.
             let depths = if self.layout.seed {
@@ -615,9 +705,7 @@ impl Runner<'_> {
             if let Some(stats) = &mut self.reports {
                 stats[usize::from(index >= target)].add(&r);
             }
-            if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, p.physical) {
-                return Err("invalid paired prompt completions".into());
-            }
+            p.check(&r)?;
         }
         Ok(())
     }
@@ -722,14 +810,7 @@ impl Runner<'_> {
                 if let Some(stats) = reports.as_mut() {
                     stats[usize::from(draft)].add(&r);
                 }
-                if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, cmd.physical) {
-                    return Err(format!(
-                        "invalid paired 512-row completions in {}: {} vs {}",
-                        cmd.name, r.mme_passthrough, cmd.physical
-                    )
-                    .into());
-                }
-                Ok(())
+                cmd.check(&r)
             };
             match step {
                 step::tall::Step::Run(cmd) => submit(cmd)?,
@@ -809,7 +890,18 @@ impl Runner<'_> {
         } else {
             Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?
         };
-        let program = if matches!(which, RunPart::Prompt { batched: true, .. }) {
+        // TODO(rusty-bends-overhaul): a whole step holds the groups its row reaches.
+        let step = match &self.pages {
+            Some(pages) if view == Attention::Full => match self.whole.get(&w) {
+                Some(steps) => steps.serving(pages.reached(pos, w)?),
+                None => None,
+            },
+            _ => None,
+        };
+        let paged = paged && step.is_none();
+        let program = if let Some((_, both)) = step {
+            Some(&both[usize::from(odd)])
+        } else if matches!(which, RunPart::Prompt { batched: true, .. }) {
             if pos != 0 || odd || w > Attention::Early.width() {
                 return Err("invalid starting state for batched prompt".into());
             }
@@ -839,7 +931,7 @@ impl Runner<'_> {
             (RunPart::Prompt { spine, .. }, 64 | 128 | 256 | 512) => {
                 &program[..count + usize::from(spine)]
             }
-            (RunPart::Block, 16) => &program[count + 1..],
+            (RunPart::Block, w) if w == self.layout.geom.draft_rows => &program[count + 1..],
             (RunPart::Head, 1) => program
                 .last_chunk::<1>()
                 .ok_or("missing suffix")?
@@ -853,6 +945,11 @@ impl Runner<'_> {
                 .then(|| self.values8_done.single(pos));
             pages.cursors(self.s, self.slab, pos, w, range.as_slice())?;
         }
+        if let (Some((groups, _)), Some(pages), RunPart::Target) = (step, &self.pages, which) {
+            self.lease.before_program()?;
+            pages.step_cursors(self.s, self.slab, pos, w, groups)?;
+        }
+        let mut marked = crate::engine::direct_trace::mark_step();
         for (index, buf) in parts.iter().enumerate() {
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
                 || (matches!(which, RunPart::Prompt { spine: true, .. }) && index == count);
@@ -862,18 +959,14 @@ impl Runner<'_> {
                 if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
                     stats[usize::from(draft)].prepare += start.elapsed();
                 }
+                if let Some(m) = &mut marked {
+                    return m.run(self.s, &cmd.name, &cmd.program);
+                }
                 let r = self.s.run(&cmd.program)?;
                 if let Some(stats) = &mut self.reports {
                     stats[usize::from(draft)].add(&r);
                 }
-                if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, cmd.physical) {
-                    return Err(format!(
-                        "invalid physical MME total {} vs {}",
-                        r.mme_passthrough, cmd.physical
-                    )
-                    .into());
-                }
-                Ok(())
+                cmd.check(&r)
             };
             // TODO(rusty-bends-overhaul): an attention section without a one-page program only
             // ever runs on pages.
@@ -897,9 +990,16 @@ impl Runner<'_> {
             }
             if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
+                    // (a whole step has read its embeddings by now)
+                    if step.is_some() && !img.overlap(pos, w, self.layout.context())?.is_empty() {
+                        return Err("an image row in a whole step".into());
+                    }
                     place_images(self.s, self.slab, self.layout, img, "x0", pos, w)?;
                 }
             }
+        }
+        if let Some(m) = marked {
+            m.finish(&format!("{w} rows at {pos}"));
         }
         Ok(())
     }
@@ -1029,16 +1129,17 @@ impl Runner<'_> {
         anchor: u32,
         shortlist: bool,
     ) -> Result<Vec<u32>> {
+        let rows = self.layout.geom.draft_rows;
         if let Some(width) = verify {
             self.part(width, odd, RunPart::Draft, 0)?;
         } else {
             // Both prefill and restore already populated the drafter's context.
             // Only the proposal block remains to run for the new anchor.
-            self.part(16, odd, RunPart::Block, 0)?;
+            self.part(rows, odd, RunPart::Block, 0)?;
         }
         let choices = self
             .readouts
-            .get(&(verify.unwrap_or(16), odd))
+            .get(&(verify.unwrap_or(rows), odd))
             .ok_or("missing draft head")?;
         let head = if shortlist {
             &choices.shortlist
@@ -1050,20 +1151,13 @@ impl Runner<'_> {
         if let Some(stats) = &mut self.reports {
             stats[1].add(&totals);
         }
-        if (
-            totals.mme_patched,
-            totals.mme_skipped,
-            totals.mme_passthrough,
-        ) != (0, 0, head.physical)
-        {
-            return Err("invalid head totals".into());
-        }
+        head.check(&totals)?;
         let reading = self.measure();
-        let next = self.get("next_ids", 16)?;
+        let next = self.get("next_ids", rows)?;
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
             stats[1].readout += start.elapsed();
         }
-        if next.len() != 16 || next[0] != anchor || next.iter().any(|&id| id >= self.layout.vocab()) {
+        if next.len() != rows as usize || next[0] != anchor || next.iter().any(|&id| id >= self.layout.vocab()) {
             return Err(format!("invalid drafter result: anchor {anchor}, ids {next:?}").into());
         }
         Ok(next)
@@ -1096,7 +1190,8 @@ impl Runner<'_> {
                 self.s.verify_program(&head.program)?;
             }
         }
-        for parts in self.code.values().chain(self.batched.values()).chain(self.packed.values()) {
+        let whole = self.whole.values().flat_map(ByWidth::values).flatten();
+        for parts in self.code.values().chain(whole).chain(self.batched.values()).chain(self.packed.values()) {
             for p in parts {
                 let Part::Run(p) = p else { continue };
                 self.lease.verify()?;
@@ -1220,7 +1315,8 @@ fn command_profile(
         None if commands::measured(model) => None,
         None => return Err("the command pages of this model are not counted".into()),
     };
-    Ok(commands::Profile { counted, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None })
+    let drafter = if l.geom.draft_layers > 0 && l.geom.draft_rows < 16 { commands::DFLASH2_WINDOWS } else { 0 };
+    Ok(commands::Profile { counted, drafter, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None })
 }
 
 /// The command plan of a load that `plans` lanes share, and those of them whose programs it holds:
@@ -1236,6 +1332,15 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
         }
     }
     Err(format!("the programs of several lanes do not fit: {last}").into())
+}
+
+/// What the owner takes for itself beside the command memory and the H6 coefficients: the setup
+/// pages, and one that routes experts another page and the room of its run tables and route words,
+/// twice, so that one of them lies within an ARC window.
+// TODO(rusty-bends-overhaul): never less than the SDK allocates for either owner.
+pub(super) fn setup_bytes(l: &Layout, plan: StockCommandPlan) -> u64 {
+    let stock = plan.allocation_bytes() - plan.shared_bytes();
+    stock + if l.geom.experts > 0 { 4096 + 2 * ((512 << 10) + step::ROUTE_ARENA) } else { 0 }
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1259,16 +1364,17 @@ pub(super) fn memory(
     let cfg = DagConfig {
         hbm_bytes: room,
         shared_bytes: plan.shared_bytes(),
-    }
-    .validate()?;
+    };
+    let cfg = if l.geom.experts > 0 { cfg.validate_compact()? } else { cfg.validate()? };
     let state = l
         .state_end
         .checked_sub(l.weight_bytes)
         .and_then(|b| b.checked_sub(l.kv_bytes))
         .ok_or("bad Direct state size")?;
     let reserved = plan
-        .allocation_bytes()
-        .checked_add(H6_BYTES)
+        .shared_bytes()
+        .checked_add(setup_bytes(l, plan))
+        .and_then(|b| b.checked_add(H6_BYTES))
         .ok_or("shared budget overflow")?;
     let scratch = l
         .bytes
@@ -1287,6 +1393,15 @@ pub(super) fn memory(
         return Err("Direct HBM accounting mismatch".into());
     }
     Ok((cfg, ledger))
+}
+
+/// Opens the owner of a load that routes experts with the largest of `offers` the card has room for.
+fn open_routed(hbm_bytes: u64, offers: &[StockCommandPlan], nic: Option<&std::path::Path>, lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
+    let sizes = offers.iter().rev().map(|p| DagConfig { hbm_bytes, shared_bytes: p.shared_bytes() }.into()).collect::<Vec<_>>();
+    match nic {
+        Some(root) => crate::engine::qwen4::direct::nic_profile::open_choosing(root, &sizes, lease, arcs),
+        None => Ok(DagSession::open_compact_mme_reports_choosing(&sizes)?.0),
+    }
 }
 
 /// What a load is for.
@@ -1328,7 +1443,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
-            super::LOOK_BACK,
+            load.proposals.drafter().map_or(0, |d| d.window()),
             layout.context(),
         );
     }
@@ -1370,7 +1485,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     config.hbm_bytes += encoder_split(tower.as_ref())?.iter().sum::<u64>();
     config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
-    let config = config.validate()?;
+    let routed = layout.geom.experts > 0;
+    let config = if routed { config.validate_compact()? } else { config.validate()? };
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
             &crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?,
@@ -1379,6 +1495,16 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         )?))),
         _ => None,
     };
+    // a routed owner's images may hold the NIC image too, which then only idles
+    let staged = crate::engine::direct_owner::staged_profile().filter(|p| routed && crate::engine::qwen4::direct::nic_profile::holds_nic(p));
+    if routed {
+        // The images are checked before the load waits for the card.
+        match &staged {
+            Some(root) => crate::engine::qwen4::direct::nic_profile::check_reports(root).map_err(|e| e.to_string()),
+            None => g2cf_exec::runtime::dag_report_preflight().map_err(|e| e.to_string()),
+        }
+        .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {e}"))?;
+    }
     let mut kept = KeptImages::default();
     let (_guard, lease) = match &purpose {
         Work::Lanes { parent, .. } => crate::engine::direct_owner::acquire(*parent)?,
@@ -1395,14 +1521,15 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
         Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
+        None if routed => open_routed(config.hbm_bytes, &offers, staged.as_deref(), &lease, &arcs)?,
         None => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
     };
     live.set_phase("loading", format!("preparing Direct {source} programs"));
     let mut hooks = None;
     let work = (|| -> Result<()> {
         lease.verify()?;
-        if s.has_compact_mme() || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
-            return Err(format!("Direct {source} needs an isolated stock MME owner").into());
+        if s.has_compact_mme() != routed || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
+            return Err(format!("Direct {source} needs an isolated {} MME owner", if routed { "Compact" } else { "stock" }).into());
         }
         let choice = choices
             .iter()
@@ -1432,7 +1559,18 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
-        let local = if layout.long() {
+        if routed {
+            // The words of plain descriptors are read too, and stay zero.
+            let words = s.alloc_compact_routes(step::ROUTE_ARENA)?;
+            lease.before_program()?;
+            s.upload(words, &vec![0; step::ROUTE_ARENA as usize])?;
+            if s.download(words)?.iter().any(|&b| b != 0) {
+                return Err("route words not cleared".into());
+            }
+            lib.route_into(words.span());
+        }
+        // (a product of an owner that routes experts reads at most 256 rows from SRAM)
+        let local = if layout.long() && !routed {
             let bytes = super::layout::Local::bytes(load.model.fp8_weights, layout.half_attention());
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct prompt and zero tile exceed SRAM".into());
@@ -1480,6 +1618,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         // first 4,096 positions, their paired and batched prompt tiles and their short views read
         // a BF16 cache, and are not prepared.
         let kv8 = layout.kv8();
+        let mut whole_graphs = vec![];
         for (w, g) in gs {
             check_stop()?;
             // A verify width the load never runs only shapes its layout.
@@ -1490,7 +1629,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             if w <= 16 && lanes.is_some() {
                 continue;
             }
-            if w == ROWS as u32 && !kv8 {
+            if w == ROWS as u32 && layout.pairs() {
                 for &kind in Pair::kinds(&layout) {
                     let mut v = layout.bind(slab.span(), w, false)?;
                     v.native = scratch.filter(|_| kind != Pair::Serial);
@@ -1559,7 +1698,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             if layout.packs() {
                 let views = super::layout::Views { attention: Attention::Early, packed: true, ..layout.bind(slab.span(), w, false)? };
-                programs.push(((w, false, Attention::Early), Use::Packed, step::lower(&g, views, &mut lib, &cfg.kernels_dir, false)?));
+                programs.push(((w, false, Attention::Early), Use::Packed, step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?));
                 if w == 512 && !layout.tall() {
                     continue;
                 }
@@ -1652,9 +1791,25 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     }
                 }
             }
+            if w <= 16 {
+                whole_graphs.push((w, g));
+            }
+        }
+        // The steps past the short views run in whole programs. Without room for those over the whole
+        // context the programs `alone` run them, and the paged ones of their attention.
+        let (mut alone, mut steps) = (vec![], None);
+        // (the verify steps, the usual ones of a load with a drafter, before the one-row steps)
+        whole_graphs.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        if step::whole::applies(&layout) && !whole_graphs.is_empty() {
+            let graphs: Vec<_> = whole_graphs.iter().map(|(w, g)| (*w, g)).collect();
+            (alone, programs) = programs.into_iter().partition(|p| p.0.0 <= 16 && p.0.2 == Attention::Full);
+            let mut tables = step::Tables::default();
+            programs.iter().flat_map(|p| &p.2).try_for_each(|p| tables.add(p))?;
+            let late = alone.iter().flat_map(|p| &p.2);
+            steps = Some(step::whole::Steps::plan(&graphs, &layout, slab.span(), &mut lib, &cfg.kernels_dir, tables, late)?);
         }
         lease.before_program()?;
-        let long_plan = layout
+        let mut long_plan = layout
             .long()
             .then(|| {
                 step::pages::Plan::new(
@@ -1668,12 +1823,20 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 )
             })
             .transpose()?;
+        if let Some(p) = &mut long_plan {
+            p.trim(|w| load.proposals.verifies(w));
+        }
+        // the paged attention of the steps `alone`
+        let mut stepwise = vec![];
+        if let (Some(_), Some(p)) = (&steps, &mut long_plan) {
+            stepwise.extend([1, 8, 16].map(|w| p.split_off(w)));
+        }
         let lane_slots = match &lanes {
-            Some(p) => p.kernels(&mut lib.texts, &cfg.kernels_dir)?,
+            Some(p) => p.kernels(&mut lib, &cfg.kernels_dir)?,
             None => vec![],
         };
         let kernels = lib.stage(&mut s)?;
-        let pages = long_plan
+        let mut pages = long_plan
             .map(|p| p.prepare(&mut s, &kernels, &lease))
             .transpose()?;
         if pages.is_some() && cfg.verbose {
@@ -1694,7 +1857,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             let shortlist = shortlist.build(&mut s, &kernels)?;
             readouts.insert(key, DraftHeads { full, shortlist });
         }
-        if readouts.len() != if layout.seed { 0 } else { 4 } {
+        if readouts.len() != if layout.seed { 0 } else { 2 * [8, 16].iter().filter(|&&w| load.proposals.verifies(w)).count() } {
             return Err("missing drafter readout".into());
         }
         let mut sampled = BTreeMap::new();
@@ -1704,39 +1867,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         }
         let mut batched = BTreeMap::new();
         let mut packed = BTreeMap::new();
-        // Only this synchronous owner may run the shared programs. All
-        // sections here refer to the same staged kernels and data arena.
         let mut bank: Vec<(&step::Section, Rc<Compiled>)> = Vec::new();
         for &((w, odd, view), form, ref parts) in &programs {
             let before = s.free_command_pages();
-            let mut list = vec![];
-            for p in parts {
-                lease.before_program()?;
-                if let Some(layer) = p.page().filter(|_| kv8) {
-                    list.push(Part::Pages(layer));
-                    continue;
-                }
-                if let Some((_, program)) = bank.iter().find(|(earlier, _)| p.identical(earlier)) {
-                    list.push(Part::Run(Rc::clone(program)));
-                    continue;
-                }
-                let prepared = p.build(&mut s, &kernels).map_err(|e| {
-                    format!("T{w} parity {} section {}: {e}", u8::from(odd), list.len())
-                })?;
-                if cfg.verbose {
-                    eprintln!(
-                        "[gaudium] Direct T{w} parity {} section {}: {} nodes, {} MME descriptors, {:?} credits",
-                        u8::from(odd),
-                        list.len(),
-                        p.len(),
-                        p.tiles(),
-                        prepared.program.window_increments()
-                    );
-                }
-                let prepared = Rc::new(prepared);
-                bank.push((p, Rc::clone(&prepared)));
-                list.push(Part::Run(prepared));
-            }
+            let list = prepare_parts(&mut s, &kernels, &lease, &mut bank, (w, odd), layout.only_pages(w), parts, cfg.verbose)?;
             if cfg.verbose {
                 eprintln!("[gaudium] Direct program T{w}, odd={odd}, attention={view:?}, batched={}, packed={}, pages={}", form == Use::Batched, form == Use::Packed,  before-s.free_command_pages());
             }
@@ -1747,8 +1881,6 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             };
         }
         let mut paired = BTreeMap::new();
-        drop(bank);
-        drop(programs);
         for (kind, full, early, mut middle) in prompt_stages {
             let before = s.free_command_pages();
             let mut stages = Vec::with_capacity(prompt_stages_each);
@@ -1800,7 +1932,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             paired.insert(kind, stages);
         }
-        let [pairs, batches] = if kv8 { [0; 2] } else { [Pair::kinds(&layout).len(), if scratch.is_some() { 2 } else { 0 }] };
+        let batches = if scratch.is_some() && !kv8 { 2 } else { 0 };
+        let pairs = if layout.pairs() { Pair::kinds(&layout).len() } else { 0 };
         if (paired.len(), batched.len()) != (pairs, batches) {
             return Err("missing prompt program".into());
         }
@@ -1854,21 +1987,72 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         let before_cache = s.free_command_pages();
         let cache = super::reuse::Reuse::build(&mut s, &layout, slab.span(), load.model.fp8_weights, park, &lease)
             .map_err(|e| format!("Direct prefix programs: {e}"))?;
+        let prefix_pages = before_cache - s.free_command_pages();
         let disk = super::reuse::disk(&load, &layout, slab)?;
+        let cache = match cache {
+            Some(c) if lanes.is_none() => Some(c.with_host(&mut s, &layout, slab, &lease)?),
+            cache => cache,
+        };
         let cache = cache.map(|c| c.with_disk(disk));
         let lanes = match &lanes {
             Some(p) => {
                 lease.before_program()?;
-                Some(batch::Lanes::prepare(p, &mut s, &kernels.texts, &lane_slots, &layout, slab.span())?)
+                Some(batch::Lanes::prepare(p, &mut s, &kernels, &lane_slots, &layout, slab.span())?)
             }
             None => None,
         };
-        let actual = s.command_footprint();
+        // Whatever else the load needs is prepared by now, and the plan has room for `alone`.
+        let mut whole: BTreeMap<u32, ByWidth<[Vec<Part>; 2]>> = BTreeMap::new();
+        let mut whole_pages = 0;
+        if let Some(steps) = &mut steps {
+            let order: Vec<u32> = steps.forms.iter().map(|f| f.groups).collect();
+            let left = &mut steps.left;
+            fill(
+                &mut (&mut s, &mut bank),
+                u32::try_from(layout.paged_groups())?,
+                &order,
+                |(s, bank), i| {
+                    let before = s.free_command_pages();
+                    let form = &steps.forms[i];
+                    let made = whole_steps(s, &kernels, &lease, bank, &form.steps)?;
+                    whole_pages += before - s.free_command_pages();
+                    let room = made.is_some();
+                    if !room {
+                        form.steps.iter().for_each(|(t, _)| left.add(step::whole::kind(*t, "command pages"), form.groups.to_string()));
+                    }
+                    for (t, both) in made.into_iter().flatten() {
+                        whole.entry(t).or_default().insert(form.groups, both);
+                    }
+                    Ok(room.then_some(()))
+                },
+                |(s, bank)| -> Result<()> {
+                    for &((w, odd, view), _, ref parts) in &alone {
+                        code.insert((w, odd, view), prepare_parts(s, &kernels, &lease, bank, (w, odd), false, parts, cfg.verbose)?);
+                    }
+                    if let Some(pages) = &mut pages {
+                        for plan in stepwise {
+                            pages.extend(plan.prepare(s, &kernels, &lease)?);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            eprintln!(
+                "[gaudium] Direct {source} whole programs of steps, by rows and groups of {} positions: {}, {whole_pages} command pages; {}",
+                step::pages::GROUP_ROWS,
+                whole.iter().map(|(t, w)| format!("{t} rows over {:?}", w.widths())).collect::<Vec<_>>().join(", "),
+                steps.left
+            );
+        }
+        drop(bank);
+        drop((programs, alone, steps));
+        let mut actual = s.command_footprint();
+        // (the whole steps take what the plan's programs leave)
+        actual.command_pages -= whole_pages;
         choice.verify(actual)?;
         if cfg.verbose {
-            eprintln!("[gaudium] Direct command plan {:03x}, arena={} bytes, command_pages={} code_windows={} allocation={} bytes, prefix_pages={}", coverage.mask(),
-                s.shared_bytes(),actual.command_pages,actual.kernel_windows,choice.plan.allocation_bytes(),
-                before_cache-s.free_command_pages());
+            eprintln!("[gaudium] Direct command plan {:03x}, arena={} bytes, command_pages={} code_windows={} allocation={} bytes, prefix_pages={prefix_pages}", coverage.mask(),
+                s.shared_bytes(),actual.command_pages,actual.kernel_windows,choice.plan.allocation_bytes());
             eprintln!(
                 "[gaudium] Direct {source} command pages free after load: {}",
                 s.free_command_pages()
@@ -1889,6 +2073,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             tall,
             glue,
             code,
+            whole,
             paired,
             batched,
             packed,
@@ -1902,14 +2087,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
-            draft_ring: match &load.proposals {
-                super::engine::Proposals::DSpine { dc, .. } => dc.ring,
-                _ => 0,
-            },
-            draft_window: match &load.proposals {
-                super::engine::Proposals::DSpine { dc, .. } => dc.window as usize,
-                _ => 0,
-            },
+            draft_ring: load.proposals.drafter().map_or(0, |d| d.ring()),
+            draft_window: load.proposals.drafter().map_or(0, |d| d.window() as usize),
             draft_skip: 0,
             calib: load.calib.clone().map(|c| Reading { sites, into: c, rows: 0 }),
             first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
@@ -1922,7 +2101,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             live: &live,
             model: &cfg.model_dir,
             draft: match &load.proposals {
-                super::engine::Proposals::DSpine { draft, dc } => Some((draft.as_path(), dc)),
+                super::engine::Proposals::Drafter { draft, block } => Some((draft.as_path(), block)),
                 _ => None,
             },
             draft_act: cfg.step.draft_fp8_act.as_deref(),
@@ -1952,11 +2131,14 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 tapped: taps.is_some(),
             })
             .map_err(|_| "Direct load cancelled")?;
-        for ask in requests {
+        while let Some(ask) = direct_host::next_request(&requests, |stop| match runner.cache.as_mut() {
+            Some(cache) => cache.idle(runner.s, &lease, stop),
+            None => Ok(()),
+        })? {
             let request = match ask {
                 Ask::Generate(request) => *request,
                 Ask::Embed(texts) => {
-                    runner.answer(&load, texts)?;
+                    runner.answer(&load, encoder.as_mut().map(|e| (e, &mut kept)), texts)?;
                     continue;
                 }
             };
@@ -2128,7 +2310,7 @@ impl Runner<'_> {
         }
         // A hot seed request. Its prompt, prefix and picks are those of K=0.
         let seeded = seed_k.is_some() && !plain;
-        // Only DSpine keeps a drafter context alongside the prompt.
+        // Only a block drafter keeps a context of its own alongside the prompt.
         let spine = !plain && seed_k.is_none();
         // A drafter context pass writes ring slots (position mod ring rows).
         // Every slot of a pass that ends a full ring before the prompt does
@@ -2151,7 +2333,8 @@ impl Runner<'_> {
             format!("dfusion seed K={} Direct {label}", r.widths[0])
         } else {
             format!(
-                "dspine K={} Direct {label}",
+                "{} K={} Direct {label}",
+                load.proposals.drafter().map_or("", |d| d.method()),
                 r.widths
                     .iter()
                     .map(u64::to_string)
@@ -2186,7 +2369,7 @@ impl Runner<'_> {
                 let patches = r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum();
                 let images = std::mem::take(&mut r.images);
                 self.lease.before_program()?;
-                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, self.layout.context(), &cancelled) {
+                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, [self.layout.geom.vocab, self.layout.context()], &cancelled) {
                     Ok(im) => im,
                     Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
                     Err(_) if cancelled() => {
@@ -2862,6 +3045,9 @@ pub(super) fn plans(
     let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
     let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
+    if profile && layout.geom.experts > 0 {
+        return Err("the NIC profile (--direct-nic) has no image yet for an owner that routes experts".into());
+    }
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.

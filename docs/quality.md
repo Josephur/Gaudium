@@ -77,6 +77,11 @@ written down before any variant was scored on them:
 The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
 (their first 6,000 characters), and every text's SHA-256 is in the config.
 
+Qwen3.6-35B-A3B on the same engine: pass `--config tools/quality/variants.qwen3.6-direct.json` and a
+wrapper that appends `--q3-direct <H6>` alone. It scores FP8 against BF16 weights, one load each, on
+the suite's texts and on the framed ones of the Gemma 4 config. FP8 needs an activation table with the
+routed form's sites (`L<l>_ms`): `--fp8-calibrate --q3-direct` writes one, `--fp8-act` names it.
+
 Qwen3-8B on the same engine: pass `--config tools/quality/variants.qwen3-8b-direct.json` and a wrapper
 that appends `--q3-direct <H6>` alone. It scores FP8 against BF16 weights.
 
@@ -98,7 +103,7 @@ the line still loads, with one notice in the log. Do not calibrate on the suite'
 given texts the table's scales push past the FP8 range, and fails when any do or when a site has no
 scale. A calibration does the same with the table it is about to replace.
 
-Muse Glimmer (`--mg-direct`), the dense Qwen3 models (`--q3-direct`: Qwen3.8-27B and Qwen3-8B) and
+Muse Glimmer (`--mg-direct`), the Qwen3 models (`--q3-direct`: Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3-8B) and
 the Gemma 4 text checkpoints (`--g4-direct`) calibrate on their Direct engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it
 where a program leaves the inputs of the quantised products (`Site`) and reads one tile of a prompt.
 
@@ -136,7 +141,8 @@ but it cannot quote what it did not read.
 Each variant reads each prompt once. That run gives the perplexity, the greedy choice at every
 position (`agreement` is the share where it equals the reference's) and `quote`, the share of quoted
 tokens that are the greedy choice. The bars below hold for each length by itself. `long-score.json`
-under `--out` keeps every choice.
+under `--out` keeps every choice. A config with `"one_load"` scores the long prompts in the suite's
+one process per variant, beside its other parts, and keeps them in `score.json`.
 
 ```bash
 tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> \

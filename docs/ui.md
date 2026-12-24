@@ -20,7 +20,8 @@ stores stays in the browser.
 
 On load the UI reads `/props` and `/gaudium/ui`, and opens `/gaudium/events`. The `hello` event names the
 resident model, its context, its methods and what the server offers; `engine` events drive the card chip
-in the header (`card ready`, `card parked`, `waiting for the card`, `warming up`, `engine failed`). A
+in the header (`card ready`, `card parked`, `waiting for the card`, `loading <model>` with the seconds, `engine failed`,
+`server not reachable`). A
 closed event stream is reopened after 3 s, and a stream that has heard nothing (not even the server's
 10 s `ping`) for 25 s is taken for dead and reopened, as it is when the browser comes back online or a page
 returns from the back/forward cache; a new stream starts with the current `hello` and `engine`. While the
@@ -30,11 +31,21 @@ the new model's name replaces the old one as soon as its load starts. **Engine &
 (load a model, release the card, hold the card while idle) and the model's description.
 
 Choose a model, quantization, backend and drafter. Changing one choice can update the others to
-keep a valid combination. The running model remains visible above your selection. Clicking outside,
+keep a valid combination. No choice loads or changes anything; only the button does. The running model
+remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
+The screen can be closed while a model loads: the load goes on and the header follows it. While a model loads,
+the screen names it, says since when, and who started it: this screen, another tab, a chat message or another
+request, another program, or the server's start. **Load … next** waits for that load and then runs yours.
+When the selected settings are what runs, the button says **Running now**.
+
+If the server is away (a restart, a proxy's 502, 503 or 504, a lost connection), the page says that it is not
+reachable, keeps your choices, tries again by itself and goes on when it is back. **Stop waiting** ends that.
+
 **Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`) up to the
-model's own maximum. The server runs the checks of its own start on the sizes and shows the largest
+model's own maximum. The size this entry is set to and the model's maximum stand below it as two numbers, also
+where the size cannot be changed (then with the reason). The server runs the checks of its own start on the sizes and shows the largest
 one that passes. A Direct model plans its memory there, so a size that does not fit is refused with
 the memory it needs and the memory the card has. A Wave model plans its memory while it loads. If
 that load fails, the screen shows the error and goes back to the size the model had. A typed size
@@ -176,7 +187,28 @@ three views and the tokens shaded by their reading. `steering.md` says how each 
 ## 9. Interactive interfaces (A2UI)
 
 With setting `a2ui` on a server started with `--a2ui`, requests declare the page's renderer
-(`gaudium_a2ui`) and the model may answer with an interactive interface, drawn in the reply.
+(`gaudium_a2ui`) and the model may answer with an interactive interface, drawn in the reply. The format is
+[A2UI 1.0](https://a2ui.org/specification/v1.0-a2ui/) with its basic catalog: all 18 components, the 14
+functions, checks, templates and `@accessibility`. `ui/js/lib/a2ui.js` reads the messages and keeps the
+surfaces, `ui/js/lib/a2ui_functions.js` evaluates values, `ui/js/ui/a2ui.js` draws.
+
+- **Transport.** The model writes a JSON array of messages between `<a2ui-json>` tags in its reply. A pressed
+  button goes back as a user turn with one `action` message in the same tags. With `sendDataModel` the
+  action carries the surface's data under `metadata.extensions.gaudium_data_model`.
+- **Mistakes.** What cannot be drawn or cannot work is listed under the interface, and **Ask the model to fix
+  it** sends the list back with the protocol's error codes. Nothing is sent by itself. What is drawn but not
+  written to the standard is counted beside **Show the JSON**. An unknown component shows its children, or a
+  line that says it cannot be shown. A check that cannot be evaluated is reported and skipped.
+- **Older chats.** Interfaces without a version or of version 0.9, bindings and checks without the `@`, and
+  heading variants of `Text` still draw. A version the page does not know is drawn as 1.0 with a remark.
+- **Limits.** 10,000 drawn parts, 50 levels, 500 elements per template, list indexes up to 10,000, patterns of
+  256 characters that cannot backtrack without bound. Over the first two the interface is not drawn and says why.
+- **Addresses.** Only `http(s)` and base64 image, audio and video data load; links may also be `mailto:` and
+  `tel:`. `Text` takes Markdown without HTML and pictures. A relative address is refused, which is stricter than the standard: it would reach the engine's server.
+- **Not used.** Functions of the agent (`callAgentFunction`) and catalogs other than the basic one.
+
+`ui/test/a2ui-spec.test.mjs` runs the protocol's own conformance cases, schemas and examples
+(`third_party/a2ui-spec/`) against the page and against the instructions the model gets.
 
 ## 10. The context ring and compaction
 

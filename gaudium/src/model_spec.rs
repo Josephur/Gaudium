@@ -476,24 +476,24 @@ impl ModelSpec {
         let path = path.as_ref();
         let txt = fs::read_to_string(path)
             .map_err(|e| SpecError::Io(format!("{}: {e}", path.display())))?;
-        let mut spec = Self::from_config_json(&txt)?;
-        if !spec.is_embedding {
-            if let Some(pool_path) = path.parent().map(|d| d.join("1_Pooling/config.json")) {
-                if let Ok(pool_txt) = fs::read_to_string(&pool_path) {
-                    if let Ok(pv) = parse_json(&pool_txt) {
-                        spec.is_embedding = true;
-                        spec.pooling = if bool_field(&pv, "pooling_mode_mean_tokens", false) {
-                            PoolingType::Mean
-                        } else if bool_field(&pv, "pooling_mode_cls_token", false) {
-                            PoolingType::Cls
-                        } else {
-                            PoolingType::Last
-                        };
-                    }
-                }
-            }
-        }
-        Ok(spec)
+        Self::from_config_json(&txt)?.pooled_as(path.parent().unwrap_or(Path::new("")))
+    }
+
+    /// This model as the pooling file of its checkpoint `dir` says: with one it is an embedding
+    /// model. The file names the mode (`pooling_mode`), or in older ones sets a flag for each.
+    // TODO(rusty-bends-overhaul): a mode this engine does not pool is refused, never replaced.
+    pub fn pooled_as(mut self, dir: &Path) -> Result<Self, SpecError> {
+        let read = || parse_json(&fs::read_to_string(dir.join("1_Pooling/config.json")).ok()?).ok();
+        let Some(file) = (!self.is_embedding).then(read).flatten() else { return Ok(self) };
+        self.is_embedding = true;
+        self.pooling = match file.get("pooling_mode").and_then(JsonValue::as_str) {
+            Some(mode) => PoolingType::parse(mode)
+                .ok_or_else(|| SpecError::Unsupported(format!("1_Pooling/config.json: pooling_mode '{mode}' (lasttoken, mean and cls are supported)")))?,
+            None if bool_field(&file, "pooling_mode_mean_tokens", false) => PoolingType::Mean,
+            None if bool_field(&file, "pooling_mode_cls_token", false) => PoolingType::Cls,
+            None => PoolingType::Last,
+        };
+        Ok(self)
     }
 
     pub fn from_config_json(text: &str) -> Result<Self, SpecError> {
@@ -1823,6 +1823,12 @@ mod tests {
         let s2 = ModelSpec::from_config_file(dir.join("config.json")).unwrap();
         assert!(s2.is_embedding);
         assert_eq!(s2.pooling, PoolingType::Mean);
+        // the newer files name the mode, and a load reads the spec through the model's text
+        for (mode, want) in [("lasttoken", Some(PoolingType::Last)), ("mean", Some(PoolingType::Mean)), ("max", None)] {
+            std::fs::write(dir.join("1_Pooling/config.json"), format!(r#"{{"embedding_dimension":1024,"pooling_mode":"{mode}"}}"#)).unwrap();
+            let got = crate::engine::model_spec(&dir);
+            assert_eq!(got.as_ref().ok().map(|s| (s.is_embedding, s.pooling)), want.map(|p| (true, p)), "{got:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

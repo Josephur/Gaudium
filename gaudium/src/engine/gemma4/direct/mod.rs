@@ -19,6 +19,7 @@
 pub(crate) mod kernels;
 pub(crate) mod plan;
 pub(crate) mod program;
+mod audio;
 mod image;
 mod reuse;
 pub(crate) mod runtime;

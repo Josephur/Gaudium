@@ -21,6 +21,8 @@ const MG_ATTN_PREP_PIN: [u8; 48] = pin("799f5a61330bf812fa91b418e191497c01ee0e88
 /// Paired-KV variant (`-DVPAIR`): natural `k_cache`, sequential paired `v_cache [256, 4096, pages]`
 /// (full) or `[256, SWA_RING]` (SWA) with zero `vp` interleaving.
 pub(super) const MG_ATTN_PREP_VP_PIN: [u8; 48] = pin("48e708497c414a7b576d68b3bde11ed896242218b913f84f2d8b2460b1cab3ad1dc5b586bbf055d52fadcdf61edba067");
+/// The paired-KV prep with FP8 values in the row order of the FP8 weights (`-DVPAIR -DV8`).
+const MG_ATTN_PREP_V8_PIN: [u8; 48] = pin("5cf5d4784c7d11813faa124acca9ca3ca1a0e54fa002ade28accf195ca77bc22f41d3aa3b6ce127693f1d61bffb4ff16");
 const MG_SOFTMAX_PIN: [u8; 48] = pin("e7d3252acec6e50918e69cc6a860da88434968359e5f4373a2e8d5b141b114c9173565241fa4e56d9693bee675c47c61");
 /// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
 /// rows are independent, so the split only decides how many cores work, and 24 boxes use
@@ -280,10 +282,12 @@ fn validate_attn_prep_vp_nope(
     use g2cf_exec::arena::CACHE_LINE;
     use g2cf_exec::packets::PacketError;
     use g2cf_exec::tpc::Tensor;
-    if args.len() != 8 || scalars != sig.scalars || *sp != sig.space {
+    let n = sig.ops.len();
+    if n < 8 || args.len() != n || scalars != sig.scalars || *sp != sig.space {
         return Err(PacketError::Job);
     }
-    for i in 0..6 {
+    let (kn, vn) = (n - 2, n - 1);
+    for i in 0..kn {
         let el = match sig.ops[i] {
             Input(k) | Output(k) => k,
         };
@@ -297,25 +301,28 @@ fn validate_attn_prep_vp_nope(
             return Err(PacketError::Job);
         }
     }
-    let kc = args[6].size[3];
-    let vp = args[7].size[2];
+    let kc = args[kn].size[3];
+    let vp = args[vn].size[2];
     let k_dims = [HEAD_DIM, KV_CHUNK, N_KV_HEADS, kc];
     let v_dims = [2 * HEAD_DIM, 4096, vp];
     let k_bytes = u64::from(HEAD_DIM) * u64::from(KV_CHUNK) * u64::from(N_KV_HEADS) * u64::from(kc) * 2;
-    let v_bytes = u64::from(2 * HEAD_DIM) * 4096u64 * u64::from(vp) * 2;
+    let v_el = match sig.ops[vn] {
+        Input(k) | Output(k) => k,
+    };
+    let v_bytes = u64::from(2 * HEAD_DIM) * 4096u64 * u64::from(vp) * v_el.bytes();
     if kc == 0
         || kc > MAX_CHUNKS
         || vp != kc * (KV_CHUNK / 4096)
-        || !args[6].buffer.address().is_multiple_of(CACHE_LINE)
-        || !args[7].buffer.address().is_multiple_of(CACHE_LINE)
-        || args[6].buffer.bytes() != k_bytes
-        || args[7].buffer.bytes() != v_bytes
-        || args[6] != Tensor::dense(args[6].buffer, &k_dims)?
-        || args[7] != Tensor::dense(args[7].buffer, &v_dims)?
+        || !args[kn].buffer.address().is_multiple_of(CACHE_LINE)
+        || !args[vn].buffer.address().is_multiple_of(CACHE_LINE)
+        || args[kn].buffer.bytes() != k_bytes
+        || args[vn].buffer.bytes() != v_bytes
+        || args[kn] != Tensor::dense(args[kn].buffer, &k_dims)?
+        || args[vn] != Tensor::dense(args[vn].buffer, &v_dims)?
     {
         return Err(PacketError::Job);
     }
-    for i in 0..8 {
+    for i in 0..n {
         for j in 0..i {
             if (matches!(sig.ops[i], Output(_)) || matches!(sig.ops[j], Output(_)))
                 && args[i].buffer.overlaps(args[j].buffer)
@@ -327,148 +334,128 @@ fn validate_attn_prep_vp_nope(
     Ok(())
 }
 
-pub(super) fn attn_prep_vp_rope_t1() -> Program {
-    signature!(
-        "mg_attn_prep_vp_gaudi2.o",
-        MG_ATTN_PREP_VP_PIN,
-        space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-        [1, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
-        Input(Bf16) => [Q_DIM, 1],
-        Input(Bf16) => [2 * KV_DIM, 1],
-        Input(I32) => [1],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Output(Bf16) => [HEAD_DIM, 16, N_KV_HEADS],
-        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
-        Output(Bf16) => [2 * HEAD_DIM, SWA_RING],
+/// A paired-KV prep program over `$rows` rows, with the V cache in BF16 or (`$v8`) as FP8 in the row
+/// order of the FP8 attention weights, times the factor `V_STORE` of the layer's scale table (one more input).
+macro_rules! prep_vp {
+    (@one [$($op:expr, $dim:expr, $slot:expr)?], $file:expr, $pin:expr, $el:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path) => {{
+        const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
+            ops: &[
+                Input(Bf16), Input(Bf16), Input(I32), Input(Bf16), Input(Bf16), $($op,)?
+                Output(Bf16), Output(Bf16), Output($el),
+            ],
+            dims: &[
+                &[Q_DIM, $rows],
+                &[2 * KV_DIM, $rows],
+                &[1],
+                &[HEAD_DIM, MAX_CTX],
+                &[HEAD_DIM, MAX_CTX],
+                $(&$dim,)?
+                &$q,
+                &$k,
+                &$v,
+            ],
+            scalars: &[$rows, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, $rope, $ring $(, $slot)?],
+            space: space([$rows, 1, 1, 1, 1], [$box, 1, 1, 1, 1]),
+        };
+        Program {
+            file: $file,
+            spec: g2cf_exec::tpc::KernelSpec {
+                text_sha384: $pin,
+                operands: SIG.ops,
+                scalar_words: SIG.scalars.len(),
+                validate: |args, scalars, sp| $check(&SIG, args, scalars, sp),
+            },
+            sig: &SIG,
+        }
+    }};
+    ($v8:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path $(,)?) => {
+        match $v8 {
+            true => prep_vp!(
+                @one [Input(F32), [64], sidx::V_STORE], "mg_attn_prep_v8_gaudi2.o", MG_ATTN_PREP_V8_PIN, Fp8_143, $rows, $box, $q, $k, $v, [$rope, $ring], $check
+            ),
+            false => prep_vp!(
+                @one [], "mg_attn_prep_vp_gaudi2.o", MG_ATTN_PREP_VP_PIN, Bf16, $rows, $box, $q, $k, $v, [$rope, $ring], $check
+            ),
+        }
+    };
+}
+
+pub(super) fn attn_prep_vp_rope_t1(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        1,
+        1,
+        [HEAD_DIM, 16, N_KV_HEADS],
+        [HEAD_DIM, SWA_RING, N_KV_HEADS],
+        [2 * HEAD_DIM, SWA_RING],
+        [1, SWA_RING],
+        crate::engine::direct_abi::Sig::validate,
     )
 }
 
-pub(super) fn attn_prep_vp_nope_t1() -> Program {
-    const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
-        ops: &[
-            Input(Bf16), Input(Bf16), Input(I32), Input(Bf16), Input(Bf16),
-            Output(Bf16), Output(Bf16), Output(Bf16),
-        ],
-        dims: &[
-            &[Q_DIM, 1],
-            &[2 * KV_DIM, 1],
-            &[1],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, 16, N_KV_HEADS],
-            &[HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
-            &[2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
-        ],
-        scalars: &[1, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
-        space: space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-    };
-    Program {
-        file: "mg_attn_prep_vp_gaudi2.o",
-        spec: g2cf_exec::tpc::KernelSpec {
-            text_sha384: MG_ATTN_PREP_VP_PIN,
-            operands: SIG.ops,
-            scalar_words: 5,
-            validate: |args, scalars, sp| validate_attn_prep_vp_nope(&SIG, args, scalars, sp),
-        },
-        sig: &SIG,
-    }
-}
-
-pub(super) fn attn_prep_vp_rope_rows() -> Program {
-    signature!(
-        "mg_attn_prep_vp_gaudi2.o",
-        MG_ATTN_PREP_VP_PIN,
-        space([ROWS, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-        [ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
-        Input(Bf16) => [Q_DIM, ROWS],
-        Input(Bf16) => [2 * KV_DIM, ROWS],
-        Input(I32) => [1],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Output(Bf16) => [HEAD_DIM, 16 * ROWS, N_KV_HEADS],
-        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
-        Output(Bf16) => [2 * HEAD_DIM, SWA_RING],
+pub(super) fn attn_prep_vp_nope_t1(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        1,
+        1,
+        [HEAD_DIM, 16, N_KV_HEADS],
+        [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
+        [2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
+        [0, 0],
+        validate_attn_prep_vp_nope,
     )
 }
 
-pub(super) fn attn_prep_vp_nope_rows() -> Program {
-    const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
-        ops: &[
-            Input(Bf16), Input(Bf16), Input(I32), Input(Bf16), Input(Bf16),
-            Output(Bf16), Output(Bf16), Output(Bf16),
-        ],
-        dims: &[
-            &[Q_DIM, ROWS],
-            &[2 * KV_DIM, ROWS],
-            &[1],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, 16 * ROWS, N_KV_HEADS],
-            &[HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
-            &[2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
-        ],
-        scalars: &[ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
-        space: space([ROWS, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-    };
-    Program {
-        file: "mg_attn_prep_vp_gaudi2.o",
-        spec: g2cf_exec::tpc::KernelSpec {
-            text_sha384: MG_ATTN_PREP_VP_PIN,
-            operands: SIG.ops,
-            scalar_words: 5,
-            validate: |args, scalars, sp| validate_attn_prep_vp_nope(&SIG, args, scalars, sp),
-        },
-        sig: &SIG,
-    }
-}
-
-pub(super) fn pf_attn_prep_vp_rope() -> Program {
-    signature!(
-        "mg_attn_prep_vp_gaudi2.o",
-        MG_ATTN_PREP_VP_PIN,
-        space([PREFILL_ROWS, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-        [PREFILL_ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
-        Input(Bf16) => [Q_DIM, PREFILL_ROWS],
-        Input(Bf16) => [2 * KV_DIM, PREFILL_ROWS],
-        Input(I32) => [1],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Output(Bf16) => [HEAD_DIM, PF_SWA_M_ATTN, N_KV_HEADS, PF_SWA_SUBS as u32],
-        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
-        Output(Bf16) => [2 * HEAD_DIM, SWA_RING],
+pub(super) fn attn_prep_vp_rope_rows(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        ROWS,
+        1,
+        [HEAD_DIM, 16 * ROWS, N_KV_HEADS],
+        [HEAD_DIM, SWA_RING, N_KV_HEADS],
+        [2 * HEAD_DIM, SWA_RING],
+        [1, SWA_RING],
+        crate::engine::direct_abi::Sig::validate,
     )
 }
 
-pub(super) fn pf_attn_prep_vp_nope() -> Program {
-    const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
-        ops: &[
-            Input(Bf16), Input(Bf16), Input(I32), Input(Bf16), Input(Bf16),
-            Output(Bf16), Output(Bf16), Output(Bf16),
-        ],
-        dims: &[
-            &[Q_DIM, PREFILL_ROWS],
-            &[2 * KV_DIM, PREFILL_ROWS],
-            &[1],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, MAX_CTX],
-            &[HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32],
-            &[HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
-            &[2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
-        ],
-        scalars: &[PREFILL_ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
-        space: space([PREFILL_ROWS, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-    };
-    Program {
-        file: "mg_attn_prep_vp_gaudi2.o",
-        spec: g2cf_exec::tpc::KernelSpec {
-            text_sha384: MG_ATTN_PREP_VP_PIN,
-            operands: SIG.ops,
-            scalar_words: 5,
-            validate: |args, scalars, sp| validate_attn_prep_vp_nope(&SIG, args, scalars, sp),
-        },
-        sig: &SIG,
-    }
+pub(super) fn attn_prep_vp_nope_rows(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        ROWS,
+        1,
+        [HEAD_DIM, 16 * ROWS, N_KV_HEADS],
+        [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
+        [2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
+        [0, 0],
+        validate_attn_prep_vp_nope,
+    )
+}
+
+pub(super) fn pf_attn_prep_vp_rope(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        PREFILL_ROWS,
+        22,
+        [HEAD_DIM, PF_SWA_M_ATTN, N_KV_HEADS, PF_SWA_SUBS as u32],
+        [HEAD_DIM, SWA_RING, N_KV_HEADS],
+        [2 * HEAD_DIM, SWA_RING],
+        [1, SWA_RING],
+        crate::engine::direct_abi::Sig::validate,
+    )
+}
+
+pub(super) fn pf_attn_prep_vp_nope(v8: bool) -> Program {
+    prep_vp!(
+        v8,
+        PREFILL_ROWS,
+        22,
+        [HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32],
+        [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
+        [2 * HEAD_DIM, 4096, MAX_CHUNKS * (KV_CHUNK / 4096)],
+        [0, 0],
+        validate_attn_prep_vp_nope,
+    )
 }
 
 pub(super) fn attn_prep_rope_pages_t1() -> Program {
@@ -1388,7 +1375,8 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    pub(super) fn load_all(texts: &mut Texts, dir: &Path) -> Result<Self> {
+    /// `v8`: the paired V caches are FP8 ([`super::layout::ModelLayout::values8`]).
+    pub(super) fn load_all(texts: &mut Texts, dir: &Path, v8: bool) -> Result<Self> {
         Ok(Self {
             embed: texts.load(embed_t1(), dir)?,
             rmsnorm_layer: texts.load(rmsnorm_layer_t1(), dir)?,
@@ -1396,12 +1384,12 @@ impl Slots {
             post_norm_add: texts.load(post_norm_add_t1(), dir)?,
             attn_prep_rope: texts.load(attn_prep_rope_t1(), dir)?,
             attn_prep_nope: texts.load(attn_prep_nope_t1(), dir)?,
-            attn_prep_vp_rope_t1: texts.load(attn_prep_vp_rope_t1(), dir)?,
-            attn_prep_vp_nope_t1: texts.load(attn_prep_vp_nope_t1(), dir)?,
-            attn_prep_vp_rope_rows: texts.load(attn_prep_vp_rope_rows(), dir)?,
-            attn_prep_vp_nope_rows: texts.load(attn_prep_vp_nope_rows(), dir)?,
-            pf_attn_prep_vp_rope: texts.load(pf_attn_prep_vp_rope(), dir)?,
-            pf_attn_prep_vp_nope: texts.load(pf_attn_prep_vp_nope(), dir)?,
+            attn_prep_vp_rope_t1: texts.load(attn_prep_vp_rope_t1(v8), dir)?,
+            attn_prep_vp_nope_t1: texts.load(attn_prep_vp_nope_t1(v8), dir)?,
+            attn_prep_vp_rope_rows: texts.load(attn_prep_vp_rope_rows(v8), dir)?,
+            attn_prep_vp_nope_rows: texts.load(attn_prep_vp_nope_rows(v8), dir)?,
+            pf_attn_prep_vp_rope: texts.load(pf_attn_prep_vp_rope(v8), dir)?,
+            pf_attn_prep_vp_nope: texts.load(pf_attn_prep_vp_nope(v8), dir)?,
             attn_prep_rope_pages: texts.load(attn_prep_rope_pages_t1(), dir)?,
             attn_prep_nope_pages: texts.load(attn_prep_nope_pages_t1(), dir)?,
             softmax_sliding: texts.load(softmax_sliding_t1(), dir)?,

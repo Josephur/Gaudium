@@ -27,9 +27,10 @@
 use super::{
     layout::{kv, Layout},
     step::stagger,
-    Result, KV_CHUNK, LONG, RING,
+    Result, KV_CHUNK, LONG,
 };
 use crate::engine::{
+    direct_host::SavedRows,
     direct_prefix::{self, park_from, Compact, Disk, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
@@ -119,9 +120,8 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
                 }
                 continue;
             }
-            let rows = if l.long() { RING } else { KV_CHUNK };
             // (at 4,096 positions the target's caches are copied whole too)
-            let row = if name.starts_with('L') { l.kv_row() } else { DRAFT_ROW };
+            let (rows, row) = if name.starts_with('L') { (KV_CHUNK, l.kv_row()) } else { (l.geom.draft_context, DRAFT_ROW) };
             if f.bytes != rows * row {
                 return Err("unexpected prefix KV height".into());
             }
@@ -632,8 +632,8 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
     let mut weights = Disk::weights(&load.cfg, load.model.fp8_weights);
     let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let draft = match &load.proposals {
-        super::engine::Proposals::DSpine { draft, dc } => {
-            if dc.fp8 != load.model.fp8_weights {
+        super::engine::Proposals::Drafter { draft, block } => {
+            if block.fp8() != load.model.fp8_weights {
                 weights += ", BF16 drafter";
             }
             Some(draft.as_path())
@@ -682,8 +682,8 @@ impl Counts {
 
     /// `table`: the slots and what they hold now.
     fn over(&self, table: PrefixStats) -> PrefixStats {
-        let PrefixStats { slots, slot_bytes, held_positions, held_rows, .. } = table;
-        PrefixStats { slots, slot_bytes, held_positions, held_rows, ..self.0 }
+        let PrefixStats { slots, slot_bytes, held_positions, held_rows, host, .. } = table;
+        PrefixStats { slots, slot_bytes, held_positions, held_rows, host, ..self.0 }
     }
 }
 
@@ -721,6 +721,24 @@ impl Reuse {
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
         Ok(Some(Self { kept, end, book: Book::new(l.long(), l.tall(), fp8).serving(l.context()), counts: Counts::default(), disk: None }))
+    }
+
+    /// Host memory behind the kept positions (`--cache-ram`), for a load whose rows are in the
+    /// pinned caches: pages of 4,096 rows, each head's one after the other.
+    pub(super) fn with_host(mut self, s: &mut DagSession, l: &Layout, slab: ResidentBuffer, lease: &Lease) -> Result<Self> {
+        let Some(rows) = rows(l, slab.span())? else {
+            return Ok(self);
+        };
+        let heads = l.geom.kv_heads;
+        let format = if l.kv8() { crate::verified::KvDtype::KvFp8 } else { crate::verified::KvDtype::KvBf16 };
+        let host = SavedRows { caches: rows.caches, chunk_rows: KV_CHUNK, heads, row_bytes: l.kv_row() / heads, block: crate::verified::kv_vperm_rows(format) };
+        self.kept = self.kept.with_host(s, &[host], &[slab], &guard(lease))?;
+        Ok(self)
+    }
+
+    /// While no request waits: copies the held prompt to host memory, until `stop` says one does.
+    pub(super) fn idle(&mut self, s: &mut DagSession, lease: &Lease, stop: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.kept.idle(s, self.book.may_park(), stop, &guard(lease))
     }
 
     pub(super) fn with_disk(mut self, disk: Option<Disk>) -> Self {
@@ -774,7 +792,7 @@ impl Reuse {
             } else {
                 0
             };
-            let saved = self.kept.restore_saved(s, disk, form(marks.positions), &ids, images, own, 0, &guard(lease))?.map(|r| r.plan);
+            let saved = self.kept.restore_saved(s, disk, form(marks.positions), &ids, images, own, &guard(lease))?;
             if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
                 // (the rows below the exact end may be another prompt's now)
                 self.book.end_lost();
@@ -816,13 +834,14 @@ impl Reuse {
             return Err(e);
         }
         self.counts.add(prompt.len(), &start);
+        self.kept.host_started(start.rows as u64);
         if let Some(disk) = self.disk.as_mut().filter(|_| wanted && !marks.pictures()) {
             let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
             let tile = self.kept.table_mut().tile();
             disk.plan(form(marks.positions), &ids, start.rows as u64, tile, self.book.may_park())?;
             // the state it starts from is the one to save
             let saved = match start.from {
-                From::Slot(_) => disk.save(s, start.rows as u64, Some(Vec::new()), &guard(lease)),
+                From::Slot(_) => disk.save(s, start.rows as u64, true, &guard(lease)),
                 _ => Ok(()),
             };
             if let Err(e) = saved {
@@ -836,7 +855,7 @@ impl Reuse {
     /// A prompt tile drained at `end` rows in bank `odd`; keep the state there if planned.
     pub(super) fn part_done(&mut self, s: &mut DagSession, lease: &Lease, end: usize, odd: bool, eligible: bool) -> Result<()> {
         if let Some(disk) = self.disk.as_mut().filter(|d| odd && eligible || d.due().is_some_and(|row| row < end as u64)) {
-            if let Err(e) = disk.save(s, end as u64, Some(Vec::new()), &guard(lease)) {
+            if let Err(e) = disk.save(s, end as u64, true, &guard(lease)) {
                 self.book.close(self.kept.table_mut(), false);
                 return Err(e);
             }
@@ -854,6 +873,7 @@ impl Reuse {
 
     /// The whole prompt ran into bank `odd`: keep its end.
     pub(super) fn save_end(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], odd: bool) -> Result<()> {
+        self.kept.host_read(prompt.len() as u64);
         if !self.book.running() {
             return Ok(());
         }
@@ -869,6 +889,7 @@ impl Reuse {
     /// The request ended (`ok`: without an error).
     pub(super) fn close(&mut self, ok: bool) {
         self.book.close(self.kept.table_mut(), ok);
+        self.kept.host_ended(ok);
     }
 
     /// Prompt reuse since the load.
@@ -1085,7 +1106,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, lanes: None, counted: None };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, lanes: None, drafter: 0, counted: None };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");

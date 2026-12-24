@@ -11,11 +11,10 @@ use super::bind;
 use super::kernels::Call;
 use super::lower::{self, Lowered, Op, Work};
 use g2cf_exec::{
-    arena::{Arena, Span},
+    arena::Span,
     packets::dag::{Node, Operation},
     tpc::Tensor,
 };
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Nodes of one program (the tiled constructor's logical bound).
@@ -62,26 +61,55 @@ fn node_count(op: &Op, spans: &[Span]) -> Result<usize, String> {
     }
 }
 
-/// The most launches one application of the decode step may take. Global attention launches
-/// two matrix products per K/V group and context chunk; past this the step's dispatch, not its
-/// HBM traffic, sets the decode rate, and long contexts belong to paged attention instead.
-pub(crate) const MAX_APP_LAUNCHES: usize = 2048;
-
 /// The launches of each application of a step (its `A{a}_` operations), bound on a synthetic
 /// arena: the counts depend only on the shapes.
 // TODO(rusty-bends-overhaul): the counts sum the node counts of the operations of each
 // application, and every operation named A{a}_ is counted once under a.
-pub(crate) fn launches_per_application(l: &Lowered) -> Result<BTreeMap<usize, usize>, String> {
+#[cfg(test)]
+pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::BTreeMap<usize, usize>, String> {
     let total: u64 = l.buffers.iter().map(|b| bind::up(b.bytes)).sum::<Result<u64, String>>()?;
-    let mut arena = Arena::hbm(0x1001_6000_0000_0000, total.next_multiple_of(1 << 21).max(1 << 21)).map_err(|e| e.to_string())?;
+    let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, total.next_multiple_of(1 << 21).max(1 << 21)).map_err(|e| e.to_string())?;
     let spans: Vec<Span> =
         l.buffers.iter().map(|b| arena.persistent(bind::up(b.bytes)?, bind::ALIGN).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
-    let mut out = BTreeMap::new();
+    let mut out = std::collections::BTreeMap::new();
     for op in &l.ops {
         let Some(a) = op.node.strip_prefix('A').and_then(|r| r.split('_').next()).and_then(|n| n.parse::<usize>().ok()) else {
             continue;
         };
         *out.entry(a).or_insert(0) += node_count(op, &spans)?;
+    }
+    Ok(out)
+}
+
+/// The operation behind every node of program `p`, in node order.
+pub(crate) fn labels(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(p.nodes);
+    for op in &l.ops[p.ops.clone()] {
+        out.extend(std::iter::repeat_n(op.node.clone(), node_count(op, spans)?));
+    }
+    Ok(out)
+}
+
+/// A rough time of every node of program `p` (tenths of a microsecond), in node order, for the
+/// issue order of a step ([`crate::engine::direct_list`]): the estimates rank valid orders and set nothing else.
+/// A product takes a start and its operands' bytes at 2 TB/s; the kernels fall in three classes.
+pub(crate) fn times(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<u32>, String> {
+    use super::kernels::K;
+    let mut out = Vec::with_capacity(p.nodes);
+    for op in &l.ops[p.ops.clone()] {
+        let n = node_count(op, spans)?;
+        let t = match &op.work {
+            Work::Tpc(c) => match c.kernel {
+                K::W4Gu | K::W4Dn | K::W8Gu | K::W8Dn => 120,
+                K::Mix | K::MixF | K::MixN | K::MixFN => 60,
+                _ => 30,
+            },
+            Work::Matrix(_) => {
+                let bytes: u64 = op.inputs.iter().map(|v| v.bytes).sum();
+                10 + u32::try_from(bytes / n as u64 / 200_000).unwrap_or(u32::MAX - 10)
+            }
+        };
+        out.extend(std::iter::repeat_n(t, n));
     }
     Ok(out)
 }
@@ -108,6 +136,41 @@ pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, Stri
         }
         out.push(Program { ops: start..end, nodes, reuse: reuse(l, spans, start..end)? });
         start = end;
+    }
+    Ok(out)
+}
+
+/// Completions of one program of [`plain`]: a plain program is one completion window, whose group
+/// is 128 deep; every kernel launch and every matrix tile of it counts. An operation that alone
+/// has more is a program of its own.
+const PLAIN_COMPLETIONS: u32 = 96;
+
+/// The programs of `l` for a queue trace, which takes neither the windowed schedule nor its
+/// rewrites: at most [`PLAIN_COMPLETIONS`] completions each, cut before an operation that rewrites a buffer.
+// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order and no program has a
+// reuse list.
+pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
+    let mut out: Vec<Program> = Vec::new();
+    let mut done = 0;
+    for (i, op) in l.ops.iter().enumerate() {
+        let (n, c) = match &op.work {
+            Work::Tpc(_) => (1, 1),
+            Work::Matrix(_) => {
+                let ops = operations(op, spans, &mut |_, _, _| unreachable!())?;
+                (ops.len(), ops.iter().map(lower::tiles).sum::<u32>())
+            }
+        };
+        if let Some(p) = out.last_mut() {
+            // A rewrite the ordered form refuses is a cut here, like one it admits.
+            let fresh = reuse(l, spans, p.ops.start..i + 1).is_ok_and(|r| r.is_empty());
+            if done + c <= PLAIN_COMPLETIONS && fresh {
+                done += c;
+                *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + n, reuse: Vec::new() };
+                continue;
+            }
+        }
+        done = c;
+        out.push(Program { ops: i..i + 1, nodes: n, reuse: Vec::new() });
     }
     Ok(out)
 }
@@ -235,6 +298,8 @@ mod tests {
         let spans = bound(&l);
         let ps = programs(&l, &spans).unwrap();
         assert_eq!(ps[0].reuse, vec![spans[0]]);
+        let cut = plain(&l, &spans).unwrap();
+        assert_eq!(cut.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..1, 1..2]);
         l.ops[1] = product(2, 1, 0, 2);
         assert!(programs(&l, &spans).unwrap_err().contains("rewrites x"));
     }

@@ -28,6 +28,15 @@ pub(super) struct Field {
     pub bytes: u64,
 }
 
+/// The `count` matrices of `k` by `n` values of one routed product, each value of `code` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExpertBank {
+    pub k: usize,
+    pub n: usize,
+    pub count: usize,
+    pub code: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) split_k0: bool,
@@ -43,6 +52,8 @@ pub(super) struct Layout {
     pub(super) bytes: u64,
     // Widest prompt tile of any lowered graph, 0 without prompt graphs.
     pub(super) prompt_rows: u32,
+    /// Rows of the widest step of a reply, 0 without one.
+    pub(super) step_rows: u32,
     // A DFusion seed verifier: target programs only, no drafter storage.
     pub(super) seed: bool,
     // The context served on these programs (0: all they reach), see `plan_ctx`.
@@ -55,6 +66,8 @@ pub(super) struct Layout {
     pub(super) fp8: bool,
     /// The BF16 weights their products read transposed, as `(k, n)` (`product::keeps_rows`).
     pub(super) kn: BTreeMap<String, (u32, u32)>,
+    /// The banks of the routed experts, which their products read transposed.
+    pub(super) banks: BTreeMap<String, ExpertBank>,
     /// The model's own sizes.
     pub(super) geom: Geometry,
     /// The command pages of its programs, where none were measured (`commands::measured`).
@@ -120,7 +133,7 @@ fn launch_input(name: &str) -> bool {
             | "samp_rsel"
             | "samp_pos0"
             | "logits"
-    )
+    ) || (0..LAYERS).any(|l| name == super::deep_rows(l))
 }
 /// Storage that only a drafter reads or writes: its weights, caches, rings,
 /// rotary tables, proposal block and readouts.
@@ -316,10 +329,22 @@ impl Declare {
                     self.layout.kn.insert(w.name.into(), (k, cols));
                 }
             }
+            if n.guid == crate::engine::direct_experts::NODE {
+                for w in n.inputs.get(4..6).ok_or("signature of the experts' node")? {
+                    let [k, n, count] = *w.dims else {
+                        return Err(format!("shape of the experts' bank {}", w.name).into());
+                    };
+                    let values = k.checked_mul(n).and_then(|x| x.checked_mul(count)).filter(|&x| x > 0);
+                    let code = values.filter(|x| w.bytes.is_multiple_of(*x)).ok_or("size of an experts' bank")?;
+                    let [k, n, count, code] = [k, n, count, w.bytes / code].map(|x| x as usize);
+                    self.layout.banks.insert(w.name.into(), ExpertBank { k, n, count, code });
+                }
+            }
             if n.guid == "fp8_gemm_bf16" {
                 let [.., v] = n.outputs.as_slice() else {
                     return Err("FP8 signature".into());
                 };
+                self.layout.fp8 = true;
                 self.work(
                     t,
                     &format!("#raw.{}", v.name),
@@ -391,6 +416,19 @@ impl Layout {
     /// 3,419 tok/s in pairs and 3,654 one by one). So do heads the pair has no kernels for.
     pub(super) fn paired(&self) -> bool {
         self.tall() && self.half_attention() && super::step::pages::pairs(self.geom.heads()) && self.fp8 && pair512()
+    }
+    /// Whether two prompt tiles of the first page run in one set of programs. Over FP8 K/V every
+    /// position is paged. An owner that routes experts runs a tile at a time: its programs cannot
+    /// rewrite a scratch, and the two tiles would share those of the experts.
+    pub(super) fn pairs(&self) -> bool {
+        !self.kv8 && self.geom.experts == 0
+    }
+    // TODO(rusty-bends-overhaul): no step runs an attention section that was not prepared.
+    /// Whether the attention of `w` rows only ever runs on pages, so that a load prepares no
+    /// one-page program of it. That of 512 rows needs a row loop, which an owner that routes
+    /// experts refuses.
+    pub(super) fn only_pages(&self, w: u32) -> bool {
+        self.kv8 || w == 512 && self.geom.experts > 0
     }
     /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
     pub(super) fn paged_groups(&self) -> u64 {
@@ -502,11 +540,7 @@ impl Layout {
         let mut geom = Geometry::of(&graphs.first().ok_or("no Direct programs")?.1)?;
         let mut d = Declare::default();
         for (t, g) in graphs {
-            let own = Geometry::of(g)?;
-            // (a drafter is only in the wider programs)
-            geom.draft_layers = geom.draft_layers.max(own.draft_layers);
-            let own = Geometry { draft_layers: geom.draft_layers, ..own };
-            if own != geom {
+            if !geom.join(Geometry::of(g)?) {
                 return Err(format!("the T{t} program is of another model").into());
             }
             d.inspect(*t, g)?;
@@ -529,7 +563,7 @@ impl Layout {
         // Two 512-row tiles run one layer apart. The later tile keeps its
         // own cross-layer activations and the scratch of attention layers,
         // where both tiles meet in one program. Other layer pools differ.
-        let fp8 = d.sizes.keys().any(|name| name.starts_with("#raw."));
+        let fp8 = d.layout.fp8;
         if pair512() && fp8 && super::step::pages::pairs(geom.heads()) {
             if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 512) {
                 let mut extra = Declare::default();
@@ -564,7 +598,7 @@ impl Layout {
         if seed && d.sizes.keys().any(|name| drafter_field(name)) {
             return Err("a DFusion seed layout cannot hold drafter storage".into());
         }
-        if long && !seed {
+        if geom.split_ring() {
             for i in 0..geom.draft_layers {
                 for part in 0..2 {
                     d.field(
@@ -587,7 +621,6 @@ impl Layout {
         let mut a = d.layout;
         a.geom = geom.clone();
         a.kv8 = kv8;
-        a.fp8 = fp8;
         a.seed = seed;
         a.served = served;
         a.program = program;
@@ -597,6 +630,7 @@ impl Layout {
             .filter(|&t| t >= 64)
             .max()
             .unwrap_or(0);
+        a.step_rows = graphs.iter().map(|(t, _)| *t).filter(|&t| t < 64).max().unwrap_or(0);
         a.pool = d
             .placement
             .into_iter()
@@ -666,7 +700,7 @@ impl Layout {
                 &mut a.fields,
                 &mut a.bytes,
                 "#attention",
-                super::step::pages::bytes(a.prompt_rows, kv_rows, geom.heads()),
+                super::step::pages::workspace(a.prompt_rows, kv_rows, &geom, kv8),
             )?;
         }
         if cache {
@@ -718,6 +752,7 @@ impl Layout {
             shortlist: false,
             native: None,
             local: None,
+            whole: None,
         })
     }
 }
@@ -738,6 +773,9 @@ pub(super) struct Views<'a> {
     /// Optional shared workspace for the 64-row FP32 recurrence.
     pub native: Option<Span>,
     pub local: Option<Local>,
+    /// The whole one-row step in two programs, with its attention over the first so many groups of
+    /// a long K/V cache (`step::whole`).
+    pub whole: Option<u32>,
 }
 /// Only the sequential full-width T256 run uses these activations.
 /// No other layer can start until the previous layer has drained.

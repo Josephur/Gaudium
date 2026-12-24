@@ -1,12 +1,12 @@
 // A2UI 1.0 surfaces drawn with the page's own components (the basic catalog). The protocol, data binding, functions and
 // checks are in lib/a2ui.js; this file only turns a surface's components into elements and user input into data writes
 // and action messages. Nothing the model sends is run as code or inserted as HTML (text goes through the sanitized
-// Markdown renderer; URLs are limited to web, mail and media schemes).
+// Markdown renderer, without HTML and pictures; URLs are limited to web, mail and media schemes).
 import { Component } from 'preact';
 import { html, cx } from './h.js';
 import { useState, useEffect, useRef } from 'preact/hooks';
-import { renderMarkdown } from '../lib/markdown.js';
-import { resolve, toText, toBool, isBinding, bindingPath, resolvePath, getAt, runChecks, actionMessage, localAction, parseBlock, safeUrl } from '../lib/a2ui.js';
+import { renderWords } from '../lib/markdown.js';
+import { A2UI_VERSION, MAX_LEVELS, own, resolve, toText, toBool, isObj, isBinding, bindingPath, getAt, childRefs, templateItems, runChecks, eventOf, actionMessage, localAction, parseBlock, safeUrl } from '../lib/a2ui.js';
 
 // ------------------------------------------------------------------------------------------------- icons
 // The catalog's icon names as 24x24 line drawings ("f:" = filled).
@@ -49,24 +49,37 @@ const ICONS = {
 };
 const PATH_OK = /^[MmLlHhVvCcSsQqTtAaZz0-9\s,.\-eE+]{1,4000}$/;
 
-export function A2Icon({ name }) {
+export function A2Icon({ name, aria }) {
   let d = '', filled = false, label = '';
   if (name && typeof name === 'object' && typeof name.svgPath === 'string') { if (PATH_OK.test(name.svgPath)) d = name.svgPath; filled = true; } else {
     label = toText(name);
-    const v = ICONS[label] || '';
+    const v = own(ICONS, label) || '';
+    label = label.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
     filled = v.startsWith('f:'); d = filled ? v.slice(2) : v;
   }
-  if (!d) return html`<span class="a2-icon missing" role="img" aria-label=${label || 'icon'} title=${label}>•</span>`;
-  return html`<span class="a2-icon" role="img" aria-label=${label || 'icon'} title=${label}><svg viewBox="0 0 24 24" fill=${filled ? 'currentColor' : 'none'} stroke=${filled ? 'none' : 'currentColor'} stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${d} /></svg></span>`;
+  if (!d) return html`<span class="a2-icon missing" role="img" aria-label=${label || 'icon'} title=${label} ...${aria}>•</span>`;
+  return html`<span class="a2-icon" role="img" aria-label=${label || 'icon'} title=${label} ...${aria}><svg viewBox="0 0 24 24" fill=${filled ? 'currentColor' : 'none'} stroke=${filled ? 'none' : 'currentColor'} stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${d} /></svg></span>`;
 }
 
 // ------------------------------------------------------------------------------------------------- helpers
 const JUSTIFY = { start: 'flex-start', center: 'center', end: 'flex-end', spaceBetween: 'space-between', spaceAround: 'space-around', spaceEvenly: 'space-evenly', stretch: 'stretch' };
 const ALIGN = { start: 'flex-start', center: 'center', end: 'flex-end', stretch: 'stretch' };
+const MEDIA = ['http:', 'https:', 'data:'];
 const PLAIN = /^[^*_`#[\]<>|~\\$\n]*$/;
 
 const ctxOf = (env, scope, index) => ({ data: env.surface.data, scope, index });
 const val = (env, scope, index, v) => resolve(v, ctxOf(env, scope, index));
+
+// `@accessibility` as attributes for the element that stands for the component. group: the element is not a control of its
+// own, so a label needs a role to be read with it.
+function ariaOf(env, c, scope, index) {
+  const a = c['@accessibility'] || c.accessibility;
+  if (!isObj(a)) return {};
+  const label = toText(val(env, scope, index, a.label)), description = toText(val(env, scope, index, a.description));
+  return { ...(label ? { 'aria-label': label } : {}), ...(description ? { 'aria-description': description } : {}), ...(a.live === 'polite' || a.live === 'assertive' ? { 'aria-live': a.live } : {}),
+    ...(toBool(val(env, scope, index, a.hidden)) ? { 'aria-hidden': 'true' } : {}) };
+}
+const group = (aria) => (aria['aria-label'] || aria['aria-description'] ? { role: 'group', ...aria } : aria);
 
 // A component's value property as [value, set]: bound to the data model, else kept in the component.
 function useValue(env, scope, index, prop, fallback) {
@@ -84,10 +97,11 @@ function useValue(env, scope, index, prop, fallback) {
 function useChecks(env, c, scope, index) {
   const key = `${c.id}@${scope}`;
   const r = runChecks(c, ctxOf(env, scope, index));
-  const shown = !r.valid && (env.surface.allTouched || env.surface.touched.has(key));
-  return { ...r, shown, touch: () => env.rt.touch(env.surface.id, key) };
+  const seen = !!env.surface.allTouched || env.surface.touched.has(key);
+  return { ...r, seen, shown: !r.valid && seen, touch: () => env.rt.touch(env.surface.id, key) };
 }
-const CheckNote = ({ ck }) => (ck.shown && ck.messages.length ? html`<div class="a2-check" role="alert">${ck.messages.join(' ')}</div>` : null);
+const CheckNote = ({ ck }) => html`${ck.shown && ck.messages.length ? html`<div class="a2-check" role="alert">${ck.messages.join(' ')}</div>` : null}
+  ${ck.warnings && ck.seen ? html`<div class="a2-check warn" role="status">${ck.warnings.join(' ')}</div>` : null}`;
 
 // the children of a container: a list of ids, or one template drawn per element of a data list
 function childList(env, c, scope, index, depth, wrap) {
@@ -98,12 +112,7 @@ function childList(env, c, scope, index, depth, wrap) {
     return wrap ? wrap(node, child, key) : node;
   };
   if (Array.isArray(ch)) return ch.filter((id) => typeof id === 'string').map((id, i) => one(id, scope, index, `${id}:${i}`));
-  if (ch && typeof ch === 'object' && typeof ch.componentId === 'string') {
-    const base = resolvePath(ch.path, scope);
-    const list = getAt(env.surface.data, base);
-    const keys = Array.isArray(list) ? list.map((_, i) => i) : list && typeof list === 'object' ? Object.keys(list) : [];
-    return keys.slice(0, 500).map((k, i) => one(ch.componentId, `${base === '/' ? '' : base}/${String(k).replace(/~/g, '~0').replace(/\//g, '~1')}`, i, `t:${k}`));
-  }
+  if (isObj(ch) && typeof ch.componentId === 'string') return templateItems(env.surface.data, toText(ch.path), scope).map(([sc, i]) => one(ch.componentId, sc, i, `t:${sc}`));
   return [];
 }
 // a child of a Row or Column takes its share of the free space when it has a weight
@@ -111,79 +120,91 @@ const weighted = (node, child, key) => (child && typeof child.weight === 'number
   ? html`<div key=${key} class="a2-weight" style=${`flex:${child.weight} 1 0`}>${node}</div>` : node);
 
 // ------------------------------------------------------------------------------------------------- components
-function TextC({ env, c, scope, index }) {
-  const t = toText(val(env, scope, index, c.text));
+function TextC({ env, c, scope, index, aria }) {
+  let t = toText(val(env, scope, index, c.text));
+  const h = /^h([1-5])$/.exec(toText(c.variant));   // headings of the earlier versions; now they are Markdown
+  if (h && t && !/^\s*#/.test(t)) t = `${'#'.repeat(Math.min(3, +h[1]))} ${t}`;
   const cls = cx('a2-text', c.variant === 'caption' && 'caption');
-  if (PLAIN.test(t)) return html`<div class=${cls}>${t}</div>`;
-  return html`<div class=${cx(cls, 'answer')} dangerouslySetInnerHTML=${{ __html: renderMarkdown(t) }}></div>`;
+  if (PLAIN.test(t)) return html`<div class=${cls} ...${group(aria)}>${t}</div>`;
+  return html`<div class=${cx(cls, 'answer')} ...${group(aria)} dangerouslySetInnerHTML=${{ __html: renderWords(t) }}></div>`;
 }
 
-function ImageC({ env, c, scope, index }) {
-  const url = safeUrl(toText(val(env, scope, index, c.url)), ['http:', 'https:', 'data:']);
+function ImageC({ env, c, scope, index, aria }) {
+  const url = safeUrl(toText(val(env, scope, index, c.url)), MEDIA);
   const alt = toText(val(env, scope, index, c.description));
   const [bad, setBad] = useState(false);
   useEffect(() => setBad(false), [url]);
-  const fit = { contain: 'contain', cover: 'cover', fill: 'fill', none: 'none', scaleDown: 'scale-down' }[c.fit] || 'cover';
-  const variant = ['icon', 'avatar', 'smallFeature', 'mediumFeature', 'largeFeature', 'header'].includes(c.variant) ? c.variant : 'mediumFeature';
-  if (!url || bad) return html`<div class=${cx('a2-image', variant, 'missing')} role="img" aria-label=${alt || 'image'}><${A2Icon} name="photo" /><span>${alt || (url ? 'The image did not load' : 'No image')}</span></div>`;
-  return html`<img class=${cx('a2-image', variant)} src=${url} alt=${alt} style=${`object-fit:${fit}`} loading="lazy" referrerpolicy="no-referrer" onError=${() => setBad(true)} />`;
+    const variant = ['icon', 'avatar', 'smallFeature', 'mediumFeature', 'largeFeature', 'header'].includes(c.variant) ? c.variant : 'mediumFeature';
+  // without a `fit` the whole picture shows in its own shape; the small fixed frames are filled
+  const fit = own({ contain: 'contain', cover: 'cover', fill: 'fill', none: 'none', scaleDown: 'scale-down' }, c.fit) || (variant === 'mediumFeature' || variant === 'largeFeature' ? '' : 'cover');
+  if (!url || bad) return html`<div class=${cx('a2-image', variant, 'missing')} role="img" aria-label=${alt || 'image'} ...${aria}><${A2Icon} name="photo" /><span>${alt || (url ? 'The image did not load' : 'No image')}</span></div>`;
+  return html`<img class=${cx('a2-image', variant, !fit && 'whole')} src=${url} alt=${alt} ...${aria} style=${fit ? `object-fit:${fit}` : undefined} loading="lazy" referrerpolicy="no-referrer" onError=${() => setBad(true)} />`;
 }
 
-function MediaC({ env, c, scope, index }) {
-  const url = safeUrl(toText(val(env, scope, index, c.url)), ['http:', 'https:', 'data:']);
+function MediaC({ env, c, scope, index, aria }) {
+  const url = safeUrl(toText(val(env, scope, index, c.url)), MEDIA);
   const desc = toText(val(env, scope, index, c.description));
-  if (!url) return html`<div class="a2-image missing mediumFeature"><span>No media</span></div>`;
+  if (!url) return html`<div class="a2-image missing mediumFeature" ...${group(aria)}><span>No media</span></div>`;
   if (c.component === 'Video') {
-    const poster = safeUrl(toText(val(env, scope, index, c.posterUrl)), ['http:', 'https:', 'data:']);
-    return html`<video class="a2-video" controls preload="metadata" src=${url} poster=${poster || undefined}></video>`;
+    const poster = safeUrl(toText(val(env, scope, index, c.posterUrl)), MEDIA);
+    return html`<video class="a2-video" controls preload="metadata" src=${url} poster=${poster || undefined} ...${aria}></video>`;
   }
-  return html`<div class="a2-audio">${desc ? html`<div class="a2-text caption">${desc}</div>` : null}<audio controls preload="metadata" src=${url} aria-label=${desc || 'Audio'}></audio></div>`;
+  return html`<div class="a2-audio">${desc ? html`<div class="a2-text caption">${desc}</div>` : null}<audio controls preload="metadata" src=${url} aria-label=${desc || 'Audio'} ...${aria}></audio></div>`;
 }
 
-function Box({ env, c, scope, index, depth }) {
+function Box({ env, c, scope, index, depth, aria }) {
   const row = c.component === 'Row';
-  const style = `justify-content:${JUSTIFY[c.justify] || 'flex-start'};align-items:${ALIGN[c.align] || (row ? 'center' : 'stretch')}`;
-  return html`<div class=${row ? 'a2-row' : 'a2-col'} style=${style}>${childList(env, c, scope, index, depth, weighted)}</div>`;
+  const style = `justify-content:${own(JUSTIFY, c.justify) || 'flex-start'};align-items:${own(ALIGN, c.align) || 'stretch'}`;
+  return html`<div class=${row ? 'a2-row' : 'a2-col'} style=${style} ...${group(aria)}>${childList(env, c, scope, index, depth, weighted)}</div>`;
 }
 
-function ListC({ env, c, scope, index, depth }) {
+function ListC({ env, c, scope, index, depth, aria }) {
   const horizontal = c.direction === 'horizontal';
-  return html`<div class=${cx('a2-list', horizontal && 'h')} style=${`align-items:${ALIGN[c.align] || 'stretch'}`} role="list">
+  return html`<div class=${cx('a2-list', horizontal && 'h')} style=${`align-items:${own(ALIGN, c.align) || 'stretch'}`} role="list" ...${aria}>
     ${childList(env, c, scope, index, depth, (node, child, key) => html`<div key=${key} class="a2-item" role="listitem">${node}</div>`)}</div>`;
 }
 
-function TabsC({ env, c, scope, index, depth }) {
-  const tabs = (Array.isArray(c.tabs) ? c.tabs : []).filter((t) => t && typeof t === 'object');
+function TabsC({ env, c, scope, index, depth, aria }) {
+  const tabs = (Array.isArray(c.tabs) ? c.tabs : []).filter(isObj);
   const [sel, setSel] = useState(0);
   const cur = Math.min(sel, Math.max(0, tabs.length - 1));
+  const id = `a2-${env.surface.id}-${c.id}-${scope}`;
+  const onKeyDown = (e) => {
+    const to = own({ ArrowRight: (cur + 1) % tabs.length, ArrowLeft: (cur + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }, e.key);
+    if (to === undefined) return;
+    e.preventDefault(); setSel(to);
+    const b = e.currentTarget.children[to]; if (b) b.focus();
+  };
   return html`<div class="a2-tabs">
-    <div class="tabs" role="tablist">${tabs.map((t, i) => html`<button type="button" role="tab" class=${cx('tab', i === cur && 'on')} aria-selected=${i === cur} onClick=${() => setSel(i)}>${toText(val(env, scope, index, t.title))}</button>`)}</div>
-    ${tabs[cur] ? html`<div class="a2-tab-body" role="tabpanel"><${Node} key=${`tab:${cur}`} env=${env} id=${tabs[cur].child} scope=${scope} index=${index} depth=${depth + 1} /></div>` : null}
+    <div class="tabs" role="tablist" ...${aria} onKeyDown=${onKeyDown}>${tabs.map((t, i) => html`<button type="button" role="tab" id=${`${id}-tab${i}`} aria-controls=${`${id}-panel`} tabIndex=${i === cur ? 0 : -1} class=${cx('tab', i === cur && 'on')} aria-selected=${i === cur} onClick=${() => setSel(i)}>${toText(val(env, scope, index, t.title))}</button>`)}</div>
+    ${tabs[cur] ? html`<div class="a2-tab-body" role="tabpanel" id=${`${id}-panel`} aria-labelledby=${`${id}-tab${cur}`}><${Node} key=${`tab:${cur}`} env=${env} id=${tabs[cur].child} scope=${scope} index=${index} depth=${depth + 1} /></div>` : null}
   </div>`;
 }
 
-function ModalC({ env, c, scope, index, depth }) {
+function ModalC({ env, c, scope, index, depth, aria }) {
   const [open, setOpen] = useState(false);
+  const box = useRef(null), trigger = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
     const k = (e) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); } };
     window.addEventListener('keydown', k, true);
-    return () => window.removeEventListener('keydown', k, true);
+    if (box.current) box.current.focus();
+    return () => { window.removeEventListener('keydown', k, true); const b = trigger.current && trigger.current.querySelector('button, [tabindex]'); if (b) b.focus(); };
   }, [open]);
   // the trigger opens the dialog; a Button used as the trigger does not also send its action
-  return html`<span class="a2-modal-trigger" onClickCapture=${(e) => { e.preventDefault(); e.stopPropagation(); setOpen(true); }}>
+  return html`<span class="a2-modal-trigger" ref=${trigger} onClickCapture=${(e) => { e.preventDefault(); e.stopPropagation(); setOpen(true); }}>
       <${Node} env=${env} id=${c.trigger} scope=${scope} index=${index} depth=${depth + 1} /></span>
     ${open ? html`<div class="overlay a2-overlay" onMouseDown=${(e) => { if (e.target === e.currentTarget) setOpen(false); }}>
-      <div class="dialog narrow a2-dialog" role="dialog" aria-modal="true">
+      <div class="dialog narrow a2-dialog" role="dialog" aria-modal="true" aria-label="Details" ...${aria} tabIndex=${-1} ref=${box}>
         <div class="a2-dialog-close"><button type="button" class="icon-btn" title="Close (Esc)" aria-label="Close" onClick=${() => setOpen(false)}><${A2Icon} name="close" /></button></div>
         <div class="dlg-body"><${Node} env=${env} id=${c.content} scope=${scope} index=${index} depth=${depth + 1} /></div>
       </div></div>` : null}`;
 }
 
-function ButtonC({ env, c, scope, index, depth }) {
+function ButtonC({ env, c, scope, index, depth, aria }) {
   const ctx = ctxOf(env, scope, index);
   const ck = runChecks(c, ctx);
-  const sends = !!(c.action && c.action.event);
+  const sends = !!eventOf(c);
   const blocked = sends && (env.busy || env.readonly);
   const press = () => {
     env.rt.touchAll(env.surface.id);
@@ -196,21 +217,21 @@ function ButtonC({ env, c, scope, index, depth }) {
   const why = !ck.valid ? ck.messages.join(' ') : blocked ? (env.readonly ? 'Open the newest branch of this chat to use this interface' : 'Wait for the reply to finish') : '';
   const variant = c.variant === 'primary' ? 'primary' : c.variant === 'borderless' ? 'borderless' : '';
   return html`<span class="a2-button-wrap">
-    <button type="button" class=${cx('btn a2-button', variant)} disabled=${!ck.valid || blocked} aria-disabled=${!ck.valid || blocked} title=${why} onClick=${press}>
+    <button type="button" class=${cx('btn a2-button', variant)} disabled=${!ck.valid || blocked} aria-disabled=${!ck.valid || blocked} title=${why} ...${aria} onClick=${press}>
       <${Node} env=${env} id=${c.child} scope=${scope} index=${index} depth=${depth + 1} /></button>
     ${!ck.valid && ck.messages.length && env.surface.allTouched ? html`<span class="a2-check" role="alert">${ck.messages.join(' ')}</span>` : null}
   </span>`;
 }
 
-function TextFieldC({ env, c, scope, index }) {
+function TextFieldC({ env, c, scope, index, aria }) {
   const [v, set] = useValue(env, scope, index, c.value, '');
   const ck = useChecks(env, c, scope, index);
   const label = toText(val(env, scope, index, c.label));
   const ph = toText(val(env, scope, index, c.placeholder));
   const id = `a2-${env.surface.id}-${c.id}-${scope}`;
   const number = c.variant === 'number';
-  const onInput = (e) => { const t = e.target.value; set(number && t.trim() !== '' && isFinite(+t) ? +t : t); };
-  const common = { id, value: toText(v), placeholder: ph, onInput, onBlur: ck.touch, 'aria-invalid': ck.shown, disabled: env.readonly };
+  const onInput = (e) => set(e.target.value);
+  const common = { id, value: toText(v), placeholder: ph, onInput, onBlur: ck.touch, 'aria-invalid': ck.shown, disabled: env.readonly, ...aria };
   return html`<div class=${cx('field a2-field', ck.shown && 'bad')}>
     ${label ? html`<label for=${id}>${label}</label>` : null}
     ${c.variant === 'longText' ? html`<textarea rows="3" ...${common}></textarea>`
@@ -219,25 +240,25 @@ function TextFieldC({ env, c, scope, index }) {
   </div>`;
 }
 
-function CheckBoxC({ env, c, scope, index }) {
+function CheckBoxC({ env, c, scope, index, aria }) {
   const [v, set] = useValue(env, scope, index, c.value, false);
   const ck = useChecks(env, c, scope, index);
-  return html`<div class="a2-field"><label class="check a2-checkbox"><input type="checkbox" checked=${toBool(v)} disabled=${env.readonly} onChange=${(e) => { set(e.target.checked); ck.touch(); }} />
+  return html`<div class="a2-field"><label class="check a2-checkbox"><input type="checkbox" checked=${toBool(v)} disabled=${env.readonly} ...${aria} onChange=${(e) => { set(e.target.checked); ck.touch(); }} />
     <span>${toText(val(env, scope, index, c.label))}</span></label><${CheckNote} ck=${ck} /></div>`;
 }
 
-function ChoicePickerC({ env, c, scope, index }) {
+function ChoicePickerC({ env, c, scope, index, aria }) {
   const [raw, set] = useValue(env, scope, index, c.value, []);
   const ck = useChecks(env, c, scope, index);
   const [q, setQ] = useState('');
-  const sel = Array.isArray(raw) ? raw.map(String) : raw == null || raw === '' ? [] : [String(raw)];
+  const sel = Array.isArray(raw) ? raw.map(toText) : raw == null || raw === '' ? [] : [toText(raw)];
   const multi = c.variant === 'multipleSelection';
   const label = toText(val(env, scope, index, c.label));
-  const opts = (Array.isArray(c.options) ? c.options : []).filter((o) => o && typeof o === 'object').map((o) => ({ value: String(o.value), label: toText(val(env, scope, index, o.label)) || String(o.value) }));
+  const opts = (Array.isArray(c.options) ? c.options : []).filter(isObj).map((o) => ({ value: toText(o.value), label: toText(val(env, scope, index, o.label)) || toText(o.value) }));
   const shown = c.filterable && q.trim() ? opts.filter((o) => o.label.toLowerCase().includes(q.trim().toLowerCase())) : opts;
   const pick = (value) => { set(multi ? (sel.includes(value) ? sel.filter((x) => x !== value) : [...sel, value]) : [value]); ck.touch(); };
   const name = `a2-${env.surface.id}-${c.id}-${scope}`;
-  return html`<fieldset class=${cx('a2-field a2-choice', ck.shown && 'bad')} disabled=${env.readonly}>
+  return html`<fieldset class=${cx('a2-field a2-choice', ck.shown && 'bad')} disabled=${env.readonly} ...${aria}>
     ${label ? html`<legend>${label}</legend>` : null}
     ${c.filterable ? html`<input type="search" class="a2-filter" placeholder="Filter" value=${q} aria-label=${`Filter ${label || 'options'}`} onInput=${(e) => setQ(e.target.value)} />` : null}
     ${c.displayStyle === 'chips'
@@ -248,23 +269,28 @@ function ChoicePickerC({ env, c, scope, index }) {
   </fieldset>`;
 }
 
-function SliderC({ env, c, scope, index }) {
+function SliderC({ env, c, scope, index, aria }) {
   const min = typeof c.min === 'number' ? c.min : 0;
   const max = typeof c.max === 'number' && c.max > min ? c.max : min + 100;
   const [raw, set] = useValue(env, scope, index, c.value, min);
   const ck = useChecks(env, c, scope, index);
   const v = typeof raw === 'number' ? raw : isFinite(+raw) && raw !== '' ? +raw : min;
-  const step = Number.isInteger(c.steps) && c.steps > 0 ? (max - min) / c.steps : Number.isInteger(min) && Number.isInteger(max) ? 1 : 'any';
+  // `steps` is the number of equal parts. Models often mean the size of one step, which shows in a slider of one part
+  // or in a value between two stops: then the slider moves freely, or it could not show or reach that value
+  const free = useRef(false);
+  const part = Number.isInteger(c.steps) && c.steps > 1 ? (max - min) / c.steps : 0;
+  if (part && Math.abs((v - min) / part - Math.round((v - min) / part)) > 1e-6) free.current = true;
+  const step = part && !free.current ? part : Number.isInteger(min) && Number.isInteger(max) ? 1 : 'any';
   const label = toText(val(env, scope, index, c.label));
   const id = `a2-${env.surface.id}-${c.id}-${scope}`;
   return html`<div class="field a2-field a2-slider">
     <div class="a2-slider-head">${label ? html`<label for=${id}>${label}</label>` : html`<span></span>`}<output for=${id}>${Number.isInteger(v) ? v : Math.round(v * 100) / 100}</output></div>
-    <input id=${id} type="range" min=${min} max=${max} step=${step} value=${Math.min(max, Math.max(min, v))} disabled=${env.readonly} onInput=${(e) => { set(+e.target.value); ck.touch(); }} />
+    <input id=${id} type="range" min=${min} max=${max} step=${step} value=${Math.min(max, Math.max(min, v))} disabled=${env.readonly} ...${aria} onInput=${(e) => { set(+e.target.value); ck.touch(); }} />
     <${CheckNote} ck=${ck} />
   </div>`;
 }
 
-function DateTimeC({ env, c, scope, index }) {
+function DateTimeC({ env, c, scope, index, aria }) {
   const [raw, set] = useValue(env, scope, index, c.value, '');
   const ck = useChecks(env, c, scope, index);
   const type = c.enableDate && c.enableTime ? 'datetime-local' : c.enableTime ? 'time' : 'date';
@@ -275,28 +301,34 @@ function DateTimeC({ env, c, scope, index }) {
   return html`<div class=${cx('field a2-field', ck.shown && 'bad')}>
     ${label ? html`<label for=${id}>${label}</label>` : null}
     <input id=${id} type=${type} value=${shape(raw)} min=${shape(val(env, scope, index, c.min)) || undefined} max=${shape(val(env, scope, index, c.max)) || undefined}
-      disabled=${env.readonly} onInput=${(e) => set(e.target.value)} onBlur=${ck.touch} />
+      disabled=${env.readonly} aria-invalid=${ck.shown} ...${aria} onInput=${(e) => set(e.target.value)} onBlur=${ck.touch} />
     <${CheckNote} ck=${ck} />
   </div>`;
+}
+
+// A type the catalog does not have: its children if it names any, else a line that says what is missing.
+function UnknownC({ env, c, scope, index, depth, aria }) {
+  if (isObj(c.children)) return html`<div class="a2-col" ...${group(aria)}>${childList(env, c, scope, index, depth)}</div>`;
+  const kids = childRefs(c);
+  if (kids.length) return html`<div class="a2-col" ...${group(aria)}>${kids.map((k) => html`<${Node} key=${k.prop} env=${env} id=${k.id} scope=${scope} index=${index} depth=${depth + 1} />`)}</div>`;
+  return html`<div class="a2-unknown" ...${group(aria)}>This part cannot be shown (“${toText(c.component).slice(0, 40)}”).</div>`;
 }
 
 const TYPES = {
   Text: TextC, Image: ImageC, Video: MediaC, AudioPlayer: MediaC, Row: Box, Column: Box, List: ListC, Tabs: TabsC, Modal: ModalC, Button: ButtonC,
   TextField: TextFieldC, CheckBox: CheckBoxC, ChoicePicker: ChoicePickerC, Slider: SliderC, DateTimeInput: DateTimeC,
-  Icon: ({ env, c, scope, index }) => html`<${A2Icon} name=${val(env, scope, index, c.name)} />`,
-  Card: ({ env, c, scope, index, depth }) => html`<div class="a2-card"><${Node} env=${env} id=${c.child} scope=${scope} index=${index} depth=${depth + 1} /></div>`,
-  Divider: ({ c }) => html`<div class=${cx('a2-divider', c.axis === 'vertical' && 'v')} role="separator"></div>`,
+  Icon: ({ env, c, scope, index, aria }) => html`<${A2Icon} name=${val(env, scope, index, c.name)} aria=${aria} />`,
+  Card: ({ env, c, scope, index, depth, aria }) => html`<div class="a2-card" ...${group(aria)}><${Node} env=${env} id=${c.child} scope=${scope} index=${index} depth=${depth + 1} /></div>`,
+  Divider: ({ c, aria }) => html`<div class=${cx('a2-divider', c.axis === 'vertical' && 'v')} role="separator" ...${aria}></div>`,
 };
 
-// One component of the surface, by id. A child that is not defined (yet) draws nothing; a component cannot hold itself.
-function Node({ env, id, scope = '', index = 0, depth = 0 }) {
+// One component of the surface, by id. A child that is not defined (yet) draws nothing. index: its place in a template
+// (undefined outside one). (A surface over the limits is not drawn at all; the depth here is a second line of defence.)
+function Node({ env, id, scope = '', index, depth = 0 }) {
   const c = typeof id === 'string' ? env.surface.components.get(id) : null;
-  if (!c || depth > 40) return null;
-  const T = TYPES[c.component];
-  if (!T) return null;
-  const acc = c['@accessibility'];
-  if (acc && toBool(val(env, scope, index, acc.hidden))) return html`<div aria-hidden="true"><${T} env=${env} c=${c} scope=${scope} index=${index} depth=${depth} /></div>`;
-  return html`<${T} env=${env} c=${c} scope=${scope} index=${index} depth=${depth} />`;
+  if (!c || depth > MAX_LEVELS + 1) return null;
+  const T = own(TYPES, c.component) || UnknownC;
+  return html`<${T} env=${env} c=${c} scope=${scope} index=${index} depth=${depth} aria=${ariaOf(env, c, scope, index)} />`;
 }
 
 // ------------------------------------------------------------------------------------------------- a surface and a block
@@ -320,6 +352,7 @@ function pretty(raw) {
 
 function SurfaceView({ rt, surface, onAction, busy, readonly }) {
   const env = { rt, surface, onAction, busy, readonly };
+  if (surface.fault) return html`<div class="err" data-a2ui-surface=${surface.id}><b>Interface</b>: ${surface.fault}</div>`;
   if (!surface.components.has('root')) return html`<div class="a2-wait"><span class="dot warn pulse"></span>Waiting for the interface's root component…</div>`;
   return html`<div class="a2-surface" data-a2ui-surface=${surface.id}><${Guard}><${Node} env=${env} id="root" /></${Guard}></div>`;
 }
@@ -340,6 +373,7 @@ export function A2uiBlock({ rt, blockKey, raw, closed, live, onAction, onReport,
   if (res.parseError) return html`<div class="a2-block broken"><div class="err"><b>Interface</b>: ${res.parseError}
       ${onReport ? html`<div class="err-actions"><button type="button" class="btn" disabled=${busy} onClick=${() => onReport([{ code: 'VALIDATION_FAILED', surfaceId: '', path: '', message: res.parseError }])}>Ask the model to fix it</button></div>` : null}</div>
     <pre class="a2-json">${String(raw || '').trim()}</pre></div>`;
+  const notes = res.notes || [];
   const ids = [...new Set([...res.created, ...res.touched])];
   const jump = (id) => { const el = document.querySelector(`[data-a2ui-surface="${CSS.escape(id)}"]`); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
   return html`<div class="a2-block" ref=${ref}>
@@ -354,7 +388,8 @@ export function A2uiBlock({ rt, blockKey, raw, closed, live, onAction, onReport,
       <ul>${res.errors.slice(0, 12).map((e) => html`<li><code>${e.path || '/'}</code> ${e.message}</li>`)}</ul>
       ${onReport ? html`<button type="button" class="btn" disabled=${busy} onClick=${() => onReport(res.errors)}>Ask the model to fix it</button>` : null}</details>` : null}
     <div class="a2-foot"><span title=${res.repaired ? 'The model left a bracket out or put one too many; the JSON was balanced before it was read' : ''}>Interface${ids.length ? ` · ${ids.join(', ')}` : ''}${res.repaired ? ' · brackets repaired' : ''}</span>
-      <button type="button" class="a2-link" aria-expanded=${showJson} onClick=${() => setShowJson(!showJson)}>${showJson ? 'Hide the JSON' : 'Show the JSON'}</button></div>
+      <button type="button" class="a2-link" aria-expanded=${showJson} onClick=${() => setShowJson(!showJson)}>${showJson ? 'Hide the JSON' : `Show the JSON${notes.length ? ` · ${notes.length} ${notes.length === 1 ? 'note' : 'notes'}` : ''}`}</button></div>
+    ${showJson && notes.length ? html`<div class="a2-notes">Drawn, though not written quite to the A2UI ${A2UI_VERSION} standard:<ul>${notes.slice(0, 12).map((e) => html`<li><code>${e.path || '/'}</code> ${e.message}</li>`)}</ul></div>` : null}
     ${showJson ? html`<pre class="a2-json">${pretty(raw)}</pre>` : null}
   </div>`;
 }

@@ -1,7 +1,6 @@
-//! Generalized continuous-batching Direct-SCAL engine for Qwen 4 35B-A3B (BF16).
-//! A single lane uses packed prompt rows and T=1 decode. Independent lanes use T=2/4/8/16/32/64,
-//! greedy + parallel host temperature/top-k/top-p sampling, standalone JSONL CLI
-//! (`--q4-direct-batch`), and `--serve --parallel N` HTTP multi-lane serving.
+//! Direct-SCAL batch command of Qwen 4 35B-A3B (BF16): `--q4-direct-batch`, standalone JSONL.
+//! A single lane uses packed prompt rows and T=1 decode here. Two to 64 lanes are those of
+//! `--serve --parallel N` ([`super::live::lanes`]).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod panels;
@@ -27,17 +26,16 @@ use g2cf_exec::{
 };
 use std::fs::File;
 use crate::dfusion::BatchTeacher;
-pub use crate::engine::direct_batch_worker::{
-    BatchLaneAdmit as Q4LaneAdmit, BatchLaneStepResult as Q4LaneStepResult,
+use crate::engine::direct_batch_worker::{
+    BatchLaneAdmit as Q4LaneAdmit, BatchLaneStepResult as Q4LaneStepResult, LaneServer,
 };
-pub use crate::engine::direct_sampling::SampleSpec as Q4SampleSpec;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const VOCAB: usize = 248_320;
 const HIDDEN: usize = 2048;
-const METHOD: &str = "q4-direct-batch";
+pub(super) const METHOD: &str = "q4-direct-batch";
 
 // TODO(rusty-bends-overhaul): map 1..=64 lanes to the smallest audited step width >= lanes
 // in {1, 2, 4, 8, 16, 32, 64}, refusing 0 and > 64.
@@ -52,18 +50,7 @@ pub fn step_width_for_lanes(lanes: u32) -> std::result::Result<u64, String> {
     Ok(w)
 }
 
-pub fn serving_bytes_batch(spec: &ModelSpec, lanes: u32, max_ctx: u64) -> std::result::Result<u64, String> {
-    Ok(Plans::build(spec, lanes, max_ctx)?.reserved())
-}
-
-pub(crate) fn plan_report_batch(
-    spec: &ModelSpec,
-    lanes: u32,
-    max_ctx: u64,
-) -> std::result::Result<(MemReport, u64), String> {
-    Ok(ledger(&Plans::build(spec, lanes, max_ctx)?))
-}
-
+/// The memory plan of `plans`, those of one lane, and its total.
 fn ledger(plans: &Plans) -> (MemReport, u64) {
     let layout = &plans.steps[0].layout;
     let total = plans.reserved();
@@ -76,20 +63,20 @@ fn ledger(plans: &Plans) -> (MemReport, u64) {
     );
     r.add(
         crate::verified::HbmCat::CatKv,
-        "kv-batch",
-        "batched kv and qsa caches",
+        "kv",
+        "kv and qsa caches",
         layout.kv,
     );
     r.add(
         crate::verified::HbmCat::CatCheckpoints,
-        "recurrent-batch",
-        "batched gdn and ple states",
+        "recurrent",
+        "gdn and ple states",
         layout.recurrent,
     );
     r.add(
         crate::verified::HbmCat::CatScratch,
         "direct-batch-scratch",
-        "batched activations and staging",
+        "activations and staging",
         layout.step_io + plans.scratch + plans.ids + plans.reset,
     );
     let accounted = r.total_bytes();
@@ -148,23 +135,22 @@ fn needs_history(p: &GenParams) -> bool {
     p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some() || p.sample_check
 }
 
-/// Owned Qwen4 Direct-SCAL engine. All panels share one physical session.
-pub struct Q4BatchLaneServer {
+/// Owned one-lane Qwen4 Direct-SCAL engine. All panels share one physical session.
+struct Q4BatchLaneServer {
     panels: Vec<Panel>,
-    reset: Option<Reset>,
+    reset: Reset,
     // Drop the session before its owner (reporter and exclusive grant), including on error.
     session: DagSession,
     owner: Owner,
     buf: Buffers,
     ple: HostPle,
     odd: bool,
-    lanes: usize,
-    slots: Vec<Option<ServerLane>>,
+    slot: Option<ServerLane>,
     eos_ids: Vec<i32>,
     ledger: [u64; 5],
 }
 
-fn load_h6(h6: &Path) -> std::result::Result<Vec<u8>, String> {
+pub(super) fn load_h6(h6: &Path) -> std::result::Result<Vec<u8>, String> {
     let mut h6_bytes = Vec::new();
     File::open(h6)
         .and_then(|f| f.take(H6_BYTES + 1).read_to_end(&mut h6_bytes))
@@ -175,11 +161,11 @@ fn load_h6(h6: &Path) -> std::result::Result<Vec<u8>, String> {
     Ok(h6_bytes)
 }
 
-fn verify_h6(bytes: &[u8]) -> std::result::Result<Coefficients<'_>, String> {
+pub(super) fn verify_h6(bytes: &[u8]) -> std::result::Result<Coefficients<'_>, String> {
     Coefficients::verify(H6_VERSION, bytes).map_err(|e| e.to_string())
 }
 
-fn open_ple(
+pub(super) fn open_ple(
     model_dir: &Path,
     store: &SafetensorsStore,
     spec: &ModelSpec,
@@ -202,7 +188,7 @@ fn open_ple(
     Ok(ple)
 }
 
-fn open_compact_session(
+pub(super) fn open_compact_session(
     dcfg: DagConfig,
     lease: &Lease,
 ) -> std::result::Result<DagSession, String> {
@@ -234,25 +220,29 @@ fn open_compact_session(
     Ok(session)
 }
 
+impl LaneServer for Q4BatchLaneServer {
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.ledger
+    }
+
+    fn clear_all(&mut self) {
+        self.owner.clear();
+        self.slot = None;
+    }
+
+    fn step_lanes(&mut self, admits: Vec<Q4LaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> std::result::Result<Q4LaneStepResult, String> {
+        let result = self.run_step(admits, cancels, host);
+        if result.is_err() {
+            self.owner.ended("error");
+        }
+        result.map_err(|e| e.to_string())
+    }
+}
+
 impl Q4BatchLaneServer {
-    pub fn open(cfg: &EngineConfig, h6: &Path, lanes: u32) -> std::result::Result<Self, String> {
-        Self::open_with_parent(cfg, h6, lanes, None)
-    }
-
-    pub(crate) fn open_with_parent(
-        cfg: &EngineConfig,
-        h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
-    ) -> std::result::Result<Self, String> {
-        Self::open_panels(cfg, h6, lanes, parent, WidePrompt::Off)
-    }
-
     fn open_panels(
         cfg: &EngineConfig,
         h6: &Path,
-        lanes: u32,
-        parent: Option<u32>,
         wide_prompt: WidePrompt,
     ) -> std::result::Result<Self, String> {
         if super::replay::prefill_commit_env()? {
@@ -263,9 +253,8 @@ impl Q4BatchLaneServer {
         }
         let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
         spec.moe_routed = true;
-        let t = step_width_for_lanes(lanes)?;
         let max_ctx = if cfg.max_ctx == 0 { KV_CHUNK } else { cfg.max_ctx };
-        let plans = Plans::build_with_wide_prompt(&spec, lanes, max_ctx, wide_prompt)?;
+        let plans = Plans::build(&spec, max_ctx, wide_prompt)?;
         let libraries = plans.libraries(&cfg.kernels_dir)
             .map_err(|e| format!("q4 batch offline preflight: {e}"))?;
         let (report, planned) = ledger(&plans);
@@ -282,7 +271,7 @@ impl Q4BatchLaneServer {
             return Err("inconsistent Qwen4 batch memory plan".into());
         }
         crate::signals::register_direct()?;
-        let mut owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, lanes, &report, parent)?;
+        let mut owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, 1, &report, None)?;
         let mut session = open_compact_session(dcfg, &owner.lease)?;
         let mut panels = Vec::with_capacity(plans.steps.len());
         let opened = (|| -> std::result::Result<_, String> {
@@ -296,7 +285,7 @@ impl Q4BatchLaneServer {
                 sram: None,
             };
             eprintln!(
-                "[q4-batch] layout ready: lanes={lanes} (width={t}) max_ctx={max_ctx} (nch={}) HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, recurrent={:.2} GiB, scratch={:.1} MiB)",
+                "[q4-batch] layout ready: max_ctx={max_ctx} (nch={}) HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, recurrent={:.2} GiB, scratch={:.1} MiB)",
                 max_ctx / KV_CHUNK,
                 planned as f64 / (1u64 << 30) as f64,
                 plan.layout.weights as f64 / (1u64 << 30) as f64,
@@ -324,23 +313,7 @@ impl Q4BatchLaneServer {
                 .map_err(|e| format!("q4 batch upload weights: {e}"))?;
             eprintln!("[q4-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
 
-            let reset = if lanes == 1 {
-                Some(Reset::target(&mut session, &owner.lease, buf, plan)
-                    .map_err(|e| format!("q4 batch reset: {e}"))?)
-            } else {
-                // Zero the tail after weights (KV, recurrent states, checkpoints, step I/O, zero_slot).
-                let mut off = plan.layout.weights;
-                let zeros = vec![0u8; 8 << 20];
-                while off < plan.layout.bytes() {
-                    owner.lease.before_program().map_err(|e| e.to_string())?;
-                    let len = (plan.layout.bytes() - off).min(zeros.len() as u64);
-                    session
-                        .upload_range(buf.model, off, &zeros[..len as usize])
-                        .map_err(|e| e.to_string())?;
-                    off += len;
-                }
-                None
-            };
+            let reset = Reset::target(&mut session, &owner.lease, buf, plan).map_err(|e| format!("q4 batch reset: {e}"))?;
             Ok((buf, reset))
         })();
         let (buf, reset) = match opened {
@@ -366,76 +339,10 @@ impl Q4BatchLaneServer {
             buf,
             ple,
             odd: false,
-            lanes: lanes as usize,
-            slots: (0..lanes as usize).map(|_| None).collect(),
+            slot: None,
             eos_ids,
             ledger,
         })
-    }
-
-    pub fn hbm_bytes(&self) -> [u64; 5] {
-        self.ledger
-    }
-
-    pub fn clear_all(&mut self) {
-        self.owner.clear();
-        for s in &mut self.slots {
-            *s = None;
-        }
-    }
-
-    fn reset_lane(&mut self, lane: usize) -> Result<()> {
-        if let Some(reset) = &self.reset {
-            reset.reset(&mut self.session, &self.owner.lease)?;
-            self.odd = false;
-            return Ok(());
-        }
-        let bindings = self.panels[0].plan.bind(self.buf.model.span(), self.buf.scratch.span())?;
-        let pfx = format!("s{lane}_");
-        let zeros = vec![0u8; 2 << 20];
-        for l in 0..40usize {
-            // Reset PLE state ps_in, and for GDN layers reset S_in and cs_in on current parity.
-            for key in [
-                format!("{pfx}L{l}_ps_in"),
-                format!("{pfx}L{l}_S_in"),
-                format!("{pfx}L{l}_cs_in"),
-            ] {
-                if let Ok(sp) = bindings.tensor(&key, self.odd) {
-                    let mut done = 0u64;
-                    while done < sp.bytes() {
-                        let chunk = (sp.bytes() - done).min(zeros.len() as u64);
-                        self.session.upload_range(
-                            self.buf.model,
-                            (sp.address() - self.buf.model.address()) + done,
-                            &zeros[..chunk as usize],
-                        )?;
-                        done += chunk;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn step_lanes(
-        &mut self,
-        admits: Vec<Q4LaneAdmit>,
-        cancels: &[usize],
-    ) -> Result<Q4LaneStepResult> {
-        self.step_with_host(admits, cancels, Default::default())
-    }
-
-    pub(crate) fn step_with_host(
-        &mut self,
-        admits: Vec<Q4LaneAdmit>,
-        cancels: &[usize],
-        host: HostRows<'_>,
-    ) -> Result<Q4LaneStepResult> {
-        let result = self.run_step(admits, cancels, host);
-        if result.is_err() {
-            self.owner.ended("error");
-        }
-        result
     }
 
     fn run_step(
@@ -445,24 +352,21 @@ impl Q4BatchLaneServer {
         mut host: HostRows<'_>,
     ) -> Result<Q4LaneStepResult> {
         self.owner.lease.before_program()?;
-        let b = self.lanes;
         let max_ctx = self.panels[0].plan.max_ctx as usize;
         let mut dones = Vec::new();
-        for &lane in cancels {
-            if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
-                self.owner.retire(lane);
-                dones.push((lane, finish_report(st, false, true)));
+        if cancels.contains(&0) {
+            if let Some(st) = self.slot.take() {
+                self.owner.retire(0);
+                dones.push((0, finish_report(st, false, true)));
+                self.owner.ended("cancelled");
             }
         }
-        if !dones.is_empty() && self.slots.iter().all(Option::is_none) {
-            self.owner.ended("cancelled");
-        }
         for admit in admits {
-            if admit.lane >= b || self.slots[admit.lane].is_some() {
+            if admit.lane != 0 || self.slot.is_some() {
                 return Err("invalid or occupied Qwen4 batch lane".into());
             }
             validate_request(&admit.prompt, &admit.params, max_ctx)?;
-            self.owner.admit(admit.lane, admit.prompt.len());
+            self.owner.admit(0, admit.prompt.len());
             let auxiliary = Q4Lane {
                 ple: PleContext::new(&self.ple.cfg),
                 previous_slot: 0,
@@ -472,15 +376,17 @@ impl Q4BatchLaneServer {
             };
             // The request's clock includes the lane reset.
             let st = ServerLane::new(admit.prompt, admit.params, auxiliary);
-            self.reset_lane(admit.lane)?;
-            self.slots[admit.lane] = Some(st);
+            self.reset.reset(&mut self.session, &self.owner.lease)?;
+            self.odd = false;
+            self.slot = Some(st);
         }
+        let Some(st) = self.slot.as_mut() else {
+            self.owner.completed();
+            return Ok(Q4LaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
+        };
 
-        let remaining = self.slots[0].as_ref().map_or(0, |st| st.prompt.len().saturating_sub(st.pos));
-        let allow_prompt_only = b == 1
-            && self.slots[0]
-                .as_ref()
-                .is_some_and(|st| st.pos == st.auxiliary.replay_first && st.auxiliary.previous_slot == 0);
+        let remaining = st.prompt.len().saturating_sub(st.pos);
+        let allow_prompt_only = st.pos == st.auxiliary.replay_first && st.auxiliary.previous_slot == 0;
         let panel_specs: Vec<(u64, bool)> = self
             .panels
             .iter()
@@ -489,81 +395,39 @@ impl Q4BatchLaneServer {
         let index = panels::select_panel(&panel_specs, remaining, allow_prompt_only);
         let panel = &self.panels[index];
         let t = panel.plan.rows as usize;
-        let advance = if b == 1 { t } else { 1 };
-        let gate_step = if b == 1 {
-            if let Some(st) = self.slots[0].as_ref() {
-                Some(panels::check_and_step_replay_gate(
-                    st.pos,
-                    st.auxiliary.previous_slot,
-                    st.auxiliary.replay_first,
-                    st.prompt.len(),
-                    advance,
-                    panel.plan.prompt_only,
-                )?)
-            } else {
-                None
-            }
-        } else {
-            if panel.plan.prompt_only {
-                return Err("committed wide prompt panel requires single-lane mode".into());
-            }
-            None
-        };
-        let mut tok_ids = vec![0i32; t];
-        let mut cursors = vec![0i32; t];
+        let gate = panels::check_and_step_replay_gate(
+            st.pos,
+            st.auxiliary.previous_slot,
+            st.auxiliary.replay_first,
+            st.prompt.len(),
+            t,
+            panel.plan.prompt_only,
+        )?;
         let mut ple_bytes = vec![0u8; 2 * HIDDEN * t];
         let mut picks = Picks::default();
-        // Lanes that pick here with their own history, and the card predictions to read.
-        let mut local = Vec::new();
-        let mut argmax = Vec::new();
-        let mut any_active = false;
-
-        if b > 1 {
-            self.ple.tables[0].1.request(self.slots.iter().flatten().filter_map(|st| {
-                let next = st.prompt.get(st.pos..st.pos + 1).or_else(|| st.generated.last().map(std::slice::from_ref))?;
-                Some((&st.auxiliary.ple, next))
-            }));
-        }
-        for i in 0..b {
-            if let Some(st) = self.slots[i].as_mut() {
-                any_active = true;
-                cursors[i] = st.pos as i32;
-                st.launches += 1;
-                // TODO(rusty-bends-overhaul): every real row is committed once.
-                // The last prompt prediction comes from the final real row.
-                let end = st.pos.checked_add(advance).filter(|&v| v <= max_ctx)
-                    .ok_or("Qwen4 prompt tile outside context")?;
-                if end >= st.prompt.len() {
-                    let p = &st.params;
-                    if !host.needs(i) && needs_history(p) {
-                        local.push(i);
-                        if p.temperature <= 0. || p.sample_check {
-                            argmax.push(i);
-                        }
-                    } else {
-                        // The draw is keyed by the last real input row of the lane.
-                        picks.add(i, st, end - 1, &host)?;
-                    }
-                }
-                let input = if st.pos < st.prompt.len() {
-                    st.prompt.get(st.pos..end).ok_or("incomplete Qwen4 prompt tile")?
-                } else {
-                    std::slice::from_ref(st.generated.last().ok_or("missing Qwen4 decode token")?)
-                };
-                tok_ids[i..i+advance].copy_from_slice(input);
-                self.ple.tables[0].1.lookup_bf16_bytes(
-                    &st.auxiliary.ple, input, &mut ple_bytes[i * 2 * HIDDEN..(i + advance) * 2 * HIDDEN],
-                )?;
-                st.auxiliary.ple.advance(input);
+        // Whether the request picks here with its own history, and whether the card's prediction is read.
+        let (mut local, mut argmax) = (false, false);
+        st.launches += 1;
+        // TODO(rusty-bends-overhaul): every real row is committed once.
+        // The last prompt prediction comes from the final real row.
+        let end = st.pos.checked_add(t).filter(|&v| v <= max_ctx).ok_or("Qwen4 prompt tile outside context")?;
+        if end >= st.prompt.len() {
+            let p = &st.params;
+            if !host.needs(0) && needs_history(p) {
+                local = true;
+                argmax = p.temperature <= 0. || p.sample_check;
+            } else {
+                // The draw is keyed by the last real input row of the lane.
+                picks.add(0, st, end - 1, &host)?;
             }
         }
-        if !any_active {
-            self.owner.completed();
-            return Ok(Q4LaneStepResult {
-                tokens: Vec::new(),
-                dones,
-            });
-        }
+        let tok_ids: Vec<i32> = if st.pos < st.prompt.len() {
+            st.prompt.get(st.pos..end).ok_or("incomplete Qwen4 prompt tile")?.to_vec()
+        } else {
+            vec![*st.generated.last().ok_or("missing Qwen4 decode token")?]
+        };
+        self.ple.tables[0].1.lookup_bf16_bytes(&st.auxiliary.ple, &tok_ids, &mut ple_bytes)?;
+        st.auxiliary.ple.advance(&tok_ids);
 
         super::super::finite(&[&ple_bytes])?;
         let bindings = panel.plan.bind(self.buf.model.span(), self.buf.scratch.span())?;
@@ -585,8 +449,7 @@ impl Q4BatchLaneServer {
             }
             self.session.upload_range(self.buf.ids, 0, &id_lines)?;
         }
-        if b == 1 {
-            let gate = gate_step.ok_or("missing prompt owner")?;
+        {
             self.buf.put(
                 &mut self.session,
                 bindings.tensor("cursor", odd)?,
@@ -608,15 +471,6 @@ impl Q4BatchLaneServer {
                     &mut self.session,
                     bindings.tensor("sp_rp_first", odd)?,
                     &i32::try_from(gate.sp_rp_first)?.to_le_bytes(),
-                )?;
-            }
-        } else {
-            for i in 0..t {
-                let cname = format!("s{i}_cursor");
-                self.buf.put(
-                    &mut self.session,
-                    bindings.tensor(&cname, odd)?,
-                    &cursors[i].to_le_bytes(),
                 )?;
             }
         }
@@ -642,105 +496,70 @@ impl Q4BatchLaneServer {
         self.odd = !self.odd;
 
         // An unfilled entry must fail the vocabulary check.
-        let mut picked = vec![-1i32; b];
-        // TODO(rusty-bends-overhaul): each pick belongs to the last real row
-        // of its own lane. Never read a padded or inactive row.
-        let row_of = |lane: usize| lane + advance - 1;
-        argmax.extend(&picks.greedy);
-        if !argmax.is_empty() {
+        let mut picked = [-1i32];
+        // TODO(rusty-bends-overhaul): a pick belongs to the last real row. Never read a padded row.
+        let row = t - 1;
+        if argmax || !picks.greedy.is_empty() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("tokens", odd)?)?;
-            for lane in argmax {
-                let at = row_of(lane) * 4;
-                let c = raw.get(at..at + 4).ok_or("short token transfer")?;
-                picked[lane] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            }
+            let c = raw.get(row * 4..row * 4 + 4).ok_or("short token transfer")?;
+            picked[0] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
-        if let Some((first, last)) = span(picks.rows().chain(local.iter().copied())) {
+        if local || picks.needs_rows() {
             let stride = VOCAB * 2;
-            let output = bindings.tensor("logits", odd)?.subspan(
-                (row_of(first) * stride) as u64,
-                ((last + 1 - first) * stride) as u64,
-            )?;
+            let output = bindings.tensor("logits", odd)?.subspan((row * stride) as u64, stride as u64)?;
             let raw = self.buf.read(&mut self.session, output)?;
-            std::thread::scope(|scope| -> Result<()> {
-                let mut handles = Vec::new();
-                for (lane, slot) in self.slots.iter_mut().enumerate() {
-                    if !local.contains(&lane) { continue; }
-                    let st = slot.as_mut().ok_or("sample without request")?;
-                    let at = (lane - first) * stride;
-                    let bytes = raw.get(at..at + stride).ok_or("short row transfer")?;
-                    let greedy = picked[lane];
-                    handles.push((lane, scope.spawn(move || pick_here(st, bytes, greedy, advance))));
-                }
-                for (lane, handle) in handles {
-                    picked[lane] = handle.join().map_err(|_| "Qwen4 sampling worker failed")??;
-                }
-                Ok(())
-            })?;
-            for lane in picks.resolve_from(first, &raw, VOCAB, VOCAB, &mut host, &mut picked)? {
-                let st = self.slots[lane].take().ok_or("rejected vacant lane")?;
-                self.owner.retire(lane);
-                dones.push((lane, finish_report(st, false, true)));
+            if local {
+                picked[0] = pick_here(st, &raw, picked[0], t)?;
+            }
+            if !picks.resolve(&raw, VOCAB, VOCAB, &mut host, &mut picked)?.is_empty() {
+                let st = self.slot.take().ok_or("rejected vacant lane")?;
+                self.owner.retire(0);
+                dones.push((0, finish_report(st, false, true)));
+                self.owner.completed();
+                return Ok(Q4LaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
             }
         }
 
         let now = Instant::now();
         let mut tokens = Vec::new();
-        for i in 0..b {
-            let mut finished: Option<(bool, bool)> = None;
-            if let Some(st) = self.slots[i].as_mut() {
-                if let Some(gate) = gate_step.filter(|_| i == 0) {
-                    st.pos = gate.next_pos;
-                    st.auxiliary.previous_slot = gate.next_previous_slot;
-                    st.auxiliary.replay_first = gate.next_replay_first;
-                } else {
-                    st.pos += advance;
-                    st.auxiliary.previous_slot = advance - 1;
-                }
-                let produced = st.pos >= st.prompt.len();
-                self.owner.advanced(i, st.pos, now.duration_since(st.started));
-                if produced {
-                    let tok = picked[i];
-                    if !(0..VOCAB as i32).contains(&tok) {
-                        return Err("invalid Qwen4 batch prediction".into());
-                    }
-                    // A server's pick is a prediction: teacher forcing still names the token.
-                    let forced = st.params.force_tokens.as_ref();
-                    let tok = forced.and_then(|f| f.get(st.generated.len()).copied()).unwrap_or(tok);
-                    if st.first_tok_at.is_none() {
-                        st.first_tok_at = Some(now);
-                    }
-                    st.generated.push(tok);
-                    tokens.push((i, tok));
-                    let is_eos = st.params.stop_on_eos
-                        && (self.eos_ids.contains(&tok) || st.params.extra_eos_ids.contains(&tok));
-                    if is_eos {
-                        finished = Some((true, false));
-                    } else if st.generated.len() as u64 >= st.params.max_new || st.pos >= max_ctx {
-                        finished = Some((false, false));
-                    }
-                }
+        let mut finished: Option<(bool, bool)> = None;
+        st.pos = gate.next_pos;
+        st.auxiliary.previous_slot = gate.next_previous_slot;
+        st.auxiliary.replay_first = gate.next_replay_first;
+        self.owner.advanced(0, st.pos, now.duration_since(st.started));
+        if st.pos >= st.prompt.len() {
+            let tok = picked[0];
+            if !(0..VOCAB as i32).contains(&tok) {
+                return Err("invalid Qwen4 batch prediction".into());
             }
-            if let Some((eos, cancelled)) = finished {
-                let st = self.slots[i].take().unwrap();
-                self.owner.retire(i);
-                dones.push((i, finish_report(st, eos, cancelled)));
+            // A server's pick is a prediction: teacher forcing still names the token.
+            let forced = st.params.force_tokens.as_ref();
+            let tok = forced.and_then(|f| f.get(st.generated.len()).copied()).unwrap_or(tok);
+            if st.first_tok_at.is_none() {
+                st.first_tok_at = Some(now);
+            }
+            st.generated.push(tok);
+            tokens.push((0, tok));
+            let is_eos = st.params.stop_on_eos
+                && (self.eos_ids.contains(&tok) || st.params.extra_eos_ids.contains(&tok));
+            if is_eos {
+                finished = Some((true, false));
+            } else if st.generated.len() as u64 >= st.params.max_new || st.pos >= max_ctx {
+                finished = Some((false, false));
             }
         }
+        if let Some((eos, cancelled)) = finished {
+            let st = self.slot.take().ok_or("a finished request left its lane")?;
+            self.owner.retire(0);
+            dones.push((0, finish_report(st, eos, cancelled)));
+        }
         self.owner.completed();
-        Ok(Q4LaneStepResult { tokens, dones })
+        Ok(Q4LaneStepResult { tokens, dones, ..Default::default() })
     }
 
-    pub fn close(self) -> Result<()> {
-        close_batch(self.session, self.panels, self.reset, &self.owner)
+    fn close(self) -> Result<()> {
+        close_batch(self.session, self.panels, Some(self.reset), &self.owner)
     }
-}
-
-/// The lowest and highest lane whose logits must leave the card.
-fn span(lanes: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
-    lanes.fold(None, |seen, i| {
-        Some(seen.map_or((i, i), |(a, b): (usize, usize)| (a.min(i), b.max(i))))
-    })
 }
 
 /// One row of a lane that keeps its own history in this process.
@@ -748,7 +567,7 @@ fn pick_here(
     st: &mut ServerLane,
     bytes: &[u8],
     greedy: i32,
-    advance: usize,
+    rows: usize,
 ) -> std::result::Result<i32, String> {
     let mut row = read_row(bytes)?;
     let p = &st.params;
@@ -756,7 +575,7 @@ fn pick_here(
         check_prediction(&row, greedy)?;
     }
     let prediction = if p.temperature > 0. || p.host_picked() {
-        st.auxiliary.picker.pick(p, &mut row, (st.pos + advance - 1) as u64)?
+        st.auxiliary.picker.pick(p, &mut row, (st.pos + rows - 1) as u64)?
     } else {
         greedy
     };
@@ -806,7 +625,7 @@ fn close_batch(
 
 // TODO(rusty-bends-overhaul): Every admitted row is a real vocabulary ID and
 // the prompt cursor stays inside the lane, including the first prediction.
-fn validate_request(prompt: &[i32], p: &GenParams, max_ctx: usize) -> Result<()> {
+pub(super) fn validate_request(prompt: &[i32], p: &GenParams, max_ctx: usize) -> Result<()> {
     super::super::validate_sampler(p)?;
     let invalid = |id: &i32| !(0..VOCAB as i32).contains(id);
     if prompt.is_empty() || prompt.len() > max_ctx || p.max_new == 0 {
@@ -976,9 +795,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
     cfg.max_ctx = max_ctx;
     cfg.lanes = u64::from(lanes);
     let teacher = BatchTeacher::open(df_args, &cfg, None)?;
-    let mut srv = Q4BatchLaneServer::open_panels(&cfg, &h6_path, lanes, None, wide_prompt)?;
-
-    let run = (|| -> std::result::Result<(), String> {
+    let drive = |srv: &mut dyn LaneServer| -> std::result::Result<(), String> {
         let mut replies = crate::engine::direct_owner::command::Replies::new(
             lanes as usize, teacher.as_ref(), out_path.as_deref(),
         )?;
@@ -1013,7 +830,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
             if replies.empty() {
                 break;
             }
-            let res = srv.step_lanes(admits, &[]).map_err(|e| e.to_string())?;
+            let res = srv.step_lanes(admits, &[], Default::default())?;
             steps += 1;
             for (lane, rep) in res.dones {
                 replies.complete(lane, &rep)?;
@@ -1042,11 +859,17 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 let admits = first.into_iter()
                     .map(|(prompt, params)| Q4LaneAdmit { lane: 0, prompt, params })
                     .collect();
-                srv.step_lanes(admits, &[]).map(|s| s.dones).map_err(|e| e.to_string())
+                srv.step_lanes(admits, &[], Default::default()).map(|s| s.dones)
             })?;
         }
         Ok(())
-    })();
+    };
+    if lanes > 1 {
+        let mut drive = Some(drive);
+        return super::live::lanes::serve(&cfg, &h6_path, None, &mut |srv| drive.take().ok_or("the lanes were served twice")?(srv));
+    }
+    let mut srv = Q4BatchLaneServer::open_panels(&cfg, &h6_path, wide_prompt)?;
+    let run = drive(&mut srv);
     if run.is_err() {
         srv.owner.ended(failure_status());
     }
@@ -1095,8 +918,6 @@ mod admission_tests {
         ] {
             assert!(needs_history(&p));
         }
-        assert_eq!(span([].into_iter()), None);
-        assert_eq!(span([5, 2, 9].into_iter()), Some((2, 9)));
     }
 
     #[test]
@@ -1123,15 +944,13 @@ mod admission_tests {
     }
 
     #[test]
-    fn verifier_lane_memory_includes_every_session_reservation() {
+    fn one_lane_memory_includes_every_session_reservation() {
         let spec = crate::engine::qwen4::tests::spec_35b();
-        for (lanes, ctx) in [(1, 4096), (2, 4096), (3, 8192), (16, 32_768)] {
-            let (report, total) = plan_report_batch(&spec, lanes, ctx).unwrap();
-            assert_eq!(serving_bytes_batch(&spec, lanes, ctx).unwrap(), total);
-            assert!(report.matches_plan(total));
-            let [weights, kv, state, scratch, other] = report.totals();
-            assert!(weights > 0 && kv > 0 && state > 0 && scratch > 0);
-            assert!(other >= (80 << 20) + H6_BYTES);
-        }
+        let plans = Plans::build(&spec, 4096, WidePrompt::Off).unwrap();
+        let (report, total) = ledger(&plans);
+        assert!(total == plans.reserved() && report.matches_plan(total));
+        let [weights, kv, state, scratch, other] = report.totals();
+        assert!(weights > 0 && kv > 0 && state > 0 && scratch > 0);
+        assert!(other >= (80 << 20) + H6_BYTES);
     }
 }

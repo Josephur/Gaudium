@@ -82,8 +82,9 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
         SpecMethod::DSpine { .. } if direct => {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
-                let (_, widths, _, dc) = crate::engine::qwen3::direct::descriptor(cfg)?;
-                if dc.block != 16 || dc.nl != 5 {
+                use crate::engine::qwen3::direct::Drafter;
+                let (_, widths, _, block) = crate::engine::qwen3::direct::descriptor(cfg)?;
+                if !matches!(&block, Drafter::DSpine(d) if d.block == 16 && d.nl == 5) {
                     return Err("DFusion needs a 16-row, five-layer Direct DSpine".into());
                 }
                 o.set_width(&widths)?;

@@ -17,7 +17,7 @@ use crate::model_text::qwen4_chat::{
     Qwen4Effort, Qwen4Segment, THINK_CLOSE, THINK_OPEN, TOOL_CALL_OPEN,
 };
 use crate::model_text::ModelText;
-use crate::vision::media::MediaRef;
+use crate::vision::media::{LeftOut, MediaKind, MediaPart, MediaRef};
 
 /// A model's chat template with what rendering and parsing its turns needs.
 #[derive(Debug)]
@@ -201,7 +201,7 @@ pub struct ChatPrompt {
     /// Request fields that were accepted but not applied.
     pub ignored: Vec<String>,
     /// The request's images and videos in the order of their placeholders in `text`.
-    pub media: Vec<MediaRef>,
+    pub media: Vec<MediaPart>,
     /// A model with a segment protocol (Qwen4): `text` cut into scaffolding and data, each
     /// tokenized with its own special-token flag (`None`: `text` is tokenized whole, with
     /// special tokens recognized).
@@ -367,9 +367,17 @@ fn audio_ref(p: &JsonValue) -> Result<MediaRef, String> {
 /// appended to `media` in order.
 fn convert_parts(
     parts: &[JsonValue],
-    media: &mut Vec<MediaRef>,
+    media: &mut Vec<MediaPart>,
+    current: bool,
     keep_list: bool,
 ) -> Result<JsonValue, String> {
+    let mut take = |kind, source: Result<MediaRef, String>| match source {
+        Err(e) if current => Err(e),
+        source => {
+            media.push(MediaPart { kind, source, current });
+            Ok(())
+        }
+    };
     let mut out: Vec<JsonValue> = Vec::with_capacity(parts.len());
     let mut text = String::new();
     let mut has_media = false;
@@ -392,26 +400,23 @@ fn convert_parts(
                 }
             }
             "image_url" | "image" | "input_image" => {
-                media.push(image_ref(p)?);
+                take(MediaKind::Image, image_ref(p))?;
                 has_media = true;
                 out.push(object(vec![("type", JsonValue::Str("image".into()))]));
             }
             "input_video" | "video" | "video_url" => {
-                media.push(video_ref(p)?);
+                take(MediaKind::Video, video_ref(p))?;
                 has_media = true;
                 out.push(object(vec![("type", JsonValue::Str("video".into()))]));
             }
             "input_audio" | "audio" | "audio_url" => {
-                media.push(audio_ref(p)?);
+                take(MediaKind::Audio, audio_ref(p))?;
                 has_media = true;
                 out.push(object(vec![("type", JsonValue::Str("audio".into()))]));
             }
             "file" => {
                 // parts with file_data were turned into text before (`documents.rs`)
-                return Err(
-                    "a file content part needs file_data (a base64 data: URL of a PDF or a text file); uploaded files (file_id) are not supported"
-                        .into(),
-                )
+                return Err(NEEDS_FILE_DATA.into())
             }
             other => return Err(format!("unknown content part type '{other}'")),
         }
@@ -423,53 +428,70 @@ fn convert_parts(
     })
 }
 
+pub(super) const NEEDS_FILE_DATA: &str =
+    "a file content part needs file_data (a base64 data: URL of a PDF or a text file); uploaded files (file_id) are not supported";
+
+/// The conversation's last user message: what it holds is new, the rest is repeated with every turn.
+pub(super) fn last_user(messages: &[JsonValue]) -> Option<usize> {
+    messages.iter().rposition(|m| m.get("role").and_then(JsonValue::as_str) == Some("user"))
+}
+
+/// Why a model takes no images and videos, and why it takes no audio (`None`: it takes them).
+pub struct Untaken {
+    pub visual: Option<String>,
+    pub audio: Option<String>,
+}
+
+/// The request with a note for the model in place of every image, video and clip it does not take, and
+/// what the client is told; `None` when there is none. A chat may change its model and keep its media,
+/// so only one in the last user message refuses the request.
+// TODO(rusty-bends-overhaul): a part the model does not take is refused in the last user message and
+// replaced by text everywhere else, so none reaches the template.
+pub fn without_untaken(body: &JsonValue, untaken: &Untaken) -> Result<Option<(JsonValue, Vec<String>)>, String> {
+    let why = |p: &JsonValue| {
+        let kind = media_kind(p)?;
+        let why = if kind == MediaKind::Audio { &untaken.audio } else { &untaken.visual };
+        why.as_ref().map(|w| (kind, w))
+    };
+    let parts = |m: &JsonValue| m.get("content").and_then(JsonValue::as_array).is_some_and(|ps| ps.iter().any(|p| why(p).is_some()));
+    let Some(list) = body.get("messages").and_then(JsonValue::as_array).filter(|l| l.iter().any(parts)) else {
+        return Ok(None);
+    };
+    let last = last_user(list);
+    let mut told = Vec::new();
+    let mut place = [0usize; 3];
+    let mut body = body.clone();
+    let JsonValue::Object(fields) = &mut body else { return Ok(None) };
+    let Some((_, JsonValue::Array(list))) = fields.iter_mut().find(|(k, _)| k == "messages") else { return Ok(None) };
+    for (i, m) in list.iter_mut().enumerate() {
+        let JsonValue::Object(m) = m else { continue };
+        let Some((_, JsonValue::Array(parts))) = m.iter_mut().find(|(k, _)| k == "content") else { continue };
+        for p in parts {
+            let Some((kind, why)) = why(p) else { continue };
+            if last.is_none_or(|l| l == i) {
+                return Err(why.clone());
+            }
+            place[kind as usize] += 1;
+            let left = LeftOut::not_taken(kind, place[kind as usize], why);
+            told.push(left.reason);
+            *p = object(vec![("type", JsonValue::Str("text".into())), ("text", JsonValue::Str(left.note))]);
+        }
+    }
+    Ok(Some((body, told)))
+}
+
+fn media_kind(p: &JsonValue) -> Option<MediaKind> {
+    match p.get("type").and_then(JsonValue::as_str)? {
+        "image_url" | "image" | "input_image" => Some(MediaKind::Image),
+        "input_video" | "video" | "video_url" => Some(MediaKind::Video),
+        "input_audio" | "audio" | "audio_url" => Some(MediaKind::Audio),
+        _ => None,
+    }
+}
+
 /// Whether a content part is an image, a video or an audio clip.
 pub fn is_media_part(p: &JsonValue) -> bool {
-    matches!(
-        p.get("type").and_then(JsonValue::as_str),
-        Some(
-            "image_url"
-                | "image"
-                | "input_image"
-                | "input_video"
-                | "video"
-                | "video_url"
-                | "input_audio"
-                | "audio"
-                | "audio_url"
-        )
-    )
-}
-
-/// Whether any message of a request body holds an image or a video part.
-pub fn has_media_parts(body: &JsonValue) -> bool {
-    body.get("messages")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content")
-                    .and_then(JsonValue::as_array)
-                    .is_some_and(|parts| parts.iter().any(is_media_part))
-            })
-        })
-}
-
-/// Whether any message of a request body holds an audio part.
-pub fn has_audio_parts(body: &JsonValue) -> bool {
-    body.get("messages")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content").and_then(JsonValue::as_array).is_some_and(|parts| {
-                    parts.iter().any(|p| {
-                        matches!(
-                            p.get("type").and_then(JsonValue::as_str),
-                            Some("input_audio" | "audio" | "audio_url")
-                        )
-                    })
-                })
-            })
-        })
+    media_kind(p).is_some()
 }
 
 /// One tool call of an assistant message, its `arguments` as an object (clients send JSON text).
@@ -516,7 +538,7 @@ pub(super) fn convert_tool_call(call: &JsonValue) -> Result<JsonValue, String> {
 fn convert_messages(
     msgs: &JsonValue,
     keep_lists: bool,
-) -> Result<(Vec<JsonValue>, Vec<MediaRef>), String> {
+) -> Result<(Vec<JsonValue>, Vec<MediaPart>), String> {
     let Some(list) = msgs.as_array() else {
         return Err("'messages' must be an array".into());
     };
@@ -525,7 +547,10 @@ fn convert_messages(
     }
     let mut out = Vec::with_capacity(list.len());
     let mut media = Vec::new();
-    for m in list {
+    let last = last_user(list);
+    for (i, m) in list.iter().enumerate() {
+        // without a user message every part counts as new
+        let current = last.is_none_or(|last| i == last);
         let Some(entries) = m.as_object() else {
             return Err("each message must be an object".into());
         };
@@ -538,7 +563,7 @@ fn convert_messages(
                 ("role", JsonValue::Str(r)) if r == "developer" => JsonValue::Str("system".into()),
                 ("content", JsonValue::Str(_) | JsonValue::Null) => v.clone(),
                 ("content", JsonValue::Array(parts)) => {
-                    convert_parts(parts, &mut media, keep_lists)?
+                    convert_parts(parts, &mut media, current, keep_lists)?
                 }
                 ("content", _) => {
                     return Err(
@@ -1566,8 +1591,9 @@ mod tests {
             msgs[0].get("content").unwrap().dump(),
             r#"[{"type":"text","text":"a"},{"type":"image"},{"type":"image"},{"type":"image"},{"type":"video"},{"type":"video"},{"type":"video"}]"#
         );
+        assert!(media.iter().all(|p| p.current));
         assert_eq!(
-            media,
+            media.into_iter().map(|p| p.source.unwrap()).collect::<Vec<_>>(),
             vec![
                 MediaRef::Image("data:1".into()),
                 MediaRef::Image("data:2".into()),
@@ -1585,7 +1611,17 @@ mod tests {
                 },
             ]
         );
-        assert!(has_media_parts(&body));
+        // a part of a form this server does not read refuses the last user message only
+        let bad = r#"{"role":"ROLE","content":[{"type":"image_url"},{"type":"video"},{"type":"input_audio","input_audio":{"data":"AA==","format":"mp3"}},{"type":"image_url","image_url":{"url":"data:1"}}]}"#;
+        let user = bad.replace("ROLE", "user");
+        let text = r#"{"role":"user","content":"b"}"#;
+        assert!(convert_messages(&parse_json(&format!("[{text},{user}]")).unwrap(), false).is_err());
+        assert!(convert_messages(&parse_json(&format!("[{user}]")).unwrap(), false).is_err());
+        for msgs in [format!("[{user},{text}]"), format!("[{text},{}]", bad.replace("ROLE", "tool"))] {
+            let (_, media) = convert_messages(&parse_json(&msgs).unwrap(), false).unwrap();
+            use MediaKind::{Audio, Image, Video};
+            assert_eq!(media.iter().map(|p| (p.kind, p.source.is_ok(), p.current)).collect::<Vec<_>>(), [(Image, false, false), (Video, false, false), (Audio, false, false), (Image, true, false)]);
+        }
         // text parts alone stay one string, as before image input
         let body = parse_json(
             r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}"#,
@@ -1593,7 +1629,7 @@ mod tests {
         .unwrap();
         let (msgs, media) = convert_messages(body.get("messages").unwrap(), false).unwrap();
         assert_eq!(msgs[0].get("content").unwrap().as_str(), Some("ab"));
-        assert!(media.is_empty() && !has_media_parts(&body));
+        assert!(media.is_empty());
 
         let raising = ChatTemplate::from_parts("{{ raise_exception('No user query.') }}", None)
             .unwrap()

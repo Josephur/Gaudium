@@ -2,16 +2,13 @@
 //! greedy. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
 //! position at a time instead (a check of the step against a reference).
 
-use super::runtime::{describe, weights, Engine, Options};
+use super::runtime::{checkpoint, describe, weights, Engine, Options};
 use crate::engine::direct_owner::command::{prompt, Replies};
-use crate::engine::GenReport;
+use crate::engine::{qwen3::samp_rt::dev_params, GenReport};
+use crate::logprobs::row_logprobs_u16;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::Instant;
-
-/// Device bytes a load may reserve unless `--hbm-gib` says otherwise: the Gaudi 2 card's 96 GiB
-/// less the driver's own reserve, as the other Direct owners budget it.
-pub(crate) const DEFAULT_HBM_GIB: u64 = 93;
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     crate::signals::run_direct_command(|| run(args))
@@ -19,8 +16,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
-    let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, DEFAULT_HBM_GIB, false, false);
+    let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, None, false, false);
     let mut step_prompt = false;
+    let mut score_last = 0u64;
+    let (mut profile, mut profile_at) = (None, None);
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
     let mut i = 0;
     while i < args.len() {
@@ -38,11 +37,14 @@ fn run(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--max-new" => max_new = number(value()?)?,
             "--max-ctx" => max_ctx = number(value()?)?,
-            "--hbm-gib" => hbm_gib = number(value()?)?,
+            "--hbm-gib" => hbm_gib = Some(number(value()?)?),
             "--dump" => dump = Some(PathBuf::from(value()?)),
+            "--profile" => profile = Some(PathBuf::from(value()?)),
+            "--profile-at" => profile_at = Some(number(value()?)?),
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
+            "--score-last" => score_last = number(value()?)?,
             _ => return Err(format!("unknown --ik2-direct-batch option: {flag}")),
         }
         i += 1;
@@ -52,7 +54,10 @@ fn run(args: &[String]) -> Result<(), String> {
         kernels_dir: kernels.ok_or("--ik2-direct-batch requires --kernels <dir>")?,
         h6: h6.ok_or("--ik2-direct-batch requires --h6 <file>")?,
         max_ctx,
-        hbm_budget: hbm_gib.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
+        hbm_budget: match hbm_gib {
+            Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
+            None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
+        },
         verbose,
         parent: None,
     };
@@ -67,7 +72,9 @@ fn run(args: &[String]) -> Result<(), String> {
             p.max_ctx, p.serving_bytes()?, p.weights, p.kv, p.rings, p.acts, p.scratch, p.tile, p.code
         );
         let t = Instant::now();
-        let w = weights(&o.model_dir, &m, &mut |_, _| Ok(()))?;
+        let store = checkpoint(&o.model_dir)?;
+        let source = crate::engine::inkling2::packer::StSource::new(&store);
+        let w = weights(&source, &m, &mut |_, _, _| Ok(()))?;
         eprintln!(
             "[ik2-direct] packed {} weights, {} bytes, {} stored as [K, N], in {:.1} s; every size matches the plan",
             w.count,
@@ -76,6 +83,9 @@ fn run(args: &[String]) -> Result<(), String> {
             t.elapsed().as_secs_f64()
         );
         return Ok(());
+    }
+    if let Some(pos) = profile_at.filter(|&p| p >= max_ctx) {
+        return Err(format!("--profile-at {pos} is past the context of {max_ctx}"));
     }
     let mut reqs = Vec::new();
     match &prompts {
@@ -90,8 +100,19 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         None => return Err("--ik2-direct-batch requires --prompts <file> (JSONL with prompt_ids or prompt)".into()),
     }
-    for (id, ids, n) in &reqs {
-        if ids.len() as u64 + n > max_ctx {
+    let mut forced: Vec<Vec<i32>> = Vec::new();
+    for (id, ids, n) in &mut reqs {
+        // Scoring moves the end of the prompt into the reply, token for token.
+        // TODO(rusty-bends-overhaul): prompt + forced == the request's ids, and the prompt keeps
+        // at least one token.
+        if score_last >= ids.len() as u64 {
+            return Err(format!("{id}: --score-last {score_last} leaves nothing of {} prompt tokens", ids.len()));
+        }
+        forced.push(ids.split_off(ids.len() - score_last as usize));
+        if score_last > 0 {
+            *n = score_last;
+        }
+        if ids.len() as u64 + *n > max_ctx {
             return Err(format!("{id}: {} prompt tokens and {n} new exceed the context of {max_ctx}", ids.len()));
         }
     }
@@ -111,13 +132,16 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     let mut e = Engine::open(&o, m)?;
     let mut replies = Replies::new(1, None, out.as_deref())?;
+    let mut end = 0;
     let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
-    for (id, ids, n) in reqs {
+    let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
+    for ((id, ids, n), forced) in reqs.into_iter().zip(forced) {
         if crate::signals::term_requested() {
             return Err("stop requested during the Direct Inkling 2 batch".into());
         }
         replies.assign(0, id.clone(), &ids)?;
         e.owner.live.begin_request(ids.len() as u64, "direct", "");
+        let prep = e.prepare_time;
         let t = Instant::now();
         let mut next = 0;
         if step_prompt {
@@ -134,16 +158,29 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         let first = t.elapsed().as_secs_f64();
+        let prompt_prep = (e.prepare_time - prep).as_secs_f64();
+        if verbose {
+            let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
+            let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
+            eprintln!("[ik2-direct] {id} first token, best five log-probabilities: {}", top.join(", "));
+        }
         e.owner.live.first_token(Some(first * 1e3), 1);
         if let Some(dir) = &dump {
             e.dump(&dir.join(&id))?;
         }
         let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
+        let prep = e.prepare_time;
         let t = Instant::now();
         let mut pos = ids.len() as u64;
+        let (mut nll, mut agree) = (0f64, 0usize);
         loop {
+            if let Some(&f) = forced.get(report.generated_tokens.len()) {
+                nll -= row_logprobs_u16(&e.logits_row()?, &greedy, f, 0).logprob;
+                agree += usize::from(next == f);
+                next = f;
+            }
             report.generated_tokens.push(next);
-            if e.model.eos.contains(&next) {
+            if forced.is_empty() && e.model.eos.contains(&next) {
                 report.stopped_by_eos = true;
                 break;
             }
@@ -154,21 +191,36 @@ fn run(args: &[String]) -> Result<(), String> {
             e.owner.live.step(1, 0, 0);
             pos += 1;
         }
+        end = pos;
         let decode = t.elapsed().as_secs_f64();
         e.owner.live.end_request();
         let steps = report.generated_tokens.len().saturating_sub(1).max(1);
+        // Rates count the work of the request; first-use preparation is printed beside them.
+        let step_prep = (e.prepare_time - prep).as_secs_f64();
+        let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
         eprintln!(
-            "[ik2-direct] {id}: prompt {} tok in {:.1} ms ({:.1} tok/s {}), {} new in {:.1} ms ({:.2} ms/step, {:.1} tok/s){}",
+            "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
             ids.len(),
-            first * 1e3,
-            ids.len() as f64 / first.max(1e-9),
+            prompt_run * 1e3,
+            prompt_prep * 1e3,
+            ids.len() as f64 / prompt_run,
             if step_prompt { "through the step" } else { "in prompt tiles" },
             report.generated_tokens.len(),
-            decode * 1e3,
-            decode * 1e3 / steps as f64,
-            steps as f64 / decode.max(1e-9),
+            step_run * 1e3,
+            step_prep * 1e3,
+            step_run * 1e3 / steps as f64,
+            steps as f64 / step_run,
             if report.stopped_by_eos { ", stopped at EOS" } else { "" }
         );
+        if !forced.is_empty() {
+            let mean = nll / forced.len() as f64;
+            eprintln!(
+                "[ik2-direct] {id}: teacher-forced NLL {mean:.6} | PPL {:.6} ({} tokens, top-1 agree {:.2}%)",
+                mean.exp(),
+                forced.len(),
+                100.0 * agree as f64 / forced.len() as f64
+            );
+        }
         if verbose {
             // The ids in the forms a reference run takes and prints, for token-for-token checks.
             let list: Vec<String> = ids.iter().map(i32::to_string).collect();
@@ -188,5 +240,15 @@ fn run(args: &[String]) -> Result<(), String> {
         "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
         prompt_s, gen_s
     );
+    if let Some(dir) = &profile {
+        // The results stand without it: a program the tracer refuses is reported only.
+        let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
+        for (listed, order) in [(false, "the graph's order"), (true, "the list schedule's order")] {
+            eprintln!("[ik2-direct] a step at position {pos} in {order}: {:.2} ms (median of 9)", e.time_step(pos, listed)?);
+        }
+        if let Err(why) = e.profile(pos, dir) {
+            eprintln!("[ik2-direct] profile: {why}");
+        }
+    }
     e.close()
 }

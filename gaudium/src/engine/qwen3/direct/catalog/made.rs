@@ -15,8 +15,21 @@ pub(in super::super) const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db18
 const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
 pub(in super::super) const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
 pub(in super::super) const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
+/// Picks the recurrence of the prompt tiles of a model without the native one.
+pub(crate) const BLOCK_GDN_ENV: &str = "GAUDIUM_DIRECT_BLOCK_GDN";
+
+/// Whether prompt tiles run the recurrence four rows at a time, which rounds differently from the
+/// single rows of a reply (`BLOCK_GDN_ENV=0`: one row at a time in every tile).
+// TODO(rusty-bends-overhaul): one process binds one form of the recurrence in every prompt tile.
+fn block_gdn() -> bool {
+    static BLOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BLOCK.get_or_init(|| std::env::var(BLOCK_GDN_ENV).map_or(true, |v| v.trim() != "0"))
+}
+
 // the taps kernel built for residual streams of 4,096 channels
 const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
+// the same of eight streams of 2,048
+const DIRECT_DS_TAPS8X2048_PIN: [u8; 48] = pin("0fe7b2ee32a31e62ab9f6e62dd366b43ad763362640cb741e7152a9ea514321dd6058b964a48780c5573ccff8422346b");
 // two K/V heads of 256 channels with eight of queries each
 const ATTN_PREP_G2Q8_PIN: [u8; 48] = pin("b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee");
 const ATTN_POST_G2Q8_PIN: [u8; 48] = pin("cbcf6544252939a7aea78611f32393bce553ade229470fe43cd5d2fe8684c20b1c545def48342c0c05b5b3c8bc9271a1");
@@ -37,11 +50,19 @@ const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d
 const ATTN128_PREP_PACK_PIN: [u8; 48] = pin("454fa89b00c4e86185115c6abef588dcfdcc34ee8fdaf1c653b603e11002ac1f5dc867391fda1148e67cb299f2ea4290");
 const ATTN_SOFTMAX_PACK_PIN: [u8; 48] = pin("ad2fe9a979a43d86a616c3510700c095552719a022844d7ae71bf932052dfec123100c0de787023f92e57fc4915e9794");
 
-/// Whether the kernels that fix a size at their build (attention heads of 128 channels, eight of
-/// keys and values with four of queries each, and the drafter's taps) are built for `m`.
+/// Whether the kernels that fix a size at their build are built for `m`: attention heads of 128
+/// channels, eight of keys and values with four of queries each, and the drafter's taps; or two
+/// heads of 256 channels with eight of queries each, a recurrence of 16 key and 32 value heads, and
+/// the router of 256 experts with a shared one.
 // TODO(rusty-bends-overhaul): a model that passes has a contract for every node of its graphs.
 pub(in super::super) fn built(m: &crate::model_spec::ModelSpec) -> bool {
-    (m.hidden, m.head_dim, m.n_kv_heads, m.n_heads) == (4096, 128, 8, 32) && m.n_full_attention_layers() == m.n_layers as usize
+    let heads = (m.hidden, m.head_dim, m.n_kv_heads, m.n_heads);
+    if !m.is_moe() {
+        return heads == (4096, 128, 8, 32) && m.n_full_attention_layers() == m.n_layers as usize;
+    }
+    heads == (2048, 256, 2, 16)
+        && (m.gdn_k_heads, m.gdn_v_heads, m.gdn_k_dim, m.gdn_v_dim) == (16, 32, 128, 128)
+        && (m.n_experts, m.experts_per_tok, m.moe_intermediate, m.shared_expert_intermediate) == (256, 8, 512, 512)
 }
 
 /// How a kernel runs on one node's shapes.
@@ -149,10 +170,10 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         {
             let columns = n / 256;
             let bx = match t {
-                1 => [columns.div_ceil(24), 1],
-                8 => [columns.div_ceil(3), 1],
-                t if t >= 16 && t.is_multiple_of(4) => [columns.div_ceil(6), t / 4],
-                _ => return None,
+                0 => return None,
+                // (a row on as many TPCs as there are for each)
+                1..16 => [columns.div_ceil(24 / t), 1],
+                _ => [columns.div_ceil(6), t.div_ceil(4)],
             };
             shape("direct_swiglu_gaudi2.o", DIRECT_SWI_PIN, ops![B, B, B, B, B, O8], &[], Some(space([columns, t, 1, 1, 1], [bx[0], bx[1], 1, 1, 1])))
         }
@@ -253,7 +274,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             if a > 0 && b == a && matches!(slot, 1 | 2) && [q, k, v, o].iter().all(|d| **d == [128, 32, a]) =>
         {
             const OPS: &[Operand] = &[F, F, F, F, F, F, I, OF, OF, OF];
-            if a >= 32 && a.is_multiple_of(4) {
+            if a >= 32 && a.is_multiple_of(4) && block_gdn() {
                 shape("gdn_f32b_gaudi2.o", GDN_F32B_PIN, OPS, &[a, 0], line(64))
             } else {
                 shape("gdn_f32v_gaudi2.o", GDN_F32V_PIN, OPS, &[a, 0], line(32))
@@ -278,13 +299,6 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         }
         ("gaudium_moe_act", [512, 256], [&[512, t], &[512, a], &[192, 2, b], &[512, c]]) if t > 0 && [a, b, c] == [t; 3] => {
             shape("moe_act_gaudi2.o", MOE_ACT_PIN, ops![B, B, F, OB], &[512, 256], Some(space([1, t, 1, 1, 1], [1, t.div_ceil(24), 1, 1, 1])))
-        }
-        ("gaudium_df_ids", [mask], [&[1, t], &[1], &[16]]) if t > 0 => {
-            shape("df_ids_gaudi2.o", DF_IDS_PIN, ops![I, I, OI], &[*mask], line(1))
-        }
-        // the best of each 32nd of the vocabulary in every row, whole vectors at a time
-        ("gaudium_df_topk1", [], [&[v, 16], &[64, 32, 16], &[64, 32, 16]]) if whole(v) => {
-            shape("df_topk1_gaudi2.o", DF_TOPK1_PIN, ops![B, OF, OI], &[32, v / 128], line(512))
         }
         ("gaudium_ds_base", [], [&[h, 16], &[w], &[16, 16], &[a, _], &[16, 16]]) if whole(h) && [w, a] == [h; 2] => {
             shape("ds_base_gaudi2.o", DS_BASE_PIN, ops![B, F, I, B, OF], &[h], line(15))
@@ -312,7 +326,19 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             };
             shape(file, text, ops![B, B, B, B, B, OB], &[], line(h / 128))
         }
-        _ => None,
+        ("concat", [0], [&[2048, t], b, c, d, e, f, g, h, &[16384, a]]) if a == t && [b, c, d, e, f, g, h].iter().all(|x| **x == [2048, t]) => {
+            shape("direct_ds_taps8x2048_gaudi2.o", DIRECT_DS_TAPS8X2048_PIN, ops![B, B, B, B, B, B, B, B, OB], &[], line(16))
+        }
+        // the coefficients of a drafter's convolutions
+        ("cast_bf16_to_f32", [0], [&[n], &[a]]) if whole(n) && a == n => {
+            let (file, text) = direct_dflash2::CAST;
+            shape(file, text, ops![B, OF], &[], line(n / 128))
+        }
+        // a block drafter's own kernels
+        _ => {
+            let l = direct_dflash2::launch(guid, params, dims)?;
+            Some(Shape { file: l.object.0, text: l.object.1, ops: l.ops, scalars: l.scalars, space: line(l.points)? })
+        }
     }
 }
 type Key = (String, Vec<u32>, Vec<Vec<u32>>);
@@ -386,8 +412,8 @@ mod tests {
             assert!((1..=24).contains(&boxes), "{what}: {:?}", made.space);
             seen.insert(e.guid);
         }
-        let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_qs16 gaudium_attn_softmax16 gaudium_attn_softmax_chunk gaudium_attn_vnat8 gaudium_df_ids gaudium_df_topk1 \
-            gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_fused_add_norm \
+        let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_qs16 gaudium_attn_softmax16 gaudium_attn_softmax_chunk gaudium_attn_vnat8 gaudium_df_attn_prep gaudium_df_ctx gaudium_df_ids gaudium_df_next gaudium_df_post gaudium_df_topk1 gaudium_df_topk2 gaudium_df_walk \
+            gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_ds_softmax gaudium_ds_softr gaudium_fused_add_norm \
             gaudium_fused_add_norm_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());

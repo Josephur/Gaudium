@@ -13,6 +13,9 @@
 //  in4 qs f32 {128}         the per-channel query scale (head_dim^-0.5 / ln 2) softplus(per_dim_scale)
 //      r and qs in the lane order of a converted bf16 block: inside each 128-block, f32 lane i < 64 is channel 2 i, lane 64 + i is 2 i + 1
 //  out0 bf16 {NH 128, T}.   scalars: cap (f32 bits), ks (f32 bits: the key scale ln(1 + e) / ln 2).   index space {NH, T}.   W <= 16
+//  -DCLIP: q, k and v are held inside pairs at, at + 1 and at + 2 of the table bounds f32 {64} (clip_bounds.h), read behind qs, and
+//  the output inside pair at + 3.   scalar: at, the last
+#include "clip_bounds.h"
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -41,7 +44,11 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 
 __local__ float64 XV[16];   // one row's capped scores, then its exponentials (every lane the same value)
 
+#ifdef CLIP
+void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor bounds, tensor o, int cap_bits, int ks_bits, int at)
+#else
 void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_bits, int ks_bits)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -50,6 +57,10 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int W = get_dim_size(r, 1);
     const float cap = *(float*)&cap_bits, ks = *(float*)&ks_bits;
+    CLIP_BOUNDS(q, at)
+    CLIP_BOUNDS(k, at + 1)
+    CLIP_BOUNDS(v, at + 2)
+    CLIP_BOUNDS(o, at + 3)
     const float64 rcap = 1.0f / cap, ncap = -cap;
     int5 z = {0, 0, 0, 0, 0};
     const float64 qs1 = v_f32_ld_tnsr_b(z, qs); z[0] = 64;
@@ -58,7 +69,7 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         int5 c = {h * 128, t, 0, 0, 0};
         const float128 qq = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, q));
-        const float64 q1 = qq.v1 * qs1, q2 = qq.v2 * qs2;
+        const float64 q1 = CLIP_TO(q, qq.v1) * qs1, q2 = CLIP_TO(q, qq.v2) * qs2;
         const int nd = (t + 1 < W) ? t + 1 : W;
         float64 m = -1e30f;
         for (int d = 0; d < nd; ++d) {
@@ -67,7 +78,7 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
             int5 rd = {h * 128, d, 0, 0, 0};
             const float64 r1 = v_f32_ld_tnsr_b(rd, r); rd[0] += 64;
             const float64 r2 = v_f32_ld_tnsr_b(rd, r);
-            const float64 ac = REDUCE64(q1 * (kk.v1 * ks) + q2 * (kk.v2 * ks), P8, P4, P2, P1);
+            const float64 ac = REDUCE64(q1 * (CLIP_TO(k, kk.v1) * ks) + q2 * (CLIP_TO(k, kk.v2) * ks), P8, P4, P2, P1);
             const float64 bd = REDUCE64(q1 * r1 + q2 * r2, P8, P4, P2, P1);
             const float64 x = TANH(QUOT(ac + bd)) * cap;
             XV[d] = x; m = v_f32_max_b(m, x);
@@ -80,9 +91,9 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
             c[1] = t - d;
             const float128 vv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, v));
             const float64 w = XV[d] * inv;
-            o1 = o1 + w * vv.v1; o2 = o2 + w * vv.v2;
+            o1 = o1 + w * CLIP_TO(v, vv.v1); o2 = o2 + w * CLIP_TO(v, vv.v2);
         }
-        float128 oo; oo.v1 = o1; oo.v2 = o2;
+        float128 oo; oo.v1 = CLIP_TO(o, o1); oo.v2 = CLIP_TO(o, o2);
         c[1] = t;
         v_bf16_st_tnsr(c, o, v_convert_f32_to_bf16_all_b(oo));
     }

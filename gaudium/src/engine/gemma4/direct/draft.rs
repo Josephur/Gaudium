@@ -7,8 +7,10 @@
 //! and writes none; a refused draft's rows are overwritten by the next step before a row attends
 //! them. So every token is the target's choice, whatever was drafted.
 use super::plan::{Draft, Layout, STEP_ROWS};
-use super::program::{groups, ByWidth, Emit};
+use super::program::{chunks_of, groups, Emit};
 use super::runtime::{put, put_mat, spread, set, submit, Prepare, Resident, Result};
+use crate::engine::direct_load::Pool;
+use crate::engine::direct_spare::ByWidth;
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::G4Dims;
 use crate::engine::qwen4::direct::device::Lease;
@@ -16,7 +18,7 @@ use crate::live_report::LiveReporter;
 use crate::safetensors::SafetensorsStore;
 #[cfg(test)]
 use g2cf_exec::arena::Span;
-use g2cf_exec::runtime::dag::{DagSession, PreparedDag, ResidentBuffer};
+use g2cf_exec::runtime::dag::PreparedDag;
 
 /// The drafter a load runs, checked against the target. One with ordered embeddings is read out over
 /// its whole table, like the others: its clusters only narrow the search for the same token.
@@ -101,26 +103,23 @@ pub(super) fn draft_programs<M: Prepare>(e: &Emit<'_>, nch: u32, m: &mut M, spar
     set(m, spare, dr.k as usize, |i| format!("draft {i} over {nch} chunks"), |i, p, b| e.draft(p, b, dr, i as u32, nch))
 }
 
-/// Uploads the drafter's weights.
-pub(super) fn load(s: &mut DagSession, hbm: ResidentBuffer, l: &Layout, a: &G4Assist, live: &LiveReporter, lease: &Lease) -> Result<()> {
+/// Names the drafter's weights.
+pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, a: &'env G4Assist, store: &'env SafetensorsStore, live: &LiveReporter) -> Result<()> {
     let dr = l.draft.as_ref().ok_or("a layout without its drafter")?;
-    let store = SafetensorsStore::open(&a.dir).map_err(|e| format!("open the drafter: {e}"))?;
-    let w = |name: &str| pack_assist_weight(&store, a, name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
-    let base = l.base;
+    let w = |name: &str| pack_assist_weight(store, a, name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
     live.set_phase("loading", "uploading the Gemma 4 drafter");
     for (m, name) in [(dr.table, "gd_table"), (dr.pre, "gd_pre"), (dr.post, "gd_post")] {
-        put_mat(s, hbm, base, m, &w(name)?).map_err(|e| format!("{name}: {e}"))?;
+        put_mat(pool, name, m, w(name)?)?;
     }
-    put(s, hbm, base, dr.dec.w_final, &w("gd_w_final")?)?;
+    put(pool, "gd_w_final", dr.dec.w_final, w("gd_w_final")?)?;
     for (i, lw) in dr.dec.layers.iter().enumerate() {
-        lease.before_program()?;
         let name = |x: &str| format!("gd{i}_{x}");
         for (span, x) in [(lw.w_in, "w_in"), (lw.w_pa, "w_pa"), (lw.w_post, "w_post"), (lw.w_pf, "w_pf"), (lw.qn, "qn_w")] {
-            put(s, hbm, base, span, &w(&name(x))?)?;
+            put(pool, &name(x), span, w(&name(x))?)?;
         }
-        put(s, hbm, base, lw.ls, &spread(&w(&name("ls"))?, dr.dec.hp)?)?;
+        put(pool, &name("ls"), lw.ls, spread(&w(&name("ls"))?, dr.dec.hp)?)?;
         for (m, x) in [(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")] {
-            put_mat(s, hbm, base, m, &w(&name(x))?).map_err(|e| format!("{}: {e}", name(x)))?;
+            put_mat(pool, &name(x), m, w(&name(x))?)?;
         }
     }
     Ok(())
@@ -165,8 +164,8 @@ impl Resident {
         let dp = pr.draft.as_ref().ok_or("a load without a drafter")?;
         let missing = "a drafting step past the widest programs";
         let at = dp.ks.iter().position(|&x| x == k).ok_or("a draft count without programs")?;
-        let mut seq: Vec<&PreparedDag> = dp.draft.holding(pos).ok_or(missing)?[..k as usize].iter().collect();
-        seq.extend(dp.verify[at].holding(pos + k).ok_or(missing)?);
+        let mut seq: Vec<&PreparedDag> = dp.draft.serving(chunks_of(pos)).ok_or(missing)?.1[..k as usize].iter().collect();
+        seq.extend(dp.verify[at].serving(chunks_of(pos + k)).ok_or(missing)?.1);
         submit(session, taps, &seq, "Gemma 4 drafting step")?;
         let raw = self.read(all, all.bytes())?;
         let word = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a short draft readback");

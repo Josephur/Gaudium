@@ -12,7 +12,7 @@ mod experts;
 mod fp8;
 mod hc;
 mod hot;
-mod nic_profile;
+pub(crate) mod nic_profile;
 mod options;
 mod point;
 pub(super) mod prefix;
@@ -77,16 +77,22 @@ fn validate(input: &[u8], weights: &[u8], expected: &[u8]) -> Result<(), String>
 
 fn finite(parts: &[&[u8]]) -> Result<(), String> {
     for bytes in parts {
+        // (a block without an early way out is checked many values at a time)
         if bytes
             .as_chunks::<2>()
             .0
-            .iter()
-            .any(|b| u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)
+            .chunks(4096)
+            .any(|block| block.iter().fold(false, |bad, b| bad | (u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)))
         {
             return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
         }
     }
     Ok(())
+}
+
+/// [`finite`] of one piece of a weight on its way to the card.
+fn finite_piece(piece: &[u8]) -> Result<(), String> {
+    finite(&[piece])
 }
 
 pub(crate) fn write_capture(path: &Path, parts: [&[u8]; 7]) -> Result<(), String> {

@@ -97,6 +97,9 @@ pub struct VisionSpec {
     pub merge: u64,
     /// Decoder embedding width the merger projects to.
     pub out_hidden: u64,
+    /// Blocks whose rows reach the decoder too: a merger of its own projects the rows behind the
+    /// `k`-th of them, and the decoder adds the result behind its layer `k` (DeepStack).
+    pub deepstack: Vec<u64>,
     /// Rows of the learned position table (a square grid of `pos_side() ^ 2` rows).
     pub n_pos: u64,
     /// `gelu_pytorch_tanh` in the blocks' MLP (the merger always uses the exact form).
@@ -129,6 +132,16 @@ pub struct VideoSpec {
     /// Fewest and most frames kept of one video (never more than it has).
     pub min_frames: u64,
     pub max_frames: u64,
+    pub spread: FrameSpread,
+}
+
+/// Where the kept frames of a video lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSpread {
+    /// Evenly from the first frame to the last one.
+    ToLast,
+    /// The first frame of each of as many equal parts of the video.
+    PartStarts,
 }
 
 impl VideoSpec {
@@ -141,6 +154,7 @@ impl VideoSpec {
             fps: 2.0,
             min_frames: 4,
             max_frames: 768,
+            spread: FrameSpread::ToLast,
         };
         if let Some(size) = p.get("size") {
             if let Some(x) = obj_u64(size, "shortest_edge") {
@@ -227,7 +241,17 @@ impl VisionSpec {
     /// The texts a rendered prompt holds in the place of an image and of a video.
     pub fn placeholders(&self) -> [&str; 2] {
         let image = if self.image_block.is_empty() { media::IMAGE_BLOCK } else { &self.image_block };
-        [image, if self.processor == ImageProcessor::Glimmer { "<|video|>" } else { media::VIDEO_BLOCK }]
+        let video = match self.processor {
+            ImageProcessor::Glimmer | ImageProcessor::Gemma4 { .. } => "<|video|>",
+            _ => media::VIDEO_BLOCK,
+        };
+        [image, video]
+    }
+
+    /// The tokens that stand for rows of the vision input: an image's and a video's (a negative one
+    /// is a token the model does not have).
+    pub fn pads(&self) -> [i32; 2] {
+        [self.image_token_id, self.video_token_id]
     }
 
     /// Reads `config.json` (required), `preprocessor_config.json` (optional) and
@@ -293,22 +317,14 @@ impl VisionSpec {
                 .map(|v| v as i32)
                 .ok_or_else(|| format!("config.json: {key} is missing"))
         };
-        if let Some(ds) = vc
-            .get("deepstack_visual_indexes")
-            .and_then(JsonValue::as_array)
-        {
-            if !ds.is_empty() {
-                return Err(
-                    "vision_config.deepstack_visual_indexes is not empty: DeepStack injection into decoder layers is not implemented".into(),
-                );
-            }
-        }
+        let deepstack = vc.get("deepstack_visual_indexes").and_then(JsonValue::as_array).map_or(&[][..], |v| v);
+        let deepstack = deepstack.iter().map(JsonValue::as_u64).collect::<Option<Vec<u64>>>().ok_or("vision_config.deepstack_visual_indexes: not block numbers")?;
         let text = root.get("text_config").unwrap_or(&root);
         let mut mrope_section = [0u64; 3];
-        let sec = text
-            .get("rope_parameters")
-            .and_then(|r| r.get("mrope_section"))
-            .and_then(JsonValue::as_array);
+        // (older files name the table `rope_scaling`)
+        let sec = ["rope_parameters", "rope_scaling"]
+            .iter()
+            .find_map(|key| text.get(key)?.get("mrope_section")?.as_array());
         match sec {
             Some(a) if a.len() == 3 => {
                 for (d, v) in mrope_section.iter_mut().zip(a) {
@@ -338,6 +354,7 @@ impl VisionSpec {
             temporal: obj_u64(vc, "temporal_patch_size").unwrap_or(2),
             merge: obj_u64(vc, "spatial_merge_size").unwrap_or(2),
             out_hidden: need("out_hidden_size")?,
+            deepstack,
             n_pos: need("num_position_embeddings")?,
             gelu_tanh: vc.get("hidden_act").and_then(JsonValue::as_str)
                 == Some("gelu_pytorch_tanh"),
@@ -433,6 +450,9 @@ impl VisionSpec {
                 self.merge
             ));
         }
+        if !self.deepstack.is_sorted_by(|a, b| a < b) || self.deepstack.last().is_some_and(|&b| b + 1 >= self.depth) {
+            return Err(format!("vision_config.deepstack_visual_indexes {:?} are not growing blocks before the last of {}", self.deepstack, self.depth));
+        }
         if self.temporal == 0 || self.patch == 0 || self.in_channels != 3 {
             return Err(
                 "vision_config: patch sizes must be positive and in_channels must be 3".into(),
@@ -486,6 +506,20 @@ impl VisionSpec {
     /// Width of one merged row entering the merger MLP.
     pub fn merged_width(&self) -> u64 {
         self.hidden * self.merge * self.merge
+    }
+
+    /// Values the tower gives for one decoder token: its embedding, then what is added behind each
+    /// of the first `deepstack` layers.
+    pub fn token_row(&self) -> u64 {
+        self.out_hidden * (1 + self.deepstack.len() as u64)
+    }
+
+    /// Refuses a tower with DeepStack rows for an engine that adds none behind its layers.
+    pub fn without_deepstack(&self, engine: &str) -> Result<(), String> {
+        if self.deepstack.is_empty() {
+            return Ok(());
+        }
+        Err(format!("{engine} takes no images of a model with DeepStack rows (vision_config.deepstack_visual_indexes) yet; --no-vision serves its text"))
     }
 
     /// Patches that make one decoder token.
@@ -640,16 +674,16 @@ mod tests {
     }
 
     #[test]
-    fn text_only_and_deepstack_configs_are_refused() {
+    fn text_only_configs_and_bad_deepstack_blocks_are_refused() {
         let text_only = r#"{"model_type": "qwen3", "hidden_size": 4096}"#;
         assert!(VisionSpec::from_json(text_only, None).is_err());
-        let deep = QWEN38_27B_CONFIG.replace(
-            "\"deepstack_visual_indexes\": []",
-            "\"deepstack_visual_indexes\": [8, 16]",
-        );
-        assert!(VisionSpec::from_json(&deep, None)
-            .unwrap_err()
-            .contains("DeepStack"));
+        let deep = |blocks: &str| VisionSpec::from_json(&QWEN38_27B_CONFIG.replace("\"deepstack_visual_indexes\": []", &format!("\"deepstack_visual_indexes\": {blocks}")), None);
+        let vs = deep("[8, 16]").unwrap();
+        assert_eq!((vs.deepstack.as_slice(), vs.token_row()), (&[8, 16][..], 3 * vs.out_hidden));
+        assert!(vs.without_deepstack("this engine").unwrap_err().contains("DeepStack"));
+        for bad in ["[16, 8]", "[8, 8]", "[8, 26]", "[8, 90]", "[-1]"] {
+            assert!(deep(bad).unwrap_err().contains("deepstack_visual_indexes"), "{bad}");
+        }
         let merge3 =
             QWEN38_27B_CONFIG.replace("\"spatial_merge_size\": 2", "\"spatial_merge_size\": 3");
         assert!(VisionSpec::from_json(&merge3, None).is_err());

@@ -253,26 +253,18 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.expect(b'"')?;
         let mut out = String::new();
-        while self.pos < self.b.len() {
-            let c = self.b[self.pos];
-            self.pos += 1;
-            if c == b'"' {
+        loop {
+            // everything up to the next quote or escape in one piece: a picture is one long run
+            let rest = &self.b[self.pos..];
+            let Some(run) = rest.iter().position(|&c| c == b'"' || c == b'\\') else {
+                self.pos = self.b.len();
+                break;
+            };
+            let s = std::str::from_utf8(&rest[..run]).map_err(|_| self.err("invalid UTF-8 in string"))?;
+            out.push_str(s);
+            self.pos += run + 1;
+            if rest[run] == b'"' {
                 return Ok(out);
-            }
-            if c != b'\\' {
-                if c < 0x80 {
-                    out.push(c as char);
-                } else {
-                    // Decode UTF-8 multi-byte sequence from raw slice
-                    let start = self.pos - 1;
-                    while self.pos < self.b.len() && (self.b[self.pos] & 0xC0) == 0x80 {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.b[start..self.pos])
-                        .map_err(|_| self.err("invalid UTF-8 in string"))?;
-                    out.push_str(s);
-                }
-                continue;
             }
             if self.pos >= self.b.len() {
                 return Err(self.err("unterminated escape sequence"));

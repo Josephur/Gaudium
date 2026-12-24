@@ -4,7 +4,7 @@ use super::{
     abi::Texts,
     catalog::Slots,
     product::Dense,
-    runtime::{bf16_bits_to_f32, build_rope_tables, load_h6, ResidentModel},
+    runtime::{bf16_bits_to_f32, load_h6, rope_rows, ResidentModel},
     Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, PV_CHUNK,
     Q_DIM, VOCAB, VOCAB_PAD,
 };
@@ -146,7 +146,7 @@ fn run_step3_unit_checks(
     let h6_bytes = load_h6(h6_path)?;
     let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
     let mut texts = Texts::new();
-    let slots = Slots::load_all(&mut texts, kernels_dir)?;
+    let slots = Slots::load_all(&mut texts, kernels_dir, false)?;
     let store = SafetensorsStore::open(model_dir)?;
 
     let hbm_cap = 6u64 << 30;
@@ -234,9 +234,11 @@ fn run_step3_unit_checks(
         Ok(session.download_range(hbm, sp.address() - base, sp.bytes())?)
     };
 
-    let (rc, rs) = build_rope_tables();
-    upload(&mut session, s_rope_c, &rc)?;
-    upload(&mut session, s_rope_s, &rs)?;
+    for (dst, sine) in [(s_rope_c, false), (s_rope_s, true)] {
+        let mut table = vec![0; dst.bytes() as usize];
+        rope_rows(0, sine, &mut table);
+        upload(&mut session, dst, &table)?;
+    }
     upload(&mut session, s_cs0, &[0u8; 256])?;
 
     {

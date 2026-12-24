@@ -1,49 +1,49 @@
 // The server API: OpenAI-compatible endpoints and Gaudium extensions.
 import { readSSE, newSegment, applyChunk } from './stream.js';
-import { BASIC_CATALOG } from './a2ui.js';
+import { gaudiumA2ui } from './a2ui.js';
+import { request, requestJson } from './net.js';
+export { HttpError, isUnreachable, UNREACHABLE } from './net.js';
 
 let apiKey = '';
 export const setApiKey = (k) => { apiKey = k || ''; };
 export const authHeaders = (extra = {}) => (apiKey ? { ...extra, Authorization: `Bearer ${apiKey}` } : extra);
 
-export class HttpError extends Error {
-  constructor(status, body) {
-    const e = body && body.error ? body.error : {};
-    super(e.message || `HTTP ${status}`);
-    this.status = status; this.type = e.type || ''; this.body = body;
-  }
-}
-
-async function getJson(path, opts = {}) {
-  const r = await fetch(path, { ...opts, headers: authHeaders(opts.headers || {}) });
-  let body = null;
-  try { body = await r.json(); } catch { body = null; }
-  if (!r.ok) throw new HttpError(r.status, body);
-  return body;
-}
+const getJson = (path, opts = {}) => requestJson(path, { ...opts, headers: authHeaders(opts.headers || {}) });
+const postJson = (path, body) => getJson(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
 export const getProps = () => getJson('/props');
 export const getEngine = () => getJson('/gaudium/engine');
-export const manage = (action, data = {}) => getJson('/gaudium/engine', {
-  method: 'POST', headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ ...data, action }),
-});
+// The model screen reads through `readEngine` alone. These answers come from files and the configuration: none of them loads,
+// stops or changes a model. What does goes through `changeEngine`, `loadModel` and `engineAction`, each behind a button.
+export const ENGINE_READS = ['setup', 'management', 'heads', 'context_limits'];
+export async function readEngine(action, data = {}) {
+  if (!ENGINE_READS.includes(action)) throw new Error(`${action} is not a read`);
+  return postJson('/gaudium/engine', { ...data, action });
+}
+export const changeEngine = (action, data = {}) => postJson('/gaudium/engine', { ...data, action });
+// this tab's name: the engine record gives it back with the load this tab asked for
+let tab = '';
+export function tabId() {
+  if (tab) return tab;
+  const made = () => Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(36)).join('');
+  try { tab = sessionStorage.getItem('gaudium-ui.tab') || made(); sessionStorage.setItem('gaudium-ui.tab', tab); } catch { tab = made(); }
+  return tab;
+}
+export const loadModel = (model, disabled_taps) => postJson('/gaudium/engine', { action: 'load', model, disabled_taps, client: tabId() });
 export const getDFusion = () => getJson('/gaudium/dfusion');
-export const setDFusion = (action, value) => getJson('/gaudium/dfusion', {
-  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, value }),
-});
+export const setDFusion = (action, value) => postJson('/gaudium/dfusion', { action, value });
 export const getUiInfo = () => getJson('/gaudium/ui');
 export const getLive = () => getJson('/gaudium/live');
 // the text of a run of positions of the last reply's context (the context radar's minimap; docs/context-radar.md)
 // `job`: the request the minimap's scores are of; the server refuses (409) when it holds another request's context by now
 export const getPassage = (from, to, job) => getJson(`/gaudium/insight/passage?from=${from}&to=${to}${job == null ? '' : `&job=${job}`}`);
 // the live steering control of the served model (docs/steering.md): an admin route, so a server with keys wants the admin key
-export const setSteer = (body) => getJson('/gaudium/patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-export const engineAction = (action, model, disabled_taps) => getJson('/gaudium/engine', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(model ? { action, model, disabled_taps } : { action }) });
+export const setSteer = (body) => postJson('/gaudium/patch', body);
+export const engineAction = (action) => postJson('/gaudium/engine', { action, client: tabId() });
 // the prompt size of a chat body without running it (gaudium-server's /gaudium/count_tokens; docs/ui.md 10) and of a text
-export const countTokens = (body) => getJson('/gaudium/count_tokens', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-export const tokenize = (content) => getJson('/tokenize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) });
-export const skipReasoning = (id) => getJson('/v1/chat/completions/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reasoning_end', id }) });
+export const countTokens = (body) => postJson('/gaudium/count_tokens', body);
+export const tokenize = (content) => postJson('/tokenize', { content });
+export const skipReasoning = (id) => postJson('/v1/chat/completions/control', { action: 'reasoning_end', id });
 
 // Build the request body from the UI settings, including Gaudium's optional gaudium_method selector.
 export function buildBody(messages, s, tools, opts = {}) {
@@ -59,7 +59,7 @@ export function buildBody(messages, s, tools, opts = {}) {
   const mt = num(s.max_tokens); if (mt != null && isFinite(mt) && mt > 0) b.max_tokens = mt;
   if (s.method && s.method !== 'default') b.gaudium_method = s.method;
   if (tools && tools.length) b.tools = tools;
-  if (s.a2ui) b.gaudium_a2ui = { supportedCatalogIds: [BASIC_CATALOG] };   // this page draws A2UI surfaces: the server adds the model's instructions
+  if (s.a2ui) b.gaudium_a2ui = gaudiumA2ui();   // this page draws A2UI surfaces: the server adds the model's instructions
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
   if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
   if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = 5; }
@@ -72,11 +72,7 @@ export function buildBody(messages, s, tools, opts = {}) {
 export async function streamChat(body, { signal, onUpdate, onOpen, initialSeg = null } = {}) {
   const seg = initialSeg || newSegment();
   seg.sentAt = performance.now();
-  const r = await fetch('/v1/chat/completions', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), signal });
-  if (!r.ok) {
-    let j = null; try { j = await r.json(); } catch { j = null; }
-    throw new HttpError(r.status, j);
-  }
+  const r = await request('/v1/chat/completions', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), signal });
   if (onOpen) onOpen(seg);
   await readSSE(r, (data) => {
     const res = applyChunk(seg, data, performance.now());

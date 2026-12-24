@@ -1,9 +1,9 @@
 //! The Qwen-VL towers (Qwen3.5 / 3.8, Qwen4) on the card.
-use super::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
+use super::{rows, AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
 use crate::vision::{
-    host_vit::{HostEncodeOutcome, HostFront, HostVision, LAYER_NORM_EPS},
+    host_vit::{host_vision_threads, layer_norm_rows, HostEncodeOutcome, HostFront, HostVision, LayerNormWeights, LAYER_NORM_EPS},
     packer::VisionPacker,
     PreparedImage, VisionSpec,
 };
@@ -25,10 +25,12 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64, routed: bool) -> Result<T
         whole: vec![true; vs.depth as usize],
         eps: LAYER_NORM_EPS,
         gelu_tanh: vs.gelu_tanh,
+        clips: false,
         slots: Tower::slots_for(max_patches, n(vs.merge * vs.merge)?, routed),
         merge: n(vs.merge * vs.merge)?,
         adapter: vec![n(vs.merged_width())?, n(vs.merged_width())?, n(vs.out_hidden)?],
         adapter_tanh: false,
+        taps: vs.deepstack.iter().map(|&b| b as usize).collect(),
         activations: 1,
         routed,
     })
@@ -44,8 +46,10 @@ fn bf16s(b: &[u8]) -> Vec<u16> {
 
 pub(crate) struct QwenVision {
     front: HostFront,
-    /// The last projection's bias, added on the host.
-    bias: Vec<f32>,
+    /// The bias of the merger's last projection, then of each DeepStack merger's, added on the host.
+    biases: Vec<Vec<f32>>,
+    /// The norms in front of the DeepStack mergers, over a token's merged patches: on the host too.
+    norms: Vec<LayerNormWeights>,
     vit: DirectVit,
     /// Values of one patch.
     row: u64,
@@ -80,15 +84,23 @@ impl QwenVision {
                 sandwich: None,
             })
         };
-        let last = dense("V_m_fc2", vs.merged_width())?;
-        let bias = last.bias.clone();
-        let adapter = [
-            AdapterWeights { projection: dense("V_m_fc1", vs.merged_width())? },
-            AdapterWeights { projection: last },
-        ];
+        let merger = |name: &str| -> Result<([AdapterWeights; 2], Vec<f32>), String> {
+            let [fc1, fc2] = [dense(&format!("{name}_fc1"), vs.merged_width())?, dense(&format!("{name}_fc2"), vs.merged_width())?];
+            let bias = fc2.bias.clone();
+            Ok(([fc1, fc2].map(|projection| AdapterWeights { projection }), bias))
+        };
         let vit = DirectVit::open(session, kernels_dir, tower)?;
+        let (adapter, bias) = merger("V_m")?;
         vit.load(session, layer, Some(&norm("V_m_n")?), &adapter)?;
-        Ok(Self { front: HostFront::load(&packer, vs)?, bias, vit, row: vs.patch_row() })
+        let (mut biases, mut norms) = (vec![bias], vec![]);
+        for k in 0..vs.deepstack.len() {
+            let (adapter, bias) = merger(&format!("V_d{k}"))?;
+            vit.load_tap(session, k, &adapter)?;
+            let Norm { weight: w, bias: b } = norm(&format!("V_d{k}_n"))?;
+            norms.push(LayerNormWeights { w, b, eps: LAYER_NORM_EPS });
+            biases.push(bias);
+        }
+        Ok(Self { front: HostFront::load(&packer, vs)?, biases, norms, vit, row: vs.patch_row() })
     }
 
     fn fits(&self, img: &PreparedImage) -> bool {
@@ -103,7 +115,17 @@ impl QwenVision {
         Patches { rows, cos, sin, windows: vec![img.n_patches()] }
     }
 
-    /// BF16 embedding rows of every image, or `None` when the request was cancelled.
+    /// Merged patches of tap `tap` behind the norm of its merger.
+    fn normed(&self, tap: usize, rows: &[u16]) -> Vec<u16> {
+        let norm = &self.norms[tap];
+        let x: Vec<f32> = rows.iter().map(|&v| bf16_to_f32(v)).collect();
+        let mut y = vec![0f32; x.len()];
+        layer_norm_rows(&x, &mut y, norm, x.len() / norm.w.len(), norm.w.len(), host_vision_threads(), &|| false);
+        y.into_iter().map(f32_to_bf16_rne).collect()
+    }
+
+    /// BF16 rows of every image as [`VisionSpec::token_row`] describes them, or `None` when the
+    /// request was cancelled.
     pub(crate) fn encode(
         &self,
         session: &mut DagSession,
@@ -111,20 +133,28 @@ impl QwenVision {
         stop: &(dyn Fn() -> bool + Sync),
     ) -> super::Result<Option<Vec<Vec<u16>>>> {
         let sizes: Vec<usize> = images.iter().map(|i| i.n_patches()).collect();
-        let rows = self.vit.run(
+        let parts = self.vit.run_tapped(
             session,
             &sizes,
             |i| self.patches(images[i], stop),
             // the patches of one token are neighbours already
-            |_, rows| rows.to_vec(),
+            |_, set, rows| if set == 0 { rows.to_vec() } else { self.normed(set - 1, rows) },
             stop,
         )?;
-        Ok(rows.map(|images| {
-            let add = |row: &[u16]| -> Vec<u16> {
-                row.iter().zip(&self.bias).map(|(&v, b)| f32_to_bf16_rne(bf16_to_f32(v) + b)).collect()
-            };
-            images.iter().map(|rows| rows.chunks_exact(self.bias.len()).flat_map(add).collect()).collect()
-        }))
+        let Some(parts) = parts else { return Ok(None) };
+        let (out, all) = (self.biases[0].len(), self.biases.len());
+        // TODO(rusty-bends-overhaul): a token's row holds its part of every merger once, in order.
+        let image = |i: usize| -> Vec<u16> {
+            let mut to = vec![0u16; parts[0][i].len() * all];
+            rows::par_rows(&mut to, out * all, |token, to| {
+                for ((to, bias), rows) in to.chunks_exact_mut(out).zip(&self.biases).zip(&parts) {
+                    let from = &rows[i][token * out..][..out];
+                    to.iter_mut().zip(from).zip(bias).for_each(|((to, &v), b)| *to = f32_to_bf16_rne(bf16_to_f32(v) + b));
+                }
+            });
+            to
+        };
+        Ok(Some((0..images.len()).map(image).collect()))
     }
 
     pub(crate) fn release(self, session: &mut DagSession) {
@@ -248,7 +278,7 @@ mod tests {
     fn card_encoder_matches_the_host() {
         let (model, vs, tower, images) = input(4096, &[1800, 4096]);
         let (kernels, store) = (path("GAUDIUM_KERNELS"), SafetensorsStore::open(&model).unwrap());
-        let width = vs.out_hidden as usize;
+        let width = vs.token_row() as usize;
         let mut worst = Vec::new();
         on_card(&model, &[tower.clone()], |session, live| {
             live.set_phase("prefill", "encoding images");

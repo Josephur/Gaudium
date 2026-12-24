@@ -18,11 +18,16 @@ pub(crate) fn path(name: &str) -> PathBuf {
 /// planned for. Needs the card and `GAUDIUM_H6`.
 pub(crate) fn on_card(model: &Path, towers: &[super::Tower], check: impl FnOnce(&mut DagSession, &LiveReporter)) {
     let bytes = towers.iter().map(|t| DirectVit::hbm_bytes(t).unwrap()).sum();
+    with_room(model, bytes, towers.iter().any(|t| t.routed), check);
+}
+
+/// Run `check` in a session of `bytes` of HBM, on the routed matrix-engine firmware or the stock one.
+pub(crate) fn with_room(model: &Path, bytes: u64, routed: bool, check: impl FnOnce(&mut DagSession, &LiveReporter)) {
     let _grant = direct_owner::acquire(None).unwrap();
     let live = LiveReporter::for_active_device(model);
-    live.set_phase("loading", "vision encoder test");
+    live.set_phase("loading", "encoder test");
     let h6 = std::fs::read(path("GAUDIUM_H6")).unwrap();
-    let mut session = if towers.iter().any(|t| t.routed) {
+    let mut session = if routed {
         let config = DagConfig { hbm_bytes: bytes, shared_bytes: MAX_COMPACT_SHARED_BYTES };
         let config = config.validate_compact().unwrap();
         let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
@@ -85,7 +90,7 @@ fn card_times_of_the_parts_of_a_layer() {
             let mut all = Ranges::new(t.slots);
             all.push(2304);
             vit.put(session, l.ranges, &all.bytes(t.slots).unwrap()).unwrap();
-            let texts = TableTexts::load(kernels::table(t.form), &dir).unwrap();
+            let texts = TableTexts::load(kernels::table(&t), &dir).unwrap();
             let k = texts.stage(session).unwrap();
             let n = t.slots;
             let of = |s: Span, h: u32| rows_of(s, LANES, 2, h * n, n);

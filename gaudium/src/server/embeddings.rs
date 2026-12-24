@@ -14,7 +14,8 @@ use crate::verified::SessionMove;
 
 use super::conn::{Conn, CLIENT_CHECK};
 use super::readout::jq;
-use super::{write_error, write_json, AppState, HttpRequest, TurnLimits};
+use super::{write_error, write_json, AppState, HttpRequest, RegisteredModel, TurnLimits};
+use crate::vision::PreparedImage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EncodingFormat {
@@ -25,6 +26,8 @@ pub(super) enum EncodingFormat {
 /// Queued embedding work item from one HTTP request.
 pub(super) struct EmbedJob {
     pub items: Vec<Vec<i32>>,
+    /// The images of every item; empty where no item has one.
+    pub images: Vec<Vec<PreparedImage>>,
     pub opts: EmbedOpts,
     pub cancel: Arc<AtomicBool>,
     pub done: mpsc::Sender<Result<Vec<Vec<f32>>, String>>,
@@ -33,6 +36,11 @@ pub(super) struct EmbedJob {
 impl EmbedJob {
     fn total_tokens(&self) -> usize {
         self.items.iter().map(Vec::len).sum()
+    }
+
+    /// The encoder may refuse an image, which must fail the request it came with alone.
+    fn has_images(&self) -> bool {
+        self.images.iter().any(|own| !own.is_empty())
     }
 }
 
@@ -122,7 +130,9 @@ impl EmbedHub {
     }
 
     /// Dequeues the oldest active job and coalesces compatible non-cancelled jobs up to
-    /// `max_tokens` when the front job fits within the packed bucket limit.
+    /// `max_tokens` when the front job fits within the packed bucket limit. A job with images is
+    /// a batch of its own.
+    // TODO(rusty-bends-overhaul): a batch that holds an image holds one job.
     pub fn take_batch(&self, idx: usize, max_tokens: usize) -> Vec<EmbedJob> {
         let mut cancelled = Vec::new();
         let mut batch = Vec::new();
@@ -141,7 +151,7 @@ impl EmbedHub {
             if let Some(head) = first {
                 let mut accum_tokens = head.total_tokens();
                 batch.push(head);
-                if accum_tokens <= max_tokens {
+                if accum_tokens <= max_tokens && !batch[0].has_images() {
                     let mut i = 0;
                     while i < q.len() {
                         if q[i].1.cancel.load(Ordering::Relaxed) {
@@ -151,7 +161,8 @@ impl EmbedHub {
                             continue;
                         }
                         let cand_toks = q[i].1.total_tokens();
-                        if opts_match(&q[i].1.opts, &batch[0].opts)
+                        if !q[i].1.has_images()
+                            && opts_match(&q[i].1.opts, &batch[0].opts)
                             && accum_tokens.saturating_add(cand_toks) <= max_tokens
                         {
                             if let Some((_, next)) = q.remove(i) {
@@ -252,12 +263,20 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
         let single_cancel = (jobs.len() == 1).then(|| Arc::clone(&jobs[0].cancel));
         let mut counts = Vec::with_capacity(jobs.len());
         let mut combined = Vec::new();
+        let mut images = Vec::new();
         for job in &mut jobs {
             counts.push(job.items.len());
+            images.resize_with(combined.len(), Vec::new);
+            images.append(&mut job.images);
             combined.append(&mut job.items);
         }
+        // (texts alone cross to a worker without a word about images)
+        match images.iter().any(|own| !own.is_empty()) {
+            true => images.resize_with(combined.len(), Vec::new),
+            false => images.clear(),
+        }
 
-        let res = engine.embed_batch(&combined, &opts, single_cancel.as_deref());
+        let res = engine.set_embed_images(images).and_then(|()| engine.embed_batch(&combined, &opts, single_cancel.as_deref()));
         let poisoned = engine.is_poisoned();
         if poisoned {
             let why = res
@@ -334,6 +353,87 @@ fn parse_token_id_array(arr: &[JsonValue], vocab: u64, what: &str) -> Result<Vec
         ids.push(id as i32);
     }
     Ok(ids)
+}
+
+/// The token ids of every input of a request and its images: `input` as texts, token ids or objects
+/// ([`shown_input`]), or one conversation in `messages`.
+fn read_inputs(state: &AppState, m: &RegisteredModel, val: &JsonValue) -> Result<(Vec<Vec<i32>>, Vec<Vec<PreparedImage>>), String> {
+    let of = |key: &str| val.get(key).filter(|v| !matches!(v, JsonValue::Null));
+    let text = |s: &str| m.text.encode_embedding_text(&m.tokenizer, s);
+    let shown = |body: &JsonValue| -> Result<(Vec<i32>, Vec<PreparedImage>), String> {
+        let prompt = super::prepare_prompt(false, m, body)?;
+        let pass = crate::vision::media::DecodePass::Cpu(&state.media);
+        let (ids, media, audio) = super::tokenize_prompt_with_media(m, &prompt, true, Some(pass))?;
+        if let Some(l) = media.iter().flat_map(|v| v.left_out()).chain(audio.left_out()).next() {
+            return Err(l.to_string());
+        }
+        Ok((m.text.embedding_ends(&m.tokenizer, ids), media.map_or_else(Vec::new, |v| v.into_tower_inputs())))
+    };
+    match (of("input"), of("messages")) {
+        (Some(_), Some(_)) => Err("give either 'input' or 'messages'".into()),
+        (None, None) => Err("'input' is required".into()),
+        (None, Some(messages)) => {
+            let body = JsonValue::Object([("messages".to_string(), messages.clone())].into());
+            let (ids, images) = shown(&body)?;
+            Ok((vec![ids], vec![images]))
+        }
+        (Some(input), None) => {
+            let items = match input {
+                JsonValue::Array(items) if items.iter().any(|v| v.as_object().is_some()) => &items[..],
+                JsonValue::Object(_) => std::slice::from_ref(input),
+                _ => {
+                    // (the engine's own limit: an id past it would fail the whole batch there)
+                    return Ok((parse_embed_input(input, m.spec.vocab, text)?, vec![]));
+                }
+            };
+            let own = m.text.embedding_instruction();
+            let read = |(i, item): (usize, &JsonValue)| match item {
+                JsonValue::Str(s) => Ok((text(s), vec![])),
+                _ => shown_input(item, own.as_deref()).and_then(|body| shown(&body)).map_err(|e| format!("'input[{i}]': {e}")),
+            };
+            Ok(items.iter().enumerate().map(read).collect::<Result<Vec<_>, _>>()?.into_iter().unzip())
+        }
+    }
+}
+
+/// The conversation an object of `input` stands for: what the model is asked to do with it
+/// (`instruction`, else the checkpoint's own), then the videos, images and text it embeds.
+fn shown_input(item: &JsonValue, own: Option<&str>) -> Result<JsonValue, String> {
+    let object = |pairs: &[(&str, JsonValue)]| JsonValue::Object(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
+    let string = |s: &str| JsonValue::Str(s.to_string());
+    let fields = item.as_object().ok_or("must be a string or an object")?;
+    if let Some(other) = fields.iter().map(|(k, _)| k).find(|k| !["text", "image", "video", "instruction"].contains(&k.as_str())) {
+        return Err(format!("unknown field '{other}' (text, image, video and instruction are known)"));
+    }
+    let word = |key: &str| match item.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("'{key}' must be a string")),
+    };
+    let mut parts = Vec::new();
+    for (key, kind) in [("video", "video_url"), ("image", "image_url")] {
+        let all = match item.get(key) {
+            None | Some(JsonValue::Null) => &[][..],
+            Some(JsonValue::Array(all)) => all,
+            Some(one) => std::slice::from_ref(one),
+        };
+        for one in all {
+            let url = one.as_str().or_else(|| one.get("url")?.as_str()).ok_or_else(|| format!("'{key}' must be a URL or a list of them"))?;
+            parts.push(object(&[("type", string(kind)), (kind, object(&[("url", string(url))]))]));
+        }
+    }
+    if let Some(text) = word("text")? {
+        parts.push(object(&[("type", string("text")), ("text", string(text))]));
+    }
+    if parts.is_empty() {
+        return Err("needs a text, an image or a video".into());
+    }
+    let asked = word("instruction")?.or(own);
+    // (these models are asked in whole sentences)
+    let sentence = |s: &str| format!("{}{}", s.trim(), if s.trim().ends_with(char::is_alphanumeric) { "." } else { "" });
+    let mut messages: Vec<JsonValue> = asked.iter().map(|s| object(&[("role", string("system")), ("content", string(&sentence(s)))])).collect();
+    messages.push(object(&[("role", string("user")), ("content", JsonValue::Array(parts))]));
+    Ok(object(&[("messages", JsonValue::Array(messages))]))
 }
 
 pub(super) fn parse_embed_input<F>(
@@ -527,14 +627,7 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
         },
     };
 
-    let Some(input_val) = val.get("input") else {
-        write_error(stream, 400, "invalid_request_error", "'input' is required");
-        return;
-    };
-    let vocab = (m.tokenizer.vocab_size() as u64).max(m.spec.vocab);
-    let items = match parse_embed_input(input_val, vocab, |s| {
-        m.text.encode_embedding_text(&m.tokenizer, s)
-    }) {
+    let (items, images) = match read_inputs(state, m, &val) {
         Ok(v) => v,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
@@ -563,6 +656,7 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
     let cancel = Arc::new(AtomicBool::new(false));
     let job = EmbedJob {
         items,
+        images,
         opts: EmbedOpts {
             pooling,
             dimensions,
@@ -625,6 +719,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let job = EmbedJob {
             items: vec![vec![1; tokens]],
+            images: vec![],
             opts,
             cancel: Arc::new(AtomicBool::new(false)),
             done: tx,
@@ -668,6 +763,57 @@ mod tests {
         assert_eq!(b3.len(), 1);
         assert_eq!(b3[0].total_tokens(), 400);
         assert!(hub.end_if_empty(0));
+    }
+
+    #[test]
+    fn a_job_with_images_shares_no_batch() {
+        let hub = EmbedHub::new(1);
+        let picture = || PreparedImage {
+            src_width: 32,
+            src_height: 32,
+            width: 32,
+            height: 32,
+            grid_h: 2,
+            grid_w: 2,
+            row_len: 1,
+            merge: 2,
+            pixels: vec![0; 4],
+        };
+        // 1 and 4 hold a picture (4 beside a text without one), 2, 3 and 5 are texts
+        for tokens in 1..=5 {
+            let (mut job, _) = mk_job(tokens, EmbedOpts::default());
+            job.images = match tokens {
+                1 => vec![vec![picture()]],
+                4 => {
+                    job.items.push(vec![1]);
+                    vec![vec![], vec![picture()]]
+                }
+                _ => vec![vec![]],
+            };
+            hub.submit(0, job);
+        }
+        let batches = std::iter::from_fn(|| Some(hub.take_batch(0, 512)).filter(|b| !b.is_empty()));
+        let got: Vec<Vec<usize>> = batches.map(|b| b.iter().map(|j| j.items[0].len()).collect()).collect();
+        assert_eq!(got, [vec![1], vec![2, 3, 5], vec![4]]);
+    }
+
+    #[test]
+    fn an_object_becomes_an_instruction_and_its_parts() {
+        let read = |s: &str, own| shown_input(&crate::json::parse_json(s).unwrap(), own);
+        let want = |s: &str| crate::json::parse_json(s).unwrap();
+        assert_eq!(
+            read(r#"{"text":"a cat","image":["data:1",{"url":"data:2"}]}"#, Some("Represent")).unwrap(),
+            want(r#"{"messages":[{"role":"system","content":"Represent."},{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:1"}},{"type":"image_url","image_url":{"url":"data:2"}},{"type":"text","text":"a cat"}]}]}"#)
+        );
+        assert_eq!(
+            read(r#"{"video":"data:1","instruction":"Find it"}"#, Some("Represent")).unwrap(),
+            want(r#"{"messages":[{"role":"system","content":"Find it."},{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:1"}}]}]}"#)
+        );
+        assert_eq!(read(r#"{"text":"x"}"#, None).unwrap(), want(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"x"}]}]}"#));
+        for bad in [r#"{}"#, r#"{"instruction":"x"}"#, r#"{"text":1}"#, r#"{"image":[3]}"#, r#"{"text":"x","images":"y"}"#, "7"] {
+            assert!(read(bad, None).is_err(), "{bad}");
+        }
     }
 
     #[test]

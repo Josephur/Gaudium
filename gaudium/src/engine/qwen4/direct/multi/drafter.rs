@@ -78,7 +78,9 @@ fn taps_program(t: u64) -> Result<Program> {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Carve {
-    pub slab: Span,
+    pub weights: Span,
+    /// The drafter's caches and block state, a lane's own.
+    pub own: Span,
     pub whole: Span,
     pub taps: Span,
 }
@@ -138,7 +140,7 @@ fn connect<'a>(
             Some(w) => w.rows(&name, t)?,
         };
         let src = exact(src, 4 * tap_bytes(t))?;
-        if [mem.slab, mem.whole, mem.taps]
+        if [mem.weights, mem.own, mem.whole, mem.taps]
             .iter()
             .any(|m| m.overlaps(src))
         {
@@ -163,9 +165,8 @@ fn connect<'a>(
         };
         handoff.insert(name.clone(), exact(s, n)?);
     }
-    let fixed = exact(mem.slab, plan.storage.bytes())?;
     let tmp = mem.whole.subspan(0, plan.scratch_bytes(Layout::Whole))?;
-    let b = plan.bind(fixed, tmp, Layout::Whole, &handoff)?;
+    let b = plan.bind_own(mem.weights, mem.own, tmp, Layout::Whole, &handoff)?;
     Ok(Connected { b, taps })
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -329,7 +330,8 @@ impl Images {
         let wide = wide.map(|(w, row)| w.bind(model, scratch).map(|b| (b, row))).transpose()?;
         let slice = wide.as_ref().map(|(bindings, row)| Slice { bindings, row: *row });
         let mem = Carve {
-            slab: a.persistent(p.storage.bytes(), CACHE_LINE)?,
+            weights: a.persistent(p.storage.weights, CACHE_LINE)?,
+            own: a.persistent(p.storage.own(), CACHE_LINE)?,
             whole: a.persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)?,
             taps: a.persistent(5 * tap_bytes(v.rows), CACHE_LINE)?,
         };

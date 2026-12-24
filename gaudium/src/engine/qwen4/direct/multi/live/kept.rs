@@ -26,13 +26,15 @@
 //!
 //! Every copy is an eDMA program prepared at load; nothing is allocated per request.
 //!
-//! With `--prompt-store` a kept position also goes to a file and comes back in a later process
-//! ([`Disk`]): the state above, the row caches in whole chunks, and the lane ([`record`]).
+//! The host side of a position is its lane. It lies in device memory beside the state
+//! ([`record`]), so whatever moves a position moves its lane: the slots, host memory
+//! (`--cache-ram`, [`Kept::idle`]) and the files of `--prompt-store` ([`Disk`]).
 use super::*;
 use crate::engine::{
-    direct_prefix::{self, Disk, Linear, Restored, Rows, Snapshots},
+    direct_host::{self, SavedRows},
+    direct_prefix::{self, Disk, Linear, Rows, Snapshots},
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
-    qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats},
+    qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats}},
 };
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
@@ -45,6 +47,7 @@ pub(super) fn slot_bytes(layout: &Layout, ids: u64, draft: u64) -> Result<u64> {
         .1
         .checked_add(ids)
         .and_then(|n| n.checked_add(draft))
+        .and_then(|n| n.checked_add(RECORD as u64))
         .filter(|&n| n.is_multiple_of(CACHE_LINE) && ids > 0)
         .ok_or_else(|| "invalid Direct block verifier prefix slot".into())
 }
@@ -59,12 +62,13 @@ fn target_state(layout: &Layout) -> Result<(u64, u64)> {
     Ok((start, layout.gather_offset - start))
 }
 
-/// The live state a kept position copies, in copy order: the target's, the token lines and
-/// the drafter's (`draft`).
-pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span]) -> Result<Vec<Span>> {
+/// The live state a kept position copies, in copy order: the target's, the token lines, the
+/// drafter's (`draft`) and the lane's `record`.
+pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span], record: Span) -> Result<Vec<Span>> {
     let (offset, bytes) = target_state(layout)?;
     let mut spans = vec![model.subspan(offset, bytes)?, ids];
     spans.extend_from_slice(draft);
+    spans.push(record);
     Ok(spans)
 }
 
@@ -74,10 +78,10 @@ pub(super) fn next_stop(kept: Option<u64>, due: Option<u64>, pos: u64) -> Option
     kept.into_iter().chain(due).filter(|&row| row > pos).min()
 }
 
-/// Bytes of a lane in a file.
-const RECORD: usize = CACHE_LINE as usize;
+/// Bytes of a lane's record.
+pub(super) const RECORD: usize = CACHE_LINE as usize;
 
-/// The lane of a saved position but for what the request itself says: the prompt gives its PLE
+/// The lane of a kept position but for what the request itself says: the prompt gives its PLE
 /// context and the load its limit.
 fn record(lane: &Lane) -> Vec<u8> {
     let mut out: Vec<u8> = [lane.pos, usize::from(lane.odd), lane.prev, lane.slot, lane.rp_first]
@@ -91,15 +95,15 @@ fn record(lane: &Lane) -> Vec<u8> {
 /// The lane that [`record`] wrote behind the tokens `read`, on from `fresh`, a lane at the start
 /// of a prompt.
 // TODO(rusty-bends-overhaul): a recorded lane comes back equal to the one that was saved, or not
-// at all; its cursor is the number of rows the file covers.
+// at all; its cursor is the number of rows the position covers.
 fn recorded(record: &[u8], read: &[i32], fresh: Lane) -> Result<Lane> {
     let n: Vec<usize> = record.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()) as usize).collect();
     let [pos, odd, prev, slot, rp_first, ref rest @ ..] = n[..] else {
-        return Err("a saved prompt without its lane".into());
+        return Err("a kept position without its lane".into());
     };
     // (a prompt block may be wider than the ring: its lane settled at slot 0)
     if pos != read.len() || pos > fresh.limit || odd > 1 || !(1..=pos).contains(&prev) || slot >= prev.min(RING as usize) || rp_first > pos || rest.iter().any(|&w| w != 0) {
-        return Err("the lane of a saved prompt is not one of this engine".into());
+        return Err("the lane of a kept position is not one of this engine".into());
     }
     let mut lane = Lane { pos, odd: odd == 1, prev, slot, rp_first, device_rp_first: None, ..fresh };
     lane.ctx.advance(read);
@@ -115,31 +119,112 @@ pub(super) fn tiles(widths: impl Iterator<Item = (u64, bool)>) -> String {
     wide.iter().rev().map(name).collect::<Vec<_>>().join(", ")
 }
 
-/// The append-only rows of a load whose target state is laid out as `layout` at `model`.
+/// The append-only rows of a load whose target state is laid out as `layout` at `model`. The
+/// caches of one kind follow one another: one lies as far behind the next in every layer, so a
+/// chunk of all layers is one transfer a kind.
 pub(super) fn rows(model: Span, layout: &Layout, max_ctx: u64) -> Result<Rows> {
-    let caches = layout.row_caches().into_iter().map(|(at, n)| model.subspan(at, n)).collect::<std::result::Result<_, _>>()?;
-    Ok(Rows { caches, chunks: max_ctx / KV_CHUNK, chunk_rows: KV_CHUNK, compact: None })
+    let caches: Vec<Span> = CACHES
+        .iter()
+        .flat_map(|kind| layout.named_caches(kind))
+        .map(|(at, n)| model.subspan(at, n))
+        .collect::<std::result::Result<_, _>>()?;
+    if caches.len() != layout.row_caches().len() {
+        return Err("an append-only cache of an unknown kind".into());
+    }
+    Ok(Rows { caches, chunks: max_ctx / KV_CHUNK, chunk_rows: KV_CHUNK, compact: Some(model) })
 }
 
+/// The kinds of append-only caches: K, V, and the indexer's key rows and block entries.
+const CACHES: [&str; 4] = ["_kcache", "_vcache", "_ikcache", "_ibcache"];
+
+/// What parks beside the kept positions of a load (`--prefix-park-gb`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::engine::qwen4::direct) struct Parked {
+    /// Parking slots, and rows a slot holds (none: nothing is parked).
+    pub slots: u64,
+    pub rows: u64,
+}
+
+impl Parked {
+    /// The plan of these slots for a load that keeps `kept` positions of `slot` bytes on a grid of
+    /// `tile` rows (`None`: nothing is parked).
+    fn plan(self, rows: &Rows, tile: u64, slot: u64, kept: u64) -> Result<Option<ParkPlan>> {
+        direct_prefix::park_from(WHAT, Some((self.slots, self.rows)), None, rows, tile, slot, kept, 0, None)
+    }
+
+    /// HBM bytes of these slots (the same on every grid).
+    // TODO(rusty-bends-overhaul): the arena the load allocates for them has just these bytes.
+    pub(super) fn bytes(self, layout: &Layout, max_ctx: u64, slot: u64) -> Result<u64> {
+        if self.slots == 0 {
+            return Ok(0);
+        }
+        Ok(self.plan(&planned_rows(layout, max_ctx)?, RING, slot, 1)?.map_or(0, |p| p.bytes()))
+    }
+
+    /// What `ask` gets beside `base` bytes of a load that keeps `kept` positions of `slot` bytes,
+    /// in `usable` bytes of the card.
+    pub(super) fn grant(
+        ask: &crate::prefix_park::Config,
+        layout: &Layout,
+        max_ctx: u64,
+        [kept, slot]: [u64; 2],
+        base: u64,
+        usable: Option<u64>,
+    ) -> Result<Self> {
+        let rows = planned_rows(layout, max_ctx)?;
+        let plan = direct_prefix::park_from(WHAT, None, Some(ask), &rows, RING, slot, kept, base, usable)?;
+        Ok(plan.map_or(Self::default(), |p| Self { slots: p.slots, rows: p.slot_rows() }))
+    }
+}
+
+const WHAT: &str = "Qwen4 Direct";
+
+/// [`rows`] at a place that only a plan knows.
+fn planned_rows(layout: &Layout, max_ctx: u64) -> Result<Rows> {
+    const BASE: u64 = 0x1001_6000_0000_0000;
+    rows(g2cf_exec::arena::Arena::hbm(BASE, layout.bytes())?.backing(), layout, max_ctx)
+}
+
+/// The append-only rows as host memory takes them. K and V lie page by page, each head's rows
+/// together, V permuted in blocks of 128 rows; the indexer has one key row a position and one
+/// block entry for four of them, both in order.
+pub(super) fn saved_rows(model: Span, layout: &Layout, heads: u64, max_ctx: u64) -> Result<Vec<SavedRows>> {
+    CACHES
+        .into_iter()
+        .zip([heads, heads, 1, 1])
+        .map(|(kind, heads)| {
+            let caches: Vec<Span> = layout.named_caches(kind).into_iter().map(|(at, n)| model.subspan(at, n)).collect::<std::result::Result<_, _>>()?;
+            let row_bytes = caches.first().ok_or("an attention cache is missing")?.bytes() / (heads * max_ctx);
+            Ok(SavedRows { caches, chunk_rows: KV_CHUNK, heads, row_bytes, block: SAVED_GRID })
+        })
+        .collect()
+}
+
+/// Rows between the kept positions of a load with host memory behind them: rows are saved in
+/// whole blocks of the V permutation.
+const SAVED_GRID: u64 = 128;
+
 /// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
-/// no more than 64 rows. A wider tile covers several of them.
+/// no more than 64 rows, or 128 rows when they are `saved` in host memory. A wider tile covers
+/// several of them.
 // TODO(rusty-bends-overhaul): every loaded prompt width divides the grid or is a multiple of it.
-pub(super) fn grid(widths: impl Iterator<Item = u64>) -> u64 {
-    widths.max().unwrap_or(8).min(RING)
+pub(super) fn grid(widths: impl Iterator<Item = u64>, saved: bool) -> u64 {
+    if saved { SAVED_GRID } else { widths.max().unwrap_or(8).min(RING) }
 }
 
 /// The table of a load with these prompt widths: positions on the [`grid`], those well behind the
 /// prompt's end on whole blocks of the widest width.
-pub(super) fn table(widths: &[u64], slots: u64, slot_bytes: u64) -> PrefixCache {
-    let tile = grid(widths.iter().copied());
-    let wide = widths.iter().max().map_or(1, |w| w / tile);
+pub(super) fn table(widths: &[u64], saved: bool, slots: u64, slot_bytes: u64) -> PrefixCache {
+    let tile = grid(widths.iter().copied(), saved);
+    let wide = widths.iter().max().map_or(1, |w| (w / tile).max(1));
     PrefixCache::new(tile, slots, slot_bytes, true, 0).keep_behind_images().wide_blocks(wide)
 }
 
-/// The kept positions of a block verifier, and the host side of each: its lane.
+/// The kept positions of a block verifier.
 pub(super) struct Kept {
     snaps: Snapshots,
-    lanes: Vec<Option<Lane>>,
+    /// The record of the lane whose state is live, part of that state ([`live`]).
+    lane: Option<ResidentBuffer>,
     /// Prompts kept on disk (`--prompt-store`).
     disk: Option<Disk>,
     /// A request has begun and not yet ended the table.
@@ -148,20 +233,36 @@ pub(super) struct Kept {
 
 impl Kept {
     pub(super) fn off() -> Self {
-        Self { snaps: Snapshots::off(), lanes: Vec::new(), disk: None, open: false }
+        Self { snaps: Snapshots::off(), lane: None, disk: None, open: false }
     }
 
-    /// `slots` positions, each a copy of `live`, or as many as the command space has room for.
-    /// Where they fall follows from the prompt `widths` that loaded ([`table`]).
-    pub(super) fn prepare(s: &mut Session<'_, '_>, slots: u64, live: &[Span], widths: &[u64]) -> Result<Self> {
+    /// `slots` positions, each a copy of `live` (which ends with the record in `lane`), or as many
+    /// as the command space has room for. Where they fall follows from the prompt `widths` that
+    /// loaded ([`table`]). `saved`, `rows`: the append-only rows, which lie in `areas`, as host
+    /// memory and as the `parked` slots take them.
+    pub(super) fn prepare(
+        s: &mut Session<'_, '_>,
+        slots: u64,
+        live: &[Span],
+        lane: ResidentBuffer,
+        widths: &[u64],
+        saved: &[SavedRows],
+        areas: &[ResidentBuffer],
+        rows: Rows,
+        parked: Parked,
+    ) -> Result<Self> {
         if slots == 0 {
             return Ok(Self::off());
         }
+        if live.last() != Some(&lane.span()) || lane.span().bytes() != RECORD as u64 {
+            return Err("a kept position without its lane".into());
+        }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = table(widths, slots, bytes);
+        let table = table(widths, direct_host::asked(), slots, bytes);
         let lease = s.lease;
         let free = s.s.free_command_pages();
-        let snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.before_program())?;
+        let plan = parked.plan(&rows, table.tile(), bytes, slots)?;
+        let mut snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.before_program())?;
         eprintln!(
             "[gaudium] Qwen4 Direct prefix cache: {} kept position(s) of {:.2} GiB, {} command pages ({} free)",
             snaps.stats().map_or(0, |t| t.slots),
@@ -169,7 +270,25 @@ impl Kept {
             free.saturating_sub(s.s.free_command_pages()),
             s.s.free_command_pages(),
         );
-        Ok(Self { snaps, lanes: vec![None; slots as usize], disk: None, open: false })
+        // (last: a kept position goes before a parking slot where the command space is short)
+        if let Some(plan) = plan {
+            snaps = snaps.with_parking(s.s, rows, &Linear(live), plan, &|| lease.before_program())?;
+        }
+        let snaps = snaps.with_host(s.s, saved, areas, &|| lease.verify())?;
+        Ok(Self { snaps, lane: Some(lane), disk: None, open: false })
+    }
+
+    /// While no request waits: copies the held prompt to host memory until `stop` says one does.
+    pub(super) fn idle(&mut self, s: &mut Session<'_, '_>, stop: &mut dyn FnMut() -> bool) -> Result<()> {
+        let lease = s.lease;
+        self.snaps.idle(s.s, true, stop, &|| lease.verify())
+    }
+
+    /// The live state's record says `lane` from now on.
+    fn stamp(&self, s: &mut Session<'_, '_>, lane: &Lane) -> Result<()> {
+        s.lease.verify()?;
+        let at = self.lane.ok_or("a kept position without its lane")?;
+        Ok(s.s.upload_range(at, 0, &record(lane))?)
     }
 
     /// Keeps prompts on `disk` too, where the load keeps a position.
@@ -177,6 +296,11 @@ impl Kept {
         if self.snaps.table_mut().enabled() {
             self.disk = Some(disk);
         }
+    }
+
+    /// Where the live state's record lies.
+    pub(super) fn lane(&self) -> Option<ResidentBuffer> {
+        self.lane
     }
 
     pub(super) fn enabled(&mut self) -> bool {
@@ -200,6 +324,11 @@ impl Kept {
         self.snaps.stats()
     }
 
+    /// What parking did for the last request (`None`: this load parks nothing).
+    pub(super) fn park_last(&self) -> Option<ParkReport> {
+        self.snaps.park_last()
+    }
+
     pub(super) fn verify(&self, s: &mut Session<'_, '_>) -> Result<()> {
         self.snaps.verify(s.s)
     }
@@ -219,43 +348,36 @@ impl Kept {
     ) -> Result<(Plan, Option<Lane>)> {
         let lease = s.lease;
         self.open = true;
-        let (plan, saved) =
-            self.snaps.begin_with(s.s, self.disk.as_mut(), prompt, images, wanted, drafted, RECORD, &|| lease.verify())?;
-        if let Some(Restored { plan: (rows, _), slot: Some(i), host }) = saved {
-            self.lanes[i] = Some(recorded(&host, &prompt[..rows as usize - 1], Lane::new(s))?);
+        let plan = self.snaps.begin_with(s.s, self.disk.as_mut(), prompt, images, wanted, drafted, &|| lease.verify())?;
+        if plan.resume_slot.is_none() {
+            return Ok((plan, None));
         }
-        let lane = match plan.resume_slot {
-            None => None,
-            Some(i) => {
-                let mut lane = self.lanes.get(i).cloned().flatten().ok_or("a kept position without its lane")?;
-                if lane.pos as u64 != plan.resume {
-                    return Err("a kept lane is not at its position".into());
-                }
-                lane.device_rp_first = None;
-                // (the state it starts from may be the one to save)
-                self.save(s, &lane, true)?;
-                Some(lane)
-            }
-        };
-        Ok((plan, lane))
+        let at = self.lane.ok_or("a kept position without its lane")?;
+        let lane = recorded(&s.s.download_range(at, 0, RECORD as u64)?, &prompt[..plan.resume as usize], Lane::new(s))?;
+        // (the state it starts from may be the one to save)
+        self.save(s, &lane, true)?;
+        Ok((plan, Some(lane)))
     }
 
     /// A prompt block drained the rows from `from` to the lane's cursor: keep the state there if
     /// the plan asks for it and the block is `eligible` (`request::keeps_position`).
     pub(super) fn drained(&mut self, s: &mut Session<'_, '_>, plan: &Plan, from: usize, lane: &Lane, eligible: bool) -> Result<()> {
         let lease = s.lease;
-        if let Some(i) = self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify())? {
-            self.lanes[i] = Some(lane.clone());
+        let keeps = eligible && direct_prefix::block_captures(plan, self.tile() as u64, from as u64, lane.pos as u64, true).0.is_some();
+        let saves = self.disk.as_ref().and_then(Disk::due) == Some(lane.pos as u64);
+        if keeps || saves {
+            self.stamp(s, lane)?;
         }
+        self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify())?;
         self.save(s, lane, eligible)
     }
 
-    /// The live state is the one at the lane's cursor: write it to disk when this prompt is saved
-    /// there. `eligible`: any later request can go on from it.
+    /// The live state is the one at the lane's cursor, its record too: write it to disk when this
+    /// prompt is saved there. `eligible`: any later request can go on from it.
     fn save(&mut self, s: &mut Session<'_, '_>, lane: &Lane, eligible: bool) -> Result<()> {
         let lease = s.lease;
         match self.disk.as_mut() {
-            Some(disk) => disk.save(s.s, lane.pos as u64, eligible.then(|| record(lane)), &|| lease.verify()),
+            Some(disk) => disk.save(s.s, lane.pos as u64, eligible, &|| lease.verify()),
             None => Ok(()),
         }
     }
@@ -265,9 +387,10 @@ impl Kept {
     /// the pass has run no block).
     pub(super) fn stopped(&mut self, s: &mut Session<'_, '_>, prompt: &[i32], images: &[ImageId], lane: &Lane, consistent: bool) -> Result<()> {
         let lease = s.lease;
-        if let Some(i) = self.snaps.stopped(s.s, prompt, images, lane.pos as u64, consistent, &|| lease.verify())? {
-            self.lanes[i] = Some(lane.clone());
+        if consistent && self.enabled() {
+            self.stamp(s, lane)?;
         }
+        self.snaps.stopped(s.s, prompt, images, lane.pos as u64, consistent, &|| lease.verify())?;
         self.open = false;
         Ok(())
     }
@@ -299,7 +422,11 @@ mod tests {
     #[test]
     fn the_table_keeps_its_slots_on_a_grid_of_64_rows_at_most() {
         for (widths, tile) in [(&[][..], 8), (&[32], 32), (&[64], 64), (&[64, 32], 64), (&[64, 256, 32], 64), (&[64, 128], 64)] {
-            assert_eq!(grid(widths.iter().copied()), tile);
+            assert_eq!(grid(widths.iter().copied(), false), tile);
+            // with host memory: whole blocks of the V permutation, which every width fits too
+            let saved = grid(widths.iter().copied(), true);
+            assert!(saved == 128 && widths.iter().all(|&w| saved.is_multiple_of(w) || w.is_multiple_of(saved)));
+            assert_eq!(table(widths, true, 3, 77).tile(), 128);
             assert!(widths.iter().all(|&w: &u64| tile.is_multiple_of(w) || w.is_multiple_of(tile)));
             let mut t = PrefixCache::new(tile, 3, 77, true, 0);
             let s = t.stats();
@@ -414,13 +541,46 @@ mod tests {
         let mut layouts = Vec::new();
         for ctx in [4096, 32_768, 262_144] {
             let l = RowsPlan::build_ctx_capped(&spec, 8, ctx, 8).unwrap().layout;
-            let model = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + (1 << 20)).unwrap().persistent(l.bytes(), CACHE_LINE).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + (257 << 20)).unwrap();
+            let model = arena.persistent(l.bytes(), CACHE_LINE).unwrap();
+            let place = arena.persistent(256 << 20, CACHE_LINE).unwrap();
             let r = rows(model, &l, ctx).unwrap();
             assert_eq!((r.caches.len(), r.chunks), (4 * 10, ctx / KV_CHUNK));
             // the caches fill the region between the weights and the state, but for its padding
             assert_eq!(r.caches.iter().map(|c| c.bytes().next_multiple_of(CACHE_LINE)).sum::<u64>(), l.kv);
-            assert_eq!(r.caches[0].address(), model.address() + l.weights);
+            assert!(r.caches.iter().any(|c| c.address() == model.address() + l.weights));
+            // a chunk of every layer is one transfer a kind, or two where the layers lie more than
+            // 4 GiB apart
+            let moves: Vec<_> = r.caches.iter().scan(0, |at, c| {
+                let n = c.bytes() / r.chunks;
+                let to = place.subspan(*at, n).unwrap();
+                *at += n;
+                Some((c.subspan(0, n).unwrap(), to))
+            }).collect();
+            assert_eq!(direct_prefix::transfers(&moves, [model, place]).unwrap().len(), if ctx > 100_000 { 8 } else { 4 });
+            // a parking slot of one chunk: the rows of all caches, and the state
+            let parked = Parked { slots: 2, rows: KV_CHUNK };
+            assert_eq!(parked.bytes(&l, ctx, 128 * 9).unwrap(), 2 * (KV_CHUNK * 23_680 + 128 * 9));
+            assert_eq!(Parked::default().bytes(&l, ctx, 128 * 9).unwrap(), 0);
+            for tile in [64, 128] {
+                assert_eq!(parked.plan(&r, tile, 128 * 9, 3).unwrap().unwrap().bytes(), parked.bytes(&l, ctx, 128 * 9).unwrap());
+            }
+            let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1, copy: Default::default() };
+            assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 0, None).unwrap(), Parked { slots: 2, rows: KV_CHUNK });
+            assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 100, Some(200)).unwrap(), Parked::default());
             layouts.push(Disk::layout(&[], &r).unwrap());
+            // host memory takes the same caches, by rows
+            let saved = saved_rows(model, &l, spec.n_kv_heads, ctx).unwrap();
+            assert_eq!(saved.iter().map(|s| (s.caches.len(), s.heads, s.row_bytes)).collect::<Vec<_>>(), [(10, 2, 512), (10, 2, 512), (10, 1, 256), (10, 1, 64)]);
+            let mut all: Vec<Span> = saved.iter().flat_map(|s| s.caches.clone()).collect();
+            all.sort_by_key(|c| c.address());
+            let mut mine = r.caches.clone();
+            mine.sort_by_key(|c| c.address());
+            assert_eq!(all, mine);
+            for s in &saved {
+                assert!(s.caches.iter().all(|c| c.bytes() == ctx * s.heads * s.row_bytes));
+                s.layout(grid([8].into_iter(), true)).unwrap();
+            }
         }
         assert!(layouts.iter().all(|l| *l == layouts[0]), "{layouts:?}");
     }
@@ -444,22 +604,23 @@ mod tests {
             let l = &plan.layout;
             let ids = line_bytes(RING);
             let draft = [13_107_968, 19_961_856, 1_310_720];
-            let state = 922_779_776 + 497_792;
+            let state = 922_779_776 + 497_792 + RECORD as u64;
             assert_eq!(l.recurrent, 922_779_776);
             let bytes = slot_bytes(l, ids, draft.iter().sum()).unwrap();
             assert_eq!(bytes, state + ids + draft.iter().sum::<u64>());
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + (64 << 20)).unwrap();
             let model = arena.persistent(l.bytes(), CACHE_LINE).unwrap();
             let lines = arena.persistent(ids, CACHE_LINE).unwrap();
+            let lane = arena.persistent(RECORD as u64, CACHE_LINE).unwrap();
             let drafter = draft.map(|n| arena.persistent(n, CACHE_LINE).unwrap());
-            let spans = live(model, lines, l, &drafter).unwrap();
+            let spans = live(model, lines, l, &drafter, lane).unwrap();
             assert_eq!(direct_prefix::slot_bytes(&spans), bytes);
             let target = spans[0];
             assert_eq!(target.address(), model.address() + l.weights + l.kv);
             assert_eq!(target.address() + target.bytes(), model.address() + l.gather_offset);
             let rows = model.subspan(l.weights, l.kv).unwrap();
             assert!(!target.overlaps(rows) && !target.overlaps(model.subspan(0, l.weights).unwrap()));
-            assert_eq!(&spans[1..], &[[lines].as_slice(), &drafter].concat()[..]);
+            assert_eq!(&spans[1..], &[[lines].as_slice(), &drafter, &[lane]].concat()[..]);
         }
         // At 1,048,576 positions, where the rest of the plan nearly fills the card, the
         // count gives way to the context with the sizes the plan gives a position.

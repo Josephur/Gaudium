@@ -24,8 +24,8 @@ const COMPACT_SLOTS: u32 =
 const ROPE: u32 = crate::engine::direct_abi::extent(i32::MAX as u32);
 
 const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
-const DS_CTXR_PIN: [u8; 48] = pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b");
-const DS_SOFTR_PIN: [u8; 48] = pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc");
+const DS_CTXR_PIN: [u8; 48] = direct_dflash2::CTX_RING.1;
+const DS_SOFTR_PIN: [u8; 48] = direct_dflash2::SOFTMAX_RING.1;
 
 macro_rules! page {
     ($t:literal) => {
