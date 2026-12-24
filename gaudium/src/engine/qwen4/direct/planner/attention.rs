@@ -114,7 +114,7 @@ impl Attention {
         let mut products = Vec::new();
         if s.batch == 1 && planes {
             let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
-            products = f32_tiles(m, k, live, layout, [64, INDEX_COLUMNS], buffers).map_err(|e| e.to_string())?;
+            products = f32_tiles(m, k, live, layout, [INDEX_ROWS, INDEX_COLUMNS], buffers).map_err(|e| e.to_string())?;
         } else if s.batch == 1 && m > 256 && m.is_multiple_of(64) {
             let chunks = u64::from(m / 64);
             let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
@@ -138,21 +138,27 @@ impl Attention {
                 );
             }
         } else {
+            // (the gathered planes of a batch are read whole)
+            let live = if s.batch == 1 { n.min(u32::try_from(columns).unwrap_or(u32::MAX)) } else { n };
             for i in 0..s.batch {
                 let plane = |x: Span| {
                     let bytes = x.bytes() / s.batch;
                     x.subspan(i * bytes, bytes).map_err(|e| e.to_string())
                 };
-                let (a, b, c) = (plane(a)?, plane(b)?, plane(c)?);
+                let (a, mut b, mut c) = (plane(a)?, plane(b)?, plane(c)?);
+                if live < n {
+                    b = b.subspan(0, u64::from(live) * s.k * 2).map_err(|e| e.to_string())?;
+                    c = c.subspan(0, u64::from(live) * s.m * 4).map_err(|e| e.to_string())?;
+                }
                 products.push(
                     Fp32Gemm::new(
                         m,
                         k,
-                        n,
+                        live,
                         layout,
                         Bf16Matrix::new(a.address(), a.bytes(), k),
                         Bf16Matrix::new(b.address(), b.bytes(), ldb),
-                        Fp32Matrix::new(c.address(), c.bytes(), n),
+                        Fp32Matrix::new(c.address(), c.bytes(), live),
                     )
                     .map_err(|e| e.to_string())?,
                 );
@@ -166,6 +172,9 @@ impl Attention {
 /// Blocks one tile of the index product scores: all the columns a product may have and still be one
 /// tile.
 pub(in super::super) const INDEX_COLUMNS: u32 = 4096;
+/// Query-head rows of one such tile. A launch costs the engines about a microsecond on top of its
+/// arithmetic, which 64 rows by [`INDEX_COLUMNS`] do not outweigh.
+pub(in super::super) const INDEX_ROWS: u32 = 512;
 
 // TODO(rusty-bends-overhaul): Packed rows widen the indexer product in M and add
 // one plane per row and KV head to the gathered products. Each plane keeps the

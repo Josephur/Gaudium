@@ -14,7 +14,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
     worker_arg: "--q4-direct-batch-worker",
     long_name: "Qwen4 Direct batch",
     short_name: "Q4",
-    dense_conversion: false,
+    dense_conversion: true,
     predicted_position: false,
     stock_environment: false,
 };
@@ -32,6 +32,11 @@ pub(crate) fn start_with_grant(
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::qwen4_ple::plan_direct_ple_dir(
+        &cfg.model_dir,
+        cfg.ple_tier,
+        crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg),
+    )?;
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {
         spec.draft_k = lanes::DRAFTS.to_vec();
@@ -40,7 +45,11 @@ pub(crate) fn start_with_grant(
     crate::nic::options::untapped_reason(PROFILE.long_name, "its step taps are not wired yet")?;
     let features = Features { staged: profile, drafter, lanes_draft: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
-        lanes::report(&EngineConfig { lanes, ..cfg.clone() })
+        let report = lanes::report(&EngineConfig { lanes, ..cfg.clone() })?;
+        if let Some(note) = super::decode::quality_note(&report.0) {
+            eprintln!("[gaudium] Qwen4 Direct: {note}");
+        }
+        Ok(report)
     })
 }
 

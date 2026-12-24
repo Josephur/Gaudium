@@ -161,9 +161,14 @@ receives HTTP 400.
 **Compressed media.** Prompt counting and admission inspect image and
 video sizes without opening a compute device. CPU images, animations and
 frame lists can be prepared while waiting for the card. An MP4 video
-requires a model that takes video and the card's video decoder. It may
-hold H.264 (progressive, 8-bit 4:2:0) or HEVC (Main and Main 10), up to
-4096 pixels a side. A file that cannot be decoded gets HTTP 400, and so
+requires a model that takes video and a server started with `--vdec auto`
+or `gaudi2`, which decode it on the card. The default is `--vdec cpu`: MP4
+files get HTTP 400, and the web chat still sends a video as single
+pictures. A damaged video can make a decoder core report a memory error,
+and the driver then resets the card. This was measured with H.264 in
+CABAC coding, which most H.264 files use. The card never decodes it: such
+a file gets HTTP 400. An MP4 may hold H.264 in CAVLC coding (progressive,
+8-bit 4:2:0) or HEVC (Main and Main 10), up to 4096 pixels a side. A file that cannot be decoded gets HTTP 400, and so
 does one whose samples add up to more bytes than the file, or whose
 pictures are larger than its header says. Decoding stops when the client
 hangs up, or with HTTP 400 after 120 seconds. Each frame is resized as
@@ -312,7 +317,8 @@ resumed run. Neither is a decode launch, so the final object omits `aseq` for a 
 
 ### 7.3 Greedy and sampled requests
 
-A request is greedy when its temperature is 0 (or `top_k` 1). Every default method is token-identical to
+A request is greedy when its temperature is 0. (A sampled one cut down to the best token, such as
+`top_k` 1, gives the same reply up to the first exact tie of two tokens.) Every default method is token-identical to
 the engine's own non-speculative run (K = 0) with the same seed: greedy streams equal the greedy K = 0
 stream, sampled ones the sampled K = 0 stream of that seed. A penalised request (presence / frequency /
 repetition penalty or a logit bias) or a constrained one (structured output, strict tools) has its
@@ -329,19 +335,23 @@ the shortlist proves the whole row's pick and read in full otherwise (`shortlist
 The proof holds for greedy requests, and for sampled ones whose `top_k` is 64 at most, when the best
 admitted entries beat every token outside the shortlist after that token's largest possible penalty
 or bias. When the grammar admits no token outside the shortlist, nothing outside it is compared.
-Every other engine decodes such requests at K = 0. Gemma 4 and
-Inkling 2 served one request at a time, and the Qwen4 Direct block verifier on its own process, read
-every row back and pick with the same per-position pick. Gemma 4 and Inkling 2 in lanes run such a
-request in the lanes' batched K = 0 steps, which keep one logits row per slot: the host reads its
-slot's row and picks with the request's own picker (the other slots of the step are unaffected); a
-pick that fails (a grammar with no way on, a non-finite row) ends only that request. A Qwen4 Direct
-worker process refuses such a request (400). Direct Muse Glimmer on one lane keeps its DFlash2
-or DFusion verifier: it reads the verify rows in order, hands each to the request's own picker (the
-server's, across a worker process's socket) and stops the block at the first draft that differs; a
-request that asks only for log probabilities is read the same way. Muse Glimmer batched lanes pick on
+Direct Gemma 4 and Direct Muse Glimmer on one lane keep their drafters too: they read the verify
+rows in order, hand each to the request's own picker (the server's, across a worker process's
+socket) and stop the block at the first draft that differs. A request on one Direct lane that asks
+for log probabilities is read the same way and keeps the drafter; each emitted row is scored once.
+Every other engine decodes such requests at K = 0. Gemma 4 and Inkling 2 on the graph engine, served
+one request at a time, read every row back and pick with the same per-position pick. In lanes they
+run such a request in the lanes' batched K = 0 steps, which keep one logits row per slot: the host
+reads its slot's row and picks with the request's own picker (the other slots of the step are
+unaffected); a pick that fails (a grammar with no way on, a non-finite row) ends only that request.
+Muse Glimmer batched lanes pick on
 the server per lane. Teacher forcing (`force_tokens`) with penalties, a grammar or sampled log
-probabilities is refused there (400). Strict tools and `response_format` beside tools are refused for
-Muse Glimmer by the reply grammar: its tool-call form has no grammar yet.
+probabilities is refused there (400). Strict tools are held to their schemas in the form each model
+writes its calls: parameter blocks, JSON objects, Gemma 4's bare keys and tagged strings, Inkling 2's
+typed blocks and Muse Glimmer's ATEM tags. Two limits of the form are a 400 that says so: a string
+argument with a constraint besides `enum` or `const` (`pattern`, `minLength`) where the form writes
+strings raw (all but the JSON forms), and `response_format` beside tools on Muse Glimmer and Inkling 2,
+whose calls start with a message header.
 
 In Qwen3 / Qwen3.5 / Qwen3.8 lanes, the card picks greedily for such a request (sampling and log-probabilities come from the
 host's picks), so it needs neither the on-card sampler nor a logprob readout. Its lane shares the
@@ -369,7 +379,7 @@ whether the request samples:
 Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
 [Direct DFlash2 worker](g2cfirm.md) also verifies ordinary sampled requests.
 A sampled request on the greedy-only path uses `0`. Constraints and penalties
-keep the Direct DFlash2 label (section 7.3); log probabilities and forced
+and log probabilities keep the Direct DFlash2 label (section 7.3); forced
 tokens on the Direct DFlash2 worker select `0`.
 When `--mme-buckets-v2` is active, the server limits the automatic draft widths
 to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
@@ -640,7 +650,8 @@ panel, the X-ray view) is drawn from these events (`ui.md`).
 
 - `POST /completion` (and `/completions`, `/v1/completions`): `prompt` (text or token ids), the sampling
   fields of section 3, `n_predict` / `max_tokens`, `stream`. The text is generated as is (no template,
-  no reasoning split). `/completion` answers `{"content", "stop_type", "stopping_word",
+  no reasoning split), behind the begin token of a model that has one (Gemma 4, Muse Glimmer);
+  `add_special_tokens: false` leaves that token out, and token ids run as given. `/completion` answers `{"content", "stop_type", "stopping_word",
   "tokens_predicted", "tokens_evaluated", "tokens_cached", "usage", "timings", "gaudium"}` (its stream has
   no `[DONE]` marker); `/completions` and `/v1/completions` answer in the OpenAI text-completion shape
   (`choices[].text`).

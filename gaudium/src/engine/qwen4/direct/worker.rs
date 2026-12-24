@@ -120,6 +120,8 @@ fn command(profile: Option<&Path>) -> Command {
         crate::engine::qwen3::direct::BLOCK_GDN_ENV,
         // The positions wide prompt steps read in place.
         super::multi::in_place::ENV,
+        // Unused host prompt-cache budget passed to Direct workers.
+        crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {
@@ -193,6 +195,11 @@ pub(crate) fn start(
     }
     spec.moe_routed = true;
     decode::resolve_formats(cfg, &mut spec)?;
+    crate::engine::qwen4_ple::plan_direct_ple_dir(
+        &cfg.model_dir,
+        cfg.ple_tier,
+        crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg),
+    )?;
     // Decide in the parent so per-alias declines appear in /props. Only
     // the features selected for this model may be configured in the child.
     let plan = DirectPlan::new(
@@ -255,7 +262,22 @@ fn spawn(
         .stdin(Stdio::from(OwnedFd::from(socket)))
         .stdout(Stdio::from(coefficients(h6)?));
     crate::engine::direct_owner::configure(&mut cmd, lease)?;
-    crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0);
+    let ple_bytes = if q3 {
+        0
+    } else {
+        crate::engine::qwen4_ple::direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
+    };
+    let ple_fits = crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), ple_bytes);
+    // If `hostmem::share` decided the full table cannot fit beside a named --cache-ram + ROOM,
+    // keep automatic placement on disk to match the shared host-memory decision.
+    let mut cfg_owned;
+    let cfg = if !q3 && ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
+        cfg_owned = cfg.clone();
+        cfg_owned.ple_tier = "nvme".parse().ok();
+        &cfg_owned
+    } else {
+        cfg
+    };
     link.tag(if lease.is_some() { OPEN_QUEUED } else { OPEN })
         .and_then(|_| link.send(VERSION))
         .map_err(|e| e.to_string())?;

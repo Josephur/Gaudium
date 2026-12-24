@@ -13,6 +13,7 @@
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 pub(super) use crate::engine::insight::{chain_out, Handing, Launch, Path, SlotStep, Want};
+use crate::core::kv_cache::KvDtype;
 use crate::verified as v;
 
 /// The description of this engine's step tensors for a model.
@@ -33,8 +34,7 @@ pub(super) fn tap_model(d: &G4Dims) -> TapModel {
         gq: d.nh / nkv.max(1),
         dh,
         query_order: tapl::QueryOrder::HeadGroupRows,
-        // (the engine keeps BF16 keys only)
-        kv_dtype: crate::core::kv_cache::KvDtype::KvBf16,
+        kv_dtype: if d.kv8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 },
         kv_chunk: G4_CHUNK,
         // the hidden state the final norm reads (a NaN or an infinity any layer makes reaches it)
         watchdog_unit: units.saturating_sub(1),

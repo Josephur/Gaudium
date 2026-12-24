@@ -13,8 +13,8 @@ use crate::verified::prompt_token_ok;
 /// The prompt of a completion request, as the client gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CompletionPrompt {
-    /// Text, tokenised with the model's tokenizer (special-token text is matched); no chat
-    /// template and no beginning-of-sequence token are added.
+    /// Text, tokenised with the model's tokenizer (special-token text is matched), behind the
+    /// token the model starts every text with ([`begun`]); no chat template is added.
     Text(String),
     /// Token ids, run as given (each checked against the model, [`prompt_ids`]).
     Ids(Vec<u64>),
@@ -26,6 +26,8 @@ pub(super) struct CompletionRequest {
     pub prompt: CompletionPrompt,
     /// The generation limit (`max_tokens`, else the native `n_predict`); `None`: none named.
     pub max_tokens: Option<u64>,
+    /// `add_special_tokens` (default true): a text prompt starts with the model's begin token.
+    pub add_special: bool,
     /// Fields accepted but not applied.
     pub ignored: Vec<String>,
 }
@@ -40,6 +42,7 @@ const APPLIED: &[&str] = &[
     "stream_options",
     "max_tokens",
     "n_predict",
+    "add_special_tokens",
     "stop",
     "temperature",
     "top_p",
@@ -83,6 +86,10 @@ pub(super) fn parse(body: &JsonValue, native: bool) -> Result<CompletionRequest,
         },
         _ => n_predict(body.get("n_predict"))?,
     };
+    let add_special = match body.get("add_special_tokens") {
+        None | Some(JsonValue::Null) => true,
+        Some(v) => v.as_bool().ok_or("'add_special_tokens' must be true or false")?,
+    };
     let mut ignored = Vec::new();
     for (k, v) in fields {
         if APPLIED.contains(&k.as_str()) || is_default(k, v) || (!native && k == "logprobs") {
@@ -102,8 +109,20 @@ pub(super) fn parse(body: &JsonValue, native: bool) -> Result<CompletionRequest,
     Ok(CompletionRequest {
         prompt,
         max_tokens,
+        add_special,
         ignored,
     })
+}
+
+/// A text prompt's ids behind the model's begin token: models that name one were trained with it
+/// ahead of every text and write noise without it. A text that already starts with it keeps one.
+// TODO(rusty-bends-overhaul): the ids start with `begin` exactly once more than the text's rest does,
+// and the text's own ids follow unchanged.
+pub(super) fn begun(begin: Option<i32>, mut ids: Vec<i32>) -> Vec<i32> {
+    if let Some(b) = begin.filter(|b| ids.first() != Some(b)) {
+        ids.insert(0, b);
+    }
+    ids
 }
 
 /// The OpenAI shape's `logprobs`: `Some(n)` asks for every token's log-probability with its
@@ -270,6 +289,17 @@ mod tests {
 
     fn native_req(body: &str) -> Result<CompletionRequest, String> {
         parse(&parse_json(body).unwrap(), true)
+    }
+
+    #[test]
+    fn a_text_prompt_starts_with_the_models_begin_token_once() {
+        assert_eq!(begun(Some(2), vec![5, 6]), [2, 5, 6]);
+        assert_eq!(begun(Some(2), vec![2, 5]), [2, 5]);
+        assert_eq!(begun(None, vec![5]), [5]);
+        let add = |b: &str| parse(&crate::json::parse_json(b).unwrap(), false).map(|r| (r.add_special, r.ignored));
+        assert_eq!(add(r#"{"prompt":"x"}"#), Ok((true, vec![])));
+        assert_eq!(add(r#"{"prompt":"x","add_special_tokens":false}"#), Ok((false, vec![])));
+        assert!(add(r#"{"prompt":"x","add_special_tokens":"no"}"#).is_err());
     }
 
     #[test]

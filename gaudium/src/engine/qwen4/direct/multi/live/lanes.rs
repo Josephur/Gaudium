@@ -13,13 +13,13 @@
 //! - **Idle lanes** write a row behind the ones they keep (`parked`).
 //!
 //! With a drafter there is no batched step. Each lane has the verify steps and the drafter of a
-//! one-lane load, bound to its own copy of all that lies behind the weights, and the lanes that write
-//! take turns ([`Apart`]).
+//! one-lane load, bound to its own copy of all that lies behind the weights ([`Apart`]). Two lanes that
+//! write share a verify step over the rows of both, on those same copies; one alone takes its own.
 use super::*;
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane as ServerLane},
     direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply as Answered, Serve},
-    direct_lanes::{self, LaneEngine, LaneLoop, LaneStage, StagePairs, Stride, Verified},
+    direct_lanes::{self, Ask, LaneEngine, LaneLoop, LaneStage, StagePairs, Stride, Verified},
     direct_owner::{self, LaneViews},
     lane_reuse::Kept,
     qwen3::prefix_cache::PrefixStats,
@@ -37,16 +37,19 @@ const CHUNKS: u64 = 16;
 enum Decode {
     /// In one step of a row a lane, whose layout stands on that of the prompt programs.
     Together(Box<RowsPlan>),
-    /// One lane at a time.
+    /// In verify steps of a lane, or of two on the same caches.
     Apart(Apart),
 }
 
-/// Lanes that take turns. Behind the one-lane layout lies the own part of the staging's drafter,
+/// Lanes that draft. Behind the one-lane layout lies the own part of the staging's drafter,
 /// then lane by lane a copy of all behind the layout's weights with a drafter's own part.
 struct Apart {
     max_ctx: u64,
     /// Bytes of the drafter: its weights, the own part of one lane, what the lanes share.
     drafter: [u64; 3],
+    /// The verify steps two lanes share, on the caches of both ([`RowsPlan::build_paired_ctx`]; none
+    /// with more lanes than two, whose own steps take the command pages).
+    shared: Vec<RowsPlan>,
 }
 
 impl Apart {
@@ -95,6 +98,11 @@ impl LanePlan {
             Decode::Together(step) => Some(step),
             Decode::Apart(_) => None,
         }
+    }
+
+    /// Every step but those of the one-lane widths.
+    pub(super) fn steps(&self) -> impl Iterator<Item = &RowsPlan> {
+        self.step().into_iter().chain(self.apart().into_iter().flat_map(|a| &a.shared))
     }
 
     fn apart(&self) -> Option<&Apart> {
@@ -264,7 +272,9 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
             for t in VERIFY {
                 plans.push(RowsPlan::build_replay_ctx(spec, t, ctx)?);
             }
-            LanePlan::of(Decode::Apart(Apart { max_ctx: ctx, drafter }), &plans[0].layout, lanes as usize, slots)?
+            let shared = SHARED.iter().filter(|_| lanes == 2);
+            let shared = shared.map(|&t| RowsPlan::build_paired_ctx(spec, t, ctx, &plans[0].layout)).collect::<std::result::Result<_, _>>()?;
+            LanePlan::of(Decode::Apart(Apart { max_ctx: ctx, drafter, shared }), &plans[0].layout, lanes as usize, slots)?
         }
     };
     let memory = |plans: &[RowsPlan], arena| Memory::of(spec, Path::new(""), None, plans, None, None, 0, Default::default(), arena, Some(&plan), 0);
@@ -273,7 +283,7 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
         // (counting the routes of a step lowers all of it; the caller refuses this plan by its size)
         return Ok((plans, plan, least));
     }
-    let step_routes = plan.step().map_or(Ok(0), route_bytes)?;
+    let step_routes = plan.steps().map(route_bytes).sum::<Result<u64>>()?;
     let fits = |arena| {
         move |plans: &[RowsPlan]| {
             let routes = plans.iter().map(route_bytes).sum::<Result<u64>>()? + step_routes;
@@ -292,14 +302,18 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
     Ok((plans, plan, memory))
 }
 
-fn model_spec(cfg: &EngineConfig) -> Answered<ModelSpec> {
+/// The checkpoint in the weight formats of `cfg`, and what converts them.
+fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    Ok(spec)
+    let fp8 = super::super::super::decode::direct_precision(cfg, &mut spec, None).map_err(|e| e.to_string())?;
+    Ok((spec, fp8))
 }
 
 /// Rows of the steps of a lane that drafts, and the drafts they verify.
 const VERIFY: [u64; 4] = [1, 2, 4, 8];
+/// Rows of each lane in the steps two lanes share.
+const SHARED: [u64; 2] = [2, 4];
 pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [1, 3, 7];
 
 /// What a lane's next verify step reads: its last token, then drafts. `drafts`: the drafter's, the last
@@ -371,7 +385,7 @@ impl Setup {
         let (plans, plan, Memory { scratch, config, report, .. }) =
             plans(spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), cfg.prefix_slots, drafter_bytes(cfg, spec)?)?;
         let (in_place, libraries) = kernels(&plans, pins, true)?;
-        let step = plan.step().map(|step| proof(step, pins, false)).transpose()?;
+        let steps = plan.steps().map(|step| proof(step, pins, false)).collect::<Result<_>>()?;
         let draft = drafter_dir(cfg).map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
         if draft.as_ref().map(speculate::Plans::memory) != plan.apart().map(|a| a.drafter) {
             return Err("the drafter of the lanes differs from its plan".into());
@@ -388,7 +402,7 @@ impl Setup {
             parked: Default::default(),
             // (a block of several wide tiles is one lane's: never measured with more)
             block: None,
-            lanes: Some((plan, step)),
+            lanes: Some((plan, steps)),
             config,
             report,
         })
@@ -427,8 +441,8 @@ enum Row {
 enum Decoder<'b> {
     /// A step of a row a lane.
     Together(Pair<'b>),
-    /// Verify steps of their own, with the drafter.
-    Apart(Vec<Turn<'b>>),
+    /// Verify steps of their own, with the drafter, and those two lanes share.
+    Apart(Vec<Turn<'b>>, Vec<Pair<'b>>),
 }
 
 /// The verify steps and the drafter of one lane, and where it stands.
@@ -438,8 +452,20 @@ struct Turn<'b> {
     /// The drafts behind the last step, its last token first, and the rows worth verifying (empty: no
     /// step has run yet).
     next: (Vec<i32>, usize),
-    /// The last step: its rows and its parity.
-    last: (Vec<i32>, Vec<i32>, bool),
+    last: Last,
+}
+
+/// The last verify step of a lane.
+#[derive(Default)]
+struct Last {
+    /// Its rows, and the greedy token behind each.
+    input: Vec<i32>,
+    greedy: Vec<i32>,
+    odd: bool,
+    /// Whether another lane shared it.
+    shared: bool,
+    /// Whether rows of the other lane's width follow this one's own.
+    padded: bool,
 }
 
 /// The engine behind the shared lane loop.
@@ -455,25 +481,25 @@ struct Lanes<'a, 'b> {
     widths: Vec<usize>,
     /// The parity of the next step, the same for every lane.
     odd: bool,
+    /// Whether the last verify step left a lane out for the side its state is on.
+    regroups: bool,
     /// Where each lane's prompt stands in the staging, and later its embedding context.
     at: Vec<Lane>,
     out: Row,
-    /// The lane of the last verify step.
-    turn: Option<usize>,
 }
 
 impl<'a, 'b> Lanes<'a, 'b> {
     fn prepare(mut model: Resident<'a, 'b>, setup: &'b Setup, store: &SafetensorsStore) -> Result<Self> {
-        let (plan, lib) = setup.lanes.as_ref().ok_or("a load of one lane")?;
+        let (plan, libs) = setup.lanes.as_ref().ok_or("a load of one lane")?;
         let one = &setup.plans[0].layout;
         let pages = model.session.s.free_command_pages();
-        let decoder = match (&plan.decode, lib) {
-            (Decode::Together(step), Some(lib)) => {
+        let decoder = match (&plan.decode, &libs[..]) {
+            (Decode::Together(step), [lib]) => {
                 let s = &mut model.session;
                 let auth = lib.authenticate(rows::Rows::new(step.rows.min(8).try_into()?)?)?;
                 Decoder::Together(Pair::build(s.s, s.lease, s.buf, step, &auth, false).map_err(|e| format!("Direct lanes step: {e}"))?)
             }
-            (Decode::Apart(apart), None) => Self::apart(&mut model, setup, plan, apart, store)?,
+            (Decode::Apart(apart), libs) => Self::apart(&mut model, setup, plan, apart, libs, store)?,
             _ => return Err("the lanes' step and its kernels differ".into()),
         };
         let s = &mut model.session;
@@ -494,7 +520,10 @@ impl<'a, 'b> Lanes<'a, 'b> {
             plan.max_ctx(),
             match &plan.decode {
                 Decode::Together(step) => format!("steps of {} rows", step.rows),
-                Decode::Apart(_) => format!("each with verify steps of {VERIFY:?} rows and the drafter"),
+                Decode::Apart(apart) => format!(
+                    "each with verify steps of {VERIFY:?} rows and the drafter, two lanes in one step of {:?} rows",
+                    apart.shared.iter().map(|p| p.rows).collect::<Vec<_>>()
+                ),
             },
             kept.slots,
             kept.state as f64 / (1u64 << 30) as f64,
@@ -509,8 +538,8 @@ impl<'a, 'b> Lanes<'a, 'b> {
             widths: loaded.into_iter().map(|t| t as usize).collect(),
             at: vec![fresh; plan.lanes],
             odd: false,
+            regroups: false,
             out: Row::Step(false),
-            turn: None,
             model,
             plan,
             decoder,
@@ -521,7 +550,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// The verify steps of every lane, and the drafter: a device for each lane, and that of the staging,
     /// whose context programs the prompt widths bring.
-    fn apart(model: &mut Resident<'a, 'b>, setup: &'b Setup, plan: &LanePlan, apart: &Apart, store: &SafetensorsStore) -> Result<Decoder<'b>> {
+    fn apart(model: &mut Resident<'a, 'b>, setup: &'b Setup, plan: &LanePlan, apart: &'b Apart, libs: &[Library], store: &SafetensorsStore) -> Result<Decoder<'b>> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let s = &mut model.session;
         let span = s.buf.model.span();
@@ -530,17 +559,27 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let mut pairs: Vec<Vec<Pair<'b>>> = targets.iter().map(|_| Vec::new()).collect();
         for (p, lib) in setup.plans.iter().zip(&setup.libraries).filter(|(p, _)| VERIFY.contains(&p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.try_into()?)?)?;
-            let made = Pair::of_lanes(s.s, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], false, &targets)
+            let made = Pair::of_lanes(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], false, &targets)
                 .map_err(|e| format!("Direct lanes T{}: {e}", p.rows))?;
             pairs.iter_mut().zip(made).for_each(|(all, pair)| all.push(pair));
         }
+        let mut shared = Vec::new();
+        for (p, lib) in apart.shared.iter().zip(libs) {
+            let auth = lib.authenticate(rows::Rows::new(p.rows.try_into()?)?)?;
+            let &[a, b] = &targets[..] else { return Err("a step of two lanes with other lanes".into()) };
+            // (the lanes of a step have one parity: `Lanes::verify`)
+            let bound = p.bind_lanes(span, [a, b], [false; 2], s.buf.scratch.span())?;
+            let made = Pair::of_bindings(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, false, &[false, true], false, &[bound])
+                .map_err(|e| format!("Direct lanes shared T{}: {e}", p.rows))?;
+            shared.extend(made);
+        }
         let parts: Vec<Span> = [apart.staging(one, span)?].into_iter().chain(owns.iter().map(|o| o[1])).collect();
-        let (staging, devices) = drafter.prepare_lanes(s, &parts, &pairs).map_err(|e| format!("Direct lanes DFlash2: {e}"))?;
+        let (staging, devices) = drafter.prepare_lanes(s, &parts, &pairs, &shared).map_err(|e| format!("Direct lanes DFlash2: {e}"))?;
         s.live.set_notes("loading DFlash2 weights");
         drafter.load(s, devices.first().ok_or("a drafter of no lane")?, model.spec, store)?;
         model.draft = Proposer::Flash(Box::new(staging));
         let turn = |(pairs, drafter)| Turn { pairs, drafter, next: Default::default(), last: Default::default() };
-        Ok(Decoder::Apart(pairs.into_iter().zip(devices).map(turn).collect()))
+        Ok(Decoder::Apart(pairs.into_iter().zip(devices).map(turn).collect(), shared))
     }
 
     /// The lane at the start of a prompt whose first `rows` rows are read.
@@ -555,7 +594,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
     fn step(&self) -> Result<&Pair<'b>> {
         match &self.decoder {
             Decoder::Together(step) => Ok(step),
-            Decoder::Apart(_) => Err("lanes without a step of their own rows".into()),
+            Decoder::Apart(..) => Err("lanes without a step of their own rows".into()),
         }
     }
 
@@ -593,57 +632,114 @@ impl LaneEngine for Lanes<'_, '_> {
     fn method_of(&self, params: &GenParams) -> &'static str {
         match self.draft_widths(params).as_slice() {
             [] => self.method(),
-            [1] => "dflash2 K=1 BF16 Direct-SCAL lanes",
-            [3] => "dflash2 K=3 BF16 Direct-SCAL lanes",
-            [7] => "dflash2 K=7 BF16 Direct-SCAL lanes",
-            _ => "dflash2 K=1,3,7 BF16 Direct-SCAL lanes",
+            [1] => "dflash2 K=1 Direct-SCAL lanes",
+            [3] => "dflash2 K=3 Direct-SCAL lanes",
+            [7] => "dflash2 K=7 Direct-SCAL lanes",
+            _ => "dflash2 K=1,3,7 Direct-SCAL lanes",
         }
     }
 
     fn drafts(&self) -> bool {
-        matches!(self.decoder, Decoder::Apart(_))
+        matches!(self.decoder, Decoder::Apart(..))
     }
 
-    // TODO(rusty-bends-overhaul): the step starts at the lane's own row with its last token and ends
+    // Two lanes share a step when both have room for its rows and their states lie on the same side: a
+    // lane's own step changes its side, so lanes that differ do once, when the second joins.
+    // TODO(rusty-bends-overhaul): the step starts at each lane's own row with its last token and ends
     // inside the context, and what the staging expects next stays with it.
-    fn verify(&mut self, lane: usize, last: i32, pos: usize, left: usize, params: &GenParams) -> Result<Verified> {
-        let widths = self.draft_widths(params);
-        let Decoder::Apart(turns) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
-        let (turn, at) = (turns.get_mut(lane).ok_or("no such lane")?, &mut self.at[lane]);
-        if at.pos != pos {
-            return Err(format!("the lane's state is behind row {}", at.pos).into());
+    fn verify(&mut self, asks: &[Ask<'_>]) -> Result<Vec<Verified>> {
+        let widths: Vec<Vec<u64>> = asks.iter().take(2).map(|ask| self.draft_widths(ask.params)).collect();
+        let Decoder::Apart(turns, steps) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
+        for ask in asks.iter().take(2) {
+            if turns.len() <= ask.lane || self.at[ask.lane].pos != ask.pos {
+                return Err(format!("lane {} asks for row {}, its state is behind another", ask.lane, ask.pos).into());
+            }
         }
-        let (drafts, best) = std::mem::take(&mut turn.next);
-        let input = verify_block(last, &drafts, best, &widths, left, at.limit - pos)?;
+        self.regroups = false;
+        let limit = self.plan.max_ctx() as usize;
+        let block = |ask: &Ask<'_>, turn: &Turn<'_>, widths: &[u64], best: usize| {
+            verify_block(ask.last, &turn.next.0, best.max(turn.next.1), widths, ask.left, limit - ask.pos)
+        };
         let s = &mut self.model.session;
         s.lease.before_program()?;
+        if let [a, b, ..] = asks {
+            let both = [(a, &widths[0]), (b, &widths[1])];
+            let mut inputs = both.map(|(ask, w)| block(ask, &turns[ask.lane], w, 0));
+            let mut rows = 0;
+            for input in &inputs {
+                rows = rows.max(input.as_ref().map_err(|e| e.to_string())?.len());
+            }
+            // (the narrowest shared step that has every row, or else the widest)
+            let step = steps.iter().find(|p| p.plan.rows as usize >= 2 * rows).or(steps.last());
+            let step = step.filter(|p| [a, b].iter().all(|ask| ask.pos + p.plan.rows as usize / 2 <= limit));
+            // (one step of the first lane, and their states are on one side)
+            self.regroups = step.is_some() && self.at[a.lane].odd != self.at[b.lane].odd;
+            let step = step.filter(|_| !self.regroups);
+            if let Some(step) = step {
+                let t = step.plan.rows as usize / 2;
+                // the other's rows cost a lane nothing: it verifies as many of its own drafts
+                for (input, (ask, w)) in inputs.iter_mut().zip(both) {
+                    *input = block(ask, &turns[ask.lane], w, t);
+                }
+                let mut used = [0; 2];
+                let mut full = [const { Vec::new() }; 2];
+                for (j, input) in inputs.into_iter().enumerate() {
+                    let mut input = input?;
+                    used[j] = input.len().min(t);
+                    input.resize(t, both[j].0.last);
+                    full[j] = input;
+                }
+                let [la, lb] = self.at.get_disjoint_mut([a.lane, b.lane])?;
+                let odd = la.odd;
+                let greedy = s.step_shared(step, [la, lb], [&full[0], &full[1]])?;
+                let mut out = Vec::new();
+                for (((ask, input), greedy), used) in [a, b].into_iter().zip(full).zip(greedy).zip(used) {
+                    out.push(Verified { input: input[..used].to_vec(), greedy: greedy[..used].to_vec() });
+                    let turn = &mut turns[ask.lane];
+                    turn.next = Default::default();
+                    turn.last = Last { padded: used < t, input, greedy, odd, shared: true };
+                }
+                return Ok(out);
+            }
+        }
+        let ask = asks.first().ok_or("a step of no lane")?;
+        let (turn, at) = (&mut turns[ask.lane], &mut self.at[ask.lane]);
+        let input = block(ask, turn, &widths[0], 0)?;
+        turn.next = Default::default();
         let ahead = s.ahead.take();
         std::mem::swap(&mut s.pairs, &mut turn.pairs);
         let done = s.step(at, &input);
         std::mem::swap(&mut s.pairs, &mut turn.pairs);
         s.ahead = ahead;
         let greedy = done?.tokens;
-        turn.last = (input.clone(), greedy.clone(), at.odd);
-        self.turn = Some(lane);
-        Ok(Verified { input, greedy })
+        turn.last = Last { input: input.clone(), greedy: greedy.clone(), odd: at.odd, shared: false, padded: false };
+        Ok(vec![Verified { input, greedy }])
     }
 
-    fn verified_row(&mut self, row: usize) -> Result<Vec<u8>> {
-        let turn = self.turn.ok_or("no verify step has run")?;
-        let Decoder::Apart(turns) = &self.decoder else { return Err("lanes without verify steps".into()) };
-        let (input, _, odd) = &turns[turn].last;
-        let pair = turns[turn].pairs.iter().find(|p| p.plan.rows == input.len() as u64).ok_or("missing readout width")?;
-        let span = request::logits_row(pair.bindings.tensor("logits", *odd)?, input.len(), row)?;
+    fn regroups(&self) -> bool {
+        self.regroups
+    }
+
+    fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
+        let Decoder::Apart(turns, steps) = &self.decoder else { return Err("lanes without verify steps".into()) };
+        let turn = turns.get(lane).ok_or("no such lane")?;
+        let (last, t) = (&turn.last, turn.last.input.len());
+        let of = |pairs: &[Pair<'_>], rows: usize, name: &str| -> Result<Span> {
+            let pair = pairs.iter().find(|p| p.plan.rows == rows as u64).ok_or("missing readout width")?;
+            Ok(pair.bindings.tensor(name, last.odd)?)
+        };
+        let logits = if last.shared { of(steps, 2 * t, &format!("s{lane}_logit_col"))? } else { of(&turn.pairs, t, "logits")? };
+        let span = request::logits_row(logits, t, row)?;
         self.read(span)
     }
 
-    // The drafter reads the step's activations, which the next program of any lane writes over: it runs
-    // before the next lane's step.
+    // The drafter reads the step's activations, which the next step of any lane writes over: it runs
+    // before that.
     fn verify_done(&mut self, lane: usize, picked: &[i32], left: usize, params: &GenParams) -> Result<()> {
         let widths = self.draft_widths(params);
-        let Decoder::Apart(turns) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
+        let Decoder::Apart(turns, _) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
         let (turn, at, s) = (&mut turns[lane], &mut self.at[lane], &mut self.model.session);
-        let (input, greedy, _) = std::mem::take(&mut turn.last);
+        let Last { input, greedy, shared, padded, .. } = std::mem::take(&mut turn.last);
         let n = picked.len();
         if n == 0 || n > input.len() || picked[..n - 1] != input[1..n] {
             return Err("picks that are not the step's".into());
@@ -651,8 +747,10 @@ impl LaneEngine for Lanes<'_, '_> {
         if input.len() > 1 && !widths.is_empty() {
             let mut reply = Reply { tokens: greedy, count: n, repicked: false };
             picked.iter().enumerate().for_each(|(row, &id)| reply.replace(row, id));
+            // (the card may have accepted rows this lane did not ask for)
+            reply.repicked |= padded;
             s.lease.before_program()?;
-            let drafts = turn.drafter.propose(s, at, &reply, n, false, false)?;
+            let drafts = turn.drafter.propose(s, at, &reply, n, false, false, shared)?;
             let best = turn.drafter.choose(s, input.len(), left)?;
             turn.next = (drafts, best);
         }
@@ -702,7 +800,7 @@ impl LaneEngine for Lanes<'_, '_> {
         }
         if let Proposer::Flash(drafter) = &self.model.draft {
             // (its proposal behind the prompt's last row is the lane's first step's)
-            drafter.propose(s, &at, &reply, n, true, true)?;
+            drafter.propose(s, &at, &reply, n, true, true, false)?;
         }
         at.advance(&input, n, true)?;
         if n == input.len() {
@@ -723,7 +821,7 @@ impl LaneEngine for Lanes<'_, '_> {
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
         self.model.session.lease.before_program()?;
         self.stage.done(self.model.session.s, lane, rows, landing(self.odd))?;
-        if let Decoder::Apart(turns) = &mut self.decoder {
+        if let Decoder::Apart(turns, _) = &mut self.decoder {
             // (the control word of its own steps is another lane's prompt's or older)
             self.at[lane].device_rp_first = None;
             turns[lane].next = Default::default();
@@ -786,15 +884,23 @@ impl LaneEngine for Lanes<'_, '_> {
             }
             tokens[lane] = token;
         }
-        // The rows of every lane are asked for before the first is waited for.
+        // The rows of every active lane are looked up together so all disk misses run in parallel.
         let table = &s.ple.tables[0].1;
-        let steps = |lane: &usize| cursors[*lane] >= 0;
-        table.request((0..b).filter(steps).map(|lane| (&self.at[lane].ctx, &tokens[lane..=lane])));
-        for lane in (0..b).filter(steps) {
-            let (l, token) = (&mut self.at[lane], tokens[lane]);
-            table.lookup_bf16_bytes(&l.ctx, &[token], &mut ple[lane * 4096..(lane + 1) * 4096])?;
-            l.ctx.advance(&[token]);
-            l.pos += 1;
+        let active_lanes: Vec<usize> = (0..b).filter(|lane| cursors[*lane] >= 0).collect();
+        if !active_lanes.is_empty() {
+            let batch_inputs: Vec<(&PleContext, &[i32])> = active_lanes
+                .iter()
+                .map(|&lane| (&self.at[lane].ctx, &tokens[lane..=lane]))
+                .collect();
+            let mut batch_out = vec![0u8; active_lanes.len() * 4096];
+            table.lookup_batch_bf16_bytes(&batch_inputs, &mut batch_out)?;
+            for (k, &lane) in active_lanes.iter().enumerate() {
+                ple[lane * 4096..(lane + 1) * 4096]
+                    .copy_from_slice(&batch_out[k * 4096..(k + 1) * 4096]);
+                let (l, token) = (&mut self.at[lane], tokens[lane]);
+                l.ctx.advance(&[token]);
+                l.pos += 1;
+            }
         }
         super::super::super::finite(&[&ple])?;
         let odd = self.odd;
@@ -913,7 +1019,9 @@ impl LaneServer for Server<'_, '_> {
 /// process that holds the card's queue for this one.
 pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: Serve<'_>) -> Answered<()> {
     use super::super::batch::{load_h6, open_compact_session, open_ple, verify_h6};
-    let spec = model_spec(cfg)?;
+    let (spec, fp8) = model_spec(cfg)?;
+    let ple_prefix_reserve = crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg);
+    crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
     let (cfg, _) = planned(cfg, &spec)?;
     let setup = Setup::lanes(&spec, &cfg.kernels_dir, &cfg).map_err(|e| e.to_string())?;
     let store = SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
@@ -928,14 +1036,18 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     let mut session = open_compact_session(setup.config, &lease)?;
     let served = (|| -> Result<()> {
         session.install_h6(&coefficients)?;
-        let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &packed::Fp8Source::default(), None, &cfg.kernels_dir)?;
+        let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &fp8, None, &cfg.kernels_dir)?;
         let engine = Lanes::prepare(model, &setup, &store)?;
         lease.before_program()?;
         live.set_phase("idle", "Direct-SCAL lanes ready");
+        if let Err(e) = ple.start_direct_ram(cfg.ple_tier.unwrap_or_default(), ple_prefix_reserve) {
+            eprintln!("[gaudium] PLE background RAM loader not started: {e}");
+        }
         let mut server = Server { lanes: LaneLoop::new(&engine), engine, ledger: setup.report.totals() };
         serve(&mut server)?;
         server.engine.model.session.verify()
     })();
+    ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL lanes");
     let closed = session.close();
     direct_owner::finish_command(served.map_err(|e| e.to_string()), closed)
@@ -943,7 +1055,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
 
 /// The plan for [`plan_report`] of a model directory.
 pub(crate) fn report(cfg: &EngineConfig) -> Answered<(ModelSpec, MemReport, u64)> {
-    let spec = model_spec(cfg)?;
+    let (spec, _) = model_spec(cfg)?;
     let (report, total) = plan_report(cfg, &spec)?;
     Ok((spec, report, total))
 }
@@ -959,12 +1071,18 @@ mod tests {
         spec
     }
 
+    /// The checkpoint as `--precision fp8` (`dense`) or `hybrid-moe-fp8` loads it.
+    fn fp8(dense: bool) -> ModelSpec {
+        let spec = super::super::super::super::decode::resolved_fp8_spec(dense);
+        assert!(spec.moe_routed && spec.fp8_moe_experts && spec.fp8_weights == dense);
+        spec
+    }
+
     /// The step of the lanes reads the weights where the prompt programs do, and writes nothing of
     /// theirs: every lane's caches and states, and every place for a state, are bytes of their own.
     #[test]
     fn the_lanes_share_the_weights_and_own_everything_they_write() {
-        let spec = spec();
-        for (lanes, ctx, slots) in [(3, 8192, 3), (2, 262_144, 0)] {
+        for (spec, lanes, ctx, slots) in [(spec(), 3, 8192, 3), (fp8(true), 2, 262_144, 0)] {
             let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, None).unwrap();
             let one = &widths[0].layout;
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();
@@ -1016,15 +1134,16 @@ mod tests {
     /// its steps read the state where the copies put it, and the plan counts every byte.
     #[test]
     fn lanes_that_draft_share_the_weights_alone() {
-        let spec = spec();
         let drafter = [1200 << 20, 12 << 20, 21 << 20];
-        for (lanes, ctx, slots) in [(2, 131_072, 3), (4, 8192, 1)] {
+        for (spec, lanes, ctx, slots) in [(fp8(true), 2, 131_072, 3), (fp8(false), 4, 8192, 1)] {
             let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, Some(drafter)).unwrap();
             assert_eq!(widths.iter().map(|p| p.rows).collect::<Vec<_>>(), [64, 1, 2, 4, 8, 32, 512]);
             assert!(plan.step().is_none() && memory.planned() <= hbm_limit().unwrap());
             assert!(memory.report.matches_plan(memory.planned()) && memory.report.unclassified().is_empty());
-            assert!(widths.iter().map(|p| route_bytes(p).unwrap()).sum::<u64>() <= ROUTE_ARENA);
+            assert!(widths.iter().chain(plan.steps()).map(|p| route_bytes(p).unwrap()).sum::<u64>() <= ROUTE_ARENA);
             let (one, apart) = (&widths[0].layout, plan.apart().unwrap());
+            assert_eq!(plan.steps().map(|p| p.rows).collect::<Vec<_>>(), if lanes == 2 { vec![4, 8] } else { vec![] });
+            assert!(plan.steps().all(|p| p.scratch_bytes <= memory.scratch));
             let added: u64 = plan.lines(one).iter().map(|l| l.3).sum();
             assert_eq!(added, plan.model_bytes(one) - one.bytes());
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();

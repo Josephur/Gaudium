@@ -416,7 +416,10 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         }
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
-            (cfg.vision_max_patches > 0 && !embeds, "images (--no-vision, or --model-vision <id>=off, serves its text)"),
+            (
+                cfg.vision_max_patches > 0 && !embeds && VisionSpec::from_model_dir(&cfg.model_dir).is_err(),
+                "images (it has no vision tower: --no-vision, or --model-vision <id>=off, serves its text)",
+            ),
         ];
         let missing: Vec<_> = missing.iter().filter(|(on, _)| *on).map(|(_, what)| *what).collect();
         if !missing.is_empty() {

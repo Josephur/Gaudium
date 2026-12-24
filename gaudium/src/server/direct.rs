@@ -44,19 +44,31 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::Qwen4 { .. })))
     }
 
-    // A DFlash2 worker can preview a greedy or sampled block without
-    // accepting a grammar or penalty inside that block.
+    // A one-lane worker hands over the drafts of each step: ahead of the pass that verifies them, or
+    // on Gemma 4, whose drafts and pass are one submission, ahead of its tokens. Several lanes have
+    // no link for them (`direct_batch_worker::lane_refusal`), whether they draft or not.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id) || self.q4_worker(id)
+        self.dspine_worker(id)
+            || self.q4_worker(id)
+            || matches!(self, Self::Aliases(r) if matches!(r.get(id), Some(aliases::Route::Glimmer { .. } | aliases::Route::Gemma4 { .. })))
     }
 
-    // The DSpine owners and the one-lane Qwen4 owners (in process, or a worker whose parent
-    // picks) compare each proposal with the actual target pick, including a grammar or
-    // penalty applied on the host.
+    // A Direct lane verifies a drafted block against the actual target picks, row by row and
+    // in order: the request's own picker applies its penalties, bias and grammar to each row
+    // and records the row's log probabilities. So such a request keeps the drafter.
+    // (of the batched lanes only Qwen4's take one)
+    // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
+    // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
-        matches!(self, Self::DSpine { .. } | Self::Direct(_))
-            || self.dspine_worker(id)
-            || self.q4_worker(id)
+        use aliases::Route;
+        match self {
+            Self::DSpine { .. } | Self::Direct(_) => true,
+            Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
+                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } => true,
+                Route::Q3Batch { .. } => false,
+            }),
+            Self::WaveSteps => false,
+        }
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -163,6 +175,7 @@ fn allowed(flag: &str) -> bool {
                 | "--q4-direct-plan"
                 | "--q4-direct-nic"
                 | "--prefix-cache"
+                | "--ple-tier"
         )
 }
 
@@ -280,6 +293,13 @@ pub fn run_direct_server(
     if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
         return Err("--serve --q4-direct requires the Qwen4-35B-A3B BF16 checkpoint".into());
     }
+    let ple_tier = cfg
+        .per_model
+        .iter()
+        .find(|(id, _)| id == &model.id)
+        .and_then(|(_, o)| o.ple_tier)
+        .or(cfg.ple_tier);
+    crate::engine::qwen4_ple::plan_direct_ple_dir(&model.dir, ple_tier, Some(0))?;
     spec.moe_routed = true;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     aliases::choose_probes(&cfg, &model.id)?;
@@ -341,9 +361,18 @@ mod tests {
                         kept: [0; 2],
                     },
                 ),
+                ("glimmer".into(), Route::Glimmer { h6: "coefficients".into(), profile: None, bytes: 1 }),
+                ("gemma".into(), Route::Gemma4 { h6: "coefficients".into(), profile: None, bytes: 1 }),
+                ("batch".into(), Route::Q3Batch { h6: "coefficients".into(), bytes: 1 }),
+                ("lanes".into(), Route::Q4Batch { h6: "coefficients".into(), profile: None, bytes: 1 }),
             ]
             .into(),
         );
+        assert!(routed.preview_worker("glimmer") && routed.preview_worker("gemma") && !routed.preview_worker("batch"));
+        assert!(routed.verifies_host_picks("glimmer") && routed.verifies_host_picks("gemma"));
+        assert!(!routed.verifies_host_picks("batch"));
+        // The lanes of Qwen4 draft: a request the host picks keeps the drafter, without previews.
+        assert!(routed.verifies_host_picks("lanes") && !routed.preview_worker("lanes"));
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
@@ -450,7 +479,7 @@ pub fn run_dspine_server(
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
     // (a model without taps opens no NIC profile)
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
-    let nic=nic.filter(|_|taps);
+    let nic=nic.and_then(|p| aliases::nic_profile_of(&cfg, &model.id, Some(p)));
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;

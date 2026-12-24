@@ -23,6 +23,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     send_vision(w, cfg)?;
     direct_owner::send_weight_files(w, cfg, cfg.precision)?;
     send_store(w, cfg)?;
+    send_ple_tier(w, cfg)?;
     match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
         None => w.send(ALONE),
         Some((SpecMethod::DFlash2 { draft_model }, _)) => {
@@ -64,6 +65,39 @@ pub(super) fn recv_store(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()>
     Ok(())
 }
 
+fn send_ple_tier(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+    match cfg.ple_tier {
+        Some(tier) => {
+            w.tag(1)?;
+            for word in tier.to_wire_words() {
+                w.send(word)?;
+            }
+        }
+        None => w.tag(0)?,
+    }
+    match cfg.ple_prefix_reserve {
+        Some(bytes) => {
+            w.tag(1)?;
+            w.send(bytes)
+        }
+        None => w.tag(0),
+    }
+}
+
+fn recv_ple_tier(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    cfg.ple_tier = if w.flag()? {
+        let words = [w.recv()?, w.recv()?, w.recv()?];
+        Some(
+            crate::engine::qwen4_ple_tier::PleTier::from_wire_words(words)
+                .map_err(|e| bad(&e))?,
+        )
+    } else {
+        None
+    };
+    cfg.ple_prefix_reserve = if w.flag()? { Some(w.recv()?) } else { None };
+    Ok(())
+}
+
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     let limit = w.recv()?;
     if !(4096..=1_048_576).contains(&limit) || !limit.is_multiple_of(4096) {
@@ -82,6 +116,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> 
     recv_vision(w, cfg)?;
     direct_owner::recv_weight_files(w, cfg)?;
     recv_store(w, cfg)?;
+    recv_ple_tier(w, cfg)?;
     cfg.spec = match w.recv()? {
         ALONE => None,
         0 => Some(SpecConfig {
@@ -205,11 +240,21 @@ mod tests {
                 cfg.fp8_act = Some("scales".into());
                 cfg.fp8_cache = Some("codes".into());
             }
+            cfg.ple_tier = match k {
+                0 => None,
+                1 => Some("nvme".parse().unwrap()),
+                3 => Some("ram:8g,nvme".parse().unwrap()),
+                7 => Some("ram".parse().unwrap()),
+                _ => Some("auto".parse().unwrap()),
+            };
+            cfg.ple_prefix_reserve = (k != 0 && k != ALONE).then(|| k * (1 << 30));
             open(&mut parent, &cfg)?;
             parent.flush()?;
             let mut worker = EngineConfig::new("model".into(), "kernels".into());
             configure(&mut child, &mut worker)?;
             assert_eq!(worker.max_ctx, cfg.max_ctx);
+            assert_eq!(worker.ple_tier, cfg.ple_tier);
+            assert_eq!(worker.ple_prefix_reserve, cfg.ple_prefix_reserve);
             let format = if k == 0 { WeightPrecision::Bf16 } else { cfg.precision };
             assert!(worker.precision == format);
             assert_eq!((&worker.fp8_act, &worker.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));

@@ -137,38 +137,30 @@ pub fn plan(
         ));
     }
     let form = match format.style {
-        CallStyle::Params => Some(CallForm::Params),
-        CallStyle::Json => Some(CallForm::Json),
-        CallStyle::MuseGlimmer => Some(CallForm::Atem),
-        CallStyle::Call | CallStyle::Blocks => None,
+        CallStyle::Params => CallForm::Params,
+        CallStyle::Json => CallForm::Json,
+        CallStyle::MuseGlimmer => CallForm::Atem,
+        CallStyle::Call => CallForm::Bare,
+        CallStyle::Blocks => CallForm::JsonArgs,
     };
-    if form == Some(CallForm::Atem) && req.answer.is_some() && !req.tools.is_empty() {
+    if matches!(form, CallForm::Atem | CallForm::JsonArgs) && req.answer.is_some() && !req.tools.is_empty() {
         // the answer is held from the reply's first byte, where a call would need its message
-        // header first (`OutputParser::begin_json_answer`)
+        // header, or the tool's name, first (`OutputParser::begin_answer`)
         return Err(format!(
             "{}: this model's reply can be held to a JSON answer or to its tool calls, not to both in one request (send the tools without response_format, or response_format without tools)",
             req.label
         ));
     }
-    let form = match (form, req.tools.is_empty()) {
-        (Some(f), _) => f,
-        (None, true) => CallForm::Params,
-        (None, false) => {
-            return Err(format!(
-                "{}: this model's tool-call form can not be held to a schema",
-                req.label
-            ))
-        }
-    };
     let tags = CallTags {
         // an ATEM call opens at each invoke: the parser reads one wherever a tool message holds
         // it, with or without the `<atem:function_calls>` wrapper
         open: match form {
             CallForm::Atem => build::ATEM_INVOKE.to_string(),
-            CallForm::Params | CallForm::Json => format.tool_open.clone(),
+            CallForm::Params | CallForm::Json | CallForm::JsonArgs | CallForm::Bare => format.tool_open.clone(),
         },
         close: format.tool_close.clone(),
         form,
+        quotes: (format.str_open.clone(), format.str_close.clone()),
         think: (!reasoning_in_content && offers_reasoning(prompt, format))
             .then(|| (format.think_open.clone(), format.think_close.clone())),
     };
@@ -197,14 +189,16 @@ pub fn plan(
     )))
 }
 
-/// The reply may open the model's reasoning itself: the prompt neither opened it (the reply
-/// then starts inside it) nor closed it (reasoning turned off renders an empty block), and no
-/// forced call's opening starts the reply.
+/// The reply may open the model's reasoning itself: reasoning is on, the prompt neither opened
+/// it (the reply then starts inside it) nor closed it (some templates render an empty block when
+/// it is off), and no forced call's opening starts the reply.
+// TODO(rusty-bends-overhaul): a held reply with reasoning off starts with the answer's grammar.
 fn offers_reasoning(prompt: &ChatPrompt, format: &OutputFormat) -> bool {
     let close = format.think_close.trim();
     // Glimmer's channel headers are outside the JSON answer grammar.
     format.style != CallStyle::MuseGlimmer
         && !prompt.reasoning_open
+        && !prompt.reasoning_off
         && prompt.forced_prefix.is_empty()
         && !close.is_empty()
         && !prompt.text.trim_end().ends_with(close)
@@ -241,6 +235,7 @@ mod tests {
         ChatPrompt {
             text: String::new(),
             reasoning_open: false,
+            reasoning_off: false,
             tools: tools.map(|t| parse_json(t).unwrap()),
             forced_prefix: String::new(),
             single_call: false,
@@ -349,6 +344,11 @@ mod tests {
         p.text = "<|im_start|>assistant\n<think>\n".into();
         p.reasoning_open = true;
         assert!(!offers_reasoning(&p, &f));
+        // reasoning is off, and the template says so without an empty block
+        p.text = "<|im_start|>assistant\n".into();
+        p.reasoning_open = false;
+        p.reasoning_off = true;
+        assert!(!offers_reasoning(&p, &f));
     }
 
     /// `reasoning_format: "none"` leaves the reasoning in the content, where it would stand
@@ -374,19 +374,6 @@ mod tests {
         assert!(plan(&r, &p, &f, t(), false).is_ok());
         let e = plan(&r, &p, &f, t(), true).unwrap_err();
         assert!(e.contains("reasoning_format 'none'"), "{e}");
-    }
-
-    #[test]
-    fn a_call_form_that_cannot_be_held_is_refused() {
-        let tools = r#"[{"type":"function","function":{"name":"a","strict":true,"parameters":{"type":"object"}}}]"#;
-        let p = prompt(Some(tools));
-        let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
-        let f = OutputFormat {
-            style: CallStyle::Call,
-            ..OutputFormat::default()
-        };
-        let t = Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text]));
-        assert!(plan(&r, &p, &f, t, false).unwrap_err().contains("can not be held"));
     }
 
     /// For replies the grammar accepts (random walks over adversarial pieces: tags inside
@@ -635,6 +622,78 @@ mod tests {
         // the answer alone is held as before
         let r = request(&body, &prompt(None)).unwrap().unwrap();
         assert!(plan(&r, &prompt(None), &f, Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text])), false).is_ok());
+    }
+
+    /// Strict tools on the forms with a call of their own: Gemma 4 (bare keys, tagged strings) and
+    /// Inkling 2 (JSON in a typed block). The parser reads back what the grammar admits, a call off
+    /// its schema stops at the byte that leaves it, and a forced call goes on from its opening.
+    #[test]
+    fn gemma_and_inkling_strict_tools_hold_their_calls() {
+        use crate::grammar::constraint::Constraint;
+        let tools = r#"[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object",
+            "properties":{"city":{"type":"string"},"days":{"type":"integer","minimum":1},
+                "opts":{"type":"object","properties":{"at":{"type":"array","items":{"type":"string"}},"hourly":{"type":"boolean"}},"required":["hourly"],"additionalProperties":false},
+                "units":{"type":"string","enum":["c","f"]}},
+            "required":["city","days"],"additionalProperties":false}}},
+            {"type":"function","function":{"name":"free","parameters":{"type":"object"}}}]"#;
+        let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open_pattern":"<\\|tool_call>call:(?P<name>\\w+)","close":"<tool_call|>",
+            "content":"json","content_args":{"string_delims":[["<|\"|>","<|\"|>"]],"unquoted_keys":true}}}}}"#;
+        let (gemma, _) = OutputFormat::detect(Some(&parse_json(cfg).unwrap()), "");
+        assert_eq!((gemma.style, gemma.tool_open.as_str(), gemma.str_open.as_str()), (CallStyle::Call, "<|tool_call>call:", "<|\"|>"));
+        let (blocks, _) = OutputFormat::detect(None, "<|message_model|><|content_text|><|end_message|><|content_invoke_tool_json|>");
+        assert_eq!(blocks.style, CallStyle::Blocks);
+        let args = r#"{"city":"New \"York\"","days":3,"opts":{"at":["a","b"],"hourly":true},"units":"f"}"#;
+        // (what a call is written as, then what may not follow `head`, and the byte refused)
+        let cases = [
+            (
+                &gemma,
+                "<|tool_call>call:get_weather{",
+                "city:<|\"|>New \"York\"<|\"|>,days:3,opts:{at:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],hourly:true},units:<|\"|>f<|\"|>}<tool_call|>",
+                "<|tool_call>call:free{x:<|\"|>y<|\"|>}<tool_call|>",
+                vec![("city:x", "x"), ("days:3", "d"), ("city:<|\"|>x<|\"|>,days:0", "0"), ("city:<|\"|>x<|\"|>}", "}"), ("zone:", "z"),
+                    ("city:<|\"|>x<|\"|>,days:3,units:<|\"|>k", "k")],
+            ),
+            (
+                &blocks,
+                "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":",
+                r#"{"city":"New \"York\"","days":3,"opts":{"at":["a","b"],"hourly":true},"units":"f"}}<|end_message|>"#,
+                "<|message_model|>free<|content_invoke_tool_json|>{\"name\":\"free\",\"args\":{\"x\":\"y\"}}<|end_message|>",
+                vec![("{\"city\":x", "x"), ("{\"city\":\"x\",\"days\":0", "0"), ("{\"city\":\"x\"}", "}"), ("{\"zone", "z")],
+            ),
+        ];
+        for (f, head, rest, free, bad) in cases {
+            let p = prompt(Some(tools));
+            let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
+            let held = c_plan(&r, &p, f);
+            let reply = format!("{head}{rest}{free}");
+            let mut c = Constraint::begin(Arc::clone(&held));
+            assert_eq!(mg_feed(&mut c, &reply).map_err(|i| &reply[..=i]), Ok(()));
+            assert!(c.complete());
+            let read = mg_parse(&p, f, &reply);
+            let calls: Vec<_> = read.tool_calls().iter().map(|c| (c.name.as_str(), parse_json(&c.arguments).unwrap())).collect();
+            assert_eq!(calls, [("get_weather", parse_json(args).unwrap()), ("free", parse_json(r#"{"x":"y"}"#).unwrap())]);
+            assert_eq!(read.content(), "");
+            for (text, at) in bad {
+                let mut c = Constraint::begin(Arc::clone(&held));
+                let text = format!("{head}{text}");
+                let i = mg_feed(&mut c, &text).expect_err(&text);
+                assert_eq!(&text[i..=i], at, "{text}");
+            }
+            // a forced call goes on from its opening
+            let mut p = prompt(Some(tools));
+            p.forced_prefix = f.forced_prefix("get_weather");
+            let mut c = Constraint::begin(c_plan(&r, &p, f));
+            assert_eq!(mg_feed(&mut c, rest).map_err(|i| &rest[..=i]), Ok(()));
+            assert!(c.complete());
+            assert_eq!(parse_json(&mg_parse(&p, f, &format!("{}{rest}", p.forced_prefix)).tool_calls()[0].arguments), parse_json(args));
+        }
+        // an answer format beside tools: the block form writes a tool's name ahead of its call
+        let body = parse_json(r#"{"response_format":{"type":"json_object"}}"#).unwrap();
+        let p = prompt(Some(tools));
+        let r = request(&body, &p).unwrap().unwrap();
+        let t = || Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text]));
+        assert!(plan(&r, &p, &blocks, t(), false).unwrap_err().contains("not to both"));
+        assert!(plan(&r, &p, &gemma, t(), false).is_ok());
     }
 
     /// The channel markers a call may not hold are the parser's.

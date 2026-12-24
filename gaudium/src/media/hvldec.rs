@@ -1717,6 +1717,7 @@ impl MediaDecoder for HvldecDecoder {
                 Ok(())
             }
             SessionState::H264(s) => {
+                super::native::refuse_cabac(packet).map_err(MediaError::Decode)?;
                 s.push_packet(packet, &mut self.ready_frames, &mut self.next_pts)
             }
             SessionState::Hevc(s) => {
@@ -2123,12 +2124,6 @@ mod tests {
 
     #[test]
     #[ignore = "Requires exclusive live Gaudi 2 card access via card queue"]
-    fn hw_gaudi2_h264_mp4_end_to_end() {
-        run_hw_video_mp4_e2e("sample_1080p_h264.mp4", MediaCodec::H264);
-    }
-
-    #[test]
-    #[ignore = "Requires exclusive live Gaudi 2 card access via card queue"]
     fn hw_gaudi2_hevc_mp4_end_to_end() {
         run_hw_video_mp4_e2e("sample_1080p_hevc.mp4", MediaCodec::Hevc);
     }
@@ -2206,7 +2201,7 @@ mod tests {
         drop(dec);
 
         // Also validate full `MediaRuntime::decode_mp4_video` path with default `--vdec-split 0,1`.
-        let rt = crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+        let rt = crate::media::MediaRuntime::init(&crate::media::VdecConfig { mode: crate::core::vdec::VdecMode::VdecModeAuto, ..Default::default() }, Some(0), 32)
             .expect("MediaRuntime::init must succeed");
         let kept = vec![0usize, track.samples.len() - 1];
         let rt = std::sync::Mutex::new(rt);

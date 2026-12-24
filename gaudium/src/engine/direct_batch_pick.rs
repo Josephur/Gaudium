@@ -177,7 +177,8 @@ pub(super) struct Lane<T, A = ()> {
     pub auxiliary: A,
     pub started: Instant,
     pub first_tok_at: Option<Instant>,
-    pub launches: u64,
+    /// The steps that wrote the reply ([`Lane::stepped`]).
+    steps: u64,
     /// Rows of the prompt that were not read again, and tokens it shared with the prompt they are of.
     pub reused: [usize; 2],
     pub drafts: Drafts,
@@ -214,10 +215,17 @@ impl<T, A> Lane<T, A> {
             auxiliary,
             started: Instant::now(),
             first_tok_at: None,
-            launches: 0,
+            steps: 0,
             reused: [0; 2],
             drafts: Drafts::default(),
         }
+    }
+
+    /// Counts a step of this lane. What runs before the first token reads the prompt and is part of
+    /// the time to that token, so it is no step of the reply.
+    // TODO(rusty-bends-overhaul): a reply without drafts reports one step fewer than its tokens.
+    pub(super) fn stepped(&mut self) {
+        self.steps += u64::from(!self.generated.is_empty());
     }
 
     pub(super) fn finish(
@@ -250,25 +258,17 @@ impl<T, A> Lane<T, A> {
         } else {
             0.0
         };
-        r.ms_per_step = if st.launches > 0 {
-            (ttft_ms + decode_ms) / st.launches as f64
-        } else {
-            0.0
-        };
         r.stopped_by_eos = stopped_by_eos;
         r.stopped_by_cancel = stopped_by_cancel;
-        r.launches = st.launches;
+        r.launches = st.steps;
+        if st.steps > 0 {
+            // (the first token is the prompt's)
+            r.ms_per_step = decode_ms / st.steps as f64;
+            r.tokens_per_launch = st.generated.len().saturating_sub(1) as f64 / st.steps as f64;
+        }
         (r.reused_tokens, r.prefix_common) = (st.reused[0] as u64, st.reused[1] as u64);
-        r.tokens_per_launch = if st.launches > 0 {
-            st.generated.len() as f64 / st.launches as f64
-        } else {
-            0.0
-        };
         let Drafts { tried, kept } = &st.drafts;
-        if !tried.is_empty() && st.launches > 0 {
-            // (the first token is the prompt's, every step after it verified drafts)
-            r.ms_per_step = decode_ms / st.launches as f64;
-            r.tokens_per_launch = st.generated.len().saturating_sub(1) as f64 / st.launches as f64;
+        if !tried.is_empty() {
             (r.drafted, r.draft_accepted) = (tried.iter().sum(), kept.iter().sum());
             r.accept_per_pos = kept.iter().zip(tried).map(|(&k, &n)| k as f64 / n.max(1) as f64).collect();
         }
@@ -395,6 +395,27 @@ mod tests {
     use super::*;
     use crate::sampler_penalty::{Bias, Penalties, TokenMask};
     use std::os::unix::net::UnixStream;
+
+    /// The calls that read the prompt are no steps of the reply, however many there are.
+    #[test]
+    fn only_the_steps_of_the_reply_are_counted() {
+        for (tiles, reply) in [(1, 1), (1, 2), (257, 256), (0, 0)] {
+            let mut lane = Lane::new(vec![1i32; 9], GenParams::default(), ());
+            (0..tiles).for_each(|_| lane.stepped());
+            for token in 0..reply {
+                if token > 0 {
+                    lane.stepped();
+                }
+                lane.first_tok_at.get_or_insert_with(Instant::now);
+                lane.generated.push(token);
+            }
+            let r = lane.finish("k0", false, false);
+            let steps = (reply as u64).saturating_sub(1);
+            assert_eq!(r.launches, steps, "{tiles} prompt calls, {reply} tokens");
+            assert_eq!(r.tokens_per_launch, if steps > 0 { 1.0 } else { 0.0 });
+            assert_eq!(r.ms_per_step, if steps > 0 { r.decode_ms / steps as f64 } else { 0.0 });
+        }
+    }
 
     #[test]
     fn a_forced_row_scores_the_forced_token_and_records_the_fork() {

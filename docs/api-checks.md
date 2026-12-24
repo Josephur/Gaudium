@@ -1,7 +1,8 @@
-# Client and tokenizer checks (no card)
+# API checks: clients, tokenizers and request features
 
 Four scripts in `tools/api_check/` check the server against real clients and the tokenizers against their
-reference library. None of them opens the card: the two client checks start the server with the card-free
+reference library, and a fifth checks every request feature on a served model (last section). The four do
+not open the card: the two client checks start the server with the card-free
 mock engine (`gaudium --serve --mock-engine`, see `gaudium --help`), which reads only a model's
 `config.json`, tokenizer and chat template. Each starts its own server on a free loopback port and stops it
 with SIGTERM.
@@ -59,3 +60,24 @@ For each model directory and each text of a fixed set (English, code, several sc
 of whitespace, chat markup with added tokens; more with `--text` or `--text-file`), compares the ids of
 `gaudium --tokenize` with the reference `encode(text, add_special_tokens=False)`, and the engine's decoding
 of its ids with the reference `decode`. A difference is reported with its first differing position.
+
+## Every request feature on a served model (uses the card)
+
+```bash
+tools/api_check/request_features.py --url http://127.0.0.1:8080 --model <served id> \
+    [--audio speech.wav --audio-word <a word in it>] [--only thinking,image] [--out result.json]
+tools/api_check/request_features.py --url http://127.0.0.1:8155 --model <id> --log server.log -- \
+    gaudium --serve --port 8155 --model <id>=<dir> ...
+```
+
+The first form checks a running server, the second starts one, checks it and stops it with SIGTERM. Take
+the card first, as for any other job. It covers sampling, penalties, `logit_bias`, structured output, tools,
+log probabilities, several choices, stop strings, streaming, thinking, images, video frames, audio, cancelled
+and too long requests, simultaneous requests, prompt reuse, the readouts on the NIC cores and the counters.
+Each check proves an effect: a field that is dropped silently fails. Where a model has a drafter, the reply
+must equal the same request with `gaudium_method: "0"`.
+
+One line per check: `works`, `refused` (a 400 with its reason), `missing` (the server says it does not offer
+it), `inapplicable` (the model itself has no such thing: the script reads that from its `config.json` when the
+server runs on the same machine) or `broken`. A `~` before the method says that the request ran without the loaded drafter. The exit code
+is 1 when anything is broken. On a server with one lane and a loaded model a run takes about 1.5 minutes.

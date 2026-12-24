@@ -66,11 +66,14 @@ impl Reach {
     fn whole(p: &RowsPlan) -> Self {
         Self { until: p.max_ctx, in_place: false }
     }
-    /// The positions whose index scores the program computes. Only a wide tile leaves some out, in
-    /// whole activations of the index product.
+    /// The positions whose index scores the program computes, in whole activations of the index
+    /// product. A step of several lanes, whose cursors differ, always scores them all.
     // TODO(rusty-bends-overhaul): until <= index(p) <= max_ctx.
     fn index(self, p: &RowsPlan) -> u64 {
-        if p.prompt_only { self.until.next_multiple_of(INDEX_STEP).min(p.max_ctx) } else { p.max_ctx }
+        if p.batched || p.slot_spec.is_some() {
+            return p.max_ctx;
+        }
+        self.until.next_multiple_of(INDEX_STEP).min(p.max_ctx)
     }
 }
 
@@ -86,6 +89,14 @@ const INDEX_STEP: u64 = 4 * 4096;
 fn front(max_ctx: u64) -> Option<u64> {
     let front = (max_ctx / 4).next_multiple_of(INDEX_STEP);
     (2 * front <= max_ctx).then_some(front)
+}
+
+/// The fronts of a context of `max_ctx` positions that the narrow steps have programs for, the
+/// longest first: each a quarter of the one before ([`front`]). The index product of a step reads
+/// the block keys of all positions of its program, whatever the cursor.
+// TODO(rusty-bends-overhaul): the fronts fall strictly and are whole activations of the product.
+fn fronts(max_ctx: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors(front(max_ctx), |&at| front(at))
 }
 
 /// Whether the route tables of these widths fit the arena they share.
@@ -133,25 +144,29 @@ pub(super) fn widen(
     let first = taken.first().ok_or("no base plan to widen")?;
     let (layout, banks) = (first.layout.clone(), packed::catalog(first)?);
     for tier in tiers {
-        for &t in *tier {
+        'tier: for &t in *tier {
             // A long replay step splits its indexer into row panels of 16 prompt positions or
             // more. Each must fit one completion window.
             if !super::planner::indexer_fits(t.min(16), ctx) {
                 continue;
             }
-            let p = if super::wide_prompt::is_wide_rows(t) {
-                RowsPlan::build_wide_prompt_ctx(spec, t, ctx)?
+            // (a wide tile in less workspace takes a program more a layer, so it comes second)
+            let forms: &[fn(&crate::engine::ModelSpec, u64, u64) -> std::result::Result<RowsPlan, String>] = if super::wide_prompt::is_wide_rows(t) {
+                &[RowsPlan::build_wide_prompt_ctx, RowsPlan::build_wide_prompt_packed]
             } else {
-                RowsPlan::build_replay_ctx(spec, t, ctx)?
+                &[RowsPlan::build_replay_ctx]
             };
-            if p.layout != layout || !packed::uses_only(&p, &banks)? {
-                return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
+            for form in forms {
+                let p = form(spec, t, ctx)?;
+                if p.layout != layout || !packed::uses_only(&p, &banks)? {
+                    return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
+                }
+                taken.push(p);
+                if routes_fit(taken)? && fits(taken)? {
+                    break 'tier;
+                }
+                taken.pop();
             }
-            taken.push(p);
-            if routes_fit(taken)? && fits(taken)? {
-                break;
-            }
-            taken.pop();
         }
     }
     Ok(())
@@ -403,7 +418,8 @@ impl Bound<'_> {
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
         let replay = !self.p.prompt_only && !self.p.batched && self.p.slot_spec.is_none()
             && crate::core::lanes::slot_bound(n.name).is_none()
-            && replay::contract(n.guid, self.p.rows).is_some();
+            && replay::contract(n.guid, self.p.rows).is_some()
+            || self.p.slot_spec.is_some_and(|cfg| cfg.paired() && crate::core::lanes::slot_bound(n.name).is_some() && replay::contract(n.guid, cfg.slot_rows).is_some());
         let p = if self.p.prompt_only {
             super::wide_prompt::contract(n.guid, self.p.rows, self.p.max_ctx)
         } else if let Some(cfg) = self.p.slot_spec {
@@ -411,7 +427,9 @@ impl Bound<'_> {
                 if u64::try_from(slot).is_ok_and(|s| s >= cfg.lanes) {
                     return Err(format!("slot {slot} out of range for {}", n.name).into());
                 }
-                if n.guid == "argmax_fwd_bf16" {
+                if cfg.paired() {
+                    contract(n.guid, cfg.slot_rows, self.p.max_ctx, false, false)
+                } else if n.guid == "argmax_fwd_bf16" {
                     if cfg.slot_rows == 1 {
                         point::contract(n.guid)
                     } else {
@@ -428,14 +446,17 @@ impl Bound<'_> {
                 if !matches!(
                     n.guid,
                     "gaudium_gdn_post"
+                        | "gaudium_gdn_post_fp8"
                         | "gaudium_ple_gate"
                         | "gaudium_moe_route"
                         | "gaudium_moe_act"
+                        | "gaudium_moe_act_fp8"
                         | "silu_fwd_bf16"
                         | "gaudium_hc_norm"
                         | "gaudium_hc_mix"
                         | "gaudium_hc_combine"
                         | "gaudium_hc_comb_norm"
+                        | "gaudium_hc_comb_norm_fp8"
                 ) {
                     return Err(format!(
                         "unexpected shared op {} ({}) in multi-slot replay plan",
@@ -761,8 +782,8 @@ impl Bound<'_> {
 
     /// [`Self::lower`] with narrow products in pairs where that pays, and kernels beside the
     /// products they do not read ([`pairs`]).
-    fn lower_paired(&self, storage: Span) -> Result<Sequence> {
-        let mut s = self.lower_scan(storage, None, Reach::whole(self.p), pairs::pays(self.p))?;
+    fn lower_paired(&self, storage: Span, reach: Reach) -> Result<Sequence> {
+        let mut s = self.lower_scan(storage, None, reach, pairs::pays(self.p))?;
         s.beside = pairs::overlaps(self.p);
         if s.beside {
             pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
@@ -938,6 +959,8 @@ impl Bound<'_> {
                     let core = self.in_place(layer, reach.until.div_ceil(KV_CHUNK))?;
                     // (the gathered path's own nodes: nothing of it runs)
                     let added = match node {
+                        // (a packed step has the chunks' scores where the index scores were)
+                        in_place::At::Gather if self.p.packed => core.ahead(layer)?.into_iter().chain(core.rest(layer)?).collect(),
                         in_place::At::Gather => core.rest(layer)?,
                         in_place::At::Product => {
                             attn.remove(n.name);
@@ -1023,7 +1046,7 @@ impl Bound<'_> {
             for op in &ops[start..] {
                 cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
             }
-            if let Some(layer) = n.name.strip_suffix("_qsa_dot").filter(|_| reach.in_place) {
+            if let Some(layer) = n.name.strip_suffix("_qsa_dot").filter(|_| reach.in_place && !self.p.packed) {
                 for (label, op) in self.in_place(layer, reach.until.div_ceil(KV_CHUNK))?.ahead(layer)? {
                     cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
                     labels.push(label);
@@ -1241,16 +1264,32 @@ impl<'a> Section<'a> {
         Section { ops: &self.ops[at.clone()], labels: &self.labels[at.clone()], pairs: pairs::within(&self.pairs, at), ..*self }
     }
 
+    /// The first operation that writes bytes an earlier one read or wrote, which the SDK takes in no
+    /// program.
+    fn rewrites(&self) -> Option<usize> {
+        let mut used: Vec<std::ops::Range<u64>> = Vec::new();
+        self.ops.iter().position(|op| {
+            let [reads, writes] = op.operands();
+            let again = writes.iter().any(|w| used.iter().any(|o| o.start < w.end && w.start < o.end));
+            used.extend(reads.into_iter().chain(writes));
+            again
+        })
+    }
+
     /// This section in consecutive parts of at most `tiles` launched tiles each. A product of one
     /// tile shares a dispatch with others and counts nothing. The SDK refuses an operation that
     /// reads what both its own program and an earlier one wrote, so a part ends where no later
     /// operation reads across, or, within a product too long for one part, at any of its rows: then
     /// what reads the whole product starts another part.
     // TODO(rusty-bends-overhaul): the parts hold every operation once and in order, none is empty,
-    // no operation reads bytes of two parts of which one is its own, and only a section without a
-    // routed product is cut.
+    // no operation reads bytes of two parts of which one is its own, no part writes a byte twice, and
+    // only a section without a routed product is cut.
     fn pieces(&self, tiles: u32) -> Vec<Section<'a>> {
         let part = |from: usize, to: usize| self.part(from..to);
+        // (a packed step has its gathered rows where its index scores were)
+        if let Some(at) = self.core.then(|| self.rewrites()).flatten() {
+            return [part(0, at), part(at, self.ops.len())].iter().flat_map(|s| s.pieces(tiles)).collect();
+        }
         let weight = |op: &Work| if op.stock() > 1 { op.stock() } else { 0 };
         if !self.core || self.ops.iter().map(weight).sum::<u32>() <= tiles {
             return vec![part(0, self.ops.len())];
@@ -1459,6 +1498,7 @@ fn proof_with_taps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::planner::INDEX_ROWS;
 
     /// Whether `file` sums the index scores, whatever their layout.
     fn is_score(file: &str) -> bool {
@@ -1779,6 +1819,18 @@ mod tests {
             });
         });
     }
+    /// Two programs that differ in the number of products before `label` launch the same kernel on the
+    /// same tensors. A route publisher alone writes to another place, that of its words in the table.
+    fn same_but_for_the_route_place<S: PartialEq + std::fmt::Debug>(label: &str, a: (&Program, &[Tensor], S), b: (&Program, &[Tensor], S)) {
+        let place = match a.0.file {
+            group::COPY => Some(1),
+            f if f.starts_with("direct_rows_plan") => Some(2),
+            _ => None,
+        };
+        let kept = |t: &[Tensor]| t.iter().enumerate().filter(|(i, _)| Some(*i) != place).map(|(_, t)| format!("{t:?}")).collect::<Vec<_>>();
+        assert_eq!((a.0.file, a.0.space, kept(a.1)), (b.0.file, b.0.space, kept(b.1)), "{label}");
+        assert!(a.2 == b.2 || place.is_some(), "{label}");
+    }
     /// The program for the front of the context issues exactly the index products of the full one that
     /// write scores below its limit, and every other operation as it is.
     #[test]
@@ -1794,14 +1846,14 @@ mod tests {
             assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
             let [planes, live] = [ctx, until].map(|n| p.score_planes(n).unwrap());
             assert_eq!([planes, live].map(u64::from), [ctx / 16_384, until / 16_384]);
-            let row_chunks = 4 * t / 64;
+            let row_chunks = (4 * t).div_ceil(INDEX_ROWS.into());
             let mut rest = part.labels.iter().zip(&part.ops);
             let (mut cut, mut sums, mut packed) = (0, 0, Vec::new());
             for (label, a) in full.labels.iter().zip(&full.ops) {
                 if let Some(product) = panel(label) {
                     let index: u64 = label[product.len() + 1..].parse().unwrap();
                     let Work::Matrix(Operation::Fp32(g)) = a else { panic!("{label}") };
-                    assert_eq!((g.tile_count(), g.dimensions()), (1, [64, 128, 4096]), "{label}");
+                    assert_eq!((g.tile_count(), g.dimensions()), (1, [INDEX_ROWS.min(4 * t as u32), 128, 4096]), "{label}");
                     if index >= u64::from(live) * row_chunks {
                         cut += 1;
                         continue;
@@ -1828,10 +1880,7 @@ mod tests {
                         sums += 1;
                     }
                     (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) => {
-                        // a route publisher writes its place in the table, which moves
-                        let kept = if a.file == group::COPY { 1 } else { x.len() };
-                        assert_eq!((a.file, format!("{:?}", &x[..kept])), (b.file, format!("{:?}", &y[..kept])), "{label}");
-                        assert!(v == w || kept < x.len(), "{label}");
+                        same_but_for_the_route_place(label, (a, x, v), (b, y, w));
                     }
                     (Work::Routed(..), Work::Routed(..)) => {}
                     _ => panic!("{label} changed its kind"),
@@ -1845,16 +1894,71 @@ mod tests {
             assert!(whole - short <= 4 * cut + CACHE_LINE && short < whole);
         }
     }
-    /// The planes hold the scores of the row-by-row product: the same tiles, each on the same queries
-    /// and keys, and each at its place in a dense plane.
+    /// A narrow step for a front of the context is the whole one with fewer columns of index scores:
+    /// the products write them at the start of their tensor without a hole, the sums put them where
+    /// the selection of the whole context reads.
+    #[test]
+    fn a_narrow_step_for_a_front_differs_only_in_its_index_scores() {
+        assert_eq!([1 << 20, 1 << 18, 1 << 15, 1 << 14].map(|n| fronts(n).collect::<Vec<_>>()), [vec![262_144, 65_536, 16_384], vec![65_536, 16_384], vec![16_384], vec![]]);
+        let bf16 = crate::engine::qwen4::tests::spec_35b();
+        let fp8 = super::super::decode::resolved_fp8_spec(true);
+        for (spec, t, ctx, until, odd) in [
+            (&bf16, 1, 1 << 20, 1 << 18, false),
+            (&bf16, 2, 1 << 20, 1 << 16, true),
+            (&bf16, 4, 1 << 18, 1 << 16, false),
+            (&bf16, 8, 1 << 20, 1 << 18, true),
+            (&fp8, 1, 1 << 18, 1 << 16, true),
+        ] {
+            let p = RowsPlan::build_replay_ctx(spec, t, ctx).unwrap();
+            let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false };
+            let [whole, part] = [Reach::whole(&p), Reach { until, in_place: false }].map(|reach| bound.lower_paired(storage, reach).unwrap());
+            let shape = |s: &Sequence| s.labels.iter().filter(|l| !l.contains("qsa_dot")).cloned().collect::<Vec<_>>();
+            assert_eq!(shape(&whole), shape(&part), "T{t}");
+            let blocks = until / 4;
+            let scored = |s: &Sequence, layer: &str| -> Vec<(u64, u64)> {
+                let products = s.labels.iter().zip(&s.ops).filter(|(l, _)| l.starts_with(&format!("{layer}_qsa_dot")));
+                products.map(|(_, op)| if let Work::Matrix(Operation::Fp32(g)) = op { g.matrix_spans()[2] } else { panic!("no product") }).collect()
+            };
+            let mut rest = part.labels.iter().zip(&part.ops).filter(|(l, _)| !l.contains("qsa_dot"));
+            let mut sums = 0;
+            for (label, a) in whole.labels.iter().zip(&whole.ops).filter(|(l, _)| !l.contains("qsa_dot")) {
+                match (a, rest.next().unwrap().1) {
+                    (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) if label.ends_with("_qsa_score") => {
+                        assert_eq!((a.file, v, &x[1..]), (b.file, w, &y[1..]), "{label}");
+                        assert_eq!((y[0].buffer.address(), y[0].buffer.bytes()), (x[0].buffer.address(), blocks * 4 * t * 4), "{label}");
+                        assert_eq!(y[0].size[..3], [4096, 4 * t as u32, (blocks / 4096) as u32], "{label}");
+                        let mut at = y[0].buffer.address();
+                        for (from, bytes) in scored(&part, &label[..label.len() - "_qsa_score".len()]) {
+                            assert_eq!(from, at, "{label}");
+                            at += bytes;
+                        }
+                        assert_eq!(at, y[0].buffer.address() + y[0].buffer.bytes(), "{label}");
+                        sums += 1;
+                    }
+                    (Work::Matrix(Operation::Gemm(a)), Work::Matrix(Operation::Gemm(b))) => assert_eq!(a, b, "{label}"),
+                    (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) => assert_eq!(a, b, "{label}"),
+                    (Work::Matrix(_), Work::Matrix(_)) | (Work::Routed(..), Work::Routed(..)) => {}
+                    (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) => {
+                        same_but_for_the_route_place(label, (a, x, v), (b, y, w));
+                    }
+                    _ => panic!("{label} changed its kind"),
+                }
+            }
+            assert!(rest.next().is_none());
+            assert_eq!(sums, LAYERS / 4, "T{t}");
+            assert!(reach_route_bytes(&p, Reach { until, in_place: false }).unwrap() <= route_bytes(&p).unwrap());
+        }
+    }
+    /// The planes hold the scores of the row-by-row product: each tile covers whole tiles of it, on the
+    /// same queries and keys, and lies at its place in a dense plane.
     #[test]
     fn index_planes_have_the_tiles_of_the_whole_product() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         for (t, ctx) in [(32, 32_768), (64, 262_144), (512, 262_144), (512, 1_048_576)] {
             let p = if t > 64 { RowsPlan::build_wide_prompt_ctx(&spec, t, ctx) } else { RowsPlan::build_replay_ctx(&spec, t, ctx) }.unwrap();
-            // (a million positions in one product a layer would crowd a section)
-            let until = ctx.min(262_144);
-            assert_eq!(p.score_planes(ctx).is_some(), until == ctx, "T{t} {ctx}");
+            let until = ctx;
+            assert!(p.score_planes(ctx).is_some(), "T{t} {ctx}");
             let ([model, scratch, ..], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let b = p.bind(model, scratch).unwrap();
             let op = &p.attention["L3_qsa_dot"];
@@ -1862,19 +1966,17 @@ mod tests {
             let whole = op.bind_front(spans, until / 4, false).unwrap();
             let parts = op.bind_front(spans, until / 4, true).unwrap();
             let planes = until / 16_384;
-            let tiles: Vec<_> = whole.iter().flat_map(|g| (0..g.tile_count()).map(move |i| (g, i))).collect();
-            assert_eq!(tiles.len(), parts.len(), "T{t}");
-            for (n, (g, i)) in tiles.into_iter().enumerate() {
-                // tiles advance across the columns first, parts across the rows
-                let (row, column) = (n as u64 / planes, n as u64 % planes);
-                let part = &parts[(column * (4 * t / 64) + row) as usize];
-                assert_eq!(part.tile_count(), 1);
+            let tall = (4 * t).div_ceil(INDEX_ROWS.into());
+            assert_eq!(whole.iter().map(|g| u64::from(g.tile_count())).sum::<u64>(), 4 * t / 64 * planes, "T{t}");
+            assert_eq!(parts.len() as u64, tall * planes, "T{t}");
+            for (n, part) in parts.iter().enumerate() {
+                let (column, row) = (n as u64 / tall, n as u64 % tall * u64::from(INDEX_ROWS));
+                let rows = u64::from(INDEX_ROWS).min(4 * t - row);
+                assert_eq!((part.tile_count(), part.dimensions()), (1, [rows as u32, 128, 4096]));
                 let [a, k, c] = part.matrix_spans();
-                assert_eq!(a, (spans[0].address() + row * 64 * 256, 64 * 256));
+                assert_eq!(a, (spans[0].address() + row * 256, rows * 256));
                 assert_eq!(k, (spans[1].address() + column * 4096 * 256, 4096 * 256));
-                assert_eq!(c, (spans[2].address() + (column * 4 * t + row * 64) * 16_384, 64 * 16_384));
-                assert_eq!(g.tile_shape(), part.tile_shape());
-                let _ = i;
+                assert_eq!(c, (spans[2].address() + (column * 4 * t + row) * 16_384, rows * 16_384));
             }
         }
     }
@@ -1900,6 +2002,23 @@ mod tests {
                 let [a, k, c] = [a, k, c].map(|name| b.tensor(name, false).unwrap());
                 let products = b.attention(index).unwrap();
                 assert!(products.len() > 1);
+                let bound = Bound { p: &p, b, odd, id_lines, prefill_commit: false };
+                let mut seq = bound.lower(storage).unwrap();
+                let sections = seq.sections(&p).unwrap();
+                assert_eq!(sections.len(), super::super::planner::DRAINED_SECTIONS);
+                for part in sections {
+                    assert!(part.ops.iter().all(|op| !matches!(op,
+                        Work::Matrix(Operation::Fp32(g)) if g.tile_count() + 1 >= 128)));
+                }
+                let i = seq.labels.iter().position(|x| x.starts_with("L0_")).unwrap();
+                seq.labels[i] = "L39_out_of_section".into();
+                assert!(seq.sections(&p).is_err());
+                if let Some(planes) = p.score_planes(ctx) {
+                    // a context of whole planes has a product a plane
+                    assert_eq!(products.len() as u32, planes);
+                    assert!(products.iter().all(|g| (g.tile_count(), g.dimensions()) == (1, [4 * rows as u32, 128, 4096])));
+                    continue;
+                }
                 // Each row panel reads all keys, fits one completion window and
                 // writes the next disjoint range of A and C.
                 let mut at = [a.address(), c.address()];
@@ -1917,17 +2036,6 @@ mod tests {
                 }
                 assert_eq!(at, [a.address() + a.bytes(), c.address() + c.bytes()]);
                 assert_eq!(tiles, (4 * rows / 64) * ctx.div_ceil(16_384));
-                let bound = Bound { p: &p, b, odd, id_lines, prefill_commit: false };
-                let mut seq = bound.lower(storage).unwrap();
-                let sections = seq.sections(&p).unwrap();
-                assert_eq!(sections.len(), super::super::planner::DRAINED_SECTIONS);
-                for part in sections {
-                    assert!(part.ops.iter().all(|op| !matches!(op,
-                        Work::Matrix(Operation::Fp32(g)) if g.tile_count() + 1 >= 128)));
-                }
-                let i = seq.labels.iter().position(|x| x.starts_with("L0_")).unwrap();
-                seq.labels[i] = "L39_out_of_section".into();
-                assert!(seq.sections(&p).is_err());
             }
         }
     }
@@ -2206,9 +2314,9 @@ mod tests {
                                     "qsa_score_gaudi2.o" | replay::SCORE_PLANES => {
                                         assert_eq!(k.space, replay::score_space(chunks, r));
                                         assert_eq!(k.space.grid, [chunks, r, 1, 1, 1]);
-                                        // (planes where the context fills whole ones, for 32 rows and more)
+                                        // (planes where the context fills whole ones)
                                         let planes = p.score_planes(ctx).unwrap_or(1);
-                                        assert!(planes == 1 || t >= 32 && chunks == 4 * planes);
+                                        assert!(planes == 1 || chunks == 4 * planes);
                                         assert_eq!(size(0), [1024 * chunks / planes, 4 * r, planes]);
                                         assert_eq!(k.file == replay::SCORE_PLANES, planes > 1);
                                     }
@@ -2246,7 +2354,6 @@ mod tests {
                     // The one-output selection object never runs.
                     assert!(!kernels.contains_key("qsa_select_gaudi2.o"));
                     assert_eq!(indexer.len(), 10);
-                    assert!(indexer.values().all(|&tiles| tiles == lists));
                     let sections = sequence.sections(&p).unwrap();
                     assert_eq!(sections.len(), if t == 64 { 2 } else { 1 });
                     let mut chained = 0;
@@ -2270,7 +2377,12 @@ mod tests {
                             }
                         }
                     }
-                    let products = if p.score_planes(ctx).is_some() { lists } else { lists.div_ceil(64) };
+                    let (products, tiles) = match p.score_planes(ctx) {
+                        Some(planes) => [(4 * t as u32).div_ceil(INDEX_ROWS) * planes; 2],
+                        None => [lists.div_ceil(64), lists],
+                    }
+                    .into();
+                    assert!(indexer.values().all(|&n| n == tiles));
                     assert_eq!(chained, 10 * (products - 1));
                     let shape = (sequence.stock, sequence.published.clone(), edges(&sequence.ops));
                     assert!(u64::from(sequence.stock) * 4 <= ROUTES);
@@ -2492,7 +2604,7 @@ mod tests {
             nodes.push(Node { op, after: vec![] });
         }
         let products = nodes.len() - 1;
-        assert_eq!(products as u64, 4 * t / 64 * 4);
+        assert_eq!(products as u64, (4 * t).div_ceil(INDEX_ROWS.into()) * 4);
         for (i, node) in nodes.iter_mut().enumerate().take(products).skip(1) {
             node.after.push(i - 1);
         }

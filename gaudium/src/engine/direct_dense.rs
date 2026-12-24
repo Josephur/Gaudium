@@ -37,9 +37,12 @@ const fn repeats(m: u32, k: u32, n: u32, el: u32) -> bool {
     m <= 16 && n >= REPEAT_FROM && m.div_ceil(2) * (k * el / 128) <= PORT_LINES
 }
 
+/// Most rows of the panel walk.
+const PANEL_ROWS: u32 = 1024;
+
 /// Whether `m` rows take the panel walk.
 pub(crate) const fn panel(m: u32) -> bool {
-    m >= 256 && m <= 1024 && m.is_multiple_of(256)
+    m >= 256 && m <= PANEL_ROWS && m.is_multiple_of(256)
 }
 
 fn view(s: Span, pitch: u32) -> Bf16Matrix {
@@ -91,16 +94,55 @@ fn walk(g: Gemm, columns: u32) -> Result<Gemm, LayoutError> {
 /// One attention product with a direct FP32 store: A `[m][k]`, B `[n][k]` (Nk) or `[k][n]`
 /// (Kn), C `[m][n]`, dense. A row walk that fits is taken; a height the matrix engine refuses
 /// whole runs in blocks of [`MAX_M`] rows.
-pub(crate) fn f32_rows(m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
+pub(crate) fn f32_rows(m: u32, k: u32, n: u32, layout: BLayout, spans: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
+    f32_product(false, m, k, n, layout, spans)
+}
+
+/// The products of FP8-143 queries `[m][k]` with keys `[n][k]` into bf16 scores `[m][n]`: one product
+/// where the matrix engine's row loop takes all rows, else blocks of whole panels (at most
+/// [`PANEL_ROWS`] rows), the rows past the last one by themselves. Each score is one reduction and one
+/// rounding, whatever block it lies in.
+// TODO(rusty-bends-overhaul): the blocks cover the rows once, in order.
+pub(crate) fn fp8_scores(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Vec<Gemm>, LayoutError> {
+    let (row_a, row_c) = (u64::from(k), u64::from(n) * 2);
+    if m >= PANEL_ROWS {
+        // (views of too few bytes are an error of the blocks too)
+        if let Some(g) = Gemm::fp8_143(m, k, n, BLayout::Nk, codes(a, k), codes(b, k), view(c, n)).ok().and_then(|g| g.with_row_loop()) {
+            return Ok(vec![g]);
+        }
+    }
+    let (mut out, mut first) = (Vec::new(), 0);
+    while first < m {
+        let left = m - first;
+        let rows = if left < 256 { left } else { (left / 256 * 256).min(PANEL_ROWS) };
+        let part = |s: Span, row: u64| s.subspan(u64::from(first) * row, u64::from(rows) * row).map_err(|_| LayoutError::Capacity);
+        out.push(fp8_nk(rows, k, n, [part(a, row_a)?, b, part(c, row_c)?])?);
+        first += rows;
+    }
+    Ok(out)
+}
+
+/// [`f32_rows`] with A and B in FP8-143. A Kn product of 128 or 256 columns takes the walk that
+/// gives each engine half of the rows.
+pub(crate) fn fp8_f32_rows(m: u32, k: u32, n: u32, layout: BLayout, spans: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
+    f32_product(true, m, k, n, layout, spans)
+}
+
+fn f32_product(fp8: bool, m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
     let pitch_b = if layout == BLayout::Nk { k } else { n };
     let one = |m: u32, a: Span, c: Span| -> Result<Fp32Gemm, LayoutError> {
-        let g = Fp32Gemm::new(m, k, n, layout, view(a, k), view(b, pitch_b), Fp32Matrix::new(c.address(), c.bytes(), n))?;
+        let to = Fp32Matrix::new(c.address(), c.bytes(), n);
+        let g = if fp8 { Fp32Gemm::fp8_143(m, k, n, layout, codes(a, k), codes(b, pitch_b), to)? } else { Fp32Gemm::new(m, k, n, layout, view(a, k), view(b, pitch_b), to)? };
+        if fp8 && layout == BLayout::Kn {
+            // (one activation for all rows from 1,024 on, which reads B once)
+            return Ok(g.with_split_loop(true).or_else(|| g.with_split_rows()).unwrap_or(g));
+        }
         Ok(g.with_row_loop().or_else(|| g.with_tall_rows()).unwrap_or(g))
     };
     if let Ok(g) = one(m, a, c) {
         return Ok(vec![Operation::Fp32(g)]);
     }
-    let (row_a, row_c) = (u64::from(k) * 2, u64::from(n) * 4);
+    let (row_a, row_c) = (u64::from(k) * if fp8 { 1 } else { 2 }, u64::from(n) * 4);
     let mut out = Vec::with_capacity(m.div_ceil(MAX_M) as usize);
     for first in (0..m).step_by(MAX_M as usize) {
         let rows = (m - first).min(MAX_M);
@@ -230,6 +272,25 @@ mod tests {
         assert!(!fits(3900, 4096) && !fits(4096, 3900) && !fits(4096, 0) && !fits(0, 4096));
     }
 
+    #[test]
+    fn fp8_scores_cover_their_rows_once() {
+        // the global layers' tiles and steps, and counts that end in a partial panel
+        for m in [1, 8, 40, 256, 272, 512, 1024, 1300, 2048, 4096, 8192] {
+            let [a, b, c] = spans(m, 512, 4096);
+            let half = |s: Span| s.subspan(0, s.bytes() / 2).unwrap();
+            let all = fp8_scores(m, 512, 4096, [half(a), half(b), c]).unwrap_or_else(|e| panic!("{m} rows: {e:?}"));
+            let rows: Vec<u32> = all.iter().map(|g| g.dimensions()[0]).collect();
+            assert_eq!(rows.iter().sum::<u32>(), m);
+            if m >= 1024 && m.is_multiple_of(512) {
+                assert!(rows.len() == 1 && all[0].tile_count() == 1, "{rows:?} in one activation");
+            } else {
+                assert!(rows.iter().all(|&r| r <= 256 || panel(r)) && rows.len() as u32 <= m.div_ceil(PANEL_ROWS) + 1, "{rows:?}");
+            }
+        }
+        let [a, b, c] = spans(512, 512, 4096);
+        assert!(fp8_scores(1024, 512, 4096, [a, b, c]).is_err(), "rows past the scores");
+    }
+
     fn f32_spans(m: u32, k: u32, n: u32) -> [Span; 3] {
         let a = u64::from(m) * u64::from(k) * 2;
         let b = u64::from(n) * u64::from(k) * 2;
@@ -241,10 +302,20 @@ mod tests {
     #[test]
     fn attention_products_of_every_gemma_4_size_plan() {
         // (rows, head width, keys): steps and tiles against a ring or a chunk.
-        for (m, dh, keys) in [(2, 256, 2048), (16, 512, 4096), (1024, 256, 2048), (8192, 512, 4096), (4096, 512, 4096), (4096, 256, 1024)] {
+        for (m, dh, keys) in [(2, 256, 2048), (8, 512, 4096), (16, 512, 4096), (40, 512, 4096), (80, 512, 4096), (512, 512, 4096), (1024, 512, 4096), (2048, 512, 4096), (1024, 256, 2048), (8192, 512, 4096), (4096, 512, 4096), (4096, 256, 1024), (1024, 256, 4096), (8192, 256, 4096)] {
             let qk = f32_rows(m, dh, keys, BLayout::Nk, f32_spans(m, dh, keys)).unwrap_or_else(|e| panic!("qk {m} {dh} {keys}: {e:?}"));
             let pv = f32_rows(m, keys, dh, BLayout::Kn, f32_spans(m, keys, dh)).unwrap_or_else(|e| panic!("pv {m} {dh} {keys}: {e:?}"));
             assert!(!qk.is_empty() && !pv.is_empty());
+            // an FP8 product of more than MAX_M rows runs in blocks until the matrix engine's row walks
+            // take FP8 scores; every other one takes as many operations as its bf16 twin
+            let half = |[a, b, c]: [Span; 3]| [a.subspan(0, a.bytes() / 2).unwrap(), b.subspan(0, b.bytes() / 2).unwrap(), c];
+            let qk8 = fp8_f32_rows(m, dh, keys, BLayout::Nk, half(f32_spans(m, dh, keys))).unwrap_or_else(|e| panic!("FP8 qk {m} {dh} {keys}: {e:?}"));
+            let pv8 = fp8_f32_rows(m, keys, dh, BLayout::Kn, half(f32_spans(m, keys, dh))).unwrap_or_else(|e| panic!("FP8 pv {m} {dh} {keys}: {e:?}"));
+            assert!(qk8.len() == qk.len() || qk8.len() as u32 == m.div_ceil(MAX_M), "{m} {dh} {keys}");
+            assert_eq!(pv8.len(), pv.len(), "{m} {dh} {keys}");
+            if dh == 256 && m >= 1024 {
+                assert!(matches!(pv8[..], [Operation::Fp32(g)] if g.tile_count() == 1), "{m} rows of 256 values in one activation");
+            }
         }
     }
 }

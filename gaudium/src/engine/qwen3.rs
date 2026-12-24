@@ -220,6 +220,8 @@ pub struct Qwen3Config {
     /// The mixed server has a separate Qwen4 target for --mme-buckets-v2.
     pub mixed_bucket_server: bool,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
+    /// Unused host prompt-cache budget (bytes) reserved beside Direct PLE RAM (`None` = use default).
+    pub ple_prefix_reserve: Option<u64>,
     pub model_dir: PathBuf,
     pub kernels_dir: PathBuf,
     pub max_ctx: u64,
@@ -353,6 +355,7 @@ impl Qwen3Config {
             q4_step_prefill: false,
             mixed_bucket_server: false,
             ple_tier: None,
+            ple_prefix_reserve: None,
             model_dir,
             kernels_dir,
             max_ctx: KV_CHUNK,

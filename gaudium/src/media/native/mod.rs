@@ -27,6 +27,7 @@ use self::picture::{Raster, Shape, Window, MAX_SIDE};
 use self::regs::Regs;
 use self::thunk::Thunk;
 use self::vcmd::{Core, Packer};
+pub(in crate::media) use self::h264::refuse_cabac;
 pub use self::track::decode_track;
 use super::{Colour, MediaCodec, MediaDecoder, MediaError, MediaFrame};
 

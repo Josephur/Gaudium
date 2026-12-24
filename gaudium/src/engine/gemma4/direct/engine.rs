@@ -65,13 +65,15 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !spec.fp8_weights && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some()) {
         return Err("Gemma 4 Direct reads FP8 activation scales and cached FP8 matrices with --precision fp8".into());
     }
+    crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
+    spec.kv_dtype = cfg.kv_dtype;
     let d = dims(&spec)?;
     check_shape(&d)?;
     if cfg.lanes != 1 {
         return Err(format!("Gemma 4 Direct runs one lane, not {}", cfg.lanes));
     }
-    if !matches!(cfg.kv_dtype, crate::verified::KvDtype::KvBf16) || !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
-        return Err("Gemma 4 Direct keeps K/V and the readout in BF16".into());
+    if !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
+        return Err("Gemma 4 Direct keeps the readout in BF16".into());
     }
     let audio = AudioInput::of(cfg, spec.gemma4.as_ref().map_or(-1, |g| g.audio_token_id))?;
     let images = G4vGeo::plan(cfg)?.map(|geo| sizes(&geo, audio.filter(|a| a.dims.kind == G4aKind::Raw).map(|a| a.dims.spt)).map(|z| (geo, z))).transpose()?;

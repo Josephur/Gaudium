@@ -22,6 +22,8 @@ Live collection is built into `gaudium` and **off by default**. Pass
 `--observatory` before `--serve` to enable it with a supported Direct
 profile. With collection off, the viewer can still open traces and
 replays. The agent endpoint returns `enabled: false` and no records.
+A model whose engine has no observatory (several lanes, Qwen3.6, embeddings)
+runs without it: after its first load `options_off` in `/props` names the reason.
 
 The viewer opens the bundled card captures and checks for a live stream
 on that server. The source menu lets you switch back to the replays.

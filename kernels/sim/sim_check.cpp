@@ -897,6 +897,138 @@ static std::string case_attn_prep_kv8(Glue& g) {
     return "";
 }
 
+// Gemma 4's preps with FP8 K/V against their BF16 builds: every q, K and V element is the BF16 one times the table's multiplier,
+// rounded to the nearest FP8 value, at the same place but for the order of the V rows. The FP8 chunk softmax with a table gives the
+// weights of the build without one on scores in its own unit, and the merge of its chunks divides by what the weights sum to.
+static std::string case_ga_kv8(Glue& g) {
+    auto close = [](float x, uint8_t got) {
+        const float y = e4m3_to_f32(got), c = std::max(-240.0f, std::min(240.0f, x));
+        if (std::signbit(y) != std::signbit(x) && y != 0.0f) return false;
+        const float unit = std::ldexp(1.0f, std::max(-6, std::ilogb(std::max(std::fabs(c), 1e-9f))) - 3);
+        return std::fabs(y - c) <= unit / 2;
+    };
+    const float qmul = 8.0f, kmul = 4.0f, vmul = 8.0f, pmul = 128.0f;
+    const uint64_t C = 512, L = 1024;
+    std::mt19937 rng(424);
+    std::normal_distribution<float> dist(0.0f, 2.0f);
+    Buf table(DATA_F32, {32}), cur(DATA_I32, {1});
+    std::memset(table.bytes.data(), 0, table.bytes.size());
+    for (unsigned h = 0; h < 4; ++h) { table.f32()[h] = qmul; table.f32()[4 + h] = kmul; table.f32()[8 + h] = vmul; table.f32()[12 + h] = pmul; }
+    table.f32()[16] = 1.0f / (qmul * kmul); table.f32()[17] = pmul * vmul;
+    const int32_t pos = 250 + int32_t(C);   // in the second chunk, across a 256-row block of the V order
+    std::memcpy(cur.bytes.data(), &pos, 4);
+    for (uint64_t NV : {2u, 4u})
+        for (uint64_t NKV : {1u, 4u}) {
+            const uint64_t T = 16, GQ = 2, NH = NKV * GQ, W = 128 * NV, RV = NV / 2;
+            Buf q(DATA_BF16, {W * NH, T}), k(DATA_BF16, {W * NKV, T}), v(DATA_BF16, k.sizes), qw(DATA_F32, {W}), kw(DATA_F32, {W});
+            Buf rc(DATA_F32, {128 * RV, L}), rs(DATA_F32, rc.sizes);
+            for (Buf* z : {&q, &k, &v})
+                for (size_t i = 0; i < z->count(); ++i) z->bf16()[i] = f32_to_bf16(dist(rng));
+            for (size_t i = 0; i < W; ++i) { qw.f32()[i] = 0.4f + 0.001f * i; kw.f32()[i] = 1.1f - 0.001f * i; }
+            for (size_t i = 0; i < rc.count(); ++i) { rc.f32()[i] = std::cos(float(i % 9973)); rs.f32()[i] = std::sin(float(i % 9973)); }
+            Buf qb(DATA_BF16, {W, GQ * T, NKV}), kc(DATA_BF16, {W, C, 2 * NKV}), vc(DATA_BF16, kc.sizes);
+            Buf qb8(DATA_F8_143, qb.sizes), kc8(DATA_F8_143, kc.sizes), vc8(DATA_F8_143, kc.sizes);
+            const std::vector<uint32_t> s{uint32_t(T), 0, 1, uint32_t(C), uint32_t(NKV), uint32_t(GQ), uint32_t(NV), uint32_t(RV), 0};
+            auto order = [](uint64_t j) { return (j & ~127ull) + ((j & 127) < 64 ? 2 * (j & 127) : 2 * ((j & 127) - 64) + 1); };
+            auto order8 = [](uint64_t j) { return (j & ~255ull) + 2 * (j & 127) + ((j >> 7) & 1); };
+            for (bool keqv : {false, true}) {
+                const std::string shape = " of " + std::to_string(W) + " channels, " + std::to_string(NKV) + " kv heads" + (keqv ? ", V = K" : "");
+                std::vector<Buf*> ins{&q, &k};
+                if (!keqv) ins.push_back(&v);
+                for (Buf* z : {&qw, &kw, &rc, &rs, &cur}) ins.push_back(z);
+                for (Buf* z : {&kc, &vc, &kc8, &vc8}) std::memset(z->bytes.data(), 0, z->bytes.size());
+                std::string e = simulate(g, keqv ? "ga_prepk" : "ga_prep", ins, {&qb, &kc, &vc}, s, nullptr, false, NH + NKV);
+                if (!e.empty()) return "bf16 prep: " + e;
+                ins.push_back(&table);
+                e = simulate(g, keqv ? "ga_prepk_kv8" : "ga_prep_kv8", ins, {&qb8, &kc8, &vc8}, s, nullptr, false, NH + NKV);
+                if (!e.empty()) return "fp8 prep: " + e;
+                for (size_t i = 0; i < qb.count(); ++i)
+                    if (!close(bf16_to_f32(qb.bf16()[i]) * qmul, qb8.bytes[i])) return "q element " + std::to_string(i) + shape;
+                for (size_t i = 0; i < kc.count(); ++i)
+                    if (!close(bf16_to_f32(kc.bf16()[i]) * kmul, kc8.bytes[i])) return "K element " + std::to_string(i) + shape;
+                for (uint64_t b = 0; b < 2 * NKV; ++b)
+                    for (uint64_t j = 0; j < C; ++j)
+                        for (uint64_t c = 0; c < W; ++c)
+                            if (!close(bf16_to_f32(vc.bf16()[W * (b * C + order(j)) + c]) * vmul, vc8.bytes[W * (b * C + order8(j)) + c]))
+                                return "V row " + std::to_string(j) + shape;
+            }
+            Buf qo(DATA_BF16, qb.sizes), qo8(DATA_F8_143, qb.sizes);
+            const std::vector<uint32_t> qs{uint32_t(T), 0, 1, uint32_t(NKV), uint32_t(GQ), uint32_t(NV), uint32_t(RV), 0};
+            std::string e = simulate(g, "ga_qprep", {&q, &qw, &rc, &rs, &cur}, {&qo}, qs, nullptr, false, NH);
+            if (e.empty()) e = simulate(g, "ga_qprep_kv8", {&q, &qw, &rc, &rs, &cur, &table}, {&qo8}, qs, nullptr, false, NH);
+            if (!e.empty()) return "query prep: " + e;
+            if (qo.bytes != qb.bytes || qo8.bytes != qb8.bytes) return "the query preps differ from the full ones";
+        }
+    // the softmax: a full chunk, the chunk the cursor stands in, and one behind it
+    const uint64_t R = 24, B = 4;
+    const float octaves = 2.0f / (qmul * kmul);
+    table.f32()[16] = octaves; table.f32()[17] = 2 * vmul;
+    Buf x(DATA_BF16, {C, R, B}), x8(DATA_BF16, x.sizes), p(DATA_F8_143, x.sizes), st(DATA_F32, {64, 2, R, B}), p8(DATA_F8_143, x.sizes), s8(DATA_F32, st.sizes);
+    for (size_t i = 0; i < x.count(); ++i) { const float o = bf16_to_f32(f32_to_bf16(2.0f * dist(rng))); x.bf16()[i] = f32_to_bf16(512 * o); x8.bf16()[i] = f32_to_bf16(o / octaves); }
+    for (uint32_t base : {0u, uint32_t(C), uint32_t(2 * C)}) {
+        const std::vector<uint32_t> s{8, 1, 0, base};
+        std::string e = simulate(g, "attn_softmax8", {&x, &cur}, {&p, &st}, s, nullptr, false, R, B);
+        if (e.empty()) e = simulate(g, "attn_softmax8t", {&x8, &cur, &table}, {&p8, &s8}, s, nullptr, false, R, B);
+        if (!e.empty()) return "softmax: " + e;
+        if (p8.bytes != p.bytes) return "the weights by table differ at " + std::to_string(base);
+        for (size_t row = 0; row < R * B; ++row) {
+            const float *a = st.f32() + 128 * row, *b = s8.f32() + 128 * row;
+            if (a[0] != b[0] || a[64] * 2 * vmul != b[64]) return "statistics of row " + std::to_string(row) + " at " + std::to_string(base);
+        }
+    }
+    // the merge: whole octaves between chunks, one of them empty
+    const uint64_t W = 512, T = 4, GQ = 2, NKV = 2, NCH = 4;
+    Buf part(DATA_F32, {W, GQ * T, NKV * NCH}), halves(DATA_F32, {W / 2, GQ * T, 2 * NKV * NCH}), stats(DATA_F32, {64, 2, GQ * T, NKV * NCH}), sc(DATA_F32, {64}), o(DATA_BF16, {W * GQ * NKV, T}), o8(DATA_F8_143, o.sizes);
+    for (size_t i = 0; i < 64; ++i) sc.f32()[i] = 4.0f;
+    for (size_t i = 0; i < part.count(); ++i) part.f32()[i] = 100 * dist(rng);
+    for (uint64_t b = 0; b < NKV * NCH; ++b)
+        for (uint64_t r = 0; r < GQ * T; ++r)
+            for (size_t i = 0; i < 64; ++i) {
+                stats.f32()[128 * (b * GQ * T + r) + i] = b / NKV == 3 ? -1e30f : float(int((b * 7 + r * 3) % 11) - 5);
+                stats.f32()[128 * (b * GQ * T + r) + 64 + i] = b / NKV == 3 ? 0.0f : 100.0f + float(b + r);
+            }
+    const std::vector<uint32_t> cs{uint32_t(NCH), uint32_t(T), uint32_t(GQ), uint32_t(NKV)};
+    std::vector<uint32_t> cf = cs;
+    cf.push_back(3);
+    std::string e = simulate(g, "ga_core8_oct", {&part, &stats}, {&o}, cs, nullptr, false, GQ * T, NKV);
+    if (e.empty()) e = simulate(g, "ga_core8_fp8_oct", {&part, &stats, &sc}, {&o8}, cf, nullptr, false, GQ * T, NKV);
+    if (!e.empty()) return "merge: " + e;
+    // the same partials in halves of 256 channels, and the values that make them
+    for (uint64_t at = 0; at < NKV * NCH * GQ * T; ++at)
+        for (uint64_t c = 0; c < W; ++c) halves.f32()[W / 2 * ((2 * (at / (GQ * T)) + c / 256) * GQ * T + at % (GQ * T)) + c % 256] = part.f32()[W * at + c];
+    Buf oh(DATA_BF16, o.sizes), oh8(DATA_F8_143, o.sizes);
+    e = simulate(g, "ga_core8_half", {&halves, &stats}, {&oh}, cs, nullptr, false, GQ * T, NKV);
+    if (e.empty()) e = simulate(g, "ga_core8_fp8_half", {&halves, &stats, &sc}, {&oh8}, cf, nullptr, false, GQ * T, NKV);
+    if (!e.empty()) return "merge of halves: " + e;
+    if (oh.bytes != o.bytes || oh8.bytes != o8.bytes) return "the merge of halves differs";
+    Buf whole(DATA_U8, {W, C, NKV}), apart(DATA_U8, {W / 2, C, 2 * NKV});
+    for (auto& b : whole.bytes) b = uint8_t(rng());
+    e = simulate(g, "ga_halves", {&whole}, {&apart}, {2}, nullptr, false, unsigned(C / 64), NKV);
+    if (!e.empty()) return "halves: " + e;
+    for (size_t i = 0; i < whole.bytes.size(); ++i)
+        if (apart.bytes[W / 2 * ((2 * (i / (W * C)) + i % W / 256) * C + i / W % C) + i % 256] != whole.bytes[i]) return "half byte " + std::to_string(i);
+    for (uint64_t k = 0; k < NKV; ++k)
+        for (uint64_t r = 0; r < GQ * T; ++r) {
+            double top = -1e30, sum = 0;
+            for (uint64_t ch = 0; ch < 3; ++ch) top = std::max(top, double(stats.f32()[128 * ((ch * NKV + k) * GQ * T + r)]));
+            std::vector<double> want(W, 0.0);
+            for (uint64_t ch = 0; ch < 3; ++ch) {
+                const uint64_t at = (ch * NKV + k) * GQ * T + r;
+                const double w = std::exp2(stats.f32()[128 * at] - top);
+                sum += w * stats.f32()[128 * at + 64];
+                for (uint64_t c = 0; c < W; ++c) want[c] += w * part.f32()[W * at + c];
+            }
+            for (uint64_t c = 0; c < W; ++c) {
+                // f32 lane l of vector pair c / 128 is channel 2 l (first vector) or 2 l + 1 (second)
+                const uint64_t to = (r % T) * W * GQ * NKV + W * (k * GQ + r / T) + (c & ~127ull) + ((c & 127) < 64 ? 2 * (c & 127) : 2 * ((c & 127) - 64) + 1);
+                const double y = want[c] / sum;
+                if (std::fabs(bf16_to_f32(o.bf16()[to]) - y) > std::fabs(y) / 128 + 1e-6) return "merged channel " + std::to_string(c) + " of row " + std::to_string(r);
+                if (!close(bf16_to_f32(o.bf16()[to]) * 4.0f, o8.bytes[to])) return "FP8 merged channel " + std::to_string(c) + " of row " + std::to_string(r);
+            }
+        }
+    return "";
+}
+
 // The packed experts' expansion: bf16_rne(code * scale of the code's 128 x 128 block), every code against every block's own
 // scale, bit for bit; an entry with source -1 keeps what it held. The codes and the scales of an entry have their own indices
 // (codes in slots), and the form with two code tensors reads the second one past the first one's end.
@@ -2853,6 +2985,7 @@ static const Case CASES[] = {
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
     {"attn_prep_kv8", case_attn_prep_kv8},
+    {"ga_kv8", case_ga_kv8},
     {"attn_combine_pair", case_attn_combine_pair},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
     {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},

@@ -8,7 +8,7 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text on one lane at K=0 or with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 BF16 text lanes (`--parallel`), with DFlash2 or without a drafter. Captures and other plans read one row a step in BF16 at 4096 text positions. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
@@ -146,8 +146,9 @@ image, because its experts are routed. The other `--q3-direct` models need the
 stock ones. A server that runs both names the Reports profile in
 `GAUDIUM_DIRECT_ROUTED_PROFILE`: a directory with that configuration as
 `config.json` and the images in `images/`. Context radar, mind reader and
-observatory do not cover this model yet, so it runs without them beside
-aliases that have them.
+observatory need the Gaudium NIC image in that directory as well (a
+`--q4-direct-nic` profile has both), beside `--direct-nic` for the server.
+Without the NIC image this model runs without them.
 
 Past the first 3,072 positions a step of this model (one row, or the eight
 rows that verify a DFlash2 block) is two programs:

@@ -3,6 +3,8 @@
 //! completing the last consuming level. No streams or physical buffers here.
 mod attention;
 pub(super) use attention::{indexer_fits, INDEX_COLUMNS};
+#[cfg(test)]
+pub(super) use attention::INDEX_ROWS;
 mod rows;
 mod storage;
 pub(super) use rows::DRAINED_SECTIONS;
@@ -411,6 +413,32 @@ fn place(blocks: &mut [Block<'_>], capacity: u64) -> Result<u64> {
         active.push((start, end, block.last));
         block.offset = start;
         peak = peak.max(end);
+    }
+    Ok(peak)
+}
+
+/// [`place`] with the largest blocks first, each in the lowest gap among those it meets in time.
+/// Returns the end of the last one.
+// TODO(rusty-bends-overhaul): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
+fn place_tight(blocks: &mut [Block<'_>]) -> Result<u64> {
+    blocks.sort_by_key(|b| (std::cmp::Reverse(b.bytes), b.first));
+    let mut taken = Vec::<(u64, u64, usize, usize)>::new();
+    let mut peak = 0;
+    for b in blocks {
+        let size = b.bytes.checked_next_multiple_of(CACHE_LINE).ok_or("scratch alignment overflow")?;
+        let mut start = 0u64;
+        for &(lo, hi, first, last) in &taken {
+            if lo >= start + size {
+                break;
+            }
+            if hi > start && first <= b.last && b.first <= last {
+                start = hi;
+            }
+        }
+        b.offset = start;
+        peak = peak.max(start + size);
+        let entry = (start, start + size, b.first, b.last);
+        taken.insert(taken.partition_point(|t| *t < entry), entry);
     }
     Ok(peak)
 }

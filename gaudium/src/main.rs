@@ -859,7 +859,11 @@ fn print_usage() {
          \x20                       planned for the longest clip this allows; it needs the model's\n\
          \x20                       image path\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage across HBM, RAM and NVMe (default auto).\n\
-         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model.\n\
+         \x20                       On Direct Qwen4 (one lane or batched), loads into host RAM in\n\
+         \x20                       the background after ready (respecting cgroup/host memory and\n\
+         \x20                       --cache-ram), with parallel disk reads for uncached rows; HBM\n\
+         \x20                       tiers are refused before opening the card.\n\
+         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model (Wave or Direct Qwen4).\n\
          \x20 --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the\n\
          \x20                       options above: its largest image in patches on the card, off for\n\
          \x20                       text only, or host (optional :N patch cap) to run the image path\n\
@@ -872,10 +876,10 @@ fn print_usage() {
          \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
          \x20                       0 = automatic against available host/cgroup memory minus reserve;\n\
          \x20                       images exceeding the budget are refused with HTTP 400)\n\
-         \x20 --vdec <mode>         Hardware media decoder routing: auto (default), cpu, or gaudi2\n\
-         \x20                       (Direct models use the card's decoder cores without a library;\n\
-         \x20                       other models need libhvldec.so, whose path GAUDIUM_VDEC_LIB\n\
-         \x20                       overrides; without either, media is decoded on the CPU)\n\
+         \x20 --vdec <mode>         Who decodes media: cpu (default: pictures; MP4 videos are refused),\n\
+         \x20                       auto (MP4 videos on the card) or gaudi2 (baseline JPEGs too).\n\
+         \x20                       A damaged video can make the card reset. Direct models drive the\n\
+         \x20                       decoder cores themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
          \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
          \x20                       (e.g. 512M, 2G, 16G; default: 512M)\n\
          \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
@@ -892,7 +896,8 @@ fn print_usage() {
          \x20                       hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its\n\
          \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
          \x20                       or falls back to analytical Cauchy-Schwarz bounds. A Direct\n\
-         \x20                       Qwen3.8 owner takes fp8 from 8192 positions, and no table\n\
+         \x20                       Qwen3.8 owner takes fp8 from 8192 positions, and no table.\n\
+         \x20                       Gemma 4 Direct takes fp8 for its global layers, and no table\n\
          \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
          \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
          \x20                       if present, else analytical)\n\
@@ -1438,12 +1443,11 @@ fn print_usage() {
          \x20                       is read alone, at every --embed-batch; NIC taps do not apply.\n\
          \x20                       Images and videos are embedded too where the checkpoint has\n\
          \x20                       a vision tower (--no-vision: text only).\n\
-         \x20                       Qwen3.6-35B-A3B so far answers text on one lane, without a\n\
+         \x20                       Qwen3.6-35B-A3B answers text and images on one lane, without a\n\
          \x20                       drafter or with its DFlash2 drafter in BF16 (--spec dflash2\n\
          \x20                       --draft-model DIR, seven drafts a step). It runs in BF16 or,\n\
          \x20                       with --precision fp8 and such a table, with FP8 weights over\n\
          \x20                       BF16 KV: any context that is a multiple of 4096 up to 262144.\n\
-         \x20                       A server needs --no-vision or --model-vision <id>=off for it.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
@@ -1469,6 +1473,8 @@ fn print_usage() {
          \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory on every Direct backend that runs the stock\n\
          \x20                       compute firmware (--q3-direct, --mg-direct, --g4-direct).\n\
+         \x20                       Qwen3.6-35B-A3B takes them from\n\
+         \x20                       GAUDIUM_DIRECT_ROUTED_PROFILE instead.\n\
          \x20                       With no taps,\n\
          \x20                       just verify the profile. Without a profile, use stock NICs.\n\
          \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
@@ -1504,8 +1510,8 @@ fn print_usage() {
          \x20                       guarded reports. The default is reports with the token\n\
          \x20                       plan. With another plan or a diagnostic option it is the\n\
          \x20                       original Compact image.\n\
-         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane\n\
-         \x20                       also converts to fp8 or hybrid-moe-fp8). Repeatable.\n\
+         \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16, or\n\
+         \x20                       converted to fp8 or hybrid-moe-fp8). Repeatable.\n\
          \x20                       BF16 is the default. FP8's perplexity is 2.9 % above\n\
          \x20                       BF16's (experts only: 0.7 %).\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
@@ -1513,10 +1519,11 @@ fn print_usage() {
          \x20                       adaptive DFlash2. With --dfusion-file, one lane and no\n\
          \x20                       external drafter the seed uses K=7 by default.\n\
          \x20                       Without either every request runs at K=0.\n\
-         \x20                       Logprobs use K=0 on one lane. --parallel runs 2 to 64 BF16\n\
+         \x20                       Logprobs use K=0 on one lane. --parallel runs 2 to 64\n\
          \x20                       lanes of up to the native context. Without a drafter they\n\
-         \x20                       share a step of one row each. With one they take turns,\n\
-         \x20                       each with its own drafts. They read a prompt in the tiles of\n\
+         \x20                       share a step of one row each. With one, each has its own\n\
+         \x20                       drafts: two lanes share a step of up to four rows each,\n\
+         \x20                       more take turns. They read a prompt in the tiles of\n\
          \x20                       one lane, with a decode step of the other lanes after each,\n\
          \x20                       and keep up to three prompt positions a lane (--prefix-cache),\n\
          \x20                       as the lanes of --q3-direct-model do. A context that does not\n\
@@ -1562,15 +1569,17 @@ fn print_usage() {
          \x20                       of its own (0.1 GiB each, multiples of 512 tokens), as the\n\
          \x20                       lanes of --q3-direct-model do.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
-         \x20                       (--generate first). One lane, BF16 K/V and readout, BF16\n\
-         \x20                       weights or, with --precision fp8, FP8 projections and MLP\n\
-         \x20                       (needs a table by --fp8-calibrate --g4-direct),\n\
+         \x20                       (--generate first). One lane, BF16 readout, BF16 weights or,\n\
+         \x20                       with --precision fp8, FP8 projections and MLP (needs a table\n\
+         \x20                       by --fp8-calibrate --g4-direct), BF16 K/V or, with --kv-cache\n\
+         \x20                       fp8, FP8 K/V in the global layers (the sliding windows stay\n\
+         \x20                       BF16; it needs no table),\n\
          \x20                       greedy or sampled, alone or with the size's own -assistant\n\
          \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\
          \x20                       not hold is refused with the plan's byte counts. Block drafters\n\
-         \x20                       and FP8 K/V are refused for now on every size. E2B, E4B and\n\
+         \x20                       are refused for now on every size. E2B, E4B and\n\
          \x20                       31B take images through their vision tower (0.6 GiB of HBM on\n\
          \x20                       E2B and E4B, 1.6 GiB on 31B; --no-vision leaves it out), E2B\n\
          \x20                       and E4B audio clips through their audio encoder (0.75 GiB;\n\
@@ -2015,7 +2024,9 @@ fn print_usage() {
          \x20                       experts; refused on other families and with --fp8-calibrate).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
-         \x20                        split such as hbm:20%,ram:50%,nvme or hbm:8g,ram:16g,nvme.\n\
+         \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
+         \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\
+         \x20                       parallel disk reads for uncached rows; HBM tiers are refused.\n\
          \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
          \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
@@ -2037,6 +2048,8 @@ fn print_usage() {
          \x20                       reference of its speculation; prefill runs 256-row tiles.\n\
          \x20                       A Direct Qwen3.8 owner takes fp8 from 8192 positions, without\n\
          \x20                       a table, and keeps its 512-row prompt tiles\n\
+         \x20                       Gemma 4 Direct takes fp8 for its global layers, without a table;\n\
+         \x20                       its sliding rings stay BF16\n\
          \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
          \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
@@ -2620,7 +2633,8 @@ fn check_direct_options(
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
-            "--cache-dir" | "--no-cache" | "--ple-tier" if (save || resume || steps) && !direct => {}
+            "--cache-dir" | "--no-cache" if (save || resume || steps) && !direct => {}
+            "--ple-tier" if direct || save || resume || steps => {}
             "--prefill" if save && !direct => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"

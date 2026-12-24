@@ -79,6 +79,12 @@ pub enum CallForm {
     Params,
     /// `{"name": NAME, "arguments": {...}}`.
     Json,
+    /// `{"name": NAME, "args": {...}}` (the typed message blocks of Inkling 2).
+    JsonArgs,
+    /// `NAME{key:VALUE,...}` (Gemma 4, whose opening tag ends with `call:`): bare keys in the template's order (sorted without
+    /// regard to case), a string between [`CallTags::quotes`] without escapes, every other value
+    /// as in JSON.
+    Bare,
     /// `<atem:invoke name="NAME">\n<atem:parameter name="P">VALUE</atem:parameter>\n...
     /// </atem:invoke>` (Muse Glimmer): a string's raw text is its value, any other value is
     /// JSON; names are written as attributes (`&`, `"`, `'`, `<`, `>` escaped). The call opens
@@ -94,6 +100,21 @@ pub fn atem_attr(s: &str) -> String {
         .replace('\'', "&#39;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// A byte a key written bare may hold: none that ends the key or opens a value or a tag, and no
+/// whitespace.
+pub(super) fn bare_key_byte(b: u8) -> bool {
+    b > b' ' && b != 0x7F && !b"{}[],:\"'\\<>|".contains(&b)
+}
+
+fn bare_key(k: &str) -> bool {
+    !k.is_empty() && k.bytes().all(bare_key_byte)
+}
+
+/// Sorts what `key` names as the template's `dictsort` does.
+fn dictsort<T>(list: &mut [T], key: impl Fn(&T) -> &str) {
+    list.sort_by_key(|x| key(x).to_lowercase());
 }
 
 /// The literals of a parameter-block call form (`Params`, `Atem`).
@@ -133,7 +154,7 @@ impl ParamForm {
                     free_after: String::new(),
                 }
             }
-            CallForm::Params | CallForm::Json => ParamForm {
+            CallForm::Params | CallForm::Json | CallForm::JsonArgs | CallForm::Bare => ParamForm {
                 open: "<parameter=",
                 name_end: ">\n",
                 close: "\n</parameter>\n",
@@ -152,7 +173,7 @@ impl ParamForm {
     fn name(&self, form: CallForm, k: &str) -> Option<String> {
         match form {
             CallForm::Atem => (!k.contains(['\n', '\r']) && !k.contains("<|")).then(|| atem_attr(k)),
-            CallForm::Params | CallForm::Json => (!k.contains(['>', '\n'])).then(|| k.to_string()),
+            CallForm::Params | CallForm::Json | CallForm::JsonArgs | CallForm::Bare => (!k.contains(['>', '\n'])).then(|| k.to_string()),
         }
     }
 }
@@ -180,6 +201,8 @@ pub struct CallTags {
     pub open: String,
     pub close: String,
     pub form: CallForm,
+    /// What opens and closes a string of the `Bare` form (empty in the others).
+    pub quotes: (String, String),
     /// The reasoning tags the reply may open with, when the prompt did not open the reasoning
     /// itself (a model that writes its opening tag): `(open, close)`. The reasoning between them
     /// is free text; the reply can not end inside it.
@@ -318,6 +341,8 @@ struct Builder {
     /// What the strings compiled now may not hold, and the string and any-value nodes compiled
     /// for each such list.
     forbid: Vec<Pat>,
+    /// The values compiled now are in the `Bare` form, whose strings stand between these.
+    bare: Option<(String, String)>,
     strs: HashMap<Vec<Vec<u8>>, NodeId>,
     anys: HashMap<Vec<Vec<u8>>, NodeId>,
     /// The schema `$ref`s resolve in, and the node of every pointer compiled so far.
@@ -392,6 +417,7 @@ impl Builder {
             cap: MAX_GRAMMAR_BYTES,
             levels: 0,
             forbid: Vec::new(),
+            bare: None,
             strs: HashMap::new(),
             anys: HashMap::new(),
             root_schema: None,
@@ -552,8 +578,34 @@ impl Builder {
             .any(|p| bytes.windows(p.bytes.len()).any(|w| w == p.bytes.as_slice()))
     }
 
+    /// What tells the string and any-value nodes compiled now from others: the forbidden
+    /// patterns, and the quotes of the `Bare` form.
     fn forbid_key(&self) -> Vec<Vec<u8>> {
-        self.forbid.iter().map(|p| p.bytes.clone()).collect()
+        let quotes = self.bare.iter().flat_map(|(a, b)| [a.clone().into_bytes(), b.clone().into_bytes(), Vec::new()]);
+        self.forbid.iter().map(|p| p.bytes.clone()).chain(quotes).collect()
+    }
+
+    /// `v` as the values compiled now are written; `None` when the form can not write it.
+    // TODO(rusty-bends-overhaul): the reply parser reads a written literal back as `v`.
+    fn written(&self, v: &JsonValue) -> Option<String> {
+        let Some((open, close)) = &self.bare else {
+            return Some(v.dump());
+        };
+        match v {
+            JsonValue::Str(s) => (!s.contains(close.as_str())).then(|| format!("{open}{s}{close}")),
+            JsonValue::Array(a) => {
+                let items: Option<Vec<String>> = a.iter().map(|x| self.written(x)).collect();
+                Some(format!("[{}]", items?.join(",")))
+            }
+            JsonValue::Object(o) => {
+                let mut o: Vec<_> = o.iter().collect();
+                dictsort(&mut o, |e| &e.0);
+                let items: Option<Vec<String>> =
+                    o.iter().map(|(k, x)| Some(format!("{}:{}", bare_key(k).then_some(k)?, self.written(x)?))).collect();
+                Some(format!("{{{}}}", items?.join(",")))
+            }
+            _ => Some(v.dump()),
+        }
     }
 
     /// A JSON string (holding none of the forbidden patterns).
@@ -562,11 +614,18 @@ impl Builder {
         if let Some(&n) = self.strs.get(&key) {
             return n;
         }
-        let n = self.push(Node::Str {
-            min: 0,
-            max: u32::MAX,
-            forbid: self.forbid.clone(),
-        });
+        let n = match self.bare.clone() {
+            None => self.push(Node::Str {
+                min: 0,
+                max: u32::MAX,
+                forbid: self.forbid.clone(),
+            }),
+            Some((open, close)) => {
+                let open = self.lit(&open);
+                let raw = self.push(Node::Raw { term: Pat::new(close.as_bytes()), forbid: self.forbid.clone() });
+                self.seq(vec![open, raw])
+            }
+        };
         self.strs.insert(key, n);
         n
     }
@@ -590,7 +649,7 @@ impl Builder {
 
     /// An object with free keys, every value of node `value`.
     fn map(&mut self, value: NodeId) -> NodeId {
-        let key = self.str_node();
+        let key = if self.bare.is_some() { self.push(Node::BareKey) } else { self.str_node() };
         self.push(Node::Map { key, value })
     }
 
@@ -806,7 +865,7 @@ impl Builder {
             let mut fit = Vec::with_capacity(typed.len());
             for v in typed {
                 if merge::literal_fits(path, lit, v, schema, &mut dfas)? {
-                    fit.push(v.dump());
+                    fit.push(v);
                 }
             }
             if fit.is_empty() {
@@ -814,7 +873,8 @@ impl Builder {
                 return Err(kw_err(path, lit, &format!("has no value that meets '{beside}'")));
             }
             let typed = fit;
-            let kept: Vec<String> = typed.into_iter().filter(|v| self.clean(v.as_bytes())).collect();
+            let kept: Vec<String> =
+                typed.into_iter().filter_map(|v| self.written(v)).filter(|v| self.clean(v.as_bytes())).collect();
             if kept.is_empty() {
                 return Err(kw_err(path, lit, "has only values that hold this model's tool tags"));
             }
@@ -897,8 +957,15 @@ impl Builder {
 
     fn object(&mut self, schema: &JsonValue, path: &str, depth: u64) -> Result<NodeId, String> {
         let depth = Self::nest(path, depth)?;
+        let sorted;
         let props: &[(String, JsonValue)] = match schema.get("properties") {
             None => &[],
+            Some(JsonValue::Object(p)) if self.bare.is_some() => {
+                let mut p = p.clone();
+                dictsort(&mut p, |e| &e.0);
+                sorted = p;
+                &sorted
+            }
             Some(JsonValue::Object(p)) => p,
             Some(_) => return Err(kw_err(path, "properties", "must be an object")),
         };
@@ -948,14 +1015,20 @@ impl Builder {
         if !self.charge(table) {
             return Err(budget_err());
         }
-        // one trie of every quoted key, its leaves the property indices; each node lists the
+        // one trie of every key as it is written, its leaves the property indices; each node lists the
         // indices below it, in increasing order (each key adds its index once per byte)
         let Some(root) = self.trie_node() else {
             return Err(budget_err());
         };
         let mut lists: Vec<Vec<u32>> = vec![Vec::new()];
         for (i, (k, _)) in props.iter().enumerate() {
-            let q = quote_json(k);
+            let q = match &self.bare {
+                None => quote_json(k),
+                Some(_) if bare_key(k) => format!("{k}:"),
+                Some(_) => {
+                    return Err(kw_err(path, "properties", &format!("names '{}', which this model's call form can not write", short(k))))
+                }
+            };
             if !self.clean(q.as_bytes()) {
                 return Err(kw_err(path, "properties", &format!("names '{k}', which holds this model's tool tags")));
             }
@@ -1018,6 +1091,10 @@ impl Builder {
     }
 
     fn string(&mut self, schema: &JsonValue, path: &str) -> Result<NodeId, String> {
+        if self.bare.is_some() {
+            let kw = ["minLength", "maxLength", "format", "pattern"].into_iter().find(|k| schema.get(k).is_some());
+            return Err(kw_err(path, kw.unwrap_or("type"), "is not supported on a raw string tool parameter"));
+        }
         let (min, max) = Self::lengths(schema, path, "minLength", "maxLength")?;
         // every pattern the string must match: `format`'s shape first, then `pattern` (a list
         // when `allOf` merged several)
@@ -1215,17 +1292,20 @@ impl Builder {
             // what the reply parser ends a call's name, and the strings of its arguments, at
             self.forbid = match tags.form {
                 CallForm::Params => forbid_list(&[PARAM_CLOSE, FUNCTION_CLOSE, tags.close.as_str()])?,
-                CallForm::Json => forbid_list(&[tags.close.as_str()])?,
+                CallForm::Json | CallForm::JsonArgs | CallForm::Bare => forbid_list(&[tags.close.as_str()])?,
                 CallForm::Atem => forbid_list(&[ATEM_PARAM_CLOSE, ATEM_INVOKE_CLOSE, ATEM_CHANNEL])?,
             };
             let name = match tags.form {
                 CallForm::Params => format!("{}>\n", t.name),
-                CallForm::Json => quote_json(&t.name),
+                CallForm::Json | CallForm::JsonArgs => quote_json(&t.name),
+                CallForm::Bare => t.name.clone(),
                 CallForm::Atem => format!("{}\">\n", atem_attr(&t.name)),
             };
             let bad_name = match tags.form {
                 CallForm::Params => t.name.contains(['>', '\n']),
-                CallForm::Json => false,
+                CallForm::Json | CallForm::JsonArgs => false,
+                // (the reply parser reads a name of these bytes)
+                CallForm::Bare => t.name.is_empty() || !t.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 // the template writes a line break in a name as a space, and breaks `<|`
                 CallForm::Atem => t.name.contains(['\n', '\r']) || t.name.contains("<|"),
             };
@@ -1238,8 +1318,11 @@ impl Builder {
             }
             let cont = match tags.form {
                 CallForm::Params | CallForm::Atem => self.params_call(t, tags),
-                CallForm::Json => self.json_call(t, tags),
+                CallForm::Json => self.json_call(t, tags, "\"arguments\""),
+                CallForm::JsonArgs => self.json_call(t, tags, "\"args\""),
+                CallForm::Bare => self.bare_call(t, tags),
             };
+            self.bare = None;
             self.forbid.clear();
             lits.push((name.into_bytes(), cont?));
         }
@@ -1254,7 +1337,9 @@ impl Builder {
                 let head = self.lit(" name=\"");
                 self.seq(vec![head, names])
             }
-            CallForm::Json => {
+            // the model's opening tag ends with `call:`
+            CallForm::Bare => names,
+            CallForm::Json | CallForm::JsonArgs => {
                 let w0 = self.push(Node::Ws);
                 let open = self.lit("{");
                 let w1 = self.push(Node::Ws);
@@ -1375,8 +1460,26 @@ impl Builder {
         Ok(self.seq(vec![raw, nl]))
     }
 
-    /// After `"NAME"`: `, "arguments": ARGS }`, whitespace and the closing tag.
-    fn json_call(&mut self, t: &ToolDef, tags: &CallTags) -> Result<NodeId, String> {
+    /// After `NAME`: the arguments between braces and the closing tag. A call without a
+    /// schema is free text to the tag.
+    fn bare_call(&mut self, t: &ToolDef, tags: &CallTags) -> Result<NodeId, String> {
+        let Some(schema) = &t.strict else {
+            let open = self.lit("{");
+            let raw = self.push(Node::Raw { term: Pat::new(tags.close.as_bytes()), forbid: Vec::new() });
+            return Ok(self.seq(vec![open, raw]));
+        };
+        let path = format!("tool '{}' parameters", short(&t.name));
+        self.tool_props(schema, &path)?;
+        self.set_root(schema);
+        self.bare = Some(tags.quotes.clone());
+        let args = self.value(schema, &path, 0)?;
+        let close = self.lit(&tags.close);
+        Ok(self.seq(vec![args, close]))
+    }
+
+    /// After `"NAME"`: `, KEY: ARGS }` (`key`: `"arguments"` or `"args"`), whitespace and the
+    /// closing tag.
+    fn json_call(&mut self, t: &ToolDef, tags: &CallTags, key: &str) -> Result<NodeId, String> {
         let args = match &t.strict {
             Some(schema) => {
                 let path = format!("tool '{}' parameters", short(&t.name));
@@ -1390,7 +1493,7 @@ impl Builder {
             }
         };
         let mut parts = Vec::new();
-        for piece in [None, Some(","), None, Some("\"arguments\""), None, Some(":"), None] {
+        for piece in [None, Some(","), None, Some(key), None, Some(":"), None] {
             parts.push(match piece {
                 None => self.push(Node::Ws),
                 Some(s) => self.lit(s),

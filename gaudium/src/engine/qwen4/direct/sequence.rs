@@ -8,7 +8,7 @@ use super::{
     Program,
 };
 use g2cf_exec::tpc::{
-    Element::{Bf16, F32, I32},
+    Element::{Bf16, Fp8_143, F32, I32},
     Operand::{Input, Output},
 };
 
@@ -186,6 +186,16 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
             Input(F32) => [256, 8, 2],
             Input(Bf16) => [8192, 1],
             Output(Bf16) => [4096, 1],
+        ),
+        // The same gate with the FP8 cast of the W_o input.
+        "gaudium_attn_post_f32_fp8" => program!(
+            "attn_post_f32_fp8_g2q8_gaudi2.o",
+            "7c22b739c0d5bbe52d206467f2f8931bd85ccc4834862a6b083433cbe1c2ceb6a0486f0c1cf1b093d1cf1bdcc3829dbd",
+            grid([16, 1], 1), [1],
+            Input(F32) => [256, 8, 2],
+            Input(Bf16) => [8192, 1],
+            Input(F32) => [1],
+            Output(Fp8_143) => [4096, 1],
         ),
         _ => return None,
     })

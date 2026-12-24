@@ -50,6 +50,14 @@ fn rows(l: &Layout) -> Rows {
     Rows { caches, chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
 }
 
+/// `rows` as the prompts saved in host memory see them. The bytes of a row follow the cache's format,
+/// and 256 rows are whole blocks of either format's row order.
+// TODO(rusty-bends-overhaul): a chunk is its heads' rows and nothing else, in either format.
+fn host_rows(l: &Layout, rows: &Rows) -> Result<SavedRows, Box<dyn std::error::Error>> {
+    let (heads, chunk) = (l.d.heads(true).0, rows.chunk_bytes()?.0);
+    Ok(SavedRows { caches: rows.caches.clone(), chunk_rows: u64::from(CHUNK), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 })
+}
+
 /// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
 /// bytes (`None`: what is asked). Kept positions and parking give way to the context, asked for or
 /// not (`direct_prefix::fit_kept`, `park_from`); a load is refused only when the rest of its plan
@@ -83,14 +91,11 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
     let (rings, rows) = (r.layout.rings, rows(&r.layout));
     let live = Linear(&[rings]);
     let table = PrefixCache::new(INTERVAL, kept.slots, rings.bytes(), true, 0);
-    let caches = rows.caches.clone();
+    let host = host_rows(&r.layout, &rows)?;
     let mut s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
-    // (rows of either K/V format: the bytes come from the caches, and 256 rows are whole blocks of both)
-    let (heads, chunk) = (r.layout.d.heads(true).0, rows.chunk_bytes()?.0);
     if let Some(plan) = kept.park {
         s = s.with_parking(&mut r.session, rows, &live, plan, guard)?;
     }
-    let host = SavedRows { caches, chunk_rows: u64::from(CHUNK), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 };
     s.with_host(&mut r.session, &[host], &[r.hbm], guard)
 }
 
@@ -121,7 +126,7 @@ mod tests {
     use super::super::plan::Extra;
     use super::super::plan::dims;
     use super::*;
-    use crate::engine::gemma4::tests::{b12, b31};
+    use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
     const GIB: u64 = 1 << 30;
 
@@ -149,6 +154,21 @@ mod tests {
             }
             assert_eq!(at, l.rings.address() + l.rings.bytes());
             assert_eq!(b.chunk_bytes().unwrap().0 * 3 * b.caches.len() as u64, l.bytes.kv_global);
+        }
+    }
+
+    #[test]
+    fn rows_saved_in_host_memory_are_those_of_the_format() {
+        for spec in [e2b(), e4b(), b12(), b31()] {
+            for (kv8, el) in [(false, 2), (true, 1)] {
+                let d = crate::engine::gemma4::G4Dims { kv8, ..dims(&spec).unwrap() };
+                let l = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
+                let (nkv, dh) = d.heads(true);
+                let h = host_rows(&l, &rows(&l)).unwrap();
+                assert_eq!((h.heads, h.row_bytes, h.chunk_rows, h.block), (nkv, dh * el, 4096, 256));
+                assert!(h.caches.iter().all(|c| c.bytes() == 3 * 4096 * nkv * dh * el));
+                h.layout(u64::from(super::super::plan::TILE)).unwrap();
+            }
         }
     }
 

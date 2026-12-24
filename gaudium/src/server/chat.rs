@@ -34,6 +34,8 @@ pub struct ChatTemplate {
     pub effort: EffortLevels,
     /// How the template takes reasoning off and numeric efforts.
     pub effort_form: EffortForm,
+    /// The template reads the reasoning flag and leaves reasoning off when it is not given.
+    pub off_by_default: bool,
 }
 
 impl ChatTemplate {
@@ -73,7 +75,12 @@ impl ChatTemplate {
             supports_tools: source.contains("tools"),
             effort: EffortLevels::NONE,
             effort_form: EffortForm::default(),
+            off_by_default: false,
         };
+        if source.contains("enable_thinking") {
+            let off = t.probe(None, Some(false)).ok();
+            t.off_by_default = off != t.probe(None, Some(true)).ok() && off == t.probe(None, None).ok();
+        }
         if source.contains("reasoning_effort") {
             t.effort = t.detect_effort();
             t.effort_form = t.detect_effort_form();
@@ -88,12 +95,12 @@ impl ChatTemplate {
 
     /// A one-message chat rendered with reasoning on and `reasoning_effort` set to `level`.
     fn probe_effort(&self, level: &str) -> Result<String, jinja::Error> {
-        self.probe(Some(Value::str(level)), true)
+        self.probe(Some(Value::str(level)), Some(true))
     }
 
     /// A one-message chat rendered with the reasoning flag `thinking` and `reasoning_effort`
     /// set to `effort` (`None`: not set).
-    fn probe(&self, effort: Option<Value>, thinking: bool) -> Result<String, jinja::Error> {
+    fn probe(&self, effort: Option<Value>, thinking: Option<bool>) -> Result<String, jinja::Error> {
         let mut ctx: Vec<(String, Value)> = vec![
             (
                 "messages".into(),
@@ -104,7 +111,9 @@ impl ChatTemplate {
         for (k, v) in &self.tokens {
             ctx.push((k.clone(), Value::str(v)));
         }
-        ctx.push(("enable_thinking".into(), Value::Bool(thinking)));
+        if let Some(thinking) = thinking {
+            ctx.push(("enable_thinking".into(), Value::Bool(thinking)));
+        }
         if let Some(e) = effort {
             ctx.push(("reasoning_effort".into(), e));
         }
@@ -128,7 +137,7 @@ impl ChatTemplate {
     /// template renders with it and tells it apart from a value it cannot know.
     fn detect_effort_form(&self) -> EffortForm {
         let unknown = self.probe_effort("gaudium-unknown-effort").ok();
-        let accepted = |v: Value| match (self.probe(Some(v), true), &unknown) {
+        let accepted = |v: Value| match (self.probe(Some(v), Some(true)), &unknown) {
             (Ok(text), Some(u)) => text != *u,
             (Ok(_), None) => true,
             (Err(_), _) => false,
@@ -136,7 +145,7 @@ impl ChatTemplate {
         EffortForm {
             off_level: accepted(Value::str(OFF)),
             numbers: accepted(Value::Float(0.5)),
-            reads_flag: self.probe(None, true).ok() != self.probe(None, false).ok(),
+            reads_flag: self.probe(None, Some(true)).ok() != self.probe(None, Some(false)).ok(),
         }
     }
 
@@ -188,6 +197,9 @@ pub struct ChatPrompt {
     pub text: String,
     /// The prompt ends inside the family's reasoning opening (the model starts in its reasoning).
     pub reasoning_open: bool,
+    /// Reasoning is off for this request, asked for or by the template's default: the model may
+    /// not be offered a reasoning block where the prompt leaves one possible.
+    pub reasoning_off: bool,
     /// The tool list the reply is parsed against; `None`: tool blocks are plain content.
     pub tools: Option<JsonValue>,
     /// The opening of a forced tool call or of an answer without reasoning, already at the end of
@@ -801,6 +813,7 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
 
     Ok(ChatPrompt {
         reasoning_open: reasoning_open(&text),
+        reasoning_off: off || t.off_by_default && kwargs.get("enable_thinking").is_none(),
         text,
         tools: parse_tools(body, tools, policy),
         forced_prefix,
@@ -1069,6 +1082,7 @@ pub fn render_qwen4_chat(format: &OutputFormat, body: &JsonValue) -> Result<Chat
 
     Ok(ChatPrompt {
         reasoning_open: qwen4_reasoning_open(&segs),
+        reasoning_off: enable_thinking == Some(false) || !thinks,
         text: render_qwen4_string(&segs),
         tools: parse_tools(body, tools, policy),
         forced_prefix,
@@ -1189,6 +1203,34 @@ mod tests {
     fn block_prompt(t: &ChatTemplate, extra: &str) -> Result<ChatPrompt, String> {
         let body = format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"w?\"}}]{extra}}}");
         render_chat(t, &parse_json(&body).unwrap())
+    }
+
+    #[test]
+    fn reasoning_off_is_the_request_s_word_or_the_template_s_default() {
+        let of = |source: &str, extra: &str| {
+            let t = ChatTemplate::from_parts(source, None).unwrap().0;
+            block_prompt(&t, extra).unwrap().reasoning_off
+        };
+        const ON: &str = ",\"chat_template_kwargs\":{\"enable_thinking\":true}";
+        const OFF: &str = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+        const NONE: &str = ",\"reasoning_effort\":\"none\"";
+        // off unless asked for, and no empty block in the prompt says so
+        let default_off = "{%- if enable_thinking %}<|think|>{%- endif %}{{ messages[0].content }}";
+        // on unless switched off
+        let default_on = "{%- if enable_thinking is defined and enable_thinking is false %}/no{%- endif %}{{ messages[0].content }}";
+        for (source, extra, off) in [
+            (default_off, "", true),
+            (default_off, ON, false),
+            (default_off, OFF, true),
+            (default_off, NONE, true),
+            (default_on, "", false),
+            (default_on, ON, false),
+            (default_on, OFF, true),
+            ("{{ messages[0].content }}", "", false),
+            ("{{ messages[0].content }}", OFF, true),
+        ] {
+            assert_eq!(of(source, extra), off, "{source} {extra}");
+        }
     }
 
     #[test]

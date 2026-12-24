@@ -263,8 +263,8 @@ pub(super) struct Profile {
     pub tall: bool,
     pub prefix: bool,
     pub images: bool,
-    /// Layers and patch slots of the on-card vision encoder; none with a host one.
-    pub encoder: Option<[usize; 2]>,
+    /// What the on-card vision encoder is billed by (`Tower::extent`); none with a host one.
+    pub encoder: Option<(usize, usize, bool)>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
     /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
@@ -295,8 +295,9 @@ const COUNTED_SPARE: usize = 1024;
 pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
 
 /// Command pages of the encoder's programs for images of up to 4,096 and up to 8,192 patches, every
-/// smaller size and the weight copies of its layers included, as measured with [`ENCODER_LAYERS`].
-const ENCODER_PAGES: [usize; 2] = [204, 6551];
+/// smaller size and the weight copies of its layers included, as measured with [`ENCODER_LAYERS`]:
+/// on the stock matrix-engine firmware, then on that of an owner that routes experts.
+const ENCODER_PAGES: [[usize; 2]; 2] = [[204, 6551], [836, 1196]];
 const ENCODER_LAYERS: usize = 27;
 /// Code windows of the encoder's kernels.
 const ENCODER_WINDOWS: usize = 7;
@@ -317,8 +318,8 @@ impl Profile {
     // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slots and layers or
     // of more, never of fewer.
     fn encoder_pages(self) -> CommandFootprint {
-        self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |[layers, slots]| CommandFootprint {
-            command_pages: (ENCODER_PAGES[usize::from(slots > 4096)] * layers.max(ENCODER_LAYERS)).div_ceil(ENCODER_LAYERS),
+        self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |(layers, slots, routed)| CommandFootprint {
+            command_pages: (ENCODER_PAGES[usize::from(routed)][usize::from(slots > 4096)] * layers.max(ENCODER_LAYERS)).div_ceil(ENCODER_LAYERS),
             kernel_windows: ENCODER_WINDOWS,
         })
     }
@@ -334,14 +335,12 @@ impl Profile {
     // middle views cost 1694, 1549 and 1662 pages respectively.
     fn required(self) -> CommandFootprint {
         if let Some((bill, prefix)) = self.counted {
-            // (an owner that routes experts keeps to its smaller image, where the count's slack holds
-            // the encoder's pages)
             let encoder = self.encoder_pages();
             return CommandFootprint {
                 command_pages: bill.required
                     + COUNTED_SPARE
                     + if self.prefix { prefix + self.park } else { 0 }
-                    + if bill.routed { 0 } else { encoder.command_pages },
+                    + encoder.command_pages,
                 kernel_windows: bill.windows + encoder.kernel_windows,
             };
         }
@@ -844,8 +843,9 @@ mod tests {
     #[test]
     fn an_encoder_is_billed_and_its_load_still_fits() -> Result<()> {
         for p in profiles().filter(|p| p.images) {
-            for (slots, pages) in [(4096, 204), (8192, 6551)] {
-                let with = Profile { encoder: Some([27, slots]), ..p };
+            // (an owner that routes experts runs the encoder on its own firmware)
+            for (slots, routed, pages) in [(4096, false, 204), (8192, false, 6551), (4096, true, 836), (8192, true, 1196)] {
+                let with = Profile { encoder: Some((27, slots, routed)), ..p };
                 // It takes the room of optional short views only, never leaving more of them (a
                 // smaller one may fit where a larger one no longer does).
                 for long in [false, true] {

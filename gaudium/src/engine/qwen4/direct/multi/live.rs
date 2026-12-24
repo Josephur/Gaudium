@@ -45,6 +45,12 @@ struct Form {
     cores: Vec<Vec<Part>>,
 }
 
+/// A narrow width's whole step once more, for the first `until` positions of a long context.
+struct Front {
+    until: u64,
+    programs: [Vec<Part>; 2],
+}
+
 pub(super) struct Pair<'a> {
     pub(super) plan: &'a RowsPlan,
     pub(super) bindings: RowsBindings<'a>,
@@ -55,6 +61,8 @@ pub(super) struct Pair<'a> {
     cores: Vec<bool>,
     /// The other forms of those cores.
     forms: Vec<Form>,
+    /// The step's programs for fronts of the context ([`Self::add_front`]).
+    fronts: Vec<Front>,
     // When vision is enabled, projected rows replace just the token
     // gathers. Both paths share one target program per state parity.
     lookup: [Option<PreparedDag>; 2],
@@ -107,11 +115,12 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit, &[false, true], false)
+        Self::with_vision(s, &mut Code::default(), lease, buf, p, auth, false, prefill_commit, &[false, true], false)
     }
 
     fn with_vision(
         s: &mut DagSession,
+        code: &mut Code,
         lease: &Lease,
         buf: Buffers,
         p: &'a RowsPlan,
@@ -125,7 +134,7 @@ impl<'a> Pair<'a> {
         cut: bool,
     ) -> Result<Self> {
         let own = own_span(buf, p)?;
-        Self::of_lanes(s, lease, buf, p, auth, vision, prefill_commit, parities, cut, &[own])?.pop().ok_or_else(|| "no programs".into())
+        Self::of_lanes(s, code, lease, buf, p, auth, vision, prefill_commit, parities, cut, &[own])?.pop().ok_or_else(|| "no programs".into())
     }
 
     /// One pair for each of `owns`, the places of a lane's caches, states and step I/O. The lanes'
@@ -135,6 +144,7 @@ impl<'a> Pair<'a> {
     #[allow(clippy::too_many_arguments)]
     fn of_lanes(
         s: &mut DagSession,
+        code: &mut Code,
         lease: &Lease,
         buf: Buffers,
         p: &'a RowsPlan,
@@ -145,23 +155,42 @@ impl<'a> Pair<'a> {
         cut: bool,
         owns: &[Span],
     ) -> Result<Vec<Self>> {
+        let bind = |&own: &Span| p.bind_lane(buf.model.span(), own, buf.scratch.span(), buf.sram.map(|b| b.span()));
+        let binds = owns.iter().map(bind).collect::<std::result::Result<Vec<_>, _>>()?;
+        Self::of_bindings(s, code, lease, buf, p, auth, vision, prefill_commit, parities, cut, &binds)
+    }
+
+    /// One pair for each of `binds`, which are bindings of `p`.
+    #[allow(clippy::too_many_arguments)]
+    fn of_bindings(
+        s: &mut DagSession,
+        code: &mut Code,
+        lease: &Lease,
+        buf: Buffers,
+        p: &'a RowsPlan,
+        auth: &Auth<'_>,
+        vision: bool,
+        prefill_commit: bool,
+        parities: &[bool],
+        cut: bool,
+        binds: &[RowsBindings<'a>],
+    ) -> Result<Vec<Self>> {
         let t = p.rows;
         let storage = s.alloc_compact_routes(route_bytes(p)?)?;
-        let bind = |own: Span| p.bind_lane(buf.model.span(), own, buf.scratch.span(), buf.sram.map(|b| b.span()));
         let seq = Bound {
             p,
-            b: bind(*owns.first().ok_or("programs of no lane")?)?,
+            b: *binds.first().ok_or("programs of no lane")?,
             odd: false,
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower_paired(storage.span())?;
+        .lower_paired(storage.span(), Reach::whole(p))?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
-        let set = stage(s, lease, auth, &entries)?;
+        let set = stage(s, code, lease, auth, &entries)?;
         let mut lanes: Vec<Self> = Vec::new();
-        for &own in owns {
-            match Self::of_lane(s, lease, buf, p, &set, vision, prefill_commit, parities, cut, storage, || bind(own)) {
+        for &b in binds {
+            match Self::of_lane(s, lease, buf, p, &set, vision, prefill_commit, parities, cut, storage, b) {
                 Ok(pair) => lanes.push(pair),
                 Err(e) => {
                     let cleanup = super::cleanup::release_all(lanes, |pair| pair.release(s));
@@ -185,7 +214,7 @@ impl<'a> Pair<'a> {
         parities: &[bool],
         cut: bool,
         storage: ResidentBuffer,
-        bind: impl Fn() -> std::result::Result<RowsBindings<'a>, String>,
+        bindings: RowsBindings<'a>,
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
@@ -201,12 +230,12 @@ impl<'a> Pair<'a> {
                 lease.verify()?;
                 let b = Bound {
                     p,
-                    b: bind()?,
+                    b: bindings,
                     odd,
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower_paired(storage.span())?;
+                let seq = b.lower_paired(storage.span(), Reach::whole(p))?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -250,9 +279,9 @@ impl<'a> Pair<'a> {
                 }
             }
             let (_, published, commits) = counts.ok_or("no resident programs")?;
-            Ok((published, commits, bind()?))
+            Ok((published, commits))
         })();
-        let (published, commits, bindings) = match prepared {
+        let (published, commits) = match prepared {
             Ok(value) => value,
             Err(e) => {
                 let cleanup = super::cleanup::release_all(
@@ -268,6 +297,7 @@ impl<'a> Pair<'a> {
             programs: pairs,
             cores,
             forms: Vec::new(),
+            fronts: Vec::new(),
             lookup,
             storage,
             published,
@@ -279,8 +309,9 @@ impl<'a> Pair<'a> {
     fn release(self, s: &mut DagSession) -> Result<()> {
         let [even, odd] = self.programs;
         let forms = self.forms.into_iter().flat_map(|form| form.cores).flatten();
+        let fronts = self.fronts.into_iter().flat_map(|front| front.programs).flatten();
         super::cleanup::release_all(
-            even.into_iter().chain(odd).chain(forms).map(|part| part.program).chain(self.lookup.into_iter().flatten()),
+            even.into_iter().chain(odd).chain(forms).chain(fronts).map(|part| part.program).chain(self.lookup.into_iter().flatten()),
             |p| s.release(p),
         )
     }
@@ -289,7 +320,7 @@ impl<'a> Pair<'a> {
     /// as there are command pages, and returns how many forms found room.
     // TODO(rusty-bends-overhaul): a form is added whole or not at all, and holds one part for every
     // core of the program, on the same buffers.
-    fn add_forms(&mut self, s: &mut DagSession, lease: &Lease, buf: Buffers, lib: &Library, reaches: &[Reach]) -> Result<usize> {
+    fn add_forms(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reaches: &[Reach]) -> Result<usize> {
         let p = self.plan;
         if !self.programs[1].is_empty() || !self.cores.contains(&true) {
             return Err("attention forms belong to an even program with its cores cut out".into());
@@ -308,7 +339,7 @@ impl<'a> Pair<'a> {
         auth.retain(|&name, _| ops().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name)));
         let layout = window::pack(ops(), &auth)?;
         let entries = window::entries(&layout, &auth)?;
-        let set = match stage(s, lease, &auth, &entries) {
+        let set = match stage(s, code, lease, &auth, &entries) {
             Ok(set) => set,
             Err(e) if short_of_pages(&e.to_string()) => return Ok(0),
             Err(e) => return Err(e),
@@ -345,10 +376,85 @@ impl<'a> Pair<'a> {
         Ok(reaches.len())
     }
 
+    /// Prepares the step once more for the first `until` positions of the context, in both
+    /// parities, and returns whether there were command pages for it.
+    // TODO(rusty-bends-overhaul): a front is added whole or not at all, computes what the step of
+    // the whole context does for every tile that ends inside it, and publishes its routes into
+    // words of its own.
+    fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, until: u64) -> Result<bool> {
+        let p = self.plan;
+        if self.cores.contains(&true) || !self.forms.is_empty() || self.programs.iter().any(Vec::is_empty) {
+            return Err("a front belongs to a step in whole programs of both parities".into());
+        }
+        let reach = Reach { until, in_place: false };
+        // (an arena without room for the route words refuses and stays as it is)
+        let Ok(storage) = s.alloc_compact_routes(reach_route_bytes(p, reach)?) else { return Ok(false) };
+        let clear = vec![0; storage.bytes() as usize];
+        s.upload(storage, &clear)?;
+        if s.download(storage)? != clear {
+            return Err("route init drift".into());
+        }
+        let step = |odd| {
+            Bound {
+                p,
+                b: p.bind_on_chip(buf.model.span(), buf.scratch.span(), buf.sram.map(|b| b.span()))?,
+                odd,
+                id_lines: buf.ids.span().subspan(0, line_bytes(p.rows))?,
+                prefill_commit: self.commits,
+            }
+            .lower_paired(storage.span(), reach)
+        };
+        let steps = [step(false)?, step(true)?];
+        if steps[0].published != steps[1].published || steps.iter().any(|seq| seq.commits != self.commits) {
+            return Err("parity changes the schedule".into());
+        }
+        let auth = lib.authenticate(self.widths)?;
+        let layout = window::pack(&steps[0].ops, &auth)?;
+        let entries = window::entries(&layout, &auth)?;
+        let mut programs = [Vec::new(), Vec::new()];
+        let added = (|| -> Result<()> {
+            let set = stage(s, code, lease, &auth, &entries)?;
+            for (parity, seq) in steps.iter().enumerate() {
+                for mut section in seq.sections(p)? {
+                    lease.before_program()?;
+                    if self.lookup[parity].is_some() && programs[parity].is_empty() {
+                        // (the token gathers are the width's own program)
+                        image::split_lookup(&mut section, p.rows)?;
+                    }
+                    let name = format!("T{} odd={parity} front {until}", p.rows);
+                    let mut tiles = PIECE_TILES;
+                    for part in prepare_part(s, &set, &section, &mut tiles, &name, p.rows)? {
+                        let check = check_plan(&part.program, section.layers > 0).map_err(|e| format!("{name}: {e}"));
+                        programs[parity].push(part);
+                        check?;
+                    }
+                }
+                for part in &programs[parity] {
+                    s.verify_program(&part.program)?;
+                }
+            }
+            Ok(())
+        })();
+        let Err(e) = added else {
+            self.fronts.push(Front { until, programs });
+            return Ok(true);
+        };
+        let short = short_of_pages(&e.to_string());
+        let cleanup = super::cleanup::release_all(programs.into_iter().flatten().map(|part| part.program), |p| s.release(p));
+        match super::cleanup::finish(Err(e), "release incomplete front", cleanup) {
+            Err(_) if short => Ok(false),
+            other => other.map(|()| false),
+        }
+    }
+
     /// The parts of a step of `t` rows from `pos` that reads the cache in place up to `edge`.
     // TODO(rusty-bends-overhaul): every part of the program runs once and in order, a core in the
     // shortest form that serves the step, all its parts of the one form.
     fn parts(&self, parity: usize, pos: usize, edge: usize) -> Vec<&Part> {
+        let t = self.plan.rows as usize;
+        if let Some(front) = self.fronts.iter().filter(|f| serves(f.until, pos, t)).min_by_key(|f| f.until) {
+            return front.programs[parity].iter().collect();
+        }
         let form = self.form(pos, edge).filter(|_| parity == 0);
         with_cores(&self.programs[parity], &self.cores, form.map(|f| &f.cores[..]))
     }
@@ -372,7 +478,9 @@ impl<'a> Pair<'a> {
         for dag in self.lookup.iter().flatten() {
             s.verify_program(dag)?;
         }
-        for part in self.programs.iter().flatten().chain(self.forms.iter().flat_map(|form| form.cores.iter().flatten())) {
+        let forms = self.forms.iter().flat_map(|form| form.cores.iter().flatten());
+        let fronts = self.fronts.iter().flat_map(|front| front.programs.iter().flatten());
+        for part in self.programs.iter().flatten().chain(forms).chain(fronts) {
             s.verify_program(&part.program)?;
         }
         Ok(())
@@ -384,8 +492,26 @@ fn own_span(buf: Buffers, p: &RowsPlan) -> Result<Span> {
     Ok(buf.model.span().subspan(p.layout.weights, p.layout.own_bytes())?)
 }
 
+/// The instruction windows a session holds, by their bytes. Each takes 16 command pages for as long
+/// as the session lives, and the forms of a step launch the same kernels.
+#[derive(Default)]
+struct Code(Vec<(Vec<u8>, StagedKernel)>);
+
+impl Code {
+    // TODO(rusty-bends-overhaul): two kernels share a window exactly when their bytes are equal.
+    fn stage(&mut self, s: &mut DagSession, k: &Authenticated<'_>) -> Result<StagedKernel> {
+        let image = k.image();
+        if let Some((_, held)) = self.0.iter().find(|(bytes, _)| *bytes == image) {
+            return Ok(*held);
+        }
+        let staged = s.stage_kernel(k)?;
+        self.0.push((image, staged));
+        Ok(staged)
+    }
+}
+
 /// Stages every kernel of `auth`, those that share an instruction window once.
-fn stage<'x>(s: &mut DagSession, lease: &Lease, auth: &'x Auth<'x>, entries: &'x BTreeMap<&'static str, (usize, Authenticated<'x>)>) -> Result<Active<'x>> {
+fn stage<'x>(s: &mut DagSession, code: &mut Code, lease: &Lease, auth: &'x Auth<'x>, entries: &'x BTreeMap<&'static str, (usize, Authenticated<'x>)>) -> Result<Active<'x>> {
     let mut set = Active::new();
     let mut slots = BTreeMap::new();
     for (&name, k) in auth {
@@ -394,13 +520,13 @@ fn stage<'x>(s: &mut DagSession, lease: &Lease, auth: &'x Auth<'x>, entries: &'x
             let handle = if let Some(&h) = slots.get(index) {
                 h
             } else {
-                let h = s.stage_kernel(entry)?;
+                let h = code.stage(s, entry)?;
                 slots.insert(*index, h);
                 h
             };
             (handle, entry)
         } else {
-            (s.stage_kernel(k)?, k)
+            (code.stage(s, k)?, k)
         };
         set.insert(name, (handle, entry));
     }
@@ -483,6 +609,7 @@ struct Session<'s, 'p> {
     buf: Buffers,
     ple: &'s HostPle,
     pairs: Vec<Pair<'p>>,
+    code: Code,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
     counters: Option<(Reports, Reports)>,
     /// Set when the prompt widths hold only their even programs.
@@ -821,6 +948,94 @@ impl Session<'_, '_> {
     }
 }
 
+/// A line for every prompt width of `asked` that `plans` lack though they hold no wider one of its
+/// tier, and one for a tile in the smaller workspace. `refused` is what a load with a width would
+/// have planned.
+// TODO(rusty-bends-overhaul): every width asked for is in the plans, narrower than one of its tier
+// that is, or named here.
+fn left_out(asked: &[&[u64]], plans: &[RowsPlan], refused: &BTreeMap<u64, u64>, ctx: u64, limit: u64) -> Vec<String> {
+    let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+    let taken = |t: &u64| plans.iter().any(|p| p.rows == *t);
+    let missing = asked.iter().flat_map(|tier| tier.iter().take_while(|t| !taken(t)));
+    let mut lines: Vec<_> = missing
+        .map(|t| match refused.get(t) {
+            Some(&need) => format!(
+                "T{t} prompt tiles at a context of {ctx}: a load with their workspace takes {:.2} GiB of HBM, {:.2} GiB may be planned, left out",
+                gib(need),
+                gib(limit)
+            ),
+            None => format!("T{t} prompt tiles at a context of {ctx}: no room for their index product or route words, left out"),
+        })
+        .collect();
+    lines.extend(plans.iter().filter(|p| p.packed).map(|p| {
+        format!("T{} prompt tiles at a context of {ctx}: attention in one more program a layer, for a workspace of {:.2} GiB", p.rows, gib(p.scratch_bytes))
+    }));
+    lines
+}
+
+impl Session<'_, '_> {
+    /// One step of `pair` for two lanes, each with its own rows and caches: the card's greedy token
+    /// behind every row of the first, then of the second.
+    // TODO(rusty-bends-overhaul): both lanes read and write the side their parity names, every row
+    // ends inside its lane's context, and the step commits nothing: `Lane::advance` does.
+    fn step_shared(&mut self, pair: &Pair<'_>, lanes: [&mut Lane; 2], inputs: [&[i32]; 2]) -> Result<[Vec<i32>; 2]> {
+        self.lease.verify()?;
+        if crate::signals::term_requested() {
+            return Err("stop requested between steps".into());
+        }
+        let t = inputs[0].len();
+        let odd = lanes[0].odd;
+        let table = &self.ple.tables[0].1;
+        if inputs[1].len() != t || 2 * t as u64 != pair.plan.rows || lanes[1].odd != odd {
+            return Err("two lanes that cannot share a step".into());
+        }
+        table.request(lanes.iter().zip(inputs).map(|(l, input)| (&l.ctx, input)));
+        let mut ple = vec![0; 4096 * 2 * t];
+        for ((l, input), rows) in lanes.iter().zip(inputs).zip(ple.chunks_exact_mut(4096 * t)) {
+            if input.iter().any(|i| !(0..VOCAB as i32).contains(i))
+                || l.slot >= l.prev
+                || l.limit as u64 != pair.plan.max_ctx
+                || l.pos.checked_add(t).is_none_or(|end| end > l.limit)
+            {
+                return Err("invalid state cursor or token".into());
+            }
+            table.lookup_bf16_bytes(&l.ctx, input, rows)?;
+        }
+        super::super::finite(&[&ple])?;
+        let span = |name: &str| pair.bindings.tensor(name, odd);
+        self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
+        self.s.upload_range(self.buf.ids, 0, &token_lines(&inputs.concat()))?;
+        for (j, (l, input)) in lanes.into_iter().zip(inputs).enumerate() {
+            let own = |name: &str| span(&format!("s{j}_{name}"));
+            self.buf.put(self.s, own("ids")?, &ids(input))?;
+            self.buf.put(self.s, own("cursor")?, &control(l.pos)?)?;
+            self.buf.put(self.s, own("a_in")?, &control(l.slot)?)?;
+            let word = replay::encode_rp_control(l.rp_first, 0, t, false)?;
+            if l.device_rp_first != Some(word) {
+                self.buf.put(self.s, own("rp_first")?, &word.to_le_bytes())?;
+                l.device_rp_first = Some(word);
+            }
+        }
+        self.lease.verify()?;
+        for part in &pair.programs[usize::from(odd)] {
+            let routed = |r: &Ran| if part.batches == 0 {
+                (r.mme_patched, r.mme_skipped) == (0, 0)
+            } else {
+                rows::counters(pair.widths, part.batches, r.mme_patched.into(), r.mme_skipped.into())
+            };
+            launch(self.s, self.lease, &mut self.counters, part, 2 * t, routed)?;
+        }
+        let mut read = |j: usize| -> Result<Vec<i32>> {
+            let tokens = words(&self.buf.read(self.s, span(&format!("s{j}_tokens"))?)?)?;
+            if tokens.len() != t || tokens.iter().any(|x| !(0..VOCAB as i32).contains(x)) {
+                return Err(format!("invalid row readout {tokens:?}").into());
+            }
+            Ok(tokens)
+        };
+        Ok([read(0)?, read(1)?])
+    }
+}
+
 /// Host plans are immutable. All widths must use the same checkpoint
 /// layout before the owner is allowed to open the card.
 pub(in crate::engine::qwen4::direct) struct Setup {
@@ -837,8 +1052,8 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     /// Kept prompt positions and their bytes each, and what parks beside them.
     kept: [u64; 2],
     parked: kept::Parked,
-    /// Several lanes, with the kernels of the step they take together (`None`: one lane).
-    lanes: Option<(lanes::LanePlan, Option<Library>)>,
+    /// Several lanes, with the kernels of each of their steps ([`lanes::LanePlan::steps`]; `None`: one lane).
+    lanes: Option<(lanes::LanePlan, Vec<Library>)>,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -865,14 +1080,31 @@ impl Setup {
         // One kept prompt position counts here: further ones never cost a prompt width, the
         // default count shrinks to what is left (`direct_prefix::fit_kept`).
         let memory = |plans: &[RowsPlan], slots, arena, block| Memory::of(spec, pins, dir, plans, taps, site, slots, Default::default(), arena, None, block);
-        let fits = |arena| move |plans: &[RowsPlan]| Ok(memory(plans, slots.min(1), arena, 0)?.planned() <= limit);
-        widen(spec, max_ctx, &mut plans, &[&[32], &[64]], fits(ARENAS[1]))?;
+        // (what a load with each width that did not fit would take, the least of its forms)
+        let refused = std::cell::RefCell::new(BTreeMap::new());
+        let fits = |arena| {
+            let refused = &refused;
+            move |plans: &[RowsPlan]| {
+                let planned = memory(plans, slots.min(1), arena, 0)?.planned();
+                if planned > limit {
+                    let rows = plans.last().map_or(0, |p| p.rows);
+                    refused.borrow_mut().entry(rows).and_modify(|least: &mut u64| *least = planned.min(*least)).or_insert(planned);
+                }
+                Ok(planned <= limit)
+            }
+        };
+        let mut asked: Vec<&[u64]> = vec![&[32], &[64]];
+        widen(spec, max_ctx, &mut plans, &asked, fits(ARENAS[1]))?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
         let prefill_commit = replay::prefill_commit_env()? && prompt_only(widest);
         if prefill_commit && widest == 64 && super::super::wide_prompt::reads_wide(spec) {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
-            widen(spec, max_ctx, &mut plans, &[&[512, 256, 128]], fits(ARENAS[0]))?;
+            asked.push(&[512, 256, 128]);
+            widen(spec, max_ctx, &mut plans, &asked[2..], fits(ARENAS[0]))?;
+        }
+        for line in left_out(&asked, &plans, &refused.borrow(), max_ctx, limit) {
+            eprintln!("[gaudium] Qwen4 Direct {line}");
         }
         // (the whole load with one kept position, as the widths: more positions give way to it)
         let arena = command_arena(prompt_only(widest), limit, |arena| Ok(memory(&plans, slots.min(1), arena, 0)?.planned()))?;
@@ -964,7 +1196,7 @@ impl Setup {
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
-            ids: s.alloc_hbm(staging(self.plans.iter().chain(self.lanes.iter().filter_map(|(plan, _)| plan.step()))))?,
+            ids: s.alloc_hbm(staging(self.plans.iter().chain(self.lanes.iter().flat_map(|(plan, _)| plan.steps()))))?,
             sram: match self.plans.iter().map(RowsPlan::chip_bytes).max() {
                 None | Some(0) => None,
                 Some(bytes) => {
@@ -977,12 +1209,12 @@ impl Setup {
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
-        let mut pairs = vec![];
+        let (mut pairs, mut code) = (vec![], Code::default());
         // (lanes that decode apart have verify widths of their own)
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| self.lanes.is_none() && !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true], false)
+                Pair::with_vision(s, &mut code, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true], false)
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -1019,6 +1251,7 @@ impl Setup {
             buf,
             ple,
             pairs,
+            code,
             shortlist,
             counters: None,
             // Set once the prompt widths are in.
@@ -1161,7 +1394,7 @@ impl Memory {
             (None, Some(lanes)) => { let [weights, temp] = lanes.drafter(); [weights, 0, temp] }
             (None, None) => [0; 3],
         };
-        let steps = || plans.iter().chain(lanes.and_then(lanes::LanePlan::step));
+        let steps = || plans.iter().chain(lanes.into_iter().flat_map(lanes::LanePlan::steps));
         let scratch = steps().map(|p| p.scratch_bytes).max().ok_or("missing target widths")?.max(block);
         let ids = staging(steps());
         let model = lanes.map_or(layout.bytes(), |l| l.model_bytes(layout));
@@ -1295,6 +1528,11 @@ pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
     vision: Option<image::Tower>,
     spec: &'a ModelSpec,
 }
+/// The fronts the narrow steps get programs for, the longest first. Below the last one the index
+/// product is a few percent of a step.
+fn step_fronts(max_ctx: u64) -> impl Iterator<Item = u64> {
+    fronts(max_ctx).filter(|&until| until >= 65_536)
+}
 /// A width only prompt tiles use. The verify widths (1, 2, 4, 8) are part of every load.
 fn prompt_only(rows: u64) -> bool {
     rows > 8
@@ -1344,7 +1582,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             let (vision, prefill) = (vision && !p.prompt_only, commit && !p.prompt_only);
             // (without forms in place only the wide tile has another one)
             let cut = p.prompt_only || setup.in_place > 0;
-            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, prefill, parities, cut) {
+            let added = match Pair::with_vision(s.s, &mut s.code, s.lease, s.buf, p, &auth, vision, prefill, parities, cut) {
                 Ok(pair) => {
                     pair.verify(s.s)?;
                     s.pairs.push(pair);
@@ -1398,8 +1636,52 @@ impl<'a, 'b> Resident<'a, 'b> {
         }
         self.keep_positions(setup, &loaded)?;
         self.add_attention_forms(setup)?;
+        // The shortest front serves most replies, so it goes before the block, and longer ones, which
+        // save time only deep in a context, behind it.
+        let mut fronts: Vec<u64> = step_fronts(setup.plans[0].max_ctx).collect();
+        if let Some(until) = fronts.pop() {
+            self.add_front(setup, until)?;
+        }
         self.add_block(setup, &loaded)?;
+        while let Some(until) = fronts.pop() {
+            self.add_front(setup, until)?;
+        }
         Ok(loaded)
+    }
+
+    /// The narrow steps once more for the first `until` positions: a load for a long context then
+    /// writes a short conversation as fast as a load for a short one. Every width or none, so that a
+    /// drafted step costs what a plain one does.
+    // TODO(rusty-bends-overhaul): afterwards every narrow width has a front that ends at `until`, or
+    // none has and their programs are released.
+    fn add_front(&mut self, setup: &Setup, until: u64) -> Result<()> {
+        let s = &mut self.session;
+        let before = s.s.free_command_pages();
+        let mut all = true;
+        let mut narrow = s.pairs.iter_mut().filter(|p| !prompt_only(p.plan.rows)).peekable();
+        if narrow.peek().is_none() {
+            return Ok(());
+        }
+        for pair in narrow {
+            let at = setup.plans.iter().position(|p| p.rows == pair.plan.rows).ok_or("a narrow width without a plan")?;
+            all = pair.add_front(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], until)?;
+            if !all {
+                break;
+            }
+        }
+        if !all {
+            for pair in &mut s.pairs {
+                let made = pair.fronts.extract_if(.., |f| f.until == until).flat_map(|f| f.programs).flatten();
+                super::cleanup::release_all(made.map(|part| part.program), |p| s.s.release(p))?;
+            }
+        }
+        let free = s.s.free_command_pages();
+        if all {
+            eprintln!("[gaudium] Qwen4 Direct steps of one to eight rows up to position {until}: {} command pages, {free} free", before.saturating_sub(free));
+        } else {
+            eprintln!("[gaudium] Qwen4 Direct steps of one to eight rows up to position {until}: no room in the command pages ({before} free), left out");
+        }
+        Ok(())
     }
 
     /// The prompt block, behind everything else: a load without the command pages for it reads its
@@ -1455,7 +1737,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             if !pair.plan.prompt_only {
                 reaches.truncate(1);
             }
-            let n = pair.add_forms(s.s, s.lease, s.buf, lib, &reaches)?;
+            let n = pair.add_forms(s.s, &mut s.code, s.lease, s.buf, lib, &reaches)?;
             shapes = reaches[..n].to_vec();
             placed = n > 0;
         }
@@ -1471,7 +1753,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
             if let Some((pair, lib)) = prompts.last_mut() {
                 let reaches = in_place::reaches(pair.plan, 0);
-                let n = pair.add_forms(s.s, s.lease, s.buf, lib, &reaches)?;
+                let n = pair.add_forms(s.s, &mut s.code, s.lease, s.buf, lib, &reaches)?;
                 eprintln!(
                     "[gaudium] Qwen4 Direct prompt attention: every tile gathers; {n} of {} wide-tile programs for the front of the context, {} command pages free",
                     reaches.len(),

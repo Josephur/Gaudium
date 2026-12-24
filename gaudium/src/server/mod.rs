@@ -426,6 +426,8 @@ struct RegisteredModel {
     gen_defaults: SamplerDefaults,
     /// The tokens the model must never emit (`ModelText::suppressed_ids`).
     suppressed: Vec<u32>,
+    /// The token a text without a template starts with (`ModelText::begin_id`).
+    begin_id: Option<i32>,
     /// Image and video input: what the model's vision tower is loaded for. `None`: text only.
     vision: Option<VisionServe>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
@@ -1424,10 +1426,11 @@ impl AppState {
                 .is_ok()
             })
             && (!self.is_direct(idx)
-                || self
-                    .comparison
-                    .as_ref()
-                    .is_some_and(|c| c.preview_worker(&self.models[idx].id)))
+                || self.run_facts(idx).drafter.is_some()
+                    && self
+                        .comparison
+                        .as_ref()
+                        .is_some_and(|c| c.preview_worker(&self.models[idx].id)))
     }
 
     fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -1840,6 +1843,18 @@ impl AppState {
         qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
+        // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.
+        qcfg.ple_prefix_reserve = Some(if self.cfg.cache_ram_bytes.is_some() {
+            match &self.host_cache {
+                Some(c) => {
+                    let st = c.stats();
+                    st.budget_bytes.saturating_sub(st.held_bytes)
+                }
+                None => 0,
+            }
+        } else {
+            0
+        });
         if let Some(direct::Comparison::Aliases(routes)) = &self.comparison {
             if let Some(route) = routes.get(&m.id) {
                 route.configure(&mut qcfg);
@@ -3537,6 +3552,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             chat,
             qwen4_protocol,
             format,
+            begin_id: text.begin_id(&tok),
             tokenizer: Arc::new(tok),
             extra_eos_ids,
             max_ctx,
@@ -6002,6 +6018,7 @@ fn render_builtin(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, S
     Ok(ChatPrompt {
         text,
         reasoning_open,
+        reasoning_off: false,
         tools: None,
         forced_prefix: String::new(),
         single_call: false,
@@ -6821,7 +6838,11 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         return;
     }
     let (text, ids) = match &creq.prompt {
-        completion::CompletionPrompt::Text(t) => (t.clone(), Ok(typed_markers::Markers::of(m).encode(&m.tokenizer, t))),
+        completion::CompletionPrompt::Text(t) => {
+            let ids = typed_markers::Markers::of(m).encode(&m.tokenizer, t);
+            let begin = m.begin_id.filter(|_| creq.add_special);
+            (t.clone(), Ok(completion::begun(begin, ids)))
+        }
         completion::CompletionPrompt::Ids(ids) => (
             String::new(),
             completion::prompt_ids(ids, m.spec.vocab, m.tokenizer.vocab_size() as u64),
@@ -6838,6 +6859,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
     let prompt = ChatPrompt {
         text,
         reasoning_open: false,
+        reasoning_off: false,
         tools: None,
         forced_prefix: String::new(),
         single_call: false,
@@ -7139,13 +7161,10 @@ fn run_prompt(
         );
         return;
     }
-    // Direct DSpine verifies the host's choice against the proposed ID.
+    // A drafting Direct lane verifies the host's choice against the proposed ID, and scores it.
     // Preserve explicit K=0 and the other engines' host-pick fallback.
-    let host_requires_plain = penalised
-        && !state
-            .comparison
-            .as_ref()
-            .is_some_and(|c| c.verifies_host_picks(&m.id));
+    let host_verified = state.comparison.as_ref().is_some_and(|c| c.verifies_host_picks(&m.id));
+    let host_requires_plain = penalised && !host_verified;
     let fusion_ready = dfusion.map_or_else(
         || drafter.is_none_or(|d| d.kind != "dfusion"),
         |runtime| runtime.uses_drafter(&prompt_ids, fusion_request),
@@ -7157,8 +7176,7 @@ fn run_prompt(
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
         lp_top.is_some(),
-        m.lanes <= 1
-            && crate::engine::spec_logprobs(m.spec.family)
+        (host_verified || (m.lanes <= 1 && crate::engine::spec_logprobs(m.spec.family)))
             && drafter.is_some_and(|d| d.tree.is_none()),
     );
     let method = if !uses_spec {
@@ -7796,8 +7814,9 @@ fn run_prompt(
                     _ => m.format.clone(),
                 },
             );
-            if structured_req.as_ref().is_some_and(|r| r.answer.is_some()) {
-                parser.begin_json_answer();
+            // a JSON answer and the rest of the caller's own message have no message header
+            if structured_req.as_ref().is_some_and(|r| r.answer.is_some()) || prompt.continue_final && !prompt.reasoning_open {
+                parser.begin_answer();
             }
             if prompt.single_call {
                 parser.set_max_calls(1);
@@ -7847,6 +7866,9 @@ fn run_prompt(
         ghost::asked(val),
         stream_mode && matches!(api, Api::Chat) && n_out == 1 && live.is_some(),
     );
+    if ghost::asked(val) && !ghost_on {
+        ignored.push(ghost::not_shown(state.offers_ghosts(idx)).into());
+    }
     // one writer per choice, all on the request's one stream
     let outs: Vec<Arc<Mutex<StreamOut>>> = (0..n_out)
         .map(|c| {

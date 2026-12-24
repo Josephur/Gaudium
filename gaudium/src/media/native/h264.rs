@@ -328,6 +328,23 @@ impl Pps {
     }
 }
 
+/// Refuses a packet with a picture parameter set for CABAC, whoever would decode it. Damaged CABAC
+/// data can send a core to context memory that nothing has written since the card was reset; the
+/// driver answers that memory error with a reset of the whole card.
+// TODO(rusty-bends-overhaul): no slice of a stream with a CABAC parameter set is given to a core.
+pub(in crate::media) fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
+    for u in units(packet).into_iter().filter(|u| u[0] & 31 == 8) {
+        let mut b = Bits::new(&u[1..], HEADER);
+        (b.ue()?, b.ue()?);
+        if b.flag()? {
+            return Err("H.264 with CABAC coding is refused, because a damaged file of this kind can reset the card; \
+                        send the video as HEVC or as single pictures"
+                .into());
+        }
+    }
+    Ok(())
+}
+
 /// Reference marking commands of a slice (clause 7.3.3.3).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Marking {
@@ -697,6 +714,7 @@ impl Stream {
 
     /// Decodes one access unit.
     pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
+        refuse_cabac(packet)?;
         let mut slices: Vec<&[u8]> = Vec::new();
         let mut first: Option<Slice> = None;
         for u in units(packet) {
@@ -786,7 +804,10 @@ impl Stream {
         r.flag(f::WEIGHT_PRED, p.weight_pred);
         r.flag(f::DIRECT_8X8, s.direct_8x8);
         r.flag(f::GREY, s.grey);
-        r.flag(f::CABAC, p.cabac);
+        if p.cabac {
+            return Err("H.264 with CABAC coding".into());
+        }
+        r.flag(f::CABAC, false);
         r.set(f::IDR_PIC_ID, h.idr_pic_id);
         r.flag(f::IDR, h.idr);
         r.set(f::MARKING_LEN, h.marking_bits);
@@ -879,6 +900,20 @@ fn write_tables(to: &mut DmaBuf, s: &Sps, p: &Pps, dpb: &Dpb<Arc<Frame>>, poc: [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cabac_streams_are_refused_wherever_the_parameter_set_is() {
+        let packet = |pps: &[u8]| [&[0, 0, 0, 1, 0x67, 77, 0, 40, 0, 0, 1, 0x68][..], pps, &[0, 0, 1, 0x65, 0x88, 0x80]].concat();
+        // Set number, sequence number, then the flag.
+        assert!(refuse_cabac(&packet(&[0b1100_1110])).is_ok());
+        assert!(refuse_cabac(&packet(&[0b1110_1110])).unwrap_err().contains("CABAC"));
+        assert!(refuse_cabac(&packet(&[0b0010_0101, 0x80])).is_ok());
+        assert!(refuse_cabac(&packet(&[0b0010_0110, 0x80])).unwrap_err().contains("CABAC"));
+        // Two sets, the second for CABAC, and one that ends too early.
+        assert!(refuse_cabac(&[packet(&[0b1100_1110]), packet(&[0b0101_1110])].concat()).is_err());
+        assert!(refuse_cabac(&packet(&[0x01])).is_err());
+        assert!(refuse_cabac(&[0, 0, 1, 0x65, 1, 2]).is_ok());
+    }
 
     fn sps() -> Sps {
         Sps {

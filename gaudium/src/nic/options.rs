@@ -385,9 +385,9 @@ fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: 
 fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
     match d {
         Ok(Some(u)) => {
-            // (a load may plan more than once)
+            // (a load may plan more than once; the first reason stands)
             let mut notes = LOAD_NOTES.lock().unwrap();
-            if !notes.contains(&u) {
+            if !notes.iter().any(|n| n.flag == u.flag) {
                 eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
                 notes.push(u);
             }
@@ -418,10 +418,24 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
 /// `--circuit-breaker-nic`, `--tap-capture`) for an engine that does not emit step taps.
 ///
 /// Beside other models (`SEVERAL_MODELS == true`), non-capture flags record a load note and turn
-/// off for this model; on a single-model process they fail the load cleanly.
+/// off for this model; on a single-model process they fail the load cleanly. The observatory is
+/// asked for server-wide and only watches, so it never fails a load: the note says it is off.
 pub fn untapped_reason(engine: &str, why_suffix: &str) -> Result<(), String> {
     untapped_reason_with(get(), engine, why_suffix, |flag, why| {
         decide(flag, v::NcFeature::NfEngine, true, why)
+    })?;
+    if let Some(u) = observatory_off(get(), engine, why_suffix) {
+        note_off(u.flag, u.why);
+    }
+    Ok(())
+}
+
+// TODO(rusty-bends-overhaul): an engine without step taps leaves a note exactly when the
+// observatory was asked for.
+fn observatory_off(o: &Options, engine: &str, why_suffix: &str) -> Option<Unavailable> {
+    o.observatory.then(|| Unavailable {
+        flag: OBSERVATORY_FLAG,
+        why: format!("{OBSERVATORY_FLAG} is not supported by the {engine} engine: {why_suffix}"),
     })
 }
 
@@ -669,6 +683,17 @@ mod tests {
         assert_eq!(parse_tensor("A47_out"), Some((47, TapKind::Hidden)));
         assert_eq!(parse_tensor("s0_A3_qb"), None);
         assert_eq!(parse_tensor("A_out"), None);
+    }
+
+    #[test]
+    fn an_engine_without_taps_says_that_the_observatory_is_off() {
+        let (o, _) = take_all(v(&["gaudium", OBSERVATORY_FLAG, "--serve"])).unwrap();
+        // it fails no load, alone or beside other models
+        let load = untapped_reason_with(&o, "batch", "no taps", |flag, _| panic!("{flag} was decided"));
+        assert!(load.is_ok());
+        let u = observatory_off(&o, "batch", "no taps").unwrap();
+        assert_eq!((u.flag, u.why.as_str()), (OBSERVATORY_FLAG, "--observatory is not supported by the batch engine: no taps"));
+        assert_eq!(observatory_off(&Options::default(), "batch", "no taps"), None);
     }
 
     #[test]

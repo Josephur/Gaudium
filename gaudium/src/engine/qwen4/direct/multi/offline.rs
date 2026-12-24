@@ -2,9 +2,13 @@
 //! made up for it, and nothing reaches a card.
 use super::*;
 use g2cf_exec::{
-    packets::{dag::Dag, SyncPool},
+    packets::{
+        dag::{CompactOwner, Dag},
+        SyncPool,
+    },
     tpc::{KernelSpec, KERNEL_BYTES},
 };
+use g2cf_proto::mme_indirect::{CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B};
 
 /// Memory for the programs of plan `p` that no card backs.
 pub(super) struct Desk {
@@ -17,15 +21,18 @@ pub(super) struct Desk {
     pub(super) words: Span,
     pub(super) routes: Span,
     commands: Span,
+    /// The pool of run tables, which no program reads or writes itself.
+    table: Span,
 }
 
-/// What a section takes: its command pages without those of the routed products, its operations,
-/// and the programs it came apart into.
+/// What a section takes: its command pages, its operations, the records of its run tables, and the
+/// programs it came apart into.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Taken {
     pub(super) core: bool,
     pub(super) pages: usize,
     pub(super) ops: usize,
+    pub(super) records: usize,
     pub(super) programs: usize,
 }
 
@@ -39,17 +46,18 @@ impl Desk {
             model: data.persistent(p.layout.bytes(), CACHE_LINE)?,
             scratch: data.persistent(scratch, CACHE_LINE)?,
             id_lines: data.persistent(line_bytes(p.rows), CACHE_LINE)?,
-            words: data.persistent(route_bytes(p)?, CACHE_LINE)?,
-            routes: data.persistent(ROUTE_ARENA, CACHE_LINE)?,
             commands: programs.persistent(128 << 20, 1 << 21)?,
+            // (route words and run tables share one window of 256 MiB)
+            words: programs.persistent(route_bytes(p)?, CACHE_LINE)?,
+            routes: programs.persistent(ROUTE_ARENA, CACHE_LINE)?,
+            table: programs.persistent(512 << 10, 4096)?,
             programs,
             data,
         })
     }
 
     /// The pages of each of `sections`, whose kernels `lib` holds. Every operation goes through
-    /// the checks of a launch and of its program, as on a card; only the pages of the routed
-    /// products are not counted. A kernel with special functions, whose tables a session owns,
+    /// the checks of a launch and of its program, as on a card. A kernel with special functions, whose tables a session owns,
     /// is launched by its own contract on the code of another one.
     pub(super) fn count(&mut self, sections: &[Section<'_>], lib: &Library, rows: u64) -> Result<Vec<Taken>> {
         let mut auth = lib.authenticate(rows::Rows::new(rows.min(8) as u32)?)?;
@@ -62,7 +70,7 @@ impl Desk {
         for name in auth.keys() {
             code.insert(*name, self.programs.persistent(KERNEL_BYTES, KERNEL_BYTES)?);
         }
-        let (buffers, owned) = ([self.data.backing()], [self.data.backing(), self.programs.backing()]);
+        let (buffers, owned) = ([self.data.backing(), self.words, self.routes], [self.data.backing(), self.programs.backing()]);
         let plain = auth.iter().filter(|(_, k)| !k.needs_h6()).map(|(n, _)| &lib.0[n]);
         let plain = plain.into_iter().find(|i| Kernel::elf(&i.1, ".text").is_ok_and(|k| i.0.spec.authenticate(k).is_ok()));
         let plain = plain.ok_or("no kernel without special functions")?;
@@ -73,9 +81,10 @@ impl Desk {
         let kernels: Vec<_> = auth.iter().map(|(n, k)| (code[n], k)).collect();
         let pool = SyncPool::new(0x1000_007f_fc50_0000, 512, 128, 640, 512)?;
         let commands = self.commands;
+        let owner = CompactOwner { table: self.table, depth: 128, caps: CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES };
         let (mut out, mut tiles) = (vec![], PIECE_TILES);
         for section in sections {
-            let build = |_: &mut (), section: &Section<'_>| -> Result<(usize, usize)> {
+            let build = |_: &mut (), section: &Section<'_>| -> Result<(usize, usize, usize)> {
                 let mut all: Vec<Node> = vec![];
                 for (i, (w, after)) in section.ops.iter().zip(section.controls()).enumerate() {
                     let op = match w {
@@ -91,31 +100,21 @@ impl Desk {
                 }
                 let n = all.len();
                 if n == 0 {
-                    return Ok((0, 0));
+                    return Ok((0, 0, 0));
                 }
-                Dag::with_tiled_dependencies(all.clone(), &buffers)
+                let ready = Dag::with_tiled_dependencies(all, &buffers)
                     .map_err(|e| format!("dependencies of {} to {}: {e}", section.labels[0], section.labels[n - 1]))?;
-                let (mut ops, mut place): (Vec<Node>, _) = (vec![], vec![]);
-                for (Node { op, after }, w) in all.into_iter().zip(section.ops) {
-                    if matches!(w, Work::Routed(..)) {
-                        place.push(None);
-                        continue;
-                    }
-                    place.push(Some(ops.len()));
-                    ops.push(Node { op, after: after.into_iter().filter_map(|i: usize| place[i]).collect() });
-                }
-                let routed = ops.len() < n;
-                let ready = Dag::with_tiled_dependencies(ops, &buffers).map_err(|e| format!("dependencies: {e}"))?;
-                let dag = Dag::new_tiled_mixed_pipeline(&ready, &buffers, commands, &kernels, &pool).map_err(|e| format!("graph: {e}"))?;
+                let dag = Dag::new_tiled_mixed_routed(&ready, &buffers, commands, &kernels, &pool, owner).map_err(|e| format!("graph: {e}"))?;
                 // (what the session answers: a program without routed products publishes once)
-                if !routed && dag.increments() >= 128 {
+                let records = dag.compact_records();
+                if records.is_none() && dag.increments() >= owner.depth {
                     return Err(g2cf_exec::packets::PacketError::Completion.into());
                 }
-                Ok((dag.image().0.bytes().div_ceil(4096) as usize, n))
+                Ok((dag.command_pages(), n, records.unwrap_or(0) as usize))
             };
             let parts = section.in_pieces(&mut (), &mut tiles, build, |_, _| Ok(()))?;
-            let sum = |f: fn(&(usize, usize)) -> usize| parts.iter().map(f).sum();
-            out.push(Taken { core: section.core, pages: sum(|v| v.0), ops: sum(|v| v.1), programs: parts.len() });
+            let sum = |f: fn(&(usize, usize, usize)) -> usize| parts.iter().map(f).sum();
+            out.push(Taken { core: section.core, pages: sum(|v| v.0), ops: sum(|v| v.1), records: sum(|v| v.2), programs: parts.len() });
         }
         Ok(out)
     }

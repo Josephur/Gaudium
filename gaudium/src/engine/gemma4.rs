@@ -291,6 +291,8 @@ pub struct G4Dims {
     pub norm: G4NormMode,
     /// Projection and MLP matrices run as per-output-channel FP8 GEMMs (`engine/fp8_graph.rs`).
     pub fp8: bool,
+    /// The global layers' K/V caches hold FP8 (Direct loads only).
+    pub kv8: bool,
     /// Step taps (`engine/insight/`): the tensors of the batched lane steps that a feature reads
     /// (`L<l>_out`, `L<l>_qb`; empty without one). The batched trunk exposes them
     /// (`GraphBuilder::expose`): device memory of their own instead of the workspace (each
@@ -486,6 +488,7 @@ impl G4Dims {
             g_theta: g4.g_theta,
             norm,
             fp8: spec.fp8_weights,
+            kv8: crate::verified::kv_is_fp8(spec.kv_dtype),
             tap_keep: Vec::new(),
             steer: None,
             global,

@@ -8,7 +8,7 @@
 //! them. So every token is the target's choice, whatever was drafted.
 use super::plan::{Draft, Layout, STEP_ROWS};
 use super::program::{chunks_of, groups, Emit};
-use super::runtime::{put, put_mat, spread, set, submit, Prepare, Resident, Result};
+use super::runtime::{kv8_table, put, put_mat, spread, set, submit, Prepare, Resident, Result};
 use crate::engine::direct_load::Pool;
 use crate::engine::direct_spare::ByWidth;
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
@@ -103,8 +103,9 @@ pub(super) fn draft_programs<M: Prepare>(e: &Emit<'_>, nch: u32, m: &mut M, spar
     set(m, spare, dr.k as usize, |i| format!("draft {i} over {nch} chunks"), |i, p, b| e.draft(p, b, dr, i as u32, nch))
 }
 
-/// Names the drafter's weights.
-pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, a: &'env G4Assist, store: &'env SafetensorsStore, live: &LiveReporter) -> Result<()> {
+/// Names the drafter's weights. `kn`: the weights of the K norm of the target's cache its global layer
+/// attends, when that cache holds FP8.
+pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, a: &'env G4Assist, store: &'env SafetensorsStore, kn: Option<&[u8]>, live: &LiveReporter) -> Result<()> {
     let dr = l.draft.as_ref().ok_or("a layout without its drafter")?;
     let w = |name: &str| pack_assist_weight(store, a, name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
     live.set_phase("loading", "uploading the Gemma 4 drafter");
@@ -118,6 +119,10 @@ pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, a: &'env G4Assist, s
             put(pool, &name(x), span, w(&name(x))?)?;
         }
         put(pool, &name("ls"), lw.ls, spread(&w(&name("ls"))?, dr.dec.hp)?)?;
+        if let Some(table) = lw.kv8 {
+            let kn = kn.ok_or("a drafter on FP8 K/V without the norm of its keys")?;
+            put(pool, &name("kv8"), table, kv8_table(&w(&name("qn_w"))?, kn)?)?;
+        }
         for (m, x) in [(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")] {
             put_mat(pool, &name(x), m, w(&name(x))?)?;
         }

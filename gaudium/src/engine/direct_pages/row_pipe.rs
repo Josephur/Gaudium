@@ -160,7 +160,7 @@ fn softmax_bf_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result
     softmax_contract(Bf16, t, scalars, sp)
 }
 
-fn softmax_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+pub(crate) fn softmax_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     softmax_contract(Fp8_143, t, scalars, sp)
 }
 

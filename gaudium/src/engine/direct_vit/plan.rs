@@ -114,9 +114,10 @@ impl Tower {
         ))
     }
 
-    /// Its layers and patch slots: what the command budget of a load depends on.
-    pub(crate) fn extent(&self) -> [usize; 2] {
-        [self.layers() + self.adapter_sets(), self.slots as usize]
+    /// Its layers, its patch slots and whether it is [`Self::routed`]: what the command budget of a
+    /// load depends on.
+    pub(crate) fn extent(&self) -> (usize, usize, bool) {
+        (self.layers() + self.adapter_sets(), self.slots as usize, self.routed)
     }
 
     /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so

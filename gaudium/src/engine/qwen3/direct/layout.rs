@@ -379,18 +379,23 @@ fn reserve(map: &mut BTreeMap<String, Field>, end: &mut u64, name: &str, bytes: 
 // activations of one graph. Views from other widths are dead until drain.
 // S and convolution rows swap on completed steps, never on token position.
 impl Layout {
-    // TODO(rusty-bends-overhaul): only the first 16 rows are live during
+    // TODO(rusty-bends-overhaul): an observer is given the rows of the widest
+    // step at most, so every row it may ask for is one a step has written.
+    /// The rows of a layer's output that steps write and an observer may read.
+    pub(super) fn observed_rows(&self) -> u32 {
+        self.step_rows.min(crate::nic::layout::OBS_ROWS)
+    }
+    // TODO(rusty-bends-overhaul): only those first rows are live during
     // decode. A tap shared by both graphs can also contain a full prompt
     // tile. Its leading decode plane is disjoint from state and weights.
     pub(super) fn decode_plane(&self, slab: Span, name: &str) -> Result<Span> {
-        use crate::nic::layout::OBS_ROWS;
         let f = self.fields.get(name).ok_or("missing Direct output")?;
         let row = self.hidden_row();
-        let bytes = u64::from(OBS_ROWS) * row;
+        let bytes = u64::from(self.observed_rows()) * row;
         // TODO(rusty-bends-overhaul): a tapped layer output is a full-width
         // field of the widest prompt tile. Any other output is the decode plane.
         let tile = u64::from(self.prompt_rows) * row;
-        if f.offset < self.state_end || tile < bytes || ![bytes, tile].contains(&f.bytes) {
+        if bytes == 0 || f.offset < self.state_end || tile < bytes || ![bytes, tile].contains(&f.bytes) {
             return Err(format!("invalid dense output {name}").into());
         }
         Ok(slab.subspan(f.offset, f.bytes)?.subspan(0, bytes)?)
@@ -461,6 +466,19 @@ impl Layout {
         } else {
             0
         }
+    }
+
+    /// The depths and the parents of a verify block's rows: a chain, the first row its root. None
+    /// where every step is one row.
+    // TODO(rusty-bends-overhaul): every layout with a step of more than one row has them, whichever
+    // form of its programs (by section or whole) the command memory had room for.
+    pub(super) fn chain(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        // The drafter context pass of the widest prompt tile reads every depth. A seed has no such
+        // pass: only its verify rows read one.
+        let depths = if self.seed { 16 } else { self.prompt_rows };
+        (self.step_rows > 1).then(|| {
+            ((0..depths).collect(), (0..self.step_rows).map(|i| i.wrapping_sub(1)).collect())
+        })
     }
 
     /// The model's vocabulary, as the programs' ids count it.

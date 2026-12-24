@@ -5,6 +5,7 @@
 //! The layout is built twice from the same code: without a device (at [`PLAN_BASE`]) for the
 //! memory plan the parent checks before it asks for the card, and at the session's arena for
 //! the programs. A context that does not fit is refused with its byte count.
+use crate::core::kv_cache::KV8_TABLE_LEN;
 use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
 use crate::model_spec::ModelSpec;
 use g2cf_exec::arena::{Arena, Span};
@@ -65,6 +66,9 @@ pub(crate) struct LayerWeights {
     pub(crate) ls: Span,
     /// The scale table (f32 `[64]`, `fp8_onescale::layer_table`) of a layer with FP8 matrices.
     pub(crate) scales: Option<Span>,
+    /// The K/V scale table (f32 `[32]`, `core::kv_cache::Kv8Layer`) of a global layer whose caches
+    /// hold FP8: its own q multiplier with the K and V multipliers of the cache it attends.
+    pub(crate) kv8: Option<Span>,
     pub(crate) q: Mat,
     pub(crate) k: Option<Mat>,
     pub(crate) v: Option<Mat>,
@@ -153,7 +157,7 @@ pub(crate) struct Draft {
 /// output, statistics and the combined output, for `gq rows` query rows of each kv head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ring {
-    /// Query block bf16 `{dh, gq rows, nkv}`.
+    /// Query block bf16 `{dh, gq rows, nkv}` (a global layer's in the format of its cache).
     pub(crate) qb: Span,
     /// Scores f32 and weights bf16 `{ring, gq rows, nkv}`.
     pub(crate) scores: Span,
@@ -275,12 +279,16 @@ pub(crate) struct Acts {
 /// attention and the combine run in programs of their own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Glob {
-    /// One chunk's scores f32 and weights bf16 `{CHUNK, gq rows, nkv}`, twice: while the kernels
+    /// One chunk's scores ([`score_el`]) and weights ([`global_el`]) `{CHUNK, gq rows, nkv}`, twice: while the kernels
     /// weigh one chunk the matrix engine scores the next.
     pub(crate) scores: [Span; 2],
     pub(crate) probs: [Span; 2],
-    /// Every chunk's partial output f32 `{dh, gq rows, nkv chunks}` and statistics
-    /// `{64, 2, gq rows, nkv chunks}`, chunk-major.
+    /// One chunk's FP8 values in halves of 256 channels `{256, CHUNK, dh / 256, nkv}`, for a tile's
+    /// products over either pair of score buffers.
+    pub(crate) values: Option<[Span; 2]>,
+    /// Every chunk's partial output f32 `{dh, gq rows, nkv chunks}` (of a tile over FP8 values
+    /// `{256, gq rows, dh / 256, nkv chunks}`) and statistics `{64, 2, gq rows, nkv chunks}`,
+    /// chunk-major.
     pub(crate) part: Span,
     pub(crate) stats: Span,
 }
@@ -456,6 +464,17 @@ pub(crate) fn contexts(limit: u64) -> impl Iterator<Item = u32> {
     (1..=limit / u64::from(CHUNK)).map(|n| (n * u64::from(CHUNK)) as u32)
 }
 
+/// Bytes of an element of the global layers' queries, keys, values and weights. The sliding rings
+/// stay bf16: they are small, and prompt reuse copies them whole.
+pub(crate) fn global_el(d: &G4Dims) -> u64 {
+    if d.kv8 { 1 } else { 2 }
+}
+
+/// Bytes of one of the global layers' attention scores: f32, or bf16 behind FP8 queries and keys.
+pub(crate) fn score_el(d: &G4Dims) -> u64 {
+    if d.kv8 { 2 } else { 4 }
+}
+
 struct Bump {
     arena: Arena,
     base: u64,
@@ -590,6 +609,7 @@ impl Layout {
                 let w_pf = vec(a, hid * bf, w)?;
                 let ls = vec(a, hp * bf, w)?;
                 let scales = d.fp8.then(|| vec(a, 64 * 4, w)).transpose()?;
+                let kv8 = (glob && d.kv8).then(|| vec(a, KV8_TABLE_LEN * 4, w)).transpose()?;
                 let q = dense(a, d.nh * dh, hid, w)?;
                 let qn = vec(a, dh * 4, w)?;
                 let (k, kn, v) = if shared {
@@ -612,7 +632,7 @@ impl Layout {
                 } else {
                     None
                 };
-                layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, scales, q, k, v, qn, kn, o, gate, up, down, ple });
+                layers.push(LayerWeights { w_in, w_pa, w_post, w_pf, ls, scales, kv8, q, k, v, qn, kn, o, gate, up, down, ple });
             }
             Ok(layers)
         };
@@ -666,7 +686,7 @@ impl Layout {
         let cache = |l: usize| {
             let glob = d.is_global(l);
             let (nkv, dh) = d.heads(glob);
-            nkv * if glob { chunks * u64::from(CHUNK) } else { d.ring } * dh * bf
+            nkv * if glob { chunks * u64::from(CHUNK) * global_el(d) } else { d.ring * bf } * dh
         };
         let own = |glob: bool| (0..d.n_layers).filter(move |&l| !d.is_shared(l) && d.is_global(l) == glob);
         let rings = a.take(own(false).map(|l| 2 * cache(l)).sum())?;
@@ -703,7 +723,7 @@ impl Layout {
         };
         let flows = [flow()?, flow()?];
         let (g_nkv, g_dh) = d.heads(true);
-        let gqb = |rows: u64| g_dh * (d.nh / g_nkv) * rows * g_nkv * bf;
+        let gqb = |rows: u64| g_dh * (d.nh / g_nkv) * rows * g_nkv * global_el(d);
         let q = vec(&mut a, gqb(t), &mut ab)?;
         let mut tile = |f: Flow| acts(&mut a, d, TILE, hp, f, [f.x[0]; 2], q, &mut ab);
         let tile = [tile(flows[0])?, tile(flows[1])?];
@@ -753,8 +773,12 @@ impl Layout {
         let mut sb = 0u64;
         let chunk_b = u64::from(CHUNK) * rows_g * g_nkv;
         let glob = Glob {
-            scores: [vec(&mut a, chunk_b * 4, &mut sb)?, vec(&mut a, chunk_b * 4, &mut sb)?],
-            probs: [vec(&mut a, chunk_b * bf, &mut sb)?, vec(&mut a, chunk_b * bf, &mut sb)?],
+            scores: [vec(&mut a, chunk_b * score_el(d), &mut sb)?, vec(&mut a, chunk_b * score_el(d), &mut sb)?],
+            probs: [vec(&mut a, chunk_b * global_el(d), &mut sb)?, vec(&mut a, chunk_b * global_el(d), &mut sb)?],
+            values: d.kv8.then(|| {
+                let mut one = || vec(&mut a, u64::from(CHUNK) * g_dh * g_nkv, &mut sb);
+                Ok::<_, String>([one()?, one()?])
+            }).transpose()?,
             part: vec(&mut a, g_dh * rows_g * g_nkv * chunks * 4, &mut sb)?,
             stats: vec(&mut a, STATS_ROW * rows_g * g_nkv * chunks, &mut sb)?,
         };
@@ -924,6 +948,7 @@ mod tests {
         v.extend(l.step.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).map(|(_, a)| a.gqb));
         let g = l.glob;
         v.extend([g.scores[0], g.scores[1], g.probs[0], g.probs[1], g.part, g.stats]);
+        v.extend(g.values.iter().flatten());
         v.extend([l.sel, l.fin, l.logits, l.capped]);
         v
     }

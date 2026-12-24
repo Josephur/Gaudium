@@ -262,6 +262,12 @@ impl Q4BatchLaneServer {
         let h6_bytes = load_h6(h6)?;
         let coeffs = verify_h6(&h6_bytes)?;
 
+        let ple_prefix_reserve = crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg);
+        crate::engine::qwen4_ple::plan_direct_ple_dir(
+            &cfg.model_dir,
+            cfg.ple_tier,
+            ple_prefix_reserve,
+        )?;
         let store = SafetensorsStore::open(&cfg.model_dir)
             .map_err(|e| format!("open safetensors: {e}"))?;
         let ple = open_ple(&cfg.model_dir, &store, &spec)?;
@@ -330,6 +336,9 @@ impl Q4BatchLaneServer {
 
         let ledger = owner.ledger;
         owner.live.set_phase("idle", "Direct-SCAL batch ready");
+        if let Err(e) = ple.start_direct_ram(cfg.ple_tier.unwrap_or_default(), ple_prefix_reserve) {
+            eprintln!("[gaudium] PLE background RAM loader not started: {e}");
+        }
         let eos_ids = spec.eos_token_ids.clone();
         Ok(Self {
             panels,
@@ -407,7 +416,7 @@ impl Q4BatchLaneServer {
         let mut picks = Picks::default();
         // Whether the request picks here with its own history, and whether the card's prediction is read.
         let (mut local, mut argmax) = (false, false);
-        st.launches += 1;
+        st.stepped();
         // TODO(rusty-bends-overhaul): every real row is committed once.
         // The last prompt prediction comes from the final real row.
         let end = st.pos.checked_add(t).filter(|&v| v <= max_ctx).ok_or("Qwen4 prompt tile outside context")?;
@@ -558,6 +567,7 @@ impl Q4BatchLaneServer {
     }
 
     fn close(self) -> Result<()> {
+        self.ple.log_direct_stats("total");
         close_batch(self.session, self.panels, Some(self.reset), &self.owner)
     }
 }

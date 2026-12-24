@@ -656,7 +656,16 @@ fn chunked<const R: u32>(
             &[128, ctx],
             &[128, blocks],
         ]),
-        Score => check(&[&[blocks, 4 * R], &[1], &[1], &[blocks, R]]),
+        // (a front of the context has its sums where the selection reads those of the whole)
+        // TODO(rusty-bends-overhaul): the sums start each row of a tensor that is never narrower
+        // than the products.
+        Score => {
+            let whole = args.get(3).map_or(0, |sums| sums.size[0]);
+            if !whole.is_multiple_of(BLOCKS) || !(chunks..=MAX_CHUNKS).contains(&(whole / BLOCKS)) {
+                return Err(PacketError::Job);
+            }
+            check(&[&[blocks, 4 * R], &[1], &[1], &[whole, R]])
+        }
         Select => check(&[
             &[blocks, R],
             &[1],

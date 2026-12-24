@@ -279,6 +279,9 @@ pub(super) fn run(
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
+        if let Err(e) = ple.start_direct_ram(load.ple_tier, load.ple_prefix_reserve) {
+            eprintln!("[gaudium] PLE background RAM loader not started: {e}");
+        }
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
             let (k, budget) = admit_for(
                 &request.prompt,
@@ -287,6 +290,7 @@ pub(super) fn run(
                 remote.is_some(),
                 cfg.max_ctx,
             )?;
+            let ple_before = ple.direct_stats();
             let done = owner.generate(
                 &request.prompt,
                 &request.images,
@@ -302,6 +306,7 @@ pub(super) fn run(
                 || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                 |id| request.token(id),
             );
+            ple.log_direct_request_delta(&ple_before);
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
             }
@@ -337,6 +342,7 @@ pub(super) fn run(
         }
         owner.verify()
     })();
+    ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let outcome = match taps.map(Taps::close).transpose() {
         Ok(_) => outcome,

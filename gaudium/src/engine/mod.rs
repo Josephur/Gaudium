@@ -13,6 +13,8 @@ mod direct_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_wire;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_feed;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_audio;
@@ -86,6 +88,7 @@ pub mod qwen3_traffic;
 pub mod qwen4;
 pub mod qwen4_ple;
 mod qwen4_ple_cache;
+pub(crate) mod qwen4_ple_ram;
 pub mod qwen4_ple_tier;
 pub mod rope;
 pub mod sampler;

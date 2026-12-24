@@ -24,9 +24,12 @@ pub struct VdecConfig {
 }
 
 impl Default for VdecConfig {
+    // A damaged video can make a decoder core report an uncorrectable memory error, and the driver
+    // answers that with a reset of the card: the cores are used only by choice.
+    // TODO(rusty-bends-overhaul): without `--vdec auto` or `gaudi2` no decoder core is opened.
     fn default() -> Self {
         Self {
-            mode: VdecMode::VdecModeAuto,
+            mode: VdecMode::VdecModeCpu,
             pool_bytes: DEFAULT_VDEC_POOL_BYTES,
             hbm_bps: DEFAULT_VDEC_HBM_BPS,
             library: true,
@@ -153,9 +156,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_keeps_zero_hbm_usage() {
+    fn default_config_leaves_the_decoder_cores_alone_and_uses_no_hbm() {
         let cfg = VdecConfig::default();
-        assert_eq!(cfg.mode, VdecMode::VdecModeAuto);
+        assert_eq!(cfg.mode, VdecMode::VdecModeCpu);
+        assert!(!crate::core::vdec::mode_allows_hw(cfg.mode));
         assert_eq!(cfg.pool_bytes, 512 * 1024 * 1024);
         assert_eq!(cfg.hbm_bps, 0);
     }

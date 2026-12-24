@@ -17,8 +17,8 @@ gaudium --serve ... --ghost-drafts
 ```
 
 `GET /props` then carries `"ghost_drafts": {"enabled": true}` for each model whose engine reports
-its drafts (the Qwen3 / Qwen3.5 / Qwen3.8 and Qwen4 engines and the Direct engines that preview
-them; not Gemma 4 or Inkling 2), and the Web UI shows a
+its drafts (the Qwen3 / Qwen3.5 / Qwen3.8 and Qwen4 engines, and on Direct also Muse Glimmer and
+Gemma 4; not the graph engines of Gemma 4 or Inkling 2), and the Web UI shows a
 **Ghost drafts** checkbox in its settings (on by default once offered). A server without the
 flag adds nothing to `/props`, and the checkbox is not shown.
 
@@ -47,8 +47,9 @@ data: {"id":..,"choices":[{"index":0,"delta":{"content":" the cat"},"finish_reas
 
 Nothing else in the stream changes, and a request that does not ask, or any request to a server
 without the flag, gets a byte-identical stream. Other APIs (completions, Messages, Responses),
-`n > 1`, `--parallel` lanes, MTP tree steps and engines other than the Qwen family send no
-drafts.
+`n > 1`, `--parallel` lanes, MTP tree steps and engines that offer no drafts in `/props`
+send none. Direct Gemma 4 drafts and verifies in one submission, so its drafts arrive together with
+the tokens they became; the other engines send them while the step runs.
 
 ## What is shown
 

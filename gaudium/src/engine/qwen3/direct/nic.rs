@@ -11,7 +11,6 @@ use crate::{
         },
         qwen3::tap_model,
     },
-    nic::layout as fw,
 };
 use g2cf_exec::{
     arena::Span,
@@ -24,8 +23,7 @@ pub(super) use crate::engine::insight::direct::stock::open;
 /// checkpoint describes (layers, channels, attention layers, heads) against the firmware. A model
 /// that embeds has no decode step to observe, so it has none.
 pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
-    // (the profiles bind their taps to an owner that routes no experts)
-    if model.is_embedding || model.is_moe() {
+    if model.is_embedding {
         return Ok(None);
     }
     DirectPlan::new(tap_model(model, model.kv_dtype), max_ctx, 1, probes)
@@ -39,8 +37,12 @@ pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
         .collect()
 }
 
-/// The step widths and one-row parities a reader is bound to.
-const WIDTHS: [u32; 3] = [1, 8, 16];
+/// The widths of the steps a reader is bound to, up to the widest the load runs.
+// TODO(rusty-bends-overhaul): every step width of a load is bound, and none its rows do not hold.
+fn step_widths(l: &Layout) -> Vec<u32> {
+    [1, 8, 16].into_iter().filter(|&t| t <= l.step_rows).collect()
+}
+/// The one-row parities a reader is bound to.
 const PARITIES: [bool; 2] = [false, true];
 
 /// Where this engine keeps a step's rows: the whole description a Direct
@@ -97,7 +99,7 @@ struct Resident<'a>(ResidentBuffer, Rows<'a>);
 
 impl TapSource for Resident<'_> {
     fn widths(&self) -> Vec<u32> {
-        WIDTHS.to_vec()
+        step_widths(self.1.layout)
     }
 
     // A one-row step alternates between two rows of its output plane.
@@ -144,7 +146,7 @@ impl Hooks {
                 ),
                 allocation: slab,
                 planes: observer_planes(l, slab.span())?,
-                max_rows: fw::OBS_ROWS,
+                max_rows: l.observed_rows(),
             })
         } else {
             None
@@ -162,7 +164,14 @@ impl Hooks {
     }
 }
 
-pub(crate) use crate::engine::insight::direct::stock::preflight;
+/// Checks the staged profile of an owner before it is started: its NIC image, and beside it the
+/// stock MME, or the Reports image where the owner routes experts.
+pub(crate) fn preflight(root: &Path, routed: bool) -> std::result::Result<(), String> {
+    if routed {
+        return crate::engine::qwen4::direct::nic_profile::check_reports(root).map_err(|e| e.to_string());
+    }
+    crate::engine::insight::direct::stock::preflight(root)
+}
 /// Build or verify a private, process-local stock compute profile.
 pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
     crate::engine::insight::direct::stock::nic_profile(args)
@@ -191,10 +200,10 @@ mod taps_tests {
         let planes = observer_planes(l, slab)?;
         assert_eq!(planes.len() as u64, m.units);
         for (i, a) in planes.iter().enumerate() {
-            assert_eq!(a.bytes(), u64::from(fw::OBS_ROWS) * m.hidden_stride);
+            assert_eq!(a.bytes(), u64::from(l.observed_rows()) * m.hidden_stride);
             assert!(planes[..i].iter().all(|b| !a.overlaps(*b)) && !a.overlaps(keys));
         }
-        for width in WIDTHS {
+        for width in step_widths(l) {
             let query = rows.query(radar, width)?;
             assert!(query.bytes() >= query_row * u64::from(width) && !query.overlaps(keys));
             for odd in PARITIES {
@@ -202,6 +211,18 @@ mod taps_tests {
                 assert!(hidden.bytes() >= hidden_row * u64::from(width) && !hidden.overlaps(query));
                 let shift = if width == 1 && odd && l.split_k0 { m.hidden_stride } else { 0 };
                 assert_eq!(hidden.address(), planes[probe as usize].address() + shift);
+            }
+        }
+        // A verify block is a chain however its programs are held; the fields hold the tables.
+        match l.chain() {
+            None => assert_eq!(l.step_rows, 1),
+            Some((depths, parents)) => {
+                let deep = if l.seed { 16 } else { l.prompt_rows };
+                assert_eq!((parents.len(), depths.len()), (l.step_rows as usize, deep as usize));
+                assert_eq!((parents[0], depths[0]), (u32::MAX, 0));
+                assert!((1..parents.len()).all(|i| parents[i] as usize == i - 1 && depths[i] as usize == i));
+                assert!(l.fields["sp_parent"].bytes >= 4 * parents.len() as u64);
+                assert!(l.fields["sp_depth"].bytes >= 4 * depths.len() as u64);
             }
         }
         Ok(())
@@ -232,5 +253,37 @@ mod taps_tests {
             check(&s, &l, 4096, true)?;
         }
         Ok(())
+    }
+
+    /// A DFlash2 drafter verifies 8 rows at most, so a reader is bound to no wider step: on the 27B
+    /// and on the 35B, which routes experts and keeps K/V in 10 of 40 layers.
+    #[test]
+    fn the_taps_of_a_dflash2_load_end_at_its_widest_step() -> Result<()> {
+        use crate::engine::qwen3::direct::Drafter;
+        let drafts = |block: Drafter| Proposals::Drafter { draft: "draft".into(), block };
+        for ctx in [4096, 262_144] {
+            for fp8 in [false, true] {
+                let experts = tests::model_35b(fp8);
+                assert!(plan(&experts, ctx, None)?.is_none(), "a load that asks for no taps has none");
+                for (s, source, widths) in [
+                    (tests::model(fp8).0, drafts(tests::dflash2_27b(ctx)), vec![1, 8]),
+                    (experts.clone(), drafts(tests::dflash2_35b(ctx)), vec![1, 8]),
+                    (experts, Proposals::Plain, vec![1, 8, 16]),
+                ] {
+                    let (_, l) = source.layout_observed(&s, ctx, true, fp8 && ctx > 4096, true)?;
+                    let name = format!("{} layers fp8={fp8} ctx={ctx}", s.n_layers);
+                    assert_eq!(step_widths(&l), widths, "{name}");
+                    check(&s, &l, ctx, true).map_err(|e| format!("{name}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The staged profile of an owner that routes experts is not the one of the stock MME.
+    #[test]
+    fn a_profile_without_its_images_is_refused_for_either_owner() {
+        let none = std::env::temp_dir().join("gaudium-no-such-profile");
+        assert!(preflight(&none, false).is_err() && preflight(&none, true).is_err());
     }
 }
