@@ -10,7 +10,7 @@
 use super::engine::{admit, card_bytes, Admitted};
 use super::draft::Drafted;
 use super::image::Placed;
-use super::reuse::snapshots;
+use super::reuse::{disk, snapshots};
 use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
 use crate::engine::direct_batch_worker::{
@@ -19,7 +19,7 @@ use crate::engine::direct_batch_worker::{
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
-use crate::engine::direct_prefix::Snapshots;
+use crate::engine::direct_prefix::{Disk, Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
@@ -48,6 +48,9 @@ const METHODS: [&str; 2] = ["k0", "assistant"];
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    if let Some(store) = &cfg.prompt_store {
+        crate::prompt_store::Store::check_dir(store)?;
+    }
     let Admitted { spec, report, total, kept, taps, images, audio, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
     if let Some(note) = super::codes::quality_note(spec.fp8_weights) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
@@ -62,7 +65,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         cfg.vision_max_tokens = geo.max_tokens;
         geo.spec
     });
-    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()) };
+    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()), ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
@@ -87,6 +90,8 @@ struct Server {
     lane: Option<Lane<u32, Reuse>>,
     /// The positions of earlier prompts a request can start from.
     kept: Snapshots,
+    /// Prompts of this load on disk (`--prompt-store`).
+    disk: Option<Disk>,
     vision: Option<Vision>,
     audio: Option<Audio>,
     /// The draft counts of the load (empty: it has no drafter).
@@ -193,6 +198,11 @@ fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply
     Ok(Some(out))
 }
 
+/// Saves the prompt behind its first `rows` rows, whose state the card holds, where that is due.
+fn save(disk: &mut Option<Disk>, r: &mut Resident, rows: u64, lease: &Lease) -> super::runtime::Result<()> {
+    disk.as_mut().map_or(Ok(()), |d| d.save(&mut r.session, rows, true, &|| lease.verify()))
+}
+
 impl Server {
     /// Ends the request: its report, with what it took over from an earlier prompt.
     fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
@@ -240,7 +250,8 @@ impl Server {
                 eprintln!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
             }
         }
-        Ok(Placed { spans: runs.iter().map(|r| (r.start, r.len)).collect(), rows: in_order(runs, of_images, of_clips)?, blocks })
+        let both_ways = if self.resident.layout.d.image_blocks { blocks } else { vec![] };
+        Ok(Placed { spans: runs.iter().map(|r| (r.start, r.len)).collect(), rows: in_order(runs, of_images, of_clips)?, blocks: both_ways })
     }
 
     /// Runs the next tiles of the prompt, and keeps the state behind them where the plan asks.
@@ -250,7 +261,8 @@ impl Server {
         let ran = (|| {
             let from = lane.pos as u64;
             lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, true, lease)?;
-            self.kept.drained(&mut r.session, &lane.auxiliary.plan, from, lane.pos as u64, true, &|| lease.verify()).map(drop)
+            self.kept.drained(&mut r.session, &lane.auxiliary.plan, from, lane.pos as u64, true, &|| lease.verify())?;
+            save(&mut self.disk, r, lane.pos as u64, lease)
         })();
         if let Err(e) = ran {
             self.kept.failed();
@@ -301,6 +313,11 @@ impl LaneServer for Server {
         self.kept.stats()
     }
 
+    fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
+        let lease = &self.owner.lease;
+        self.kept.idle(&mut self.resident.session, true, stop, &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory: {e}"))
+    }
+
     fn clear_all(&mut self) {
         if let Some(lane) = self.lane.take() {
             if lane.pos < lane.prompt.len() {
@@ -338,9 +355,9 @@ impl LaneServer for Server {
             });
             let images = images.unwrap_or_default();
             let clips = self.audio.as_mut().map(|x| std::mem::take(&mut x.next)).unwrap_or_default();
-            let pads = (self.vision.as_ref().map(|v| v.spec.image_token_id), self.audio.as_ref().map(|x| x.input.pad));
+            let pads = (self.vision.as_ref().map_or([-1; 2], |v| v.spec.pads()), self.audio.as_ref().map(|x| x.input.pad));
             let sizes: (Vec<u64>, Vec<u64>) = (images.iter().map(|i| i.n_tokens() as u64).collect(), clips.iter().map(|c| c.tokens as u64).collect());
-            let runs = paired_runs(&a.prompt, pads.0, pads.1, &sizes.0, &sizes.1)?;
+            let runs = paired_runs(&a.prompt, &pads.0, pads.1, &sizes.0, &sizes.1)?;
             let ids = in_order(&runs, image_ids(&images, &spans(&runs, MediaKind::Image)), clip_ids(&clips, &spans(&runs, MediaKind::Audio)))?;
             let mut params = a.params;
             // The family's draw (`gemma4::draw_params`), on every backend.
@@ -351,7 +368,14 @@ impl LaneServer for Server {
             let drafting = Drafting { policy, stats: SpecStats::of_width(kmax), ..Default::default() };
             self.owner.admit(0, prompt.len());
             let (started, lease) = (Instant::now(), &self.owner.lease);
-            let begun = self.kept.begin(&mut self.resident.session, &a.prompt, &ids, params.cache_prompt, &|| lease.verify());
+            let r = &mut self.resident;
+            let begun = self.kept.begin_with(&mut r.session, self.disk.as_mut(), &a.prompt, &ids, params.cache_prompt, true, &|| lease.verify()).and_then(|plan| {
+                // (the state it starts from may be the one to save)
+                if plan.resume > 0 {
+                    save(&mut self.disk, r, plan.resume, lease)?;
+                }
+                Ok(plan)
+            });
             let plan = begun.map_err(|e| {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
@@ -366,7 +390,7 @@ impl LaneServer for Server {
         }
         let Some(lane) = self.lane.as_mut() else {
             self.owner.completed();
-            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
+            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
         };
         lane.launches += 1;
         // One submission of prompt tiles per call: a cancellation waits for no more than that.
@@ -379,7 +403,7 @@ impl LaneServer for Server {
         if lane.pos < lane.prompt.len() {
             owner.advanced(0, lane.pos, lane.started.elapsed());
             owner.completed();
-            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones });
+            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
         }
         // The input position whose readout picks the next token: a prompt's last row, or a step's first.
         let (at, step) = if reading { (lane.pos - 1, None) } else { (lane.pos, decode(r, lane, &owner.lease)?) };
@@ -442,7 +466,7 @@ impl LaneServer for Server {
             dones.push((0, self.finish(lane, eos, rejected)?));
         }
         self.owner.completed();
-        Ok(BatchLaneStepResult { tokens, dones })
+        Ok(BatchLaneStepResult { tokens, dones, ..Default::default() })
     }
 }
 
@@ -455,14 +479,14 @@ impl BatchLaneServer for Server {
         let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
         let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
         let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-        let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
+        let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
         let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
         let mut resident = opened.map_err(|e| {
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
             format!("Gemma 4 Direct load: {e}")
         })?;
         // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.tower_bytes) {
+        match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes) {
             Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
                 r.log_plan();
                 r.publish_live(&owner.live);
@@ -481,6 +505,14 @@ impl BatchLaneServer for Server {
                 return Err(why);
             }
         };
+        let disk = match disk(&resident, cfg, adm.spec.fp8_weights, &adm.kept) {
+            Ok(disk) => disk,
+            Err(e) => {
+                let why = direct_owner::load_failed(format!("Gemma 4 Direct saved prompts: {e}"), resident.close());
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err(why);
+            }
+        };
         owner.live.set_phase("idle", "ready");
         let (ctx, vocab) = (adm.ctx as usize, adm.d.vocab as usize);
         let vision = adm.images.map(|(geo, _)| Vision {
@@ -491,7 +523,7 @@ impl BatchLaneServer for Server {
             report: None,
         });
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, disk, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
     }
 
     fn close(self) -> Reply<()> {
@@ -533,13 +565,13 @@ mod tests {
     fn images_and_clips_keep_their_order_and_a_cached_one_is_not_encoded() {
         // image, clip, clip of the same length, image
         let prompt = [5, 9, 9, 6, 7, 7, 7, 8, 7, 7, 7, 8, 5, 9, 6];
-        let runs = paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3, 3]).unwrap();
+        let runs = paired_runs(&prompt, &[9], Some(7), &[2, 1], &[3, 3]).unwrap();
         assert_eq!((spans(&runs, MediaKind::Image), spans(&runs, MediaKind::Audio)), (vec![(1, 2), (13, 1)], vec![(4, 3), (8, 3)]));
         assert_eq!(in_order(&runs, vec!["i0", "i1"], vec!["c0", "c1"]).unwrap(), vec!["i0", "c0", "c1", "i1"]);
         assert!(in_order(&runs, vec!["i0"], vec!["c0", "c1"]).is_err());
-        assert!(paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3]).is_err(), "a clip short");
-        assert!(paired_runs(&prompt, Some(9), Some(7), &[2, 1], &[3, 4]).is_err(), "a clip of another length");
-        assert!(paired_runs(&[1, 7, 2], Some(9), Some(7), &[], &[]).is_err(), "a typed placeholder without a clip");
+        assert!(paired_runs(&prompt, &[9], Some(7), &[2, 1], &[3]).is_err(), "a clip short");
+        assert!(paired_runs(&prompt, &[9], Some(7), &[2, 1], &[3, 4]).is_err(), "a clip of another length");
+        assert!(paired_runs(&[1, 7, 2], &[9], Some(7), &[], &[]).is_err(), "a typed placeholder without a clip");
 
         let clip = |v: u16| Clip { tokens: 3, values: vec![v; 4] };
         let (mut kept, mut ran) = (Kept::default(), Vec::new());

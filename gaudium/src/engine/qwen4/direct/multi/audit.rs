@@ -5,7 +5,7 @@ use super::*;
 use crate::model_spec::ModelSpec;
 use g2cf_exec::{arena::SRAM_BYTES, tpc::Operand};
 
-type Bytes = (u64, u64);
+pub(super) type Bytes = (u64, u64);
 
 struct Use {
     call: usize,
@@ -14,7 +14,7 @@ struct Use {
 }
 
 /// What the call reads and writes, the bytes between strided rows included.
-fn uses(w: &Work) -> Vec<(Bytes, bool)> {
+pub(super) fn uses(w: &Work) -> Vec<(Bytes, bool)> {
     let span = |s: Span| (s.address(), s.bytes());
     let product = |[a, b, c]: [Bytes; 3]| vec![(a, false), (b, false), (c, true)];
     match w {

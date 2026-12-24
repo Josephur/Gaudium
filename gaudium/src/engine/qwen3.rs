@@ -1448,6 +1448,16 @@ pub(crate) fn append_mlp_body(
         &format!("{lpfx}mo"),
     );
     gb.set_fp8_weights(fp8);
+    // DeepStack: the rows of an image are added to the layer's result, so they join its last addend
+    let mo = match gb.take_deep_rows() {
+        Some(name) => {
+            let rows = gb.add_persistent_tensor(name, SynDataType::Bf16, &[hid, t]);
+            let sum = gb.add_intermediate(format!("{lpfx}mo_deep"), SynDataType::Bf16, &[hid, t]);
+            gb.op_add_bf16(format!("{lpfx}deep_add"), mo, rows, sum);
+            sum
+        }
+        None => mo,
+    };
 
     if let Some((next_w, next_h)) = wnext_norm {
         let (next_consumer_fp8, next_needs_bf16_y) =

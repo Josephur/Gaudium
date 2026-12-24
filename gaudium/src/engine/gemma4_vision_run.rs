@@ -263,6 +263,13 @@ fn bound_field(b: &str) -> Option<&'static str> {
     })
 }
 
+/// Bound `b` ([`BOUNDS`]) of projection `p` ([`CLAMPED`]) in encoder layer `layer`, BF16.
+pub(crate) fn layer_bound(store: &SafetensorsStore, layer: u64, p: &str, b: &str) -> Result<u16, String> {
+    let (module, field) = proj_module(p).zip(bound_field(b)).ok_or_else(|| format!("no vision bound named {p}_{b}"))?;
+    let v = bf16_of(store, &format!("model.vision_tower.encoder.layers.{layer}.{module}.{field}"), 1)?;
+    Ok(u16::from_le_bytes([v[0], v[1]]))
+}
+
 /// f32 values of a BF16 vector in the converted-lane order of `gaudium_ga_lnorm` (within each 128
 /// channels, lane `i < 64` is channel `2 i`, lane `64 + i` channel `2 i + 1`).
 fn lanes(vals: &[u16]) -> Vec<f32> {
@@ -351,12 +358,7 @@ pub fn pack_weight(store: &SafetensorsStore, geo: &G4vGeo, name: &str) -> Result
                 let (p, b) = kind
                     .rsplit_once('_')
                     .ok_or_else(|| format!("no vision weight named {name}"))?;
-                let (module, field) = proj_module(p)
-                    .zip(bound_field(b))
-                    .ok_or_else(|| format!("no vision weight named {name}"))?;
-                let v = bf16_of(store, &format!("{base}{module}.{field}"), 1)?;
-                let bound = u16::from_le_bytes([v[0], v[1]]);
-                u16_bytes(std::iter::repeat_n(bound, 128))
+                u16_bytes(std::iter::repeat_n(layer_bound(store, l, p, b)?, 128))
             }
         }
     };

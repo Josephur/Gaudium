@@ -38,13 +38,20 @@ pub(super) struct LayerSpans<S = Span> {
     pub(super) mlp_down: Span,
     /// `[64] f32` static FP8 scale table (`fp8_onescale::sidx`); unused with BF16 weights.
     pub(super) scale: S,
-    /// SWA layers: `k_cache` = `[128, SWA_RING, 2]` BF16, `v_cache` = `[256, SWA_RING]` paired-KV BF16.
-    /// Full layers: `k_cache` = `[128, 16384, 2, kv_chunks]` BF16, `v_cache` = `[256, 4096, kv_chunks * 4]` paired-KV BF16.
+    /// SWA layers: `k_cache` = `[128, SWA_RING, 2]` BF16, `v_cache` = `[256, SWA_RING]` paired-KV.
+    /// Full layers: `k_cache` = `[128, 16384, 2, kv_chunks]` BF16, `v_cache` = `[256, 4096, kv_chunks * 4]` paired-KV.
+    /// The values are BF16, or FP8 with [`ModelLayout::values8`].
     pub(super) k_cache: Span,
     pub(super) v_cache: Span,
 }
 
 impl LayerSpans {
+    /// Bytes of the V of as many tokens as have `k` bytes of K (BF16 values take as many, FP8 values half).
+    // TODO(rusty-bends-overhaul): K and V hold the same number of elements, so the ratio is exact.
+    fn v_bytes(&self, k: u64) -> u64 {
+        k * self.v_cache.bytes() / self.k_cache.bytes()
+    }
+
     /// Contiguous `[128, 16384, 2]` BF16 subspan for global K chunk `c` (`0..kv_chunks`).
     pub(super) fn k_chunk(&self, c: usize) -> Result<Span> {
         let chunk_bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(KV_CHUNK) * u64::from(HEAD_DIM));
@@ -64,15 +71,15 @@ impl LayerSpans {
         Ok(self.k_cache.subspan(head as u64 * head_bytes, head_bytes)?)
     }
 
-    /// Contiguous `[256, 4096, 4]` BF16 subspan for global paired-KV V chunk `c` (`0..kv_chunks`).
+    /// Contiguous `[256, 4096, 4]` subspan for global paired-KV V chunk `c` (`0..kv_chunks`).
     pub(super) fn v_chunk(&self, c: usize) -> Result<Span> {
-        let chunk_bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(KV_CHUNK) * u64::from(HEAD_DIM));
+        let chunk_bytes = self.v_bytes(bf16_bytes(u64::from(N_KV_HEADS) * u64::from(KV_CHUNK) * u64::from(HEAD_DIM)));
         Ok(self.v_cache.subspan(c as u64 * chunk_bytes, chunk_bytes)?)
     }
 
-    /// Contiguous `[256, 4096]` BF16 subspan for global paired-KV V page `(c, page)`.
+    /// Contiguous `[256, 4096]` subspan for global paired-KV V page `(c, page)`.
     pub(super) fn v_page(&self, c: usize, page: usize) -> Result<Span> {
-        let page_bytes = bf16_bytes(u64::from(PF_PAGE) * u64::from(2 * HEAD_DIM));
+        let page_bytes = self.v_bytes(bf16_bytes(u64::from(PF_PAGE) * u64::from(2 * HEAD_DIM)));
         Ok(self.v_chunk(c)?.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 }
@@ -361,9 +368,9 @@ impl PagesScratch {
         Ok(self.stage_k.subspan(head as u64 * head_bytes + page as u64 * page_bytes, page_bytes)?)
     }
 
-    /// Staged paired-V page `[256, 4096]` BF16 for `page`.
+    /// Staged paired-V page `[256, 4096]` for `page`.
     pub(super) fn stage_v_page(&self, page: usize) -> Result<Span> {
-        let page_bytes = bf16_bytes(u64::from(PF_PAGE) * u64::from(2 * HEAD_DIM));
+        let page_bytes = self.stage_v.bytes() / u64::from(KV_CHUNK / PF_PAGE);
         Ok(self.stage_v.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 
@@ -658,6 +665,8 @@ pub(super) struct ModelLayout {
     pub(super) total_bytes: u64,
     pub(super) weight_bytes: u64,
     pub(super) kv_bytes: u64,
+    /// The values are stored as FP8, times a power of two per layer (`fp8_onescale::store_values`), in the row order of the FP8 attention weights they meet.
+    pub(super) values8: bool,
     /// The blocks that hold every sliding-window cache: the target's, and the drafter's.
     pub(super) rings: Vec<Span>,
     pub(super) scratch_bytes: u64,
@@ -685,6 +694,13 @@ pub(super) struct ModelLayout {
     pub(super) draft_bytes: u64,
     /// Bytes of the planes kept for the taps (zero without them).
     pub(super) kept_bytes: u64,
+}
+
+/// Whether a load attends with FP8 probabilities and values: one with FP8 weights
+/// (GAUDIUM_DIRECT_FP8_VALUES=0 opts out). BF16 loads keep the arithmetic of their weights.
+pub(super) fn values8(fp8: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    fp8 && crate::engine::direct_pages::grid::opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES")
 }
 
 fn bf16_bytes(elems: u64) -> u64 {
@@ -855,8 +871,12 @@ impl ModelLayout {
         let kv_start = a.used;
         let ring_bytes = bf16_bytes(nkv * ring * dh);
         let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
-        let mut rings = vec![a.alloc(2 * sliding * ring_bytes)?];
-        let mut ring_parts = parts(rings[0], ring_bytes);
+        // TODO(rusty-bends-overhaul): FP8 values take one byte an element, BF16 values two; every
+        // V span of the layout (rings, chunks, staging) has the format `values8` names.
+        let values8 = values8(fp8);
+        let v_of = |k: u64| if values8 { k / 2 } else { k };
+        let mut rings = vec![a.alloc(sliding * (ring_bytes + v_of(ring_bytes)))?];
+        let mut ring_at = 0;
         let mut layers = Vec::with_capacity(N_LAYERS);
         // BF16 weights carry no scale table; the span then aliases the layer's input norm (never read).
         for (l, (
@@ -874,11 +894,16 @@ impl ModelLayout {
             scale,
         )) in layer_w.into_iter().enumerate()
         {
-            let mut cache = || match is_full_layer(l) {
-                true => a.alloc(bf16_bytes(nkv * full_kv_len * dh)),
-                false => ring_parts.next().ok_or("ring block is too small")?,
+            let mut cache = |bytes: u64| -> Result<Span> {
+                if is_full_layer(l) {
+                    return a.alloc(bytes);
+                }
+                let part = rings[0].subspan(ring_at, bytes)?;
+                ring_at += bytes;
+                Ok(part)
             };
-            let (k_cache, v_cache) = (cache()?, cache()?);
+            let k_bytes = if is_full_layer(l) { bf16_bytes(nkv * full_kv_len * dh) } else { ring_bytes };
+            let (k_cache, v_cache) = (cache(k_bytes)?, cache(v_of(k_bytes))?);
             layers.push(LayerSpans {
                 in_norm,
                 post_attn_norm,
@@ -986,7 +1011,7 @@ impl ModelLayout {
                 group_cursors: a.alloc(u64::from(MAX_CHUNKS) * CACHE_LINE)?,
                 stage_cursor: a.alloc(CACHE_LINE)?,
                 stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
-                stage_v: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
+                stage_v: a.alloc(v_of(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh)))?,
                 decode_scores: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1358,6 +1383,7 @@ impl ModelLayout {
             total_bytes,
             weight_bytes,
             kv_bytes,
+            values8,
             rings,
             scratch_bytes,
             kv_chunks,
@@ -1491,7 +1517,7 @@ mod tests {
         // every layer's dense projections shrink by exactly half
         assert_eq!(bf.weight_bytes - l.weight_bytes, N_LAYERS as u64 * dense - N_LAYERS as u64 * 256);
         assert!(l.weight_bytes < 31 * (1u64 << 30), "got {}", l.weight_bytes);
-        assert_eq!(l.kv_bytes, bf.kv_bytes);
+        assert_eq!(l.kv_bytes, bf.kv_bytes / 4 * 3, "FP8 values take half of the BF16 ones");
         assert_eq!(f.t1.act.bytes(), i);
         assert_eq!(f.block.nrm_a.bytes(), h * u64::from(ROWS));
         assert_eq!(f.prefill.ao.bytes(), q * u64::from(PREFILL_ROWS));
@@ -1512,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn context_sized_kv_shrinks_262k_allocation_to_3_35_gib() {
+    fn context_sized_kv_with_fp8_values_takes_2_51_gib_at_262k() {
         let base = 0x1001_6000_8000_0000;
         let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, true, None, 262_144);
         let l = ModelLayout::build_for_ctx(base, bytes, Drafter::Absent, true, None, 262_144).unwrap();
@@ -1520,14 +1546,15 @@ mod tests {
         assert_eq!(l.max_kv_tokens(), 262_144);
         assert_eq!(l.context_tokens(), 262_144);
         assert!(
-            l.kv_bytes > 3 * (1u64 << 30) && l.kv_bytes < 3_700_000_000,
+            l.values8 && l.kv_bytes > 5 * (1u64 << 29) - (1 << 26) && l.kv_bytes < 2_800_000_000,
             "got {} bytes",
             l.kv_bytes
         );
         // Paired V pages and natural K pages fit inside the 16-chunk full-layer caches.
         let l3 = &l.layers[3];
         assert_eq!(l3.k_page(15, 1, 3).unwrap().bytes(), 1 << 20);
-        assert_eq!(l3.v_page(15, 3).unwrap().bytes(), 2 << 20);
+        assert_eq!(l3.v_page(15, 3).unwrap().bytes(), 1 << 20);
+        assert_eq!(l.pages.stage_v_page(3).unwrap().bytes(), 1 << 20);
         assert!(l3.k_page(16, 0, 0).is_err());
         assert!(l3.v_page(16, 0).is_err());
     }

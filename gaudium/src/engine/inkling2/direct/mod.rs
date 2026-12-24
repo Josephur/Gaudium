@@ -8,6 +8,7 @@
 
 pub(crate) mod bind;
 pub mod cli;
+pub(crate) mod fuse;
 pub(crate) mod kernels;
 pub(crate) mod lower;
 pub(crate) mod plan;
@@ -49,15 +50,18 @@ mod tests {
     /// every MME descriptor and every TPC launch's contract (element kinds, dense views, disjoint
     /// outputs, at most 24 cores).
     fn check(g: &GraphBuilder) -> Count {
-        let l = lower::lower(g).unwrap_or_else(|e| panic!("{}: {e}", g.recipe_name()));
+        check_lowered(&lower::lower(g).unwrap_or_else(|e| panic!("{}: {e}", g.recipe_name())))
+    }
+
+    fn check_lowered(l: &lower::Lowered) -> Count {
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
         let mut persistent = BTreeMap::new();
         for b in l.buffers.iter().filter(|b| b.persistent) {
             persistent.insert(b.name.clone(), arena.persistent(b.bytes, bind::ALIGN).unwrap());
         }
-        let (_, need) = bind::scratch(&l).unwrap();
+        let (_, need) = bind::scratch(l).unwrap();
         let area = arena.persistent(need.max(bind::ALIGN), bind::ALIGN).unwrap();
-        let spans = bind::spans(&l, &persistent, area).unwrap();
+        let spans = bind::spans(l, &persistent, area).unwrap();
         let mut c = Count { ops: l.ops.len(), scratch: need, ..Default::default() };
         for op in &l.ops {
             match &op.work {
@@ -89,7 +93,7 @@ mod tests {
                 }
             }
         }
-        let edges = bind::edges(&l, &spans).unwrap();
+        let edges = bind::edges(l, &spans).unwrap();
         c.edges = edges.iter().map(Vec::len).sum();
         c.widest_wait = edges.iter().map(Vec::len).max().unwrap_or(0);
         c
@@ -100,7 +104,8 @@ mod tests {
         let d = routed(1);
         for nch in [1, 4] {
             let g = try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap();
-            let c = check(&g);
+            check(&g);
+            let c = check_lowered(&plan::step_lower(&g).unwrap());
             eprintln!("step nch={nch}: {c:?}");
             assert!(c.ops > 0 && c.tpc > 0 && c.mme > 0);
             // Every tensor of the step is named: the step keeps them between calls.
@@ -108,19 +113,22 @@ mod tests {
         }
     }
 
-    /// Global attention launches two products per K/V group and chunk: the widest step's
-    /// launches per application grow with the context, and the budget sets the longest context
-    /// the per-chunk form takes.
+    /// Global attention launches two products per K/V group and chunk. Every context up to the
+    /// model's 1,048,576 positions lowers, the chunk doubling where the products would pass the
+    /// dispatch budget.
     #[test]
-    fn step_launches_grow_with_the_context_within_the_budget() {
-        let d = routed(1);
+    fn every_context_lowers_with_its_products_within_the_dispatch_budget() {
         let mut last = 0;
-        for nch in [1, 16, 64, 120, 128, 256] {
-            let l = lower::lower(&try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap()).unwrap();
+        for max_ctx in [1, 16, 64, 128, 129, 200, 256].map(|n| n * IK_CHUNK) {
+            let mut d = routed(1);
+            d.chunk = plan::chunk_rows(&d, max_ctx);
+            assert_eq!(d.chunk, if max_ctx <= 128 * IK_CHUNK { IK_CHUNK } else { 2 * IK_CHUNK });
+            let nch = plan::chunks(&d, max_ctx);
+            assert!(nch * d.chunk >= max_ctx && 2 * d.nkv * nch <= plan::APP_LAUNCHES);
+            let l = plan::step_lower(&try_build_step_graph(&d, max_ctx, nch, 1, &[]).unwrap()).unwrap();
             let most = *program::launches_per_application(&l).unwrap().values().max().unwrap();
-            eprintln!("{} positions: at most {most} launches in one application", nch * IK_CHUNK);
-            assert!(most > last);
-            assert_eq!(most <= program::MAX_APP_LAUNCHES, nch <= 120, "{nch} chunks: {most}");
+            eprintln!("{max_ctx} positions in chunks of {}: at most {most} launches in one application", d.chunk);
+            assert!(most > last || d.chunk > IK_CHUNK);
             last = most;
         }
     }
@@ -143,7 +151,7 @@ mod tests {
     /// launches bound as the session binds them.
     #[test]
     fn the_mini_step_programs_pass_the_dag_checks() {
-        use crate::engine::direct_abi::TableTexts;
+        use crate::engine::{direct_abi::TableTexts, direct_list};
         use g2cf_exec::{
             packets::dag::Dag,
             tpc::{Cache, KERNEL_BYTES},
@@ -175,10 +183,12 @@ mod tests {
                 })
             })
             .collect();
-        let d = routed(1);
-        for nch in [1, 4, 16] {
-            let g = try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap();
-            let l = lower::lower(&g).unwrap();
+        for max_ctx in [1, 4, 16, 256].map(|n| n * IK_CHUNK) {
+            let mut d = routed(1);
+            d.chunk = plan::chunk_rows(&d, max_ctx);
+            let nch = plan::chunks(&d, max_ctx);
+            let g = try_build_step_graph(&d, max_ctx, nch, 1, &[]).unwrap();
+            let l = plan::step_lower(&g).unwrap();
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
             let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
             let mut persistent = BTreeMap::new();
@@ -202,8 +212,25 @@ mod tests {
                 })
                 .unwrap();
                 let n = nodes.len();
-                Dag::with_tiled_reuse(nodes, &buffers, &p.reuse)
+                let nodes = Dag::with_tiled_reuse(nodes, &buffers, &p.reuse)
                     .unwrap_or_else(|e| panic!("step nch={nch} ops {:?} ({n} nodes): {e:?}", p.ops));
+                // The list schedule's order: the constructor finds the same waits in it.
+                let times = program::times(&l, &spans, p).unwrap();
+                let t = std::time::Instant::now();
+                let order = direct_list::choose(&nodes, &times).unwrap().expect("a better order");
+                let took = t.elapsed();
+                let graph: Vec<usize> = (0..n).collect();
+                let est = |o: &[usize]| direct_list::estimate(&nodes, &times, o).unwrap() as f64 / 1e4;
+                eprintln!("step nch={nch} ops {:?}: modelled {:.2} ms in the graph's order, {:.2} listed, chosen in {took:?}", p.ops, est(&graph), est(&order));
+                assert!(est(&order) < est(&graph));
+                let (listed, _) = direct_list::reissue(nodes, &times, &order).unwrap();
+                let waits: Vec<Vec<usize>> = listed.iter().map(|n| n.after.clone()).collect();
+                let checked = Dag::with_tiled_dependencies(listed, &buffers).unwrap();
+                assert!(checked.iter().zip(&waits).all(|(n, w)| {
+                    let mut got = n.after.clone();
+                    got.sort_unstable();
+                    got == *w
+                }));
             }
             eprintln!(
                 "step nch={nch}: {} programs, nodes {:?}, rewrites {:?}",
@@ -214,51 +241,60 @@ mod tests {
         }
         // Every prompt graph use, bound as the runtime binds it: the plan's named buffers and the
         // tile's rows.
-        let d = routed(256);
-        let max_ctx = 4 * IK_CHUNK;
-        let p = plan::fit(&d, max_ctx, u64::MAX).unwrap();
-        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
-        let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
-        let bufs: BTreeMap<String, _> =
-            p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
-        let rows = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string()))
-            .unwrap();
-        let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
-        let buffers = [arena.backing()];
-        let mut keys = vec![PromptKey::Embed(256), PromptKey::Embed(8), PromptKey::Final(256), PromptKey::Head(255)];
-        for a in 0..d.n_apps {
-            for (t, nch) in [(256, 1), (8, 4)] {
-                keys.push(PromptKey::App(a, t, if d.apps[a].sliding { 0 } else { nch }));
-            }
-        }
-        let mut most = 0;
-        let mut shared = std::collections::BTreeSet::new();
-        for key in keys {
-            let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
-            let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
-            let spans = bind::spans(&l, &names, scratch).unwrap();
-            let edges = bind::edges(&l, &spans).unwrap();
-            for prog in program::programs(&l, &spans).unwrap() {
-                let nodes = program::nodes(&l, &spans, &edges, &prog, &mut |op, call, t| {
-                    let k = call.kernel as usize;
-                    stand_in[k]
-                        .as_ref()
-                        .unwrap_or(&auth[k])
-                        .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
-                        .map(Operation::Tpc)
-                        .map_err(|e| format!("{}: {e:?}", op.node))
-                })
+        for max_ctx in [4 * IK_CHUNK, 256 * IK_CHUNK] {
+            let mut d = routed(256);
+            d.chunk = plan::chunk_rows(&d, max_ctx);
+            let widest = plan::chunks(&d, max_ctx);
+            let p = plan::fit(&d, max_ctx, u64::MAX).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
+            let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+            let bufs: BTreeMap<String, _> =
+                p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
+            let rows = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string()))
                 .unwrap();
-                most = most.max(nodes.len());
-                if share::is_shared(&l, &prog.ops) {
-                    shared.insert(share::content(&l, &spans, &edges, &prog));
+            let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
+            let buffers = [arena.backing()];
+            let mut keys = vec![PromptKey::Embed(256), PromptKey::Embed(8), PromptKey::Final(256), PromptKey::Head(255)];
+            for a in 0..d.n_apps {
+                for (t, nch) in [(p.tile, 1), (8, widest)] {
+                    keys.push(PromptKey::App(a, t, if d.apps[a].sliding { 0 } else { nch }));
                 }
-                Dag::with_tiled_reuse(nodes, &buffers, &prog.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             }
+            // The widest attention of a full tile: one global application stands for all.
+            let global = d.apps.iter().position(|a| !a.sliding).unwrap();
+            for t in [p.tile, p.tile / 2, p.tile / 4] {
+                keys.push(PromptKey::App(global, t, plan::tile_chunks(&d, t, max_ctx)));
+            }
+            let mut most = 0;
+            let mut shared = std::collections::BTreeSet::new();
+            for key in keys {
+                let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
+                let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
+                let spans = bind::spans(&l, &names, scratch).unwrap();
+                let edges = bind::edges(&l, &spans).unwrap();
+                for prog in program::programs(&l, &spans).unwrap() {
+                    let nodes = program::nodes(&l, &spans, &edges, &prog, &mut |op, call, t| {
+                        let k = call.kernel as usize;
+                        stand_in[k]
+                            .as_ref()
+                            .unwrap_or(&auth[k])
+                            .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
+                            .map(Operation::Tpc)
+                            .map_err(|e| format!("{}: {e:?}", op.node))
+                    })
+                    .unwrap();
+                    most = most.max(nodes.len());
+                    if share::is_shared(&l, &prog.ops) {
+                        shared.insert(share::content(&l, &spans, &edges, &prog));
+                    }
+                    Dag::with_tiled_reuse(nodes, &buffers, &prog.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                }
+            }
+            // The expert products of every application of a tile are one program (the attention of a
+            // wide context is another).
+            eprintln!("prompt graphs at {max_ctx}: at most {most} nodes in a program, {} shared programs", shared.len());
+            assert!(!shared.is_empty());
         }
-        // The expert products of every application of a tile are one program.
-        eprintln!("prompt graphs: at most {most} nodes in a program, {} shared programs", shared.len());
-        assert_eq!(shared.len(), 1);
     }
 }
 

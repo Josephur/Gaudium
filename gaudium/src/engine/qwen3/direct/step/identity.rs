@@ -40,9 +40,16 @@ impl Section {
             match c {
                 Call::Project(Operation::Gemm(g)) => write!(out, " {g:?}")?,
                 Call::Project(Operation::Fp32(g)) => write!(out, " {g:?}")?,
-                Call::Project(Operation::DenseF32(g)) => write!(out, " {g:?}")?,
+                // (a product of the ordinary type reads as it did before the SDK had the strict one)
+                Call::Project(Operation::DenseF32(g)) => write!(out, " {}", format!("{g:?}").replace(", strict: false", ""))?,
                 Call::Project(_) => return Err(std::fmt::Error),
                 Call::Cast(lanes, grid, io) => write!(out, " cast {lanes} {grid:?} {io:?}")?,
+                Call::Expert(slot, io, scalars) => {
+                    let (p, words) = &lib.texts.pinned[*slot];
+                    write!(out, " {} {:?} {words:?} {scalars:?} {io:?}", p.file, p.space)?;
+                }
+                Call::Routed(train, n) => write!(out, " {train:?} {n}")?,
+                Call::Waiting(_) => return Err(std::fmt::Error),
                 Call::Kernel(slot, io) => {
                     let p = &lib.texts.programs[*slot];
                     // (the text fixes the operand kinds and the views the shapes)
@@ -113,7 +120,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
                     for (layer, g) in glue {
                         write!(p, "{layer}")?;
                         let (calls, cost) = g.query.into_iter().chain(g.fold).unzip();
-                        let s = Section { order: GateOrder::default(), name: String::new(), calls, edges: vec![], reuse: vec![], cost, list: false };
+                        let s = Section { order: GateOrder::default(), name: String::new(), calls, edges: vec![], reuse: vec![], cost, list: false, pass: None };
                         s.print(&lib, p)?;
                     }
                     Ok(())
@@ -234,7 +241,7 @@ fn command_sets_are_unchanged() -> Result<()> {
                     .into_iter()
                     .flat_map(move |(images, e)| [0, 3, 8, 16, 61].map(|groups| (prefix, images, e, groups)))
             }) {
-                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17, lanes: None, counted: None };
+                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17, lanes: None, drafter: 0, counted: None };
                 match profile.for_context(groups) {
                     Ok(sets) => write!(p, "{sets:?}")?,
                     Err(e) => write!(p, "{e}")?,

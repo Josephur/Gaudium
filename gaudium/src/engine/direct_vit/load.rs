@@ -1,5 +1,5 @@
 //! Checkpoint weights in the layouts the encoder's programs read.
-use super::kernels::LANES;
+use super::kernels::{BOUNDS, LANES};
 use super::plan::Tower;
 use super::Result;
 use crate::fp8::f32_to_bf16_rne;
@@ -38,6 +38,50 @@ pub(crate) struct SandwichWeights {
     pub(crate) attended: Vec<f32>,
     pub(crate) down: Vec<f32>,
     pub(crate) gate: Projection,
+    /// Of a tower with [`Tower::clips`].
+    pub(crate) bounds: Option<Bounds>,
+}
+
+/// The lowest and the highest value a layer's projections take in and give out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Bounds {
+    /// Queries, keys and values: one input, three outputs.
+    pub(crate) heads_in: [f32; 2],
+    pub(crate) heads: [[f32; 2]; 3],
+    /// Input and output of the projection behind the attention.
+    pub(crate) out: [[f32; 2]; 2],
+    /// `gate` and `up`: one input, and the output of each.
+    pub(crate) mlp_in: [f32; 2],
+    pub(crate) gate: [f32; 2],
+    pub(crate) up: [f32; 2],
+    pub(crate) down: [[f32; 2]; 2],
+}
+
+/// Pairs of a layer's table, in the order its kernels read them: the ones of one kernel follow each
+/// other. The first three are the outputs of the queries, keys and values.
+pub(super) const PAIR_JOINED: u32 = 3;
+/// The output of the attention, then the input of the MLP.
+pub(super) const PAIR_ATTENDED: u32 = 4;
+/// The outputs of `gate` and `up`, then the input of `down`.
+pub(super) const PAIR_GATE: u32 = 6;
+/// The output of `down`, then the input of the next layer's queries, keys and values.
+pub(super) const PAIR_DOWN: u32 = 9;
+
+/// A layer's table: its bounds, and `next`, those of the rows behind it. A layer of `None` stands in
+/// front of the first.
+// TODO(rusty-bends-overhaul): every pair a kernel reads is written once, and holds 0, which the unused
+// lanes and the first norm's zero rows carry.
+pub(super) fn bounds_table(layer: Option<&Bounds>, next: Option<&Bounds>) -> Result<Vec<u8>> {
+    let mut pairs = [[0f32; 2]; BOUNDS as usize / 2];
+    if let Some(b) = layer {
+        let own = [b.heads[0], b.heads[1], b.heads[2], b.out[0], b.out[1], b.mlp_in, b.gate, b.up, b.down[0], b.down[1]];
+        pairs[..own.len()].copy_from_slice(&own);
+    }
+    pairs[PAIR_DOWN as usize + 1] = next.map_or([0.0; 2], |b| b.heads_in);
+    if !pairs.iter().all(|&[lo, hi]| lo.is_finite() && hi.is_finite() && lo <= 0.0 && hi >= 0.0) {
+        return Err("a bound of the vision tower's projections leaves out zero".into());
+    }
+    Ok(pairs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect())
 }
 
 pub(crate) struct AdapterWeights {

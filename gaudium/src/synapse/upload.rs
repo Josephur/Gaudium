@@ -115,6 +115,13 @@ impl ChunkHeads {
         }
     }
 
+    /// The heads of `src` as an upload in pieces took them, all in order. `None` when they are not
+    /// as many bytes as `src` has.
+    pub(crate) fn taken(src: &[u8], step: usize, width: usize, heads: Vec<u8>) -> Option<Self> {
+        let want = Self::new(src, step, width);
+        (want.ok && want.heads.len() == heads.len()).then_some(Self { heads, next: src.len(), ..want })
+    }
+
     /// `staged` = the ring's copy of the piece of the slice that starts at `piece`.
     // TODO(rusty-bends-overhaul): complete() only after the pieces covered [0, len) exactly once,
     // in order; every head byte then equals the slice's byte at the same offset.

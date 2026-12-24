@@ -147,8 +147,8 @@ restores.
 |---|---|---|---|
 | Muse Glimmer Direct | 13,312 | rings at the kept position (~150 MB with the drafter) | yes |
 | Gemma 4 Direct (12B) | 16,384 (global K/V, whole 4,096-row chunks) | sliding rings (640 MiB) | yes |
-| Qwen4 Direct (4,096 context, one row at a time) | 23,680 (K/V and indexer rows) | recurrent state (126.2 MiB of a 218.7 MiB slot) | yes; not the block verifiers |
 | Qwen3.8 Direct (262,144 context) | 65,536 | the kept-position slot (357 MiB) | yes |
+| Qwen4 Direct | 23,680 | a kept position (~0.9 GiB) | yes |
 | Qwen3-8B Direct (above 4,096) | 147,456 | the drafter's rings (none without a drafter) | yes |
 
 ## Gemma 4 Direct
@@ -159,48 +159,41 @@ prompt tiles) apart, so a resumed prompt runs the tile pairs a cold one runs.
 
 ## Qwen4 Direct
 
-Qwen4's Direct engine parks when it runs one row at a time (BF16 text at 4,096 positions without a
-drafter), on the same shared
-code (`engine/direct_prefix.rs`, `engine/park_tier.rs`); `engine/qwen4/direct/decode/cache.rs`
-describes the family's state. That engine runs 4,096 positions only, and with `--prefix-cache
-1..16` each kept position already copies the whole prompt state: the K/V and indexer rows of the
-one 4,096-row chunk (92.5 MiB) and the recurrent pairs after them (126.2 MiB), 218.7 MiB in
-all. The table still holds one prompt at a time, so without parking a side request (a chat
-client's title request, another conversation) costs the main conversation its whole prompt,
-read again one row at a time.
-
-A parked prompt is the same 218.7 MiB in the parking tier's two parts: the rows, as one cache
-of one 4,096-row chunk (`--prefix-park-rows` is rounded up to it and cannot ask for more), and
-the recurrent pairs as its state. Parking and restoring go through a kept position: a park
-copies the kept position into the live state and then out, and a restore copies the rows and the
-state in and then into a kept position. So the rows a parked prompt holds are the ones its kept
-position held, never rows a later generation wrote over (the kept positions keep copying the
-rows with the state, as before). The next turn resumes one row before the parked prompt's end,
-as it does from the card.
-
-| Asked | Slots |
-|---|---|
-| 0.5 GiB | 2 |
-| 1 GiB | 4 |
-| 0.2 GiB | none: it holds no slot of 0.21 GiB, and the load log says so |
-
-Each slot adds four eDMA programs prepared at load (rows out and back: three copies of at most
-32 MiB each way; state out and back: one copy each way). They are prepared after the engine's own
-programs, in the command space those leave: when it has no room for the copies of a slot, the
-load goes on with the slots before it, down to none, and logs the count and the pages. Without
-`--prefix-park-gb` for the model the memory plan, the programs and the speed are unchanged.
-
-The parent plans the slots and tells the worker their count and rows over the worker protocol;
-the worker reports what parking did with each reply (`gaudium.prefix.park`).
+Qwen4's block verifiers (with DFlash2, a DFusion seed or no drafter, at every context) park on the
+same code. The rows are the K/V of the attention layers and the indexer's key rows and block
+entries (23,680 bytes a token), in whole 4,096-row chunks; one slot holds a chunk of every cache,
+one after another, because the caches differ in size. The state is a kept position (about 0.9 GiB),
+with the record of its lane, so parking takes at least that much a slot. The engine that reads one
+row a step, for diagnostic options only, parks nothing.
 
 Not parked:
 
-- the block verifiers (every load with DFlash2, a DFusion seed, images, FP8 weights, saved prompts
-  or more than 4,096 positions). They keep `--prefix-cache` positions on the card (below), but park
-  nothing yet. A load that asks for parking logs `prefix park: off (the block verifiers keep
-  their prompt positions on the card only)`;
 - `--prefix-cache 0`: nothing is kept, so nothing is parked (logged);
-- more than one lane: the Direct engine runs one lane only.
+- more than one lane.
+
+## Host memory behind the Direct engines
+
+With `--cache-ram` a Direct engine also keeps prompts in host memory (`engine/direct_host.rs`): while
+no request waits, the rows and the kept positions of the held prompt are copied out, and a later
+request that starts like a saved prompt gets them back when that is faster than reading, by the rates
+the engine measured. A request that arrives before the copy is done, of another conversation, waits
+for it when the conversation on the card has had a follow-up already, or when copying takes at most a
+sixth of the time reading that prompt again would.
+
+Every saved block has a checksum (a 64-bit sum of each MiB of its pieces), taken from the bytes as they
+come from the card and checked on the bytes that go back to it, so a bit that changed in host memory in
+between is found: the saved copy is dropped, the log says so in one line, and the prompt is read from
+its start.
+
+The lanes of a load share one store (`engine/lane_reuse.rs`): a prompt that one lane saved comes back
+into the caches of whichever lane its next turn runs in, unless a lane still holds as much of it. They
+save while no lane has work, or when a request takes a lane whose conversation is worth it; the other
+lanes write nothing during such a copy. Glimmer and Qwen3.8, 3.6 and 3 have it.
+
+What to save, what to bring back and what to drop are the decisions of the shared host tier
+(`engine/host_tier.rs`). The store lies in the worker that owns the card: it lasts as long as the loaded
+model, and holds at most what the server's budget has left when the worker starts. On Qwen4 the kept
+positions then lie 128 rows apart instead of 64, the blocks in which its V rows are permuted.
 
 ### Prompt reuse on the block verifiers
 
@@ -213,7 +206,7 @@ the ones a request with `cache_prompt: false` gets.
 - **What a kept position holds:** everything a request reset clears except the rows. That is
   both copies of the recurrent state, the replay checkpoints and the step inputs, the token
   lines, and the drafter's context rings, block state, activations and residual taps. The
-  host keeps the cursor, the state copy in use, the replay start and the PLE context with it.
+  cursor, the state copy in use and the replay start lie beside it in a record of 128 bytes.
   At 4,096 positions a position takes 913.4 MiB with DFlash2: 880.5 MiB of target state,
   32.8 MiB of drafter state and 0.1 MiB of token lines. The default 8 positions take 7.1 GiB.
   Longer contexts need about the same per position, because the recurrent state does not grow

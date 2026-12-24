@@ -8,17 +8,19 @@
 //! embeds the patches and pools the rows. A soft token of a clip is a frame of its samples,
 //! through the same norm and one product.
 //!
-//! In the sliding layers the rows of an image attend each other both ways. A tile whose rows
-//! include an image holds all of it, so its keys are in the ring when the tile's softmax reads
+//! In the sliding layers of 12B and 31B the rows of an image attend each other both ways
+//! ([`crate::engine::gemma4::G4Dims::image_blocks`]). A tile whose rows
+//! include such an image holds all of it, so its keys are in the ring when the tile's softmax reads
 //! them, and `ext` tells the softmax how far past its own position each row sees. Tiles run in
-//! pairs as for text. A clip's rows attend backwards only, like text: a tile may end inside it.
+//! pairs as for text. A clip's rows, and an image's of the smaller sizes, attend backwards only, like
+//! text: a tile may end inside them.
 use super::plan::{Embedder, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
 use crate::engine::direct_audio::Clip;
 use crate::engine::direct_vit::rows::par_rows;
-use crate::engine::direct_vit::{DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
-use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_tensor, G4vGeo};
+use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
+use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
 use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, G4vDims, G4vKind};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -51,9 +53,6 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
     if d.kind != G4vKind::Tower {
         return Ok(None);
     }
-    if d.clipped {
-        return Err("Gemma 4 Direct does not run a vision tower with clipped projections yet, so load this one text only (--no-vision when serving)".into());
-    }
     let word = |n: u64| u32::try_from(n).map_err(|_| "Gemma 4 vision tower sizes past 32 bits".to_string());
     let patches = geo.budget * d.ppt();
     Tower::check_patches(patches)?;
@@ -68,10 +67,12 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         whole: vec![true; d.layers as usize],
         eps: d.eps,
         gelu_tanh: true,
+        clips: d.clipped,
         slots: Tower::slots_for(patches, 1, false),
         merge: word(d.ppt())?,
         adapter: vec![],
         adapter_tanh: false,
+        taps: vec![],
         activations: 0,
         routed: false,
     }))
@@ -85,6 +86,30 @@ fn bf16s(store: &SafetensorsStore, name: &str, n: u64) -> Reply<Vec<u16>> {
 
 fn f32s(store: &SafetensorsStore, name: &str, n: u64) -> Reply<Vec<f32>> {
     Ok(bf16s(store, name, n)?.into_iter().map(bf16_to_f32).collect())
+}
+
+/// The bounds of the projections of layer `i`. Projections that read the same rows have one range.
+fn bounds(i: u64, bound: impl Fn(&str, &str) -> Reply<u16>) -> Reply<Bounds> {
+    let range = |p: &str, [lo, hi]: [&str; 2]| Ok::<_, String>([bf16_to_f32(bound(p, lo)?), bf16_to_f32(bound(p, hi)?)]);
+    let (into, out) = (|p: &str| range(p, ["imin", "imax"]), |p: &str| range(p, ["omin", "omax"]));
+    let shared = |ps: &[&str]| -> Reply<[f32; 2]> {
+        let first = into(ps[0])?;
+        for p in &ps[1..] {
+            if into(p)? != first {
+                return Err(format!("vision layer {i} bounds the inputs of {} and {p} differently", ps[0]));
+            }
+        }
+        Ok(first)
+    };
+    Ok(Bounds {
+        heads_in: shared(&["q", "k", "v"])?,
+        heads: [out("q")?, out("k")?, out("v")?],
+        out: [into("o")?, out("o")?],
+        mlp_in: shared(&["gate", "up"])?,
+        gate: out("gate")?,
+        up: out("up")?,
+        down: [into("down")?, out("down")?],
+    })
 }
 
 /// Uploads the checkpoint's tower.
@@ -101,6 +126,7 @@ pub(super) fn load_tower(vit: &DirectVit, session: &mut DagSession, store: &Safe
             Projection::new(bf16s(store, &name, n)?, inputs as usize, vec![])
         };
         let h = d.hid;
+        let bounds = d.clipped.then(|| bounds(i as u64, |p, b| layer_bound(store, i as u64, p, b))).transpose()?;
         Ok(LayerWeights {
             norm1: norm("in_w")?,
             qkv: [dense("q_W", h)?, dense("k_W", h)?, dense("v_W", h)?],
@@ -108,7 +134,7 @@ pub(super) fn load_tower(vit: &DirectVit, session: &mut DagSession, store: &Safe
             norm2: norm("pfin_w")?,
             up: dense("up_W", h)?,
             down: dense("down_W", d.inter)?,
-            sandwich: Some(SandwichWeights { query: gain("qn_w")?, key: gain("kn_w")?, attended: gain("pa_w")?, down: gain("pf_w")?, gate: dense("gate_W", h)? }),
+            sandwich: Some(SandwichWeights { query: gain("qn_w")?, key: gain("kn_w")?, attended: gain("pa_w")?, down: gain("pf_w")?, gate: dense("gate_W", h)?, bounds }),
         })
     };
     vit.load(session, layer, None, &[])
@@ -238,7 +264,7 @@ fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>
 // TODO(rusty-bends-overhaul): row i of the result is the product of frame i alone, whichever run
 // of the program it falls in.
 pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip, lease: &Lease) -> Result<Vec<u16>> {
-    let w = e.audio.ok_or("this load takes no audio")?;
+    let w = e.audio.ok_or("this load's clips go through an audio encoder")?;
     let (width, k, n) = (w.src[1] as usize, w.k as usize, w.n as usize);
     if clip.tokens == 0 || clip.values.len() != clip.tokens * width {
         return Err(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len()).into());
@@ -251,7 +277,7 @@ pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip,
     finite(out)
 }
 
-fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
+pub(super) fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
     if rows.iter().any(|v| v & 0x7f80 == 0x7f80) {
         return Err("the image and audio embedder produced a value that is not finite".into());
     }
@@ -278,8 +304,8 @@ fn rms_norm(x: &[u16], width: usize, eps: f32, pitch: usize) -> Vec<u16> {
 pub(super) struct Placed {
     pub(super) spans: Vec<(usize, usize)>,
     pub(super) rows: Vec<Option<Arc<Vec<u16>>>>,
-    /// The spans of the images alone: their rows attend each other both ways, so a tile holds an
-    /// image whole.
+    /// The spans whose rows attend each other both ways, so that a tile holds one whole: the images'
+    /// on a model with [`crate::engine::gemma4::G4Dims::image_blocks`].
     pub(super) blocks: Vec<(usize, usize)>,
 }
 
@@ -311,6 +337,19 @@ pub(super) fn cut(at: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) 
 }
 
 impl Cut {
+    /// The tile's tokens. The rows of `spans` hold none of their own: they are `pad`, which is what
+    /// the per-layer inputs read for them, like the rows behind the prompt.
+    // TODO(rusty-bends-overhaul): row p of the tile is prompt token start + p, or pad inside a span
+    // and from `end` on.
+    pub(super) fn words(&self, ids: &[u32], spans: &[(usize, usize)], pad: u32) -> Vec<u32> {
+        let mut words = ids[self.start..self.end].to_vec();
+        words.resize(TILE as usize, pad);
+        for [row, _, _, n] in self.parts(spans) {
+            words[row..row + n].fill(pad);
+        }
+        words
+    }
+
     /// By row of the tile, how many positions after its own it attends in a sliding layer.
     // TODO(rusty-bends-overhaul): row p of block [a, a + n) sees up to a + n - 1 and never past
     // the tile's end; every other row sees nothing after itself.
@@ -394,6 +433,17 @@ mod tests {
     }
 
     #[test]
+    fn rows_without_a_token_read_the_pad_tokens_per_layer_input() {
+        let ids: Vec<u32> = (1000..1700).collect();
+        let spans = [(3, 2), (510, 6), (600, 40)];
+        let w = cut(512, 700, 4096, &[]).words(&ids, &spans, 7);
+        let want = |p: usize| if p < 4 || (88..128).contains(&p) || p >= 188 { 7 } else { 1512 + p as u32 };
+        assert_eq!(w, (0..TILE as usize).map(want).collect::<Vec<_>>());
+        let first = cut(0, 700, 4096, &[]).words(&ids, &spans, 7);
+        assert_eq!((&first[..6], &first[508..]), (&[1000, 1001, 1002, 7, 7, 1005][..], &[1508, 1509, 7, 7][..]));
+    }
+
+    #[test]
     fn a_clip_may_cross_a_tile_that_an_image_may_not() {
         // a clip across the first tile's end, an image behind it, a clip to the prompt's end
         let p = Placed { spans: vec![(300, 750), (1052, 256), (1310, 90)], rows: vec![], blocks: vec![(1052, 256)] };
@@ -425,7 +475,8 @@ mod tests {
         let path = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name}")));
         let model = path("GAUDIUM_G4A_MODEL");
         let (d, budget) = crate::engine::gemma4::audio::audio_model(&model, 750).unwrap().unwrap();
-        let clip: Clip = crate::engine::gemma4::audio::clip_from_wav(&d, &budget, &std::fs::read(path("GAUDIUM_G4A_CLIP")).unwrap()).unwrap().into();
+        let clip = crate::engine::gemma4::audio::clip_from_wav(&d, &budget, &std::fs::read(path("GAUDIUM_G4A_CLIP")).unwrap()).unwrap();
+        let clip = Clip { tokens: clip.tokens, values: clip.mel.into_iter().map(f32_to_bf16_rne).collect() };
         let (k, n) = (d.spt as usize, d.dec_hid as usize);
         let store = SafetensorsStore::open(&model).unwrap();
         let w: Vec<f64> = bf16_vals(&bf16_of(&store, "model.embed_audio.embedding_projection.weight", d.spt * d.dec_hid).unwrap()).map(|v| f64::from(bf16_to_f32(v))).collect();
@@ -506,6 +557,22 @@ mod tests {
             vit.release(session);
         });
         assert!(worst > 0.99, "{worst}");
+    }
+
+    #[test]
+    fn projections_of_the_same_rows_share_a_range() {
+        // every bound its own number
+        let order = |p: &str, b: &str| -> f32 {
+            let p = ["q", "k", "v", "o", "gate", "up", "down"].iter().position(|&n| n == p).unwrap() as f32;
+            let rows = if b.starts_with('i') { [0.0, 0.0, 0.0, 3.0, 4.0, 4.0, 6.0][p as usize] } else { 10.0 + p };
+            if b.ends_with("min") { -rows - 1.0 } else { rows + 1.0 }
+        };
+        let b = bounds(3, |p, b| Ok(f32_to_bf16_rne(order(p, b)))).unwrap();
+        let pair = |v: f32| [-v, v];
+        assert_eq!((b.heads_in, b.heads, b.out), (pair(1.0), [11.0, 12.0, 13.0].map(pair), [4.0, 14.0].map(pair)));
+        assert_eq!((b.mlp_in, b.gate, b.up, b.down), (pair(5.0), pair(15.0), pair(16.0), [7.0, 17.0].map(pair)));
+        let e = bounds(3, |p, b| Ok(f32_to_bf16_rne(order(p, b) * if p == "k" { 2.0 } else { 1.0 }))).unwrap_err();
+        assert!(e.contains("layer 3") && e.contains("q and k"), "{e}");
     }
 
     #[test]

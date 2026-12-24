@@ -1,12 +1,13 @@
 //! A separate V5 readout session. One bank holds one vocabulary slice.
 //! Check every BF16 logit before running the pinned argmax on the full row.
 use super::super::{
-    device::Lease, experts::ONE, finite, point, save_private, weights, HEADER, POISON,
+    device::Lease, experts::ONE, finite, point, save_private, HEADER, POISON,
 };
 use super::{
     kernel, sched, CompiledProgram, Feedback, MmeStage, ProgramLayout, ProgramOptions,
     ProgramOwner, ProgramRequest, Result, StepStage, StreamAction, TpcKernelDef, TpcStage,
 };
+use crate::engine::direct_load::Bank;
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use g2cf_exec::{
@@ -319,7 +320,7 @@ fn verify(file: &Path, model: &Path, kernels: &Path) -> Result<()> {
             lease.before_program()?;
             let n = TILE.min(VOCAB - col);
             let w = &mut packed[..n * HIDDEN];
-            weights::transpose(&raw[col * HIDDEN..(col + n) * HIDDEN], w, WIDTH, n)?;
+            Bank { k: WIDTH, n, count: 1, code: 2 }.rows(&raw[col * HIDDEN..(col + n) * HIDDEN], 0, w);
             owner.put_data(m.weight.subspan(0, w.len() as u64)?, w)?;
             owner.put_data(m.output, &poison)?;
             let reply = execute(

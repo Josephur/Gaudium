@@ -34,9 +34,10 @@ One lane and text prompts of:
   FP8 K/V. Positions are 1,024 rows apart with 512-row prompt tiles and 512 rows apart without them.
 - **Direct Muse Glimmer** with BF16 or FP8 weights, with or without a drafter, at any context.
   Positions are 1,024 rows apart.
+- **Direct Gemma 4** with BF16 or FP8 weights, at any context. Positions are 1,024 rows apart, and
+  a file serves loads with and without a drafter.
 - **Direct Qwen4** with or without a drafter, at any context. Positions are 64 rows apart, or 32
-  or 8 on a load whose widest prompt tile is that. Asking for saved prompts puts a load of 4,096
-  positions without a drafter on the block verifier.
+  or 8 on a load whose widest prompt tile is that.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
 room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
@@ -84,6 +85,8 @@ in the engine's key when the order or the meaning of the state changes.
   144 KiB a row.
 - Muse Glimmer: a row takes 13 KiB, in whole chunks of 16,384 rows, and the state behind the rows
   about 0.1 GiB, a little more with a drafter.
+- Gemma 4 12B with BF16 K/V: a row takes 16 KiB, in whole chunks of 4,096 rows, and the sliding
+  windows behind the rows 640 MiB.
 - Qwen4: a row takes 23 KiB, in whole chunks of 4,096 rows, and the state behind the rows about
   0.9 GiB.
 - The directory stays under `--prompt-store-gb`, and a save leaves 5 GiB of the disk free. The

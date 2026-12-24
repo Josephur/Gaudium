@@ -453,10 +453,10 @@ fn refuses_every_node_that_differs_from_its_pinned_launch() {
     let mut next = node("gaudium_df_next");
     next.params = vec![0; 4];
     assert!(contract(&next, g(4)).err().unwrap().contains("[0]"));
-    // A convolution without a tap offset would get the glue's 5120-wide default.
+    // A convolution without a tap offset would get the glue's 5120-wide default: no launch.
     let mut conv = node("gaudium_df_conv");
     conv.params[4..].fill(0);
-    assert!(contract(&conv, g(4)).err().unwrap().contains("[8, 0, 320]"));
+    assert!(contract(&conv, g(4)).err().unwrap().contains("[0, 0]"));
 }
 
 /// Row permutation of the value caches inside a block of 128 rows.

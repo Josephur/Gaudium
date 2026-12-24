@@ -1,6 +1,6 @@
 //! The block verifier of the BF16 Reports token schedule: with DFlash2, with a host seed, or on
 //! its own at K=0.
-use super::super::multi::live::{Setup, Taps};
+use super::super::multi::live::{Parked, Setup, Taps};
 use super::*;
 use crate::{core::budget::SequenceBudget, engine::qwen3::spec::SpecMethod};
 
@@ -19,6 +19,8 @@ pub(super) struct Config {
     pinned: Option<usize>,
     /// Prompt positions kept for reuse (`--prefix-cache`).
     slots: u64,
+    /// What parks beside them.
+    parked: Parked,
 }
 
 impl Config {
@@ -55,16 +57,16 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
     }
 }
 
-/// The block verifier a load of `cfg` runs, or `None` for the one-row engine when `one_row`
-/// (`Options::one_row`) gives a reason for it. That one takes text at 4,096 positions only.
-pub(super) fn validate(cfg: &EngineConfig, one_row: Option<&str>) -> Reply<Option<Config>> {
+/// The block verifier a load of `cfg` runs, or `None` for the one-row engine, which `diagnostic`
+/// (`Options::diagnostic`) asks for by name. That one takes text at 4,096 positions only.
+pub(super) fn validate(cfg: &EngineConfig, diagnostic: Option<&str>) -> Reply<Option<Config>> {
     let (source, pinned) = match cfg.spec.as_ref().map(|s| (&s.method, &s.draft_k)) {
         None => (Source::Alone, Some(0)),
         Some((SpecMethod::DFlash2 { draft_model }, k)) => (Source::DFlash2(draft_model.clone()), pinned_width(k)?),
         Some((SpecMethod::DFusion, k)) => (Source::Seed, Some(pinned_width(k)?.unwrap_or(7))),
         Some(_) => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
-    match (one_row, &source) {
+    match (diagnostic, &source) {
         (None, _) => {}
         (Some(_), Source::Alone) if cfg.max_ctx == KV_CHUNK && cfg.vision_max_patches == 0 => return Ok(None),
         (Some(name), Source::Alone) => {
@@ -79,25 +81,73 @@ pub(super) fn validate(cfg: &EngineConfig, one_row: Option<&str>) -> Reply<Optio
         max_ctx: cfg.max_ctx,
         pinned,
         slots: prefix_slots(cfg),
+        parked: cfg.park_told.map_or(Parked::default(), |(slots, rows)| Parked { slots, rows }),
     }))
 }
 
-/// The drafter (if any), the memory plan and the bytes of one kept prompt position of a block verifier.
-pub(in crate::engine::qwen4::direct) fn verifier_plan(
+/// The plans of one load as its kept positions and parking are settled. A plan takes seconds, so
+/// the configurations asked for here, which differ in those two alone, share one with kept
+/// positions and one without ([`Setup::recount`]).
+pub(super) struct Planner<'a> {
     options: super::super::Options,
-    cfg: &EngineConfig,
-    spec: &ModelSpec,
-    taps: Option<&DirectPlan>,
-) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
-    let plan = validate(cfg, options.one_row(cfg, options.diagnostic(cfg, false, false, false)))?.ok_or("a load at one row a step has no block verifier")?;
+    spec: &'a ModelSpec,
+    taps: Option<&'a DirectPlan>,
+    built: std::cell::RefCell<[Option<(Option<PathBuf>, Setup)>; 2]>,
+}
+
+impl<'a> Planner<'a> {
+    pub(super) fn new(options: super::super::Options, spec: &'a ModelSpec, taps: Option<&'a DirectPlan>) -> Self {
+        Self { options, spec, taps, built: Default::default() }
+    }
+
+    // TODO(rusty-bends-overhaul): what is read is the plan of `cfg`, never that of an earlier one.
+    fn read<T>(&self, cfg: &EngineConfig, read: impl FnOnce(&Option<PathBuf>, &Setup) -> Reply<T>) -> Reply<T> {
+        let mut built = self.built.borrow_mut();
+        let own = &mut built[usize::from(prefix_slots(cfg) > 0)];
+        // (one that fails to count again is not kept)
+        let made = match own.take() {
+            None => verifier_setup(self.options, cfg, self.spec, self.taps)?,
+            Some((root, mut setup)) => {
+                let plan = verifier_config(self.options, cfg)?;
+                let site = vision_site(cfg)?;
+                setup
+                    .recount(self.spec, &cfg.kernels_dir, plan.root(), self.taps, site.as_ref().map(|(_, site)| site), plan.slots, plan.parked)
+                    .map_err(|e| e.to_string())?;
+                (root, setup)
+            }
+        };
+        let (root, setup) = own.insert(made);
+        read(root, setup)
+    }
+
+    /// The drafter (if any), the memory plan and the bytes of one kept prompt position of a block verifier.
+    pub(super) fn plan(&self, cfg: &EngineConfig) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
+        self.read(cfg, |root, setup| Ok((root.clone(), setup.report.clone(), setup.kept_bytes())))
+    }
+
+    /// What a load of `cfg`, which parks nothing, gets of `--prefix-park-gb` beside its plan:
+    /// `(parking slots, rows a slot holds)`, `(0, 0)` for none.
+    pub(super) fn park(&self, cfg: &EngineConfig, ask: &crate::prefix_park::Config) -> Reply<(u64, u64)> {
+        let usable = crate::engine::direct_hbm::limit().ok();
+        let p = self.read(cfg, |_, setup| setup.park(ask, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}").into()))?;
+        Ok((p.slots, p.rows))
+    }
+}
+
+fn verifier_config(options: super::super::Options, cfg: &EngineConfig) -> Reply<Config> {
+    let plan = validate(cfg, options.diagnostic(cfg, false, false, false))?.ok_or("a diagnostic run has no block verifier")?;
     if plan.root().is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
+    Ok(plan)
+}
+
+fn verifier_setup(options: super::super::Options, cfg: &EngineConfig, spec: &ModelSpec, taps: Option<&DirectPlan>) -> Reply<(Option<PathBuf>, Setup)> {
+    let plan = verifier_config(options, cfg)?;
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots).map_err(|e| e.to_string())?;
-    let kept = setup.kept_bytes();
-    Ok((plan.root().map(Path::to_owned), setup.report, kept))
+        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked).map_err(|e| e.to_string())?;
+    Ok((plan.root().map(Path::to_owned), setup))
 }
 
 #[cfg(test)]
@@ -164,7 +214,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots)?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked)?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -229,7 +279,7 @@ pub(super) fn run(
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
-        for request in requests {
+        while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
             let (k, budget) = admit_for(
                 &request.prompt,
                 &request.params,
@@ -265,7 +315,8 @@ pub(super) fn run(
                 Err(_) => "error",
             });
             match done {
-                Ok(report) => {
+                Ok(mut report) => {
+                    report.park = owner.park_last();
                     if let Some(v) = vision {
                         let _ = request.reply.send(Ok(Event::Vision(v)));
                     }
@@ -403,7 +454,7 @@ fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
         spec.fp8_moe_experts = experts;
         for (ctx, draft) in [4096, 8192, 262_144, 1_048_576].into_iter().flat_map(|c| [(c, Some(&*drafter)), (c, None)]) {
             let name = if draft.is_some() { "DFlash2" } else { "no drafter" };
-            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0)
+            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0, Parked::default())
                 .map_err(|e| format!("{label} {name} {ctx}: {e}"))?;
             let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
             eprintln!("PLAN {label} {name} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");

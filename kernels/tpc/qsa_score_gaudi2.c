@@ -5,8 +5,15 @@
 //  (rows whose blocks all fit the budget are skipped: gaudium_qsa_select does not read them)
 //  Row t: p = cursor + coff + t; mode 0: nb = (p + 1) / 4, budget = nblk; mode 1: nb = cursor_big / 4, budget = nblk - ((p + 1) / 4 - nb).
 //  scalars: coff, mode, nblk.   Index space {ceil(NB / 1024), T}: 1024 blocks of one row per point.
+//  -DPLANES: in0 is {4096, 4T, NB / 4096}, one plane of whole rows for each 4096 blocks, so that every tile of the
+//  product writes a dense matrix. Same scores, same sums.
 //  The relu-sum order is fixed; a zero's sign may differ from the host's, which never
 //  matters: the selection compares |s| bit patterns.
+#ifdef PLANES
+#define AT(b, col) {(b) & 4095, col, (b) >> 12, 0, 0}
+#else
+#define AT(b, col) {b, col, 0, 0, 0}
+#endif
 void main(tensor isc, tensor cursor, tensor cursor_big, tensor iss, int coff, int mode, int nblk)
 {
     const int5 idx = get_index_space_offset();
@@ -24,7 +31,7 @@ void main(tensor isc, tensor cursor, tensor cursor_big, tensor iss, int coff, in
             const int b1 = (ck + 1) * 1024 < nb ? (ck + 1) * 1024 : nb;
             // two 64-block vectors per iteration: 8 loads in flight (blocks past b1 in the last pair are past nb: stored, never read)
             for (int b0 = ck * 1024; b0 < b1; b0 += 128) {
-                int5 c = {b0, 4 * t, 0, 0, 0}, d = {b0 + 64, 4 * t, 0, 0, 0};
+                int5 c = AT(b0, 4 * t), d = AT(b0 + 64, 4 * t);
                 float64 x0 = v_f32_ld_tnsr_b(c, isc); c[1] = 4 * t + 1; float64 y0 = v_f32_ld_tnsr_b(d, isc); d[1] = 4 * t + 1;
                 float64 x1 = v_f32_ld_tnsr_b(c, isc); c[1] = 4 * t + 2; float64 y1 = v_f32_ld_tnsr_b(d, isc); d[1] = 4 * t + 2;
                 float64 x2 = v_f32_ld_tnsr_b(c, isc); c[1] = 4 * t + 3; float64 y2 = v_f32_ld_tnsr_b(d, isc); d[1] = 4 * t + 3;

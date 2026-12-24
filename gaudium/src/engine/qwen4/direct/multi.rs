@@ -252,7 +252,7 @@ impl Work {
             _ => 0,
         }
     }
-    /// The address ranges this operation of an attention core reads, and those it writes.
+    /// The address ranges an operation that is no routed product reads, and those it writes.
     fn operands(&self) -> [Vec<std::ops::Range<u64>>; 2] {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         match self {
@@ -260,6 +260,7 @@ impl Work {
                 let spans = match op {
                     Operation::Gemm(m) => m.matrix_spans(),
                     Operation::Fp32(m) => m.matrix_spans(),
+                    Operation::Reduction(m) => m.matrix_spans(),
                     _ => unreachable!(),
                 };
                 let [a, b, c] = spans.map(|(at, bytes)| at..at + bytes);
@@ -466,12 +467,26 @@ impl Bound<'_> {
     /// The score sums of a program for the first `positions` positions: the kernel of a context of
     /// that length on the packed products of [`RowsBindings::attention_front`], its rows at the
     /// places the block selection of the whole context reads.
+    // TODO(rusty-bends-overhaul): the sums read exactly the bytes the products wrote, in the layout
+    // that `score_planes` gives both.
     fn front_scores(&self, n: &NodeIoView<'_>, positions: u64) -> Result<Work> {
-        let p = super::wide_prompt::contract(n.guid, self.p.rows, positions).ok_or("no score sums for this limit")?;
+        let mut p = if self.p.prompt_only {
+            super::wide_prompt::contract(n.guid, self.p.rows, positions)
+        } else {
+            contract(n.guid, self.p.rows, positions, self.p.batched, self.prefill_commit)
+        }
+        .ok_or("no score sums for this limit")?;
         let [products, rest @ ..] = &n.inputs[..] else { return Err("score sums without products".into()) };
-        let blocks = positions / 4;
-        let packed = self.t(products.name)?.subspan(0, blocks * 4 * self.p.rows * 4)?;
-        let mut args = vec![Tensor::dense(packed, &[u32::try_from(blocks)?, u32::try_from(4 * self.p.rows)?])?];
+        let (blocks, columns) = (positions / 4, u32::try_from(4 * self.p.rows)?);
+        let packed = self.t(products.name)?.subspan(0, blocks * u64::from(columns) * 4)?;
+        let products = match self.p.score_planes(positions) {
+            Some(planes) => {
+                p = replay::score_planes(p);
+                Tensor::dense(packed, &[super::planner::INDEX_COLUMNS, columns, planes])?
+            }
+            None => Tensor::dense(packed, &[u32::try_from(blocks)?, columns])?,
+        };
+        let mut args = vec![products];
         for t in rest.iter().chain(&n.outputs) {
             args.push(self.tensor(t, false)?);
         }
@@ -991,7 +1006,7 @@ impl Bound<'_> {
             } else if n.guid == "convert_to_fp8_bf16" {
                 ops.push(self.cast(n).map_err(|e| format!("{}: {e}", n.name))?);
             } else {
-                let front = n.guid == "gaudium_qsa_score" && positions < self.p.max_ctx;
+                let front = n.guid == "gaudium_qsa_score" && (positions < self.p.max_ctx || self.p.score_planes(positions).is_some());
                 let work = if front { self.front_scores(n, positions) } else { self.kernel(n) };
                 ops.push(work.map_err(|e| format!("{}: {e}", n.name))?);
             }
@@ -1214,6 +1229,12 @@ impl Sequence {
 /// tells fewer than 128 dispatches of a publication apart, and the kernels take a few.
 const PIECE_TILES: u32 = 124;
 
+/// Whether the SDK refused a program for want of completions: without a product of several tiles
+/// (`PacketError::Completion`), or with one, which it names (`PacketError::Tiles`).
+fn too_long(e: &str) -> bool {
+    e.contains(&g2cf_exec::packets::PacketError::Completion.to_string()) || e.contains("completions exceed the limit of")
+}
+
 impl<'a> Section<'a> {
     /// The operations `at` of this section, with their pairs.
     fn part(&self, at: std::ops::Range<usize>) -> Section<'a> {
@@ -1298,7 +1319,7 @@ impl<'a> Section<'a> {
                 }
             }
             let Some(e) = failed else { return Ok(done) };
-            let long = e.to_string().contains(&g2cf_exec::packets::PacketError::Completion.to_string());
+            let long = too_long(&e.to_string());
             if !long || !self.core || *tiles <= PIECE_TILES / 2 {
                 return cleanup::finish(Err(e), "release a part of an attention core", undo(cx, done));
             }
@@ -1354,6 +1375,13 @@ impl Section<'_> {
         for i in 1..self.labels.len() {
             if panel(&self.labels[i]).is_some_and(|p| panel(&self.labels[i - 1]) == Some(p)) {
                 mandatory[i].push(i - 1);
+            }
+        }
+        // The value products of a core that reads in place run chunk after chunk.
+        if self.core {
+            for i in 1..self.labels.len() {
+                let Some(before) = in_place::follows(&self.labels[i]) else { continue };
+                mandatory[i].extend(self.labels[..i].iter().rposition(|l| *l == before));
             }
         }
         mandatory
@@ -1431,6 +1459,11 @@ fn proof_with_taps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `file` sums the index scores, whatever their layout.
+    fn is_score(file: &str) -> bool {
+        matches!(file, "qsa_score_gaudi2.o" | replay::SCORE_PLANES)
+    }
 
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
@@ -1746,45 +1779,45 @@ mod tests {
             });
         });
     }
-    /// The program for the front of the context issues exactly the activations of the full one that
-    /// write scores below its limit, descriptor for descriptor, and every other operation as it is.
+    /// The program for the front of the context issues exactly the index products of the full one that
+    /// write scores below its limit, and every other operation as it is.
     #[test]
-    fn the_front_program_drops_only_index_activations_past_its_limit() {
+    fn the_front_program_drops_only_index_products_past_its_limit() {
         assert_eq!([16_384, 65_536, 262_144, 1_048_576].map(front), [None, Some(16_384), Some(65_536), Some(262_144)]);
         let spec = crate::engine::qwen4::tests::spec_35b();
-        for (t, ctx) in [(256, 65_536), (512, 262_144)] {
+        for (t, ctx) in [(256, 131_072), (512, 262_144)] {
             let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
             let until = front(ctx).unwrap();
             let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
             let (full, part) = (bound.lower(storage).unwrap(), bound.lower_reach(storage, Reach { until, in_place: false }).unwrap());
-            assert_eq!(full.labels, part.labels);
-            assert_eq!(edges(&full.ops), edges(&part.ops));
             assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
-            let columns = (ctx / 16_384) as u32;
-            let mut cut = 0;
-            let mut sums = 0;
-            let mut packed = Vec::new();
-            for ((label, a), b) in full.labels.iter().zip(&full.ops).zip(&part.ops) {
-                match (a, b) {
-                    (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) if panel(label).is_some() => {
-                        assert_eq!((a.tile_count(), b.tile_count()), (columns, columns / 4), "{label}");
-                        // the same queries on the first keys, the scores packed
-                        let (whole, live) = (a.matrix_spans(), b.matrix_spans());
-                        assert_eq!((whole[0], whole[1].0), (live[0], live[1].0), "{label}");
-                        assert_eq!(live[1].1 * ctx / until, whole[1].1);
-                        assert_eq!((b.dimensions()[2] as u64, b.row_strides()[2] as u64), (until / 4, until / 4));
-                        assert_eq!(live[2].1, 64 * until);
-                        packed.push(live[2]);
-                        cut += a.tile_count() - b.tile_count();
+            let [planes, live] = [ctx, until].map(|n| p.score_planes(n).unwrap());
+            assert_eq!([planes, live].map(u64::from), [ctx / 16_384, until / 16_384]);
+            let row_chunks = 4 * t / 64;
+            let mut rest = part.labels.iter().zip(&part.ops);
+            let (mut cut, mut sums, mut packed) = (0, 0, Vec::new());
+            for (label, a) in full.labels.iter().zip(&full.ops) {
+                if let Some(product) = panel(label) {
+                    let index: u64 = label[product.len() + 1..].parse().unwrap();
+                    let Work::Matrix(Operation::Fp32(g)) = a else { panic!("{label}") };
+                    assert_eq!((g.tile_count(), g.dimensions()), (1, [64, 128, 4096]), "{label}");
+                    if index >= u64::from(live) * row_chunks {
+                        cut += 1;
+                        continue;
                     }
+                    packed.push(g.matrix_spans()[2]);
+                }
+                let (other, b) = rest.next().unwrap();
+                assert_eq!(label, other);
+                match (a, b) {
                     (Work::Matrix(Operation::Gemm(a)), Work::Matrix(Operation::Gemm(b))) => assert_eq!(a, b, "{label}"),
                     (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) => assert_eq!(a, b, "{label}"),
                     (Work::Matrix(Operation::Reduction(_)), Work::Matrix(Operation::Reduction(_))) => {}
                     (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) if label.ends_with("qsa_score") => {
                         assert_eq!((a.file, v, x[1..].iter().map(|t| t.buffer).collect::<Vec<_>>()), (b.file, w, y[1..].iter().map(|t| t.buffer).collect()));
                         assert_eq!(x[3].size, y[3].size, "the sums stay where the selection reads them");
-                        assert_eq!((b.space.grid[0], y[0].size[..2].to_vec()), ((until / 4096) as u32, vec![(until / 4) as u32, 4 * t as u32]));
+                        assert_eq!((b.space.grid[0], y[0].size[..3].to_vec()), ((until / 4096) as u32, vec![4096, 4 * t as u32, live]));
                         // the products fill what the sums read, without a hole
                         let mut at = y[0].buffer.address();
                         for (from, bytes) in packed.drain(..) {
@@ -1804,11 +1837,45 @@ mod tests {
                     _ => panic!("{label} changed its kind"),
                 }
             }
+            assert!(rest.next().is_none());
             // every fourth layer scores the index; no prompt tile reads the scores of the last one
             assert_eq!(sums, LAYERS as u64 / 4 - 1, "T{t}");
-            assert_eq!(u64::from(cut), sums * (4 * t / 64) * u64::from(columns - columns / 4), "T{t}");
+            assert_eq!(cut, sums * row_chunks * u64::from(planes - live), "T{t}");
             let [whole, short] = [route_bytes(&p).unwrap(), reach_route_bytes(&p, Reach { until, in_place: false }).unwrap()];
-            assert!(whole - short <= 4 * u64::from(cut) + CACHE_LINE && short < whole);
+            assert!(whole - short <= 4 * cut + CACHE_LINE && short < whole);
+        }
+    }
+    /// The planes hold the scores of the row-by-row product: the same tiles, each on the same queries
+    /// and keys, and each at its place in a dense plane.
+    #[test]
+    fn index_planes_have_the_tiles_of_the_whole_product() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        for (t, ctx) in [(32, 32_768), (64, 262_144), (512, 262_144), (512, 1_048_576)] {
+            let p = if t > 64 { RowsPlan::build_wide_prompt_ctx(&spec, t, ctx) } else { RowsPlan::build_replay_ctx(&spec, t, ctx) }.unwrap();
+            // (a million positions in one product a layer would crowd a section)
+            let until = ctx.min(262_144);
+            assert_eq!(p.score_planes(ctx).is_some(), until == ctx, "T{t} {ctx}");
+            let ([model, scratch, ..], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let b = p.bind(model, scratch).unwrap();
+            let op = &p.attention["L3_qsa_dot"];
+            let spans = [0, 1, 2].map(|i| b.tensor(&op.operands[i], false).unwrap());
+            let whole = op.bind_front(spans, until / 4, false).unwrap();
+            let parts = op.bind_front(spans, until / 4, true).unwrap();
+            let planes = until / 16_384;
+            let tiles: Vec<_> = whole.iter().flat_map(|g| (0..g.tile_count()).map(move |i| (g, i))).collect();
+            assert_eq!(tiles.len(), parts.len(), "T{t}");
+            for (n, (g, i)) in tiles.into_iter().enumerate() {
+                // tiles advance across the columns first, parts across the rows
+                let (row, column) = (n as u64 / planes, n as u64 % planes);
+                let part = &parts[(column * (4 * t / 64) + row) as usize];
+                assert_eq!(part.tile_count(), 1);
+                let [a, k, c] = part.matrix_spans();
+                assert_eq!(a, (spans[0].address() + row * 64 * 256, 64 * 256));
+                assert_eq!(k, (spans[1].address() + column * 4096 * 256, 4096 * 256));
+                assert_eq!(c, (spans[2].address() + (column * 4 * t + row * 64) * 16_384, 64 * 16_384));
+                assert_eq!(g.tile_shape(), part.tile_shape());
+                let _ = i;
+            }
         }
     }
     #[test]
@@ -1907,11 +1974,13 @@ mod tests {
                     let Work::Kernel(k, args, _) = work else {
                         continue;
                     };
-                    if k.file == "qsa_score_gaudi2.o" {
+                    if is_score(k.file) {
                         scores += 1;
                         let grid = k.space.grid;
                         assert_eq!([grid[0] as u64 * 4096, grid[1] as u64], [ctx, plan.rows]);
-                        assert_eq!(args[0].size[0] as u64, ctx / 4);
+                        let planes = plan.score_planes(ctx);
+                        assert_eq!(k.file == replay::SCORE_PLANES, planes.is_some());
+                        assert_eq!(u64::from(args[0].size[0]) * u64::from(planes.unwrap_or(1)), ctx / 4);
                         assert_eq!(args[0].size[1] as u64, plan.rows * 4);
                     }
                 }
@@ -1945,7 +2014,7 @@ mod tests {
                     let Work::Kernel(k, args, scalars) = work else {
                         continue;
                     };
-                    if k.file == "qsa_score_gaudi2.o" {
+                    if is_score(k.file) {
                         count += 1;
                         assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
                     }
@@ -1954,6 +2023,7 @@ mod tests {
                         "attn_prep_g2q8_gaudi2.o"
                             | "qsa_prep_gaudi2.o"
                             | "qsa_score_gaudi2.o"
+                            | replay::SCORE_PLANES
                             | "qsa_selectb_gaudi2.o"
                             | "qsa_gather_gaudi2.o"
                     ) {
@@ -2089,6 +2159,9 @@ mod tests {
             (2u32, &[64u64][..]),
             // A short last score box, and two sections at 64 rows.
             (33, &[1, 2, 4, 8, 32, 64][..]),
+            // The most one-tile index products a step of 32 or 64 rows takes.
+            (64, &[32, 64][..]),
+            (128, &[32, 64][..]),
             (256, &[1, 8, 32, 64][..]),
         ] {
             let ctx = u64::from(chunks) * 4096;
@@ -2119,7 +2192,7 @@ mod tests {
                     for (label, op) in sequence.labels.iter().zip(&sequence.ops) {
                         match op {
                             Work::Kernel(k, args, scalars) => {
-                                *kernels.entry(k.file).or_insert(0) += 1;
+                                *kernels.entry(if is_score(k.file) { "qsa_score_gaudi2.o" } else { k.file }).or_insert(0) += 1;
                                 let size = |i: usize| args[i].size[..3].to_vec();
                                 let r = t as u32;
                                 match k.file {
@@ -2130,10 +2203,14 @@ mod tests {
                                         assert_eq!(size(9), [256, 4096, 2 * chunks]);
                                         assert_eq!(size(10), [256, 4096, 2 * chunks]);
                                     }
-                                    "qsa_score_gaudi2.o" => {
+                                    "qsa_score_gaudi2.o" | replay::SCORE_PLANES => {
                                         assert_eq!(k.space, replay::score_space(chunks, r));
                                         assert_eq!(k.space.grid, [chunks, r, 1, 1, 1]);
-                                        assert_eq!(size(0), [1024 * chunks, 4 * r, 1]);
+                                        // (planes where the context fills whole ones, for 32 rows and more)
+                                        let planes = p.score_planes(ctx).unwrap_or(1);
+                                        assert!(planes == 1 || t >= 32 && chunks == 4 * planes);
+                                        assert_eq!(size(0), [1024 * chunks / planes, 4 * r, planes]);
+                                        assert_eq!(k.file == replay::SCORE_PLANES, planes > 1);
                                     }
                                     "qsa_selectb_gaudi2.o" => {
                                         assert_eq!(args.len(), 5);
@@ -2193,7 +2270,8 @@ mod tests {
                             }
                         }
                     }
-                    assert_eq!(chained, 10 * (lists.div_ceil(64) - 1));
+                    let products = if p.score_planes(ctx).is_some() { lists } else { lists.div_ceil(64) };
+                    assert_eq!(chained, 10 * (products - 1));
                     let shape = (sequence.stock, sequence.published.clone(), edges(&sequence.ops));
                     assert!(u64::from(sequence.stock) * 4 <= ROUTES);
                     if let Some(previous) = schedule.replace(shape.clone()) {
@@ -2414,9 +2492,12 @@ mod tests {
             nodes.push(Node { op, after: vec![] });
         }
         let products = nodes.len() - 1;
-        assert_eq!(products as u64, 4 * t / 64);
+        assert_eq!(products as u64, 4 * t / 64 * 4);
+        for (i, node) in nodes.iter_mut().enumerate().take(products).skip(1) {
+            node.after.push(i - 1);
+        }
         let ready = Dag::with_tiled_dependencies(nodes, &buffers)?;
-        assert_eq!(ready.last().unwrap().after.len(), products);
+        assert_eq!(ready.last().unwrap().after, [products - 1]);
         Ok(())
     }
 
@@ -2621,6 +2702,7 @@ mod tests {
                                     | "gdn_postdp_k16r2s_gaudi2.o"
                                     | "direct_rows_group_wide_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
+                            | replay::SCORE_PLANES
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
                                     | "hc_comb_normp_gaudi2.o"
@@ -2645,7 +2727,7 @@ mod tests {
                                 gdn_postdp += 1;
                             }
                             "direct_rows_group_wide_gaudi2.o" => groups += 1,
-                            "qsa_score_gaudi2.o" => qsa_scores += 1,
+                            "qsa_score_gaudi2.o" | replay::SCORE_PLANES => qsa_scores += 1,
                             "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
                         }
@@ -2673,7 +2755,9 @@ mod tests {
                     if !matches!(g, Work::Matrix(Operation::Fp32(_))) {
                         continue;
                     }
+                    // (index products run one after another instead)
                     if i >= 32
+                        && panel(&s.labels[i]).is_none()
                         && s.ops[i - 32..i]
                             .iter()
                             .all(|x| matches!(x, Work::Matrix(Operation::Fp32(_))))
@@ -2881,6 +2965,7 @@ mod tests {
                                     | "gdn_postdp_k16r2s_gaudi2.o"
                                     | "direct_rows_group_wide_gaudi2.o"
                                     | "qsa_score_gaudi2.o"
+                            | replay::SCORE_PLANES
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
                                     | "hc_comb_normp_gaudi2.o"
@@ -2906,7 +2991,7 @@ mod tests {
                                 gdn_postdp += 1;
                             }
                             "direct_rows_group_wide_gaudi2.o" => groups += 1,
-                            "qsa_score_gaudi2.o" => qsa_scores += 1,
+                            "qsa_score_gaudi2.o" | replay::SCORE_PLANES => qsa_scores += 1,
                             "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
                         }
@@ -2942,7 +3027,9 @@ mod tests {
                     if !matches!(g, Work::Matrix(Operation::Fp32(_))) {
                         continue;
                     }
+                    // (index products run one after another instead)
                     if i >= 32
+                        && panel(&s.labels[i]).is_none()
                         && s.ops[i - 32..i]
                             .iter()
                             .all(|x| matches!(x, Work::Matrix(Operation::Fp32(_))))
@@ -3620,10 +3707,13 @@ mod tests {
 pub mod batch;
 #[cfg(test)]
 mod audit;
+mod block;
 mod cleanup;
 mod drafter;
 mod pairs;
 pub(super) mod in_place;
 pub(super) mod live;
+#[cfg(test)]
+mod offline;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod window;

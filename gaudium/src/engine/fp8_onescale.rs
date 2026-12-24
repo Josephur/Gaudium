@@ -15,8 +15,8 @@
 //! Activation scales come from the model's table (`L<l>_{h, core, h2, m}`,
 //! [`super::fp8_graph::ActCalibrator`]); [`layer_table`] writes the factors into the `[64] f32`
 //! table (slots [`sidx`]) that the FP8 producer kernels read.
-use super::fp8_pack::e4m3_rne;
-use crate::fp8::{bf16_to_f32, cache_map_fp8, cache_store_fp8, FP8_MAX};
+use super::fp8_pack::{amax_bf16, encode_bf16};
+use crate::fp8::{cache_map_fp8, cache_store_fp8, e4m3_to_f32, FP8_MAX};
 use crate::engine::{fp8_pack, EngineConfig};
 use crate::fp8::ActScale;
 use crate::model_spec::ModelSpec;
@@ -67,6 +67,8 @@ pub(crate) mod sidx {
     pub(crate) const MLP_GATE: u32 = 4;
     /// Cast scale of the SwiGLU output (`down_proj` input), over the up factor.
     pub(crate) const ACT: u32 = 5;
+    /// Factor of the values stored as FP8 ([`super::store_values`]); 0 where they stay BF16.
+    pub(crate) const V_STORE: u32 = 6;
 }
 
 /// Per-tensor power-of-two scale exponent: the largest `kb` with `amax * 2^kb <= 240`.
@@ -85,48 +87,29 @@ pub(crate) fn pow2_exponent(amax: f32) -> i32 {
     k
 }
 
-fn bf16_at(src: &[u8], i: usize) -> f32 {
-    bf16_to_f32(u16::from_le_bytes([src[2 * i], src[2 * i + 1]]))
-}
-
 /// Quantises a BF16 matrix to FP8-143 with one power-of-two scale: returns the codes and `kb`
 /// (`W8 = e4m3_rne(W * 2^kb)`). Runs on every host core.
 pub(crate) fn quantize_pow2(src: &[u8]) -> Result<(Vec<u8>, i32), String> {
     if src.len() % 2 != 0 {
         return Err("BF16 tensor has an odd byte count".into());
     }
-    let n = src.len() / 2;
+    let src = src.as_chunks::<2>().0;
     let threads = std::thread::available_parallelism().map_or(8, |t| t.get()).clamp(1, 32);
-    let per = n.div_ceil(threads).max(1 << 16);
-    let amax = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..n)
-            .step_by(per)
-            .map(|lo| {
-                s.spawn(move || {
-                    let hi = (lo + per).min(n);
-                    (lo..hi).fold(0f32, |m, i| {
-                        let v = bf16_at(src, i).abs();
-                        if v.is_nan() { f32::INFINITY } else { m.max(v) }
-                    })
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or(f32::INFINITY)).fold(0f32, f32::max)
+    let per = src.len().div_ceil(threads).max(1 << 16);
+    let top = std::thread::scope(|s| {
+        let parts: Vec<_> = src.chunks(per).map(|part| s.spawn(move || amax_bf16(part))).collect();
+        // (a NaN of one part has to survive the others)
+        parts.into_iter().map(|h| h.join().unwrap_or(f32::NAN)).fold(0f32, |m, v| if m.is_nan() || v <= m { m } else { v })
     });
-    if !amax.is_finite() {
+    if !top.is_finite() {
         return Err("BF16 tensor holds a NaN or infinity".into());
     }
-    let kb = pow2_exponent(amax);
+    let kb = pow2_exponent(top);
     let scale = 2f32.powi(kb);
-    let mut out = vec![0u8; n];
+    let mut out = vec![0u8; src.len()];
     std::thread::scope(|s| {
-        for (ci, chunk) in out.chunks_mut(per).enumerate() {
-            s.spawn(move || {
-                let lo = ci * per;
-                for (j, o) in chunk.iter_mut().enumerate() {
-                    *o = e4m3_rne(bf16_at(src, lo + j) * scale);
-                }
-            });
+        for (part, out) in src.chunks(per).zip(out.chunks_mut(per)) {
+            s.spawn(move || encode_bf16(part, scale, out));
         }
     });
     Ok((out, kb))
@@ -239,10 +222,96 @@ pub(crate) fn layer_table(layer: usize, ka: [i32; 4], kb: LayerKb) -> Result<[f3
     Ok(t)
 }
 
+/// The largest `vs` for which no value `V = W8 x8` a layer can produce passes `FP8_MAX` as
+/// `V * 2^vs`. `codes`: the `[n, gain.len()]` matrix, `gain`: the factor of the norm on each input
+/// after its RMS is 1, `ka`: the exponent the input is cast with.
+///
+/// The bound comes from the weights alone: an input whose RMS is 1 has length `sqrt(k)`, so row `c`
+/// gives at most `|| W8_c gain || sqrt(k) 2^ka`. It is reached by an input parallel to that row, so
+/// real values stay some octaves below, where FP8 has the same relative precision.
+// TODO(rusty-bends-overhaul): for every input of RMS <= 1, |V| * 2^vs <= FP8_MAX (no saturation).
+pub(crate) fn value_exponent(codes: &[u8], gain: &[f32], ka: i32) -> Result<i32, String> {
+    let k = gain.len();
+    if k == 0 || codes.is_empty() || codes.len() % k != 0 {
+        return Err(format!("{} value codes are not rows of {k}", codes.len()));
+    }
+    // An input cast to FP8 grows by at most 2^-4 of itself or half a subnormal step (2^-10); the rest
+    // is room for the BF16 roundings of the norm, the product and the scaling (2^-8 each).
+    let (grow, step) = (1.0625f64 * 1.02, 2f64.powi(-10));
+    let value: Vec<f64> = (0..=255u8).map(|c| f64::from(e4m3_to_f32(c))).collect();
+    let scale = f64::from(k as u32).sqrt() * 2f64.powi(ka) * grow;
+    let mut top = 0f64;
+    for row in codes.chunks_exact(k) {
+        let (mut sq, mut abs) = (0f64, 0f64);
+        for (&c, &g) in row.iter().zip(gain) {
+            let w = value[usize::from(c)];
+            sq += (w * f64::from(g)).powi(2);
+            abs += w.abs();
+        }
+        let bound = sq.sqrt() * scale + abs * step;
+        if !bound.is_finite() {
+            return Err("a value weight or its norm is not finite".into());
+        }
+        top = top.max(bound);
+    }
+    Ok(pow2_exponent(top as f32))
+}
+
+/// Has the layer of `table` ([`layer_table`]) store its values as FP8 `V * 2^vs`. The attention
+/// output is then twice the stored value (the FP8 softmax reports half the sum of its weights), so
+/// the cast of the `o_proj` input takes both factors out.
+// TODO(rusty-bends-overhaul): AO * 2 * V_STORE is the AO of the table with BF16 values.
+pub(crate) fn store_values(layer: usize, table: &mut [f32; 64], vs: i32) -> Result<(), String> {
+    let (s, ao) = (2f32.powi(vs), &mut table[sidx::AO as usize]);
+    *ao /= 2.0 * s;
+    // both go through BF16 registers as they are
+    if !(s.is_normal() && ao.is_normal()) {
+        return Err(format!("layer {layer}: FP8 value factor 2^{vs} is out of range"));
+    }
+    table[sidx::V_STORE as usize] = s;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fp8::e4m3_to_f32;
+
+    #[test]
+    fn no_input_a_norm_can_give_saturates_the_stored_values() {
+        // rows of very different size, a norm that amplifies a few channels: the input parallel to a
+        // row is the worst one, and it has to survive the casts of the card.
+        let (n, k) = (8usize, 512usize);
+        let gain: Vec<f32> = (0..k).map(|i| if i % 97 == 0 { 6.0 } else { 0.3 + (i % 5) as f32 * 0.2 }).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 7919) as f32 * 0.013).sin() * 0.02 * (1 + i / k) as f32).collect();
+        let (codes, _) = quantize_pow2(&bf16_bytes(&w)).unwrap();
+        for ka in [-2, 0, 5] {
+            let vs = value_exponent(&codes, &gain, ka).unwrap();
+            let mut top = 0f32;
+            for row in codes.chunks_exact(k) {
+                let dir: Vec<f32> = row.iter().zip(&gain).map(|(&c, g)| e4m3_to_f32(c) * g).collect();
+                let rms = (dir.iter().map(|x| x * x).sum::<f32>() / k as f32).sqrt();
+                let x: Vec<f32> = dir.iter().zip(&gain).map(|(d, g)| d / rms * g).collect();
+                let v: f32 = row.iter().zip(&x).map(|(&c, x)| e4m3_to_f32(c) * (x * 2f32.powi(ka)).clamp(-FP8_MAX, FP8_MAX)).sum();
+                top = top.max(v.abs() * 2f32.powi(vs));
+            }
+            assert!(top <= FP8_MAX && top > FP8_MAX / 4.0, "ka {ka}: {top}");
+        }
+        assert!(value_exponent(&codes[1..], &gain, 0).is_err());
+        assert!(value_exponent(&codes, &vec![f32::NAN; k], 0).is_err());
+    }
+
+    #[test]
+    fn stored_values_leave_the_o_proj_input_as_it_was() {
+        let kb = LayerKb { q: 7, k: 7, v: 6, gate: 8, o: 7, mlp_gate: 6, mlp_up: 6, mlp_down: 7 };
+        let bf16 = layer_table(3, [-1, 2, 0, 3], kb).unwrap();
+        for vs in [-12, -1, 0, 4] {
+            let mut t = bf16;
+            store_values(3, &mut t, vs).unwrap();
+            assert_eq!(2.0 * t[sidx::V_STORE as usize] * t[sidx::AO as usize], bf16[sidx::AO as usize]);
+            assert!((0..64).all(|i| i == sidx::AO as usize || i == sidx::V_STORE as usize || t[i] == bf16[i]));
+        }
+        assert!(store_values(3, &mut bf16.clone(), 200).is_err());
+    }
 
     fn bf16_bytes(v: &[f32]) -> Vec<u8> {
         v.iter()
@@ -269,12 +338,14 @@ mod tests {
         assert_eq!(kb, pow2_exponent(0.05f32.max(vals.iter().fold(0f32, |m, v| m.max(v.abs())))));
         let inv = 2f32.powi(-kb);
         for (i, (&c, &x)) in w8.iter().zip(&vals).enumerate().step_by(97) {
-            let xb = bf16_at(&bf16_bytes(&[x]), 0);
+            let xb = f32::from_bits(x.to_bits() & 0xFFFF_0000);
             let y = e4m3_to_f32(c) * inv;
             // e4m3: 3 mantissa bits -> relative error <= 2^-4 for normals, plus a subnormal floor.
             assert!((y - xb).abs() <= xb.abs() / 16.0 + 2f32.powi(-9) * inv, "{i}: {xb} vs {y}");
         }
-        assert!(quantize_pow2(&bf16_bytes(&[1.0, f32::NAN])).is_err());
+        for bad in [[1.0, f32::NAN], [f32::NAN, 1.0], [f32::INFINITY, 1.0]] {
+            assert!(quantize_pow2(&bf16_bytes(&bad.repeat(1 << 17))).is_err());
+        }
     }
 
     #[test]

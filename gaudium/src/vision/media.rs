@@ -24,9 +24,9 @@ use crate::core::vision::{
 use crate::vision::decode::{self, DecodeLimits};
 use crate::vision::mrope::expand_vision_pads;
 use crate::vision::preprocess::{
-    image_target_size, prepare_image, prepare_video, resize_rgb, smart_resize_video, PreparedImage,
+    image_target_size, prepare_image, prepare_video, resize_rgb, smart_resize_video, PreparedImage, RgbImage,
 };
-use crate::vision::{VideoSpec, VisionSpec};
+use crate::vision::{FrameSpread, ImageProcessor, VideoSpec, VisionSpec};
 
 /// The template's block for one image / one video; the pad is expanded later.
 pub const IMAGE_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
@@ -36,7 +36,76 @@ pub const VIDEO_BLOCK: &str = "<|vision_start|><|video_pad|><|vision_end|>";
 /// processor's own assumption).
 pub const DEFAULT_FRAME_RATE: f64 = 24.0;
 
-/// One media part of a request as the API gave it. The strings are `data:` URLs.
+/// What a media part is, as its request and its place in the prompt say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+impl MediaKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio clip",
+        }
+    }
+}
+
+/// One media part of a conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaPart {
+    pub kind: MediaKind,
+    /// The part as the API gave it, or why its form is not one this server reads.
+    pub source: Result<MediaRef, String>,
+    /// It is in the request's last user message. A conversation repeats its other parts with every
+    /// turn, and the user cannot take them back.
+    pub current: bool,
+}
+
+impl From<MediaRef> for MediaPart {
+    /// A part of the last user message.
+    fn from(r: MediaRef) -> Self {
+        let kind = match r {
+            MediaRef::Image(_) => MediaKind::Image,
+            MediaRef::Animation(_) | MediaRef::Frames { .. } => MediaKind::Video,
+            MediaRef::Audio(_) => MediaKind::Audio,
+        };
+        Self { kind, source: Ok(r), current: true }
+    }
+}
+
+impl MediaPart {
+    pub fn is_audio(&self) -> bool {
+        self.kind == MediaKind::Audio
+    }
+
+    /// The part's name in messages: its kind and its place (from 1) among that kind.
+    pub fn name(&self, place: usize) -> String {
+        format!("{} {place}", self.kind.noun())
+    }
+
+    pub(crate) fn media(&self) -> Result<&MediaRef, Refusal> {
+        self.source.as_ref().map_err(|e| Refusal::Invalid(e.clone()))
+    }
+
+    /// What becomes of a part that cannot be used, for every kind and model. In the last user message
+    /// it refuses the request, where the client can correct it; an image or a video that is only too
+    /// large is left out there too. Any other part is left out: refusing it would refuse every later
+    /// turn of the conversation.
+    // TODO(rusty-bends-overhaul): a part outside the last user message never refuses the request.
+    pub(crate) fn unusable(&self, name: &str, why: Refusal) -> Result<LeftOut, String> {
+        match why {
+            Refusal::TooLarge(e) if !self.current || !self.is_audio() => Ok(LeftOut::too_large(name, self.kind, &e)),
+            Refusal::Invalid(e) if !self.current => Ok(LeftOut::unreadable(name, self.kind, &e)),
+            Refusal::TooLarge(e) | Refusal::Invalid(e) => Err(format!("{name}: {e}")),
+        }
+    }
+}
+
+/// The source of a media part. The strings are `data:` URLs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaRef {
     Image(String),
@@ -52,16 +121,6 @@ pub enum MediaRef {
     /// An audio clip: a WAV file as a data URL (models with audio input; the server decodes it,
     /// `server/audio_in.rs`, never the image path).
     Audio(String),
-}
-
-impl MediaRef {
-    pub fn is_video(&self) -> bool {
-        matches!(self, Self::Animation(_) | Self::Frames { .. })
-    }
-
-    pub fn is_audio(&self) -> bool {
-        matches!(self, Self::Audio(_))
-    }
 }
 
 /// What a served model's vision tower was planned for, and the request limits.
@@ -199,76 +258,22 @@ impl VisionServe {
     }
 }
 
-/// Decodes base64 (standard or URL-safe alphabet, padding optional, ASCII whitespace skipped).
-pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 3);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    let mut ended = false;
-    for &c in text.as_bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => {
-                ended = true;
-                continue;
-            }
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return None,
-        };
-        if ended {
-            return None;
-        }
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    // a lone trailing sextet carries no byte
-    (bits < 6).then_some(out)
-}
 
-/// Encodes `data` as standard RFC 4648 base64 with `=` padding.
-pub fn base64_encode(data: &[u8]) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let v = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        s.push(B64[(v >> 18) as usize] as char);
-        s.push(B64[((v >> 12) & 63) as usize] as char);
-        s.push(if c.len() > 1 {
-            B64[((v >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        s.push(if c.len() > 2 {
-            B64[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    s
-}
+pub use crate::base64::{decode as base64_decode, encode as base64_encode};
+
 
 /// Why a media part cannot be prepared.
+/// [`MediaPart::unusable`] says what follows.
 #[derive(Debug, Clone, PartialEq)]
-enum Refusal {
-    /// A sound file that is too large for this server or the model. A conversation repeats its
-    /// media with every turn, so failing the request would fail every later turn too: the part is
-    /// left out and the model reads a note in its place.
+pub enum Refusal {
+    /// A sound file that is too large (a clip: too long) for this server or the model.
     TooLarge(String),
-    /// Anything else the client has to correct: the request is refused.
+    /// Anything else the client has to correct.
     Invalid(String),
 }
 
 impl Refusal {
-    fn reason(self) -> String {
+    pub fn reason(self) -> String {
         match self {
             Self::TooLarge(e) | Self::Invalid(e) => e,
         }
@@ -312,7 +317,7 @@ pub fn inline_bytes(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, String> 
     read_inline(url, limits).map_err(Refusal::reason)
 }
 
-fn read_inline(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn read_inline(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, Refusal> {
     let Some(rest) = url.strip_prefix("data:") else {
         if !limits.source_allowed(true) {
             return Err(
@@ -361,7 +366,7 @@ pub enum MediaItem {
 /// A media part that was left out of a request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeftOut {
-    pub video: bool,
+    pub kind: MediaKind,
     /// What the model reads in place of the part. It holds no measured number, so that the same
     /// conversation gives the same prompt (and prefix) on its next turn.
     pub note: String,
@@ -370,27 +375,45 @@ pub struct LeftOut {
 }
 
 impl LeftOut {
-    fn new(name: &str, video: bool, why: &str, reason: &str) -> Self {
-        let mut shown = name.to_string();
-        shown[..1].make_ascii_uppercase();
+    fn new(name: &str, kind: MediaKind, why: &str, reason: &str) -> Self {
+        let mut title = name.to_string();
+        title[..1].make_ascii_uppercase();
+        let shown = if kind == MediaKind::Audio { "heard" } else { "shown" };
         Self {
-            video,
-            note: format!("[{shown} is not shown: {why}]"),
+            kind,
+            note: format!("[{title} is not {shown}: {why}]"),
             reason: format!("{name} (left out: {reason})"),
         }
     }
 
-    fn too_large(name: &str, video: bool, reason: &str) -> Self {
-        Self::new(name, video, "it is too large for this server. A smaller version can be sent.", reason)
+    fn too_large(name: &str, kind: MediaKind, reason: &str) -> Self {
+        let why = match kind {
+            MediaKind::Audio => "it is too long for this server. A shorter clip can be sent.",
+            _ => "it is too large for this server. A smaller version can be sent.",
+        };
+        Self::new(name, kind, why, reason)
     }
 
-    fn older(name: &str, video: bool, reason: &str) -> Self {
-        Self::new(
-            name,
-            video,
-            "the conversation holds more images than fit at once, and only the newest are kept.",
-            reason,
-        )
+    /// A part in an earlier message of a chat whose model takes no such parts.
+    pub(crate) fn not_taken(kind: MediaKind, place: usize, reason: &str) -> Self {
+        let what = match kind {
+            MediaKind::Image => "images",
+            MediaKind::Video => "videos",
+            MediaKind::Audio => "audio",
+        };
+        Self::new(&format!("{} {place}", kind.noun()), kind, &format!("this model takes no {what}."), reason)
+    }
+
+    fn unreadable(name: &str, kind: MediaKind, reason: &str) -> Self {
+        Self::new(name, kind, "this server could not read it.", reason)
+    }
+
+    pub(crate) fn older(name: &str, kind: MediaKind, reason: &str) -> Self {
+        let why = match kind {
+            MediaKind::Audio => "the conversation holds more audio than fits at once, and only the newest clips are kept.",
+            _ => "the conversation holds more images than fit at once, and only the newest are kept.",
+        };
+        Self::new(name, kind, why, reason)
     }
 }
 
@@ -407,6 +430,29 @@ pub struct MediaCounts {
     pub tokens: u64,
 }
 
+/// How a video's temporal patches and their times are written into the prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoText {
+    /// [`time_label`] and [`VIDEO_BLOCK`] for each.
+    #[default]
+    Seconds,
+    /// Muse Glimmer: `<|vid_start|>`, `Time: {t:.1}s` labels and `<|vid_frame_separator|>` between
+    /// the patches.
+    Glimmer,
+    /// Gemma 4: `mm:ss ` and an image's text around the video's token, a space between two.
+    Clock,
+}
+
+impl VideoText {
+    fn of(p: ImageProcessor) -> Self {
+        match p {
+            ImageProcessor::Glimmer => Self::Glimmer,
+            ImageProcessor::Gemma4 { .. } => Self::Clock,
+            _ => Self::Seconds,
+        }
+    }
+}
+
 /// The prepared media of one request, in prompt order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestMedia {
@@ -420,9 +466,7 @@ pub struct RequestMedia {
     pub text_open: &'static str,
     /// The template's text for one video (empty: `VIDEO_BLOCK`).
     pub video_block: String,
-    /// Muse Glimmer video framing (`<|vid_start|>`, `Time: {t:.1}s` labels and
-    /// `<|vid_frame_separator|>` between temporal groups) instead of the generic labels.
-    pub glimmer_video: bool,
+    pub video_text: VideoText,
     /// Host time spent decoding and preparing (ms).
     pub host_ms: f64,
 }
@@ -440,6 +484,10 @@ pub fn sample_frames(total: usize, src_fps: f64, v: &VideoSpec) -> Result<Vec<us
     let n = video_keep_count(by_rate, v.min_frames, v.max_frames, total);
     if n == 0 {
         return Err("the model's video settings keep no frame of this video".into());
+    }
+    if v.spread == FrameSpread::PartStarts {
+        // TODO(rusty-bends-overhaul): the indices do not decrease and stay below `total`.
+        return Ok((0..n).map(|i| video_frame_index((i as u64).saturating_mul(total as u64) / n as u64, total)).collect());
     }
     let stop = (total - 1) as f64;
     let step = if n > 1 { stop / (n - 1) as f64 } else { 0.0 };
@@ -474,6 +522,12 @@ pub fn time_label(seconds: f64) -> String {
     format!("<{seconds:.1} seconds>")
 }
 
+/// The time in front of a Gemma 4 frame: whole minutes and seconds.
+fn clock_label(seconds: f64) -> String {
+    let s = seconds as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
 fn check_tower_fit(img: &PreparedImage, serve: &VisionServe) -> Result<(), String> {
     if grid_fits(img.grid_h, img.grid_w, serve.max_patches) {
         Ok(())
@@ -490,13 +544,20 @@ fn check_tower_fit(img: &PreparedImage, serve: &VisionServe) -> Result<(), Strin
 
 type MediaPool = std::sync::Mutex<crate::media::MediaRuntime>;
 
+/// The pool of a request that owns the card, and what tells that nobody waits for it any more.
+type CardDecoder<'a> = (&'a MediaPool, &'a dyn Fn() -> bool);
+
 /// An early CPU request may share the pool while a different request
 /// owns the resident device. Only the owner can use hardware routing.
 #[derive(Clone, Copy)]
 pub(crate) enum DecodePass<'a> {
     Cpu(&'a MediaPool),
-    Routed(&'a MediaPool),
+    /// With what tells that nobody waits for the request any more.
+    Routed(&'a MediaPool, &'a dyn Fn() -> bool),
 }
+
+/// What tells it to a pass that decodes nothing.
+pub(crate) const NEVER_GONE: &dyn Fn() -> bool = &|| false;
 
 /// The size an image gets in the tower, from its file header: the resized size (no pixels) and the
 /// vision settings that give it. Every processor resizes to `max_pixels`; when the host cannot
@@ -552,7 +613,7 @@ fn decode_one_image(
     let rgb = if let Some(pass) = decoder {
         let frame = match pass {
             DecodePass::Cpu(rt) => rt.lock().unwrap().decode_cpu_still(bytes, &limits),
-            DecodePass::Routed(rt) => rt.lock().unwrap().decode_still_image(bytes, &limits),
+            DecodePass::Routed(rt, _) => rt.lock().unwrap().decode_still_image(bytes, &limits),
         }
         .map_err(|e| match e {
             crate::media::MediaError::Decode(msg) => msg,
@@ -561,7 +622,7 @@ fn decode_one_image(
         let w = frame.surface.width as usize;
         let h = frame.surface.height as usize;
         let pixels = frame.into_rgb8()?;
-        crate::vision::preprocess::RgbImage::from_raw(w, h, pixels)?
+        RgbImage::from_raw(w, h, pixels)?
     } else {
         decode::decode_image_with(bytes, &limits, rule)?
     };
@@ -589,14 +650,15 @@ fn is_mp4_container(bytes: &[u8]) -> bool {
 /// Only inspect input bytes and capabilities here. A server must already
 /// hold its card turn before asking for pixels from the hardware decoder.
 pub(crate) fn needs_card_decode(
-    refs: &[MediaRef],
+    refs: &[MediaPart],
     serve: &VisionServe,
     runtime: &std::sync::Mutex<crate::media::MediaRuntime>,
+    direct: bool,
 ) -> bool {
     use crate::{core::vdec::is_hw_route, media::inspect_jpeg_for_vdec};
     let allow_jpeg = {
         let rt = runtime.lock().unwrap();
-        if !rt.hw_backend_available() {
+        if !rt.card_decodes_for(direct) {
             return false;
         }
         crate::verified::vdec_mode_codec_allowed(
@@ -604,11 +666,11 @@ pub(crate) fn needs_card_decode(
             crate::verified::VdecCodec::VdecCodecJpegBaseline,
         )
     };
-    refs.iter().any(|item| match item {
-        MediaRef::Animation(url) => {
+    refs.iter().any(|item| match &item.source {
+        Ok(MediaRef::Animation(url)) => {
             inline_bytes(url, &serve.limits).is_ok_and(|bytes| is_mp4_container(&bytes))
         }
-        MediaRef::Image(url) if allow_jpeg => inline_bytes(url, &serve.limits)
+        Ok(MediaRef::Image(url)) if allow_jpeg => inline_bytes(url, &serve.limits)
             .ok()
             .and_then(|bytes| inspect_jpeg_for_vdec(&bytes))
             .is_some_and(|(codec, w, h)| {
@@ -634,7 +696,7 @@ fn prepare_one_video(
     serve: &VisionServe,
     rows_left: u64,
     with_pixels: bool,
-    media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
+    media_rt: Option<CardDecoder<'_>>,
 ) -> Result<PreparedVideo, Refusal> {
     let vs = &serve.spec;
     let Some(vsp) = vs.video else {
@@ -669,18 +731,22 @@ fn prepare_one_video(
                 .fps
                 .filter(|f| f.is_finite() && *f > 0.0)
                 .unwrap_or(DEFAULT_FRAME_RATE);
-            let t: Vec<f64> = track
+            // the first frame shown is at zero: a stream with reordered pictures starts later
+            let start = track.samples.iter().map(|s| s.pts_ticks).min().unwrap_or(0);
+            let mut t: Vec<f64> = track
                 .samples
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
                     if track.timescale > 0 {
-                        (s.pts_ticks.max(0) as f64) / f64::from(track.timescale)
+                        (s.pts_ticks.saturating_sub(start) as f64) / f64::from(track.timescale)
                     } else {
                         i as f64 / fps
                     }
                 })
                 .collect();
+            // The file lists its samples in the order of decoding.
+            t.sort_by(f64::total_cmp);
             (n, t, fps)
         }
         VideoSource::Frames { frames, fps, times } => {
@@ -771,12 +837,19 @@ fn prepare_one_video(
     let budget = video_pixel_budget(vsp.max_pixels, n as u64, frame_cap).min(
         video_rows_pixel_budget(rows_left, n, groups, vs.resize_factor()),
     );
-    let (rh, rw) = if vs.processor == crate::vision::ImageProcessor::Glimmer {
+    let (rh, rw) = if vs.processor == ImageProcessor::Glimmer {
         use crate::engine::muse_glimmer::vision::{glimmer_target_size_capped, max_image_tokens};
         // the processor's 256 tokens per frame, or what the tower and the rows left hold
         let rows = usize::try_from(rows_left / groups.max(1) as u64).unwrap_or(usize::MAX);
         let cap = max_image_tokens(vs.max_pixels).min(rows).clamp(1, 256);
         glimmer_target_size_capped(src_w, src_h, cap)?
+    } else if matches!(vs.processor, ImageProcessor::Gemma4 { .. }) {
+        // every frame is an image of the video processor's budget, or of what the tower and the rows
+        // left hold
+        use crate::engine::gemma4::vision::{soft_budget, target_size_within};
+        let own = vsp.max_pixels / vsp.max_frames / vs.resize_factor().pow(2);
+        let cap = own.min(soft_budget(vs)).min(rows_left / groups.max(1) as u64);
+        target_size_within(src_w, src_h, vs, cap)?
     } else {
         smart_resize_video(
             n,
@@ -802,14 +875,11 @@ fn prepare_one_video(
                 })?;
             }
             VideoSource::Mp4(bytes) => {
-                let rt_mu = media_rt.ok_or_else(|| {
-                    "MP4 video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto with libhvldec.so), or send frames / animated GIF / WebP".to_string()
+                let (pool, gone) = media_rt.ok_or_else(|| {
+                    "MP4 video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto), or send frames / animated GIF / WebP".to_string()
                 })?;
-                let mut rt = rt_mu.lock().unwrap();
-                let (_track, frames) = rt.decode_mp4_video(bytes, &kept)?;
-                for img in frames {
-                    resized.push(resize_rgb(&img.data, img.width, img.height, rw, rh));
-                }
+                let small = |img: RgbImage| Ok(resize_rgb(&img.data, img.width, img.height, rw, rh));
+                resized = crate::media::MediaRuntime::decode_mp4_video(pool, bytes, &kept, &small, gone)?;
             }
             VideoSource::Frames { .. } => {
                 for &k in &kept {
@@ -843,7 +913,7 @@ fn prepare_one_video(
     };
     Ok(PreparedVideo {
         patches,
-        times: if vs.processor == crate::vision::ImageProcessor::Glimmer {
+        times: if vs.processor == ImageProcessor::Glimmer {
             (0..groups)
                 .map(|g| kept_times[video_group_frame(g, 0, vs.temporal, n)])
                 .collect()
@@ -865,7 +935,7 @@ fn rows_reason(need: u64, cap: u64) -> String {
 struct Part<'a> {
     /// `image 2`, `video 1`: the part's place among its kind.
     name: String,
-    video: bool,
+    of: &'a MediaPart,
     body: Body<'a>,
 }
 
@@ -887,17 +957,17 @@ impl Body<'_> {
 
 /// Reads one part and sizes it as if it were alone in the request.
 fn size_part<'a>(
-    r: &'a MediaRef,
+    r: &'a MediaPart,
     serve: &VisionServe,
     mem: Option<&crate::hostmem::HostMemory>,
-    media_rt: Option<&MediaPool>,
+    media_rt: Option<CardDecoder<'_>>,
 ) -> Result<Body<'a>, Refusal> {
     let alone = |tokens: u64| {
         EmbRows::new(serve.max_tokens)
             .take(tokens)
             .map_err(|(need, cap)| Refusal::TooLarge(rows_reason(need, cap)))
     };
-    let src = match r {
+    let src = match r.media()? {
         MediaRef::Image(url) => {
             let bytes = read_inline(url, &serve.limits)?;
             let (sized, spec) = size_one_image(&bytes, serve, mem)?;
@@ -908,7 +978,7 @@ fn size_part<'a>(
         MediaRef::Animation(url) => {
             let bytes = read_inline(url, &serve.limits)?;
             let hw_vdec_ready =
-                media_rt.is_some_and(|mu| mu.lock().unwrap().hw_backend_available());
+                media_rt.is_some_and(|(pool, _)| pool.lock().unwrap().hw_backend_available());
             if hw_vdec_ready && is_mp4_container(&bytes) {
                 VideoSource::Mp4(bytes)
             } else {
@@ -933,13 +1003,13 @@ fn size_part<'a>(
 fn keep_newest(
     parts: &mut [Part],
     serve: &VisionServe,
-    media_rt: Option<&MediaPool>,
+    media_rt: Option<CardDecoder<'_>>,
 ) -> Result<(), String> {
     let mut first = 0usize;
     'fit: loop {
         let mut rows = EmbRows::new(serve.max_tokens);
         for k in first..parts.len() {
-            let Part { name, body, .. } = &mut parts[k];
+            let Part { name, of, body } = &mut parts[k];
             // the rows this part lacks (0: it fits)
             let lacks = match body {
                 Body::LeftOut(_) => 0,
@@ -954,7 +1024,10 @@ fn keep_newest(
                         }
                         // too many temporal patches for the rows left; alone it fits
                         Err(Refusal::TooLarge(_)) => 1,
-                        Err(Refusal::Invalid(e)) => return Err(format!("{name}: {e}")),
+                        Err(e) => {
+                            *body = Body::LeftOut(of.unusable(name, e)?);
+                            0
+                        }
                     }
                 }
             };
@@ -981,7 +1054,7 @@ fn keep_newest(
     );
     for p in &mut parts[..first] {
         if !matches!(p.body, Body::LeftOut(_)) {
-            p.body = Body::LeftOut(LeftOut::older(&p.name, p.video, &reason));
+            p.body = Body::LeftOut(LeftOut::older(&p.name, p.of.kind, &reason));
         }
     }
     Ok(())
@@ -997,35 +1070,27 @@ impl RequestMedia {
     /// Decodes and prepares the media of one request, in order. `with_pixels` false computes
     /// sizes only (token counts without decoding pixels). Limits are checked before decoding.
     /// The tokens of all items together stay within the planned embedding rows: a part that is
-    /// too large, and the oldest parts of a conversation with too many, are left out
-    /// ([`MediaItem::LeftOut`]) instead of failing this turn and every later one.
+    /// too large, an earlier one that cannot be read, and the oldest parts of a conversation with
+    /// too many, are left out ([`MediaItem::LeftOut`]) instead of failing this turn and every later
+    /// one. `refs` are the parts of one user message.
     pub fn prepare(
         refs: &[MediaRef],
         serve: &VisionServe,
         with_pixels: bool,
     ) -> Result<Self, String> {
-        Self::prepare_with_media(refs, serve, with_pixels, None)
+        let parts: Vec<MediaPart> = refs.iter().cloned().map(MediaPart::from).collect();
+        Self::prepare_pass(&parts, serve, with_pixels, None)
     }
 
-    /// Like [`Self::prepare`], but routes image and MP4 video decoding through a live
-    /// [`crate::media::MediaRuntime`] (exercising verified VDEC routing and slot pool accounting).
-    pub fn prepare_with_media(
-        refs: &[MediaRef],
-        serve: &VisionServe,
-        with_pixels: bool,
-        media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
-    ) -> Result<Self, String> {
-        Self::prepare_pass(refs, serve, with_pixels, media_rt.map(DecodePass::Routed))
-    }
-
+    /// [`Self::prepare`] for the parts of a whole conversation, with the decoder they go through.
     pub(crate) fn prepare_pass(
-        refs: &[MediaRef],
+        refs: &[MediaPart],
         serve: &VisionServe,
         with_pixels: bool,
         decoder: Option<DecodePass<'_>>,
     ) -> Result<Self, String> {
         let media_rt = match decoder {
-            Some(DecodePass::Routed(rt)) => Some(rt),
+            Some(DecodePass::Routed(rt, gone)) => Some((rt, gone)),
             _ => None,
         };
         let t0 = Instant::now();
@@ -1036,53 +1101,58 @@ impl RequestMedia {
         let (mut n_img, mut n_vid) = (0usize, 0usize);
         let mut parts: Vec<Part> = Vec::with_capacity(refs.len());
         for (k, r) in refs.iter().enumerate() {
-            let video = r.is_video();
-            let name = if video {
-                n_vid += 1;
-                format!("video {n_vid}")
-            } else {
-                n_img += 1;
-                format!("image {n_img}")
-            };
+            let place = if r.kind == MediaKind::Video { &mut n_vid } else { &mut n_img };
+            *place += 1;
+            let name = r.name(*place);
             let body = if k < over {
                 let reason = serve.limits.check_count(refs.len()).err().unwrap_or_default();
-                Body::LeftOut(LeftOut::older(&name, video, &reason))
+                Body::LeftOut(LeftOut::older(&name, r.kind, &reason))
             } else {
                 match size_part(r, serve, mem.as_ref(), media_rt) {
                     Ok(body) => body,
-                    Err(Refusal::TooLarge(e)) => Body::LeftOut(LeftOut::too_large(&name, video, &e)),
-                    Err(Refusal::Invalid(e)) => return Err(format!("{name}: {e}")),
+                    Err(e) => Body::LeftOut(r.unusable(&name, e)?),
                 }
             };
-            parts.push(Part { name, video, body });
+            parts.push(Part { name, of: r, body });
         }
         // 2. the newest parts whose tokens fit the request's embedding rows together
         keep_newest(&mut parts, serve, media_rt)?;
         // 3. the pixels of the parts that are kept
         let mut rows = EmbRows::new(serve.max_tokens);
         let mut items = Vec::with_capacity(parts.len());
-        for Part { name, body, .. } in parts {
+        for Part { name, of, body } in parts {
             let named = |e: String| format!("{name}: {e}");
+            // a file whose header is sound may still not decode
+            let unusable = |e: Refusal| of.unusable(&name, e).map(|l| (MediaItem::LeftOut(l), 0));
             let (item, tokens) = match body {
                 Body::LeftOut(l) => (MediaItem::LeftOut(l), 0),
                 Body::Image { bytes, sized, spec } => {
                     let img = if with_pixels {
-                        decode_one_image(&bytes, serve, (&sized, &spec), decoder).map_err(named)?
+                        decode_one_image(&bytes, serve, (&sized, &spec), decoder)
                     } else {
-                        sized
+                        Ok(sized)
                     };
-                    let tokens = img.n_tokens() as u64;
-                    (MediaItem::Image(img), tokens)
+                    match img {
+                        Ok(img) => {
+                            let tokens = img.n_tokens() as u64;
+                            (MediaItem::Image(img), tokens)
+                        }
+                        Err(e) => unusable(Refusal::Invalid(e))?,
+                    }
                 }
                 Body::Video { src, sized } => {
                     let v = if with_pixels {
                         prepare_one_video(&src, serve, rows.left(), true, media_rt)
-                            .map_err(|e| named(e.reason()))?
                     } else {
-                        sized
+                        Ok(sized)
                     };
-                    let tokens = v.tokens();
-                    (MediaItem::Video(v), tokens)
+                    match v {
+                        Ok(v) => {
+                            let tokens = v.tokens();
+                            (MediaItem::Video(v), tokens)
+                        }
+                        Err(e) => unusable(e)?,
+                    }
                 }
             };
             rows.take(tokens)
@@ -1093,13 +1163,13 @@ impl RequestMedia {
             items,
             image_block: serve.spec.image_block.clone(),
             image_text: serve.spec.image_text.clone(),
-            text_open: if serve.spec.processor == crate::vision::ImageProcessor::Tiles {
+            text_open: if serve.spec.processor == ImageProcessor::Tiles {
                 crate::engine::inkling2::vision::FAMILY.content_text
             } else {
                 ""
             },
             video_block: serve.spec.placeholders()[1].to_string(),
-            glimmer_video: serve.spec.processor == crate::vision::ImageProcessor::Glimmer,
+            video_text: VideoText::of(serve.spec.processor),
             host_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };
         if let Some(mem) = mem.filter(|_| with_pixels) {
@@ -1199,7 +1269,7 @@ impl RequestMedia {
         let mut rest = prompt;
         for it in &self.items {
             let (block, what) = match it {
-                MediaItem::Image(_) | MediaItem::LeftOut(LeftOut { video: false, .. }) => {
+                MediaItem::Image(_) | MediaItem::LeftOut(LeftOut { kind: MediaKind::Image, .. }) => {
                     (image_block, "image")
                 }
                 MediaItem::Video(_) | MediaItem::LeftOut(_) => (
@@ -1231,8 +1301,8 @@ impl RequestMedia {
                     out.push_str(self.text_open);
                     out.push_str(&l.note);
                 }
-                MediaItem::Video(v) => {
-                    if self.glimmer_video {
+                MediaItem::Video(v) => match self.video_text {
+                    VideoText::Glimmer => {
                         out.push_str("<|vid_start|>");
                         for (g, &t) in v.times.iter().enumerate() {
                             out.push_str(&format!("Time: {t:.1}s"));
@@ -1243,13 +1313,19 @@ impl RequestMedia {
                                 "<|vid_end|>"
                             });
                         }
-                    } else {
+                    }
+                    VideoText::Seconds => {
                         for &t in &v.times {
                             out.push_str(&time_label(t));
                             out.push_str(VIDEO_BLOCK);
                         }
                     }
-                }
+                    VideoText::Clock => {
+                        let frame = self.image_text.replacen(image_block, video_block, 1);
+                        let shown: Vec<String> = v.times.iter().map(|&t| format!("{} {frame}", clock_label(t))).collect();
+                        out.push_str(&shown.join(" "));
+                    }
+                },
             }
             rest = &rest[at + block.len()..];
         }
@@ -1465,25 +1541,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_takes_both_alphabets_and_refuses_garbage() {
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(base64_decode("aGVsbG8").unwrap(), b"hello");
-        assert_eq!(base64_decode("aGVs\nbG8=\r\n").unwrap(), b"hello");
-        assert_eq!(
-            base64_decode("-_-_").unwrap(),
-            base64_decode("+/+/").unwrap()
-        );
-        assert_eq!(base64_decode("").unwrap(), b"");
-        assert!(base64_decode("a").is_none());
-        assert!(base64_decode("aGV$").is_none());
-        assert!(base64_decode("aG=Vs").is_none());
-        for n in 0..40usize {
-            let data: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
-            assert_eq!(base64_decode(&base64(&data)).unwrap(), data);
-        }
-    }
-
-    #[test]
     fn inline_bytes_takes_data_urls_only() {
         let l = MediaLimits::default();
         assert_eq!(
@@ -1580,6 +1637,36 @@ mod tests {
         let t: Vec<f64> = (0..7).map(|i| i as f64 / 2.0).collect();
         assert_eq!(patch_times(&t, 2), vec![0.25, 1.25, 2.25, 3.0]);
         assert_eq!(patch_times(&[0.0], 2), vec![0.0]);
+    }
+
+    /// A part that cannot be read refuses the message it came with, never a later turn.
+    #[test]
+    fn an_unreadable_part_is_refused_once_and_left_out_later() {
+        let sv = serve(4096, 4096);
+        let good = MediaPart::from(MediaRef::Image(ppm_url(256, 256, &synthetic_frame(256, 256, 0))));
+        // a JPEG of 256x256 pixels that ends behind its frame header fails in the pixel pass only
+        let cut = [0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 1, 0, 1, 0, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
+        let cut = MediaRef::Image(format!("data:image/jpeg;base64,{}", base64(&cut)));
+        assert!(RequestMedia::prepare(&[cut.clone()], &sv, false).is_ok());
+        let missing = MediaPart { kind: MediaKind::Video, source: Err("no frames".into()), current: true };
+        let bad = [
+            (MediaRef::Image("https://x/y.png".into()).into(), "image 1"),
+            (MediaRef::Image("data:image/png;base64,aGVsbG8=".into()).into(), "image 1"),
+            (cut.into(), "image 1"),
+            (frames_ref(64, 64, 4, Some(0.0)).into(), "video 1"),
+            (missing, "video 1"),
+        ];
+        for (part, name) in bad {
+            let e = RequestMedia::prepare_pass(&[part.clone(), good.clone()], &sv, true, None).unwrap_err();
+            assert!(e.starts_with(&format!("{name}: ")), "{e}");
+            let old = MediaPart { current: false, ..part };
+            let block = if old.kind == MediaKind::Video { VIDEO_BLOCK } else { IMAGE_BLOCK };
+            let m = RequestMedia::prepare_pass(&[old, good.clone()], &sv, true, None).unwrap();
+            assert_eq!((m.counts().images, m.counts().videos), (1, 0));
+            assert!(m.left_out().next().unwrap().starts_with(&format!("{name} (left out: ")));
+            let text = m.expand_text(&format!("{block}a{IMAGE_BLOCK}")).unwrap();
+            assert!(text.contains("1 is not shown: this server could not read it.]a") && text.ends_with(IMAGE_BLOCK), "{text}");
+        }
     }
 
     #[test]
@@ -1730,6 +1817,88 @@ mod tests {
             let want: Vec<u16> = rows.iter().map(|&x| f32_to_bf16_rne(x)).collect();
             assert!(got == want, "BF16 rows of {w}x{h}x{n}");
         }
+    }
+
+    /// Gemma 4: `(width, height, frames, frames per second, patch grid of a frame (h, w), FNV-1a of
+    /// the f32 rows of its 32 frames from the tower sizes' processor, and from the unified one's)`,
+    /// from the checkpoints' own processors on the same synthetic frames.
+    type ClockRef = (usize, usize, usize, f64, (usize, usize), u64, u64);
+    const REFERENCE_GEMMA_VIDEOS: &[ClockRef] = &[
+        (96, 64, 40, 2.0, (18, 30), 0x439d_84e9_de68_2700, 0xcb96_dd9f_d51f_ea1c),
+        (640, 360, 75, 30.0, (18, 33), 0x2580_b4a3_305e_c1d3, 0xbe26_3638_db52_e933),
+        (360, 640, 33, 1.0, (33, 18), 0x3f84_0b5f_90d7_5be2, 0x1741_2d4b_d714_8712),
+        (1000, 700, 32, 0.5, (21, 30), 0x858f_5869_43d6_f454, 0xc19c_60b1_b875_b790),
+        (2000, 40, 64, 25.0, (3, 177), 0xf23b_ac7f_4c7f_aaec, 0x0d00_2eaf_b5cb_23c0),
+    ];
+
+    fn gemma_serve(config: &str, max_patches: u64, max_tokens: u64) -> VisionServe {
+        let processor = r#"{"video_processor": {"num_frames": 32, "max_soft_tokens": 70, "patch_size": 16,
+            "pooling_kernel_size": 3, "resample": 3, "do_sample_frames": true}}"#;
+        let spec = crate::engine::gemma4::vision::vision_spec(config, Some(processor), None).unwrap();
+        VisionServe::new(spec, max_patches, max_tokens, MediaLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn gemma_videos_match_the_reference_processors() {
+        use crate::engine::gemma4::vision::{prepare_resized, source_rows_f32, Source, tests::{TOWER_31B, UNIFIED_12B}};
+        use crate::vision::preprocess::{fnv1a64_f32, RgbImage};
+        for unified in [false, true] {
+            let sv = gemma_serve(if unified { UNIFIED_12B } else { TOWER_31B }, 2520, 4096);
+            // one frame alone is an image of 70 tokens
+            let frame_spec = VisionSpec { max_pixels: 70 * 48 * 48, ..sv.spec.clone() };
+            let [_, pad] = sv.spec.placeholders();
+            for &(w, h, n, fps, (gh, gw), tower, merged) in REFERENCE_GEMMA_VIDEOS {
+                let m = RequestMedia::prepare(&[frames_ref(w, h, n, Some(fps))], &sv, true).unwrap();
+                let MediaItem::Video(v) = &m.items[0] else {
+                    panic!("video expected")
+                };
+                assert_eq!((v.frames_total, v.frames_kept, v.patches.len()), (n, 32, 32));
+                let mut rows = Vec::new();
+                let mut text = Vec::new();
+                for (i, p) in v.patches.iter().enumerate() {
+                    let k = i * n / 32;
+                    let img = RgbImage { width: w, height: h, data: synthetic_frame(w, h, k) };
+                    let (rh, rw, r) = source_rows_f32(&img, &frame_spec, Source::Video).unwrap();
+                    assert_eq!((rh, rw), (gh, gw), "grid of {w}x{h}");
+                    rows.extend(r);
+                    let small = resize_rgb(&img.data, w, h, 16 * gw, 16 * gh);
+                    let alone = prepare_resized(&small, 16 * gw, 16 * gh, (w, h), &frame_spec, Source::Video);
+                    assert!(p.pixels == alone.pixels, "frame {i} of {w}x{h}");
+                    let s = (k as f64 / fps) as u64;
+                    text.push(format!("{:02}:{:02} <|image><|video|><image|>", s / 60, s % 60));
+                }
+                let want = if unified { merged } else { tower };
+                assert_eq!(fnv1a64_f32(&rows), want, "pixel fingerprint of {w}x{h}x{n}, unified {unified}");
+                assert_eq!(m.expand_text(&format!("a{pad}b")).unwrap(), format!("a{}b", text.join(" ")));
+                assert_eq!(m.counts().tokens as usize, 32 * gh * gw / 9);
+            }
+        }
+    }
+
+    #[test]
+    fn gemma_videos_that_are_short_or_have_little_room() {
+        use crate::engine::gemma4::vision::tests::TOWER_31B;
+        let sv = gemma_serve(TOWER_31B, 2520, 4096);
+        let video = |sv: &VisionServe, n| {
+            let mut m = RequestMedia::prepare(&[frames_ref(96, 64, n, Some(2.0))], sv, false).unwrap();
+            match m.items.remove(0) {
+                MediaItem::Video(v) => Some(v),
+                _ => None,
+            }
+        };
+        // (the reference refuses fewer than 32 frames; here each is shown once)
+        let v = video(&sv, 5).unwrap();
+        assert_eq!((v.frames_kept, v.patches.len()), (5, 5));
+        assert_eq!(v.times, [0.0, 0.5, 1.0, 1.5, 2.0]);
+        // few rows left: smaller frames, never more than there is room for
+        let tight = gemma_serve(TOWER_31B, 2520, 320);
+        let v = video(&tight, 40).unwrap();
+        assert!(v.patches.len() == 32 && v.patches.iter().map(|p| p.n_tokens()).sum::<usize>() <= 320);
+        // no room for one row a frame: a note in its place
+        assert!(video(&gemma_serve(TOWER_31B, 2520, 31), 40).is_none());
+        // the pad of a video is its own token
+        assert_eq!(sv.spec.pads(), [258_880, 258_884]);
+        assert_eq!([0.9, 59.99, 60.0, 3599.0, 6000.5].map(clock_label), ["00:00", "00:59", "01:00", "59:59", "100:00"]);
     }
 
     macro_rules! fixture {

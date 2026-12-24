@@ -159,19 +159,73 @@ pub(crate) fn bases(value: &str) -> Vec<u32> {
     if v.is_empty() { vec![0] } else { v }
 }
 
-/// `first,count` of `GAUDIUM_DIRECT_STEP_PROF`: which marked submissions report.
-fn step_window(value: &str) -> Option<(u64, u64)> {
-    let (first, count) = value.split_once(',')?;
-    Some((first.trim().parse().ok()?, count.trim().parse().ok()?))
+/// `first,count` of `GAUDIUM_DIRECT_STEP_PROF`, or several joined by `;`: which marked
+/// submissions report.
+fn step_windows(value: &str) -> Vec<(u64, u64)> {
+    let one = |w: &str| -> Option<(u64, u64)> {
+        let (first, count) = w.split_once(',')?;
+        Some((first.trim().parse().ok()?, count.trim().parse().ok()?))
+    };
+    value.split(';').filter_map(one).collect()
 }
 
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Submission `call` of the process is inside the window of `GAUDIUM_DIRECT_STEP_PROF`.
+/// Submission `call` of the process is inside a window of `GAUDIUM_DIRECT_STEP_PROF`.
 fn reports(call: u64) -> bool {
-    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    let window = *WINDOW.get_or_init(|| step_window(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()));
-    window.is_some_and(|(first, count)| call >= first && call - first < count)
+    static WINDOWS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    let windows = WINDOWS.get_or_init(|| step_windows(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()));
+    windows.iter().any(|&(first, count)| call >= first && call - first < count)
+}
+
+/// The engine-class breakdown of one step that runs as many programs, for an engine that submits
+/// them one by one: each is captured in turn, and the sums are printed by kind of program.
+pub(crate) struct Marked {
+    call: u64,
+    since: std::time::Instant,
+    total: Split,
+    kinds: BTreeMap<String, Split>,
+}
+
+/// Counts one step, and returns its breakdown to fill when `GAUDIUM_DIRECT_STEP_PROF` asks for it.
+pub(crate) fn mark_step() -> Option<Marked> {
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    reports(call).then(|| Marked { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new() })
+}
+
+/// A program's name without its layer or tile numbers.
+fn kind_of(name: &str) -> String {
+    let mut kind = String::with_capacity(name.len());
+    for c in name.chars() {
+        if !c.is_ascii_digit() {
+            kind.push(c);
+        } else if !kind.ends_with('#') {
+            kind.push('#');
+        }
+    }
+    kind
+}
+
+impl Marked {
+    /// Runs `dag`, which leaves the same results as an ordinary run, and adds its times.
+    pub(crate) fn run(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
+        let (split, _) = capture(s, dag).map_err(|e| format!("marked {name}: {e}"))?;
+        self.add(name, &split);
+        Ok(())
+    }
+
+    fn add(&mut self, name: &str, split: &Split) {
+        self.total.add(split, 1);
+        self.kinds.entry(kind_of(name)).or_default().add(split, 1);
+    }
+
+    pub(crate) fn finish(self, what: &str) {
+        let Self { call, since, total, kinds } = self;
+        eprintln!("[direct-step] call={call} {what}: {total} (host and trace {:.3} ms)", since.elapsed().as_secs_f64() * 1e3);
+        for (kind, split) in kinds {
+            eprintln!("[direct-step] call={call}   {kind}: {split}");
+        }
+    }
 }
 
 /// Host work between marked submissions (transfers, picking): inside the window of
@@ -269,6 +323,60 @@ pub(crate) fn skip() -> Result<Option<Skip>, Error> {
     Ok(parsed.clone()?)
 }
 
+/// Whether `GAUDIUM_DIRECT_OP_PROF` asks for [`solo`] times.
+pub(crate) fn op_prof() -> bool {
+    std::env::var_os("GAUDIUM_DIRECT_OP_PROF").is_some()
+}
+
+/// The device time of every operation of `nodes` run alone, beside
+/// the time `est` gives it in the schedule of its program. The operations write their own outputs
+/// only, so any resident memory serves as input.
+pub(crate) fn solo(session: &mut DagSession, what: &str, nodes: &[Node], est: &[u32]) -> Result<(), Error> {
+    for (i, node) in nodes.iter().enumerate() {
+        let (op, class) = match &node.op {
+            op @ Operation::Tpc(_) => (op, "tpc"),
+            op @ Operation::Edma(_) => (op, "edma"),
+            op => (op, "mme"),
+        };
+        let dag = session.prepare(|_| Ok(vec![Node { op: op.clone(), after: vec![] }]))?;
+        let seq = session.run_sequence_traced(&[&dag, &dag, &dag])?;
+        let us = seq.runs.iter().filter_map(|r| r.device.as_ref()).map(|d| d.span_ticks as f64 / TICKS_PER_US);
+        eprintln!("[op-prof] {what} {i} {class} {:.1} us (est {})", us.fold(f64::INFINITY, f64::min), est.get(i).copied().unwrap_or(0));
+        session.release(dag)?;
+    }
+    Ok(())
+}
+
+/// The rows one prompt program may take from position `pos` on, as `GAUDIUM_DIRECT_PROMPT_ROWS`
+/// (`<rows>[@<position>]`) limits them: a test reads one prompt in programs of several sizes and
+/// compares the bits.
+pub(crate) fn prompt_rows(pos: usize) -> Result<usize, Error> {
+    static LIMIT: OnceLock<Result<Option<(usize, usize)>, String>> = OnceLock::new();
+    let limit = LIMIT.get_or_init(|| {
+        let limit = parse_rows(&std::env::var("GAUDIUM_DIRECT_PROMPT_ROWS").unwrap_or_default())?;
+        if let Some((rows, from)) = limit {
+            eprintln!("[direct] GAUDIUM_DIRECT_PROMPT_ROWS: at most {rows} prompt rows a program from row {from} on");
+        }
+        Ok(limit)
+    });
+    Ok(match limit.clone()? {
+        Some((rows, from)) if pos >= from => rows,
+        _ => usize::MAX,
+    })
+}
+
+fn parse_rows(s: &str) -> Result<Option<(usize, usize)>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let (rows, from) = s.split_once('@').unwrap_or((s, "0"));
+    match (rows.parse::<usize>(), from.parse::<usize>()) {
+        (Ok(rows), Ok(from)) if rows > 0 => Ok(Some((rows, from))),
+        _ => Err(format!("GAUDIUM_DIRECT_PROMPT_ROWS: {s:?} is not <rows> or <rows>@<position>")),
+    }
+}
+
 /// `nodes` without the operations of `skip`. A kept node still waits for every kept node
 /// that a dropped predecessor waited for, so the order the program imposed stays. A program
 /// made of the skipped class alone is returned whole.
@@ -339,10 +447,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn step_window_is_first_and_count() {
-        assert_eq!(step_window("40, 3"), Some((40, 3)));
-        assert_eq!(step_window(""), None);
-        assert_eq!(step_window("40"), None);
+    fn prompt_row_limits_name_rows_and_a_position() {
+        assert_eq!(parse_rows(""), Ok(None));
+        assert_eq!(parse_rows("1"), Ok(Some((1, 0))));
+        assert_eq!(parse_rows(" 16@131072 "), Ok(Some((16, 131_072))));
+        assert!(["0", "a", "1@", "-1", "1@x"].iter().all(|s| parse_rows(s).is_err()));
+    }
+
+    #[test]
+    fn step_windows_are_first_and_count() {
+        assert_eq!(step_windows("40, 3"), [(40, 3)]);
+        assert_eq!(step_windows("4,1; 40,3"), [(4, 1), (40, 3)]);
+        assert!(step_windows("").is_empty() && step_windows("40").is_empty());
+    }
+
+    #[test]
+    fn a_marked_step_sums_its_programs_by_kind() {
+        let one = Split { programs: 1, span: 10, mme: 4, tpc: 5, both: 1, idle: 2 };
+        let mut m = Marked { call: 0, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new() };
+        for name in ["layer3.moe", "layer27.moe", "gather"] {
+            m.add(name, &one);
+        }
+        assert_eq!((m.total.programs, m.total.span, m.total.idle), (3, 30, 6));
+        assert_eq!(m.kinds.keys().collect::<Vec<_>>(), ["gather", "layer#.moe"]);
+        assert_eq!((m.kinds["layer#.moe"].programs, m.kinds["layer#.moe"].mme), (2, 8));
     }
 
     #[test]

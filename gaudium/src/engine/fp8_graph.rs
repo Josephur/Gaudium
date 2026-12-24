@@ -756,12 +756,15 @@ pub(crate) fn site_widths(spec: &ModelSpec, l: usize) -> [(&'static str, u64); 4
     } else {
         spec.gdn_v_heads * spec.gdn_v_dim
     };
-    let m = if spec.is_moe() {
-        crate::engine::moe::wide_inter(spec)
+    let (down, m) = if spec.is_moe() && spec.moe_routed {
+        // (the routed experts scale their own inputs row by row, the shared one is a dense block)
+        (crate::engine::moe::down_site(spec), spec.shared_expert_intermediate)
+    } else if spec.is_moe() {
+        ("m", crate::engine::moe::wide_inter(spec))
     } else {
-        spec.intermediate
+        ("m", spec.intermediate)
     };
-    [("h", spec.hidden), ("core", core), ("h2", spec.hidden), ("m", m)]
+    [("h", spec.hidden), ("core", core), ("h2", spec.hidden), (down, m)]
 }
 
 /// Reads the four GEMM input sites of prefill layer `l` (`h`, `core`, `h2`, `m`: the first

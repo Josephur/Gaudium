@@ -139,20 +139,72 @@ pub struct PrefixStats {
     pub last_prompt_rows: u64,
     pub last_reused_rows: u64,
     pub last_lcp: u64,
+    /// The host memory behind the kept positions of an engine that holds its own store (a Direct
+    /// worker; `None`: it has none).
+    pub host: Option<HostStats>,
+}
+
+/// A worker's store and its tier, as the words its card owner sends to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostStats([u64; HostStats::WORDS]);
+
+impl HostStats {
+    const WORDS: usize = 27;
+
+    pub fn new(c: &crate::cache_ram::CacheStats, f: &super::host_tier::TierFacts) -> Self {
+        let (t, r) = (&f.last, &f.rates);
+        Self([
+            c.budget_bytes, c.held_bytes, c.entries, c.held_rows, c.held_states, c.saves, c.save_bytes, c.save_s.to_bits(),
+            c.restores, c.restore_bytes, c.restore_s.to_bits(), c.evictions, c.refused, c.yielded,
+            r.to_host, r.to_device, r.prefill_rows, f.bytes_per_row, f.bytes_per_state, f.ring_bytes,
+            t.tier as u64, t.restore_ms.to_bits(), t.restore_bytes, t.restore_rows, t.save_ms.to_bits(), t.save_bytes, 0,
+        ])
+    }
+
+    // TODO(rusty-bends-overhaul): the counters that come out are those that went in.
+    pub fn get(&self) -> (crate::cache_ram::CacheStats, super::host_tier::TierFacts) {
+        use super::host_tier::{Rates, Tier, TierFacts, TierReport};
+        let w = &self.0;
+        let real = |i: usize| f64::from_bits(w[i]);
+        let cache = crate::cache_ram::CacheStats {
+            budget_bytes: w[0], held_bytes: w[1], entries: w[2], held_rows: w[3], held_states: w[4],
+            saves: w[5], save_bytes: w[6], save_s: real(7),
+            restores: w[8], restore_bytes: w[9], restore_s: real(10), evictions: w[11], refused: w[12], yielded: w[13],
+        };
+        let tier = [Tier::Prefilled, Tier::Device, Tier::Host].into_iter().find(|&t| t as u64 == w[20]).unwrap_or_default();
+        let last = TierReport { tier, restore_ms: real(21), restore_bytes: w[22], restore_rows: w[23], save_ms: real(24), save_bytes: w[25] };
+        let rates = Rates { to_host: w[14], to_device: w[15], prefill_rows: w[16] };
+        (cache, TierFacts { rates, bytes_per_row: w[17], bytes_per_state: w[18], ring_bytes: w[19], last })
+    }
 }
 
 impl PrefixStats {
+    pub const WORDS: usize = 10 + HostStats::WORDS;
+
     /// The counters in a fixed order, as a card owner sends them to the server.
-    pub fn words(&self) -> [u64; 10] {
-        [
+    // TODO(rusty-bends-overhaul): `of_words(words())` is the same counters (a store that exists
+    // has a budget above 0).
+    pub fn words(&self) -> [u64; Self::WORDS] {
+        let mut w = [0; Self::WORDS];
+        w[..10].copy_from_slice(&[
             self.slots, self.slot_bytes, self.held_positions, self.held_rows, self.requests, self.hits,
             self.reused_rows, self.last_prompt_rows, self.last_reused_rows, self.last_lcp,
-        ]
+        ]);
+        if let Some(h) = &self.host {
+            w[10..].copy_from_slice(&h.0);
+        }
+        w
     }
 
-    pub fn of_words(w: [u64; 10]) -> Self {
-        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp] = w;
-        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp }
+    pub fn of_words(w: [u64; Self::WORDS]) -> Self {
+        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, ref host @ ..] = w;
+        let host = (host[0] > 0).then_some(HostStats(*host));
+        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, host }
+    }
+
+    /// Where the last request's rows came from, when host memory is behind the kept positions.
+    pub fn tier(&self) -> Option<super::host_tier::TierReport> {
+        self.host.map(|h| h.get().1.last)
     }
 }
 
@@ -896,6 +948,24 @@ mod tests {
         c.prefill_end(p, images, p.len() as u64);
         c.request_end(true, p.len() as u64 + 600);
         plan
+    }
+
+    #[test]
+    fn the_counters_of_a_workers_store_arrive_as_they_were_sent() {
+        use crate::engine::qwen3::host_tier::{Rates, Tier, TierFacts, TierReport};
+        let c = crate::cache_ram::CacheStats {
+            budget_bytes: 1, held_bytes: 2, entries: 3, held_rows: 4, held_states: 5, saves: 6, save_bytes: 7, save_s: 8.5,
+            restores: 9, restore_bytes: 10, restore_s: 11.5, evictions: 12, refused: 13, yielded: 14,
+        };
+        let last = TierReport { tier: Tier::Host, restore_ms: 15.5, restore_bytes: 16, restore_rows: 17, save_ms: 18.5, save_bytes: 19 };
+        let f = TierFacts { rates: Rates { to_host: 20, to_device: 21, prefill_rows: 22 }, bytes_per_row: 23, bytes_per_state: 24, ring_bytes: 25, last };
+        let stats = PrefixStats { slots: 26, last_lcp: 27, host: Some(HostStats::new(&c, &f)), ..Default::default() };
+        let back = PrefixStats::of_words(stats.words());
+        assert_eq!(back, stats);
+        assert_eq!(back.host.unwrap().get(), (c, f));
+        assert_eq!(back.tier(), Some(last));
+        let none = PrefixStats { slots: 26, ..Default::default() };
+        assert_eq!(PrefixStats::of_words(none.words()), none);
     }
 
     #[test]

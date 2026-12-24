@@ -4,8 +4,9 @@
 use super::{
     runtime,
     spec::{readout::SpecInfo, SpecConfig, SpecMethod},
-    DSpineCfg, ModelSpec,
+    Drafter, ModelSpec,
 };
+use crate::engine::qwen3::spec::dspine::DSpineCfg;
 use crate::{
     engine::direct_calibrate::Calibration,
     engine::mem_report::MemReport,
@@ -38,8 +39,8 @@ type Teardown = Arc<Mutex<Option<String>>>;
 
 /// Where a verify step's chain comes from.
 pub(super) enum Proposals {
-    /// The DSpine drafter's block, computed on the card.
-    DSpine { draft: PathBuf, dc: DSpineCfg },
+    /// A block drafter's proposals, computed on the card.
+    Drafter { draft: PathBuf, block: Drafter },
     /// A DFusion seed: the host's learned head supplies `width` proposals
     /// per step. No drafter checkpoint, program, weight or cache is loaded.
     Seed { width: u64 },
@@ -47,7 +48,8 @@ pub(super) enum Proposals {
     /// verify width.
     Plain,
     /// The load embeds texts and generates nothing: the prompt programs alone, without a readout.
-    Embed,
+    /// Behind the first `deep` layers they add rows of the images (`VisionSpec::deepstack`).
+    Embed { deep: usize },
 }
 
 impl Proposals {
@@ -59,23 +61,30 @@ impl Proposals {
     }
     /// Whether the load holds the target's programs alone.
     pub fn target_only(&self) -> bool {
-        !matches!(self, Self::DSpine { .. })
+        !matches!(self, Self::Drafter { .. })
     }
     /// Whether the load runs the verify step of `rows` rows (the anchor and its proposals).
     // TODO(rusty-bends-overhaul): every width a request is admitted with has its programs.
     pub fn verifies(&self, rows: u32) -> bool {
         match self {
-            Self::DSpine { .. } => matches!(rows, 8 | 16),
+            Self::Drafter { block, .. } => rows > 1 && block.widths().contains(&u64::from(rows - 1)),
             Self::Seed { width } => width + 1 == u64::from(rows),
-            Self::Plain | Self::Embed => false,
+            Self::Plain | Self::Embed { .. } => false,
+        }
+    }
+    /// The drafter of the load.
+    pub fn drafter(&self) -> Option<&Drafter> {
+        match self {
+            Self::Drafter { block, .. } => Some(block),
+            _ => None,
         }
     }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Seed { .. } => "DFusion seed",
-            Self::DSpine { .. } => "DSpine",
+            Self::Drafter { block, .. } => block.name(),
             Self::Plain => "K=0",
-            Self::Embed => "embeddings",
+            Self::Embed { .. } => "embeddings",
         }
     }
     /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
@@ -111,14 +120,14 @@ impl Proposals {
         let kv8 = kv8(model.kv_dtype);
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
         let (gs, mut layout) = match self {
-            Self::DSpine { dc, .. } => {
-                let mut gs = super::graphs_at(model, dc, super::program_context(ctx));
+            Self::Drafter { block, .. } => {
+                let mut gs = super::drafter_graphs(model, block, super::program_context(ctx));
                 gs.retain(|(t, _)| keep(*t));
                 let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
                 (gs, layout)
             }
-            Self::Embed => {
-                let gs = super::embed_graphs(model, super::program_context(ctx));
+            Self::Embed { deep } => {
+                let gs = super::embed_graphs(model, super::program_context(ctx), *deep);
                 let layout = super::layout::Layout::plan_seed_ctx(&gs, false, ctx, kv8)?;
                 (gs, layout)
             }
@@ -192,11 +201,15 @@ struct Engine {
     model: ModelSpec,
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
+    /// The images of every text of the next embedding batch.
+    pending_texts: Vec<Vec<PreparedImage>>,
     last: Option<VisionReport>,
     prefix: Option<PrefixStats>,
     widths: Vec<u64>,
     // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
+    /// What proposes, and the format of the drafter's weights.
+    proposed: (&'static str, Option<SynDataType>),
     ready: Prepared,
     tx: Option<SyncSender<Ask>>,
     owner: Option<JoinHandle<Reply<()>>>,
@@ -215,16 +228,19 @@ pub(super) fn record_failure(teardown: &Teardown, why: &str) {
 // draft block can select a replay program. Refuse unrepresented options.
 fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, Vec<u64>)> {
     admit_owner(cfg)?;
-    let SpecMethod::DSpine { draft_model } = &setup.method else {
-        return Err("Direct Qwen3.8 requires DSpine or a DFusion seed".into());
+    let (draft_model, name, of_block): (_, _, &[u64]) = match &setup.method {
+        SpecMethod::DSpine { draft_model } => (draft_model, "DSpine", &[15, 7]),
+        SpecMethod::DFlash2 { draft_model } => (draft_model, "DFlash2", &[7]),
+        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
     };
     let mut widths = setup.draft_k.clone();
     if widths.is_empty() {
-        widths = vec![15, 7]
+        widths = of_block.to_vec()
     }
     widths.sort_unstable_by(|a, b| b.cmp(a));
-    if !matches!(widths.as_slice(), [15] | [7] | [15, 7]) {
-        return Err("Direct DSpine widths are 7 and 15".into());
+    widths.dedup();
+    if !widths.iter().all(|k| of_block.contains(k)) {
+        return Err(format!("Direct {name} proposes {} tokens a step, not {widths:?}", of_block.iter().rev().map(u64::to_string).collect::<Vec<_>>().join(" or ")));
     }
     Ok((draft_model, widths))
 }
@@ -319,9 +335,12 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     // the plan, the programs and the weights keep the same blocks in BF16.
     if model.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
-        model.bf16_mlp = crate::engine::fp8_pack::load_act_table_kept(&path, &model)
+        model.bf16_mlp = crate::engine::fp8_pack::load_act_table_kept(&path, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
+        if model.is_moe() && !model.bf16_mlp.is_empty() {
+            return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
+        }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
@@ -332,35 +351,50 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
 pub(crate) fn label(family: ModelFamily) -> &'static str {
     match family {
         ModelFamily::Qwen35Dense => "Qwen3.8 Direct-SCAL",
+        ModelFamily::Qwen35Moe => "Qwen3.6 Direct-SCAL",
         _ => "Qwen3 Direct-SCAL",
     }
 }
 
 /// Refuses a target Direct Qwen3 has no programs or no memory figures for. The sizes measured on
 /// the card take every format, context and lane count of this engine. A model of the other sizes
-/// kernels are built for runs BF16 or FP8 weights over BF16 K/V on one lane, at any context: its
-/// programs are counted from the checkpoint.
-// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 K/V and one lane only,
-// and one no kernel is built for never.
+/// kernels are built for runs BF16 or FP8 weights over BF16 K/V, on one lane or several, at any context:
+/// its programs are counted from the checkpoint.
+// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with BF16 K/V only, and one no
+// kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)
         .ok_or_else(|| format!("Direct {what} supports BF16 and FP8 weights"))?;
     let embeds = embeds(&model, cfg);
-    let single = [(fp8, "FP8 weights"), (cfg.vision_max_patches > 0, "images")];
-    if let Some((_, with)) = single.iter().find(|(on, _)| *on && cfg.lanes > 1) {
-        return Err(format!("Direct {what} does not support {with} in several lanes yet"));
+    let family = match model.family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense => !model.is_moe(),
+        ModelFamily::Qwen35Moe => model.is_moe(),
+        _ => false,
+    };
+    if !family {
+        return Err(format!("Direct {what} needs a Qwen3 or Qwen3.8 text model, or a Qwen3.6 one with experts, not {:?}", model.family));
     }
-    if !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || model.is_moe() {
-        return Err(format!("Direct {what} needs a dense Qwen3 or Qwen3.8 text model, not {:?}", model.family));
+    if model.is_moe() {
+        let missing = [
+            (embeds, "embeddings"),
+            (cfg.lanes != 1, "several lanes"),
+            (cfg.spec.as_ref().is_some_and(|s| !matches!(s.method, SpecMethod::DFlash2 { .. })), "a drafter but DFlash2"),
+            (cfg.moe_form == crate::verified::IkMoeForm::IkMoeDense, "the dense form of the experts (--moe-form dense)"),
+            (cfg.moe_cache_mb + cfg.moe_cache_host_mb > 0, "an expert cache"),
+        ];
+        if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
+            return Err(format!("Direct Qwen3.6 with routed experts does not support {what} yet"));
+        }
+    }
+    if cfg.vision_max_patches > 0 && cfg.lanes > 1 {
+        return Err(format!("Direct {what} does not support images in several lanes yet"));
     }
     if embeds {
         let missing = [
-            (fp8, "FP8 weights"),
             (kv8(cfg.kv_dtype), "FP8 K/V"),
             (cfg.lanes != 1, "several lanes"),
-            (cfg.vision_max_patches > 0, "images"),
             (super::commands::measured(&model), "this model"),
         ];
         if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
@@ -382,7 +416,7 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         }
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
-            (cfg.vision_max_patches > 0, "images"),
+            (cfg.vision_max_patches > 0 && !embeds, "images (--no-vision, or --model-vision <id>=off, serves its text)"),
         ];
         let missing: Vec<_> = missing.iter().filter(|(on, _)| *on).map(|(_, what)| *what).collect();
         if !missing.is_empty() {
@@ -402,19 +436,33 @@ fn embeds(model: &ModelSpec, cfg: &EngineConfig) -> bool {
     model.is_embedding || cfg.embed_mode
 }
 
-fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
+pub(super) fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
     if seeded(cfg) {
         let (width, model) = seed(cfg)?;
         return Ok((Proposals::Seed { width }, vec![width], model));
     }
     if cfg.spec.is_none() {
         let model = plain_descriptor(cfg)?;
-        let source = if model.is_embedding { Proposals::Embed } else { Proposals::Plain };
+        let source = match model.is_embedding {
+            true => Proposals::Embed { deep: vision(cfg)?.map_or(0, |vs| vs.deepstack.len()) },
+            false => Proposals::Plain,
+        };
         return Ok((source, vec![], model));
     }
-    let (draft, widths, model, dc) = descriptor(cfg)?;
+    let (draft, widths, model, block) = descriptor(cfg)?;
     let draft = draft.to_path_buf();
-    Ok((Proposals::DSpine { draft, dc }, widths, model))
+    Ok((Proposals::Drafter { draft, block }, widths, model))
+}
+
+/// The vision tower of a load that takes images.
+fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
+    let vs = (cfg.vision_max_patches > 0).then(|| VisionSpec::from_model_dir(&cfg.model_dir)).transpose()?;
+    if let Some(vs) = &vs {
+        if !embeds(&crate::engine::model_spec(&cfg.model_dir)?, cfg) {
+            vs.without_deepstack("Direct text generation")?;
+        }
+    }
+    Ok(vs)
 }
 
 /// The target of a load without a drafter.
@@ -441,24 +489,42 @@ fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
     super::commands::measured(model) || cfg.step.draft_fp8.unwrap_or_else(|| table.is_file())
 }
 
-pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, DSpineCfg)> {
+pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
     let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
     let (draft, widths) = admit(cfg, setup)?;
-    let model = target(cfg, "DSpine")?;
-    let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
-    if cfg.verbose && fp8 != model.fp8_weights {
-        eprintln!("[gaudium] Direct DSpine: the drafter runs BF16 weights beside the FP8 model");
-    }
-    let mut dc = DSpineCfg::from_json(
-        &fs::read_to_string(draft.join("config.json"))
-            .map_err(|e| format!("Direct drafter: {e}"))?,
-    )?;
-    dc.fp8 = fp8;
-    dc.fp8_head = fp8;
-    dc.nvd = if fp8 { model.vocab } else { 0 };
-    super::plan_context(&mut dc, cfg.max_ctx)?;
-    dc.check_target(&model)?;
-    Ok((draft, widths, model, dc))
+    let bf16 = |model: &ModelSpec, name: &str| {
+        if cfg.verbose && model.fp8_weights {
+            eprintln!("[gaudium] Direct {name}: the drafter runs BF16 weights beside the FP8 model");
+        }
+    };
+    let (model, mut block) = if matches!(setup.method, SpecMethod::DFlash2 { .. }) {
+        if cfg.step.draft_fp8 == Some(true) {
+            return Err("a Direct DFlash2 drafter runs BF16 weights only".into());
+        }
+        if cfg.step.draft_lookup.unwrap_or(0) != 0 {
+            return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
+        }
+        let model = target(cfg, "DFlash2")?;
+        bf16(&model, "DFlash2");
+        (model, Drafter::dflash2(draft)?)
+    } else {
+        let model = target(cfg, "DSpine")?;
+        let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
+        if !fp8 {
+            bf16(&model, "DSpine");
+        }
+        let mut dc = DSpineCfg::from_json(
+            &fs::read_to_string(draft.join("config.json"))
+                .map_err(|e| format!("Direct drafter: {e}"))?,
+        )?;
+        dc.fp8 = fp8;
+        dc.fp8_head = fp8;
+        dc.nvd = if fp8 { model.vocab } else { 0 };
+        (model, Drafter::DSpine(dc))
+    };
+    block.plan(cfg.max_ctx)?;
+    block.check_target(&model)?;
+    Ok((draft, widths, model, block))
 }
 // TODO(rusty-bends-overhaul): classify each physical field once, independent
 // of the number of logical views. The full plan includes page and line gaps.
@@ -490,7 +556,7 @@ pub(super) fn report(
             (
                 CatWeights,
                 if draft {
-                    "DSpine weights"
+                    "drafter weights"
                 } else {
                     "target weights"
                 },
@@ -500,7 +566,7 @@ pub(super) fn report(
             if super::layout::kv(name) {
                 (
                     CatKv,
-                    if draft { "DSpine KV" } else { "target KV" },
+                    if draft { "drafter KV" } else { "target KV" },
                     l.state_end,
                 )
             } else {
@@ -512,7 +578,7 @@ pub(super) fn report(
                 if name == super::reuse::BACKUP {
                     "resident prefix"
                 } else if draft {
-                    "DSpine workspace"
+                    "drafter workspace"
                 } else {
                     "step workspace"
                 },
@@ -579,7 +645,7 @@ pub(super) fn report(
         CatOther,
         "SCAL setup",
         "setup",
-        plan.allocation_bytes() - plan.shared_bytes(),
+        super::runtime::setup_bytes(l, plan),
     );
     r.add(
         CatOther,
@@ -592,7 +658,7 @@ pub(super) fn report(
         .try_fold(0u64, |a, b| a.checked_add(*b))
         .ok_or("Direct ledger overflow")?;
     if r.totals() != ledger || !r.matches_plan(total) {
-        return Err("Direct DSpine memory plan mismatch".into());
+        return Err("Direct Qwen3 memory plan mismatch".into());
     }
     Ok(r)
 }
@@ -632,7 +698,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     if cfg.direct_tall.is_some() {
         return Ok(cfg.clone());
     }
-    if matches!(proposals(cfg)?.0, Proposals::Embed) {
+    if matches!(proposals(cfg)?.0, Proposals::Embed { .. }) {
         // every text is read once, so none is kept; a long context always has the 512-row tiles
         return Ok(EngineConfig {
             prefix_slots: 0,
@@ -655,55 +721,26 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     let fp8 = proposals(cfg)?.2.fp8_weights;
     // (parking is logged by the plan of the load itself, which follows)
     use crate::engine::direct_prefix::quietly;
-    settle(cfg, fp8, super::reuse::usable, |c| quietly(|| largest_plan(c, nic)), |c| quietly(|| Ok(park_told(c, nic)?.0)))
+    // A plan takes seconds, and settling asks for some of them again. The configurations it asks for
+    // differ in these four alone.
+    // TODO(rusty-bends-overhaul): the bytes given for a configuration are those of its own plan.
+    let made = std::cell::RefCell::new(std::collections::BTreeMap::<_, Reply<u64>>::new());
+    let plan = |c: &EngineConfig| {
+        let key = (c.direct_tall, c.prefix_slots, c.park.is_some(), c.park_told);
+        if let Some(done) = made.borrow().get(&key) {
+            return done.clone();
+        }
+        let bytes = quietly(|| largest_plan(c, nic));
+        made.borrow_mut().insert(key, bytes.clone());
+        bytes
+    };
+    settle(cfg, fp8, super::reuse::usable, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
 }
 
-/// `cfg` for several lanes. Beside the context asked for come one kept prompt position a lane, if any
-/// are asked for, then the 512-row prompt tiles, then the other kept positions: without one a
-/// follow-up reads its whole chat again. A context the card has no room for is refused with the
-/// largest one that fits. `card`: the HBM a load may plan.
-// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs and
-// kept positions does not fit, and the one named instead fits.
+/// `cfg` for several lanes ([`direct_lanes::lanes_config`]).
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
-    let with = |max_ctx: u64, tall: bool, prefix_slots: u64| EngineConfig {
-        max_ctx,
-        direct_tall: Some(tall),
-        prefix_slots,
-        park: None,
-        prompt_store: None,
-        probes_file: None,
-        ..cfg.clone()
-    };
-    let fits = |max_ctx, tall, kept| plan(&with(max_ctx, tall, kept)).is_ok_and(|n| n <= card);
     let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
-    let may = runtime::may_be_tall(cfg.max_ctx);
-    let some = [true, false].into_iter().flat_map(|tall| (1..=asked).rev().map(move |kept| (tall, kept)));
-    for (tall, kept) in some.chain([(true, 0), (false, 0)]).filter(|c| may || !c.0) {
-        if fits(cfg.max_ctx, tall, kept) {
-            if kept < asked {
-                crate::engine::direct_prefix::note(format!(
-                    "[gaudium] Direct lanes prefix cache: {kept} of {asked} kept prompt positions a lane fit beside {} lanes of {} positions{}",
-                    cfg.lanes, cfg.max_ctx, if kept == 0 { ", so every request reads its whole prompt" } else { "" },
-                ));
-            }
-            return Ok(with(cfg.max_ctx, tall, kept));
-        }
-    }
-    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-    let why = match plan(&with(cfg.max_ctx, false, 0)) {
-        Ok(n) => format!("they need {:.2} GiB of HBM and a load may take {:.2}", gib(n), gib(card)),
-        Err(e) => e,
-    };
-    let (mut low, mut high) = (0, cfg.max_ctx / KV_CHUNK);
-    while high - low > 1 {
-        let mid = (low + high) / 2;
-        if fits(mid * KV_CHUNK, false, 0) { low = mid } else { high = mid }
-    }
-    let least = if low == 0 { "no context fits that many lanes".into() } else {
-        let ctx = low * KV_CHUNK;
-        format!("the largest context that fits is {ctx} positions a lane ({} in total)", ctx * cfg.lanes)
-    };
-    Err(format!("{} lanes of {} positions do not fit: {why}; {least}", cfg.lanes, cfg.max_ctx))
+    crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
 
 /// The context comes first, then the 512-row prompt tiles of BF16 weights, then the default kept
@@ -791,13 +828,18 @@ pub(crate) fn load_with_transport(
     let cfg = &kept_config(cfg, nic.is_some())?;
     let (source, widths, model) = proposals(cfg)?;
     let seed = source.seed().is_some();
+    let proposed = match &source {
+        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
+        // (a seed has no drafter checkpoint of its own)
+        _ => ("dfusion", None),
+    };
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
-    let calib = Calibration::of(cfg, model.fp8_weights)?.map(Calibration::keeping_mlp);
+    let calib = Calibration::of(cfg, model.fp8_weights)?.map(|c| if model.is_moe() { c } else { c.keeping_mlp() });
     if cfg.verbose && !model.bf16_mlp.is_empty() {
         eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of layers {:?} stay in BF16, as the activation table says", model.bf16_mlp);
     }
@@ -837,10 +879,12 @@ pub(crate) fn load_with_transport(
         model,
         vision,
         pending: vec![],
+        pending_texts: vec![],
         last: None,
         prefix: None,
         widths,
         seed,
+        proposed,
         ready,
         tx: Some(tx),
         owner: Some(owner),
@@ -904,7 +948,7 @@ pub(crate) fn request_widths(
             .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
     if p.sample_check || p.steer.is_some() {
         return Err(
-            "Direct DSpine uses target sampling without sampling checks or steering".into(),
+            "Direct speculation uses target sampling without sampling checks or steering".into(),
         );
     }
     if matches!((p.spec_k,p.force_draft_k),(Some(a),Some(b))if a!=b) {
@@ -914,7 +958,7 @@ pub(crate) fn request_widths(
     // (a load without a drafter has no width to choose)
     let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty();
     if pin.is_some_and(|k| k != 0 && (plain || !choices.contains(&k))) {
-        return Err("request needs a loaded Direct DSpine width".into());
+        return Err("request needs a loaded Direct draft width".into());
     }
     let mut allowed = if plain {
         vec![]
@@ -1007,7 +1051,8 @@ impl GenEngine for Engine {
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(stopped()));
         let (reply, answer) = mpsc::sync_channel(1);
-        let job = runtime::Embedding { texts: inputs.to_vec(), opts: opts.clone(), stop: stop.clone(), reply };
+        let images = std::mem::take(&mut self.pending_texts);
+        let job = runtime::Embedding { texts: inputs.to_vec(), images, opts: opts.clone(), stop: stop.clone(), reply };
         if self.tx.as_ref().ok_or("closed Direct owner")?.send(Ask::Embed(job)).is_err() {
             self.tx.take();
             return Err("Direct owner unavailable".into());
@@ -1044,16 +1089,11 @@ impl GenEngine for Engine {
     }
     fn spec_info(&self) -> Option<SpecInfo> {
         (!self.widths.is_empty()).then(|| SpecInfo {
-            method: if self.seed { "dfusion" } else { "dspine" },
+            method: self.proposed.0,
             draft_k: self.widths.clone(),
             samples: true,
             tree: None,
-            // A seed has no drafter checkpoint of its own.
-            drafter_matrix: (!self.seed).then_some(if self.model.fp8_weights {
-                SynDataType::Fp8_143
-            } else {
-                SynDataType::Bf16
-            }),
+            drafter_matrix: self.proposed.1,
         })
     }
     fn vision_spec(&self) -> Option<&VisionSpec> {
@@ -1067,6 +1107,13 @@ impl GenEngine for Engine {
         self.pending = images;
         Ok(())
     }
+    fn set_embed_images(&mut self, images: Vec<Vec<PreparedImage>>) -> Reply<()> {
+        if self.vision.is_none() && images.iter().any(|own| !own.is_empty()) {
+            return Err("Direct vision is disabled".into());
+        }
+        self.pending_texts = images;
+        Ok(())
+    }
     fn last_vision_report(&self) -> Option<VisionReport> {
         self.last.clone()
     }
@@ -1077,7 +1124,8 @@ impl GenEngine for Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
-        if self.model.is_embedding {
+        // (a calibration pass reads its prompt and generates nothing)
+        if self.model.is_embedding && self.calib.is_none() {
             return Err("embedding model does not support text generation; use /v1/embeddings or --embed".into());
         }
         self.last = None;

@@ -1,6 +1,7 @@
 //! The pinned shapes consumed by one Qwen3.8 dense lane. Each row count,
 //! replay mode and post-projection table is a separate launch contract.
 use super::abi::{pin, signature, space, Program};
+use crate::engine::direct_dflash2;
 use g2cf_exec::tpc::{
     Element::*,
     Operand::{Input, Output},
@@ -18,14 +19,14 @@ pub(super) const ATTN_PREP_PIN:[u8;48]=pin("29b93d4862ef2f686b620a8681a56ebfa00b
 // Prompt rows: every TPC takes a block of rows of all 28 head points.
 const ATTN_PREPR_PIN:[u8;48]=pin("ecf9bddc555901172e6925eca1460131acd7ac88a7e256c4a62d3ec2c5548c104b547f60a252bd41f2657f9819a6537c");
 pub(super) const ATTN_SOFTMAX_CHUNKX_PIN:[u8;48]=pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb");
-const DF_ATTN_PREP_PIN:[u8;48]=pin("99ed7852bf1900f10836d191d37f854fb8d948df4ebb89bbc15b2b67370ef8d431ba54881bb53199a0bc0e8be22e39e0");
-const DF_CTX_PIN:[u8;48]=pin("2c544ef32307d00f474bfa1955571d6f0949beb60ca81d2e1b5e978746bd50a3b6b1b67a0d54d7e8f581cf4c8253faf2");
-const DF_IDS_PIN:[u8;48]=pin("943dbaafa851ec38a2a43bedd089f8da37c950cb40222cd5be5976bb573588d827cafcccb3a66a2a5970f809313340f3");
-const DF_NEXT_PIN:[u8;48]=pin("c5156e9ee59fe3375671b27c9a3c5da76dd976403a54d3b3680bd3803ae5ea34e4dc4e91e9112cd7dd487748ec906391");
-const DF_POST_PIN:[u8;48]=pin("6bbd2afc23d057ba31f99c2373fbfa6f5c6fa35dcbb81b90d140be17a2b565ee716c196d0ebfc96d0440ccb7b611d5e5");
-const DF_TOPK1_PIN:[u8;48]=pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8");
-const DF_TOPK2_PIN:[u8;48]=pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");
-const DF_WALK_PIN:[u8;48]=pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951");
+const DF_ATTN_PREP_PIN:[u8;48]=direct_dflash2::ATTN_PREP.1;
+const DF_CTX_PIN:[u8;48]=direct_dflash2::CTX.1;
+const DF_IDS_PIN:[u8;48]=direct_dflash2::IDS.1;
+const DF_NEXT_PIN:[u8;48]=direct_dflash2::NEXT.1;
+const DF_POST_PIN:[u8;48]=direct_dflash2::POST.1;
+const DF_TOPK1_PIN:[u8;48]=direct_dflash2::TOPK1.1;
+const DF_TOPK2_PIN:[u8;48]=direct_dflash2::TOPK2.1;
+const DF_WALK_PIN:[u8;48]=direct_dflash2::WALK.1;
 const DIRECT_SWI_PIN:[u8;48]=pin("7b61736b36c88d5528802d295fd6a02cda3c171e30a5bc325d5a79c0fa9d3ff4debf735cc599302dc4a9460ae595e78d");
 const DIRECT_CHSCALE_PIN:[u8;48]=pin(crate::engine::direct_fp8::CHSCALE_PIN);
 const DIRECT_DF_ADD_PIN:[u8;48]=pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d");
@@ -39,7 +40,7 @@ const DS_FINISH_PIN:[u8;48]=pin("62068e95b885142aab91b48b24b6633b9e7cc6b40bbe71b
 const DS_MSG_PIN:[u8;48]=pin("e8330e3d69527b6ff104d13fbf4b2bc72a4ac0e884a5beb0cc9ee7696c5a1bb64bbb44da29c6418458e0f8128ea9ef79");
 const DS_READ_PIN:[u8;48]=pin("116794f95d135be712c0c47269cdd5f219a4342743a193941f3aed47e1ea174962dde5f7c4f1f8f1a739c3391357d9e9");
 const DS_SCORE_PIN:[u8;48]=pin("dc33565a87d2bfc8031586a417215653c81d722054f024dc6c674ab280317b6c5456294510f27013ba5aa0f9fb50de69");
-const DS_SOFTMAX_PIN:[u8;48]=pin("97320d1ce18e2045de693cd0a7d6bc267f5a1fd855979c1074ca901fd8ee4bed0f356af5ac3c58a4bc304b33f678ed86");
+const DS_SOFTMAX_PIN:[u8;48]=direct_dflash2::SOFTMAX.1;
 pub(super) const GA_ARGMAX_PIN:[u8;48]=pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7");
 pub(super) const GA_RMSNORM_PIN:[u8;48]=pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161");
 const GDN_F32R_PIN:[u8;48]=pin("8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b");
@@ -263,7 +264,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(512u32),
 ];
 
-pub(super) mod made;
+pub(in super::super) mod made;
 mod paged;
 pub(super) use paged::{fold, LISTED_FOLD};
 

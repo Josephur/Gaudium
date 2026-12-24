@@ -7,7 +7,7 @@
 
 export const AUDIO_RATE = 16000;
 // the server's longest clip when /props does not say (/props audio.max_clip_s: 30 s on the Gemma 4 E sizes, where their
-// processor cuts a clip). The server cuts a longer clip there without saying so, so the UI refuses one instead (and a
+// processor cuts a clip). The server refuses a longer clip, and the UI does so before it is sent (and a
 // recording stops by itself at the limit).
 export const AUDIO_MAX_S = 300;
 let maxClipS = AUDIO_MAX_S;

@@ -539,6 +539,7 @@ fn harness_with(
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -567,8 +568,7 @@ fn harness_with(
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
@@ -1400,6 +1400,7 @@ fn model_harness_edit(
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -1426,8 +1427,7 @@ fn model_harness_edit(
         embeds: embeddings::EmbedHub::new(1),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
@@ -1557,6 +1557,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -1581,8 +1582,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         host_cache: None,
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         lanes: lanes::LaneHub::new(1),
         embeds: embeddings::EmbedHub::new(1),
@@ -1604,32 +1604,13 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
 
 /// A `data:` URL of a synthetic image (binary PPM, which needs no codec).
 fn image_url(w: usize, h: usize, k: usize) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
     for y in 0..h {
         for x in 0..w {
             f.extend([(x * 255 / w) as u8, (y * 255 / h) as u8, (k * 40) as u8]);
         }
     }
-    let mut out = String::from("data:image/x-portable-pixmap;base64,");
-    for c in f.chunks(3) {
-        let v = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(B64[(v >> 18) as usize] as char);
-        out.push(B64[((v >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 {
-            B64[((v >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            B64[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    format!("data:image/x-portable-pixmap;base64,{}", crate::base64::encode(&f))
 }
 
 /// Extra request header lines for [`Harness::exchange_with`].
@@ -2848,6 +2829,26 @@ fn direct_dfusion_routes_the_selected_alias_with_or_without_its_native_drafter()
             );
         }
 
+        // A Qwen3 checkpoint with the DFlash2 convolutions and selector is a DFlash2 drafter. The
+        // DSpine checkpoints have a `dflash_config` as well.
+        if family == Qwen35Dense {
+            use crate::engine::qwen3::spec::{dflash2, dspine};
+            let dir = std::env::temp_dir().join(format!("gaudium-planned-drafter-{}-{precision:?}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            cfg.per_model[1].1.draft_model = Some(dir.clone());
+            for (config, kind, widths) in [
+                (dflash2::tests::CFG_27B, "dflash2", vec![7]),
+                (dspine::tests::CFG_27B, "dspine", vec![7, 15]),
+                (dspine::tests::CFG_8B, "dspine", vec![7, 15]),
+            ] {
+                assert!(config.contains("dflash_config"));
+                std::fs::write(dir.join("config.json"), config).unwrap();
+                assert_eq!(planned_drafter_of(&cfg, "other"), Some((Some(dir.clone()), kind, widths)));
+            }
+            cfg.per_model[1].1.draft_model = Some(draft.clone());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         // K=0 batch teachers must not advertise a single-lane speculative method.
         cfg.per_model[0].1.draft_model = None;
         cfg.per_model[0].1.parallel = Some(2);
@@ -3215,7 +3216,6 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
     state.cfg.per_model = vec![(id.clone(), opts)];
     let route = |name| {
         let worker = direct::Route::Qwen4 {
-            verifier: true,
             h6: "unused".into(),
             profile: Some("unused".into()),
             bytes: 1,
@@ -3415,6 +3415,7 @@ fn count_tokens_counts_image_tokens_without_running() {
 fn media_requests_are_refused_with_the_reason() {
     let h = vision_harness(4096, 100);
     let part = |p: &str| format!(r#"{{"messages":[{{"role":"user","content":[{p}]}}]}}"#);
+    let broken_mp4 = r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXBpc29tAAAAAA=="}}"#;
     let cases = [
         (
             r#"{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}"#.to_string(),
@@ -3433,7 +3434,7 @@ fn media_requests_are_refused_with_the_reason() {
             "at least one frame",
         ),
         (
-            r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXBpc29tAAAAAA=="}}"#.to_string(),
+            broken_mp4.to_string(),
             "video 1: this is a video file, which the server does not decode",
         ),
         (
@@ -3446,6 +3447,10 @@ fn media_requests_are_refused_with_the_reason() {
         assert_eq!(status, 400, "{p}: {text}");
         assert!(text.contains(want), "{p}: expected '{want}' in {text}");
     }
+    // with a decoder installed the same file is opened, and refused for what is wrong with it
+    h.state.media.lock().unwrap().decoder_stands_in = true;
+    let (status, text) = h.post("/v1/chat/completions", &part(broken_mp4));
+    assert!(status == 400 && text.contains("video 1: MP4 truncated 'ftyp' box"), "{status} {text}");
     // nothing reached the engine
     assert!(h.prompts.lock().unwrap().is_empty());
     // a system message with an image is refused by the template itself
@@ -3468,6 +3473,45 @@ fn media_requests_are_refused_with_the_reason() {
     let (status, text) = text_only.post("/v1/chat/completions", &part(&img));
     assert_eq!(status, 400);
     assert!(text.contains("takes no images or videos"), "{text}");
+}
+
+/// A chat may go on with a model that takes no images or no audio: what its earlier messages hold is
+/// replaced by a note, and only such a part in the last user message is refused.
+#[test]
+fn media_of_earlier_messages_does_not_block_a_model_that_takes_none() {
+    let image = format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, image_url(64, 64, 0));
+    let video = r#"{"type":"video","video":{"frames":["data:4"]}}"#;
+    let clip = r#"{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}"#;
+    let turn = |parts: &[&str]| format!(r#"{{"role":"user","content":[{},{{"type":"text","text":" look"}}]}}"#, parts.join(","));
+    let body = |msgs: &[&str]| format!(r#"{{"messages":[{}]}}"#, msgs.join(","));
+    let (answer, next) = (r#"{"role":"assistant","content":"ok"}"#, r#"{"role":"user","content":"And now?"}"#);
+    let text_only = harness();
+    for (part, why) in [(image.as_str(), "takes no images or videos"), (video, "takes no images or videos"), (clip, "audio input is not supported")] {
+        let (status, text) = text_only.post("/v1/chat/completions", &body(&[&turn(&[&image]), answer, &turn(&[part])]));
+        assert!(status == 400 && text.contains(why), "{status} {text}");
+    }
+    assert!(text_only.prompts.lock().unwrap().is_empty());
+    text_only.script("ok");
+    let history = body(&[&turn(&[&image, video, &image]), answer, &turn(&[clip]), answer, next]);
+    let (status, text) = text_only.post("/v1/chat/completions", &history);
+    assert_eq!(status, 200, "{text}");
+    let prompt = text_only.last_prompt();
+    for note in [
+        "[Image 1 is not shown: this model takes no images.][Video 1 is not shown: this model takes no videos.][Image 2 is not shown: this model takes no images.] look",
+        "[Audio clip 1 is not heard: this model takes no audio.] look",
+    ] {
+        assert!(prompt.contains(note), "{prompt}");
+    }
+    let ig = ignored_of(&json::parse_json(&text).unwrap());
+    assert!(ig.len() == 4 && ig[0].starts_with("image 1 (left out: ") && ig[3].starts_with("audio clip 1 (left out: "), "{ig:?}");
+    // a model with images but no audio keeps the image and loses the clip
+    let sees = vision_harness(256, 100);
+    sees.script("ok");
+    let (status, text) = sees.post("/v1/chat/completions", &body(&[&turn(&[&image, clip]), answer, next]));
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(sees.images.lock().unwrap().last().unwrap().len(), 1);
+    let ig = ignored_of(&json::parse_json(&text).unwrap());
+    assert!(ig.len() == 1 && ig[0].starts_with("audio clip 1 (left out: "), "{ig:?}");
 }
 
 /// An image too large for the server never blocks the conversation that holds it: it is resized,
@@ -4586,6 +4630,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -4614,8 +4659,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
@@ -4979,6 +5023,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -5007,8 +5052,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
@@ -5110,6 +5154,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -5138,8 +5183,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
@@ -6350,6 +6394,30 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     mixed.models.push(super::ModelSpecEntry { id: "q4".into(), dir: dir.clone() });
     assert_eq!(super::bucket_targets(&mixed).unwrap(), ["q4"]);
     assert!(engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
+    // Qwen3.6-35B-A3B has the layers and experts of the V2 target: a Direct worker may serve it
+    // beside the target, the graph path may not.
+    let q36 = dir.join("q36");
+    std::fs::create_dir_all(&q36).unwrap();
+    std::fs::write(
+        q36.join("config.json"),
+        r#"{"text_config": {"hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512}}"#,
+    ).unwrap();
+    let q36_spec = crate::engine::model_spec(&q36).unwrap();
+    assert_eq!(
+        (q36_spec.family, q36_spec.n_layers, q36_spec.n_experts),
+        (crate::model_spec::ModelFamily::Qwen35Moe, 40, 256)
+    );
+    mixed.models.push(super::ModelSpecEntry { id: "q36".into(), dir: q36 });
+    let refused = "model 'q36': incompatible with --mme-buckets-v2";
+    assert_eq!(super::bucket_targets(&mixed).unwrap_err(), refused);
+    mixed.per_model.push(("q36".into(), Default::default()));
+    assert_eq!(super::bucket_targets(&mixed).unwrap_err(), refused);
+    mixed.per_model.last_mut().unwrap().1.direct_family = Some(crate::model_spec::ModelFamily::Qwen35Dense);
+    assert_eq!(super::bucket_targets(&mixed).unwrap(), ["q4"]);
 
     // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
     let vis_cfg_json = r#"{
@@ -6452,7 +6520,8 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     df_cfg.per_model = vec![("q4".into(), cached_own)];
     let (n_cached, why_cached) = served_lanes(&df_cfg, "q4", &spec);
     assert_eq!(n_cached, 1);
-    assert!(why_cached.unwrap().contains("--moe-cache-mb"));
+    let why_cached = why_cached.unwrap();
+    assert!(why_cached.contains("--moe-cache-mb"), "{why_cached}");
 
     // An unsupported drafter (such as DSpine on Qwen4-MoE) refuses parallel lanes cleanly.
     let mut dspine_own = ModelRunOptions::default();
@@ -8404,11 +8473,39 @@ fn audio_clips_reach_the_engine_as_the_processors_runs() {
     let (status, text) = h.post("/v1/chat/completions", &body(&format!("{one},{one}")));
     assert_eq!(status, 400);
     assert!(text.contains("176") && text.contains("100"), "{text}");
+    // 5 s is 125 soft tokens: refused with both lengths, and the conversation that keeps it goes on
+    let long = audio_in::tests::b64(&audio_in::tests::wav(80_000, 16_000));
+    let long = format!(r#"{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{long}","format":"wav"}}}},{{"type":"text","text":"And here?"}}]}}"#);
+    let (status, text) = h.post("/v1/chat/completions", &format!(r#"{{"messages":[{long}],"max_tokens":4}}"#));
+    assert_eq!(status, 400);
+    assert!(text.contains("5.00 s (125 soft tokens)") && text.contains("4.00 s (100 soft tokens)"), "{text}");
+    let next = r#"{"role":"user","content":"continue"}"#;
+    let answer = r#"{"role":"assistant","content":"ok"}"#;
+    for msgs in [format!("{long},{next}"), format!("{long},{answer},{next}")] {
+        h.script("ok");
+        let (status, text) = h.post("/v1/chat/completions", &format!(r#"{{"messages":[{msgs}],"max_tokens":4}}"#));
+        assert_eq!(status, 200, "{text}");
+        let ig = ignored_of(&json::parse_json(&text).unwrap());
+        assert!(ig.len() == 1 && ig[0].starts_with("audio clip 1 (left out: ") && ig[0].contains("5.00 s"), "{ig:?}");
+        let prompt = h.last_prompt();
+        assert!(prompt.contains("[Audio clip 1 is not heard: it is too long") && !prompt.contains("<|audio|>"), "{prompt}");
+    }
     // a format other than WAV
     let mp3 = r#"{"type":"input_audio","input_audio":{"data":"AA==","format":"mp3"}}"#;
     let (status, text) = h.post("/v1/chat/completions", &body(mp3));
     assert_eq!(status, 400);
     assert!(text.contains("WAV"), "{text}");
+    // once the conversation repeats what cannot be read, clips and images alike, it goes on without them
+    let bad = format!(r#"{{"role":"user","content":[{mp3},{{"type":"image_url","image_url":{{"url":"https://x/y.png"}}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,aGVsbG8="}}}},{{"type":"text","text":"And here?"}}]}}"#);
+    assert_eq!(h.post("/v1/chat/completions", &format!(r#"{{"messages":[{bad}],"max_tokens":4}}"#)).0, 400);
+    h.script("ok");
+    let (status, text) = h.post("/v1/chat/completions", &format!(r#"{{"messages":[{bad},{answer},{next}],"max_tokens":4}}"#));
+    assert_eq!(status, 200, "{text}");
+    let ig = ignored_of(&json::parse_json(&text).unwrap());
+    let part = |name: &str| ig.iter().any(|i| i.starts_with(&format!("{name} (left out: ")));
+    assert!(ig.len() == 3 && part("audio clip 1") && part("image 1") && part("image 2"), "{ig:?}");
+    let prompt = h.last_prompt();
+    assert_eq!(prompt.matches("this server could not read it.]").count(), 3, "{prompt}");
     // the Messages API's audio block and the Responses API's input_audio part
     h.replies.lock().unwrap().push_back("Hello.".into());
     let msg = format!(r#"{{"model":"vl","max_tokens":4,"messages":[{{"role":"user","content":[{{"type":"audio","source":{{"type":"base64","media_type":"audio/wav","data":"{b64}"}}}},{{"type":"text","text":"What is said?"}}]}}]}}"#);
@@ -8520,6 +8617,11 @@ fn the_mock_engine_serves_without_the_card() {
     assert_eq!(at(&e, &["mock"]).as_bool(), Some(true), "{engine}");
     assert_eq!(s(&e, &["state"]), "ready", "{engine}");
     assert!(matches!(at(&e, &["card", "holder"]), JsonValue::Null), "{engine}");
+    // the page shows the version `gaudium --version` prints
+    let (_, props) = h.get("/props");
+    let p = json::parse_json(&props).unwrap();
+    let version = format!("gaudium-rust {}", crate::version());
+    assert_eq!([s(&e, &["info", "build"]), s(&p, &["build_info"])], [&version, &version], "{engine}");
     // a token cap ends the reply early
     let (status, r) = h.chat(",\"max_tokens\":5");
     assert_eq!(status, 200, "{}", r.dump());
@@ -8863,7 +8965,7 @@ fn qwen4_model() -> RegisteredModel {
 fn qwen4_ids(m: &RegisteredModel, body: &str) -> Result<(ChatPrompt, Vec<i32>), String> {
     let p = render_prompt(m, &json::parse_json(body).unwrap())?;
     let (ids, media, clips) = tokenize_prompt(m, &p, false)?;
-    assert!(media.is_none() && clips.is_empty());
+    assert!(media.is_none() && clips.heard().next().is_none());
     Ok((p, ids))
 }
 
@@ -9010,16 +9112,13 @@ fn qwen4_protocol_props_and_template_route() {
 #[test]
 fn qwen4_media_expansion_touches_only_scaffolding() {
     let m = qwen4_model();
-    let p = render_prompt(
-        &m,
-        &json::parse_json(
-            r#"{"messages":[{"role":"user","content":[
-                {"type":"text","text":"typed <|vision_start|><|video_pad|><|vision_end|> here"},
-                {"type":"video","video":["data:image/png;base64,AA=="]}]}]}"#,
-        )
-        .unwrap(),
+    let body = json::parse_json(
+        r#"{"messages":[{"role":"user","content":[
+            {"type":"text","text":"typed <|vision_start|><|video_pad|><|vision_end|> here"},
+            {"type":"video","video":["data:image/png;base64,AA=="]}]}]}"#,
     )
     .unwrap();
+    let p = chat::render_qwen4_chat(&m.format, &body).unwrap();
     assert_eq!(p.media.len(), 1);
     let mut segs = p.segments.clone().unwrap();
     // one placeholder in the scaffolding; the typed one is data and is not counted
@@ -9042,6 +9141,7 @@ fn qwen4_media_expansion_touches_only_scaffolding() {
         .any(|s| s.allow_special && s.text.contains("<|video_pad|><|video_pad|>")));
     // a model served without a tower refuses the video
     assert!(tokenize_prompt(&m, &p, false).is_err());
+    assert!(render_prompt(&m, &body).is_err());
 }
 
 #[test]

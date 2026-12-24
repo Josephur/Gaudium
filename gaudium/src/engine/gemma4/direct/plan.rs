@@ -204,7 +204,7 @@ pub(crate) struct Soft {
     pub(crate) values: Option<u32>,
     /// The width of the projection's rows.
     pub(crate) hid: u32,
-    /// Samples of a clip's soft token, on a load that takes audio.
+    /// Samples of a clip's soft token, on a load that takes audio without an encoder in front.
     pub(crate) samples: Option<u32>,
 }
 

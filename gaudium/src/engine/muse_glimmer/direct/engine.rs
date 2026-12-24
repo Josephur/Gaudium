@@ -59,7 +59,7 @@ type Teardown = Arc<Mutex<Option<String>>>;
 type Stats = Arc<Mutex<Option<PrefixStats>>>;
 
 /// The memory report's line of the kept prompt positions.
-const PREFIX_PART: &str = "kv-prefix";
+pub(super) const PREFIX_PART: &str = "kv-prefix";
 /// The memory report's line of the parked prompts.
 const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
@@ -88,7 +88,7 @@ fn layout_report(
     mem_report.add(
         crate::verified::HbmCat::CatKv,
         "kv-target",
-        "kv caches",
+        if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches" },
         layout.kv_bytes,
     );
     mem_report.add(
@@ -213,6 +213,9 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
     if cfg.park_told.is_some() {
         return Ok(cfg.clone());
     }
+    if cfg.lanes > 1 {
+        return lanes_beside(cfg, usable().unwrap_or(u64::MAX));
+    }
     // a prompt on disk is a kept position, so the load keeps one where it has room for it
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
     if prompt::slots(cfg) == 0 {
@@ -227,6 +230,20 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         Ok(plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx)?.1)
     })?;
     Ok(EngineConfig { prefix_slots, ..cfg.clone() })
+}
+
+/// `cfg` for several lanes ([`crate::engine::direct_lanes::lanes_config`]), whose prompt tiles have
+/// one width. `card`: the HBM a load may plan.
+fn lanes_beside(cfg: &EngineConfig, card: u64) -> Reply<EngineConfig> {
+    use super::batch::{lane_context, serving_bytes_batch_mode, LaneAttn};
+    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    let lanes = cfg.lanes as u32;
+    // (lanes without tiles read a prompt row by row: they keep nothing to go on from)
+    let tiles = matches!(lane_context(lanes, cfg.max_ctx)?, LaneAttn::Paged { .. });
+    let asked = if tiles { prompt::slots(cfg) } else { 0 };
+    crate::engine::direct_lanes::lanes_config(cfg, card, asked, false, |c| {
+        serving_bytes_batch_mode(lanes, c.max_ctx as u32, fp8, c.prefix_slots)
+    })
 }
 
 /// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
@@ -1030,7 +1047,16 @@ fn owner_loop(
     }
 
     let mut encoded = KeptImages::default();
-    while let Ok(mut req) = rx.recv() {
+    loop {
+        let idle = |stop: &mut dyn FnMut() -> bool| kept.idle(&mut resident.session, true, stop, &|| lease.before_program());
+        let mut req = match crate::engine::direct_host::next_request(&rx, idle) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(e) => {
+                record_failure(&load.teardown, &format!("Muse Glimmer host prompt copies: {e}"));
+                break;
+            }
+        };
         if let Err(e) = lease.before_program() {
             let _ = req.reply.send(Err(e));
             break;
@@ -1219,6 +1245,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
             cfg.lanes as u32,
             cfg.max_ctx as u32,
             fp8,
+            cfg.prefix_slots,
         );
     }
     let taps = tap_plan(cfg, profile)?;
@@ -1915,6 +1942,30 @@ mod tests {
         // a worker keeps what it was told
         c.park_told = Some((0, 0));
         assert_eq!(kept(&c, Some(0)), c.prefix_slots);
+    }
+
+    // Lanes keep positions as one lane does, beside the context they were asked for.
+    #[test]
+    fn the_kept_positions_of_lanes_give_way_to_their_context() {
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            let fp8 = matches!(precision, WeightPrecision::Fp8);
+            let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, ..cfg(2, None) };
+            let plan = |n| super::super::batch::serving_bytes_batch_mode(2, 131_072, fp8, n).unwrap();
+            for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(1), 1), (plan(1) - 1, 0), (plan(0), 0)] {
+                let kept = kept_beside(&c, false, || Some(card)).unwrap();
+                assert_eq!((kept.max_ctx, kept.prefix_slots), (131_072, n), "{card}");
+            }
+            let refused = kept_beside(&c, false, || Some(plan(0) - 1)).unwrap_err();
+            assert!(refused.contains("the largest context that fits is 114688 positions a lane"), "{refused}");
+            assert_eq!(kept_beside(&EngineConfig { prefix_slots: 0, ..c.clone() }, false, || None).unwrap().prefix_slots, 0);
+            // the admitted bytes are those of the plan, and a worker keeps what it was told
+            assert_eq!(serving_bytes_for(&c, false).unwrap(), plan(8));
+            let told = EngineConfig { park_told: Some((0, 0)), ..c.clone() };
+            assert_eq!(kept_beside(&told, false, || Some(0)).unwrap().prefix_slots, 8);
+        }
+        // lanes that read their prompts row by row go on from nothing
+        let single = EngineConfig { max_ctx: 4096, prefix_slots: 8, ..cfg(32, None) };
+        assert_eq!(kept_beside(&single, false, || None).unwrap().prefix_slots, 0);
     }
 
     // The drafter follows the target's format unless one was asked for, and

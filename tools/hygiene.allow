@@ -27,6 +27,10 @@ host:box.home.arpa
 email:ui/vendor/*
 # Made-up form values of the A2UI tests.
 email:ui/test/a2ui.test.mjs
+# The A2UI protocol's own examples and test cases (made-up addresses).
+email:third_party/a2ui-spec/*
+# One official case fills a form's password field with the word "secret".
+secret:third_party/a2ui-spec/cases.json
 
 # Vendored bundles larger than the size limit.
 size:ui/vendor/*

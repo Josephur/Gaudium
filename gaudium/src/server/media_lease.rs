@@ -12,14 +12,18 @@ struct Binding<'a>(&'a Mutex<MediaRuntime>);
 impl<'a> Binding<'a> {
     // TODO(rusty-bends-overhaul): A codec borrows exactly one live device
     // with a representable id. Never convert an invalid id to a new open.
-    fn attach(media: &'a Mutex<MediaRuntime>, id: Option<u32>) -> Result<Self, String> {
-        let id = id.ok_or("hardware media decode requires a resident Synapse device")?;
-        i32::try_from(id).map_err(|_| "invalid media device id")?;
+    fn attach(media: &'a Mutex<MediaRuntime>, id: Option<u32>, direct: bool) -> Result<Self, String> {
         let mut rt = media.lock().unwrap();
-        if rt.shared_syn_device_id.is_some() {
+        if rt.is_bound() {
             return Err("media decoder already bound".into());
         }
-        rt.set_shared_device_id(Some(id));
+        if direct {
+            rt.borrow_cores()?;
+        } else {
+            let id = id.ok_or("hardware media decode requires a resident Synapse device")?;
+            i32::try_from(id).map_err(|_| "invalid media device id")?;
+            rt.set_shared_device_id(Some(id));
+        }
         Ok(Self(media))
     }
 }
@@ -29,7 +33,7 @@ impl Drop for Binding<'_> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_shared_device_id(None);
+            .unbind();
         // The media library operates independently of the Direct SDK.
         crate::signals::reassert();
     }
@@ -48,35 +52,41 @@ fn confirm(
 }
 
 impl AppState {
+    /// Decodes a request's media. An error comes with its HTTP status: 503 when the card or the
+    /// model is the reason, 400 when the media is. `gone` tells that nobody waits
+    /// for the request any more, which ends the work.
     pub(super) fn decode_on_resident(
         &self,
         idx: usize,
         prompt: &ChatPrompt,
         ids: &[i32],
         sizes: &RequestMedia,
-    ) -> Result<RequestMedia, String> {
+        gone: &dyn Fn() -> bool,
+    ) -> Result<RequestMedia, (u16, String)> {
+        let busy = |e: String| (503, e);
         // Hold the same exclusion as generation and park. Release the slot
         // mutex promptly so status and cancellation remain responsive.
         let _op = self.card_op.lock().unwrap();
         let id = {
             let slot = self.slot.lock().unwrap();
             if slot.lifecycle != Lifecycle::Ready(idx) || slot.resident_idx != Some(idx) {
-                return Err("model is no longer resident for media decode".into());
+                return Err(busy("model is no longer resident for media decode".into()));
             }
             slot.engine.as_ref().and_then(|e| e.media_device_id())
         };
-        let _binding = Binding::attach(&self.media, id)?;
+        let _binding = Binding::attach(&self.media, id, self.is_direct(idx)).map_err(busy)?;
         let (actual, pixels, _) = tokenize_prompt_with_media(
             &self.models[idx],
             prompt,
             true,
-            Some(DecodePass::Routed(&self.media)),
-        )?;
-        let pixels = pixels.ok_or("missing media after hardware decode")?;
-        confirm((ids, sizes), (&actual, &pixels))?;
+            Some(DecodePass::Routed(&self.media, gone)),
+        )
+        .map_err(|e| (if self.media.lock().unwrap().card_failed() { 503 } else { 400 }, e))?;
+        let pixels = pixels.ok_or_else(|| busy("missing media after hardware decode".into()))?;
+        confirm((ids, sizes), (&actual, &pixels)).map_err(busy)?;
         if self.cfg.verbose {
             eprintln!(
-                "[server] media prepared on the resident Synapse device, {} tower inputs",
+                "[server] media prepared on the resident model's card, {} tower inputs",
                 pixels.counts().inputs
             );
         }
@@ -95,12 +105,14 @@ mod tests {
             ..Default::default()
         };
         let rt = Mutex::new(MediaRuntime::init(&cfg, Some(0), 32).unwrap());
-        assert!(Binding::attach(&rt, None).is_err());
-        assert!(Binding::attach(&rt, Some(u32::MAX)).is_err());
+        assert!(Binding::attach(&rt, None, false).is_err());
+        // no Direct worker has a card open here
+        assert!(Binding::attach(&rt, None, true).is_err());
+        assert!(Binding::attach(&rt, Some(u32::MAX), false).is_err());
         assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
         let failed_decode = || -> Result<(), String> {
-            let _binding = Binding::attach(&rt, Some(0))?;
-            assert!(Binding::attach(&rt, Some(1)).is_err());
+            let _binding = Binding::attach(&rt, Some(0), false)?;
+            assert!(Binding::attach(&rt, Some(1), false).is_err());
             assert_eq!(
                 rt.lock().unwrap().session_options().shared_syn_device_id,
                 Some(0)
@@ -109,7 +121,7 @@ mod tests {
         };
         assert_eq!(failed_decode().unwrap_err(), "decode failed");
         assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
-        drop(Binding::attach(&rt, Some(1)).unwrap());
+        drop(Binding::attach(&rt, Some(1), false).unwrap());
         assert_eq!(rt.lock().unwrap().shared_syn_device_id, None);
     }
 

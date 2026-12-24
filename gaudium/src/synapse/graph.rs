@@ -119,6 +119,8 @@ pub struct GraphBuilder {
     /// [fp8] The quantisable weight matrices of this graph are `fp8_143` (`engine/fp8_graph.rs`).
     /// A build-time switch only: the tensors and nodes it leads to are what the fingerprint covers.
     fp8_weights: bool,
+    /// Rows the next decoder layer adds to its result (DeepStack).
+    deep_rows: Option<String>,
     /// [mme-wave] Routed MoE layers of this graph use `G2CF_MME_INDIRECT_V1` Wave MME scheduling
     /// (`engine/mme_moe.rs`). Build-time switch only; emitted tensors/nodes/GC settings enter the
     /// fingerprint automatically.
@@ -184,6 +186,7 @@ impl GraphBuilder {
             user_exec_group: None,
             node_exec_orders: Vec::new(),
             fp8_weights: false,
+            deep_rows: None,
             mme_wave: false,
             mme_rtr_sec: None,
             mme_meta_sec: None,
@@ -240,6 +243,16 @@ impl GraphBuilder {
     /// [fp8] Selects FP8 (`true`) or BF16 (`false`) for the quantisable weight matrices built next.
     pub fn set_fp8_weights(&mut self, enabled: bool) {
         self.fp8_weights = enabled;
+    }
+
+    /// Names the rows (`{hidden, t}` BF16) the next decoder layer adds to its result.
+    pub fn set_deep_rows(&mut self, name: Option<String>) {
+        self.deep_rows = name;
+    }
+
+    /// Those rows, once.
+    pub fn take_deep_rows(&mut self) -> Option<String> {
+        self.deep_rows.take()
     }
 
     /// [fp8] Whether the quantisable weight matrices of this graph are built as `fp8_143`.
@@ -781,6 +794,20 @@ impl GraphBuilder {
     /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
     /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
     pub fn node_io_views(&self) -> Vec<NodeIoView<'_>> {
+        self.nodes.iter().map(|n| self.node_view(n)).collect()
+    }
+
+    /// The first node called `name`, as [`Self::node_io_views`] shows it, without a view of the others.
+    pub fn node_io_view(&self, name: &str) -> Option<NodeIoView<'_>> {
+        self.nodes.iter().find(|n| n.name == name).map(|n| self.node_view(n))
+    }
+
+    /// The names of all nodes, in order.
+    pub fn node_names(&self) -> impl Iterator<Item = &str> {
+        self.nodes.iter().map(|n| n.name.as_str())
+    }
+
+    fn node_view<'a>(&'a self, n: &'a NodeSpec) -> NodeIoView<'a> {
         let view = |id: &TensorId| {
             let t = &self.tensors[id.0];
             let elems: u64 = t.dims.iter().copied().product();
@@ -793,15 +820,12 @@ impl GraphBuilder {
                 dtype: t.dtype,
             }
         };
-        self.nodes
-            .iter()
-            .map(|n| NodeIoView {
-                guid: n.guid.as_str(),
-                name: n.name.as_str(),
-                inputs: n.inputs.iter().map(view).collect(),
-                outputs: n.outputs.iter().map(view).collect(),
-            })
-            .collect()
+        NodeIoView {
+            guid: n.guid.as_str(),
+            name: n.name.as_str(),
+            inputs: n.inputs.iter().map(view).collect(),
+            outputs: n.outputs.iter().map(view).collect(),
+        }
     }
 
     /// Computes a deterministic SHA-256 fingerprint covering 100% of sections, tensors, nodes,
@@ -1772,6 +1796,12 @@ mod tests {
         g.retain_leading_to(|name, persistent| persistent || name == "tap");
         let names: Vec<&str> = g.node_io_views().iter().map(|n| n.name).collect();
         assert_eq!(names, ["feeds", "barrier", "write", "tapped"]);
+        // One node by name is the node of the whole list.
+        assert!(g.node_names().eq(names.iter().copied()));
+        for n in g.node_io_views() {
+            assert_eq!(format!("{:?}", g.node_io_view(n.name).unwrap()), format!("{n:?}"));
+        }
+        assert!(g.node_io_view("dead_last").is_none());
         // The dependency follows its nodes to their new places.
         assert_eq!(g.deps, [(NodeId(1), NodeId(2))]);
         g.retain_leading_to(|_, _| false);

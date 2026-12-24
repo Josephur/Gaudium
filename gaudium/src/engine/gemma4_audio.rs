@@ -31,6 +31,7 @@ pub mod run;
 
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
+use crate::vision::media::Refusal;
 use crate::verified::{
     af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in, g4a_tap_vals,
     g4a_write_col, g4a_zero_row, ikv_rows_match, vis_rows_fit,
@@ -146,29 +147,38 @@ pub fn audio_model(model_dir: &std::path::Path, request_tokens: u64) -> Result<O
     })
 }
 
-/// The frontend's output for a WAV file on the audio path `d`: the encoder's log-mel frames (cut
-/// at 30 s, as its processor cuts), or the raw form's frames of samples (no cut in its processor:
-/// a clip longer than the budget's clip limit is refused with both lengths).
-pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<crate::audio::ClipFeatures, String> {
-    match d.kind {
-        G4aKind::Encoder => crate::audio::from_wav(bytes),
-        G4aKind::Raw => {
-            let w = crate::audio::wav::decode(bytes)?;
-            let rate = u64::from(crate::audio::RATE);
-            let n = af_rate_len(w.samples.len() as u64, u64::from(w.rate), rate);
-            let tokens = g4a_raw_tokens(n, d.spt);
-            if !vis_rows_fit(0, tokens, budget.clip_tokens) {
-                return Err(format!(
-                    "a clip of {:.1} s ({tokens} soft tokens) is longer than the {:.1} s ({} soft tokens) this engine takes (--audio-max-tokens)",
-                    n as f64 / rate as f64,
-                    budget.clip_tokens as f64 * d.spt as f64 / rate as f64,
-                    budget.clip_tokens
-                ));
-            }
-            let samples = crate::audio::wav::resample(&w.samples, w.rate, crate::audio::RATE, n as usize);
-            Ok(raw_frames(&samples, d.spt))
-        }
+/// Samples past the longest clip that are cut from one without a word: a clip of the full length may
+/// come out a few samples longer from a recorder or another sample rate. 10 ms.
+const ROUNDING: u64 = crate::audio::HOP as u64;
+
+/// The features of a WAV clip, for every model with audio input: decoded, its channels averaged,
+/// resampled to the model's rate, then log-mel frames (the encoder) or frames of samples (the raw
+/// form). A clip longer than the budget's longest one is refused with both lengths. The E sizes' own
+/// processor would cut it at 30 s; an answer from a part of the clip would not say so.
+// TODO(rusty-bends-overhaul): an accepted clip has at most the budget's clip tokens and loses at most
+// ROUNDING samples.
+pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<crate::audio::ClipFeatures, Refusal> {
+    let w = crate::audio::wav::decode(bytes).map_err(Refusal::Invalid)?;
+    let rate = u64::from(crate::audio::RATE);
+    let n = af_rate_len(w.samples.len() as u64, u64::from(w.rate), rate);
+    let most = budget.clip_tokens.saturating_mul(d.token_samples());
+    if n > most.saturating_add(ROUNDING) {
+        return Err(Refusal::TooLarge(format!(
+            "a clip of {:.2} s ({} soft tokens) is longer than the {:.2} s ({} soft tokens) this server takes in one clip{}",
+            n as f64 / rate as f64,
+            g4a_raw_tokens(n, d.token_samples()),
+            most as f64 / rate as f64,
+            budget.clip_tokens,
+            // more than their processor's 30 s is not to be had
+            if d.kind == G4aKind::Raw || budget.clip_tokens < DEFAULT_CLIP_TOKENS { " (--audio-max-tokens)" } else { "" },
+        )));
     }
+    let n = usize::try_from(n.min(most)).map_err(|_| Refusal::Invalid("an audio clip past the address space".into()))?;
+    let samples = crate::audio::wav::resample(&w.samples, w.rate, crate::audio::RATE, n);
+    Ok(match d.kind {
+        G4aKind::Encoder => crate::audio::features(&samples),
+        G4aKind::Raw => raw_frames(&samples, d.spt),
+    })
 }
 
 /// The raw form's frames of a clip of 16 kHz samples: `tokens` rows of `spt` samples (the last
@@ -358,6 +368,24 @@ impl G4aDims {
     /// checked against it at load.
     pub fn in_width(&self) -> u64 {
         g4a_s2_positions(self.f1, self.c1)
+    }
+
+    /// Values of one soft token's input row: its raw samples, or the log-mel frames the two stages
+    /// halve twice.
+    pub fn row_values(&self) -> u64 {
+        match self.kind {
+            G4aKind::Raw => self.spt,
+            G4aKind::Encoder => 4 * self.mel,
+        }
+    }
+
+    /// Samples of one soft token: a frame of the raw form, or the four log-mel frames the two stages
+    /// halve twice.
+    pub fn token_samples(&self) -> u64 {
+        match self.kind {
+            G4aKind::Raw => self.spt,
+            G4aKind::Encoder => 4 * crate::audio::HOP as u64,
+        }
     }
 
     /// Positions of stage 1 in a recipe of `rows` soft tokens; the zero row is this index.
@@ -592,14 +620,15 @@ pub struct MediaRun {
     pub col: u64,
 }
 
-/// The runs of image placeholders (`image_pad`) and audio placeholders (`audio_pad`) of a prompt,
+/// The runs of image placeholders (`image_pads`: an image's and a video frame's, see
+/// [`crate::vision::VisionSpec::pads`]) and audio placeholders (`audio_pad`) of a prompt,
 /// in prompt order, with the feature column each starts at. Two runs of one kind that touch are
 /// one run (the prompt's text puts markers between media).
-pub fn media_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option<i32>) -> Vec<MediaRun> {
+pub fn media_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>) -> Vec<MediaRun> {
     let mut runs: Vec<MediaRun> = Vec::new();
     let mut before = 0u64;
     for (i, &t) in prompt_ids.iter().enumerate() {
-        let kind = if Some(t) == image_pad {
+        let kind = if image_pads.contains(&t) {
             MediaKind::Image
         } else if Some(t) == audio_pad {
             MediaKind::Audio
@@ -624,8 +653,8 @@ pub fn media_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option<
 /// refused unless every one has its own run of that length.
 // TODO(rusty-bends-overhaul): run i of a kind has the soft tokens of input i of that kind, and no
 // placeholder row or input is left over.
-pub fn paired_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option<i32>, images: &[u64], clips: &[u64]) -> Result<Vec<MediaRun>, String> {
-    let runs = media_runs(prompt_ids, image_pad, audio_pad);
+pub fn paired_runs(prompt_ids: &[i32], image_pads: &[i32], audio_pad: Option<i32>, images: &[u64], clips: &[u64]) -> Result<Vec<MediaRun>, String> {
+    let runs = media_runs(prompt_ids, image_pads, audio_pad);
     let n_img = runs.iter().filter(|r| r.kind == MediaKind::Image).count();
     let n_aud = runs.len() - n_img;
     if !ikv_rows_match(n_img as u64, images.len() as u64) || !ikv_rows_match(n_aud as u64, clips.len() as u64) {
@@ -647,11 +676,11 @@ pub fn paired_runs(prompt_ids: &[i32], image_pad: Option<i32>, audio_pad: Option
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::verified::ikv_feat_row;
 
-    const E4B_AUDIO: &str = r#"{"model_type":"gemma4","text_config":{"hidden_size":2560},
+    pub(crate) const E4B_AUDIO: &str = r#"{"model_type":"gemma4","text_config":{"hidden_size":2560},
         "audio_config":{"model_type":"gemma4_audio","hidden_size":1024,"num_attention_heads":8,
         "num_hidden_layers":12,"attention_context_left":13,"attention_context_right":0,
         "attention_logit_cap":50.0,"conv_kernel_size":5,"hidden_act":"silu","output_proj_dims":1536,
@@ -817,7 +846,7 @@ mod tests {
     fn media_runs_take_columns_in_prompt_order() {
         let (img, aud) = (9, 7);
         let ids = [1, img, img, img, 2, aud, aud, 3, img, img, 4, aud, aud, aud, aud, 5];
-        let runs = media_runs(&ids, Some(img), Some(aud));
+        let runs = media_runs(&ids, &[img], Some(aud));
         let got: Vec<_> = runs.iter().map(|r| (r.kind, r.start, r.len, r.col)).collect();
         assert_eq!(
             got,
@@ -839,8 +868,8 @@ mod tests {
         }
         assert_eq!(fidx[0] as u64, ikv_feat_row(false, 0));
         // a text-only prompt has none
-        assert!(media_runs(&[1, 2, 3], Some(img), Some(aud)).is_empty());
-        assert!(media_runs(&ids, Some(img), None).iter().all(|r| r.kind == MediaKind::Image));
+        assert!(media_runs(&[1, 2, 3], &[img], Some(aud)).is_empty());
+        assert!(media_runs(&ids, &[img], None).iter().all(|r| r.kind == MediaKind::Image));
     }
 
     const U12_AUDIO: &str = r#"{"model_type":"gemma4_unified","text_config":{"hidden_size":3840},

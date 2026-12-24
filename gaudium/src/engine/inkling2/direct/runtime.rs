@@ -14,7 +14,7 @@ use super::{
     program, share,
 };
 use crate::engine::direct_abi::{TableKernels, TableTexts};
-use crate::engine::direct_load::{check_stop, load_h6, upload_chunked, zero_spans, ZERO_TILE};
+use crate::engine::direct_load::{check_stop, load_h6, zero_spans, Bank, Card, ZERO_TILE};
 use crate::engine::direct_trace;
 use super::prompt::{self, Slot};
 use crate::engine::inkling2::{
@@ -27,9 +27,11 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::Operation,
-    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
-    tpc::{Coefficients, H6_VERSION},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
+    tpc::{Coefficients, Tensor, H6_VERSION},
 };
+use crate::safetensors::SafetensorsStore;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -97,19 +99,8 @@ pub(crate) fn describe(o: &Options) -> Result<Model> {
     if let Some(n) = std::env::var("GAUDIUM_IK_APPS").ok().and_then(|v| v.parse::<usize>().ok()) {
         d.n_apps = n.clamp(1, d.apps.len());
     }
+    d.chunk = plan::chunk_rows(&d, o.max_ctx);
     let plan = plan::fit(&d, o.max_ctx, o.hbm_budget)?;
-    // The widest step's launches per application stay within the budget.
-    let widest = lower::lower(&try_build_step_graph(&d, o.max_ctx, o.max_ctx / IK_CHUNK, 1, &[])?)?;
-    if let Some((a, n)) = program::launches_per_application(&widest)?.into_iter().max_by_key(|&(_, n)| n) {
-        if n > program::MAX_APP_LAUNCHES {
-            return Err(format!(
-                "Inkling 2 Direct: at a context of {} the decode step launches {n} operations in application {a}, at most {}: \
-                 contexts this long need paged global attention (#425)",
-                o.max_ctx,
-                program::MAX_APP_LAUNCHES
-            ));
-        }
-    }
     Ok(Model { spec, d, plan, eos })
 }
 
@@ -124,13 +115,22 @@ pub(crate) struct Weights {
     pub dtypes: Vec<(String, String)>,
 }
 
-/// Packs every weight the widest step names from the checkpoint, in the layout the step reads
-/// (a weight a BF16 product reads as `[K, N]` transposed), checks its size against the plan and
-/// hands it to `put`. No device: `--plan-only` runs it alone.
-pub(crate) fn weights(model_dir: &Path, m: &Model, put: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Weights> {
+/// The checkpoint of a load, for [`weights`].
+pub(crate) fn checkpoint(model_dir: &Path) -> Result<SafetensorsStore> {
+    SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))
+}
+
+/// Packs every weight the widest step names from the checkpoint, checks its size against the plan
+/// and hands it to `put`, with the `[N, K]` shape of one that a BF16 product reads as `[K, N]`:
+/// `put` transposes it. No device: `--plan-only` runs it alone.
+pub(crate) fn weights<'a>(
+    source: &'a packer::StSource<'a>,
+    m: &'a Model,
+    put: &mut dyn FnMut(&str, Cow<'a, [u8]>, Option<(u64, u64)>) -> Result<()>,
+) -> Result<Weights> {
     let p = &m.plan;
-    let widest = try_build_step_graph(&m.d, p.max_ctx, p.max_ctx / IK_CHUNK, 1, &[])?;
-    let lw = lower::lower(&widest)?;
+    let widest = try_build_step_graph(&m.d, p.max_ctx, plan::chunks(&m.d, p.max_ctx), 1, &[])?;
+    let lw = plan::step_lower(&widest)?;
     let mut dtypes = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for op in &lw.ops {
@@ -140,19 +140,14 @@ pub(crate) fn weights(model_dir: &Path, m: &Model, put: &mut dyn FnMut(&str, &[u
             }
         }
     }
-    let store = crate::safetensors::SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
-    let source = packer::StSource::new(&store);
-    let packer = packer::IkPacker::new(&source, &m.d, p.max_ctx);
+    let packer = packer::IkPacker::new(source, &m.d, p.max_ctx);
     let mut w = Weights { count: 0, bytes: 0, transposed: lw.transposed.len(), dtypes };
     for (name, &want) in p.buffers.iter().filter(|(n, _)| is_weight_name(n)) {
         let data = packer.pack(name)?;
         if data.len() as u64 != want {
             return Err(format!("weight {name}: packed {} bytes, the graph's tensor has {want}", data.len()));
         }
-        match lw.transposed.get(name) {
-            Some(&(n, k)) => put(name, &lower::transpose_bf16(&data, n, k)?)?,
-            None => put(name, &data[..])?,
-        }
+        put(name, data, lw.transposed.get(name).copied())?;
         w.count += 1;
         w.bytes += want;
     }
@@ -311,8 +306,23 @@ impl Step {
     }
 }
 
+/// Builds the kernel launches of [`program::nodes`].
+fn launcher<'a>(
+    kernels: &'a TableKernels<'static>,
+    b: &'a DagBinder<'_>,
+) -> impl FnMut(&lower::Op, &kernels::Call, &[Tensor]) -> Result<Operation> + 'a {
+    move |op, call, t| {
+        kernels
+            .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
+            .map(Operation::Tpc)
+            .map_err(|e| format!("{}: {e}", op.node))
+    }
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
 /// its intermediates in `scratch`; a program of a shared run comes from `shared` or goes there.
+/// With `listed`, a program that rewrites nothing is issued in the order the list schedule
+/// estimates best ([`crate::engine::direct_list`]) instead of the graph's.
 /// On failure nothing but shared programs stays prepared.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
@@ -323,6 +333,7 @@ fn prepare(
     scratch: Span,
     shared: &mut Shared,
     what: &str,
+    listed: bool,
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
@@ -337,14 +348,15 @@ fn prepare(
             step.programs.push(Prog::Shared(key.clone()));
             continue;
         }
+        let times = if listed && p.reuse.is_empty() { Some(program::times(l, &spans, &p)?) } else { None };
         let built = session.prepare_tiled_windows_reusing(&p.reuse, |b| {
-            let nodes = program::nodes(l, &spans, &edges, &p, &mut |op, call, t| {
-                kernels
-                    .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
-                    .map(Operation::Tpc)
-                    .map_err(|e| format!("{}: {e}", op.node))
-            })?;
-            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &p.reuse, &[], &what)?, direct_trace::skip()?))
+            let nodes = program::nodes(l, &spans, &edges, &p, &mut launcher(kernels, b))?;
+            let nodes = direct_trace::edges(b, nodes, &p.reuse, &[], &what)?;
+            let nodes = match &times {
+                Some(t) => crate::engine::direct_list::schedule(b, nodes, t)?,
+                None => nodes,
+            };
+            Ok(direct_trace::thin(nodes, direct_trace::skip()?))
         });
         let prog = match built {
             Ok(prog) => prog,
@@ -387,6 +399,8 @@ pub(crate) struct Engine {
     bufs: BTreeMap<String, Span>,
     /// The prompt graphs' scratch area.
     scratch: Span,
+    /// Steps are issued in the list schedule's order ([`prepare`]).
+    listed: bool,
     /// Every step buffer with its element type in step order, for the dump's manifest.
     dtypes: Vec<(String, String)>,
     steps: BTreeMap<u64, Step>,
@@ -394,9 +408,14 @@ pub(crate) struct Engine {
     prompt: BTreeMap<PromptKey, Step>,
     /// The programs prompt graph uses share.
     shared: Shared,
+    /// The graph uses of the last prompt tile.
+    last_keys: Vec<PromptKey>,
     /// Own command pages of every prompt graph use prepared so far, and how many preparations ran.
     pages: BTreeMap<PromptKey, usize>,
     pub prepares: usize,
+    /// Time spent preparing step and prompt programs since the load (first use, or again after
+    /// they made room for others): reported apart from the rates.
+    pub prepare_time: Duration,
     rows: Rows,
     max_chunks: u64,
     /// The logits the last step or prompt tile's head left.
@@ -428,6 +447,9 @@ fn summary(raw: &[u8]) -> String {
 
 /// A logit no pick can choose: the most negative finite BF16.
 const MASKED: u16 = 0xff7f;
+
+/// Command pages kept free for a trace: one plain program and its marked image.
+const PROFILE_PAGES: usize = 4096;
 
 /// Bytes of one transfer while zeroing (the SDK's SRAM zero tile).
 const ZERO_BYTES: u64 = ZERO_TILE;
@@ -468,19 +490,22 @@ impl Engine {
             }
         };
         let mut e = Engine {
-            max_chunks: model.plan.max_ctx / IK_CHUNK,
+            max_chunks: plan::chunks(&model.d, model.plan.max_ctx),
             model,
             session: Some(session),
             kernels,
             hbm,
             bufs: BTreeMap::new(),
             scratch: hbm.span(),
+            listed: true,
             dtypes: Vec::new(),
             steps: BTreeMap::new(),
             prompt: BTreeMap::new(),
             pages: BTreeMap::new(),
             prepares: 0,
+            prepare_time: Duration::ZERO,
             shared: Shared::new(),
+            last_keys: Vec::new(),
             rows: Rows {
                 src: Vec::new(),
                 buf_of_src: Vec::new(),
@@ -501,6 +526,105 @@ impl Engine {
                 Err(crate::engine::direct_owner::load_failed(err, e.close()))
             }
         }
+    }
+
+    /// The median time of nine steps at position `pos`, whatever the caches hold there (their
+    /// contents do not change what the step launches or reads), in milliseconds.
+    /// `listed`: in the list schedule's order (as served) or in the graph's.
+    pub(crate) fn time_step(&mut self, pos: u64, listed: bool) -> Result<f64> {
+        if self.listed != listed {
+            self.listed = listed;
+            let session = self.session.as_mut().expect("an open engine has a session");
+            for (_, old) in std::mem::take(&mut self.steps) {
+                old.release(session)?;
+            }
+        }
+        self.step(0, pos)?;
+        let mut ms = Vec::new();
+        for _ in 0..9 {
+            let t = Instant::now();
+            self.step(0, pos)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(f64::total_cmp);
+        Ok(ms[ms.len() / 2])
+    }
+
+    /// Runs the programs of the step at position `pos` and of the last prompt tile once each with
+    /// queue markers and writes every dispatch (program, engine, start and end in microseconds,
+    /// nodes, operations) to `dir/step.tsv` and `dir/prompt.tsv`. The caches keep what the runs
+    /// write: for the end of a measurement.
+    pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let bucket = self.bucket(pos);
+        // A trace needs the command pages; what the caches of programs hold is prepared again.
+        while !self.prompt.is_empty() && self.session().free_command_pages() < PROFILE_PAGES {
+            self.evict(&[], 0, 0)?;
+        }
+        let max_ctx = self.model.plan.max_ctx;
+        let step = plan::step_lower(&try_build_step_graph(&self.model.d, max_ctx, bucket, 1, &[])?)?;
+        let mut parts = vec![("step", format!("step at {bucket} chunks"), step, self.bufs.clone())];
+        for key in self.last_keys.clone() {
+            let (l, what) = prompt_graph(&self.model.d, max_ctx, key)?;
+            let names = prompt_names(&self.rows, &self.bufs, &self.model.d, key, &l)?;
+            parts.push(("prompt", what, l, names));
+        }
+        let mut out: BTreeMap<&str, String> = BTreeMap::new();
+        for (file, what, l, names) in parts {
+            let spans = bind::spans(&l, &names, self.scratch)?;
+            let edges = bind::edges(&l, &spans)?;
+            for (i, p) in program::plain(&l, &spans)?.iter().enumerate() {
+                let labels = program::labels(&l, &spans, p)?;
+                let session = self.session.as_mut().expect("an open engine has a session");
+                let traced = session
+                    .prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?))
+                    .map_err(s)
+                    .and_then(|prog| {
+                        let shot = direct_trace::capture(session, &prog).map_err(s);
+                        session.release(prog).map_err(s)?;
+                        shot
+                    });
+                let text = out.entry(file).or_default();
+                let (split, steps) = match traced {
+                    Ok(v) => v,
+                    Err(why) => {
+                        // Too many dispatches for a trace: the program's own time, launch and
+                        // drain included.
+                        let prog = session
+                            .prepare_tiled_windows_reusing(&[], |b| {
+                                Ok(program::nodes(&l, &spans, &edges, p, &mut launcher(&self.kernels, b))?)
+                            })
+                            .map_err(|e| format!("profile {what} program {i}: {why}; {e}"))?;
+                        let mut us = Vec::new();
+                        for _ in 0..5 {
+                            let t = Instant::now();
+                            direct_trace::run_marked(session, &[&prog], false, "ik2 profile").map_err(s)?;
+                            us.push(t.elapsed().as_secs_f64() * 1e6);
+                        }
+                        session.release(prog).map_err(s)?;
+                        us.sort_by(f64::total_cmp);
+                        let mut names = labels;
+                        names.dedup();
+                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], p.nodes, names.join(","));
+                        continue;
+                    }
+                };
+                *text += &format!("# {what} program {i}: {split}\n");
+                for d in steps {
+                    let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
+                    names.dedup();
+                    *text += &format!(
+                        "{what}/{i}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
+                        d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
+                    );
+                }
+            }
+        }
+        for (file, text) in out {
+            let path = dir.join(format!("{file}.tsv"));
+            std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     fn session(&mut self) -> &mut DagSession {
@@ -527,14 +651,30 @@ impl Engine {
         }
         self.owner.live.set_phase("loading", "uploading Inkling 2 weights");
         let t_up = Instant::now();
-        let base = self.hbm.address();
-        let (hbm, bufs) = (self.hbm, &self.bufs);
-        let (session, lease) = (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease);
-        let w = weights(&o.model_dir, &self.model, &mut |name, data| {
-            lease.before_program().map_err(s)?;
-            let dst = bufs[name].subspan(0, data.len() as u64).map_err(s)?;
-            upload_chunked(session, hbm, base, dst, data).map_err(|e| format!("upload {name}: {e}"))
-        })?;
+        let store = checkpoint(&o.model_dir)?;
+        let source = packer::StSource::new(&store);
+        let (bufs, model) = (&self.bufs, &self.model);
+        let card = Card {
+            session: self.session.as_mut().expect("an open engine has a session"),
+            buffers: &[self.hbm],
+            lease: Some(&self.owner.lease),
+            live: &self.owner.live,
+        };
+        let w = card
+            .load(|link| {
+                link.pool(|pool| {
+                    let w = weights(&source, model, &mut |name, data, shape| {
+                        let dst = bufs[name].subspan(0, data.len() as u64).map_err(s)?;
+                        match shape {
+                            Some((n, k)) => pool.pack_kn(name, dst, data, Bank { k: k as usize, n: n as usize, count: 1, code: 2 }, |_| Ok(())),
+                            None => pool.copy(name, dst, data),
+                        }
+                        .map_err(s)
+                    })?;
+                    Ok(w)
+                })
+            })
+            .map_err(s)?;
         self.dtypes = w.dtypes;
         if self.verbose {
             eprintln!(
@@ -577,7 +717,7 @@ impl Engine {
 
     /// The bucket a step at position `pos` runs in.
     pub(crate) fn bucket(&self, pos: u64) -> u64 {
-        step_bucket((pos + 1).div_ceil(IK_CHUNK), self.max_chunks)
+        step_bucket((pos + 1).div_ceil(self.model.d.chunk), self.max_chunks)
     }
 
     /// Prepares the step's programs for `bucket` context chunks (once).
@@ -587,14 +727,28 @@ impl Engine {
         }
         let t = Instant::now();
         let g = try_build_step_graph(&self.model.d, self.model.plan.max_ctx, bucket, 1, &[])?;
-        let l: Lowered = lower::lower(&g)?;
+        let l: Lowered = plan::step_lower(&g)?;
         let what = format!("Inkling 2 step ({bucket} chunks)");
+        // Each failed attempt lowers the whole step again, so the room made doubles every time.
+        let mut release = 1;
         let step = loop {
             let session = self.session.as_mut().expect("an open engine has a session");
-            match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &mut self.shared, &what) {
+            match prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &mut self.shared, &what, self.listed) {
                 Ok(step) => break step,
                 // Prompt programs make room for a step: the prompt is over when one is needed.
-                Err(e) if no_room(&e) && self.evict(&[], 0, 0)? => {}
+                Err(e) if no_room(&e) && !self.prompt.is_empty() => {
+                    for _ in 0..release {
+                        self.evict(&[], 0, 0)?;
+                    }
+                    release *= 2;
+                }
+                // Then the step programs of other buckets: a longer context leaves them behind.
+                Err(e) if no_room(&e) && !self.steps.is_empty() => {
+                    let session = self.session.as_mut().expect("an open engine has a session");
+                    for (_, old) in std::mem::take(&mut self.steps) {
+                        old.release(session)?;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -610,6 +764,7 @@ impl Engine {
             );
         }
         self.steps.insert(bucket, step);
+        self.prepare_time += t.elapsed();
         Ok(())
     }
 
@@ -625,11 +780,14 @@ impl Engine {
         if let Some(n) = self.pages.get(&key).filter(|&&n| n > free) {
             return Ok(Some(format!("it takes {n} command pages, {free} are free")));
         }
+        let t = Instant::now();
         let d = &self.model.d;
         let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
         let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
         let what = format!("Inkling 2 prompt {what}");
-        match prepare(session, &self.kernels, &l, &names, self.scratch, &mut self.shared, &what) {
+        let made = prepare(session, &self.kernels, &l, &names, self.scratch, &mut self.shared, &what, false);
+        self.prepare_time += t.elapsed();
+        match made {
             Ok(step) => {
                 self.prepares += 1;
                 self.pages.insert(key, step.own_pages());
@@ -654,6 +812,7 @@ impl Engine {
         let used: Vec<&Rc<str>> = self
             .prompt
             .values()
+            .chain(self.steps.values())
             .flat_map(|p| &p.programs)
             .filter_map(|p| if let Prog::Shared(k) = p { Some(k) } else { None })
             .collect();
@@ -724,7 +883,10 @@ impl Engine {
             ));
         }
         let (tile, n_apps) = (self.model.plan.tile, self.model.d.n_apps);
-        let (tv, t, nch) = ik_tile_at(pos, len - pos, tile, self.model.plan.max_ctx, self.max_chunks);
+        let max_ctx = self.model.plan.max_ctx;
+        let widest = plan::tile_rows(&self.model.d, tile, max_ctx, pos, &|end| self.bucket(end - 1));
+        let (tv, t, _) = ik_tile_at(pos, len - pos, widest, max_ctx, self.max_chunks);
+        let nch = self.bucket(pos + t - 1);
         let last = pos + tv >= len;
         let mut keys = vec![PromptKey::Embed(t)];
         for a in 0..n_apps {
@@ -748,6 +910,7 @@ impl Engine {
             .map_err(|e| format!("write tile cursor: {e}"))?;
         self.last_logits = None;
         self.run_prompt(&keys, &format!("prompt tile at {pos}"))?;
+        self.last_keys.clone_from(&keys);
         if !last {
             return Ok((pos + tv, None));
         }

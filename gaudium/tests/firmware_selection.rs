@@ -381,13 +381,12 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
         "requires --q4-direct",
     );
     for (extra, expected) in [
-        // The switch applies to the aliases that can use it and stops no other one: every
-        // selection reaches the deliberately absent deployment.
-        (vec!["--parallel", "a=2", "--parallel", "b=2"], "applies to: no alias"),
-        // Plain text at 4,096 positions runs one row a step and has no prompt tiles to commit.
-        (vec!["--parallel", "b=2"], "applies to: no alias"),
-        (vec!["--parallel", "b=2", "--model-ctx", "a=8192"], "applies to: a\n"),
-        // A block verifier takes it with or without a drafter, at any context.
+        // The switch applies to every Direct Qwen4 alias and stops none: each selection reaches the
+        // deliberately absent deployment. Lanes read their prompts in the same tiles.
+        (vec!["--parallel", "a=2", "--parallel", "b=2"], "applies to: a, b\n"),
+        (vec!["--parallel", "b=2"], "applies to: a, b\n"),
+        // A one-lane alias takes it with or without a drafter, at any context: its verifier plans
+        // the same prompt tiles.
         (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a, b\n"),
         (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], "applies to: a, b\n"),
         (vec!["--draft-model", "b=d"], "needs an H6 file"),

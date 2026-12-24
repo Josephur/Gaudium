@@ -210,6 +210,41 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }
 
+/// The images of a worker whose owner routes experts beside aliases that run others: the profile
+/// directory `GAUDIUM_DIRECT_ROUTED_PROFILE` names. Without it the worker inherits the parent's. The
+/// SDK checks both files' digests before the worker waits for the card.
+pub(crate) fn routed_environment(cmd: &mut Command) -> Result<(), String> {
+    routed_profile(cmd, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+}
+
+/// Refuses at the server's start a routed worker that would inherit the image of
+/// `--mme-buckets-v2`, which only the graph engine of Qwen4 uses.
+// TODO(rusty-bends-overhaul): a routed worker beside --mme-buckets-v2 never inherits the parent's image.
+pub(crate) fn check_routed_images() -> Result<(), String> {
+    let buckets = crate::mme::start::started().is_some_and(|s| s.buckets_requested);
+    routed_images(buckets, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+}
+
+fn routed_images(buckets: bool, root: Option<&Path>) -> Result<(), String> {
+    if buckets && root.is_none() {
+        return Err(format!("beside --mme-buckets-v2 it needs {ROUTED_PROFILE}, the directory of its own MME image"));
+    }
+    routed_profile(&mut Command::new("worker"), root)?;
+    let Some(root) = root else { return Ok(()) };
+    super::qwen4::direct::nic_profile::check_routed(root).map_err(|e| format!("{ROUTED_PROFILE}={}: {e}", root.display()))
+}
+
+const ROUTED_PROFILE: &str = "GAUDIUM_DIRECT_ROUTED_PROFILE";
+
+fn routed_profile(cmd: &mut Command, root: Option<&Path>) -> Result<(), String> {
+    let Some(root) = root else { return Ok(()) };
+    if !root.is_absolute() || !root.join("config.json").is_file() || !root.join("images").is_dir() {
+        return Err(format!("{ROUTED_PROFILE} must name an absolute directory with a config.json and an images directory"));
+    }
+    profile_environment(cmd, root);
+    Ok(())
+}
+
 /// Points a worker at a staged Direct profile: its patch and its images
 /// are the only SCAL inputs the child sees, and the child verifies both
 /// against the profile before it opens the card.
@@ -416,6 +451,10 @@ impl Owner {
         self.lanes.admit(&self.live, lane, prompt);
     }
 
+    pub fn cached(&self, lane: usize, rows: usize) {
+        self.lanes.cached(&self.live, lane, rows);
+    }
+
     pub fn advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
         self.lanes.advanced(&self.live, lane, pos, elapsed);
     }
@@ -452,6 +491,38 @@ mod tests {
         assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(OsStr::new("/staged/images")));
         assert_eq!(vars[OsStr::new("SCAL_CFG_OVERRIDE_PATH")], Some(OsStr::new("/staged/config.json")));
         assert_eq!(vars[OsStr::new("HABANA_SHIM_DISABLE")], Some(OsStr::new("1")));
+    }
+
+    #[test]
+    fn a_routed_worker_takes_the_named_profile_or_inherits() {
+        let mut cmd = Command::new("worker");
+        routed_profile(&mut cmd, None).unwrap();
+        assert_eq!(cmd.get_envs().count(), 0);
+        routed_images(false, None).unwrap();
+        assert!(routed_images(true, None).unwrap_err().contains(ROUTED_PROFILE));
+        let root = std::env::temp_dir().join(format!("gaudium-routed-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        for bad in [Path::new("relative"), &root] {
+            let e = routed_profile(&mut cmd, Some(bad)).unwrap_err();
+            assert!(e.contains(ROUTED_PROFILE) && cmd.get_envs().count() == 0, "{e}");
+            assert_eq!(routed_images(true, Some(bad)), Err(e));
+        }
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        // refused at the start, not at each load: no MME image, one of other bytes, and one of
+        // those beside a NIC image
+        for image in [None, Some("eng_g2cf_mme.bin"), Some(crate::engine::insight::direct::profile::NAME)] {
+            if let Some(name) = image {
+                std::fs::write(root.join("images").join(name), "other").unwrap();
+            }
+            for buckets in [false, true] {
+                let e = routed_images(buckets, Some(&root)).unwrap_err();
+                assert!(e.starts_with(ROUTED_PROFILE), "{e}");
+            }
+        }
+        routed_profile(&mut cmd, Some(&root)).unwrap();
+        let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(root.join("images").as_os_str()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -313,6 +313,24 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_suite("--long-score", "200000", "--long-text", text)
 
+    def test_one_load_scores_the_long_prompts_too(self):
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["one_load"] = True
+        path, text = os.path.join(self.tmp, "v.json"), os.path.join(self.tmp, "text.txt")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        with open(text, "w") as f:
+            f.write("".join(f"Line {i} of a long text about nothing in particular.\n" for i in range(3000)))
+        rc, out = self.run_suite("--config", path, "--long-score", "20000,60000", "--long-text", text, "--long-positions", "600")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("  $ "), 2)
+        self.assertIn("--max-ctx 61440", out)
+        ref, fp8 = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
+        self.assertEqual((ref["quote 20000 tokens"], ref["quote 60000 tokens"], ref["needles"]), (1.0, 1.0, "6/6"))
+        self.assertTrue(all(0.9 < fp8[f"agreement {n} tokens"] < 1 for n in (20000, 60000)))
+        self.assertAlmostEqual(fp8["ppl ratio 60000 tokens"], 2.718281828 ** 0.01, places=4)
+        self.assertIn("ppl ratio prose.txt+code.rs", fp8)
+
     def test_a_timeout_stops_the_engine_with_sigterm_never_sigkill(self):
         os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")
         rc, out = self.run_suite("--variants", "bf16", "--timeout", "1")

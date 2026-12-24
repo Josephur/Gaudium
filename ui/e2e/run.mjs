@@ -1,6 +1,6 @@
 // End-to-end checks of the Web UI in a real headless browser against the real server, with no card.
 //
-//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--webgl] [--keep]
+//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--webgl] [--shots <dir>] [--keep]
 //
 // Starts `gaudium --serve --mock-engine` (the card-free stand-in engine, which reads only the model's
 // config.json, tokenizer, chat template and image settings) on a free loopback port with this checkout's
@@ -13,11 +13,13 @@
 // approval, runs, and its result is answered; in a new chat without that tool, a message is answered and the
 // Markdown reply rendered (heading, list, code block) with its reasoning block; thinking off sends no
 // reasoning; Stop ends a streaming reply early and the next message is answered; an attached image
-// reaches the engine; both chats are still listed after a reload and open with their messages; the Engine &
+// reaches the engine; an interface (A2UI) in a scripted reply is drawn, filled in and sent back, and a faulty one
+// leaves the chat whole (--shots saves pictures of both, wide and narrow, light and dark); both chats are still listed after a reload and open with their messages; the Engine &
 // Model dialog switches to a second alias of the checkpoint, which then answers. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { attach, findChrome, launch, sleep } from './browser.mjs';
+import { a2uiChecks } from './a2ui.mjs';
 import { measureObservatory } from './observatory.mjs';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -87,7 +89,7 @@ async function main() {
   // 40 tokens a second: a reply streams for about two seconds, long enough to stop it
   const server = spawn(a.gaudium, ['--serve', '--mock-engine', '--mock-speed', '40', '--host', '127.0.0.1',
     '--port', String(port), '--model', `${a.model}=${a['model-dir']}`, '--model', `${alt}=${a['model-dir']}`, '--ui-dir', UI_DIR, '--idle-park', '0',
-    '--cache-ram', '0', '--max-ctx', '32768'], { stdio: ['ignore', fd, fd] });
+    '--cache-ram', '0', '--max-ctx', '32768', '--a2ui'], { stdio: ['ignore', fd, fd] });
   const base = `http://127.0.0.1:${port}`;
   let browser;
   let passed = 0, failed = 0;
@@ -240,6 +242,8 @@ async function main() {
       await open('Say hello.');
       await page.until(`document.querySelectorAll('.msg.assistant').length === 5 && document.querySelector('.msg.user').textContent.includes('Say hello.')`, 'the five replies of the second chat');
     });
+
+    await a2uiChecks({ page, check, eq, ok, shots: a.shots });
 
     await check('the Engine & Model dialog switches to the second model, which answers', async () => {
       await page.eval(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Engine & Model').click()`);

@@ -57,17 +57,33 @@ export function parseContext(text, limits, current) {
   return { value, rounded:value !== asked, over:value > limits.fits };
 }
 
-// Runs `attempt` again while the server answers 409 (a request or a switch holds the engine).
-// `stopped` ends the wait with the server's own message; every other error passes through.
-export async function whenFree(attempt, { waiting, stopped, pause = ms => new Promise(r => setTimeout(r, ms)) }) {
-  for (;;) {
-    try { return await attempt(); } catch (e) {
-      if (e.status !== 409 || stopped()) throw e;
-      waiting(true);
-      await pause(1500);
-      if (stopped()) throw e;
-    }
-  }
+// The two numbers of the context line, for one model of the catalog: what it is set to, and what the model can do at most.
+// `contextMax` is the largest total that can be asked for, `modelMax` the checkpoint's own limit for one conversation.
+export function contextFacts(row) {
+  const slots = row.slots > 1 ? row.slots : 1;
+  const model = row.modelMax || 0;
+  const max = Math.max(row.contextMax || 0, row.context || 0);
+  const each = slots > 1 ? ` for all ${slots} slots together` : '';
+  const stops = [max];
+  for (let n = KV_CHUNK; n < max; n *= 2) stops.push(n);
+  return { max, stops, set: `Set to ${tokens(row.context)} tokens${each}.`,
+    model: model ? `This model's own maximum is ${tokens(model)} tokens${slots > 1 ? ' for each slot' : ''}.` : 'The model names no maximum of its own.',
+    // (a backend that cannot reach the model's maximum says so)
+    less: model && Math.floor(model / KV_CHUNK) * KV_CHUNK * slots > max ? `This backend can be set to ${tokens(max)} at most.` : '' };
+}
+
+const starters = { request: 'by a chat message or another request, not by this screen', program: 'by another program, not by this screen',
+  start: 'by the server when it started', screen: 'in another tab or browser, not by this screen' };
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+// The load that runs, or the last one: which model, since when, and who started it. `me` is this tab's id, `readAt` when the
+// engine record came in. Null when the server names none.
+export function loadInfo(engine, me, readAt, now = readAt) {
+  const l = engine && engine.load;
+  if (!l || !l.model) return null;
+  const at = readAt - 1000 * (l.for_s || 0);
+  const mine = l.by === 'screen' && !!me && l.client === me;
+  return { model: l.model, active: !!l.active, mine, at, clock: clock(at), seconds: Math.max(0, Math.round((now - at) / 1000)),
+    by: mine ? 'here' : starters[l.by] || starters.program, error: l.error || '' };
 }
 
 // The server's context split (gaudium/src/server/ctx_budget.rs): the context is the model's total,

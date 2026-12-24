@@ -3,7 +3,7 @@
 //! Smaller attention views are shortcuts with the same KV allocation.
 use super::Result;
 use crate::engine::qwen3::KV_CHUNK;
-use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan, MAX_STOCK_SHARED_BYTES};
+use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan, MAX_COMPACT_SHARED_BYTES, MAX_STOCK_SHARED_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Attention {
@@ -183,6 +183,10 @@ const STAGED_PAGES: usize = 12;
 const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
 const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
+/// Code windows of a DFlash2 drafter past those of the DSpine, 1 to 4 by the form of the load
+/// (`every_staged_kernel_has_a_billed_window`).
+// TODO(rusty-bends-overhaul): never below the kernels the drafter's programs add.
+pub(super) const DFLASH2_WINDOWS: usize = 4;
 /// Whether a layout of `groups` groups folds with the compact statistics.
 fn compacts(p: Profile, groups: u64) -> bool {
     p.tall && (p.fp8 || p.kv8) && super::step::pages::cstat(p.kv8)
@@ -266,6 +270,8 @@ pub(super) struct Profile {
     /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
     /// own decode steps are then left out.
     pub lanes: Option<CommandFootprint>,
+    /// Code windows a drafter other than the measured DSpine takes beside the measured ones.
+    pub drafter: usize,
     /// The pages counted for a model the sets were not measured with, and those of its prefix
     /// copies.
     pub counted: Option<(super::step::Bill, usize)>,
@@ -312,7 +318,7 @@ impl Profile {
     // of more, never of fewer.
     fn encoder_pages(self) -> CommandFootprint {
         self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |[layers, slots]| CommandFootprint {
-            command_pages: ENCODER_PAGES[usize::from(slots > 4096)] * layers.div_ceil(ENCODER_LAYERS),
+            command_pages: (ENCODER_PAGES[usize::from(slots > 4096)] * layers.max(ENCODER_LAYERS)).div_ceil(ENCODER_LAYERS),
             kernel_windows: ENCODER_WINDOWS,
         })
     }
@@ -328,9 +334,15 @@ impl Profile {
     // middle views cost 1694, 1549 and 1662 pages respectively.
     fn required(self) -> CommandFootprint {
         if let Some((bill, prefix)) = self.counted {
+            // (an owner that routes experts keeps to its smaller image, where the count's slack holds
+            // the encoder's pages)
+            let encoder = self.encoder_pages();
             return CommandFootprint {
-                command_pages: bill.required + COUNTED_SPARE + if self.prefix { prefix + self.park } else { 0 },
-                kernel_windows: bill.windows,
+                command_pages: bill.required
+                    + COUNTED_SPARE
+                    + if self.prefix { prefix + self.park } else { 0 }
+                    + if bill.routed { 0 } else { encoder.command_pages },
+                kernel_windows: bill.windows + encoder.kernel_windows,
             };
         }
         let commands = match (self.fp8, self.images) {
@@ -343,7 +355,7 @@ impl Profile {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: if self.fp8 { 32 } else { 30 } + self.encoder_pages().kernel_windows,
+            kernel_windows: if self.fp8 { 32 } else { 30 } + self.drafter + self.encoder_pages().kernel_windows,
         }
     }
 
@@ -376,7 +388,21 @@ impl Profile {
 
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
+    // TODO(rusty-bends-overhaul): an owner that routes experts is never offered more than the
+    // command memory its image takes.
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
+        let mut sets = self.every_set(groups)?;
+        if self.counted.is_some_and(|(bill, _)| bill.routed) {
+            let least = sets.first().map_or(0, |c| c.plan.shared_bytes());
+            sets.retain(|c| c.plan.shared_bytes() <= MAX_COMPACT_SHARED_BYTES);
+            if sets.is_empty() {
+                return Err(format!("the programs take {least} bytes of command memory, and an owner that routes experts has {MAX_COMPACT_SHARED_BYTES}").into());
+            }
+        }
+        Ok(sets)
+    }
+
+    fn every_set(self, groups: u64) -> Result<Vec<Choice>> {
         if self.counted.is_some() && self.kv8 {
             return Err("only BF16 K/V is counted".into());
         }
@@ -492,7 +518,7 @@ impl Profile {
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
                 + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.encoder_pages().kernel_windows,
+            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.drafter + self.encoder_pages().kernel_windows,
         };
         if kv8 {
             let load = usize::from(self.fp8) + usize::from(self.tall);
@@ -502,7 +528,7 @@ impl Profile {
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                     + self.encoder_pages().command_pages,
-                kernel_windows: KV8_WINDOWS[load] + self.encoder_pages().kernel_windows,
+                kernel_windows: KV8_WINDOWS[load] + self.drafter + self.encoder_pages().kernel_windows,
             };
         }
         // In the order they are worth their pages. A short tail saves most of the attention of a
@@ -633,6 +659,7 @@ mod tests {
             encoder: None,
             park: 0,
             lanes: None,
+            drafter: 0,
             counted: None,
         })
     }
@@ -828,6 +855,11 @@ mod tests {
                 }
                 assert_eq!(with.required().command_pages, p.required().command_pages + pages);
                 assert_eq!(with.required().kernel_windows, p.required().kernel_windows + 7);
+                // and beside a count of the load's own programs
+                let bill = super::super::step::Bill { required: 9000, groups: [100; 8], windows: 13, paged: [100; 5], routed: false };
+                let counted = |p: Profile| Profile { counted: Some((bill, 0)), ..p }.required();
+                assert_eq!(counted(with).command_pages, counted(p).command_pages + pages);
+                assert_eq!(counted(with).kernel_windows, counted(p).kernel_windows + 7);
             }
         }
         Ok(())

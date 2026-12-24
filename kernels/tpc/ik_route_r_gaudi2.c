@@ -6,6 +6,8 @@
 //  out0 ids    i32  {K, T}   K selected expert ids per row in ascending order
 //  out1 w      f32  {K, T}   corresponding router weights (same numerics as gaudium_ik_route)
 //  index space {T}.   scalars: K (1 .. 12), route_scale (f32 bits)
+//  -DPLAN build (Direct only, one row): out0 is the row's dispatch plan instead of its ids, as gaudium_ik_w4_plan makes it of them:
+//      plan i32 {1 + 5 K}: K, then per expert (e, 1, its rank, e), then the ranks. K selected ids are K experts of one row each.
 #include "ik_common.h"
 #define MOVDG_I(a, s0, s1, s2, s3, inc) v_i32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE_MIN_I(a, P8, P4, P2, P1) ({ int64 _a = (a); int64 _r; \
@@ -57,10 +59,21 @@ void main(tensor logits, tensor rb, tensor ids, tensor w, int K, int rscale_bits
             float64 ws = 0.f;
             for (int k = 0; k < K; ++k) ws = v_f32_sel_eq_i32_b(WI[k], cur, WV[k] * f, ws);
             for (int k = 0; k < K; ++k) WI[k] = v_i32_sel_eq_i32_b(WI[k], cur, BIG, WI[k]);
+#ifdef PLAN
+            ov_id = v_i32_sel_eq_i32_b(lane, 1 + 4 * j, cur, ov_id);
+            ov_id = v_i32_sel_eq_i32_b(lane, 2 + 4 * j, 1, ov_id);
+            ov_id = v_i32_sel_eq_i32_b(lane, 3 + 4 * j, j, ov_id);
+            ov_id = v_i32_sel_eq_i32_b(lane, 4 + 4 * j, cur, ov_id);
+            ov_id = v_i32_sel_eq_i32_b(lane, 1 + 4 * K + j, j, ov_id);
+#else
             ov_id = v_i32_sel_eq_i32_b(lane, j, cur, ov_id);
+#endif
             ov_w = v_f32_sel_eq_i32_b(lane, j, ws, ov_w);
         }
         int5 oc = {0, t, 0, 0, 0};
+#ifdef PLAN
+        ov_id = v_i32_sel_eq_i32_b(lane, 0, K, ov_id);
+#endif
         v_i32_st_tnsr(oc, ids, ov_id);
         v_f32_st_tnsr(oc, w, ov_w);
     }

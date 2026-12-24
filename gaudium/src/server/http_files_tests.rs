@@ -978,24 +978,7 @@ fn file_ids_are_read_by_their_recorded_media_type() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Base64 of `b` (for inline file data).
-fn b64(b: &[u8]) -> String {
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut o = String::new();
-    for c in b.chunks(3) {
-        let v = u32::from(c[0]) << 16
-            | u32::from(*c.get(1).unwrap_or(&0)) << 8
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for k in 0..4 {
-            o.push(if k <= c.len() {
-                A[(v >> (18 - 6 * k) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    o
-}
+use crate::base64::encode as b64;
 
 #[test]
 fn responses_input_files_are_read_as_in_the_other_apis() {
@@ -1095,6 +1078,73 @@ fn a_messages_documents_notes_reach_the_reply() {
     let r = json::parse_json(&text).unwrap();
     let ignored = at(&r, &["gaudium", "ignored"]).dump();
     assert!(ignored.contains("citations"), "{ignored}");
+}
+
+/// A file or document that cannot be read refuses the message it comes with, and only that one: in
+/// an earlier message the model reads a note in its place and the client is told why. Chat, Messages
+/// (a tool's result included) and Responses alike.
+#[test]
+fn an_earlier_file_that_cannot_be_read_does_not_block_the_conversation() {
+    let dir = tmp_dir("earlier-files");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let gone = "file-0000000fffff000000000000";
+    let broken = "data:application/pdf;base64,JVBERi0xLjcgbm90IHJlYWxseQ==";
+    let good = format!("data:application/pdf;base64,{}", b64(&small_pdf("Quarterly figures")));
+    let user = |parts: &str| format!(r#"{{"role":"user","content":[{parts}]}}"#);
+    let (answer, next) = (r#"{"role":"assistant","content":"ok"}"#, r#"{"role":"user","content":"And now?"}"#);
+    let doc = |source: &str| format!(r#"{{"type":"document","title":"a.pdf","source":{source}}}"#);
+    let (chat, messages, responses) = ("/v1/chat/completions", "/v1/messages", "/v1/responses");
+    let broken_doc = doc(r#"{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjcgbm90IHJlYWxseQ=="}"#);
+    for (path, part, named) in [
+        (chat, format!(r#"{{"type":"file","file":{{"filename":"a.pdf","file_data":"{broken}"}}}}"#), true),
+        (chat, r#"{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/zip;base64,AAAA"}}"#.into(), true),
+        (chat, format!(r#"{{"type":"file","file":{{"file_id":"{gone}"}}}}"#), false),
+        (chat, r#"{"type":"file","file":{}}"#.into(), false),
+        (chat, r#"{"type":"file"}"#.into(), false),
+        (messages, broken_doc.clone(), true),
+        (messages, doc(r#"{"type":"base64","media_type":"application/zip","data":"AAAA"}"#), true),
+        (messages, doc(&format!(r#"{{"type":"file","file_id":"{gone}"}}"#)), true),
+        (messages, doc(r#"{"type":"url","url":"https://example.com/a.pdf"}"#), true),
+        (messages, r#"{"type":"document"}"#.into(), false),
+        (messages, format!(r#"{{"type":"image","source":{{"type":"file","file_id":"{gone}"}}}}"#), false),
+        (responses, format!(r#"{{"type":"input_file","filename":"a.pdf","file_data":"{broken}"}}"#), true),
+        (responses, format!(r#"{{"type":"input_file","file_id":"{gone}"}}"#), false),
+        (responses, r#"{"type":"input_file","filename":"a.pdf","file_url":"https://example.com/a.pdf"}"#.into(), true),
+        (responses, r#"{"type":"input_file","filename":"a.pdf"}"#.into(), true),
+    ] {
+        let body = |msgs: &[&str]| {
+            let list = if path == responses { "input" } else { "messages" };
+            format!(r#"{{"max_tokens":8,"max_output_tokens":16,"{list}":[{}]}}"#, msgs.join(","))
+        };
+        let turn = user(&part);
+        for new in [body(&[&turn]), body(&[next, answer, &turn])] {
+            let (status, text) = h.post(path, &new);
+            assert_eq!(status, 400, "{path} {part}: {text}");
+        }
+        h.script("ok");
+        let (status, text) = h.post(path, &body(&[&turn, answer, next]));
+        assert_eq!(status, 200, "{path} {part}: {text}");
+        let file = if named { r#"The file "a.pdf""# } else { "A file" };
+        let note = format!("[{file} is not shown: this server could not read it.]");
+        assert!(h.last_prompt().contains(&note), "{part}: {}", h.last_prompt());
+        let ignored = at(&json::parse_json(&text).unwrap(), &["gaudium", "ignored"]).dump();
+        assert!(ignored.contains("file (left out: "), "{path} {part}: {ignored}");
+    }
+    // a tool's result is not what the user sent: it never refuses the request, and a good document
+    // beside a bad one is still read
+    let good_doc = doc(&format!(r#"{{"type":"base64","media_type":"application/pdf","data":"{}"}}"#, good.split_once(',').unwrap().1));
+    let result = user(&format!(r#"{{"type":"tool_result","tool_use_id":"t1","content":[{broken_doc},{good_doc}]}}"#));
+    let call = r#"{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}"#;
+    let body = format!(r#"{{"max_tokens":8,"messages":[{next},{call},{result}]}}"#);
+    h.script("ok");
+    let (status, text) = h.post(messages, &body);
+    assert_eq!(status, 200, "{text}");
+    let prompt = h.last_prompt();
+    assert!(prompt.contains("is not shown") && prompt.contains("Quarterly figures"), "{prompt}");
+    // the token count is that of the prompt that runs
+    let (status, text) = h.post("/v1/messages/count_tokens", &body);
+    assert_eq!(status, 200, "{text}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A one-page PDF whose page is a scan: a 64 x 64 grey image (Flate samples), no text.

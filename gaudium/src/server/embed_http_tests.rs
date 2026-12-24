@@ -239,6 +239,7 @@ pub(super) fn build_embed_harness(
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -271,8 +272,7 @@ pub(super) fn build_embed_harness(
         batches: None,
         turn: super::turn_prefill::TurnPrefill::default(),
         media: Mutex::new(
-            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
-                .unwrap(),
+            crate::media::MediaRuntime::for_tests(32),
         ),
         embeds: embeddings::EmbedHub::new(n),
     });
@@ -800,4 +800,80 @@ fn switch_hold_honors_cancel_without_swapping_and_allows_explicit_admin_load() {
         assert_eq!(s(&v2, &["resident"]), "chat", "{eng_after_load}");
         assert_eq!(at(&v2, &["switches"]).as_u64(), Some(1), "{eng_after_load}");
     }
+}
+
+/// Everything the model screen reads, for each model, with the engine empty and with one loaded:
+/// no read loads, stops or changes a model. Only the `load` action does, and the engine record
+/// then says who asked.
+#[test]
+fn the_model_screens_reads_never_touch_the_engine_and_a_load_names_who_asked() {
+    let eh = build_embed_harness(&[("chat", false, None), ("emb", true, Some("last"))], 4096, 512, 1, vec![], None);
+    let h = &eh.h;
+    let engine = || parsed(&h.get("/gaudium/engine").1);
+    let act = |body: &str| h.post("/gaudium/engine", body);
+    let read_all = || {
+        for path in ["/gaudium/engine", "/gaudium/dfusion", "/gaudium/live", "/gaudium/ui", "/props", "/v1/models"] {
+            assert_eq!(h.get(path).0, 200, "{path}");
+        }
+        let (st, catalog) = act(r#"{"action":"setup"}"#);
+        assert_eq!(st, 200, "{catalog}");
+        for id in ["chat", "emb"] {
+            // (the registry is off here: over HTTP these two are refused, and answered below)
+            for action in ["heads", "context_limits"] {
+                act(&format!(r#"{{"action":"{action}","id":"{id}"}}"#));
+            }
+            act(r#"{"action":"management"}"#);
+            h.get(&format!("/props?model={id}"));
+            super::context::describe(&h.state, &h.state.cfg, id).unwrap();
+            let _ = super::registry::heads(&h.state, id);
+        }
+        parsed(&catalog)
+    };
+    let slot = || {
+        let s = h.state.slot.lock().unwrap();
+        (s.lifecycle.as_str(), s.resident_idx, s.switching_for, s.switches, s.engine.is_some(), s.disabled_taps.clone())
+    };
+    let settle = |id: &str| {
+        let t0 = Instant::now();
+        loop {
+            let e = engine();
+            if s(&e, &["resident"]) == id && at(&e, &["load", "active"]).as_bool() == Some(false) {
+                return e;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "{}", e.dump());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let empty = slot();
+    let catalog = read_all();
+    assert_eq!(slot(), empty, "a read changed the empty engine");
+    assert!(matches!(at(&engine(), &["load"]), JsonValue::Null));
+    // the screen gets the context set for the entry and the model's own maximum apart
+    let row = &catalog.get("profiles").unwrap().as_array().unwrap()[0];
+    assert!(at(row, &["contextMax"]).as_u64() >= at(row, &["context"]).as_u64(), "{}", row.dump());
+    assert_eq!(at(row, &["modelMax"]).as_u64(), h.state.models[0].n_ctx_max);
+
+    // a name that is not served loads nothing (it used to load the first model)
+    let (st, body) = act(r#"{"action":"load","model":"no-such-model"}"#);
+    assert_eq!(st, 400, "{body}");
+    assert_eq!(slot(), empty);
+
+    // the button's load names its page
+    let (st, body) = act(r#"{"action":"load","model":"chat","disabled_taps":0,"client":"tab-7"}"#);
+    assert_eq!(st, 200, "{body}");
+    let e = settle("chat");
+    assert_eq!((s(&e, &["load", "by"]), s(&e, &["load", "client"])), ("screen", "tab-7"), "{}", e.dump());
+
+    let ready = slot();
+    read_all();
+    assert_eq!(slot(), ready, "a read changed the loaded engine");
+
+    // a request for the other model is shown as that, not as the page's
+    assert_eq!(h.post("/v1/embeddings", r#"{"model":"emb","input":"x"}"#).0, 200);
+    let e = settle("emb");
+    assert_eq!((s(&e, &["load", "model"]), s(&e, &["load", "by"]), s(&e, &["load", "client"])), ("emb", "request", ""));
+    // and so is another program's
+    assert_eq!(h.post("/models/load", r#"{"model":"chat"}"#).0, 200);
+    assert_eq!(s(&settle("chat"), &["load", "by"]), "program");
 }

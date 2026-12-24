@@ -1,5 +1,8 @@
 use super::*;
+use crate::engine::direct_load::packing::run;
+use crate::engine::direct_load::UPLOAD_CHUNK;
 use crate::engine::qwen4::tests::spec_35b;
+use g2cf_exec::arena::CACHE_LINE;
 use std::collections::BTreeSet;
 
 fn backing(plan: &DecodePlan) -> (Span, Span) {
@@ -67,12 +70,8 @@ fn grouped_transpose_matches_both_expert_packers_bit_for_bit() {
             *x = (i as u16 ^ (i >> 16) as u16).to_le_bytes();
         }
         let mut out = vec![0u8; src.len()];
-        transpose(&src, &mut out, k, n).unwrap();
+        Bank { k, n, count: 1, code: 2 }.rows(&src, 0, &mut out);
         assert_eq!(out, tile.pack(&src, None).unwrap());
-        assert!(transpose(&src[1..], &mut out, k, n).is_err());
-    }
-    for (k, n) in [(0, 8), (1, 0), (8, 1), (usize::MAX, 8), (1, 16)] {
-        assert!(transpose(&[0; 16], &mut [0; 16], k, n).is_err());
     }
 }
 
@@ -85,11 +84,7 @@ fn invalid_mappings_and_incomplete_plans_fail_before_writing() {
     let store = SafetensorsStore::empty();
     let (hbm, sram) = backing(&plan);
     let fail = |p: &DecodePlan, h, s| {
-        stream(p, false, &store, &spec, h, s, |_, _, _, _| {
-            panic!("unexpected upload")
-        })
-        .unwrap_err()
-        .to_string()
+        run(1, |link| stream(p, false, &store, &spec, [h, s], link), |_, _| panic!("unexpected upload")).unwrap_err().to_string()
     };
     assert!(fail(&plan, hbm, hbm).contains("SRAM"));
     let short = hbm.subspan(0, 1).unwrap();
@@ -117,9 +112,10 @@ fn full_checkpoint() -> Result<()> {
     let mut packer = Qwen4Packer::new(&store, &spec);
     packer.base.ext = Some(&ext);
     let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
-    stream(&plan, false, &store, &spec, hbm, sram, |name, bank, part, data| {
-        assert_eq!(bank, bindings.tensor(name, false)?);
-        assert!(data.len() <= CHUNK);
+    run(8, |link| stream(&plan, false, &store, &spec, [hbm, sram], link), |piece, data| {
+        let (name, part) = (&*piece.name, piece.part);
+        let bank = bindings.tensor(name, false)?;
+        assert!(bank.contains(piece.whole) && data.len() <= UPLOAD_CHUNK);
         let next = written.entry(name.to_owned()).or_default();
         assert_eq!(part, bank.subspan(*next, data.len() as u64)?);
         match name {
@@ -130,8 +126,9 @@ fn full_checkpoint() -> Result<()> {
                 let src = packer.pack_weight(name)?;
                 assert!(data == &src[*next as usize..][..data.len()]);
             }
+            // (a bank of several tiles comes tile by tile, one of a single tile in pieces)
             "L0_W_gate" | "L3_W_k" | "L0_W_qkvz" | "L0_W_ba" | "L0_ahc_W_inj" | "L0_W_o"
-            | "W_lm" => {
+            | "W_lm" if *next == 0 || piece.whole != bank => {
                 let tile = plan
                     .tiles
                     .iter()
@@ -144,7 +141,7 @@ fn full_checkpoint() -> Result<()> {
                     .map(|(_, n)| packer.pack_weight(n))
                     .transpose()?;
                 assert!(
-                    data == tile.pack(&src, second.as_deref())?,
+                    data == &tile.pack(&src, second.as_deref())?[..data.len()],
                     "wrong tile for {name} at byte {next}"
                 );
             }
@@ -153,10 +150,12 @@ fn full_checkpoint() -> Result<()> {
         if let Some((_, "EW12" | "EW3")) = split_layer(name) {
             let source = expert_bank(&store, &spec, name)?;
             let k = if name.ends_with("EW12") { 2048 } else { 512 };
-            let n = data.len() / (2 * k);
-            for (r, c) in [(0, 0), (n / 2, k / 2 - 1), (n - 1, k - 1)] {
-                let j = *next as usize + 2 * (r * k + c);
-                assert_eq!(&data[2 * (c * n + r)..][..2], &source[j..][..2]);
+            let n = if name.ends_with("EW12") { 1024 } else { 2048 };
+            for (e, data) in data.chunks_exact(2 * n * k).enumerate() {
+                for (r, c) in [(0, 0), (n / 2, k / 2 - 1), (n - 1, k - 1)] {
+                    let j = *next as usize + 2 * ((e * n + r) * k + c);
+                    assert_eq!(&data[2 * (c * n + r)..][..2], &source[j..][..2]);
+                }
             }
         }
         *next += part.bytes();

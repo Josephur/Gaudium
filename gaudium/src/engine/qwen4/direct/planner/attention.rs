@@ -1,6 +1,7 @@
 //! QSA uses the gathered K and V planes in their original physical order.
 //! Each product reduces all of K into FP32 before any subsequent TPC work.
 use super::{Bf16Matrix, Bindings, NodeIoView, Result, Shape, Span};
+use crate::engine::direct_dense::f32_tiles;
 use g2cf_mme_desc::{BLayout, Fp32Batch, Fp32Gemm, Fp32Matrix};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,15 +82,18 @@ impl Attention {
     // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
     // Wide prompt indexer products (m > 256) split along M in 64-row chunks so each FP32 op stays <= 64 tiles through 1M context.
     pub(in super::super) fn bind(&self, buffers: [Span; 3]) -> Result<Vec<Fp32Gemm>> {
-        self.bind_front(buffers, u64::MAX)
+        self.bind_front(buffers, u64::MAX, false)
     }
 
-    /// The products of [`Self::bind`] with the index product of a wide prompt step cut to its first
-    /// `columns` blocks. Its scores lie packed, `columns` a row, at the start of their tensor: the
-    /// SDK lets no reader see a tensor whose writers left holes.
+    /// The products of [`Self::bind`] with the index product cut to its first `columns` blocks. Its
+    /// scores lie packed at the start of their tensor: the SDK lets no reader see a tensor whose
+    /// writers left holes. Without `planes` they are rows of `columns` scores. With them each
+    /// activation of [`INDEX_COLUMNS`] blocks has a dense plane of its own, all rows of it, and every
+    /// product is one tile ([`f32_tiles`]).
     // TODO(rusty-bends-overhaul): the cut product reads the queries and the first `columns` keys of
-    // the whole one, and its row chunks write one dense run of the score tensor.
-    pub(in super::super) fn bind_front(&self, buffers: [Span; 3], columns: u64) -> Result<Vec<Fp32Gemm>> {
+    // the whole one, its row chunks write one dense run of the score tensor, and either layout has
+    // the same tiles.
+    pub(in super::super) fn bind_front(&self, buffers: [Span; 3], columns: u64, planes: bool) -> Result<Vec<Fp32Gemm>> {
         let [a, b, c] = buffers;
         let allow_wide = self.shape.m > 256 || self.shape.batch > 128;
         if width(&self.shape, allow_wide).is_none()
@@ -108,14 +112,17 @@ impl Attention {
             (BLayout::Kn, n)
         };
         let mut products = Vec::new();
-        if s.batch == 1 && m > 256 && m.is_multiple_of(64) {
+        if s.batch == 1 && planes {
+            let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
+            products = f32_tiles(m, k, live, layout, [64, INDEX_COLUMNS], buffers).map_err(|e| e.to_string())?;
+        } else if s.batch == 1 && m > 256 && m.is_multiple_of(64) {
             let chunks = u64::from(m / 64);
             let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
-            let b = b.subspan(0, u64::from(live) * s.k * 2).map_err(|e| e.to_string())?;
             let a_chunk = a.bytes() / chunks;
             let c_chunk = 64 * u64::from(live) * 4;
             for i in 0..chunks {
                 let a_i = a.subspan(i * a_chunk, a_chunk).map_err(|e| e.to_string())?;
+                let b_i = b.subspan(0, u64::from(live) * s.k * 2).map_err(|e| e.to_string())?;
                 let c_i = c.subspan(i * c_chunk, c_chunk).map_err(|e| e.to_string())?;
                 products.push(
                     Fp32Gemm::new(
@@ -124,7 +131,7 @@ impl Attention {
                         live,
                         layout,
                         Bf16Matrix::new(a_i.address(), a_i.bytes(), k),
-                        Bf16Matrix::new(b.address(), b.bytes(), ldb),
+                        Bf16Matrix::new(b_i.address(), b_i.bytes(), ldb),
                         Fp32Matrix::new(c_i.address(), c_i.bytes(), live),
                     )
                     .map_err(|e| e.to_string())?,
@@ -155,6 +162,10 @@ impl Attention {
         Ok(products)
     }
 }
+
+/// Blocks one tile of the index product scores: all the columns a product may have and still be one
+/// tile.
+pub(in super::super) const INDEX_COLUMNS: u32 = 4096;
 
 // TODO(rusty-bends-overhaul): Packed rows widen the indexer product in M and add
 // one plane per row and KV head to the gathered products. Each plane keeps the

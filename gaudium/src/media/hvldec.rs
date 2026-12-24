@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::core::vdec::VdecCodec;
-use crate::media::{MediaCodec, MediaDecoder, MediaDirection, MediaError, MediaFrame, MediaSurface, PixelFormat};
+use crate::media::{Colour, MediaCodec, MediaDecoder, MediaDirection, MediaError, MediaFrame, MediaSurface, PixelFormat};
 use crate::vision::decode::{decode_image, DecodeLimits};
 
 const RTLD_NOW: c_int = 2;
@@ -740,6 +740,7 @@ unsafe fn copy_strided_nv12(
     pic_stride: u32,
     pic_stride_ch: u32,
     pts_ns: i64,
+    colour: Colour,
 ) -> Result<MediaFrame, MediaError> {
     if y_ptr.is_null() || width == 0 || height == 0 {
         return Err(MediaError::Decode(
@@ -784,7 +785,7 @@ unsafe fn copy_strided_nv12(
 
     let surface = MediaSurface::from_host_ram(width, height, PixelFormat::Nv12, MediaDirection::Decode, out)
         .map_err(MediaError::Decode)?;
-    Ok(MediaFrame { surface, pts_ns })
+    Ok(MediaFrame { surface, pts_ns, colour })
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1037,7 @@ impl JpegSession {
                     pic_stride,
                     pic_stride_ch,
                     pts_ns,
+                    Colour::JPEG,
                 )
             }
         };
@@ -1561,7 +1563,7 @@ impl<O: VideoCodecOps> VideoSession<O> {
                 *next_pts = next_pts.saturating_add(1);
                 // SAFETY: `pic` holds valid pointers until `consumed` is invoked.
                 let frame_res = unsafe {
-                    copy_strided_nv12(y_ptr, uv_ptr, w, h, stride, stride_ch, pts)
+                    copy_strided_nv12(y_ptr, uv_ptr, w, h, stride, stride_ch, pts, Colour::VIDEO)
                 };
                 // SAFETY: Always return picture buffer ownership to `dec_inst`.
                 let cons_rc = unsafe { O::consumed(&self.api, self.dec_inst, &raw const pic) };
@@ -2204,10 +2206,11 @@ mod tests {
         drop(dec);
 
         // Also validate full `MediaRuntime::decode_mp4_video` path with default `--vdec-split 0,1`.
-        let mut rt = crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+        let rt = crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
             .expect("MediaRuntime::init must succeed");
         let kept = vec![0usize, track.samples.len() - 1];
-        let (_rt_track, kept_imgs) = rt.decode_mp4_video(&mp4_bytes, &kept).unwrap();
+        let rt = std::sync::Mutex::new(rt);
+        let kept_imgs = crate::media::MediaRuntime::decode_mp4_video(&rt, &mp4_bytes, &kept, &Ok, &|| false).unwrap();
         assert_eq!(kept_imgs.len(), 2);
         assert_eq!(fnv1a64(&kept_imgs[0].data), h0);
         assert_eq!(fnv1a64(&kept_imgs[1].data), hlast);

@@ -22,6 +22,7 @@ use super::plan::{prompt_layers, Acts, Decoder, Dense, Drafter, Embedder, Layout
 use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_nk};
 use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
+use crate::engine::direct_spare::ByWidth;
 use crate::engine::direct_order::{chains, predecessors, Access};
 use crate::engine::gemma4_packer::ple_scales;
 use crate::fp8::f32_to_bf16_rne;
@@ -844,47 +845,16 @@ pub(crate) fn widths(chunks: u32) -> Vec<u32> {
     out
 }
 
+/// The chunks a program must hold to run position `pos`.
+// TODO(rusty-bends-overhaul): chunks_of(pos) * CHUNK > pos.
+pub(crate) const fn chunks_of(pos: u32) -> u32 {
+    pos / CHUNK + 1
+}
+
 /// The counts of [`widths`] that serve every step alone: each doubling, and the load's own.
 // TODO(rusty-bends-overhaul): coarse(c) is a subset of widths(c) that ends with c.
 pub(crate) fn coarse(chunks: u32) -> Vec<u32> {
     (0..).map(|i| 1 << i).take_while(|&w| w < chunks).chain([chunks]).collect()
-}
-
-/// What a load has for some of the chunk counts, ascending.
-#[derive(Debug)]
-pub(crate) struct ByWidth<T>(Vec<(u32, T)>);
-
-impl<T> Default for ByWidth<T> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<T> ByWidth<T> {
-    pub(crate) fn insert(&mut self, width: u32, t: T) {
-        let i = self.0.partition_point(|x| x.0 < width);
-        self.0.insert(i, (width, t));
-    }
-
-    pub(crate) fn widths(&self) -> Vec<u32> {
-        self.0.iter().map(|x| x.0).collect()
-    }
-
-    /// The entry of the narrowest width that holds position `pos`.
-    // TODO(rusty-bends-overhaul): the width of the returned entry covers pos + 1 positions.
-    pub(crate) fn holding(&self, pos: u32) -> Option<&T> {
-        let need = pos / CHUNK + 1;
-        self.0.get(self.0.partition_point(|x| x.0 < need)).map(|x| &x.1)
-    }
-
-    /// The entry of the greatest width up to `most`, with its width.
-    pub(crate) fn within(&self, most: u32) -> Option<(u32, &T)> {
-        self.0[..self.0.partition_point(|x| x.0 <= most)].last().map(|x| (x.0, &x.1))
-    }
-
-    pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
-        self.0.into_iter().map(|x| x.1)
-    }
 }
 
 /// The runs that cover chunks `1..nch` in order, from `by_first[c - 1]`, the runs a load has from
@@ -975,10 +945,10 @@ mod tests {
             few.iter().rev().for_each(|&w| have.insert(w, w));
             assert_eq!(have.widths(), few);
             for need in 1..=chunks {
-                let got = *have.holding(need * CHUNK - 1).unwrap();
+                let got = *have.serving(chunks_of(need * CHUNK - 1)).unwrap().1;
                 assert!(got >= need && got < 2 * need, "{need} chunks run {got}");
             }
-            assert_eq!(have.holding(chunks * CHUNK), None);
+            assert_eq!(have.serving(chunks_of(chunks * CHUNK)), None);
         }
     }
 
@@ -992,7 +962,7 @@ mod tests {
             w.iter().for_each(|&w| have.insert(w, w));
             for need in 1..=chunks {
                 for pos in [(need - 1) * CHUNK, need * CHUNK - 1] {
-                    let got = *have.holding(pos).unwrap();
+                    let got = *have.serving(chunks_of(pos)).unwrap().1;
                     assert!(got >= need && got * 4 <= need * 5, "{need} chunks run {got} of {w:?}");
                 }
             }

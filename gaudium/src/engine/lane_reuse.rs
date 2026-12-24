@@ -9,18 +9,27 @@
 //! A request reads its lane's table or, where another lane shares more of its prompt, that one's:
 //! the rows go through the staging either way, so taking them from another lane costs nothing more.
 //! Nothing is taken from a lane whose prompt is being read: part of its rows is not in its caches.
+//!
+//! With host memory ([`HostSide`]) a prompt that no lane holds any more comes back into the
+//! request's own lane first, when that saves more than any lane's rows do.
 use crate::core::lanes::{best_offer, Offer};
 use crate::verified::{ln_fork_takes, LaneState};
 use crate::engine::{
-    direct_prefix::block_captures,
+    direct_host::HostSide,
+    direct_prefix::{block_captures, next_capture},
+    qwen3::host_tier::{idle_long_enough, Copier},
     qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats},
 };
+use std::time::Duration;
 
 /// What the lanes of a load keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kept {
     /// Rows between two positions a prompt can go on from.
     pub tile: u64,
+    /// Of those, how many the widest prompt tile covers: positions well behind a prompt's end fall on
+    /// whole ones.
+    pub wide: u64,
     /// Positions each lane keeps, with the state behind them.
     pub slots: u64,
     /// Bytes of that state (0: the rows are all there is, and a position is only a number).
@@ -30,7 +39,7 @@ pub(super) struct Kept {
 impl Kept {
     /// `asked` positions a lane; without a state one stands for the end of every tile.
     pub(super) fn of(tile: u64, asked: u64, state: u64) -> Self {
-        Self { tile, slots: if state == 0 { asked.min(1) } else { asked }, state }
+        Self { tile, wide: 1, slots: if state == 0 { asked.min(1) } else { asked }, state }
     }
 }
 
@@ -64,16 +73,73 @@ pub(super) struct LaneReuse {
     runs: Vec<Option<Run>>,
     /// The lane whose request was planned last.
     last: usize,
+    /// Each lane's side of the host memory behind the lanes (empty: there is none).
+    hosts: Vec<HostSide>,
+    /// What a prompt that came back into a lane shares with the request it came back for, until
+    /// that request begins.
+    brought: Option<(usize, (u64, u64))>,
 }
 
 impl LaneReuse {
     pub(super) fn new(lanes: usize, kept: Kept) -> Option<Self> {
         (kept.slots > 0).then(|| Self {
             kept,
-            tables: (0..lanes).map(|_| PrefixCache::new(kept.tile, kept.slots, kept.state, true, 0)).collect(),
+            tables: (0..lanes).map(|_| PrefixCache::new(kept.tile, kept.slots, kept.state, true, 0).wide_blocks(kept.wide)).collect(),
             runs: (0..lanes).map(|_| None).collect(),
             last: 0,
+            hosts: Vec::new(),
+            brought: None,
         })
+    }
+
+    /// Adds host memory: a side for each lane, over its own caches and the slots of its table.
+    pub(super) fn with_hosts(mut self, hosts: Vec<HostSide>) -> Self {
+        debug_assert!(hosts.is_empty() || hosts.len() == self.tables.len());
+        self.hosts = hosts;
+        self
+    }
+
+    pub(super) fn has_host(&self) -> bool {
+        !self.hosts.is_empty()
+    }
+
+    /// Before [`Self::begin`] of the same request, between two tiles or steps: what the lane still
+    /// holds of a conversation is saved before the request writes over it, and a saved prompt it
+    /// starts like comes back into the lane's caches.
+    // TODO(rusty-bends-overhaul): a prompt comes back only when it saves more than the rows any lane
+    // holds, and only into the lane of the request, which reads nothing then.
+    pub(super) fn bring(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool, copier: &mut dyn Copier) -> Result<(), Box<dyn std::error::Error>> {
+        self.brought = None;
+        let (_, offer) = self.best(lane, prompt, marks, wanted);
+        if let Some(host) = self.hosts.get_mut(lane) {
+            self.brought = host.begin_with(copier, &mut self.tables[lane], prompt, marks, wanted, offer)?.map(|shared| (lane, shared));
+        }
+        Ok(())
+    }
+
+    /// Something a lane holds is not in host memory yet.
+    pub(super) fn has_unsaved(&self) -> bool {
+        self.hosts.iter().any(HostSide::has_unsaved)
+    }
+
+    /// While no lane has work: saves what host memory lacks, until `stop` says that a request waits.
+    pub(super) fn save(&mut self, copier: &mut dyn Copier, stop: &mut dyn FnMut() -> bool) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.has_unsaved() || !idle_long_enough(stop) {
+            return Ok(());
+        }
+        for ((host, table), run) in self.hosts.iter_mut().zip(&self.tables).zip(&self.runs) {
+            if run.is_none() && host.has_unsaved() && !stop() {
+                host.save(copier, table, stop)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tile that lane `lane` read last had `rows` rows and took `took`.
+    pub(super) fn took(&mut self, lane: usize, rows: usize, took: Duration) {
+        if let Some(host) = self.hosts.get_mut(lane) {
+            host.read_tile(rows as u64, took);
+        }
     }
 
     fn slot(&self, lane: usize, of: usize) -> usize {
@@ -102,7 +168,8 @@ impl LaneReuse {
 
     /// Rows a request in `lane` would not read again if it began now.
     pub(super) fn expected(&self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> usize {
-        self.best(lane, prompt, marks, wanted).1 as usize
+        let saved = self.hosts.get(lane).map_or(0, |h| h.offers(&self.tables[lane], prompt, marks, wanted));
+        self.best(lane, prompt, marks, wanted).1.max(saved) as usize
     }
 
     /// Lane `lane` starts to read `prompt` (`marks`: what its rows hold besides its tokens). `wanted`:
@@ -110,11 +177,15 @@ impl LaneReuse {
     // TODO(rusty-bends-overhaul): the rows a request goes on from are rows of the same tokens and
     // marks, all in the caches of the lane they are taken from, and the last row is read again.
     pub(super) fn begin(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> Result<Start, String> {
-        let (from, rows) = self.best(lane, prompt, marks, wanted);
+        let mut restored = self.brought.take().filter(|b| b.0 == lane).map(|b| b.1);
+        let (from, rows) = match restored {
+            // (its table ends at the position that came back)
+            Some(_) => (lane, self.tables[lane].kept_rows()),
+            None => self.best(lane, prompt, marks, wanted),
+        };
         let mut start = Start { from, ..Start::default() };
-        let mut restored = None;
         let stateless = self.kept.state == 0;
-        if from != lane || stateless && rows > 0 {
+        if from != lane || stateless && rows > 0 && restored.is_none() {
             let tiles = rows / self.kept.tile;
             if !stateless {
                 let held = self.tables[from].held_slots();
@@ -133,6 +204,12 @@ impl LaneReuse {
             self.tables[lane].clear();
             return Err(format!("lane {lane} would go on at row {} of {}, not at {rows}", plan.resume, prompt.len()));
         }
+        if let Some(host) = self.hosts.get_mut(lane) {
+            if from != lane {
+                host.rows_replaced();
+            }
+            host.started(rows);
+        }
         if from == lane {
             start.slot = self.slot(lane, plan.resume_slot.unwrap_or(0));
         }
@@ -140,6 +217,12 @@ impl LaneReuse {
         self.runs[lane] = Some(Run { prompt: prompt.to_vec(), marks: marks.to_vec(), plan, captured: Vec::new() });
         self.last = lane;
         Ok(start)
+    }
+
+    /// The next row behind `pos` whose state lane `lane` is to keep: a tile that ends past it loses it.
+    pub(super) fn next(&self, lane: usize, pos: usize) -> Option<usize> {
+        let run = self.runs[lane].as_ref()?;
+        next_capture(&run.plan, self.kept.tile, pos as u64).map(|at| at as usize)
     }
 
     /// A tile of lane `lane` read the rows `from..to`. The slot the state behind them goes to now,
@@ -172,6 +255,10 @@ impl LaneReuse {
             table.tiles_done(&run.prompt, &run.marks, rows / tile);
         }
         table.request_end(true, held);
+        // (its answer is written behind these rows: everything from its first row on counts as new)
+        if let Some(host) = self.hosts.get_mut(lane) {
+            host.ended(true);
+        }
         slot.map(|s| self.slot(lane, s))
     }
 
@@ -179,6 +266,9 @@ impl LaneReuse {
     pub(super) fn forget(&mut self, lane: usize) {
         self.runs[lane] = None;
         self.tables[lane].clear();
+        if let Some(host) = self.hosts.get_mut(lane) {
+            host.ended(false);
+        }
     }
 
     /// Where a prompt read up to row `done` stops when it is cancelled: at the next row that can be a
@@ -195,7 +285,13 @@ impl LaneReuse {
 
     /// The tables' counters together, and the last request's.
     pub(super) fn stats(&self) -> PrefixStats {
-        let last = self.tables[self.last].stats();
+        self.stats_of(self.last)
+    }
+
+    /// The tables' counters together, and those of lane `lane`'s last request.
+    // TODO(rusty-bends-overhaul): a request that ends reports its own reuse, whatever began since.
+    pub(super) fn stats_of(&self, lane: usize) -> PrefixStats {
+        let last = self.tables[lane].stats();
         let mut all = PrefixStats { slots: 0, held_positions: 0, held_rows: 0, requests: 0, hits: 0, reused_rows: 0, ..last };
         for s in self.tables.iter().map(PrefixCache::stats) {
             all.slots += s.slots;
@@ -205,6 +301,7 @@ impl LaneReuse {
             all.hits += s.hits;
             all.reused_rows += s.reused_rows;
         }
+        all.host = self.hosts.get(lane).map(HostSide::stats);
         all
     }
 }
@@ -280,6 +377,8 @@ mod tests {
         // nothing is taken from a lane that reads
         r.begin(1, &ids(5000, 3), &[], true).unwrap();
         assert_eq!(r.expected(0, &more, &long_form, true), 0);
+        // the newest request took over nothing; the one in lane 2 still tells what it did
+        assert_eq!((r.stats().last_reused_rows, r.stats_of(2).last_reused_rows), (0, 19 * 512));
         r.forget(1);
         assert_eq!((r.held(1), r.held(0)), (0, 10_000));
         assert!(LaneReuse::new(2, Kept::of(512, 0, 0)).is_none());

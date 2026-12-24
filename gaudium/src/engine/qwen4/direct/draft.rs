@@ -176,6 +176,11 @@ impl Storage {
         self.weights + self.caches + self.state
     }
 
+    /// Bytes behind the weights: the caches and the block state.
+    pub fn own(&self) -> u64 {
+        self.caches + self.state
+    }
+
     /// Every tensor of the slab with its unpadded size.
     pub fn tensors(&self) -> impl Iterator<Item = (&str, u64)> {
         self.regions.iter().map(|(n, r)| (n.as_str(), r.bytes))

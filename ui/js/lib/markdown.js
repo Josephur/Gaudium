@@ -4,11 +4,12 @@
 import { Marked, Renderer } from '../../vendor/marked/marked.esm.js';
 import DOMPurify from '../../vendor/dompurify/purify.es.mjs';
 import { renderKatex } from './tex.js';
+import { safeUrl } from './a2ui_functions.js';
 
 let katex = null, hljs = null, katexLoading = null, hljsLoading = null;
 const listeners = new Set();
 export const onLibsReady = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-const ready = () => { cache.clear(); for (const fn of listeners) fn(); };
+const ready = () => { cache.clear(); textCache.clear(); for (const fn of listeners) fn(); };
 
 function needKatex() {
   if (katex || katexLoading) return;
@@ -22,8 +23,7 @@ function needHljs() {
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-const marked = new Marked({ gfm: true, breaks: false });
-marked.use({
+const extension = {
   renderer: {
     code({ text, lang }) {
       const l = (lang || '').trim().split(/\s+/)[0].toLowerCase();
@@ -42,7 +42,15 @@ marked.use({
       return `<div class="table-wrap">${Renderer.prototype.table.call(this, token)}</div>`;
     },
   },
-});
+};
+const marked = new Marked({ gfm: true, breaks: false }, extension);
+// The words of an interface (A2UI): Markdown without HTML and pictures, which the interface has components for, and with
+// links to checked addresses only. What is left out shows as the text it is.
+const words = new Marked({ gfm: true, breaks: false }, extension, { renderer: {
+  html: ({ text }) => (/^<br\s*\/?>\s*$/i.test(text) ? '<br>' : esc(text)),
+  image: ({ text }) => esc(text || ''),
+  link({ href, tokens }) { const inner = this.parser.parseInline(tokens); const u = safeUrl(href, ['http:', 'https:', 'mailto:', 'tel:']); return u ? `<a href="${esc(u)}">${inner}</a>` : inner; },
+} });
 
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   if (node.tagName === 'A' && node.getAttribute('href')) { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); }
@@ -72,13 +80,15 @@ function renderMath({ tex, display }) {
   catch (e) { return mathSource(tex, display, e && e.message); }
 }
 
-const cache = new Map();
-export function renderMarkdown(src) {
+const cache = new Map(), textCache = new Map();
+export const renderMarkdown = (src) => render(src, marked, cache);
+export const renderWords = (src) => render(src, words, textCache);
+function render(src, engine, cache) {
   const key = src || '';
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
   const store = [];
-  let html = marked.parse(protectMath(key, store));
+  let html = engine.parse(protectMath(key, store));
   if (store.length) html = html.replace(/GMATH(\d+)X/g, (_, i) => renderMath(store[+i]));
   html = DOMPurify.sanitize(html, { USE_PROFILES: { html: true, mathml: true, svg: true }, ADD_ATTR: ['target', 'data-copy'] });
   if (cache.size > 300) cache.delete(cache.keys().next().value);

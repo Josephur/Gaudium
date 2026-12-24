@@ -8,12 +8,16 @@
 //!   same rows as a cold one, and its picks are the same bits.
 //! - A prompt another conversation pushes off the card goes to a parking slot
 //!   (`--prefix-park-gb`), by whole chunks of the global caches.
+//! - With `--prompt-store` a file holds the rings behind a kept position and the chunks of the
+//!   global caches below it ([`disk`]).
 use super::plan::{Layout, CHUNK, TILE};
 use super::runtime::Resident;
 use crate::core::hbm::check_hbm_fit;
-use crate::engine::direct_prefix::{fit_kept, park_from, Linear, Rows, Snapshots, MAX_SLOTS};
+use crate::engine::direct_host::SavedRows;
+use crate::engine::direct_prefix::{fit_kept, park_from, Disk, Linear, Rows, Snapshots, MAX_SLOTS};
 use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
 use crate::engine::EngineConfig;
+use crate::prompt_store::{Key, Store, FLAG_DIR};
 
 /// Rows between two positions a request can resume at.
 pub(super) const INTERVAL: u64 = 2 * TILE as u64;
@@ -54,7 +58,8 @@ fn rows(l: &Layout) -> Rows {
 // a worker told its parent's counts plans the same bytes.
 pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
     let each = l.rings.bytes();
-    let asked = cfg.prefix_slots.min(MAX_SLOTS);
+    // (a prompt on disk is a kept position, so the load keeps one where it has room for it)
+    let asked = cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS);
     let usable = || card;
     let slots = fit_kept("Gemma 4 Direct", asked, usable, |n| Ok(base + n * each))?;
     let slots_bytes = slots * each;
@@ -78,11 +83,37 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
     let (rings, rows) = (r.layout.rings, rows(&r.layout));
     let live = Linear(&[rings]);
     let table = PrefixCache::new(INTERVAL, kept.slots, rings.bytes(), true, 0);
-    let s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
-    match kept.park {
-        Some(plan) => s.with_parking(&mut r.session, rows, &live, plan, guard),
-        None => Ok(s),
+    let caches = rows.caches.clone();
+    let mut s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
+    // (rows of either K/V format: the bytes come from the caches, and 256 rows are whole blocks of both)
+    let (heads, chunk) = (r.layout.d.heads(true).0, rows.chunk_bytes()?.0);
+    if let Some(plan) = kept.park {
+        s = s.with_parking(&mut r.session, rows, &live, plan, guard)?;
     }
+    let host = SavedRows { caches, chunk_rows: u64::from(CHUNK), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 };
+    s.with_host(&mut r.session, &[host], &[r.hbm], guard)
+}
+
+/// Prompts of this load on disk, keyed by all that decides the bytes behind a prompt tile but the
+/// tokens. (A drafter reads the target's caches and leaves nothing in them: loads with and without
+/// one share their files.) `None`: `cfg` asks for none, or the load keeps no position to save.
+// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// same prompt.
+pub(super) fn disk(r: &Resident, cfg: &EngineConfig, fp8: bool, kept: &Kept) -> super::runtime::Result<Option<Disk>> {
+    let Some(store) = &cfg.prompt_store else { return Ok(None) };
+    if kept.slots == 0 {
+        eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
+        return Ok(None);
+    }
+    let (live, rows) = (vec![r.layout.rings], rows(&r.layout));
+    let mut key = Disk::identity("Gemma 4 Direct 1", &cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &cfg.model_dir, None)?;
+    key.extend([
+        ("prompt tiles", format!("pairs of {TILE} rows")),
+        ("weights", Disk::weights(cfg, fp8)),
+        ("K/V", format!("{:?}", cfg.kv_dtype)),
+        ("layout", Disk::layout(&live, &rows)?),
+    ]);
+    Disk::new(vec![Store::new(store, Key(key))], vec![r.hbm], live, rows).map(Some)
 }
 
 #[cfg(test)]
@@ -137,6 +168,12 @@ mod tests {
         let mut c = cfg(8);
         c.prefix_cache_asked = true;
         for (room, want) in [(8 * each, 8), (8 * each - 1, 7), (0, 0)] {
+            assert_eq!(plan_kept(&c, &l, base, Some(base + room)).unwrap().slots, want);
+        }
+        // prompts on disk need one, and take it where there is room
+        let mut c = cfg(0);
+        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, false));
+        for (room, want) in [(each, 1), (each - 1, 0)] {
             assert_eq!(plan_kept(&c, &l, base, Some(base + room)).unwrap().slots, want);
         }
         // only the rest of the plan refuses a load

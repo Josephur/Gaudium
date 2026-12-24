@@ -201,7 +201,7 @@ fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Resul
     let mut queues: [Vec<usize>; 4] = Default::default();
     for (s, part) in parts.into_iter().enumerate() {
         let start = input.len();
-        for (mut n, time) in part.ordered(b, lib)?.into_iter().zip(times(part)?) {
+        for (mut n, time) in part.ordered(&Card(b, lib))?.into_iter().zip(times(part)?) {
             for a in &mut n.after {
                 *a += start;
             }
@@ -279,6 +279,8 @@ impl Stage {
         Ok(Compiled {
             program: p,
             physical: a.tiles() + b.tiles(),
+            routed: 0,
+            pass: None,
             page: None,
             name: format!("{}+{}", a.name, b.name),
         })

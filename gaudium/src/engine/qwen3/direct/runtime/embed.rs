@@ -3,8 +3,9 @@
 //! normed last layer of every row, and the host pools, cuts and normalizes the rows it needs.
 use super::*;
 use crate::{
-    engine::{embed as pack, EmbedOpts, EmbedReport},
+    engine::{direct_trace::host_part, embed as pack, EmbedOpts, EmbedReport},
     model_spec::PoolingType,
+    vision::PreparedImage,
 };
 use super::super::layout::{PACK_BOUNDS, PACK_POS, PACK_ROWS};
 use std::{
@@ -17,6 +18,8 @@ type Reply<T> = std::result::Result<T, String>;
 /// A batch of texts to embed.
 pub(in super::super) struct Embedding {
     pub texts: Vec<Vec<i32>>,
+    /// The images of every text; empty where no text has one.
+    pub images: Vec<Vec<PreparedImage>>,
     pub opts: EmbedOpts,
     pub stop: Arc<AtomicBool>,
     /// The vectors, or why these texts have none; a failure of the card outside it.
@@ -70,16 +73,17 @@ fn pack_width(rows: usize) -> u32 {
     [64, 128, 256].into_iter().find(|&w| rows <= w as usize).unwrap_or(PACK_ROWS)
 }
 
-/// The ordinary tiles of a text past the packed ones, as `(first row, rows, width, paired)`. `tall`: the
-/// load has 512-row tiles; else two tiles of 256 rows run together where they fit one page.
+/// The ordinary tiles of a text from row `pos`, as `(first row, rows, width, paired)`. `tall`: the
+/// load has 512-row tiles; else two tiles of 256 rows run together where they fit one page. `images`:
+/// the text holds image rows, which the programs of a pair cannot place.
 // TODO(rusty-bends-overhaul): the tiles cover the text once in order, and no tile passes the
 // next multiple of its width.
-fn tiles(len: usize, tall: bool) -> Vec<(usize, usize, usize, bool)> {
-    let (mut out, mut pos) = (vec![], 0);
+fn tiles(mut pos: usize, len: usize, tall: bool, images: bool) -> Vec<(usize, usize, usize, bool)> {
+    let mut out = vec![];
     while pos < len {
         let (n, w, pair) = if tall && tall_tile(512, pos, len, early_tiles()) {
             (512, 512, false)
-        } else if let Some(n) = pair_len(pos, len.min(MAX as usize), false, false) {
+        } else if let Some(n) = pair_len(pos, len.min(MAX as usize), false, images) {
             (n, ROWS, true)
         } else {
             let w = prompt_width(len - pos);
@@ -93,10 +97,11 @@ fn tiles(len: usize, tall: bool) -> Vec<(usize, usize, usize, bool)> {
 
 impl Runner<'_> {
     /// Answers one batch. An error is the card's: the owner retires.
-    pub(super) fn answer(&mut self, load: &Load, job: Embedding) -> Result<()> {
+    pub(super) fn answer(&mut self, load: &Load, encoder: Option<(&mut Encoder, &mut KeptImages)>, mut job: Embedding) -> Result<()> {
         let tokens: usize = job.texts.iter().map(Vec::len).sum();
         self.live.begin_request(tokens as u64, super::super::engine::label(load.model.family), "embeddings");
-        let result = self.embed(load, &job);
+        let images = std::mem::take(&mut job.images);
+        let result = self.no_images_left().and_then(|()| self.embed(load, encoder, images, &job));
         self.live.end_request_with(match &result {
             Ok(Ok(_)) => "done",
             Ok(Err(e)) if e == pack::CANCELLED => "cancelled",
@@ -114,7 +119,13 @@ impl Runner<'_> {
         }
     }
 
-    fn embed(&mut self, load: &Load, job: &Embedding) -> Result<Reply<EmbedReport>> {
+    fn embed(
+        &mut self,
+        load: &Load,
+        mut encoder: Option<(&mut Encoder, &mut KeptImages)>,
+        mut images: Vec<Vec<PreparedImage>>,
+        job: &Embedding,
+    ) -> Result<Reply<EmbedReport>> {
         let begin = Instant::now();
         let limit = self.layout.context();
         if !self.layout.packs() {
@@ -130,7 +141,12 @@ impl Runner<'_> {
         let mut vectors: Vec<Vec<f32>> = vec![vec![]; lengths.len()];
         let (mut done, mut batches) = (0, 0);
 
-        let bins = pack::plan_packed_batches(&lengths, cap);
+        images.resize_with(lengths.len(), Vec::new);
+        // a text with images is read alone, like one past a packed tile
+        let alone: Vec<bool> = lengths.iter().zip(&images).map(|(&n, own)| n > cap || !own.is_empty()).collect();
+        let short: Vec<usize> = (0..lengths.len()).filter(|&i| !alone[i]).collect();
+        let bins = pack::plan_packed_batches(&short.iter().map(|&i| lengths[i]).collect::<Vec<_>>(), cap);
+        let bins: Vec<Vec<usize>> = bins.into_iter().map(|bin| bin.into_iter().map(|k| short[k]).collect()).collect();
         if !bins.is_empty() {
             self.positions(load, cap as u64)?;
         }
@@ -138,14 +154,17 @@ impl Runner<'_> {
             if self.stopping(job, done)? {
                 return Ok(Err(pack::CANCELLED.into()));
             }
+            let clock = Instant::now();
             let texts: Vec<&[i32]> = bin.iter().map(|&i| &job.texts[i][..]).collect();
             let spans = self.packed_tile(&texts)?;
+            let clock = host_part("tile", clock);
             batches += 1;
             let mut pools: Vec<Pool> = spans.iter().map(|&(a, b)| Pool::new(kind, b - a, hidden)).collect();
             // one read from the first pooled row of the tile to the last
             let from = spans[0].0 + pools[0].rows.start;
             let to = spans.iter().zip(&pools).map(|(s, p)| s.0 + p.rows.end).max().unwrap_or(from);
             let rows = self.rows("h_final", from..to)?;
+            let clock = host_part("rows", clock);
             let one = hidden * 2;
             for ((&(at, _), mut pool), &i) in spans.iter().zip(pools.drain(..)).zip(&bin) {
                 let r = at + pool.rows.start - from..at + pool.rows.end - from;
@@ -156,14 +175,51 @@ impl Runner<'_> {
                 }
                 done += lengths[i];
             }
+            host_part("pooling", clock);
         }
-        for (i, text) in job.texts.iter().enumerate().filter(|(_, t)| t.len() > cap) {
-            self.positions(load, text.len() as u64)?;
-            self.reset()?;
+        for (i, text) in job.texts.iter().enumerate().filter(|&(i, _)| alone[i]) {
             let ids: Vec<u32> = text.iter().map(|&id| id as u32).collect();
+            let mut clock = Instant::now();
+            let own = std::mem::take(&mut images[i]);
+            let shown = !own.is_empty();
+            if shown {
+                let (Some(vs), Some((encoder, kept))) = (&load.vision, encoder.as_mut()) else {
+                    return Ok(Err("this load takes no images".into()));
+                };
+                self.lease.before_program()?;
+                let limits = [self.layout.geom.vocab, limit];
+                let encoded = Images::encode(encoder, kept, self.s, vs, &ids, own, limits, &|| stopped(&job.stop));
+                clock = host_part("images", clock);
+                match encoded {
+                    Ok(own) => self.positions_of(load, ids.len() as u64, Some((own, vs.mrope_section)))?,
+                    Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
+                    Err(Fault::Request(_)) if stopped(&job.stop) => return Ok(Err(pack::CANCELLED.into())),
+                    Err(Fault::Request(e)) => return Ok(Err(e)),
+                }
+            } else {
+                self.positions(load, ids.len() as u64)?;
+            }
+            clock = host_part("positions", clock);
+            // (which also clears the rows an earlier text's images added behind the first layers)
+            self.reset()?;
+            host_part("reset", clock);
             let mut pool = Pool::new(kind, ids.len(), hidden);
             let mut odd = false;
-            for (pos, n, w, pair) in tiles(ids.len(), self.layout.tall()) {
+            // The first rows attend to themselves alone, as those of a packed tile do, and leave their
+            // keys and values where the next tiles look for them.
+            let head = ids.len().min(PACK_ROWS as usize);
+            if self.stopping(job, done)? {
+                return Ok(Err(pack::CANCELLED.into()));
+            }
+            self.deep_rows(0, pack_width(head) as usize)?;
+            self.packed_tile(&[&text[..head]])?;
+            let want = pool.within(0..head);
+            if !want.is_empty() {
+                pool.add(&self.rows("h_final", want)?);
+            }
+            batches += 1;
+            done += head;
+            for (pos, n, w, pair) in tiles(head, ids.len(), self.layout.tall(), shown) {
                 if self.stopping(job, done)? {
                     return Ok(Err(pack::CANCELLED.into()));
                 }
@@ -174,6 +230,7 @@ impl Runner<'_> {
                 } else {
                     let mut tile = vec![0; w];
                     tile[..n].copy_from_slice(own);
+                    self.deep_rows(pos as u32, w)?;
                     self.tile(&tile, pos as u32, odd, n, pos + n == ids.len(), false)?;
                     odd = !odd;
                 }
@@ -199,10 +256,39 @@ impl Runner<'_> {
         Ok(Ok(EmbedReport { embeddings: vectors, prompt_tokens: done, elapsed_ms: begin.elapsed().as_secs_f64() * 1e3, batches }))
     }
 
+    /// Clears the rows the images of the last request added behind the first layers, however that
+    /// request ended: packed texts upload no such rows, and their tiles add what they find there.
+    // TODO(rusty-bends-overhaul): no tile of a batch adds an image row of an earlier request.
+    fn no_images_left(&mut self) -> Result<()> {
+        match self.images.take() {
+            Some(_) => self.reset(),
+            None => Ok(()),
+        }
+    }
+
     /// Makes the rotary tables hold the positions of a text of `len` rows.
     fn positions(&mut self, load: &Load, len: u64) -> Result<()> {
+        self.positions_of(load, len, None)
+    }
+
+    /// [`Self::positions`] of a text with these images, whose tower has these M-RoPE sections.
+    fn positions_of(&mut self, load: &Load, len: u64, images: Option<(Images, [u64; 3])>) -> Result<()> {
         let (form, _) = load.rope.choose(len, 0, self.layout.context());
-        self.install_positions(&load.model, &load.rope, form, None, None, rope_need(len, 0, &[]))?;
+        let (images, sections) = images.unzip();
+        self.install_positions(&load.model, &load.rope, form, sections, images, rope_need(len, 0, &[]))?;
+        Ok(())
+    }
+
+    /// Uploads what the tile of `w` rows from `pos` adds behind the first layers. A text without
+    /// images adds the zeros of the last reset.
+    fn deep_rows(&mut self, pos: u32, w: usize) -> Result<()> {
+        let Some(images) = &self.images else { return Ok(()) };
+        for layer in 0..images.content.len() - 1 {
+            let tile = deep_tile(images, layer, pos, [w, self.layout.hidden_row() as usize], self.layout.context())?;
+            let at = self.checked(&super::super::deep_rows(layer), tile.len() as u64)?;
+            self.lease.before_program()?;
+            self.s.upload_range(self.slab, at, &tile)?;
+        }
         Ok(())
     }
 
@@ -222,10 +308,12 @@ impl Runner<'_> {
         self.s.download_range(self.slab, at, rows.len() as u64 * one)
     }
 
-    /// Runs one tile of whole texts and returns the rows of each.
+    /// Runs one tile of whole texts, or of the first rows of one, and returns the rows of each. The
+    /// images are those of a text alone in its tile.
     // TODO(rusty-bends-overhaul): the texts lie one behind the other within the tile, and a row
     // reads the rows of its own text up to itself; a padding row reads the first row alone.
     fn packed_tile(&mut self, texts: &[&[i32]]) -> Result<Vec<(usize, usize)>> {
+        let clock = Instant::now();
         let used: usize = texts.iter().map(|t| t.len()).sum();
         if texts.iter().any(|t| t.is_empty()) || !(1..=PACK_ROWS as usize).contains(&used) {
             return Err("packed texts do not fit a tile".into());
@@ -239,13 +327,24 @@ impl Runner<'_> {
             self.lease.before_program()?;
             self.s.upload_range(self.slab, at, data)?;
         }
-        for part in self.packed.get(&w).ok_or("unprepared packed tile")? {
+        let mut marked = crate::engine::direct_trace::mark_step();
+        host_part("inputs", clock);
+        for (index, part) in self.packed.get(&w).ok_or("unprepared packed tile")?.iter().enumerate() {
             let Part::Run(cmd) = part else { return Err("a packed tile attends within itself only".into()) };
             self.lease.before_program()?;
-            let r = self.s.run(&cmd.program)?;
-            if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, cmd.physical) {
-                return Err(format!("invalid packed completions in {}: {} vs {}", cmd.name, r.mme_passthrough, cmd.physical).into());
+            if let Some(m) = &mut marked {
+                m.run(self.s, &cmd.name, &cmd.program)?;
+            } else {
+                let r = self.s.run(&cmd.program)?;
+                cmd.check(&r)?;
             }
+            // (with images the token embedding is a program of its own)
+            if let Some(images) = self.images.as_ref().filter(|_| index == 0) {
+                place_images(self.s, self.slab, self.layout, images, "x0", 0, w)?;
+            }
+        }
+        if let Some(m) = marked {
+            m.finish(&format!("{w} rows of packed texts"));
         }
         Ok(spans)
     }
@@ -259,8 +358,8 @@ mod tests {
     fn the_tiles_of_a_text_cover_it_once() {
         for tall in [false, true] {
             for len in (1..=9000).step_by(37).chain([512, 513, 4095, 4096, 4097, 8192]) {
-                let mut at = 0;
-                for (pos, n, w, pair) in tiles(len, tall) {
+                let mut at = len.min(PACK_ROWS as usize);
+                for (pos, n, w, pair) in tiles(at, len, tall, false) {
                     assert_eq!(pos, at);
                     assert!(n > 0 && n <= w * if pair { 2 } else { 1 } && pos % w == 0, "{len}: {pos} {n} {w}");
                     assert!(!pair || (w == ROWS && n > ROWS && pos + 2 * ROWS <= MAX as usize));

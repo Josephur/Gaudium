@@ -6,6 +6,7 @@ without a card, and compares their outputs with host references and SDK kernels.
 
 ```bash
 make -C kernels -j"$(nproc)" sim-run                  # builds what it needs, then runs every case
+make -C kernels -j"$(nproc)" sim-run SIM_CASES="zero add_norm"   # runs only the named cases
 build/kernels/sim_check build/kernels add_norm        # one case
 ```
 
@@ -29,6 +30,7 @@ simulated cycle count, or what differed.
 | `moe_expand` | `gaudium_moe_expand`, `gaudium_moe_expand2` (`moe_expand_gaudi2.c`, without and with `-DTWO`) | every FP8 code times block scales of both expert matrix shapes matches the host expansion bit for bit (a zero weight is +0), codes by the source index and scales by the expert, the entries no expert is named for are left alone, and the two-tensor form reads a source index past the slots from the staged codes |
 | `moe_pack_ids` | `gaudium_moe_pack_ids` (`moe_pack_ids_gaudi2.c`) | each routed expert gets one entry, the first assignment's, and every assignment points at its expert's entry |
 | `ik_deq` | `gaudium_ik_deq_{w4,w8}_{gu,dn}` (`ik_deq_gaudi2.c`) | an Inkling 2 layer's packed routed experts (the packer's lane, column and scale layout) expand to the BF16 gate, up and down matrices of the dense prefill form, bit-exact, in the channel pair order the three share; prints the simulated cycles per 256-lane vector |
+| `ik_merged` | the merged Direct builds of a decode step (`ik_mixn`, `ik_mixfn`, `ik_mgatefn`, `ik_convas`, `ik_convms`, `ik_kvpreps`, `ik_route_rp`) | each writes byte for byte what the separate launches it replaces write (rows, history rings, K/V rows, plan and weights), on one and three rows (the plan: one), at ring positions before, across and after a wrap; prints the simulated cycles of both forms |
 | `qsa_select` | `gaudium_qsa_select` (`qsa_select_gaudi2.c`, without and with `-DBITMAP`) | every selection mask word and every block bitmap word matches a plain sort by score and block index, for five score patterns (distinct, eight levels, sparse with both zeros, a tie over half the row, all equal) at 513 to 65,535 blocks, several rows, and the history mode; words the kernel must not write keep their fill |
 | `qsa_select_wide` | the same | the same at 65,536 to 622,592 blocks (the kernel's limit: a context of 2,490,368 positions), where the keys of most blocks no longer fit in local memory |
 | `vit_normheads` | `vit_normheads` (`vit_normheads_gaudi2.c`, Direct, no glue) | every head row's norm, weight and rotation against the formula in double precision (at most 0.5 % of the values a BF16 unit or more off), for rows in place and in key order; a row of zeros stays zero |

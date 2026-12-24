@@ -404,29 +404,6 @@ fn bf(s: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), pitch)
 }
 
-/// `bytes`, a row-major BF16 `[rows, cols]` matrix, as `[cols, rows]`.
-// TODO(rusty-bends-overhaul): out[c * rows + r] == in[r * cols + c] for every r < rows, c < cols.
-pub(crate) fn transpose_bf16(bytes: &[u8], rows: u64, cols: u64) -> Result<Vec<u8>, String> {
-    let (r, c) = (usize::try_from(rows).map_err(|e| e.to_string())?, usize::try_from(cols).map_err(|e| e.to_string())?);
-    if r.checked_mul(c).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
-        return Err(format!("a [{rows}, {cols}] BF16 matrix is not {} bytes", bytes.len()));
-    }
-    let mut out = vec![0u8; bytes.len()];
-    // Blocks of 64 x 64 keep both walks inside a few cache lines.
-    const B: usize = 64;
-    for r0 in (0..r).step_by(B) {
-        for c0 in (0..c).step_by(B) {
-            for i in r0..(r0 + B).min(r) {
-                for j in c0..(c0 + B).min(c) {
-                    let (from, to) = (2 * (i * c + j), 2 * (j * r + i));
-                    out[to..to + 2].copy_from_slice(&bytes[from..from + 2]);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// The MME operations of a product over the device views `a`, `b`, `c` (each the whole tensor,
 /// every batch member; `c` holds every part of a split reduction): one per batch member, slice of
 /// the reduction and block of at most [`MAX_ROWS`] rows.
@@ -546,20 +523,6 @@ fn blocked_products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Operatio
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_transposed_matrix_swaps_rows_and_columns() {
-        let (r, c) = (3u64, 130u64);
-        let m: Vec<u8> = (0..r * c).flat_map(|v| (v as u16).to_le_bytes()).collect();
-        let t = transpose_bf16(&m, r, c).unwrap();
-        for i in 0..r {
-            for j in 0..c {
-                let at = |b: &[u8], k: u64| u16::from_le_bytes([b[2 * k as usize], b[2 * k as usize + 1]]);
-                assert_eq!(at(&t, j * r + i), at(&m, i * c + j));
-            }
-        }
-        assert!(transpose_bf16(&m, r, c + 1).is_err());
-    }
 
     #[test]
     fn long_reductions_split_into_equal_slices() {

@@ -75,33 +75,26 @@ pub fn clip_text(tokens: usize) -> String {
 /// engine refuses the mismatch); a text without one gets every clip's run in front, as the
 /// template places a message's clips before its text.
 pub fn with_placeholders(text: &str, tokens: &[usize]) -> String {
+    with_texts(text, tokens.iter().map(|&t| clip_text(t)))
+}
+
+/// [`with_placeholders`] with the text that stands for each clip.
+pub fn with_texts(text: &str, mut clips: impl Iterator<Item = String>) -> String {
     if !text.contains(AUDIO_TOKEN) {
-        let mut s: String = tokens.iter().map(|&t| clip_text(t)).collect();
-        s.push_str(text);
-        return s;
+        return clips.chain([text.to_string()]).collect();
     }
     let mut out = String::new();
-    let mut clips = tokens.iter();
     let mut parts = text.split(AUDIO_TOKEN).peekable();
     while let Some(part) = parts.next() {
         out.push_str(part);
         if parts.peek().is_some() {
             match clips.next() {
-                Some(&t) => out.push_str(&clip_text(t)),
+                Some(t) => out.push_str(&t),
                 None => out.push_str(AUDIO_TOKEN),
             }
         }
     }
     out
-}
-
-/// The features of a WAV file: decoded, its channels averaged, resampled to `RATE` when it is
-/// at another rate.
-pub fn from_wav(bytes: &[u8]) -> Result<ClipFeatures, String> {
-    let w = wav::decode(bytes)?;
-    // only the samples the frontend reads are made
-    let samples = wav::resample(&w.samples, w.rate, RATE, MAX_SAMPLES);
-    Ok(features(&samples))
 }
 
 #[cfg(test)]

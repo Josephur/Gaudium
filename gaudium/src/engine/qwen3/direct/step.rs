@@ -2,6 +2,10 @@
 //! only after its last synchronous drain.
 mod bill;
 pub(super) mod chunk;
+mod experts;
+#[cfg(test)]
+mod host;
+pub(super) use experts::ROUTE_ARENA;
 #[cfg(test)]
 mod identity;
 mod list;
@@ -9,7 +13,9 @@ mod order;
 pub(super) mod pages;
 pub(super) mod sites;
 pub(super) mod stagger;
+mod tables;
 pub(super) mod tall;
+pub(super) mod whole;
 mod windows;
 mod z_split;
 use super::{
@@ -27,14 +33,16 @@ use crate::synapse::{
 use g2cf_exec::{
     arena::Span,
     kernel::Kernel,
-    packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession, PreparedDag, StagedKernel},
+    packets::{dag::{CompactTrain, Node, Operation}, PacketError},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, StagedKernel},
     tpc::{
         native::quant::{Operation as Quant, Plan},
         Authenticated, Cache, Element, IndexSpace, Operand, Tensor,
     },
 };
+use crate::engine::direct_list::Infer;
 pub(super) use bill::{bill, Bill};
+pub(super) use tables::Tables;
 use order::GateOrder;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,6 +55,7 @@ pub(super) struct Library {
     visits: Vec<Vec<(Member, u32)>>,
     bank: Bank,
     casts: BTreeMap<u32, (Plan, Vec<u8>)>,
+    routes: experts::Routes,
 }
 pub(super) struct Ready<'a> {
     pub(super) texts: Bound<'a>,
@@ -59,7 +68,12 @@ impl Library {
             visits: vec![],
             bank: Bank::default(),
             casts: BTreeMap::new(),
+            routes: experts::Routes::default(),
         }
+    }
+    /// The memory the experts' route words of every program share.
+    pub(super) fn route_into(&mut self, storage: Span) {
+        self.routes = experts::Routes::new(storage);
     }
     /// Lowers without kernel objects: a program is taken as its contract states it.
     pub(super) fn unread() -> Self {
@@ -79,7 +93,7 @@ impl Library {
         self.visits.truncate(n);
         result
     }
-    fn cast(&mut self, lanes: u32) -> Result<()> {
+    pub(super) fn cast(&mut self, lanes: u32) -> Result<()> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.casts.entry(lanes) {
             e.insert(crate::engine::direct_fp8::cast_kernel(lanes)?);
         }
@@ -96,8 +110,8 @@ impl Library {
             staged.insert(slot, h);
             Ok(h)
         };
-        let texts = self.texts.stage(|p, k| {
-            let (slot, k) = self.bank.resolve(Member::Elf(p.spec.text_sha384), k)?;
+        let texts = self.texts.stage(|text, k| {
+            let (slot, k) = self.bank.resolve(Member::Elf(text), k)?;
             Ok((register(slot, &k)?, k))
         })?;
         let mut casts = BTreeMap::new();
@@ -114,18 +128,53 @@ enum Call {
     Project(Operation),
     Cast(u32, IndexSpace, [Tensor; 3]),
     Kernel(Slot, Vec<Tensor>),
+    /// A program of an expert pass (a slot of `Texts::load_pinned`), its operands and scalars.
+    Expert(Slot, Vec<Tensor>, Vec<u32>),
+    /// A routed product of an expert pass and its descriptors.
+    Routed(CompactTrain, u32),
+    /// The place of a call of an expert pass that will have this many routed descriptors
+    /// (`experts::place` fills it).
+    Waiting(u32),
 }
-impl Call {
-    fn work(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Operation> {
-        Ok(match self {
-            Self::Project(op) => op.clone(),
-            Self::Cast(l, g, io) => {
-                let (k, h) = lib.casts.get(l).ok_or("unbound cast")?;
-                Operation::Tpc(b.tpc_launch(*h, k, io, &[], *g, Cache::Prefetch)?)
-            }
-            Self::Kernel(i, io) => Operation::Tpc(lib.texts.launch(b, *i, io)?),
+/// Binds the calls of a program: on a session with its staged kernels, or in a host check.
+trait Bind: Infer {
+    fn work(&self, call: &Call) -> Result<Operation>;
+}
+struct Card<'a, 'b>(&'a DagBinder<'b>, &'a Ready<'b>);
+impl Ready<'_> {
+    /// The cast of `lanes`-wide vectors, one of those the library had when it was staged.
+    pub(super) fn cast(&self, b: &DagBinder<'_>, lanes: u32, space: IndexSpace, io: &[Tensor; 3]) -> Result<Operation> {
+        let (k, h) = self.casts.get(&lanes).ok_or("unbound cast")?;
+        Ok(Operation::Tpc(b.tpc_launch(*h, k, io, &[], space, Cache::Prefetch)?))
+    }
+}
+impl Infer for Card<'_, '_> {
+    fn infer(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>> {
+        self.0.infer(nodes, reuse)
+    }
+}
+impl Bind for Card<'_, '_> {
+    fn work(&self, call: &Call) -> Result<Operation> {
+        let Self(b, lib) = self;
+        Ok(match call {
+            Call::Project(op) => op.clone(),
+            Call::Cast(l, g, io) => lib.cast(b, *l, *g, io)?,
+            Call::Kernel(i, io) => Operation::Tpc(lib.texts.launch(b, *i, io)?),
+            Call::Expert(i, io, scalars) => Operation::Tpc(lib.texts.launch_pinned(b, *i, io, scalars)?),
+            Call::Routed(train, _) => Operation::CompactMme(train.clone()),
+            Call::Waiting(_) => return Err("an expert pass that was not placed".into()),
         })
     }
+}
+impl Call {
+    /// Descriptors whose expert the firmware takes from a route word.
+    fn routed(&self) -> u32 {
+        match self {
+            Self::Routed(_, n) | Self::Waiting(n) => *n,
+            _ => 0,
+        }
+    }
+    /// Descriptors with their own addresses.
     fn tiles(&self) -> u32 {
         match self {
             Self::Project(Operation::DenseF32(_)) => 1,
@@ -154,6 +203,22 @@ fn element(g: &GraphBuilder, v: &TensorView<'_>) -> Result<Element> {
 // one without extent dimensions and others with them meet it, the one without them. Only where
 // none is listed, its rule gives the program for the call's own shapes.
 fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> {
+    let own: Vec<_> = args.iter().map(|a| (a.elem, &a.dims[..])).collect();
+    find_program(id, params, &own)?.ok_or_else(|| {
+        format!(
+            "unqualified {id} {params:?} {:?}",
+            args.iter()
+                .map(|x| (x.name, x.elem, &x.dims))
+                .collect::<Vec<_>>()
+        )
+        .into()
+    })
+}
+/// [`match_program`] for operands of these kinds and sizes.
+pub(super) fn contract(id: &str, params: &[u32], args: &[(Operand, &[u32])]) -> Result<Program> {
+    find_program(id, params, args)?.ok_or_else(|| format!("unqualified {id} {params:?} {args:?}").into())
+}
+fn find_program(id: &str, params: &[u32], args: &[(Operand, &[u32])]) -> Result<Option<Program>> {
     let found: Vec<_> = super::catalog::entries()
         .chain(super::sampler::entries())
         .filter(|e| {
@@ -163,26 +228,17 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
                 && args
                     .iter()
                     .zip(e.program.sig.ops.iter().zip(e.program.sig.dims))
-                    .all(|(a, (&op, dims))| a.elem == op && crate::engine::direct_abi::dims_match(dims, &a.dims))
+                    .all(|(a, (&op, dims))| a.0 == op && crate::engine::direct_abi::dims_match(dims, a.1))
         })
         .map(|e| e.program)
         .collect();
     if let Some(p) = sole(&found, |p| p.sig.dims.iter().all(|d| crate::engine::direct_abi::fixed(d))) {
-        return Ok(p);
+        return Ok(Some(p));
     }
     if found.is_empty() {
-        let own: Vec<_> = args.iter().map(|a| (a.elem, &a.dims[..])).collect();
-        if let Some(p) = super::catalog::made::made(id, params, &own)? {
-            return Ok(p);
-        }
+        return Ok(super::catalog::made::made(id, params, args)?);
     }
-    Err(format!(
-        "unqualified {id} {params:?} {:?}",
-        args.iter()
-            .map(|x| (x.name, x.elem, &x.dims))
-            .collect::<Vec<_>>()
-    )
-    .into())
+    Ok(None)
 }
 /// The one of `found`, or else the one of them that is `exact`.
 fn sole<T: Copy>(found: &[T], exact: impl Fn(&T) -> bool) -> Option<T> {
@@ -231,9 +287,11 @@ pub(super) fn row_split() -> bool {
     })
 }
 
-/// A 512-row paged FP8 prompt tile whose row-wise steps are halved.
+/// A 512-row FP8 prompt tile, paged or of packed texts, whose row-wise steps are halved. No
+/// product of 512 FP8 rows is qualified for every size a packed tile runs, so it is always halved.
 fn halves(v: &Views<'_>) -> bool {
-    row_split() && v.t == 512 && v.layout.long() && v.attention == super::commands::Attention::Full
+    let paged = v.layout.long() && v.attention == super::commands::Attention::Full;
+    v.t == 512 && (v.packed || row_split() && paged)
 }
 
 /// The `h`-th 256-row half of every `[width, t]` operand. Other operands
@@ -271,6 +329,8 @@ struct Lower<'a> {
     v: Views<'a>,
     split: z_split::Bindings,
     calls: Vec<Call>,
+    /// The expert passes of the program, whose calls wait for their section's route words.
+    experts: Vec<experts::Waiting>,
 }
 impl Lower<'_> {
     // TODO(rusty-bends-overhaul): a fused quantizer only consumes the two
@@ -479,7 +539,8 @@ impl Lower<'_> {
     }
     fn ordinary(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let mut args = vec![];
-        let flat = matches!(n.guid, "mult_fwd_bf16" | "silu_fwd_bf16" | "add_fwd_bf16");
+        let cast = n.guid == "cast_bf16_to_f32";
+        let flat = cast || matches!(n.guid, "mult_fwd_bf16" | "silu_fwd_bf16" | "add_fwd_bf16");
         for (i, v) in n.inputs.iter().chain(&n.outputs).enumerate() {
             if n.guid == "rms_norm_fwd_bf16"
                 && i == 3
@@ -501,10 +562,10 @@ impl Lower<'_> {
                 Operand::Output(el)
             };
             let dims = if flat {
-                if v.dims != n.inputs[0].dims || el != Element::Bf16 {
+                if v.dims != n.inputs[0].dims || el != if cast && i == 1 { Element::F32 } else { Element::Bf16 } {
                     return Err("invalid flat node".into());
                 }
-                vec![(v.bytes / 2).try_into()?]
+                vec![(v.bytes / el.bytes()).try_into()?]
             } else {
                 dimensions(v)?
             };
@@ -594,12 +655,13 @@ impl Lower<'_> {
         if self.v.shortlist && n.guid == "gaudium_df_topk1" {
             // TODO(rusty-bends-overhaul): the top-k reader and its only producer
             // have the same tight row stride, including the final proposal.
+            let rows = self.v.layout.geom.draft_rows;
             let arg = args.first_mut().ok_or("missing proposal logits")?;
-            if arg.name != "blk_logits" || arg.dims != [self.v.layout.vocab(), 16] || n.name != "blk_topk1" {
+            if arg.name != "blk_logits" || arg.dims != [self.v.layout.vocab(), rows] || n.name != "blk_topk1" {
                 return Err("unexpected draft readout".into());
             }
             arg.dims[0] = DRAFT_PREFIX;
-            arg.span = arg.span.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?;
+            arg.span = arg.span.subspan(0, 2 * u64::from(rows) * u64::from(DRAFT_PREFIX))?;
         }
         if self.v.attention != super::commands::Attention::Full
             && n.guid == "gaudium_attn_softmax_chunk"
@@ -689,9 +751,9 @@ impl Lower<'_> {
         let a = self.v.tensor(x)?;
         let b = self.v.tensor(w)?;
         let c = self.v.tensor(y)?;
-        if self.v.layout.long() && kind == Format::Partial && u64::from(k) == super::RING {
+        if self.v.layout.geom.split_ring() && kind == Format::Partial && u64::from(k) == super::RING {
             if (m, cols, batches) != (64, 128, 8) {
-                return Err("unqualified DSpine ring reduction".into());
+                return Err("unqualified ring reduction".into());
             }
             let layer = (0..self.v.layout.geom.draft_layers)
                 .find(|i| n.name == format!("D{i}_pv_ctx"))
@@ -725,8 +787,10 @@ impl Lower<'_> {
         // All target rows, including verification, still use the full head.
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
-            if (m, u64::from(k), cols, batches) != (16, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
-                || (quant && (n.name != "blk_logits_gemm8" || w.name != "ds_W_lmd_f8"))
+            let rows = self.v.layout.geom.draft_rows;
+            // (DSpine keeps FP8 rows of its own, DFlash2 reads the head of the load)
+            if (m, u64::from(k), cols, batches) != (rows, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
+                || (quant && (n.name != "blk_logits_gemm8" || !matches!(w.name, "ds_W_lmd_f8" | crate::engine::lm_head::FP8_NAME)))
                 || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
             {
                 return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
@@ -735,8 +799,8 @@ impl Lower<'_> {
             (
                 DRAFT_PREFIX,
                 b.subspan(0, bytes_per_weight * u64::from(k) * u64::from(DRAFT_PREFIX))?,
-                raw.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
-                c.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
+                raw.subspan(0, 2 * u64::from(rows) * u64::from(DRAFT_PREFIX))?,
+                c.subspan(0, 2 * u64::from(rows) * u64::from(DRAFT_PREFIX))?,
             )
         } else {
             (cols, b, raw, c)
@@ -918,12 +982,38 @@ pub(super) struct Section {
     cost: Vec<u32>,
     // Reissue the whole section in an estimated best order (list.rs).
     list: bool,
+    // The passes of routed experts in it, which all have one shape.
+    pass: Option<crate::engine::direct_experts::Pass>,
 }
 pub(super) struct Compiled {
     pub program: PreparedDag,
     pub physical: u32,
+    pub routed: u32,
+    pub pass: Option<crate::engine::direct_experts::Pass>,
     pub page: Option<usize>,
     pub name: String,
+}
+impl Compiled {
+    /// Whether a run completed every descriptor of the program, the routed ones by their words.
+    /// The firmware skips the slots of a list that a route table leaves empty.
+    // TODO(rusty-bends-overhaul): no run counts as done with a descriptor missing, or skipped or
+    // routed where the program has a plain one.
+    pub(super) fn check(&self, r: &RunReport) -> Result<()> {
+        let routed = match self.pass {
+            Some(p) if u64::from(self.routed).is_multiple_of(p.route_words()) => {
+                p.ran(u64::from(self.routed) / p.route_words(), r.mme_patched.into(), r.mme_skipped.into())
+            }
+            Some(_) => false,
+            None => (self.routed, r.mme_patched, r.mme_skipped) == (0, 0, 0),
+        };
+        if !routed || r.mme_passthrough != self.physical {
+            return Err(format!(
+                "invalid MME completions of {}: {}/{}/{} routed, skipped and plain for {} and {}",
+                self.name, r.mme_patched, r.mme_skipped, r.mme_passthrough, self.routed, self.physical
+            ).into());
+        }
+        Ok(())
+    }
 }
 impl Section {
     // TODO(rusty-bends-overhaul): compare every input to ordered() before
@@ -955,6 +1045,8 @@ impl Section {
                     ) => x == y,
                     (Call::Cast(n, i, t), Call::Cast(m, j, u)) => n == m && i == j && t == u,
                     (Call::Kernel(k, t), Call::Kernel(l, u)) => k == l && t == u,
+                    (Call::Expert(k, t, s), Call::Expert(l, u, w)) => k == l && t == u && s == w,
+                    (Call::Routed(t, n), Call::Routed(u, m)) => n == m && experts::same(t, u),
                     _ => false,
                 })
     }
@@ -976,14 +1068,18 @@ impl Section {
     pub(super) fn tiles(&self) -> u32 {
         self.calls.iter().map(Call::tiles).sum()
     }
+    /// Its routed descriptors.
+    pub(super) fn routed(&self) -> u32 {
+        self.calls.iter().map(Call::routed).sum()
+    }
     // The calls in gate order with their inferred edges.
-    fn gated(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+    fn gated(&self, b: &impl Bind) -> Result<Vec<Node>> {
         let mut nodes = self
             .calls
             .iter()
             .map(|c| {
                 Ok(Node {
-                    op: c.work(b, lib)?,
+                    op: b.work(c)?,
                     after: vec![],
                 })
             })
@@ -992,7 +1088,7 @@ impl Section {
             nodes[i].after.push(a)
         }
         let inferred = b
-            .with_tiled_reuse(nodes, &self.reuse)
+            .infer(nodes, &self.reuse)
             .map_err(|e| format!("edges: {e}"))?;
         self.order.apply(b, inferred)
     }
@@ -1005,26 +1101,53 @@ impl Section {
         }
         Ok(time)
     }
-    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
-        let nodes = self.gated(b, lib)?;
+    fn ordered(&self, b: &impl Bind) -> Result<Vec<Node>> {
+        let nodes = self.gated(b)?;
         let nodes = if self.list { list::schedule(b, nodes, &self.gated_times()?)? } else { nodes };
         Ok(crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?))
     }
+    fn prepare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<PreparedDag> {
+        // TODO(rusty-bends-overhaul): an owner that routes experts rewrites no scratch within a
+        // program, and none of its completion windows overflows.
+        let routes = s.has_compact_mme();
+        if routes && !self.reuse.is_empty() {
+            return Err(format!("{} rewrites its scratch beside routed experts", self.name).into());
+        }
+        if routes {
+            s.prepare_tiled_mixed_pipeline(|b| self.ordered(&Card(b, lib)))
+        } else {
+            s.prepare_tiled_windows_reusing(&self.reuse, |b| self.ordered(&Card(b, lib)))
+        }
+    }
+    fn failed(&self, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        format!("preparing {} ({} ops, {} physical): {e}", self.name, self.len(), self.tiles()).into()
+    }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
-        let prog = s
-            .prepare_tiled_windows_reusing(&self.reuse, |b| self.ordered(b, lib))
-            .map_err(|e| {
-                format!(
-                    "preparing {} ({} ops, {} physical): {e}",
-                    self.name,
-                    self.len(),
-                    self.tiles()
-                )
-            })?;
+        let prog = self.prepare(s, lib).map_err(|e| self.failed(e))?;
+        self.compiled(s, prog)
+    }
+    /// The program, or `None` without command pages or a run table for it, which leaves the
+    /// session as it was.
+    pub(super) fn spare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Option<Compiled>> {
+        match self.prepare(s, lib) {
+            Ok(prog) => self.compiled(s, prog).map(Some),
+            Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) || tables::full(&*e) => Ok(None),
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+    fn compiled(&self, s: &mut DagSession, prog: PreparedDag) -> Result<Compiled> {
+        let routes = s.has_compact_mme();
         s.verify_program(&prog)?;
+        let windows = prog.window_increments();
+        let bounded = !windows.is_empty() && windows.iter().all(|n| (1..128).contains(n)) && windows.iter().sum::<u32>() == prog.increments();
+        if prog.uses_compact_mme() != (self.routed() > 0) || routes && !bounded {
+            return Err(format!("unexpected completion plan of {}: {windows:?}", self.name).into());
+        }
         Ok(Compiled {
             program: prog,
             physical: self.tiles(),
+            routed: self.routed(),
+            pass: self.pass,
             page: self.page(),
             name: self.name.clone(),
         })
@@ -1117,6 +1240,7 @@ pub(super) fn lower(
         v,
         split: z_split::Bindings::default(),
         calls: vec![],
+        experts: vec![],
     };
     let mut parts = vec![];
     let mut bounds = vec![];
@@ -1200,7 +1324,7 @@ pub(super) fn lower(
         // The ring's probability tensor has a dense writer and two
         // strided readers. The SDK only accepts a single matching layout
         // within one program. Complete the writer before either slice.
-        let ring_pv = v.layout.long() && n.name.starts_with('D') && n.name.ends_with("_pv_ctx");
+        let ring_pv = v.layout.geom.split_ring() && n.name.starts_with('D') && n.name.ends_with("_pv_ctx");
         let cut = ring_pv
             || attention
             || is_readout
@@ -1208,7 +1332,7 @@ pub(super) fn lower(
             || (visual && j == 1)
             || n.name == "ctx_concat"
             || (v.t == 1 && n.name == "logits_gemm")
-            || (v.t == 16 && n.name == "df_ids");
+            || (v.t == v.layout.geom.draft_rows && n.name == "df_ids");
         if cut && !l.calls.is_empty() {
             parts.push(Section {
                 order: GateOrder::default(),
@@ -1218,6 +1342,7 @@ pub(super) fn lower(
                 reuse: vec![],
                 cost: vec![],
                 list: false,
+                pass: None,
             });
             first = j;
         }
@@ -1370,10 +1495,7 @@ pub(super) fn lower(
         let r = match n.guid {
             "gemm" | "batch_gemm" | "fp8_gemm_bf16" => l.matrix(n, &params),
             "convert_to_fp8_bf16" => l.convert(n, &params),
-            // TODO(rusty-bends-overhaul): no program set without its experts reaches the card: they
-            // are left out only where no kernel is read.
-            crate::engine::direct_experts::NODE if l.lib.texts.unread => Ok(()),
-            crate::engine::direct_experts::NODE => Err("no programs for routed experts yet".into()),
+            crate::engine::direct_experts::NODE => l.experts(n, parts.len()),
             _ => l.ordinary(n, &params),
         };
         r.map_err(|e| format!("step {} node {j} {}: {e}", v.t, n.name))?;
@@ -1388,8 +1510,10 @@ pub(super) fn lower(
             reuse: vec![],
             cost: vec![],
             list: false,
+            pass: None,
         });
     }
+    let waiting = std::mem::take(&mut l.experts);
     for &(NodeId(a), NodeId(b)) in deps {
         let ((ia, sa), (ib, sb)) = (&bounds[a], &bounds[b]);
         if ia > ib || a == b {
@@ -1415,8 +1539,8 @@ pub(super) fn lower(
             return Err(format!("oversized section {} {}", p.name, p.len()).into());
         }
     }
-    // TODO(rusty-bends-overhaul): the block starts at df_ids for T16.
-    // The five ring cuts occur strictly after the start of the block.
+    // TODO(rusty-bends-overhaul): the block starts at df_ids in the program of its own width.
+    // The cuts of split rings occur strictly after the start of the block.
     // TODO(rusty-bends-overhaul): a seed program holds target sections only.
     if target && v.layout.seed {
         if parts
@@ -1425,17 +1549,12 @@ pub(super) fn lower(
         {
             return Err("drafter section in a DFusion seed program".into());
         }
-    } else if target && v.layout.long() && matches!(v.t, 8 | 16) {
-        let first = parts
-            .len()
-            .checked_sub(if v.t == 16 { 8 } else { 7 })
-            .ok_or("missing draft sections")?;
-        let draft = &parts[first..];
-        if draft[0].name != "ctx_concat"
-            || (v.t == 16 && draft[1].name != "df_ids")
-            || (0..5).any(|i| draft[draft.len() - 6 + i].name != format!("D{i}_pv_ctx"))
-        {
-            return Err("unexpected DSpine ring section order".into());
+    } else if target && matches!(v.t, 8 | 16) {
+        let own = draft_sections(&v.layout.geom, v.t);
+        let (head, before) = parts.split_last().ok_or("empty program")?;
+        let first = before.len().checked_sub(own.len()).ok_or("missing draft sections")?;
+        if !head.is_readout() || !before[first..].iter().map(|p| &p.name).eq(&own) {
+            return Err("unexpected order of the drafter's sections".into());
         }
     }
     if target {
@@ -1467,6 +1586,11 @@ pub(super) fn lower(
             assert_eq!(audited, l.split.ids.len());
         }
     }
+    let mut waiting = waiting;
+    if v.whole.is_some() {
+        parts = whole::join(parts, &mut waiting, &v, l.lib, dir)?;
+    }
+    experts::place(waiting, &mut parts, l.lib, dir)?;
     if v.pair && v.t == 512 {
         // The later tile repeats the 512-row kernels with list estimates.
         if !parts.iter().all(|p| p.list && p.cost.len() == p.len()) {
@@ -1482,6 +1606,24 @@ pub(super) fn lower(
         }
     }
     Ok(parts)
+}
+
+/// The sections of the drafter at the end of a program of `t` rows, before its readout: its context
+/// pass at every width but the first, and the parts of its block at a verify width, which the
+/// program of the block's own width runs apart from the context.
+// TODO(rusty-bends-overhaul): `lower` cuts a program at exactly these names.
+pub(super) fn draft_sections(geom: &Geometry, t: u32) -> Vec<String> {
+    let mut out = vec![];
+    if t > 1 && geom.draft_layers > 0 {
+        out.push("ctx_concat".to_string());
+        if t == geom.draft_rows {
+            out.push("df_ids".into());
+        }
+        if t < 64 && geom.split_ring() {
+            out.extend((0..geom.draft_layers).map(|i| format!("D{i}_pv_ctx")));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1536,6 +1678,7 @@ mod command_identity {
             reuse: vec![],
             cost: vec![5, 6],
             list: false,
+            pass: None,
         };
         let a = section(1, tensor);
         assert!(a.identical(&section(1, tensor)));

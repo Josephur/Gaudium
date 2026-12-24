@@ -96,7 +96,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
-/// The next prompt tile from `pos`: a full tile of a committed wide width while more
+/// The next prompt tile from `pos`: a full tile of a committed wide width, or a block of several, while more
 /// than that is left and the lane is `settled`, else the width the remaining length asks for, or
 /// the widest loaded prompt width (`wide`) below it, or 8 rows.
 ///
@@ -113,8 +113,8 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 // runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
 // and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
-fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64)) {
+pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize) -> Result<(Vec<i32>, usize)> {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64) || super::super::block::is_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
@@ -202,7 +202,7 @@ fn width_for_ctx(k: usize, pos: usize, limit: usize) -> usize {
 
 // TODO(rusty-bends-overhaul): select the final real input row of a
 // padded prompt, then only row zero of the plain replay continuation.
-fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
+pub(super) fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
     let bytes = 2 * VOCAB as u64;
     if !WIDTHS.contains(&(t as u64)) || row >= t || logits.bytes() != bytes * t as u64 {
         return Err("invalid Direct logits plane".into());
@@ -211,7 +211,7 @@ fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
 }
 
 impl Reply {
-    fn replace(&mut self, row: usize, id: i32) {
+    pub(super) fn replace(&mut self, row: usize, id: i32) {
         self.repicked |= self.tokens[row] != id;
         self.tokens[row] = id;
     }
@@ -427,11 +427,11 @@ impl Resident<'_, '_> {
         let host = reader.needs_row();
         let flash = match &self.draft {
             Proposer::Flash(device) => Some(device.as_ref()),
-            Proposer::Seed(_) => None,
+            Proposer::Seed(_) | Proposer::Lanes => None,
         };
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
-        let wide: Vec<usize> = s.pairs.iter().map(|p| p.plan.rows as usize).filter(|&t| t > 8).collect();
+        let wide: Vec<usize> = s.pairs.iter().map(|p| p.plan.rows as usize).filter(|&t| t > 8).chain(s.block.as_ref().map(|b| b.rows)).collect();
         // Keep the release DFusion and vision proposal protocols independent
         // of the 4K text suffix index. Both use the same target verifier.
         let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
@@ -579,7 +579,18 @@ impl Resident<'_, '_> {
             let last = lane.pos + n == prompt.len();
             // The tile this one leads to when it settles the lane. Another one reads its own rows.
             let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
-            let (mut r, committed_gdn) = s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?;
+            let (mut r, committed_gdn) = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
+                match s.read_block(&lane, &input, next, &cancelled)? {
+                    Some(r) => (r, true),
+                    None => {
+                        kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                        report.stopped_by_cancel = true;
+                        return Ok(report);
+                    }
+                }
+            } else {
+                s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?
+            };
             if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
@@ -1007,7 +1018,12 @@ mod tests {
     }
 
     fn table(wide: &[usize]) -> PrefixCache {
-        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), 8, 1)
+        saved_table(wide, false)
+    }
+
+    /// The table of a load with (`saved`) or without host memory for its prompts.
+    fn saved_table(wide: &[usize], saved: bool) -> PrefixCache {
+        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), saved, 8, 1)
     }
 
     // The state at a row does not depend on the widths that led there (measured on the card: 8-,
@@ -1017,10 +1033,10 @@ mod tests {
     #[test]
     fn every_position_the_plan_keeps_is_a_block_end() {
         for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[]),
-            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512])] {
+            (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512]), (8192, &[32, 64, 512, 2048])] {
             for short in (1..700).step_by(3).chain((limit - 300..limit).step_by(37)) {
-                for long in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().filter(|&l| l <= limit) {
-                    let mut t = table(wide);
+                for (i, long) in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().enumerate().filter(|&(_, l)| l <= limit) {
+                    let mut t = saved_table(wide, (short + i) % 2 == 0);
                     read(&mut t, &vec![1; short], &[], wide, limit);
                     let grid = t.tile() as usize;
                     let (resume, _) = read(&mut t, &vec![1; long], &[], wide, limit);
@@ -1037,7 +1053,7 @@ mod tests {
     #[test]
     fn a_prompt_is_saved_at_its_row_whatever_the_widths() {
         use crate::prompt_store::SaveAt;
-        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256], &[32, 64, 512]] {
+        for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256], &[32, 64, 512], &[32, 64, 512, 2048]] {
             for len in (700..1_400).step_by(13).chain([9_974, 29_538]) {
                 for at in [SaveAt::Last, SaveAt::Row(100), SaveAt::Row(500), SaveAt::Row(20_100)] {
                     let mut t = table(wide);
@@ -1063,7 +1079,8 @@ mod tests {
     fn a_follow_up_resumes_behind_an_image_wherever_it_ends() {
         let wide = [32, 64, 256];
         let limit = 262_144;
-        for (len, at, rows) in [(9_974, 20, 1_000), (9_974, 4_700, 1_000), (9_974, 8_700, 1_000), (3_000, 1_900, 1_000), (1_100, 4, 1_000)] {
+        for (saved, (len, at, rows)) in [false, true].into_iter().flat_map(|s| [(9_974, 20, 1_000), (9_974, 4_700, 1_000), (9_974, 8_700, 1_000), (3_000, 1_900, 1_000), (1_100, 4, 1_000)].map(|c| (s, c))) {
+            let grid = saved_table(&wide, saved).tile() as usize;
             for off in 0..64 {
                 let start = at + off;
                 let end = start + rows;
@@ -1071,29 +1088,29 @@ mod tests {
                 let image = [ImageId { start: start as u64, len: rows as u64, rows: 1, cols: rows as u64, pixels: [7, 7] }];
                 let mut prompt: Vec<i32> = (0..len as i32).collect();
                 prompt[start..end].fill(-1);
-                let mut t = table(&wide);
+                let mut t = saved_table(&wide, saved);
                 let (_, blocks) = read(&mut t, &prompt, &image, &wide, limit);
-                let last = (len - 9) / 64 * 64;
+                let last = (len - 9) / grid * grid;
                 let mut next = prompt.clone();
                 next.extend(0..300);
                 let (resume, _) = read(&mut t, &next, &image, &wide, limit);
                 assert_eq!(resume, last, "image {start}..{end} of {len} rows");
                 // a full block of text behind the image: the image is not read again
-                assert!(len < end.next_multiple_of(64) + 64 || resume >= end);
+                assert!(len < end.next_multiple_of(grid) + grid || resume >= end);
                 // behind the image at most one pass over the grid runs in 8- and 32-row tiles
                 let narrow = blocks.iter().filter(|b| b.0 >= end && b.0 < last && b.1 < 64).count();
                 assert!(narrow <= 8, "{narrow} narrow tiles behind the image {start}..{end}");
 
                 // another question on the same image, new from the first token behind it (the one
                 // that closes the image): on from less than a block before the image's end
-                let mut t = table(&wide);
+                let mut t = saved_table(&wide, saved);
                 read(&mut t, &prompt, &image, &wide, limit);
                 let mut other = prompt[..end + 1].to_vec();
                 other.resize(end + 200, -5);
-                assert_eq!(read(&mut t, &other, &image, &wide, limit).0, end / 64 * 64);
+                assert_eq!(read(&mut t, &other, &image, &wide, limit).0, end / grid * grid);
                 // another picture in the same place: on from before it
                 let other = [ImageId { pixels: [8, 8], ..image[0] }];
-                let mut t = table(&wide);
+                let mut t = saved_table(&wide, saved);
                 read(&mut t, &prompt, &image, &wide, limit);
                 assert!(read(&mut t, &prompt, &other, &wide, limit).0 <= start);
             }
@@ -1107,10 +1124,10 @@ mod tests {
     #[test]
     fn the_recurrence_reads_a_row_the_same_way_whatever_is_kept() {
         let limit = 8_192;
-        for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 512], &[32, 64, 128, 256, 512]] {
-            let grid = kept::grid(wide.iter().map(|&w| w as u64)) as usize;
+        for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 512], &[32, 64, 512, 2048], &[32, 64, 128, 256, 512]] {
+            let grid = kept::grid(wide.iter().map(|&w| w as u64), wide.len() == 2) as usize;
             for (len, image) in (1..700).step_by(7).map(|n| (n, 0..0)).chain([(limit - 5, 0..0), (limit, 0..0)])
-                .chain((0..72).flat_map(|off| [(1_500 + off, 20 + off..420 + off), (1_203, 300 + off..1_100), (900, 100..801 + off)]))
+                .chain((0..72).flat_map(|off| [(1_500 + off, 20 + off..420 + off), (1_203, 300 + off..1_100), (900, 100..801 + off), (6_500 + off, 1_100 + off..1_300 + off)]))
             {
                 let prompt = vec![1; len];
                 let on_image = |pos: usize, n: usize| pos < image.end && image.start < pos + n;

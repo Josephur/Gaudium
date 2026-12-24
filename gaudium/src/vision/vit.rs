@@ -500,6 +500,7 @@ impl VisionTower {
         host_budget_bytes: u64,
     ) -> Result<Self, String> {
         vs.validate()?;
+        vs.without_deepstack("this engine")?;
         if vs.out_hidden != decoder_hidden {
             return Err(format!(
                 "vision out_hidden_size {} != decoder hidden size {decoder_hidden}",

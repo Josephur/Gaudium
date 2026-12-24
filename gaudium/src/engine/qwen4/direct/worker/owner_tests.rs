@@ -38,12 +38,15 @@ impl GenEngine for TestDecode {
     fn prefix_stats(&self) -> Option<PrefixStats> {
         Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 7)))
     }
+    fn set_request_images(&mut self, images: Vec<crate::vision::PreparedImage>) -> Result<(), String> {
+        images.is_empty().then_some(()).ok_or_else(|| "text only".into())
+    }
     fn generate_cancellable(
         &mut self,
         prompt: &[i32],
         p: &GenParams,
         cancel: Option<&AtomicBool>,
-        on_token: &mut dyn FnMut(i32),
+        _: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
         if prompt == [101] {
             return Err("rejected before execution".into());
@@ -57,8 +60,8 @@ impl GenEngine for TestDecode {
             r.reused_tokens = r.prefix_common - 1;
             r.park = Some(parked(r.reused_tokens));
         }
-        if self.remote.cancelled(r.reused_tokens, r.reused_tokens).unwrap()
-            || self.remote.cancelled(prompt.len() as u64, r.reused_tokens).unwrap()
+        if self.remote.prompt_progress(r.reused_tokens, r.reused_tokens).unwrap()
+            || self.remote.prompt_progress(prompt.len() as u64, r.reused_tokens).unwrap()
         {
             r.stopped_by_cancel = true;
             return Ok(r);
@@ -127,7 +130,10 @@ impl GenEngine for TestDecode {
                 }
             }
             r.generated_tokens.push(id);
-            on_token(id);
+            if self.remote.block(&[id], 0, p.insight.as_ref()).unwrap() {
+                r.stopped_by_cancel = true;
+                break;
+            }
         }
         r.launches = r.generated_tokens.len().saturating_sub(1) as u64;
         Ok(r)
@@ -151,7 +157,7 @@ fn protocol_peer() {
         remote: remote.clone(),
         spec: spec_35b(),
     };
-    remote.serve(&mut engine).unwrap();
+    remote.serve_blocks(&mut engine, dspine::Kind::DFlash2).unwrap();
     drop(engine);
     if mode == "normal" {
         remote.link().unwrap().respond(CLOSED).unwrap();
@@ -181,8 +187,8 @@ fn test_worker(mode: &str) -> Worker {
     assert_eq!(ledger, [1, 2, 3, 4, 5]);
     assert_eq!(link.recv().unwrap(), VERSION);
     Worker {
-        ds: None,
-        prefix: None,
+        // (a load without a drafter)
+        ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), None).unwrap(),
         child,
         link,
         spec: spec_35b(),
@@ -301,7 +307,7 @@ fn reject_unbounded_frames_invalid_offsets_and_unowned_tokens() {
     src.flush().unwrap();
     assert!(dst.recv_ids(4096).is_err());
     assert!(dst.id().is_err());
-    assert!(dst.recv_frame(RADAR, 0, 2).is_err());
+    assert!(dst.receive(RADAR, 0, 1, 1, 1, true).is_err());
 }
 
 #[test]

@@ -89,6 +89,8 @@ pub struct ModelText {
     /// Where the side files are: the checkpoint directory, or the directory holding the GGUF.
     dir: PathBuf,
     gguf: Option<Arc<Gguf>>,
+    /// What [`Self::embedding_special_tokens`] read: a tokenizer file is megabytes of JSON.
+    embeds: std::sync::OnceLock<EmbedSpecialTokens>,
 }
 
 impl ModelText {
@@ -98,6 +100,7 @@ impl ModelText {
             path: dir.clone(),
             dir,
             gguf: None,
+            embeds: Default::default(),
         }
     }
 
@@ -112,6 +115,7 @@ impl ModelText {
             path: path.to_path_buf(),
             dir: path.to_path_buf(),
             gguf: None,
+            embeds: Default::default(),
         })
     }
 
@@ -126,6 +130,7 @@ impl ModelText {
             path: path.to_path_buf(),
             dir,
             gguf: Some(g),
+            embeds: Default::default(),
         }
     }
 
@@ -173,7 +178,12 @@ impl ModelText {
     /// The model description.
     pub fn spec(&self) -> Result<ModelSpec, String> {
         let text = self.config_json()?;
-        ModelSpec::from_config_json(&text).map_err(|e| e.to_string())
+        let spec = ModelSpec::from_config_json(&text).map_err(|e| e.to_string())?;
+        // (a GGUF file states its own pooling)
+        match self.gguf {
+            Some(_) => Ok(spec),
+            None => spec.pooled_as(&self.path).map_err(|e| e.to_string()),
+        }
     }
 
     /// The model's own context limit (`max_position_embeddings` of the text config, else its
@@ -382,8 +392,35 @@ impl ModelText {
         Ok((begin.into_iter().chain(tok.encode(text, true)).collect(), framing))
     }
 
-    /// Automatic BOS/EOS token IDs appended or prepended when tokenizing embedding inputs.
+    /// What an embedding checkpoint asks the model to do with an input that names nothing else (the
+    /// default prompt of its `config_sentence_transformers.json`).
+    pub fn embedding_instruction(&self) -> Option<String> {
+        let cfg = parse_json(&self.read_dir_file("config_sentence_transformers.json")?).ok()?;
+        let name = cfg.get("default_prompt_name").and_then(JsonValue::as_str)?;
+        cfg.get("prompts")?.get(name)?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
+    /// `text` as embedding requests of this model carry it: as it stands, and as a user turn of the
+    /// checkpoint's chat template where it has one. Each with the framing's name, as in
+    /// [`Self::request_ids`].
+    // TODO(rusty-bends-overhaul): every row of ids ends as an embedding request's does.
+    pub fn embedding_ids(&self, tok: &Tokenizer, text: &str) -> Result<Vec<(Vec<i32>, &'static str)>, String> {
+        let mut rows = vec![(self.encode_embedding_text(tok, text), "embedding text")];
+        if self.chat_template_source().is_some() {
+            let turn = JsonValue::Object([("role", "user"), ("content", text)].map(|(k, v)| (k.to_string(), JsonValue::Str(v.into()))).into());
+            let asked = crate::server::render_messages(&self.path, vec![turn])?;
+            rows.push((self.encode_embedding_text(tok, &asked), "embedding text in the chat template"));
+        }
+        Ok(rows)
+    }
+
+    /// Automatic BOS/EOS token IDs appended or prepended when tokenizing embedding inputs. `tok` is
+    /// this model's tokenizer: the files are read once.
     pub fn embedding_special_tokens(&self, tok: &Tokenizer) -> EmbedSpecialTokens {
+        *self.embeds.get_or_init(|| self.read_embedding_tokens(tok))
+    }
+
+    fn read_embedding_tokens(&self, tok: &Tokenizer) -> EmbedSpecialTokens {
         let valid_id = |id: i32| (id >= 0 && (id as usize) < tok.vocab_size()).then_some(id);
         if let Some(g) = self.gguf.as_deref() {
             let add_bos = g
@@ -449,8 +486,12 @@ impl ModelText {
     /// Tokenizes a text input for embedding inference with `parse_special = true` and applies
     /// any automatic BOS/EOS tokens configured by the checkpoint.
     pub fn encode_embedding_text(&self, tok: &Tokenizer, text: &str) -> Vec<i32> {
+        self.embedding_ends(tok, tok.encode(text, true))
+    }
+
+    /// `ids` of an embedding input between those tokens.
+    pub fn embedding_ends(&self, tok: &Tokenizer, mut ids: Vec<i32>) -> Vec<i32> {
         let sp = self.embedding_special_tokens(tok);
-        let mut ids = tok.encode(text, true);
         if let Some(bos) = sp.bos {
             ids.insert(0, bos);
         }
@@ -864,6 +905,13 @@ mod tests {
         assert_eq!(mt.encode_embedding_text(&tok, ""), vec![eos_id]);
         let with_eos = mt.encode_embedding_text(&tok, "<|endoftext|>");
         assert_eq!(with_eos, vec![eos_id, eos_id]);
+        // a calibration text ends like a request, alone and in the chat template where there is one
+        assert_eq!(mt.embedding_ids(&tok, "ab").unwrap(), [(mt.encode_embedding_text(&tok, "ab"), "embedding text")]);
+        std::fs::write(d.join("chat_template.jinja"), "{% for m in messages %}<{{ m.content }}>{% endfor %}").unwrap();
+        let mt = ModelText::open(&d).unwrap();
+        let rows = mt.embedding_ids(&tok, "ab").unwrap();
+        assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), ["embedding text", "embedding text in the chat template"]);
+        assert_eq!(rows[1].0, mt.encode_embedding_text(&tok, "<ab>"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

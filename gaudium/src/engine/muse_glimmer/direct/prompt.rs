@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_host::SavedRows,
         direct_prefix::{park_from, slot_bytes, Disk, Linear, Rows, Snapshots, MAX_SLOTS},
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
@@ -19,16 +20,17 @@ use crate::{
     live_report::LiveReporter,
 };
 use crate::prompt_store::{Config, Key, Store};
+use g2cf_exec::arena::Span;
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 
 /// Rows between two positions a request can resume at: two prompt tiles, so a resumed prompt
 /// runs the same tile pairs as a cold one.
 const TILE: usize = 2 * PREFILL_ROWS as usize;
 
-/// Prompt positions a load of `cfg` keeps.
+/// Prompt positions a load of `cfg` keeps, in each of its lanes.
 pub(super) fn slots(cfg: &EngineConfig) -> u64 {
     // calibration writes rows of its own behind the table's back
-    if cfg.lanes == 1 && !cfg.fp8_calibrate { cfg.prefix_slots.min(MAX_SLOTS) } else { 0 }
+    if !cfg.fp8_calibrate { cfg.prefix_slots.min(MAX_SLOTS) } else { 0 }
 }
 
 /// HBM of `slots` kept positions.
@@ -51,6 +53,25 @@ pub(super) fn rows(layout: &ModelLayout) -> Rows {
         chunk_rows: u64::from(KV_CHUNK),
         compact: None,
     }
+}
+
+/// The same rows by head: 16,384 keys of each of two heads of 128 channels, and pages of 4,096
+/// values of both heads side by side, FP8 ones paired within 256 rows (`mg_attn_prep` `-DV8`).
+// TODO(rusty-bends-overhaul): a saved row range holds the values of exactly its tokens: `block` is
+// a multiple of the rows the prep kernel permutes, and `row_bytes` is the layout's.
+fn host_rows(layout: &ModelLayout) -> [SavedRows; 2] {
+    let full = layout.layers.iter().enumerate().filter(|&(l, _)| is_full_layer(l));
+    saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.values8)
+}
+
+/// The same of caches `(K, V)`, one pair a full-attention layer, with FP8 values (`values8`) or BF16 ones.
+pub(super) fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, values8: bool) -> [SavedRows; 2] {
+    let (k, v) = caches.unzip();
+    let (v_row, v_block) = if values8 { (256, 256) } else { (512, 128) };
+    [
+        SavedRows { caches: k, chunk_rows: u64::from(KV_CHUNK), heads: 2, row_bytes: 256, block: 128 },
+        SavedRows { caches: v, chunk_rows: 4096, heads: 1, row_bytes: v_row, block: v_block },
+    ]
 }
 
 /// Prefix parking of a load of `layout` that keeps `slots` positions: `(parking slots, rows per
@@ -78,18 +99,23 @@ pub(super) fn snapshots(
 ) -> Result<Snapshots> {
     let rings = resident.layout.rings.clone();
     let table = PrefixCache::new(TILE as u64, slots, slot_bytes(&rings), true, 0);
-    let kept = Snapshots::prepare(&mut resident.session, table, &Linear(&rings), guard)?;
-    match park {
-        Some(plan) => {
-            let rows = rows(&resident.layout);
-            kept.with_parking(&mut resident.session, rows, &Linear(&rings), plan, guard)
-        }
-        None => Ok(kept),
+    let mut kept = Snapshots::prepare(&mut resident.session, table, &Linear(&rings), guard)?;
+    if let Some(plan) = park {
+        let rows = rows(&resident.layout);
+        kept = kept.with_parking(&mut resident.session, rows, &Linear(&rings), plan, guard)?;
     }
+    let host = host_rows(&resident.layout);
+    kept.with_host(&mut resident.session, &host, &[resident.hbm], guard)
 }
 
 /// The kept positions of a load, and its prompts on disk.
 pub(super) type Reuse<'a> = (&'a mut Snapshots, Option<&'a mut Disk>);
+
+/// How the K/V rows of a load are stored, for the key of its prompts on disk.
+// TODO(rusty-bends-overhaul): loads that store K or V in different formats have different keys.
+fn kv_format(values8: bool) -> &'static str {
+    if values8 { "BF16 keys, FP8 values (scaled by layer, rows paired in blocks of 256)" } else { "BF16 keys, BF16 values" }
+}
 
 /// Prompts of this load on disk (`--prompt-store`), keyed by all that decides the bytes behind a
 /// prompt tile but the tokens. `weights`: the formats of the target's and the drafter's.
@@ -101,6 +127,7 @@ pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, targe
     key.extend([
         ("prompt tiles", if resident.has_prefill_pair() { "pairs of 512 rows" } else { "512 rows" }.into()),
         ("weights", weights),
+        ("K/V", kv_format(resident.layout.values8).into()),
         ("layout", Disk::layout(&live, &rows)?),
     ]);
     Disk::new(vec![Store::new(cfg, Key(key))], vec![resident.hbm], live, rows)
@@ -148,9 +175,9 @@ pub(super) fn run(
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
     let images = &p.embeds.images;
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
-    let (plan, _) = kept.begin_with(&mut resident.session, disk.as_deref_mut(), &ids, images, reuse, true, 0, guard)?;
+    let plan = kept.begin_with(&mut resident.session, disk.as_deref_mut(), &ids, images, reuse, true, guard)?;
     let mut save = |resident: &mut ResidentModel, rows: u64| match disk.as_mut() {
-        Some(disk) => disk.save(&mut resident.session, rows, Some(Vec::new()), guard),
+        Some(disk) => disk.save(&mut resident.session, rows, true, guard),
         None => Ok(()),
     };
     if plan.resume > 0 {
@@ -199,7 +226,9 @@ fn pass(
         };
         let at = |e: super::Error| format!("prompt rows at {pos}: {e}");
         let rows;
+        let most = crate::engine::direct_trace::prompt_rows(pos)?;
         if resident.has_prefill_pair()
+            && most >= TILE
             && pos.is_multiple_of(TILE)
             && rest.len() > tile_rows
             && pos + TILE <= max_kv
@@ -215,7 +244,7 @@ fn pass(
                 let row = rows - tile_rows - 1;
                 first = Some(resident.prefill_readout_row_b(row, p.pick, (len - 1) as u32)?);
             }
-        } else if pos + tile_rows <= max_kv {
+        } else if most >= tile_rows && pos + tile_rows <= max_kv {
             rows = rest.len().min(tile_rows);
             resident.prefill_chunk_256(&tile(rest), pos as u32, &embeds(rows)).map_err(at)?;
             if drafter {
@@ -224,7 +253,7 @@ fn pass(
             if rows == rest.len() {
                 first = Some(resident.prefill_readout_row(rows - 1, p.pick, (len - 1) as u32)?);
             }
-        } else if p.blocks {
+        } else if p.blocks && most >= block {
             rows = rest.len().min(block);
             let last = rows == rest.len();
             resident.block_pass_embed(&tile(rest), pos as u32, last, &embeds(rows)).map_err(at)?;
@@ -247,4 +276,39 @@ fn pass(
         live.prefill_progress(pos as u64);
     }
     Ok((first, pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::layout::Drafter;
+    use super::*;
+
+    #[test]
+    fn saved_values_follow_the_format_of_the_load() {
+        // (the row token k of a 256-row block is stored in, as the prep kernel's -DV8 build writes it)
+        let row = |k: u64| (k & !255) | ((k & 127) << 1) | ((k >> 7) & 1);
+        for fp8 in [false, true] {
+            let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, fp8, None, 65_536);
+            let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, fp8, None, 65_536).unwrap();
+            assert_eq!(l.values8, fp8);
+            let [k, v] = host_rows(&l);
+            for s in [&k, &v] {
+                // the rows of the whole context fill each cache exactly
+                let rows = u64::from(l.kv_chunks) * u64::from(KV_CHUNK);
+                assert!(s.caches.len() == 13 && s.caches.iter().all(|c| c.bytes() == rows * s.heads * s.row_bytes));
+                s.layout(TILE as u64).unwrap();
+            }
+            if fp8 {
+                assert!((0..4096).all(|k| row(k) / v.block == k / v.block), "a value leaves its block");
+                assert!((0..4096).any(|k| row(k) / 128 != k / 128), "blocks of 128 rows would do");
+            }
+        }
+    }
+
+    #[test]
+    fn prompts_on_disk_name_the_format_of_their_values() {
+        let [bf16, fp8] = [false, true].map(super::kv_format);
+        assert_ne!(bf16, fp8);
+        assert!(bf16.contains("BF16 values") && fp8.contains("FP8 values"));
+    }
 }

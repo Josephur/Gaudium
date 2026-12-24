@@ -54,6 +54,36 @@ fn filters() -> &'static Vec<[f64; MELS]> {
     })
 }
 
+/// The filters of each bin that are not zero (two at most): the first one's place and their values.
+fn bin_filters() -> &'static Vec<(usize, Vec<f64>)> {
+    static S: OnceLock<Vec<(usize, Vec<f64>)>> = OnceLock::new();
+    S.get_or_init(|| {
+        let part = |row: &[f64; MELS]| {
+            let at = row.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let end = row.iter().rposition(|&v| v != 0.0).map_or(at, |e| e + 1);
+            (at, row[at..end].to_vec())
+        };
+        filters().iter().map(part).collect()
+    })
+}
+
+/// `(sin, cos)` of the turns of an [`fft`] pass over blocks of `len` values, at `len / 2 + k`.
+fn turns() -> &'static [(f64, f64); FFT] {
+    static T: OnceLock<[(f64, f64); FFT]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [(0.0, 0.0); FFT];
+        let mut half = 1;
+        while half < FFT {
+            let ang = -2.0 * PI / (2 * half) as f64;
+            for k in 0..half {
+                t[half + k] = (ang * k as f64).sin_cos();
+            }
+            half *= 2;
+        }
+        t
+    })
+}
+
 /// In-place radix-2 FFT of `FFT` complex values.
 fn fft(re: &mut [f64; FFT], im: &mut [f64; FFT]) {
     let n = FFT;
@@ -70,21 +100,21 @@ fn fft(re: &mut [f64; FFT], im: &mut [f64; FFT]) {
             im.swap(i, j);
         }
     }
-    let mut len = 2;
-    while len <= n {
-        let ang = -2.0 * PI / len as f64;
-        for start in (0..n).step_by(len) {
-            for k in 0..len / 2 {
-                let (s, c) = (ang * k as f64).sin_cos();
-                let (a, b) = (start + k, start + k + len / 2);
-                let (xr, xi) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-                re[b] = re[a] - xr;
-                im[b] = im[a] - xi;
-                re[a] += xr;
-                im[a] += xi;
+    let turns = turns();
+    let mut half = 1;
+    while half < n {
+        for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+            let low = ra.iter_mut().zip(ia).zip(rb.iter_mut().zip(ib));
+            for (((ra, ia), (rb, ib)), &(s, c)) in low.zip(&turns[half..2 * half]) {
+                let (xr, xi) = (*rb * c - *ib * s, *rb * s + *ib * c);
+                *rb = *ra - xr;
+                *ib = *ia - xi;
+                *ra += xr;
+                *ia += xi;
             }
         }
-        len <<= 1;
+        half *= 2;
     }
 }
 
@@ -92,12 +122,33 @@ fn fft(re: &mut [f64; FFT], im: &mut [f64; FFT]) {
 /// (16 kHz). Frame i reads samples `[i * HOP - HALF, i * HOP - HALF + WIN)`, zeros before the
 /// clip; the caller counts the frames with the verified rule, which keeps every read inside.
 pub fn log_mel(samples: &[f32], frames: usize) -> Vec<f32> {
+    /// Frames worth a thread of their own (about a millisecond of work).
+    const SHARE: usize = 128;
+    let mut out = vec![0f32; frames * MELS];
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = frames.div_ceil(cores.min(8)).max(SHARE);
+    std::thread::scope(|t| {
+        let mut parts = out.chunks_mut(share * MELS).enumerate();
+        let first = parts.next();
+        for (p, rows) in parts {
+            t.spawn(move || mel_rows(samples, p * share, rows));
+        }
+        if let Some((_, rows)) = first {
+            mel_rows(samples, 0, rows);
+        }
+    });
+    out
+}
+
+/// The rows of [`log_mel`] from frame `first` on.
+// TODO(rusty-bends-overhaul): every row depends on its own frame's samples only, so the rows are the
+// same however the frames are shared out.
+fn mel_rows(samples: &[f32], first: usize, out: &mut [f32]) {
     let win = window();
-    let bank = filters();
-    let mut out = Vec::with_capacity(frames * MELS);
+    let bank = bin_filters();
     let mut re = [0f64; FFT];
     let mut im = [0f64; FFT];
-    for i in 0..frames {
+    for (i, row) in (first..).zip(out.chunks_exact_mut(MELS)) {
         re.fill(0.0);
         im.fill(0.0);
         for (k, (r, &w)) in re.iter_mut().zip(win.iter()).enumerate() {
@@ -107,19 +158,17 @@ pub fn log_mel(samples: &[f32], frames: usize) -> Vec<f32> {
         }
         fft(&mut re, &mut im);
         let mut mel = [0f64; MELS];
-        for (b, row) in bank.iter().enumerate() {
+        for (b, (at, values)) in bank.iter().enumerate() {
             // the extractor's magnitudes are single precision
             let mag = f64::from((re[b] * re[b] + im[b] * im[b]).sqrt() as f32);
-            if mag == 0.0 {
-                continue;
-            }
-            for (m, &f) in mel.iter_mut().zip(row.iter()) {
+            for (m, &f) in mel[*at..].iter_mut().zip(values) {
                 *m += mag * f;
             }
         }
-        out.extend(mel.iter().map(|&m| (m + MEL_FLOOR).ln() as f32));
+        for (v, &m) in row.iter_mut().zip(mel.iter()) {
+            *v = (m + MEL_FLOOR).ln() as f32;
+        }
     }
-    out
 }
 
 #[cfg(test)]
@@ -155,6 +204,32 @@ mod tests {
         let mag = |b: usize| (re[b] * re[b] + im[b] * im[b]).sqrt();
         assert!((mag(10) - FFT as f64 / 2.0).abs() < 1e-9);
         assert!(mag(11) < 1e-9 && mag(0) < 1e-9);
+    }
+
+    /// The rows are those of every filter times every bin, bit for bit, on however many threads.
+    #[test]
+    fn shared_out_rows_are_the_plain_sums() {
+        let frames = 700;
+        let mut seed = 7u32;
+        let samples: Vec<f32> = (0..frames * HOP + WIN)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as f32 / 65_536.0 - 0.5
+            })
+            .collect();
+        let got = log_mel(&samples, frames);
+        assert_eq!(got.len(), frames * MELS);
+        for (i, row) in got.chunks_exact(MELS).enumerate().step_by(97) {
+            let (mut re, mut im) = ([0f64; FFT], [0f64; FFT]);
+            for (k, r) in re.iter_mut().enumerate().take(WIN) {
+                *r = (i * HOP + k).checked_sub(HALF).map_or(0.0, |a| f64::from(samples[a] * window()[k]));
+            }
+            fft(&mut re, &mut im);
+            for (m, &v) in row.iter().enumerate() {
+                let sum = filters().iter().enumerate().fold(0f64, |s, (b, f)| s + f64::from((re[b] * re[b] + im[b] * im[b]).sqrt() as f32) * f[m]);
+                assert_eq!(v.to_bits(), ((sum + MEL_FLOOR).ln() as f32).to_bits(), "frame {i} filter {m}");
+            }
+        }
     }
 
     #[test]

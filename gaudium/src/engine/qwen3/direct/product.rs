@@ -94,7 +94,14 @@ pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Opera
 // TODO(rusty-bends-overhaul): the upload transposes exactly the weights whose products read them
 // transposed (`Layout::kn`).
 pub(super) const fn keeps_rows(k: u32, n: u32) -> bool {
-    k >= 4096 && (n.is_multiple_of(512) || n >= 8192)
+    k >= NARROW && (n.is_multiple_of(512) || n >= 8192)
+}
+/// The fewest channels of a projection that reads its weight in the checkpoint's order.
+const NARROW: u32 = 1536;
+/// Whether a projection of `k` to `n` channels takes the shared packed walks (`direct_dense`):
+/// those of models narrower than the ones whose walks this file qualifies.
+const fn shared_walk(k: u32, n: u32) -> bool {
+    k < 4096 && keeps_rows(k, n)
 }
 
 impl Dense {
@@ -235,6 +242,17 @@ impl Dense {
                         return Err("too many attention descriptors".into());
                     }
                     out.push(Operation::Fp32(r));
+                }
+                // TODO(rusty-bends-overhaul): one product covers every row and column once, and no
+                // activation of it is wider than an owner with routed experts takes.
+                Format::Bf16 | Format::Quant if shared_walk(k, n) => {
+                    use crate::engine::direct_dense::{bf16_nk_by, fp8_nk_by, ROUTED_COLUMNS};
+                    let plan = if kind == Format::Quant { fp8_nk_by } else { bf16_nk_by };
+                    let g = plan(ROUTED_COLUMNS, m, k, n, [a, b, c]).map_err(|e| format!("{self:?}: {e:?}"))?;
+                    if g.tile_count() > 64 || g.requires_stock_tiling() {
+                        return Err(format!("{self:?} takes {} descriptors", g.tile_count()).into());
+                    }
+                    out.push(Operation::Gemm(g));
                 }
                 Format::Bf16 | Format::Quant => {
                     // TODO(rusty-bends-overhaul): retain A across full-K column walks
@@ -501,8 +519,8 @@ mod tests {
         Ok(())
     }
 
-    /// The products of a model of 2,048 channels, whose BF16 weights are read transposed: whole
-    /// reductions over every row and column, in blocks of 64 rows for prompts.
+    /// The products of a model of 2,048 channels: one packed walk over every row and column, or,
+    /// where a BF16 weight is read transposed, blocks of 64 rows for prompts.
     #[test]
     fn a_narrow_model_reduces_every_row_once() -> Result<()> {
         for m in [1, 8, 16, 64, 128, 256, 512] {
@@ -514,7 +532,13 @@ mod tests {
                     let d = Dense { kind, m, k, n, batches: 1 };
                     let v = reserve(d);
                     let ops = d.for_location(v, Attention::Full, Input::PagedHbm).map_err(|e| format!("{d:?}: {e}"))?;
-                    let step = if kind == Format::Bf16 && !keeps_rows(k, n) && m >= 128 { 64 } else { m.min(256) };
+                    let step = if shared_walk(k, n) {
+                        m
+                    } else if kind == Format::Bf16 && !keeps_rows(k, n) && m >= 128 {
+                        64
+                    } else {
+                        m.min(256)
+                    };
                     assert_eq!(ops.len(), m.div_ceil(step) as usize, "{d:?}");
                     let mut end = v[2].address();
                     for op in ops {

@@ -42,7 +42,9 @@ fn dense(count: u32, [m, k, n]: [u32; 3]) -> u64 {
 
 /// Mark every section of at least `min` calls for a list schedule and
 /// estimate each call. A fused call has several source nodes; charge it
-/// only once.
+/// only once. A section that routes experts keeps its order: its route words are placed by the
+/// descriptors before each pass (`experts::place`).
+// TODO(rusty-bends-overhaul): no product moves past a pass of experts once its words are placed.
 pub(super) fn estimate(
     parts: &mut [Section],
     nodes: &[NodeIoView<'_>],
@@ -53,7 +55,7 @@ pub(super) fn estimate(
     if nodes.len() != bounds.len() {
         return Err("incomplete prompt call map".into());
     }
-    for p in parts.iter_mut().filter(|p| p.len() >= min) {
+    for p in parts.iter_mut().filter(|p| p.len() >= min && p.routed() == 0) {
         p.list = true;
         p.cost = vec![0; p.len()];
     }
@@ -87,6 +89,8 @@ pub(super) fn estimate(
                     let file = texts.programs.get(*slot).ok_or("unknown kernel")?.file;
                     kernel(file, io.iter().map(|t| t.buffer.bytes()).sum())
                 }
+                Call::Routed(..) | Call::Waiting(_) => 20,
+                Call::Expert(_, io, _) => kernel("experts", io.iter().map(|t| t.buffer.bytes()).sum()),
                 Call::Cast(_, _, io) => kernel("cast", io.iter().map(|t| t.buffer.bytes()).sum()),
             };
             let us = u32::try_from(us).map_err(|_| "estimate overflow")?;

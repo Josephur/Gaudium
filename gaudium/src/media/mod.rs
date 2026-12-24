@@ -7,11 +7,13 @@
 pub mod config;
 pub mod hvldec;
 pub mod mp4;
+pub mod native;
 pub mod probe;
 pub mod surface;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub use config::{
     parse_vdec_mode, parse_vdec_pool_size, parse_vdec_split, vdec_mode_name, VdecConfig,
@@ -24,7 +26,7 @@ pub use hvldec::{
 pub use mp4::{demux_mp4_video, Mp4Error, Mp4ParameterSets, Mp4Sample, Mp4VideoTrack};
 pub use probe::{probe_hw_media, probe_hw_media_at, HwMediaProbe, ACCEL_CONTROL_PATH};
 pub use surface::{
-    plan_vdec_in_hbm_ledger, record_vdec_in_hbm_ledger, record_vdec_in_mem_report,
+    plan_vdec_in_hbm_ledger, record_vdec_in_hbm_ledger, Colour, record_vdec_in_mem_report,
     HostMappedBuffer, MediaDirection, MediaSurface, MediaSurfaceSpec, PixelFormat,
     SplitMediaPool, SurfaceBacking, UnmapHook, VDEC_SURFACE_ALIGN_BYTES,
 };
@@ -34,6 +36,7 @@ use crate::core::vdec::{
     VdecCodec, VdecDimBounds, VdecRoute,
 };
 use crate::vision::decode::{sniff, DecodeLimits, ImageFormat};
+use crate::vision::preprocess::RgbImage;
 
 /// Compressed media codec supported by Gaudium's decode/encode abstractions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +86,8 @@ pub struct EncodeConfig {
 pub struct MediaFrame {
     pub surface: MediaSurface,
     pub pts_ns: i64,
+    /// What the samples of a YCbCr surface mean.
+    pub colour: Colour,
 }
 
 impl MediaFrame {
@@ -101,7 +106,7 @@ impl MediaFrame {
             data,
         )
         .map_err(MediaError::Decode)?;
-        Ok(Self { surface, pts_ns })
+        Ok(Self { surface, pts_ns, colour: Colour::JPEG })
     }
 
     /// Extracts packed 8-bit RGB bytes from a host-accessible frame (`Rgb8` zero-copy when
@@ -122,7 +127,7 @@ impl MediaFrame {
                 let raw = self.surface.backing.as_host_slice().ok_or_else(|| {
                     "VDEC returned device-only HBM NV12 surface without host access".to_string()
                 })?;
-                surface::nv12_to_rgb8(raw, w, h, stride)
+                surface::nv12_to_rgb8(raw, w, h, stride, self.colour)
             }
             other => Err(format!(
                 "unsupported VDEC output pixel format {:?} for vision tower",
@@ -174,6 +179,58 @@ pub trait MediaEncoder: Send {
     fn flush(&mut self) -> Result<(), MediaError>;
 }
 
+/// Longest time that one video may hold the card: other requests wait for it.
+const DECODE_LIMIT: Duration = Duration::from_secs(120);
+
+/// Slots that go back to the pool when this is dropped.
+struct Slots<'a>(&'a Mutex<MediaRuntime>, u64);
+
+impl Drop for Slots<'_> {
+    fn drop(&mut self) {
+        let mut rt = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if rt.pool.can_release_slots(self.1) {
+            let _ = rt.pool.release_slots(self.1);
+        }
+    }
+}
+
+/// [`MediaRuntime::decode_mp4_video`] on a decoder that gives its frames in the order of showing.
+fn decode_in_order<T: Clone>(
+    mut dec: Box<dyn MediaDecoder>,
+    track: &Mp4VideoTrack,
+    file: &[u8],
+    kept: &[usize],
+    take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
+    stop: &dyn Fn() -> Option<String>,
+) -> Result<Vec<T>, String> {
+    let last = kept.iter().copied().max().unwrap_or(0);
+    let (mut shown, mut taken) = (0, std::collections::BTreeMap::new());
+    let mut drain = |dec: &mut dyn MediaDecoder| -> Result<usize, String> {
+        while let Some(f) = dec.pull_frame().map_err(|e| e.to_string())? {
+            let (w, h) = (f.surface.width, f.surface.height);
+            track.check_picture(w, h)?;
+            if kept.contains(&shown) {
+                taken.insert(shown, take(RgbImage::from_raw(w as usize, h as usize, f.into_rgb8()?)?)?);
+            }
+            shown += 1;
+        }
+        Ok(shown)
+    };
+    for i in 0..track.samples.len() {
+        if let Some(why) = stop() {
+            return Err(why);
+        }
+        let packet = track.extract_annex_b_sample(i, file, true).map_err(|e| e.to_string())?;
+        dec.push_packet(&packet).map_err(|e| e.to_string())?;
+        if drain(dec.as_mut())? > last {
+            break;
+        }
+    }
+    dec.flush().map_err(|e| e.to_string())?;
+    let shown = drain(dec.as_mut())?;
+    kept.iter().map(|k| taken.get(k).cloned().ok_or_else(|| format!("VDEC produced {shown} frames, missing frame {k}"))).collect()
+}
+
 /// Initialized media subsystem holding non-exclusive hardware probe state, optional
 /// dynamically loaded `libhvldec.so`, and the verified [`SplitMediaPool`].
 #[derive(Debug)]
@@ -185,9 +242,25 @@ pub struct MediaRuntime {
     /// Optional already-acquired Synapse `synDeviceId` shared with `libhvldec.so` so VDEC never
     /// tears down the active serving context.
     pub shared_syn_device_id: Option<u32>,
+    /// Whether the native driver can use the decoder cores of a Direct worker's card.
+    pub native: bool,
+    /// The cores of the resident Direct worker's card, for the length of one request's decode.
+    lent: Option<Arc<native::loan::Borrow>>,
+    /// A test's stand-in for an installed decoder library: found, but it opens no session.
+    #[cfg(test)]
+    pub(crate) decoder_stands_in: bool,
 }
 
 impl MediaRuntime {
+    /// A runtime that never looks at the machine, so that a test means the same on a host with the
+    /// decoder library and on one without.
+    #[cfg(test)]
+    pub(crate) fn for_tests(slots: u64) -> Self {
+        let config = VdecConfig::default();
+        let pool = SplitMediaPool::new(&config, 0, slots).unwrap();
+        Self { config, probe: None, hw_api: None, pool, shared_syn_device_id: None, native: false, lent: None, decoder_stands_in: false }
+    }
+
     /// Initializes hardware probe (non-exclusive control node only), dynamic `libhvldec.so`
     /// lookup, and split HBM/Host-RAM buffer planning.
     pub fn init(
@@ -197,11 +270,12 @@ impl MediaRuntime {
     ) -> Result<Self, String> {
         let allow_hw = mode_allows_hw(cfg.mode);
         let probe = if allow_hw { probe_hw_media() } else { None };
-        let hw_api = if allow_hw {
+        let hw_api = if allow_hw && cfg.library {
             HvldecApi::load().map(Arc::new)
         } else {
             None
         };
+        let native = probe.as_ref().is_some_and(|p| p.decoder_enabled_mask != 0) && native::loan::possible();
         // Never treat raw card DRAM as free HBM margin: KV cache and weights always take
         // precedence, so callers without a verified post-KV HBM ledger margin default to 0 HBM.
         let effective_margin = usable_hbm_margin.unwrap_or(0);
@@ -212,12 +286,47 @@ impl MediaRuntime {
             hw_api,
             pool,
             shared_syn_device_id: None,
+            native,
+            lent: None,
+            #[cfg(test)]
+            decoder_stands_in: false,
         })
     }
 
     /// Associates an already-acquired Synapse device id so hardware VDEC sessions reuse it.
     pub fn set_shared_device_id(&mut self, device_id: Option<u32>) {
         self.shared_syn_device_id = device_id;
+    }
+
+    /// Borrows the decoder cores of the card that the resident Direct worker has open.
+    pub fn borrow_cores(&mut self) -> Result<(), String> {
+        self.lent = Some(Arc::new(native::loan::borrow(self.decoder_mask())?));
+        Ok(())
+    }
+
+    /// Ends every use of the resident model's card.
+    pub fn unbind(&mut self) {
+        self.lent = None;
+        self.shared_syn_device_id = None;
+    }
+
+    /// Whether the borrowed card can decode no more: a core did not stop, or its owner closes it.
+    pub fn card_failed(&self) -> bool {
+        self.lent.as_ref().is_some_and(|b| b.ending() || b.device().failed())
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.lent.is_some() || self.shared_syn_device_id.is_some()
+    }
+
+    /// Whether a model on this backend can have media decoded by the card, once it is resident:
+    /// a Direct worker's card by the native driver, a Synapse device by the vendor's library.
+    pub fn card_decodes_for(&self, direct: bool) -> bool {
+        #[cfg(test)]
+        if self.decoder_stands_in {
+            return true;
+        }
+        if direct { self.native } else { self.hw_api.is_some() }
     }
 
     /// Builds [`HvldecSessionOptions`] reflecting the active `--vdec-split` HBM budget.
@@ -234,7 +343,11 @@ impl MediaRuntime {
     }
 
     pub fn hw_backend_available(&self) -> bool {
-        self.hw_api.is_some()
+        #[cfg(test)]
+        if self.decoder_stands_in {
+            return true;
+        }
+        self.hw_api.is_some() || self.native
     }
 
     /// Routes `(codec, width, height)` to hardware VDEC or CPU fallback using `verified/vdec.bend`.
@@ -316,16 +429,14 @@ impl MediaRuntime {
                 let within_pixel_limit =
                     w.checked_mul(h).is_some_and(|px| px <= limits.max_pixels as u64);
                 if is_hw_route(route) && within_pixel_limit {
-                    if let Ok(mut hw_dec) = HvldecDecoder::open(
-                        MediaCodec::Jpeg,
-                        self.hw_api.clone(),
-                        self.session_options(),
-                    ) {
-                        if hw_dec.push_packet(bytes).is_ok() {
-                            if let Ok(Some(frame)) = hw_dec.pull_frame() {
-                                return Ok(frame);
-                            }
-                        }
+                    let decoded = self.open_decoder(MediaCodec::Jpeg).and_then(|mut dec| {
+                        dec.push_packet(bytes)?;
+                        dec.pull_frame()
+                    });
+                    match decoded {
+                        Ok(Some(frame)) => return Ok(frame),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[vdec] {w}x{h} picture goes to the CPU decoder: {e}"),
                     }
                 }
             }
@@ -333,84 +444,74 @@ impl MediaRuntime {
         CpuImageDecoder::new(*limits).decode_still(bytes)
     }
 
-    /// Routes an MP4 elementary video stream (`H.264` / `HEVC`) through the verified VDEC router
-    /// and acquires/releases verified DPB slots from [`SplitMediaPool`].
-    pub fn decode_mp4_video(
-        &mut self,
+    fn open_decoder(&self, codec: MediaCodec) -> Result<Box<dyn MediaDecoder>, MediaError> {
+        Ok(match &self.lent {
+            Some(b) => Box::new(native::NativeDecoder::open(Arc::clone(b.device()), codec)?),
+            None => Box::new(HvldecDecoder::open(codec, self.hw_api.clone(), self.session_options())?),
+        })
+    }
+
+    /// Decodes the frames `kept` (places in the order of showing) of an MP4 video on the card, and
+    /// gives each to `take` as soon as it is there: only what `take` makes of them is held. `gone`
+    /// tells that nobody waits for the video any more. The runtime is locked only to route the video
+    /// and to count its slots ([`SplitMediaPool`]), not while the card decodes.
+    pub fn decode_mp4_video<T: Clone + Send>(
+        this: &Mutex<Self>,
         bytes: &[u8],
-        kept_indices: &[usize],
-    ) -> Result<(mp4::Mp4VideoTrack, Vec<crate::vision::preprocess::RgbImage>), String> {
+        kept: &[usize],
+        take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Vec<T>, String> {
         let track = mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
-        let vdec_codec = match track.codec {
+        let mut rt = this.lock().unwrap();
+        rt.check_mp4_route(&track)?;
+        let slots = (kept.len() as u64).clamp(1, rt.pool.capacity_slots().max(1));
+        if !rt.pool.can_acquire_slots(slots) {
+            return Err(format!("VDEC DPB slot pool exhausted: need {slots}, {} free", rt.pool.free_slots()));
+        }
+        let lent = rt.lent.clone();
+        let library = if lent.is_none() { Some(rt.open_decoder(track.codec).map_err(|e| e.to_string())?) } else { None };
+        rt.pool.acquire_slots(slots).map_err(|e| e.to_string())?;
+        drop(rt);
+        let _slots = Slots(this, slots);
+        let started = Instant::now();
+        let stop = || {
+            if lent.as_ref().is_some_and(|b| b.ending()) {
+                Some("the card is being closed".to_string())
+            } else if gone() {
+                Some("the request was cancelled".to_string())
+            } else if started.elapsed() > DECODE_LIMIT {
+                Some(format!("the video takes longer than {} s to decode; send a shorter or a smaller one", DECODE_LIMIT.as_secs()))
+            } else {
+                None
+            }
+        };
+        match (&lent, library) {
+            (Some(b), _) => native::decode_track(b.device(), &track, bytes, kept, take, &stop),
+            (None, Some(dec)) => decode_in_order(dec, &track, bytes, kept, take, &stop),
+            (None, None) => Err("no decoder".into()),
+        }
+    }
+
+    fn check_mp4_route(&self, track: &Mp4VideoTrack) -> Result<(), String> {
+        let codec = match track.codec {
             MediaCodec::H264 => VdecCodec::VdecCodecH264,
             MediaCodec::Hevc => VdecCodec::VdecCodecHevc,
             MediaCodec::Vp9 => VdecCodec::VdecCodecVp9,
             MediaCodec::Jpeg => VdecCodec::VdecCodecJpegBaseline,
         };
-        let route = self.route_vdec(vdec_codec, u64::from(track.width), u64::from(track.height));
-        if !is_hw_route(route) {
-            return Err(format!(
-                "MP4 {:?} ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); install libhvldec.so (GAUDIUM_VDEC_LIB) and use --vdec gaudi2/auto, or send frames / animated GIF / WebP",
-                track.codec,
-                track.width,
-                track.height,
-                vdec_mode_name(self.config.mode),
-                self.hw_backend_available(),
-                self.decoder_mask(),
-            ));
+        if is_hw_route(self.route_vdec(codec, u64::from(track.width), u64::from(track.height))) {
+            return Ok(());
         }
-        let dpb_slots = (kept_indices.len() as u64).clamp(1, self.pool.capacity_slots().max(1));
-        if !self.pool.can_acquire_slots(dpb_slots) {
-            return Err(format!(
-                "VDEC DPB slot pool exhausted: need {dpb_slots}, {} free",
-                self.pool.free_slots()
-            ));
-        }
-        self.pool
-            .acquire_slots(dpb_slots)
-            .map_err(|e| e.to_string())?;
-        let opts = self.session_options();
-        let decode_res = (|| -> Result<Vec<crate::vision::preprocess::RgbImage>, String> {
-            let mut dec = HvldecDecoder::open(track.codec, self.hw_api.clone(), opts)
-                .map_err(|e| e.to_string())?;
-            let max_idx = kept_indices.iter().copied().max().unwrap_or(0);
-            let mut decoded: Vec<crate::vision::preprocess::RgbImage> = Vec::new();
-            let drain_frames = |dec: &mut HvldecDecoder,
-                                decoded: &mut Vec<crate::vision::preprocess::RgbImage>|
-             -> Result<(), String> {
-                while let Some(frame) = dec.pull_frame().map_err(|e| e.to_string())? {
-                    let w = frame.surface.width as usize;
-                    let h = frame.surface.height as usize;
-                    let rgb = frame.into_rgb8()?;
-                    decoded.push(crate::vision::preprocess::RgbImage::from_raw(w, h, rgb)?);
-                }
-                Ok(())
-            };
-            for idx in 0..track.samples.len() {
-                if idx > max_idx {
-                    break;
-                }
-                let pkt = track
-                    .extract_annex_b_sample(idx, bytes, true)
-                    .map_err(|e| e.to_string())?;
-                dec.push_packet(&pkt).map_err(|e| e.to_string())?;
-                drain_frames(&mut dec, &mut decoded)?;
-            }
-            dec.flush().map_err(|e| e.to_string())?;
-            drain_frames(&mut dec, &mut decoded)?;
-            let mut out = Vec::with_capacity(kept_indices.len());
-            for &k in kept_indices {
-                let img = decoded
-                    .get(k)
-                    .ok_or_else(|| format!("VDEC produced {} frames, missing frame {k}", decoded.len()))?;
-                out.push(img.clone());
-            }
-            Ok(out)
-        })();
-        if self.pool.can_release_slots(dpb_slots) {
-            let _ = self.pool.release_slots(dpb_slots);
-        }
-        decode_res.map(|frames| (track, frames))
+        Err(format!(
+            "MP4 {:?} ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); use --vdec gaudi2/auto on a host with the card's driver library, or send frames / animated GIF / WebP",
+            track.codec,
+            track.width,
+            track.height,
+            vdec_mode_name(self.config.mode),
+            self.hw_backend_available(),
+            self.decoder_mask(),
+        ))
     }
 
     /// Concise startup summary describing mode, hardware masks, backend status, and split pool.
@@ -428,15 +529,21 @@ impl MediaRuntime {
         let slots_cap = self.pool.capacity_slots();
         let slots_used = self.pool.allocated_slots();
 
-        match (&self.probe, &self.hw_api) {
-            (Some(p), Some(api)) => format!(
+        let backend = match (&self.hw_api, self.native) {
+            (Some(api), true) => format!("native+{}", api.library_path()),
+            (Some(api), false) => api.library_path().to_string(),
+            (None, true) => "native".into(),
+            (None, false) => "cpu-fallback".into(),
+        };
+        match &self.probe {
+            Some(p) => format!(
                 "mode={mode} card={} dec_mask=0x{:x} ({} decoders) rot_mask=0x{:x} ({} rotators) backend={} hw_1080p={} pool={}MiB (hbm={}MiB host={}MiB) slots={}/{}/{}",
                 p.card_name,
                 p.decoder_enabled_mask,
                 p.active_decoders(),
                 p.rotator_enabled_mask,
                 p.active_rotators(),
-                api.library_path(),
+                backend,
                 h264_1080p_ready,
                 total_mib,
                 hbm_mib,
@@ -445,22 +552,7 @@ impl MediaRuntime {
                 slots_free,
                 slots_cap
             ),
-            (Some(p), None) => format!(
-                "mode={mode} card={} dec_mask=0x{:x} ({} decoders) rot_mask=0x{:x} ({} rotators) backend=cpu-fallback (libhvldec.so absent) hw_1080p={} pool={}MiB (hbm={}MiB host={}MiB) slots={}/{}/{}",
-                p.card_name,
-                p.decoder_enabled_mask,
-                p.active_decoders(),
-                p.rotator_enabled_mask,
-                p.active_rotators(),
-                h264_1080p_ready,
-                total_mib,
-                hbm_mib,
-                host_mib,
-                slots_used,
-                slots_free,
-                slots_cap
-            ),
-            (None, _) => format!(
+            None => format!(
                 "mode={mode} card=none backend=cpu-fallback hw_1080p={} pool={}MiB (hbm={}MiB host={}MiB) slots={}/{}/{}",
                 h264_1080p_ready,
                 total_mib,
@@ -484,6 +576,7 @@ mod tests {
             mode: crate::core::vdec::VdecMode::VdecModeCpu,
             pool_bytes: 16 * 1024 * 1024,
             hbm_bps: 0,
+            ..Default::default()
         };
         let rt = MediaRuntime::init(&cfg, Some(0), 8).unwrap();
         assert_eq!(rt.decoder_mask(), 0);
@@ -499,7 +592,7 @@ mod tests {
 
     #[test]
     fn decode_still_image_routes_ppm_to_cpu_exact() {
-        let mut rt = MediaRuntime::init(&VdecConfig::default(), Some(0), 4).unwrap();
+        let mut rt = MediaRuntime::for_tests(4);
         let mut ppm = b"P6\n2 1\n255\n".to_vec();
         ppm.extend_from_slice(&[1, 2, 3, 250, 251, 252]);
         let frame = rt
@@ -518,7 +611,7 @@ mod tests {
 
     #[test]
     fn decode_still_image_refuses_when_slot_pool_exhausted() {
-        let mut rt = MediaRuntime::init(&VdecConfig::default(), Some(0), 0).unwrap();
+        let mut rt = MediaRuntime::for_tests(0);
         let mut ppm = b"P6\n1 1\n255\n".to_vec();
         ppm.extend_from_slice(&[10, 20, 30]);
         let err = rt
@@ -602,7 +695,7 @@ mod tests {
         ];
         let limits = DecodeLimits { max_pixels: 4096 * 4096 };
         let direct = crate::vision::decode::decode_image(BASELINE_16X16_JPEG, &limits).unwrap();
-        let mut rt = MediaRuntime::init(&VdecConfig::default(), Some(0), 4).unwrap();
+        let mut rt = MediaRuntime::for_tests(4);
         assert_eq!(
             rt.route_vdec(VdecCodec::VdecCodecJpegBaseline, 16, 16),
             VdecRoute::VdecCpuFallback

@@ -145,7 +145,7 @@ mod tests {
         let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts);
         let max_ctx = 4 * IK_CHUNK;
         let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
-        let step = lower::lower(&crate::engine::inkling2::try_build_step_graph(&d, max_ctx, 4, 1, &[]).unwrap()).unwrap();
+        let step = plan::step_lower(&crate::engine::inkling2::try_build_step_graph(&d, max_ctx, 4, 1, &[]).unwrap()).unwrap();
         let row = 2 * d.hid * plan::MAX_TILE;
         let check = |l: &lower::Lowered, at: &dyn Fn(&str) -> Slot| {
             for b in l.buffers.iter().filter(|b| b.persistent) {

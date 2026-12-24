@@ -13,6 +13,7 @@
 use super::mcp_client::{model_name, ServerSpec, ToolFilter};
 use super::outparse::Delta;
 use super::readout::jq;
+use crate::base64;
 use crate::core::tool_calls::{BlockKind, BlockTrack};
 use crate::json::{parse_json, JsonValue};
 
@@ -59,60 +60,18 @@ fn present(o: &JsonValue, key: &str) -> Option<JsonValue> {
         .cloned()
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(input: &[u8]) -> String {
-    let mut o = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let v = u32::from(chunk[0]) << 16
-            | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        o.push(B64[(v >> 18) as usize] as char);
-        o.push(B64[(v >> 12 & 63) as usize] as char);
-        o.push(if chunk.len() > 1 {
-            B64[(v >> 6 & 63) as usize] as char
-        } else {
-            '='
-        });
-        o.push(if chunk.len() > 2 {
-            B64[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    o
-}
-
-pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for c in input.bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = B64.iter().position(|x| *x == c)? as u32;
-        acc = acc << 6 | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
 
 /// The opaque thinking signature: it carries the reasoning text, so a thinking block sent back
 /// with its text omitted still re-renders the turn exactly.
 pub fn thinking_signature(reasoning: &str) -> String {
-    format!("{SIG_PREFIX}{}", base64_encode(reasoning.as_bytes()))
+    format!("{SIG_PREFIX}{}", base64::encode(reasoning.as_bytes()))
 }
 
 /// The reasoning a signature of ours carries (`None`: not one of ours).
 pub fn signature_reasoning(signature: &str) -> Option<String> {
     let body = signature.strip_prefix(SIG_PREFIX)?;
-    String::from_utf8(base64_decode(body)?).ok()
+    String::from_utf8(base64::decode(body)?).ok()
 }
 
 /// `call_X` -> `toolu_X`.
@@ -213,7 +172,7 @@ fn system_text(v: &JsonValue, path: &str, ignored: &mut Vec<String>) -> R<String
 /// A document block as text. Only `text` and `content` sources are read here: PDF and text
 /// documents (`base64`, `url`, uploaded files) became text sources before, counted with the
 /// request's other documents (`documents.rs`), so nothing is decoded here.
-fn document_text(b: &JsonValue, path: &str) -> R<String> {
+pub(super) fn document_text(b: &JsonValue, path: &str) -> R<String> {
     let Some(src) = b.get("source").filter(|x| x.as_object().is_some()) else {
         return bad(format!("{path}.source: Field required"));
     };

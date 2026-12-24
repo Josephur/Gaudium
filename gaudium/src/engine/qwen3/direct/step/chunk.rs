@@ -1363,13 +1363,14 @@ mod seeded_tests {
                     f32: false,
                 })
                 .collect(),
+            Call::Expert(..) | Call::Routed(..) | Call::Waiting(_) => unreachable!("a chunked recurrence has no experts beside it"),
         }
     }
     fn call_step(c: &Call) -> Step {
         match c {
             Call::Project(op) => step_of(op),
             Call::Kernel(..) => Step::Tpc,
-            Call::Cast(..) => Step::Other,
+            _ => Step::Other,
         }
     }
     // Sequence of old call indices in final (ordered) position.

@@ -64,6 +64,7 @@ pub fn vision_spec(spec: &ModelSpec) -> Option<VisionSpec> {
         temporal: v.patch_temporal,
         merge: v.merge_size,
         out_hidden: spec.hidden,
+        deepstack: vec![],
         n_pos: v.pos_emb_height * v.pos_emb_width,
         gelu_tanh: false,
         gelu_bf16: false,
@@ -82,6 +83,7 @@ pub fn vision_spec(spec: &ModelSpec) -> Option<VisionSpec> {
             fps: 2.0,
             min_frames: 2,
             max_frames: 600,
+            spread: crate::vision::FrameSpread::ToLast,
         }),
     })
 }
@@ -692,10 +694,12 @@ pub(super) mod card {
             whole: (0..V_LAYERS).map(whole_frame).collect(),
             eps: EPS,
             gelu_tanh: false,
+            clips: false,
             slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32, false),
             merge: (MERGE * MERGE) as u32,
             adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
             adapter_tanh: false,
+            taps: vec![],
             activations: 2,
             routed: false,
         })

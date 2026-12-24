@@ -15,7 +15,8 @@ button,select,.zoom {
   border:1px solid var(--edge); border-radius:7px; background:linear-gradient(#0a142ad9,#030919e8);
   box-shadow:inset 0 1px #ebfaff0a;
 }
-button,select { cursor:pointer; transition:background .16s,color .16s,box-shadow .16s,border-color .16s }
+/* No background fade: a gradient cannot fade, so the button would go dark for a moment on hover. */
+button,select { cursor:pointer; transition:color .16s,box-shadow .16s,border-color .16s }
 button,.zoom { display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; gap:.5em; height:2.28em; padding:0 .9em }
 button:disabled { opacity:.5; cursor:default }
 button:hover:not(:disabled),select:hover { color:white; background:#15274b; border-color:#87a7d6 }

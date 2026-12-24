@@ -1,17 +1,24 @@
 // A2UI 1.0 (agent-to-user-interface) on the client: finding the model's interface blocks in a reply, checking and applying
 // their messages to surfaces, data binding, the basic catalog's functions and checks, and the messages sent back.
-// Pure (no DOM): unit-tested in ui/test/a2ui.test.mjs. The components that draw a surface are in ui/a2ui.js.
+// Pure (no DOM): unit-tested in ui/test/a2ui.test.mjs and, against the protocol's own cases and schemas, in
+// ui/test/a2ui-spec.test.mjs. Values, functions and addresses are evaluated in lib/a2ui_functions.js; the components that
+// draw a surface are in ui/a2ui.js.
 //
 // The wire format between the model and this page: the model writes `<a2ui-json>` ... `</a2ui-json>` blocks inside its
 // ordinary content, each holding a JSON array of A2UI messages; a pressed button goes back as a user turn holding one
 // renderer-to-agent message in the same tags. The server adds the instructions that teach the model this when a request
 // declares `gaudium_a2ui` (see /gaudium/a2ui).
 
+import { Fault, ID_OK, ARGS, isObj, own, pointerKey, pointerTokens, resolvePath, getAt, setAt, isBinding, isCall, bindingPath, resolve, lastFault, toText, toBool, safeRegex, parseTemplate, safeUrl } from './a2ui_functions.js';
+
+export { pointerTokens, pointerKey, resolvePath, getAt, setAt, isObj, own, isBinding, isCall, bindingPath, resolve, toText, toBool, toNum, safeRegex, regexTest, formatDate, FUNCTION_NAMES, callFunction, parseTemplate, formatString, safeUrl } from './a2ui_functions.js';
+
 export const A2UI_VERSION = '1.0';
 export const BASIC_CATALOG = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
 export const OPEN_TAG = '<a2ui-json>';
 export const CLOSE_TAG = '</a2ui-json>';
-const MAX_DEPTH = 64;
+// What a request declares in `gaudium_a2ui`: the protocol's renderer capabilities of this page.
+export const gaudiumA2ui = () => ({ [A2UI_VERSION]: { supportedCatalogIds: [BASIC_CATALOG] } });
 
 // ------------------------------------------------------------------------------------------------- blocks in a reply
 // Splits a reply into text and interface blocks: [{t: 'text', text} | {t: 'a2ui', raw, closed}].
@@ -60,14 +67,14 @@ export function balanceJson(text) {
   const t = String(text || '');
   const stack = []; let out = '', inStr = false, wantKey = false;
   const close = { '{': '}', '[': ']' };
-  const dropComma = () => { out = out.replace(/,\s*$/, ''); };
+  const dropComma = () => { let n = out.length; while (n && /\s/.test(out[n - 1])) n--; if (out[n - 1] === ',') out = out.slice(0, n - 1); };
   for (let i = 0; i < t.length; i++) {
     const c = t[i];
     if (inStr) { out += c; if (c === '\\' && i + 1 < t.length) out += t[++i]; else if (c === '"') inStr = false; continue; }
     if (c === '"') { inStr = true; wantKey = false; out += c; continue; }
     if (c === '{' || c === '[') {
       if (wantKey && stack.includes('[')) {
-        out = out.replace(/,\s*$/, '');
+        dropComma();
         while (stack[stack.length - 1] !== '[') out += close[stack.pop()];
         out += ',';
       }
@@ -199,76 +206,165 @@ export function adoptCalls(content, calls, known) {
   return { content: text, calls: rest, moved, dropped };
 }
 
-// ------------------------------------------------------------------------------------------------- JSON Pointer (RFC 6901)
-const unesc = (s) => s.replace(/~1/g, '/').replace(/~0/g, '~');
-export function pointerTokens(path) {
-  const p = String(path == null ? '' : path);
-  if (p === '' || p === '/') return [];
-  return (p[0] === '/' ? p.slice(1) : p).split('/').map(unesc);
-}
-// A binding's path in a scope: `/a/b` is absolute; anything else is relative to the scope (a template's current element).
-export function resolvePath(path, scope = '') {
-  const p = String(path == null ? '' : path);
-  if (p[0] === '/') return p;
-  if (p === '' || p === '.') return scope || '/';
-  return `${scope}/${p.replace(/^\.\//, '')}`;
-}
-export function getAt(data, path) {
-  let v = data;
-  for (const k of pointerTokens(path)) {
-    if (v == null || typeof v !== 'object') return undefined;
-    v = v[k];
-  }
-  return v;
-}
-// Sets the value at `path` (creating what is missing on the way); `undefined` or null removes the key. Returns the new root.
-export function setAt(data, path, value) {
-  const keys = pointerTokens(path);
-  const remove = value === undefined || value === null;
-  if (!keys.length) return remove ? {} : value;
-  const root = data && typeof data === 'object' ? data : {};
-  let v = root;
-  for (let i = 0; i < keys.length - 1; i++) {
-    const k = keys[i];
-    if (v[k] == null || typeof v[k] !== 'object') {
-      if (remove) return root;
-      v[k] = /^\d+$/.test(keys[i + 1]) ? [] : {};
-    }
-    v = v[k];
-  }
-  const last = keys[keys.length - 1];
-  if (remove) { if (Array.isArray(v) && /^\d+$/.test(last)) v.splice(+last, 1); else delete v[last]; } else v[last] = value;
-  return root;
-}
-
 // ------------------------------------------------------------------------------------------------- the basic catalog
-// Per component type: the properties it needs, the properties that name one child and those that name a list of children.
-export const COMPONENTS = {
-  Text: { need: ['text'] }, Image: { need: ['url'] }, Icon: { need: ['name'] }, Video: { need: ['url'] }, AudioPlayer: { need: ['url'] },
-  Row: { need: ['children'], lists: ['children'] }, Column: { need: ['children'], lists: ['children'] }, List: { need: ['children'], lists: ['children'] },
-  Card: { need: ['child'], one: ['child'] }, Tabs: { need: ['tabs'] }, Modal: { need: ['trigger', 'content'], one: ['trigger', 'content'] },
-  Divider: { need: [] }, Button: { need: ['child', 'action'], one: ['child'] }, TextField: { need: ['label', 'value'] },
-  CheckBox: { need: ['label', 'value'] }, ChoicePicker: { need: ['options', 'value'] }, Slider: { need: ['value', 'max'] }, DateTimeInput: { need: ['value'] },
+// Per component type its properties: `!` marks one it needs. s, n, b, l: a string, number, boolean or list of strings,
+// written out or as a binding or a call; id, ids: one child or a list of children; num, int, bool: written out only; a
+// list: the words it may be.
+const JUSTIFY = ['start', 'center', 'end', 'spaceBetween', 'spaceAround', 'spaceEvenly', 'stretch'];
+const ALIGN = ['start', 'center', 'end', 'stretch'];
+const CATALOG = {
+  Text: { text: 's!', variant: ['body', 'caption'] },
+  Image: { url: 's!', description: 's', fit: ['contain', 'cover', 'fill', 'none', 'scaleDown'], variant: ['icon', 'avatar', 'smallFeature', 'mediumFeature', 'largeFeature', 'header'] },
+  Icon: { name: 'icon!' }, Video: { url: 's!', posterUrl: 's' }, AudioPlayer: { url: 's!', description: 's' },
+  Row: { children: 'ids!', justify: JUSTIFY, align: ALIGN }, Column: { children: 'ids!', justify: JUSTIFY, align: ALIGN },
+  List: { children: 'ids!', direction: ['vertical', 'horizontal'], align: ALIGN },
+  Card: { child: 'id!' }, Tabs: { tabs: 'tabs!' }, Modal: { trigger: 'id!', content: 'id!' }, Divider: { axis: ['horizontal', 'vertical'] },
+  Button: { child: 'id!', action: 'action!', variant: ['default', 'primary', 'borderless'], '@checks': 'checks' },
+  TextField: { label: 's!', value: 's!', placeholder: 's', variant: ['shortText', 'longText', 'number', 'obscured'], '@checks': 'checks' },
+  CheckBox: { label: 's!', value: 'b!', '@checks': 'checks' },
+  ChoicePicker: { label: 's', options: 'options!', value: 'l!', variant: ['mutuallyExclusive', 'multipleSelection'], displayStyle: ['checkbox', 'chips'], filterable: 'bool', '@checks': 'checks' },
+  Slider: { label: 's', min: 'num', max: 'num!', value: 'n!', steps: 'int', '@checks': 'checks' },
+  DateTimeInput: { label: 's', value: 's!', enableDate: 'bool', enableTime: 'bool', min: 's', max: 's', '@checks': 'checks' },
 };
+const COMMON = { id: 'any', component: 'any', weight: 'num', '@accessibility': 'acc', '@catalogId': 'any', '@metadata': 'any' };
+const BARE = { checks: '@checks', accessibility: '@accessibility', catalogId: '@catalogId', metadata: '@metadata' };   // the drafts' spellings, still read
+const propsOf = (kind) => { const o = Object.entries(CATALOG[kind]); const has = (k) => o.filter(([, t]) => t === k || t === `${k}!`).map(([p]) => p); return { need: o.filter(([, t]) => typeof t === 'string' && t.endsWith('!')).map(([p]) => p), one: has('id'), lists: has('ids') }; };
+export const COMPONENTS = Object.assign(Object.create(null), Object.fromEntries(Object.keys(CATALOG).map((k) => [k, propsOf(k)])));
 export const INPUTS = new Set(['TextField', 'CheckBox', 'ChoicePicker', 'Slider', 'DateTimeInput']);
+export const ICON_NAMES = 'accountCircle add arrowBack arrowForward attachFile calendarToday call camera check close delete download edit event error fastForward favorite favoriteOff folder help home info locationOn lock lockOpen mail menu moreVert moreHoriz notificationsOff notifications pause payment person phone photo play print refresh rewind search send settings share shoppingCart skipNext skipPrevious star starHalf starOff stop upload visibility visibilityOff volumeDown volumeMute volumeOff volumeUp warning'.split(' ');
 
-// The ids a component refers to (static children only; a template's component is listed with `template: true`).
+// The ids a component refers to (a template's component is listed with `template`: the path of its list). A type that is
+// not in the catalog is looked at for `child` and `children`, which are drawn in its place.
 export function childRefs(c) {
-  const spec = COMPONENTS[c.component] || {};
+  const spec = COMPONENTS[c.component] || { one: ['child'], lists: ['children'] };
   const out = [];
-  for (const k of spec.one || []) if (typeof c[k] === 'string') out.push({ id: c[k], prop: k });
-  for (const k of spec.lists || []) {
+  for (const k of spec.one) if (typeof c[k] === 'string') out.push({ id: c[k], prop: k });
+  for (const k of spec.lists) {
     const v = c[k];
     if (Array.isArray(v)) v.forEach((id, i) => { if (typeof id === 'string') out.push({ id, prop: `${k}/${i}` }); });
-    else if (v && typeof v === 'object' && typeof v.componentId === 'string') out.push({ id: v.componentId, prop: `${k}/componentId`, template: true });
+    else if (isObj(v) && typeof v.componentId === 'string') out.push({ id: v.componentId, prop: `${k}/componentId`, template: toText(v.path) });
   }
-  if (c.component === 'Tabs' && Array.isArray(c.tabs)) c.tabs.forEach((t, i) => { if (t && typeof t.child === 'string') out.push({ id: t.child, prop: `tabs/${i}/child` }); });
+  if (c.component === 'Tabs' && Array.isArray(c.tabs)) c.tabs.forEach((t, i) => { if (isObj(t) && typeof t.child === 'string') out.push({ id: t.child, prop: `tabs/${i}/child` }); });
   return out;
+}
+// The elements a template draws, as [scope, index] (at most 500).
+export const MAX_ITEMS = 500;
+export function templateItems(data, path, scope) {
+  const base = resolvePath(path, scope); const list = getAt(data, base);
+  const keys = Array.isArray(list) ? list.slice(0, MAX_ITEMS).map((_, i) => i) : isObj(list) ? Object.keys(list).slice(0, MAX_ITEMS) : [];
+  return keys.map((k, i) => [`${base === '/' ? '' : base}/${pointerKey(k)}`, i]);
+}
+
+// ------------------------------------------------------------------------------------------------- checking a component
+// `report(path, message, code)` is called for what cannot be drawn or cannot work, `note(path, message)` for what is
+// drawn all the same but is not written to the standard.
+const short = (v, n = 60) => toText(v).slice(0, n);
+const TYPE = { s: ['string', 'text'], n: ['number', 'a number'], b: ['boolean', 'true or false'], num: ['number', 'a number'], int: ['number', 'a whole number'], bool: ['boolean', 'true or false'] };
+
+const wrongType = (v, t) => typeof v !== t[0] && !isBinding(v) && !isCall(v);
+// what an argument must be where it is not any value (by function, then by name)
+const ARG_TYPE = { email: { value: 's' }, regex: { value: 's' }, formatString: { value: 's' }, numeric: { value: 'n' }, formatNumber: { value: 'n' }, formatCurrency: { value: 'n' }, pluralize: { value: 'n' }, not: { value: 'b' }, openUrl: { url: 's' } };
+const ARG_NAMED = { decimals: 'n', offset: 'n', grouping: 'b', currency: 's', format: 's', zero: 's', one: 's', two: 's', few: 's', many: 's', other: 's', min: 'num', max: 'num', pattern: 's' };
+
+// every binding, call, template and pattern inside a value
+function checkValue(v, at, report, note, strict = false, depth = 0) {
+  if (v === null || typeof v !== 'object' || depth > 60) return;
+  if (Array.isArray(v)) { v.forEach((x, i) => checkValue(x, `${at}/${i}`, report, note, strict, depth + 1)); return; }
+  const call = typeof v['@call'] === 'string' || (!strict && isCall(v));
+  const bind = !call && (typeof v['@path'] === 'string' || (!strict && isBinding(v)));
+  const odd = Object.keys(v).find((k) => /^@(?!@)/.test(k) && !(k === '@call' && call) && !(k === '@path' && bind));
+  if (odd) report(at, `"${short(odd)}" is a reserved key that is not known here (write "@@..." for a key that starts with @).`, 'INVALID_RESERVED_KEY');
+  if (bind) { if (v['@path'] === undefined) note(at, 'A data binding is written {"@path": "..."}.'); return; }
+  if (!call) { for (const [k, x] of Object.entries(v)) checkValue(x, `${at}/${k}`, report, note, strict, depth + 1); return; }
+  const name = v['@call'] !== undefined ? v['@call'] : v.call;
+  if (v['@call'] === undefined) note(at, 'A function call is written {"@call": "...", "args": {...}}.');
+  const list = own(ARGS, name);
+  if (!list) { report(at, `There is no function "${short(name)}".`); return; }
+  if (v.catalogId !== undefined && v.catalogId !== BASIC_CATALOG) report(`${at}/catalogId`, `Unknown catalog "${short(v.catalogId, 120)}": the function of the basic catalog is used.`, 'CATALOG_NOT_FOUND');
+  if (v.args !== undefined && !isObj(v.args)) { report(`${at}/args`, `"args" of ${name} must be an object.`); return; }
+  const args = v.args || {}; const cut = list.indexOf('?'); const need = cut < 0 ? list : list.slice(0, cut);
+  for (const k of need) if (own(args, k) === undefined) report(`${at}/args/${k}`, `${name} needs "${k}".`);
+  for (const k of Object.keys(args)) if (k === '?' || !list.includes(k)) note(`${at}/args/${k}`, `${name} has no argument "${short(k)}".`);
+  for (const k of list) {
+    const v1 = own(args, k); const t = own(TYPE, own(own(ARG_TYPE, name), k) || own(ARG_NAMED, k));
+    if (v1 !== undefined && t && wrongType(v1, t)) note(`${at}/args/${k}`, `"${k}" of ${name} must be ${t[1]}.`);
+  }
+  if (name === 'length' && args.value !== undefined && !Array.isArray(args.value) && wrongType(args.value, TYPE.s)) note(`${at}/args/value`, '"value" of length must be a text or a list.');
+  if ((name === 'length' || name === 'numeric') && args.min === undefined && args.max === undefined) note(at, `${name} needs "min" or "max".`);
+  if ((name === 'and' || name === 'or') && args.values !== undefined && !(Array.isArray(args.values) && args.values.length > 1)) report(`${at}/args/values`, `"values" of ${name} must be a list of at least two.`);
+  if (name === 'regex' && args.pattern !== undefined && !safeRegex(typeof args.pattern === 'string' ? args.pattern : '(')) report(`${at}/args/pattern`, 'The pattern is not allowed: not valid, over 256 characters, or it could take too long to match. The check is skipped.', 'EXPRESSION_ERROR');
+  if (name === 'formatString' && typeof args.value === 'string') { try { parseTemplate(args.value).forEach((p) => { if (isObj(p)) checkValue(p, `${at}/args/value`, report, note, true, depth + 1); }); } catch (e) { report(`${at}/args/value`, e.message, 'EXPRESSION_ERROR'); } }
+  for (const [k, x] of Object.entries(args)) checkValue(x, `${at}/args/${k}`, report, note, strict, depth + 1);
+}
+
+function checkProperty(c, k, type, at, report, note) {
+  const v = c[k]; const here = `${at}/${k}`; const kind = Array.isArray(type) ? 'word' : type.replace('!', '');
+  const who = `"${k}" of "${short(c.id)}"`;
+  if (kind === 'word') { if (!type.includes(v)) note(here, `${who} is not one of ${type.join(', ')}.`); return; }
+  if (kind === 'id' || kind === 'ids') {
+    if (isObj(v) && v.component) report(here, `${who} holds a component object: give the child its own entry in the list and put its id here.`);
+    else if (kind === 'id' && typeof v !== 'string') report(here, `${who} must be the id of one component.`);
+    else if (kind === 'ids' && Array.isArray(v)) { if (v.some((x) => typeof x !== 'string')) report(here, `${who} must list component ids (strings).`); } else if (kind === 'ids' && (typeof v.componentId !== 'string' || typeof v.path !== 'string')) report(here, `${who} must be a list of ids, or {"path", "componentId"} for a template.`);
+    return;
+  }
+  if (kind === 'tabs' || kind === 'options') {
+    if (!Array.isArray(v)) { report(here, `${who} must be a list.`); return; }
+    v.forEach((x, i) => {
+      if (!isObj(x) || (kind === 'tabs' ? typeof x.child !== 'string' : x.value === undefined)) report(`${here}/${i}`, kind === 'tabs' ? 'A tab needs a "title" and the id of a "child".' : 'An option needs a "label" and a "value".');
+      else checkValue(kind === 'tabs' ? x.title : x.label, `${here}/${i}`, report, note);
+    });
+    return;
+  }
+  if (kind === 'action') {
+    const a = v; const ev = isObj(a) && (isObj(a.event) ? a.event : typeof a.name === 'string' && !a.functionCall ? a : null);
+    if (ev) {
+      if (ev === a) note(here, 'An action that is sent is written {"event": {"name": ...}}.');
+      if (typeof ev.name !== 'string' || !ev.name) report(here, `${who} needs an event with a "name".`, 'INVALID_ACTION');
+      if (ev.context !== undefined && !isObj(ev.context)) report(`${here}/event/context`, '"context" must be an object.', 'INVALID_ACTION');
+      checkValue(ev.context, `${here}/event/context`, report, note, true); checkValue(ev.userMessage, `${here}/event/userMessage`, report, note);
+    } else if (isObj(a) && isCall(a.functionCall)) {
+      checkValue(a.functionCall, `${here}/functionCall`, report, note);
+      if ((a.functionCall['@call'] || a.functionCall.call) !== 'openUrl') report(`${here}/functionCall`, 'A button can only call "openUrl" (or send an event).', 'INVALID_ACTION');
+    } else report(here, `${who} must be {"event": {"name", "context"}} or {"functionCall": {"@call": "openUrl", ...}}.`, 'INVALID_ACTION');
+    return;
+  }
+  if (kind === 'checks') {
+    if (!Array.isArray(v)) { report(here, `${who} must be a list.`); return; }
+    v.forEach((r, i) => { if (!isObj(r) || !(isBinding(r.condition) || isCall(r.condition))) report(`${here}/${i}`, 'A check needs a "condition": a function call or a data binding.'); else checkValue(r.condition, `${here}/${i}/condition`, report, note); });
+    return;
+  }
+  if (kind === 'icon') { if (typeof v === 'string' ? !ICON_NAMES.includes(v) : !isBinding(v) && !isCall(v) && !(isObj(v) && v.svgPath !== undefined)) note(here, `There is no icon "${short(v)}".`); }
+  if (kind === 'acc' && !isObj(v)) { note(here, `${who} must be an object.`); return; }
+  if (kind === 'l' && !(Array.isArray(v) ? v.every((x) => typeof x === 'string') : isBinding(v) || isCall(v))) note(here, `${who} must be a list of the chosen values.`);
+  const t = own(TYPE, kind);
+  if (t && (kind.length === 1 ? wrongType(v, t) : typeof v !== t[0])) note(here, `${who} must be ${t[1]}.`);
+  checkValue(v, here, report, note);
+}
+
+function checkComponent(c, at, report, note) {
+  if (!ID_OK.test(c.id)) note(`${at}/id`, `The id "${short(c.id)}" must be letters, digits and underscores, not starting with a digit.`);
+  const props = own(CATALOG, c.component);
+  if (!props) { report(`${at}/component`, `Unknown component type "${short(c.component)}".`); return; }
+  for (const k of COMPONENTS[c.component].need) if (c[k] === undefined || c[k] === null) report(`${at}/${k}`, `${c.component} "${short(c.id)}" needs "${k}".`);
+  for (const k of Object.keys(c)) {
+    if (c[k] === null || c[k] === undefined) continue;
+    const name = own(BARE, k) && !own(props, k) ? BARE[k] : k; const type = own(props, name) || own(COMMON, name);
+    if (name !== k) note(`${at}/${k}`, `"${k}" is written "${name}".`);
+    if (!type) { if (k[0] === '@') report(`${at}/${short(k)}`, `"${short(k)}" is a reserved key that ${c.component} does not know.`, 'INVALID_RESERVED_KEY'); else note(`${at}/${short(k)}`, `${c.component} has no property "${short(k)}".`); } else if (type !== 'any') checkProperty(c, k, type, at, report, note);
+  }
+  const from = c['@catalogId'] || c.catalogId;
+  if (from !== undefined && from !== BASIC_CATALOG) report(`${at}/@catalogId`, `Unknown catalog "${short(from, 120)}": drawn with the basic catalog.`, 'CATALOG_NOT_FOUND');
 }
 
 // ------------------------------------------------------------------------------------------------- surfaces
 // The interfaces of one conversation. Messages are applied in order; a surface keeps its components (by id), its data
-// model, and `anchor`: the key of the latest block that touched it (where it is drawn).
+// model, `anchor`: the key of the latest block that touched it (where it is drawn), and `fault`: why it is not drawn.
+const ANY_BASIC = /^(?:basic|https:\/\/a2ui\.org\/specification\/v\d+(?:_\d+)+\/(?:catalogs\/basic\/|basic_|standard_)catalog(?:_definition)?\.json)$/;
+const OLD_MESSAGES = ['beginRendering', 'surfaceUpdate', 'dataModelUpdate'];
+const MESSAGE_PROPS = {
+  createSurface: ['surfaceId', 'catalogId', 'sendDataModel', 'components', 'dataModel', 'metadata'], updateComponents: ['surfaceId', 'components'],
+  updateDataModel: ['surfaceId', 'path', 'value'], deleteSurface: ['surfaceId'],
+};
 export class A2uiRuntime {
   constructor() { this.surfaces = new Map(); this.log = []; this.blocks = new Map(); this.version = 0; this.subs = new Set(); }
   subscribe(fn) { this.subs.add(fn); return () => this.subs.delete(fn); }
@@ -276,17 +372,20 @@ export class A2uiRuntime {
   // (a block is applied while the page renders: the components hear of it right after, not in the middle of that render)
   bumpSoon() { this.version++; if (this.pending) return; this.pending = true; queueMicrotask(() => { this.pending = false; for (const f of [...this.subs]) f(this.version); }); }
 
-  // Applies the block `raw` under `key` (once). Returns what the block did: {created, touched, deleted, errors, parseError}.
+  // Applies the block `raw` under `key` (once). Returns what the block did: {created, touched, deleted, errors, notes,
+  // parseError}. errors: what is not drawn or does not work; notes: what is drawn but not written to the standard.
   applyBlock(key, raw) {
     const done = this.blocks.get(key);
     if (done && done.raw === raw) return done.result;
-    const result = { created: [], touched: [], deleted: [], errors: [], parseError: null };
-    const parsed = parseBlock(raw);
+    const result = { created: [], touched: [], deleted: [], errors: [], notes: [], parseError: null };
+    const guard = (what, f) => { try { f(); } catch (e) { result.errors.push({ code: e instanceof Fault ? e.code : 'VALIDATION_FAILED', surfaceId: '', path: what, message: e instanceof Fault ? e.message : 'This part could not be read.' }); } };
+    let parsed = { messages: [] };
+    guard('/', () => { parsed = parseBlock(raw); });
     if (parsed.error) result.parseError = parsed.error;
-    else { result.repaired = !!parsed.repaired; parsed.messages.forEach((m, i) => this.applyMessage(m, key, result, i)); }
+    else { result.repaired = !!parsed.repaired; parsed.messages.forEach((m, i) => guard(`/${i}`, () => this.applyMessage(m, key, result, i))); }
     for (const id of new Set([...result.created, ...result.touched])) {
       const s = this.surfaces.get(id);
-      if (s) { s.anchor = key; result.errors.push(...validateSurface(s)); }
+      if (s) { s.anchor = key; guard('/components', () => { const v = checkSurface(s); s.fault = v.fault; result.errors.push(...v.errors); result.notes.push(...v.notes); }); }
     }
     this.blocks.set(key, { raw, result });
     this.log.push({ key, raw });
@@ -295,65 +394,80 @@ export class A2uiRuntime {
   }
 
   applyMessage(m, key, result, index = 0) {
-    const fail = (surfaceId, path, message, code = 'VALIDATION_FAILED') => result.errors.push({ code, surfaceId: surfaceId || '', path, message });
-    if (!m || typeof m !== 'object' || Array.isArray(m)) return fail('', `/${index}`, 'A message must be a JSON object.');
-    const kind = ['createSurface', 'updateComponents', 'updateDataModel', 'deleteSurface'].find((k) => m[k] && typeof m[k] === 'object');
-    if (!kind) {
-      if (m.callRendererFunction || m.agentFunctionResponse) return fail('', `/${index}`, 'callRendererFunction and agentFunctionResponse are not supported by this client.');
-      return fail('', `/${index}`, 'A message needs one of createSurface, updateComponents, updateDataModel, deleteSurface.');
+    const fail = (surfaceId, path, message, code = 'VALIDATION_FAILED') => { result.errors.push({ code, surfaceId: surfaceId || '', path, message }); };
+    const note = (surfaceId, path, message) => { result.notes.push({ code: 'VALIDATION_FAILED', surfaceId: surfaceId || '', path, message }); };
+    if (!isObj(m)) return fail('', `/${index}`, 'A message must be a JSON object.');
+    const kinds = MESSAGE_KEYS.filter((k) => isObj(m[k]));
+    const old = OLD_MESSAGES.find((k) => m[k]);
+    if (old) return fail('', `/${index}/${old}`, `"${old}" is a message of A2UI 0.8, which this client does not draw: use createSurface, updateComponents and updateDataModel (A2UI ${A2UI_VERSION}).`);
+    if (m.callRendererFunction) {   // the basic catalog lets the model call none of its functions directly
+      const f = m.callRendererFunction; const id = isObj(f) && typeof f.functionCallId === 'string' ? f.functionCallId : '';
+      result.errors.push({ code: 'INVALID_FUNCTION_CALL', functionCallId: id, path: `/${index}/callRendererFunction`, message: 'The functions of this client cannot be called by a message: use them inside a component.' });
+      return undefined;
     }
-    const p = m[kind]; const id = p.surfaceId;
-    if (typeof id !== 'string' || !id) return fail('', `/${index}/${kind}/surfaceId`, 'surfaceId must be a non-empty string.');
+    if (m.agentFunctionResponse) return note('', `/${index}/agentFunctionResponse`, 'This client never calls a function of the agent, so the response is not used.');
+    if (!kinds.length) return fail('', `/${index}`, 'A message needs one of createSurface, updateComponents, updateDataModel, deleteSurface.');
+    const version = m.version === undefined ? '' : toText(m.version); const legacy = version === '' || /^v?0\.9(\.\d+)?$/.test(version);
+    if (legacy) note('', `/${index}/version`, version ? `Written for A2UI ${short(version)}; this client draws ${A2UI_VERSION}.` : `A message needs "version": "${A2UI_VERSION}".`);
+    else if (version !== A2UI_VERSION) fail('', `/${index}/version`, `Written for A2UI "${short(version)}", which this client does not know: what it recognizes is drawn as version ${A2UI_VERSION}.`);
+    if (kinds.length > 1) note('', `/${index}`, 'A message holds one of createSurface, updateComponents, updateDataModel, deleteSurface.');
+    for (const kind of kinds) this.applyOne(kind, m[kind], legacy, key, result, `/${index}/${kind}`, fail, note);
+    return undefined;
+  }
+
+  applyOne(kind, p, legacy, key, result, at, fail, note) {
+    const id = p.surfaceId;
+    if (typeof id !== 'string' || !id) return fail('', `${at}/surfaceId`, 'surfaceId must be a non-empty string.');
+    for (const k of Object.keys(p)) if (!MESSAGE_PROPS[kind].includes(k)) note(id, `${at}/${short(k)}`, `${kind} has no property "${short(k)}".`);
     if (kind === 'createSurface') {
-      if (this.surfaces.has(id)) return fail(id, `/${index}/createSurface/surfaceId`, `The surface "${id}" already exists: use updateComponents or updateDataModel, or a new surfaceId.`);
-      if (p.catalogId != null && p.catalogId !== BASIC_CATALOG) fail(id, `/${index}/createSurface/catalogId`, `Unknown catalog "${String(p.catalogId).slice(0, 120)}": drawn with the basic catalog.`);
-      const s = { id, catalogId: BASIC_CATALOG, components: new Map(), data: {}, sendDataModel: p.sendDataModel === true, origin: key, anchor: key, touched: new Set() };
-      this.surfaces.set(id, s); result.created.push(id);
-      if (p.components != null) this.putComponents(s, p.components, result, `/${index}/createSurface/components`);
-      if (p.dataModel != null) {
-        if (typeof p.dataModel === 'object' && !Array.isArray(p.dataModel)) s.data = clone(p.dataModel);
-        else fail(id, `/${index}/createSurface/dataModel`, 'dataModel must be an object.');
+      if (this.surfaces.has(id)) return fail(id, `${at}/surfaceId`, `The surface "${short(id)}" already exists: use updateComponents or updateDataModel, or a new surfaceId.`, 'INTEGRITY_ERROR');
+      if (p.catalogId == null) note(id, `${at}/catalogId`, `createSurface should name its catalog: "catalogId": "${BASIC_CATALOG}".`);
+      else if (p.catalogId !== BASIC_CATALOG) {
+        if (ANY_BASIC.test(p.catalogId)) note(id, `${at}/catalogId`, `The basic catalog of version ${A2UI_VERSION} is "${BASIC_CATALOG}".`);
+        else fail(id, `${at}/catalogId`, `Unknown catalog "${short(p.catalogId, 120)}": drawn with the basic catalog.`, 'CATALOG_NOT_FOUND');
       }
+      const s = { id, catalogId: BASIC_CATALOG, components: new Map(), data: {}, sendDataModel: p.sendDataModel === true, legacy, fault: '', origin: key, anchor: key, touched: new Set(), held: new Set() };
+      this.surfaces.set(id, s); result.created.push(id);
+      if (p.components != null) this.putComponents(s, p.components, result, `${at}/components`);
+      if (p.dataModel != null) { if (isObj(p.dataModel)) s.data = clone(p.dataModel); else fail(id, `${at}/dataModel`, 'dataModel must be an object.'); }
       return undefined;
     }
     const s = this.surfaces.get(id);
-    if (!s) return fail(id, `/${index}/${kind}/surfaceId`, `There is no surface "${id}" (createSurface comes first).`);
-    if (kind === 'deleteSurface') { this.surfaces.delete(id); result.deleted.push(id); return undefined; }
+    if (kind === 'deleteSurface') { if (s) { this.surfaces.delete(id); result.deleted.push(id); } return undefined; }
+    if (!s) return fail(id, `${at}/surfaceId`, `There is no surface "${short(id)}" (createSurface comes first).`, 'INTEGRITY_ERROR');
     result.touched.push(id);
-    if (kind === 'updateComponents') return this.putComponents(s, p.components, result, `/${index}/updateComponents/components`);
-    if (!('value' in p)) return fail(id, `/${index}/updateDataModel/value`, 'updateDataModel needs "value" (null deletes).');
-    const path = p.path == null || p.path === '' ? '/' : String(p.path);
-    if (path === '/') s.data = p.value && typeof p.value === 'object' && !Array.isArray(p.value) ? clone(p.value) : {};
-    else s.data = setAt(s.data, path, clone(p.value));
+    if (kind === 'updateComponents') return this.putComponents(s, p.components, result, `${at}/components`);
+    if (!('value' in p)) return fail(id, `${at}/value`, 'updateDataModel needs "value" (null deletes).');
+    const path = p.path == null || p.path === '' ? '/' : p.path;
+    if (typeof path !== 'string' || path[0] !== '/') return fail(id, `${at}/path`, `"path" must be a JSON Pointer that starts with "/", not "${short(path)}".`);
+    try { s.data = setAt(s.data, path, clone(p.value)); } catch (e) { if (!(e instanceof Fault)) throw e; fail(id, `${at}/path`, e.message, e.code); }
     return undefined;
   }
 
   putComponents(s, list, result, at) {
-    const fail = (path, message) => result.errors.push({ code: 'VALIDATION_FAILED', surfaceId: s.id, path, message });
-    if (!Array.isArray(list)) return fail(at, 'components must be a list.');
+    const report = (path, message, code = 'VALIDATION_FAILED') => { result.errors.push({ code, surfaceId: s.id, path, message }); };
+    const note = (path, message) => { result.notes.push({ code: 'VALIDATION_FAILED', surfaceId: s.id, path, message }); };
+    if (!Array.isArray(list)) return report(at, 'components must be a list.');
+    const seen = new Set();
     list.forEach((c, i) => {
       const here = `${at}/${i}`;
-      if (!c || typeof c !== 'object' || Array.isArray(c)) return fail(here, 'A component must be an object (children are named by id, never nested).');
-      if (typeof c.id !== 'string' || !c.id) return fail(`${here}/id`, 'A component needs a string "id".');
-      const spec = COMPONENTS[c.component];
-      if (!spec) return fail(`${here}/component`, `Unknown component type "${String(c.component).slice(0, 60)}".`);
-      for (const k of spec.need) if (c[k] === undefined) fail(`${here}/${k}`, `${c.component} "${c.id}" needs "${k}".`);
-      for (const k of [...(spec.one || []), ...(spec.lists || [])]) {
-        const v = c[k];
-        if (v && typeof v === 'object' && !Array.isArray(v) && v.component) fail(`${here}/${k}`, `"${k}" of "${c.id}" holds a component object: give the child its own entry in the list and put its id here.`);
-        if (Array.isArray(v) && v.some((x) => typeof x !== 'string')) fail(`${here}/${k}`, `"${k}" of "${c.id}" must list component ids (strings).`);
-      }
+      if (!isObj(c)) return report(here, 'A component must be an object (children are named by id, never nested).');
+      if (typeof c.id !== 'string' || !c.id) return report(`${here}/id`, 'A component needs a string "id".');
+      if (typeof c.component !== 'string' || c.component === 'Surface') return report(`${here}/component`, `Unknown component type "${short(c.component)}".`);
+      if (seen.has(c.id)) report(`${here}/id`, `Two components of this list have the id "${short(c.id)}": the last one is used.`, 'INTEGRITY_ERROR');
+      seen.add(c.id);
       s.components.set(c.id, c);
-      return undefined;
+      for (const r of childRefs(c)) s.held.add(r.id);   // (a part that an update takes out again is no slip)
+      return checkComponent(c, here, report, note);
     });
     return undefined;
   }
 
-  // The user changed an input: write it to the surface's data model.
+  // The user changed an input: write it to the surface's data model (a path that cannot be written changes nothing).
   setData(surfaceId, path, value) {
     const s = this.surfaces.get(surfaceId);
     if (!s) return;
-    s.data = setAt(s.data, path, value);
+    try { s.data = setAt(s.data, path, value); } catch (e) { if (!(e instanceof Fault)) throw e; }
     this.bump();
   }
   touch(surfaceId, key) { const s = this.surfaces.get(surfaceId); if (s && !s.touched.has(key)) { s.touched.add(key); this.bump(); } }
@@ -362,238 +476,85 @@ export class A2uiRuntime {
 
 const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 
-// What is wrong with a surface as a whole: no root, a child that does not exist, a component inside itself.
-export function validateSurface(s) {
-  const errs = [];
-  const fail = (path, message) => errs.push({ code: 'VALIDATION_FAILED', surfaceId: s.id, path, message });
-  if (!s.components.size) return errs;
-  if (!s.components.has('root')) fail('/components', 'No component has the id "root".');
+// What is wrong with a surface as a whole: no root, a child that does not exist, a component inside itself, more than
+// can be drawn. The tree is walked as it will be drawn (a template once per element of its list), up to the limits.
+export const MAX_NODES = 10000, MAX_LEVELS = 50;
+export function checkSurface(s) {
+  const errors = [], notes = []; let fault = '';
+  if (!s.components.size) return { errors, notes, fault };
+  const said = new Set();
+  const fail = (path, message, code = 'INTEGRITY_ERROR') => { if (!said.has(path + message)) { said.add(path + message); errors.push({ code, surfaceId: s.id, path, message }); } };
+  if (!s.components.has('root')) fail('/components', 'No component has the id "root".', 'VALIDATION_FAILED');
   for (const c of s.components.values()) {
-    for (const r of childRefs(c)) if (!s.components.has(r.id)) fail(`/components/${c.id}/${r.prop}`, `"${c.id}" refers to "${r.id}", which is not defined.`);
+    for (const r of childRefs(c)) if (!s.components.has(r.id)) fail(`/components/${short(c.id)}/${r.prop}`, `"${short(c.id)}" refers to "${short(r.id)}", which is not defined.`);
   }
-  const state = new Map();   // 1 = on the path, 2 = done
-  const walk = (id) => {
-    if (state.get(id) === 2 || !s.components.has(id)) return;
-    if (state.get(id) === 1) { fail(`/components/${id}`, `"${id}" contains itself.`); return; }
-    state.set(id, 1);
-    for (const r of childRefs(s.components.get(id))) walk(r.id);
-    state.set(id, 2);
-  };
-  walk('root');
-  return errs;
-}
-
-// ------------------------------------------------------------------------------------------------- dynamic values
-// ctx: {data, scope, index, action}. scope: the JSON Pointer of the template element being drawn ('' at the root);
-// index: its position; action: the value is resolved for a user gesture (openUrl is allowed only then).
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-export const isBinding = (v) => isObj(v) && (typeof v['@path'] === 'string' || (typeof v.path === 'string' && Object.keys(v).length === 1));
-export const isCall = (v) => isObj(v) && (typeof v['@call'] === 'string' || (typeof v.call === 'string' && Object.keys(v).every((k) => k === 'call' || k === 'args' || k === 'returnType')));
-export const bindingPath = (v, scope = '') => (isBinding(v) ? resolvePath(v['@path'] != null ? v['@path'] : v.path, scope) : null);
-
-export function resolve(v, ctx, depth = 0) {
-  if (depth > MAX_DEPTH) return undefined;
-  if (v === null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return v.map((x) => resolve(x, ctx, depth + 1));
-  if (isBinding(v)) return getAt(ctx.data, bindingPath(v, ctx.scope));
-  if (isCall(v)) return callFunction(v['@call'] != null ? v['@call'] : v.call, v.args || {}, ctx, depth + 1);
-  const out = {};
-  for (const [k, x] of Object.entries(v)) out[k.startsWith('@@') ? k.slice(1) : k] = resolve(x, ctx, depth + 1);
-  return out;
-}
-
-export function toText(v) {
-  if (v === null || v === undefined) return '';
-  if (typeof v === 'string') return v;
-  if (typeof v === 'object') { try { return JSON.stringify(v); } catch { return ''; } }
-  return String(v);
-}
-// The coercion of anything to a boolean (the protocol's table).
-export function toBool(v) {
-  if (typeof v === 'boolean') return v;
-  if (isObj(v) && typeof v.valid === 'boolean') return v.valid;
-  if (typeof v === 'string') return v.toLowerCase() === 'true';
-  if (typeof v === 'number') return v !== 0 && !Number.isNaN(v);
-  return false;
-}
-const toNum = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' && isFinite(+v) ? +v : NaN);
-const empty = (v) => v === null || v === undefined || v === '' || v === false || (Array.isArray(v) && !v.length) || (typeof v === 'string' && !v.trim());
-
-// A pattern of the protocol's regex dialect that is safe to run, or null (too long, a construct that is not allowed, or
-// a shape that can backtrack without bound).
-export function safeRegex(pattern) {
-  const p = String(pattern == null ? '' : pattern);
-  if ([...p].length > 256) return null;
-  if (/\\[1-9]|\\k<|\(\?<[=!]|\(\?<[A-Za-z]|\\[pP]\{|\\c[A-Za-z]|\(\?[a-z-]+[:)]/.test(p)) return null;
-  // a quantified group that itself holds an unbounded quantifier, or two adjacent unbounded atoms of one class
-  if (/\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})/.test(p)) return null;
-  if (/\((?:[^()|\\]|\\.)+\|(?:[^()\\]|\\.)+\)[+*]/.test(p) && /\((\w)[^|]*\|\1/.test(p)) return null;
-  if (/(\\[dws]|\.)[+*]\\s\*\1[+*]|(\\[dws]|\.)[+*]\2[+*]/.test(p)) return null;
-  try { return new RegExp(p, 'u'); } catch { return null; }
-}
-
-const two = (n) => String(n).padStart(2, '0');
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-// A date or time in a Unicode date pattern (the tokens the catalog lists; text in single quotes is literal).
-export function formatDate(value, format) {
-  let d;
-  if (value instanceof Date) d = value;
-  else if (typeof value === 'number') d = new Date(value < 1e11 ? value * 1000 : value);
-  else {
-    const s = String(value == null ? '' : value).trim();
-    if (!s) return '';
-    d = /^\d{2}:\d{2}(:\d{2})?$/.test(s) ? new Date(`1970-01-01T${s}`) : /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00`) : new Date(s);
-  }
-  if (!d || Number.isNaN(d.getTime())) return toText(value);
-  const h = d.getHours();
-  const tok = {
-    yyyy: () => String(d.getFullYear()), yy: () => two(d.getFullYear() % 100), y: () => String(d.getFullYear()),
-    MMMM: () => MONTHS[d.getMonth()], MMM: () => MONTHS[d.getMonth()].slice(0, 3), MM: () => two(d.getMonth() + 1), M: () => String(d.getMonth() + 1),
-    dd: () => two(d.getDate()), d: () => String(d.getDate()), EEEE: () => DAYS[d.getDay()], EEE: () => DAYS[d.getDay()].slice(0, 3), EE: () => DAYS[d.getDay()].slice(0, 3), E: () => DAYS[d.getDay()].slice(0, 3),
-    HH: () => two(h), H: () => String(h), hh: () => two(h % 12 || 12), h: () => String(h % 12 || 12), mm: () => two(d.getMinutes()), m: () => String(d.getMinutes()),
-    ss: () => two(d.getSeconds()), s: () => String(d.getSeconds()), a: () => (h < 12 ? 'AM' : 'PM'),
-  };
-  return String(format || 'yyyy-MM-dd').replace(/'([^']*)'|yyyy|yy|y|MMMM|MMM|MM|M|dd|d|EEEE|EEE|EE|E|HH|H|hh|h|mm|m|ss|s|a/g, (m, lit) => (lit != null ? lit : tok[m]()));
-}
-
-function numberFormat(value, { decimals, grouping, currency } = {}) {
-  const n = toNum(value);
-  if (Number.isNaN(n)) return toText(value);
-  const o = { useGrouping: grouping !== false };
-  const d = toNum(decimals);
-  if (!Number.isNaN(d)) { o.minimumFractionDigits = Math.max(0, Math.min(20, d)); o.maximumFractionDigits = o.minimumFractionDigits; }
-  if (currency) { o.style = 'currency'; o.currency = String(currency).toUpperCase(); }
-  try { return new Intl.NumberFormat(undefined, o).format(n); } catch { return String(n); }
-}
-
-const invalid = (message) => (message ? { valid: false, message } : { valid: false });
-const VALID = { valid: true };
-// The catalog's functions. Each gets its arguments already resolved (formatString resolves its own placeholders).
-const FUNCTIONS = {
-  required: (a) => (empty(a.value) ? invalid() : VALID),
-  email: (a) => (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(toText(a.value)) ? VALID : invalid()),
-  regex: (a) => { const t = toText(a.value); const re = safeRegex(a.pattern); return re && [...t].length <= 4096 && re.test(t) ? VALID : invalid(); },
-  length: (a) => { const n = [...toText(a.value)].length; return (a.min == null || n >= toNum(a.min)) && (a.max == null || n <= toNum(a.max)) ? VALID : invalid(); },
-  numeric: (a) => { const n = toNum(a.value); return !Number.isNaN(n) && (a.min == null || n >= toNum(a.min)) && (a.max == null || n <= toNum(a.max)) ? VALID : invalid(); },
-  and: (a) => (Array.isArray(a.values) ? a.values : []).every(toBool),
-  or: (a) => (Array.isArray(a.values) ? a.values : []).some(toBool),
-  not: (a) => !toBool(a.value),
-  formatNumber: (a) => numberFormat(a.value, a),
-  formatCurrency: (a) => numberFormat(a.value, { ...a, currency: toText(a.currency) || 'USD' }),
-  formatDate: (a) => formatDate(a.value, toText(a.format)),
-  pluralize: (a) => {
-    const n = toNum(a.value);
-    let cat = 'other';
-    try { cat = new Intl.PluralRules().select(Number.isNaN(n) ? 0 : n); } catch { cat = n === 1 ? 'one' : 'other'; }
-    if (n === 0 && a.zero != null) cat = 'zero';
-    return toText(a[cat] != null ? a[cat] : a.other);
-  },
-};
-export const FUNCTION_NAMES = [...Object.keys(FUNCTIONS), 'formatString', 'openUrl', '@index'];
-
-export function callFunction(name, args, ctx, depth = 0) {
-  if (depth > MAX_DEPTH) return undefined;
-  if (name === '@index') { const off = toNum(resolve(isObj(args) ? args.offset : undefined, ctx, depth + 1)); return (ctx.index || 0) + (Number.isNaN(off) ? 0 : off); }
-  const a = {};
-  for (const [k, v] of Object.entries(isObj(args) ? args : {})) a[k] = resolve(v, ctx, depth + 1);
-  if (name === 'formatString') return formatString(toText(a.value), ctx, depth + 1);
-  if (name === 'openUrl') return ctx.action ? { openUrl: toText(a.url) } : undefined;   // only from a user gesture
-  const f = FUNCTIONS[name];
-  return f ? f(a) : undefined;
-}
-
-// `${...}` placeholders in a text: a data path (`${/a/b}`, `${name}`) or a function call with named arguments
-// (`${formatDate(value:${/when}, format:'MMM d')}`); `\${` is a literal `${`.
-export function formatString(text, ctx, depth = 0) {
-  if (depth > MAX_DEPTH) return '';
-  let out = '';
-  for (let i = 0; i < text.length;) {
-    if (text[i] === '\\' && text.startsWith('${', i + 1)) { out += '${'; i += 3; continue; }
-    if (text.startsWith('${', i)) {
-      const end = closing(text, i + 2);
-      if (end < 0) { out += text.slice(i); break; }
-      out += toText(evalExpr(text.slice(i + 2, end), ctx, depth + 1));
-      i = end + 1; continue;
+  let nodes = 0; const open = new Set(), reached = new Set(), indexed = new Map();
+  const stop = (message, id) => { fault = message; fail(`/components/${short(id)}`, message, 'RECURSION_LIMIT_EXCEEDED'); };
+  const usesIndex = (c) => { if (!indexed.has(c.id)) indexed.set(c.id, /"@index"|@index\s*\(/.test(toText(c))); return indexed.get(c.id); };
+  const walk = (id, scope, level, inItem) => {
+    const c = s.components.get(id);
+    if (!c || fault) return;
+    if (open.has(id)) { stop(`"${short(id)}" contains itself, so the interface is not drawn.`, id); return; }
+    if (level > MAX_LEVELS) { stop(`The components are nested more than ${MAX_LEVELS} deep, so the interface is not drawn.`, id); return; }
+    if (++nodes > MAX_NODES) { stop(`The interface has more than ${MAX_NODES} parts, so it is not drawn.`, id); return; }
+    reached.add(id);
+    if (!inItem && usesIndex(c)) fail(`/components/${short(id)}`, `"${short(id)}" uses @index outside a template.`, 'EXPRESSION_ERROR');
+    open.add(id);
+    for (const r of childRefs(c)) {
+      if (r.template === undefined) { walk(r.id, scope, level + 1, inItem); continue; }
+      reached.add(r.id);
+      for (const [sc] of templateItems(s.data, r.template, scope)) { if (fault) break; walk(r.id, sc, level + 1, true); }
     }
-    out += text[i++];
+    open.delete(id);
+  };
+  walk('root', '', 0, false);
+  if (!fault && s.components.has('root')) {
+    const under = (id) => { for (const r of childRefs(s.components.get(id) || {})) if (!reached.has(r.id)) { reached.add(r.id); under(r.id); } };
+    for (const id of [...reached]) under(id);   // (a template over a list that is still empty)
+    for (const id of s.components.keys()) if (!reached.has(id) && !(s.held && s.held.has(id))) notes.push({ code: 'INTEGRITY_ERROR', surfaceId: s.id, path: `/components/${short(id)}`, message: `No component holds "${short(id)}", so it is not shown.` });
   }
-  return out;
+  return { errors, notes, fault };
 }
-// the index of the `}` that closes a placeholder opened before `from` (nested placeholders and quotes are skipped)
-function closing(s, from) {
-  let depth = 0, quote = '';
-  for (let i = from; i < s.length; i++) {
-    const c = s[i];
-    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
-    if (c === '\'' || c === '"') quote = c;
-    else if (c === '$' && s[i + 1] === '{') { depth++; i++; } else if (c === '}') { if (!depth) return i; depth--; }
-  }
-  return -1;
-}
-function splitTop(s) {
-  const out = []; let depth = 0, quote = '', cur = '';
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (quote) { cur += c; if (c === '\\' && i + 1 < s.length) cur += s[++i]; else if (c === quote) quote = ''; continue; }
-    if (c === '\'' || c === '"') { quote = c; cur += c; } else if (c === '(' || c === '{') { depth++; cur += c; } else if (c === ')' || c === '}') { depth--; cur += c; } else if (c === ',' && !depth) { out.push(cur); cur = ''; } else cur += c;
-  }
-  if (cur.trim()) out.push(cur);
-  return out;
-}
-function evalExpr(expr, ctx, depth) {
-  const e = expr.trim();
-  if (depth > MAX_DEPTH) return '';
-  const call = /^(@?[A-Za-z_][\w]*)\s*\(([\s\S]*)\)$/.exec(e);
-  if (call) {
-    const args = {};
-    for (const part of splitTop(call[2])) {
-      const c = part.indexOf(':');
-      if (c < 0) continue;
-      args[part.slice(0, c).trim()] = evalArg(part.slice(c + 1).trim(), ctx, depth + 1);
-    }
-    return callFunction(call[1], args, ctx, depth + 1);
-  }
-  return getAt(ctx.data, resolvePath(e, ctx.scope));
-}
-function evalArg(a, ctx, depth) {
-  if (a.startsWith('${') && a.endsWith('}')) return evalExpr(a.slice(2, -1), ctx, depth);
-  if ((a[0] === '\'' || a[0] === '"') && a[a.length - 1] === a[0]) return a.slice(1, -1).replace(/\\(.)/g, '$1');
-  if (a === 'true') return true;
-  if (a === 'false') return false;
-  if (a === 'null') return null;
-  if (a !== '' && isFinite(+a)) return +a;
-  return a[0] === '/' ? getAt(ctx.data, a) : a;
-}
+export const validateSurface = (s) => checkSurface(s).errors;
 
 // ------------------------------------------------------------------------------------------------- checks
-// The checks of a component: {valid, messages}. A check's condition is a binding or a function call; a false one fails
-// with its own message, else the check's.
+// The checks of a component: {valid, messages, failed, warnings}. A check's condition is a binding or a function call. A
+// failed call shows the check's own message (else the function's); a failed result in the data model its own message
+// first. A result with the severity `warning` or `info` is shown and blocks nothing. A check that cannot be evaluated (it
+// was reported when the block was read) is skipped: it must not lock the form.
+const DEFAULT_MESSAGE = { required: 'This field is required.', email: 'Please enter a valid email address (e.g. user@example.com).' };
 export function runChecks(component, ctx) {
   const list = component && (component['@checks'] || component.checks);
-  const messages = [];
-  if (!Array.isArray(list)) return { valid: true, messages };
-  for (const rule of list) {
-    if (!isObj(rule)) continue;
+  const messages = [], warnings = [];
+  let failed = 0;
+  for (const rule of Array.isArray(list) ? list : []) {
+    if (!isObj(rule) || !(isBinding(rule.condition) || isCall(rule.condition))) continue;
     const r = resolve(rule.condition, ctx);
-    if (toBool(r)) continue;
-    const msg = (isObj(r) && typeof r.message === 'string' && r.message) || (typeof rule.message === 'string' ? rule.message : '');
-    messages.push(msg);
+    if (toBool(r) || (isCall(rule.condition) && lastFault())) continue;
+    const said = isObj(r) && typeof r.message === 'string' ? r.message : ''; const written = typeof rule.message === 'string' ? rule.message : '';
+    const name = isCall(rule.condition) ? rule.condition['@call'] || rule.condition.call : '';
+    const message = name ? written || said || own(DEFAULT_MESSAGE, name) || '' : said || written;
+    if (isObj(r) && (r.severity === 'warning' || r.severity === 'info')) { if (message) warnings.push(message); continue; }
+    failed++; if (message) messages.push(message);
   }
-  return { valid: !messages.length, messages: messages.filter(Boolean), failed: messages.length };
+  return { valid: !failed, messages, ...(failed ? { failed } : {}), ...(warnings.length ? { warnings } : {}) };
 }
 
 // ------------------------------------------------------------------------------------------------- back to the model
+// The event of a button's action ({"event": {...}}, or the draft form with the event's fields in the action itself).
+export const eventOf = (c) => { const a = c && c.action; if (!isObj(a)) return null; const ev = isObj(a.event) ? a.event : a.functionCall ? null : a; return ev && typeof ev.name === 'string' && ev.name ? ev : null; };
 // The message a pressed button sends (its context resolved in the button's scope), or null when the action is local.
+// In the context only `@path` and `@call` are bindings (a surface of an earlier version may leave the @ out).
 export function actionMessage(surface, component, ctx, now = new Date()) {
-  const ev = component && component.action && component.action.event;
-  if (!isObj(ev) || typeof ev.name !== 'string') return null;
+  const ev = eventOf(component);
+  if (!ev) return null;
   const action = { name: ev.name, surfaceId: surface.id, sourceComponentId: component.id, timestamp: now.toISOString() };
   const um = toText(resolve(ev.userMessage, ctx));
   if (um) action.userMessage = um;
-  const context = resolve(isObj(ev.context) ? ev.context : {}, ctx);
-  action.context = isObj(context) ? JSON.parse(JSON.stringify(context, (k, v) => (v === undefined ? null : v))) : {};
-  if (surface.sendDataModel) action.metadata = { extensions: { gaudium_data_model: clone(surface.data) } };
+  const context = {};
+  for (const [k, v] of Object.entries(isObj(ev.context) ? resolve({ ...ev.context }, ctx, 0, !surface.legacy) || {} : {})) context[k] = v === undefined ? null : v;
+  action.context = JSON.parse(JSON.stringify(context, (k, v) => (v === undefined ? null : v)));
+  if (surface.sendDataModel) action.metadata = { extensions: { gaudium_data_model: { version: A2UI_VERSION, surfaces: { [surface.id]: clone(surface.data) } } } };
   return { version: A2UI_VERSION, action };
 }
 // What a local action does: {openUrl} for a link that may be opened, else null.
@@ -601,10 +562,17 @@ export function localAction(component, ctx) {
   const fc = component && component.action && component.action.functionCall;
   if (!isCall(fc)) return null;
   const r = resolve(fc, { ...ctx, action: true });
-  if (isObj(r) && typeof r.openUrl === 'string' && safeUrl(r.openUrl, ['http:', 'https:', 'mailto:', 'tel:'])) return { openUrl: r.openUrl };
-  return null;
+  const url = isObj(r) && typeof r.openUrl === 'string' ? safeUrl(r.openUrl, ['http:', 'https:', 'mailto:', 'tel:']) : '';
+  return url ? { openUrl: url } : null;
 }
-export const errorMessage = (e) => ({ version: A2UI_VERSION, error: { code: e.code || 'VALIDATION_FAILED', surfaceId: e.surfaceId || '', path: e.path || '', message: e.message || '' } });
+// A problem as the message that tells the model about it. A call of a function is answered as that call.
+export function errorMessage(e) {
+  const code = e.code || 'VALIDATION_FAILED'; const message = e.message || '';
+  if (e.functionCallId !== undefined) return { version: A2UI_VERSION, rendererFunctionResponse: { functionCallId: e.functionCallId, error: { code, message } } };
+  const where = e.path && e.path !== '/' ? e.path : '';
+  if (code === 'VALIDATION_FAILED') return { version: A2UI_VERSION, error: { code, surfaceId: e.surfaceId || '', path: e.path || '', message } };
+  return { version: A2UI_VERSION, error: { code, surfaceId: e.surfaceId || '', message: where ? `${message} (at ${where})` : message } };
+}
 // A renderer-to-agent message as the text of a user turn.
 export const wrapMessage = (msg) => `${OPEN_TAG}\n${JSON.stringify(msg)}\n${CLOSE_TAG}`;
 // The renderer-to-agent messages of a user turn made by this page ([] for an ordinary message).
@@ -616,26 +584,18 @@ export function readUserTurn(content) {
     if (p.t !== 'a2ui' || !p.closed) return [];
     const r = parseBlock(p.raw);
     if (r.error) return [];
-    out.push(...r.messages.filter((m) => isObj(m) && (isObj(m.action) || isObj(m.error))));
+    out.push(...r.messages.filter((m) => isObj(m) && (isObj(m.action) || isObj(m.error) || isObj(m.rendererFunctionResponse))));
   }
   return out;
 }
 // A short line for a turn that carries an action ("Place order").
 export function actionLabel(msg) {
   if (!msg) return '';
-  if (msg.error) return 'Reported a problem with the interface';
+  if (msg.error || msg.rendererFunctionResponse) return 'Reported a problem with the interface';
   const a = msg.action || {};
   if (a.userMessage) return a.userMessage;
   const words = String(a.name || 'action').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_\-.]+/g, ' ').trim().toLowerCase();
   return words ? words[0].toUpperCase() + words.slice(1) : 'Action';
-}
-
-// A URL the page may load or open: an absolute URL of one of the allowed schemes.
-export function safeUrl(url, schemes = ['http:', 'https:']) {
-  const u = String(url || '').trim();
-  if (!u) return '';
-  if (/^data:/i.test(u)) return schemes.includes('data:') && /^data:(image|audio|video)\/[a-z0-9.+-]+;base64,/i.test(u) && !/^data:image\/svg/i.test(u) ? u : '';
-  try { const p = new URL(u); return schemes.includes(p.protocol) ? u : ''; } catch { return ''; }
 }
 
 // ------------------------------------------------------------------------------------------------- a conversation's blocks

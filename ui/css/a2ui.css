@@ -4,6 +4,10 @@
 .a2-surface > .a2-card { border: 0; padding: 0; background: none; }
 .a2-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .a2-row { display: flex; flex-direction: row; flex-wrap: wrap; gap: 12px; min-width: 0; }
+/* a row's children are as high as the highest one; words, icons and single controls sit in the middle of that */
+.a2-row > .a2-text, .a2-row > .a2-field { align-content: center; }
+.a2-row > .a2-button-wrap { justify-content: center; }
+.a2-row > .a2-icon, .a2-row > .a2-image { align-self: center; }
 .a2-weight { min-width: 0; display: flex; flex-direction: column; }
 .a2-weight > * { flex: 1; }
 .a2-list { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow-y: auto; min-width: 0; }
@@ -33,6 +37,9 @@
 .a2-image.smallFeature { width: 96px; height: 96px; }
 .a2-image.mediumFeature { width: 100%; max-width: 320px; aspect-ratio: 16 / 10; }
 .a2-image.largeFeature { width: 100%; max-height: 420px; aspect-ratio: 16 / 9; }
+/* no `fit` given: the whole picture, in its own shape */
+.a2-image.whole { width: auto; height: auto; aspect-ratio: auto; max-height: 420px; }
+.a2-image.mediumFeature.whole { max-height: 320px; }
 .a2-image.header { width: 100%; height: 150px; }
 .a2-image.missing { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: var(--t-xs); border: 1px dashed var(--line2); overflow: hidden; }
 .a2-image.missing.icon span, .a2-image.missing.avatar span { display: none; }
@@ -51,6 +58,7 @@
 .a2-field input[type=range] { width: 100%; accent-color: var(--focus); }
 .a2-slider-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .a2-slider-head output { font-family: var(--font-mono); font-size: var(--t-s); color: var(--fg2); font-variant-numeric: tabular-nums; }
+.a2-field > .a2-checkbox { font-weight: 400; font-size: inherit; }
 .a2-options { display: grid; gap: 6px; }
 .a2-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .a2-chip { border: 1px solid var(--line2); background: var(--panel); color: var(--fg); border-radius: 999px; padding: 5px 12px; font: inherit; font-size: var(--t-s); cursor: pointer; }
@@ -58,6 +66,7 @@
 .a2-chip.on { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
 .a2-filter { margin-bottom: 6px; }
 .a2-check { color: var(--bad); font-size: var(--t-xs); }
+.a2-check.warn { color: var(--muted); }
 
 .a2-button-wrap { display: inline-flex; flex-direction: column; gap: 4px; align-items: flex-start; min-width: 0; }
 .a2-button { height: auto; min-height: 32px; padding: 5px 14px; }
@@ -73,12 +82,16 @@
 .a2-dialog .dlg-body { padding-top: 22px; }
 
 .a2-wait { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--t-s); border: 1px dashed var(--line2); border-radius: var(--r-m); padding: 12px 14px; }
+.a2-unknown { color: var(--muted); font-size: var(--t-s); border: 1px dashed var(--line2); border-radius: var(--r-s); padding: 6px 10px; }
 .a2-stub { color: var(--muted); font-size: var(--t-s); border: 1px dashed var(--line); border-radius: var(--r-m); padding: 8px 12px; }
 .a2-link { border: 0; background: none; padding: 0; color: var(--link); cursor: pointer; font: inherit; }
 .a2-link:hover { text-decoration: underline; }
 .a2-foot { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: var(--t-xs); padding-inline: 2px; }
 .a2-foot span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .a2-json { margin: 0; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r-m); padding: 10px 12px; color: var(--fg2); }
+.a2-notes { color: var(--muted); font-size: var(--t-xs); }
+.a2-notes ul { margin: 4px 0 0; padding-left: 18px; }
+.a2-notes code { font-family: var(--font-mono); }
 .a2-problems { border: 1px solid var(--line); border-radius: var(--r-m); padding: 8px 12px; font-size: var(--t-s); color: var(--fg2); background: var(--warn-bg); }
 .a2-problems summary { cursor: pointer; }
 .a2-problems ul { margin: 8px 0; padding-left: 18px; display: grid; gap: 4px; }

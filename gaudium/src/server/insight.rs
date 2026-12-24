@@ -245,19 +245,6 @@ pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> bool {
     (radar || wants_tokens(off, id)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        s.push(B64[(v >> 18) as usize] as char);
-        s.push(B64[((v >> 12) & 63) as usize] as char);
-        s.push(if c.len() > 1 { B64[((v >> 6) & 63) as usize] as char } else { '=' });
-        s.push(if c.len() > 2 { B64[(v & 63) as usize] as char } else { '=' });
-    }
-    s
-}
 
 fn median(sorted: &[f64]) -> f64 {
     let n = sorted.len();
@@ -355,7 +342,7 @@ fn radar_json(f: &RadarFrame) -> String {
         f.gen_to,
         f.chunk_tokens,
         f.scores.len(),
-        base64(&heat),
+        crate::base64::encode(&heat),
         top.join(","),
         f.core_us
     )
@@ -761,13 +748,5 @@ mod tests {
         assert_eq!(passage_range(&ctx, 100, 132, 4096), None);
         assert_eq!(passage_range(&ctx, 10, 10, 4096), None);
         assert_eq!(passage_range(&ctx, 0, 100, 16), Some((0, 16)));
-    }
-
-    #[test]
-    fn base64_pads() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
     }
 }

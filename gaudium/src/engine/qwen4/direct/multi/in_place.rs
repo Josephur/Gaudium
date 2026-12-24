@@ -21,15 +21,18 @@ use g2cf_exec::{
         Operand::{Input, Output},
     },
 };
-use g2cf_mme_desc::{BLayout, Fp32Gemm, Fp32Matrix};
+use crate::engine::direct_dense::f32_tiles;
+use g2cf_mme_desc::BLayout;
 
 pub(super) const SOFTMAX: &str = "attn_softmax_chunkxqp_gaudi2.o";
 const FOLD: &str = "attn_combine_dyn_gaudi2.o";
 const SOFTMAX_TEXT: [u8; 48] = abi::pin("6830f0797ebdaf39878c952be19ec7443153a36cc1faa370d23c09ab86b66afa10c8e086577ad9433e8d78a5e896d006");
 const FOLD_TEXT: [u8; 48] = abi::pin("151df96cb71c60a7a37be1149c706cf3f3e1c3085c0e7d147c3fd9fc9983e5dc1d224dd77d8f15a3eb3abd247467a1e7");
-/// Products of one chunk's values. All of them and the statistics of every chunk lead to the fold,
-/// whose launch waits for at most 64 results.
-const PRODUCT_ROWS: u64 = 2048;
+/// Rows of one score or value product, one tile of the matrix engine ([`f32_tiles`]).
+const PRODUCT_ROWS: u64 = 512;
+/// Results one launch may wait for. The fold reads the sums of every chunk, but each value product
+/// follows the one of the same rows in the chunk before it ([`follows`]), so it waits for the last
+/// chunk's alone.
 const FAN_IN: u64 = 64;
 /// Chunks whose scores are computed before the softmax of the first of them.
 const AHEAD: u64 = 2;
@@ -86,13 +89,19 @@ impl Heads {
         copied * GATHER_COST / (self.rows * self.kv * KV_CHUNK * SCORE_COST)
     }
     /// The most chunks one program of this step holds in `space` bytes of workspace.
-    // TODO(rusty-bends-overhaul): chunks(space) * chunk_bytes() <= space, and the fold of that
-    // many chunks waits for at most FAN_IN results, its cursor being the host's.
+    // TODO(rusty-bends-overhaul): chunks(space) * chunk_bytes() <= space, and the fold waits for at
+    // most FAN_IN results, its cursor being the host's.
     const fn chunks(self, space: u64) -> u64 {
-        let fold = FAN_IN / (self.products() + 1);
-        let room = space / self.chunk_bytes();
-        if fold < room { fold } else { room }
+        if self.products() < FAN_IN { space / self.chunk_bytes() } else { 0 }
     }
+}
+
+/// The operation that the value product `label` runs after: that of the same rows in the chunk before.
+// TODO(rusty-bends-overhaul): the products of the last chunk follow all others and every statistic.
+pub(super) fn follows(label: &str) -> Option<String> {
+    let (layer, rest) = label.split_once("_c")?;
+    let (chunk, product) = rest.split_once("_pv")?;
+    Some(format!("{layer}_c{}_pv{product}", chunk.parse::<u64>().ok()?.checked_sub(1)?))
 }
 
 /// `rows` rows of `heads` heads, a box to a core.
@@ -223,13 +232,16 @@ pub(super) fn positions<'p>(plans: impl Iterator<Item = &'p RowsPlan> + Clone, a
     }
 }
 
-/// Adds the kernels of the forms that read `positions` in place to those of the step of `p`.
+/// Adds the kernels of every attention form of a load that reads `positions` in place to those of
+/// the step of `p`.
 pub(super) fn add_kernels(lib: &mut Library, p: &RowsPlan, positions: u64, dir: &Path) -> Result<()> {
     let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
     let bound = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
-    let step = bound.lower_reach(storage, Reach { until: positions, in_place: true })?;
-    for core in step.split(p)?.iter().filter(|part| part.core) {
-        lib.add(core.ops, dir)?;
+    for reach in reaches(p, positions) {
+        let step = bound.lower_reach(storage, reach)?;
+        for core in step.split(p)?.iter().filter(|part| part.core) {
+            lib.add(core.ops, dir)?;
+        }
     }
     lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
     Ok(())
@@ -252,14 +264,13 @@ pub(super) fn reaches(p: &RowsPlan, positions: u64) -> Vec<Reach> {
 impl Bound<'_> {
     /// The attention of this step and the bytes of the workspace it has.
     fn in_place_room(&self) -> Result<(Heads, u64)> {
-        let views = self.p.graph.node_io_views();
-        let layer = views.iter().find_map(|n| n.name.strip_suffix("_qsa_out")).ok_or("a step without attention")?;
+        let layer = self.p.graph.node_names().find_map(|n| n.strip_suffix("_qsa_out")).ok_or("a step without attention")?;
         Ok((self.in_place_heads(layer)?.0, self.gather_space(layer)?.bytes()))
     }
 
     fn in_place_heads(&self, layer: &str) -> Result<(Heads, Tensor)> {
         let node = format!("{layer}_qsa_out");
-        let view = self.p.graph.node_io_views().into_iter().find(|n| n.name == node).ok_or("no attention output")?;
+        let view = self.p.graph.node_io_view(&node).ok_or("no attention output")?;
         let out = self.tensor(&view.outputs[0], false)?;
         let [width, rows, kv] = dims::<3>(&out).map(u64::from);
         Ok((Heads { rows, kv, width }, out))
@@ -319,16 +330,18 @@ impl Attention {
         ])
     }
 
-    /// One head's block of rows `r` out of a chunk's `heads x rows x n` plane of `size`-byte
-    /// elements.
-    fn block(&self, plane: Span, head: u64, r: &std::ops::Range<u64>, n: u64, size: u64) -> Result<Span> {
-        let row = n * size;
-        Ok(plane.subspan((head * self.heads.rows + r.start) * row, (r.end - r.start) * row)?)
-    }
-
-    fn blocks(&self) -> impl Iterator<Item = (u64, std::ops::Range<u64>)> + '_ {
-        let rows = self.heads.rows;
-        (0..self.heads.kv).flat_map(move |g| (0..rows).step_by(PRODUCT_ROWS as usize).map(move |r| (g, r..rows.min(r + PRODUCT_ROWS))))
+    /// One product of all rows a head, in tiles of [`PRODUCT_ROWS`]: `a` and `out` hold a plane a head
+    /// of `k` and `n` elements a row, `b` one of the chunk's keys or values.
+    fn products(&self, k: u64, n: u64, layout: BLayout, [a, b, out]: [Span; 3]) -> Result<Vec<Work>> {
+        let mut works = vec![];
+        for g in 0..self.heads.kv {
+            let head = |s: Span| s.subspan(g * (s.bytes() / self.heads.kv), s.bytes() / self.heads.kv);
+            let [rows, k, n, tile] = [self.heads.rows, k, n, PRODUCT_ROWS].map(|v| v as u32);
+            let tiles = f32_tiles(rows, k, n, layout, [tile, n], [head(a)?, head(b)?, head(out)?]);
+            let tiles = tiles.map_err(|e| format!("{rows} x {k} x {n} in tiles: {e:?}"))?;
+            works.extend(tiles.into_iter().map(|g| Work::Matrix(Operation::Fp32(g))));
+        }
+        Ok(works)
     }
 
     /// The chunk's part of a layer's cache.
@@ -337,58 +350,15 @@ impl Attention {
         Ok(cache.subspan(c * bytes, bytes)?)
     }
 
-    fn matrix(s: Span, stride: u64) -> Result<Bf16Matrix> {
-        Ok(Bf16Matrix::new(s.address(), s.bytes(), stride.try_into()?))
-    }
-
     /// Every query row times every key of the chunk.
     fn scores(&self, c: u64) -> Result<Vec<Work>> {
-        let (out, keys, width) = (self.parts(c)?[0], self.bank(self.keys, c)?, self.heads.width);
-        self.blocks()
-            .map(|(g, r)| {
-                let rows = r.end - r.start;
-                let a = self.block(self.queries, g, &r, width, 2)?;
-                let b = keys.subspan(g * KV_CHUNK * width * 2, KV_CHUNK * width * 2)?;
-                let o = self.block(out, g, &r, KV_CHUNK, 4)?;
-                let p = Fp32Gemm::new(
-                    rows.try_into()?,
-                    width.try_into()?,
-                    KV_CHUNK as u32,
-                    BLayout::Nk,
-                    Self::matrix(a, width)?,
-                    Self::matrix(b, width)?,
-                    Fp32Matrix::new(o.address(), o.bytes(), KV_CHUNK as u32),
-                )
-                .map_err(|e| format!("scores of {rows} rows: {e:?}"))?;
-                // (a block of rows reads its queries once for all keys)
-                let p = p.with_row_block(rows.min(512).try_into()?).ok_or("no row blocks for the scores")?;
-                Ok(Work::Matrix(Operation::Fp32(p)))
-            })
-            .collect()
+        self.products(self.heads.width, KV_CHUNK, BLayout::Nk, [self.queries, self.bank(self.keys, c)?, self.parts(c)?[0]])
     }
 
     /// The unnormalised weights of the chunk's positions times their values.
     fn sums(&self, c: u64) -> Result<Vec<Work>> {
-        let ([_, probs, out, _], values, width) = (self.parts(c)?, self.bank(self.values, c)?, self.heads.width);
-        self.blocks()
-            .map(|(g, r)| {
-                let rows = r.end - r.start;
-                let a = self.block(probs, g, &r, KV_CHUNK, 2)?;
-                let b = values.subspan(g * KV_CHUNK * width * 2, KV_CHUNK * width * 2)?;
-                let o = self.block(out, g, &r, width, 4)?;
-                let p = Fp32Gemm::new(
-                    rows.try_into()?,
-                    KV_CHUNK as u32,
-                    width.try_into()?,
-                    BLayout::Kn,
-                    Self::matrix(a, KV_CHUNK)?,
-                    Self::matrix(b, width)?,
-                    Fp32Matrix::new(o.address(), o.bytes(), width as u32),
-                )
-                .map_err(|e| format!("values of {rows} rows: {e:?}"))?;
-                Ok(Work::Matrix(Operation::Fp32(p.with_split_rows().ok_or("no split rows for the values")?)))
-            })
-            .collect()
+        let [_, probs, out, _] = self.parts(c)?;
+        self.products(KV_CHUNK, self.heads.width, BLayout::Kn, [probs, self.bank(self.values, c)?, out])
     }
 
     fn softmax(&self, c: u64) -> Result<Work> {
@@ -464,10 +434,7 @@ fn label(out: &mut Vec<Labelled>, layer: &str, name: &str, works: Vec<Work>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2cf_exec::{
-        packets::{dag::Dag, SyncPool},
-        tpc::KERNEL_BYTES,
-    };
+    use g2cf_mme_desc::{Fp32Gemm, Fp32Matrix};
 
     const CTX: u64 = 262_144;
 
@@ -552,7 +519,7 @@ mod tests {
     fn a_long_core_becomes_programs_that_stand_alone() {
         let p = plan(512, CTX);
         let whole = Reach::whole(&p);
-        for (reach, programs) in [(whole, 6), (Reach { until: 65_536, in_place: false }, 3), (Reach { until: 32_768, in_place: true }, 4), (Reach { until: 8_192, in_place: true }, 1)] {
+        for (reach, programs) in [(whole, 1), (Reach { until: 65_536, in_place: false }, 1), (Reach { until: 32_768, in_place: true }, 1), (Reach { until: 8_192, in_place: true }, 1)] {
             let seq = step(&p, reach);
             for section in seq.split(&p).unwrap() {
                 let parts = section.pieces(PIECE_TILES);
@@ -582,63 +549,53 @@ mod tests {
         }
     }
 
-    /// Command pages, operations and programs of each section of a step of `p`, compiled as the session
-    /// compiles it, but for the routed products and the few kernels that need the session's state.
-    fn pages(p: &RowsPlan, reach: Reach, lib: &Library) -> Result<Vec<(bool, usize, usize, usize)>> {
-        // the scheduler reads commands in its window 5, and code lies apart from the data
-        let mut programs = Arena::hbm(0x1001_6000_5000_0000, 1 << 28)?;
-        let mut a = Arena::hbm(0x1001_6000_6000_0000, 128 << 30)?;
-        let model = a.persistent(p.layout.bytes(), CACHE_LINE)?;
-        let scratch = a.persistent(p.scratch_bytes, CACHE_LINE)?;
-        let id_lines = a.persistent(line_bytes(p.rows), CACHE_LINE)?;
-        let storage = a.persistent(ROUTE_ARENA, CACHE_LINE)?;
-        let commands = programs.persistent(128 << 20, 1 << 21)?;
-        let seq = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: !p.prompt_only }.lower_reach(storage, reach)?;
-        let mut auth = lib.authenticate(rows::Rows::new(p.rows.min(8) as u32)?)?;
-        auth.retain(|&name, _| seq.ops.iter().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name)));
-        window::pack(&seq.ops, &auth)?;
-        let mut code = BTreeMap::new();
-        for name in auth.keys() {
-            code.insert(*name, programs.persistent(KERNEL_BYTES, KERNEL_BYTES)?);
+    /// A product of 512 rows is a tile of the one over all rows of a head, register for register.
+    #[test]
+    fn products_of_one_tile_are_the_tiles_of_the_whole_head() {
+        let p = plan(512, CTX);
+        let ([model, scratch, id_lines, _], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+        let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
+        let own = bound.in_place("L3", 8).unwrap();
+        let rows = 2048u64;
+        for (works, k, n, values) in [(own.scores(5).unwrap(), 256u64, KV_CHUNK, false), (own.sums(5).unwrap(), KV_CHUNK, 256, true)] {
+            let parts: Vec<_> = works.iter().map(|w| if let Work::Matrix(Operation::Fp32(g)) = w { g } else { panic!() }).collect();
+            assert_eq!(parts.len() as u64, own.heads.products());
+            for four in parts.chunks(4) {
+                let [a, b, c] = four[0].matrix_spans();
+                let layout = if values { BLayout::Kn } else { BLayout::Nk };
+                let whole = Fp32Gemm::new(
+                    rows as u32, k as u32, n as u32, layout,
+                    Bf16Matrix::new(a.0, rows * k * 2, k as u32),
+                    Bf16Matrix::new(b.0, b.1, 256),
+                    Fp32Matrix::new(c.0, rows * n * 4, n as u32),
+                ).unwrap();
+                let whole = if values { whole.with_split_rows() } else { whole.with_row_block(512) }.unwrap();
+                assert_eq!(whole.tile_count(), 4);
+                for (i, part) in four.iter().enumerate() {
+                    assert_eq!(part.tile_count(), 1);
+                    for engine in 0..2 {
+                        assert_eq!(whole.descriptor(i as u32, engine, 0).unwrap(), part.descriptor(0, engine, 0).unwrap(), "tile {i}");
+                    }
+                }
+            }
         }
-        let (buffers, owned) = ([a.backing()], [a.backing(), programs.backing()]);
-        let kernels: Vec<_> = auth.iter().filter(|(_, k)| !k.needs_h6()).map(|(n, k)| (code[n], k)).collect();
-        let pool = SyncPool::new(0x1000_007f_fc50_0000, 512, 128, 640, 512)?;
-        let (mut out, mut tiles) = (vec![], PIECE_TILES);
-        for section in seq.split(p)? {
-            let build = |_: &mut (), section: &Section<'_>| -> Result<(usize, usize)> {
-                let (mut ops, mut place): (Vec<Node>, _) = (vec![], vec![]);
-                for (w, after) in section.ops.iter().zip(section.controls()) {
-                    let op = match w {
-                        Work::Matrix(op) => op.clone(),
-                        Work::Kernel(p, args, scalars) if !auth[p.file].needs_h6() => Operation::Tpc(
-                            auth[p.file].launch(&owned, code[p.file], args, scalars, p.space, Cache::Prefetch).map_err(|e| format!("{}: {e}", p.file))?,
-                        ),
-                        _ => {
-                            place.push(None);
-                            continue;
-                        }
-                    };
-                    let after = after.into_iter().filter_map(|i| place[i]).collect();
-                    place.push(Some(ops.len()));
-                    ops.push(Node { op, after });
-                }
-                let n = ops.len();
-                if n == 0 {
-                    return Ok((0, 0));
-                }
-                let ready = Dag::with_tiled_dependencies(ops, &buffers).map_err(|e| format!("dependencies: {e}"))?;
-                let dag = Dag::new_tiled_mixed_pipeline(&ready, &buffers, commands, &kernels, &pool).map_err(|e| format!("graph: {e}"))?;
-                // (what the session answers: a program without routed products publishes once)
-                if section.core && dag.increments() >= 128 {
-                    return Err(g2cf_exec::packets::PacketError::Completion.into());
-                }
-                Ok((dag.image().0.bytes().div_ceil(4096) as usize, n))
-            };
-            let parts = section.in_pieces(&mut (), &mut tiles, build, |_, _| Ok(()))?;
-            out.push((section.core, parts.iter().map(|v| v.0).sum(), parts.iter().map(|v| v.1).sum(), parts.len()));
+        // so does every narrower tile of a prompt
+        for t in [32, 64] {
+            let p = plan(t, CTX);
+            let ([model, scratch, id_lines, _], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let own = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: true }.in_place("L3", 1).unwrap();
+            assert_eq!([own.scores(0).unwrap().len(), own.sums(0).unwrap().len()], [own.heads.kv as usize; 2]);
         }
-        Ok(out)
+        assert_eq!(follows("L3_c5_pv_7").as_deref(), Some("L3_c4_pv_7"));
+        assert_eq!([follows("L3_c0_pv_7"), follows("L3_c2_qk_7"), follows("L3_pv_7")], [None, None, None]);
+    }
+
+    /// What each section of a step of `p` takes.
+    fn pages(p: &RowsPlan, reach: Reach, lib: &Library) -> Result<Vec<offline::Taken>> {
+        let mut desk = offline::Desk::new(p, p.scratch_bytes)?;
+        let b = p.bind(desk.model, desk.scratch)?;
+        let seq = Bound { p, b, odd: false, id_lines: desk.id_lines, prefill_commit: !p.prompt_only }.lower_reach(desk.routes, reach)?;
+        desk.count(&seq.split(p)?, lib, p.rows)
     }
 
     /// The SDK takes every form of every prompt width, and all of them stay within the command
@@ -658,18 +615,18 @@ mod tests {
                 let mut lib = proof(p, Path::new(&dir), !p.prompt_only)?;
                 add_kernels(&mut lib, p, until, Path::new(&dir))?;
                 let own = pages(p, Reach::whole(p), &lib)?;
-                let sum = |core| own.iter().filter(|s| s.0 == core).map(|s| s.1).sum::<usize>();
-                let programs = |all: &[(bool, usize, usize, usize)]| all.iter().find(|s| s.0).map_or(0, |s| s.3);
+                let sum = |core| own.iter().filter(|s| s.core == core).map(|s| s.pages).sum::<usize>();
+                let programs = |all: &[offline::Taken]| all.iter().find(|s| s.core).map_or(0, |s| s.programs);
                 eprintln!("dense {dense:?} T{}: {} shared pages, {} in its cores of {} programs", p.rows, sum(false), sum(true), programs(&own));
                 for reach in reaches(p, until).into_iter().take(if p.prompt_only { 9 } else { 1 }) {
-                    let cores: Vec<_> = pages(p, reach, &lib)?.into_iter().filter(|s| s.0).collect();
-                    let n = cores.iter().map(|s| s.1).sum::<usize>();
-                    eprintln!("  {reach:?}: {n} pages, {} operations in {} programs a layer", cores[0].2, programs(&cores));
+                    let cores: Vec<_> = pages(p, reach, &lib)?.into_iter().filter(|s| s.core).collect();
+                    let n = cores.iter().map(|s| s.pages).sum::<usize>();
+                    eprintln!("  {reach:?}: {n} pages, {} operations in {} programs a layer", cores[0].ops, programs(&cores));
                     added += n;
                 }
             }
             eprintln!("dense {dense:?}: {added} pages of forms, in place up to {until}");
-            assert!(added < 9_000);
+            assert!(added < 2_000);
         }
         Ok(())
     }

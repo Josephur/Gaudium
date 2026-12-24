@@ -92,23 +92,9 @@ pub(super) struct Plans {
 impl Plans {
     // TODO(rusty-bends-overhaul): every parity and width owns the same
     // persistent regions. Only one DAG uses the shared workspace at a time.
-    pub fn build(spec: &ModelSpec, lanes: u32, ctx: u64) -> std::result::Result<Self, String> {
-        Self::build_with_wide_prompt(spec, lanes, ctx, WidePrompt::Off)
-    }
-
-    pub(super) fn build_with_wide_prompt(
-        spec: &ModelSpec,
-        lanes: u32,
-        ctx: u64,
-        wide_prompt: WidePrompt,
-    ) -> std::result::Result<Self, String> {
+    pub fn build(spec: &ModelSpec, ctx: u64, wide_prompt: WidePrompt) -> std::result::Result<Self, String> {
         if let Some(wide_rows) = wide_prompt.rows() {
             let flag = wide_prompt.flag();
-            if lanes != 1 {
-                return Err(format!(
-                    "{flag} only supports single-lane (lanes=1) Direct-SCAL Qwen4, got lanes={lanes}"
-                ));
-            }
             if wide_rows == 256 && ctx > WIDE_256_MAX_CTX {
                 return Err(format!(
                     "{flag} currently supports max_ctx <= {WIDE_256_MAX_CTX} (8-32K candidate; got max_ctx={ctx}): \
@@ -116,16 +102,11 @@ impl Plans {
                 ));
             }
         }
-        let t = step_width_for_lanes(lanes)?;
-        let base = if lanes == 1 {
-            RowsPlan::build_replay_ctx(spec, 1, ctx)?
-        } else {
-            RowsPlan::build_batched_ctx(spec, t, ctx)?
-        };
-        let reset = if lanes == 1 { reset::BYTES } else { 0 };
+        let base = RowsPlan::build_replay_ctx(spec, 1, ctx)?;
+        let reset = reset::BYTES;
         let mut plans = Plans {
             scratch: base.scratch_bytes,
-            ids: line_bytes(t),
+            ids: line_bytes(1),
             steps: vec![base],
             bytes: 0,
             reset,
@@ -136,10 +117,10 @@ impl Plans {
         let limit = hbm_limit()?;
         if plans.reserved() > limit {
             return Err(format!(
-                "q4 direct batch (lanes={lanes}, width={t}, max_ctx={ctx}) needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
+                "q4 direct batch (max_ctx={ctx}) needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
                 gib(plans.reserved()), gib(limit)));
         }
-        if lanes == 1 {
+        {
             let banks = packed::catalog(&plans.steps[0]).map_err(|e| e.to_string())?;
             // Load only the chosen wide program pair alongside T1 and T8 for exact
             // prompt tails (omitting T64/T32 to preserve command pages for both
@@ -394,67 +375,6 @@ pub(super) fn check_and_step_replay_gate(
 mod tests {
     use super::*;
     #[test]
-    fn grouped_lanes_only_bind_the_lists_used_by_the_publisher() {
-        use super::super::super::{route_batches, LAYERS};
-        use g2cf_exec::arena::{Arena, CACHE_LINE};
-        let spec = crate::engine::qwen4::tests::spec_35b();
-        for (lanes, lists) in [(32, 4), (64, 5)] {
-            let plans = Plans::build(&spec, lanes, KV_CHUNK).unwrap();
-            assert_eq!(plans.steps.len(), 1);
-            let p = &plans.steps[0];
-            assert_eq!(p.rows, u64::from(lanes));
-            assert_eq!(route_batches(p.rows), lists);
-            assert!(p.scratch_bytes < 2 << 30 && plans.reserved() <= hbm_limit().unwrap());
-            let (report, total) = ledger(&plans);
-            assert!(report.matches_plan(total) && report.unclassified().is_empty());
-            assert_eq!(total, plans.reserved());
-            let mut arena = Arena::hbm(0x1001_6000_0000_0000, hbm_limit().unwrap()).unwrap();
-            let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
-            let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
-            let b = p.bind(model, scratch).unwrap();
-            let mut ranges = Vec::new();
-            for layer in 0..LAYERS {
-                let mut plane = |field: &str, bytes| {
-                    let key = format!("L{layer}_mw_{field}");
-                    let span = b.tensor(&key, false).unwrap();
-                    assert_eq!(b.tensor(&key, true).unwrap(), span);
-                    assert!(span.overlaps(scratch) && !span.overlaps(model));
-                    assert_eq!(span.bytes(), bytes);
-                    assert!(span.address().is_multiple_of(CACHE_LINE));
-                    ranges.push((span.address(), span.address() + span.bytes()));
-                };
-                plane("pos", p.rows * 8 * 4);
-                plane("scnt", lists * 64 * 4);
-                for field in ["xg2", "yb2"] {
-                    plane(field, lists * 64 * 8 * 2048 * 2);
-                }
-                for i in 0..lists {
-                    plane(&format!("w{i}_GU"), 64 * 8 * 1024 * 2);
-                    plane(&format!("w{i}_ACT"), 64 * 8 * 512 * 2);
-                }
-                for field in ["GU", "ACT"] {
-                    let name = format!("L{layer}_mw_w{lists}_{field}");
-                    assert!(b.tensor(&name, false).is_err());
-                }
-            }
-            ranges.sort_unstable();
-            assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0));
-        }
-    }
-
-    #[test]
-    #[ignore = "authenticates all real kernel files and both batched parities"]
-    fn grouped_lanes_lower_with_the_release_images_and_checked_route_storage() {
-        let spec = crate::engine::qwen4::tests::spec_35b();
-        let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
-        for lanes in [32, 64] {
-            let plans = Plans::build(&spec, lanes, KV_CHUNK).unwrap();
-            assert_eq!(plans.libraries(Path::new(&dir)).unwrap().len(), 1);
-        }
-        assert!(Plans::build(&spec, 64, 4 * KV_CHUNK).is_err());
-    }
-
-    #[test]
     fn prompt_width_leaves_space_for_an_indexer_signal() {
         use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix};
         let base = 0x1001_6000_0000_0000;
@@ -527,7 +447,7 @@ mod tests {
     #[test]
     fn native_context_fits_the_striped_replay_panel() {
         let spec = crate::engine::qwen4::tests::spec_35b();
-        let plans = Plans::build(&spec, 1, 1_048_576).unwrap();
+        let plans = Plans::build(&spec, 1_048_576, WidePrompt::Off).unwrap();
         assert_eq!(plans.steps.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 8, 64]);
         assert!(plans.reserved() <= hbm_limit().unwrap());
         let (report, total) = ledger(&plans);
@@ -570,18 +490,13 @@ mod tests {
         assert!(run_cli(&both).unwrap_err().contains("cannot combine"));
         let over_ctx = ["--q4-prompt-256", "--lanes", "1", "--max-ctx", "65536"].map(str::to_owned);
         assert!(run_cli(&over_ctx).unwrap_err().contains("49152"));
-        let spec = crate::engine::qwen4::tests::spec_35b();
-        for lanes in [2u32, 4, 8, 32, 64] {
-            assert!(Plans::build_with_wide_prompt(&spec, lanes, 4096, WidePrompt::Rows128).is_err());
-            assert!(Plans::build_with_wide_prompt(&spec, lanes, 4096, WidePrompt::Rows256).is_err());
-        }
     }
 
     #[test]
     fn wide_prompt_256_plans_fit_8k_to_32k_and_fail_closed_above_cap() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         for ctx in [4096u64, 8192, 12_288, 16_384, 32_768, 36_864, 49_152] {
-            let plans = Plans::build_with_wide_prompt(&spec, 1, ctx, WidePrompt::Rows256).unwrap();
+            let plans = Plans::build(&spec, ctx, WidePrompt::Rows256).unwrap();
             assert_eq!(
                 plans
                     .steps
@@ -606,7 +521,7 @@ mod tests {
         // Contexts above the proven 8-32K candidate cap fail closed instead of silently falling back.
         for bad_ctx in [53_248u64, 65_536, 135_168, 266_240, 1_048_576] {
             assert!(
-                Plans::build_with_wide_prompt(&spec, 1, bad_ctx, WidePrompt::Rows256).is_err(),
+                Plans::build(&spec, bad_ctx, WidePrompt::Rows256).is_err(),
                 "expected fail-closed at ctx={bad_ctx}"
             );
         }
@@ -699,7 +614,7 @@ mod tests {
     fn wide_prompt_plans_fit_hbm_route_and_table_budgets_through_256k() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         // Default off matches [1, 8, 64] with no prompt_only panels.
-        let def = Plans::build(&spec, 1, 32768).unwrap();
+        let def = Plans::build(&spec, 32768, WidePrompt::Off).unwrap();
         assert_eq!(
             def.steps
                 .iter()
@@ -708,7 +623,7 @@ mod tests {
             vec![(1, false), (8, false), (64, false)]
         );
         for ctx in [4096u64, 135_168, 266_240] {
-            let plans = Plans::build_with_wide_prompt(&spec, 1, ctx, WidePrompt::Rows128).unwrap();
+            let plans = Plans::build(&spec, ctx, WidePrompt::Rows128).unwrap();
             assert_eq!(
                 plans
                     .steps
@@ -731,7 +646,7 @@ mod tests {
             assert!(report.unclassified().is_empty());
         }
         // The 128-row prompt panel fits at 1M.
-        let p = Plans::build_with_wide_prompt(&spec, 1, 1_048_576, WidePrompt::Rows128).unwrap();
+        let p = Plans::build(&spec, 1_048_576, WidePrompt::Rows128).unwrap();
         assert_eq!(p.steps.last().map(|s| (s.rows, s.prompt_only)), Some((128, true)));
         assert!(p.reserved() <= hbm_limit().unwrap());
     }
@@ -819,70 +734,5 @@ mod tests {
         assert!(check_and_step_replay_gate(64, 0, 128, 512, 1, false).is_err());
         assert!(check_and_step_replay_gate(128, 7, 128, 512, 1, false).is_err());
         assert!(check_and_step_replay_gate(0, 0, 0, 128, 0, false).is_err());
-    }
-
-    #[test]
-    fn sixteen_lane_geometry_fits_32k_with_exact_ledger_and_refuses_over_budget() {
-        let mut spec = crate::engine::qwen4::tests::spec_35b();
-        spec.moe_routed = true;
-        // All tail lane counts 9..=15 share the exact width-16 plan and ledger with 16 lanes.
-        let p16 = Plans::build(&spec, 16, 32_768).unwrap();
-        assert_eq!(p16.steps.len(), 1);
-        assert_eq!(p16.steps[0].rows, 16);
-        assert_eq!(p16.steps[0].max_ctx, 32_768);
-        assert_eq!(p16.reset, 0);
-        assert!(p16.reserved() <= hbm_limit().unwrap(), "reserved {} > {}", p16.reserved(), hbm_limit().unwrap());
-        let (rep16, tot16) = plan_report_batch(&spec, 16, 32_768).unwrap();
-        assert_eq!(tot16, p16.reserved());
-        assert_eq!(serving_bytes_batch(&spec, 16, 32_768).unwrap(), p16.reserved());
-        assert!(rep16.matches_plan(tot16));
-        assert!(rep16.unclassified().is_empty());
-        assert_eq!(rep16.totals().iter().sum::<u64>(), tot16);
-        for tail in [9u32, 10, 12, 15] {
-            let pt = Plans::build(&spec, tail, 32_768).unwrap();
-            assert_eq!(pt.steps[0].rows, 16);
-            assert_eq!(pt.bytes, p16.bytes);
-            assert_eq!(pt.reserved(), p16.reserved());
-            let (rt, tt) = plan_report_batch(&spec, tail, 32_768).unwrap();
-            assert_eq!(tt, tot16);
-            assert_eq!(rt.totals(), rep16.totals());
-        }
-        // 4K also fits and uses strictly less HBM than 32K; 17 lanes (width 32) still fits 4K.
-        let p4k = Plans::build(&spec, 16, 4_096).unwrap();
-        assert_eq!(p4k.steps[0].rows, 16);
-        assert!(p4k.bytes < p16.bytes);
-        let (rep4k, tot4k) = plan_report_batch(&spec, 16, 4_096).unwrap();
-        assert!(rep4k.matches_plan(tot4k));
-        assert!(rep4k.unclassified().is_empty());
-        let p32_4k = Plans::build(&spec, 17, 4_096).unwrap();
-        assert_eq!(p32_4k.steps[0].rows, 32);
-        assert!(p4k.bytes < p32_4k.bytes);
-        let (rep32, tot32) = plan_report_batch(&spec, 17, 4_096).unwrap();
-        assert!(rep32.matches_plan(tot32));
-        assert!(rep32.unclassified().is_empty());
-        for (tag, p) in [("T16 4K", &p4k), ("T16 32K", &p16), ("T32 4K", &p32_4k)] {
-            let l = &p.steps[0].layout;
-            eprintln!(
-                "q4-batch {tag}: weights={} kv={} rec={} step_io={} scratch={} ids={} plan={} ({:.2} GiB) reserved={} ({:.2} GiB)",
-                l.weights,
-                l.kv,
-                l.recurrent,
-                l.step_io,
-                p.scratch,
-                p.ids,
-                p.bytes,
-                p.bytes as f64 / (1u64 << 30) as f64,
-                p.reserved(),
-                p.reserved() as f64 / (1u64 << 30) as f64,
-            );
-        }
-        // 17 lanes still rounds to 32 and must refuse 32K (> 93 GiB).
-        assert!(Plans::build(&spec, 17, 32_768).is_err());
-        // Over-budget context at 16 lanes (e.g. 128K) must be explicitly refused.
-        assert!(Plans::build(&spec, 16, 131_072).is_err());
-        // Invalid contexts and lane counts must be explicitly refused.
-        assert!(Plans::build(&spec, 16, 4095).is_err());
-        assert!(Plans::build(&spec, 0, 4096).is_err());
-        assert!(Plans::build(&spec, 65, 4096).is_err());
     }
 }

@@ -36,6 +36,15 @@ Checks, in one browser session:
 A failed check saves a screenshot; the scratch directory (server log, screenshots) is kept when a check
 fails or with `--keep`. Exit status 0 when every check passed.
 
+## The model screen (no binary, no model, no card)
+
+`node ui/e2e/setup.mjs` runs the page against a small stand-in server of its own, in about 15 s. It can load
+slowly, start loads of somebody else and go away behind a 502. It checks, for an address that may change
+the server and for one that may not: no choice in **Engine & Model** posts anything but reads or changes the
+engine; the set context and the model's maximum are two numbers; the screen closes during a load and the
+header follows it; a load started elsewhere is named as such; the button offers no second load of what runs;
+an outage keeps the choice and ends by itself. `--shots <folder>` keeps pictures of the states.
+
 ## The microphone recorder (needs an audio model on the card)
 
 The mock engine takes no audio, so the recorder has its own script, against a running server whose model

@@ -87,6 +87,6 @@ test('an https page and a plain-http server: the text names the cause and the wa
 test('a same-scheme failure keeps the list of likely causes', () => {
   const t = connectFailureText({ url: 'http://192.0.2.7:8931/mcp', origin: 'http://192.0.2.5:8090', proxyEnabled: true, probe: { status: 403, message: 'Forbidden' } });
   assert.match(t, /Likely causes, most likely first/);
-  assert.match(t, /Through gaudium-server's proxy it answers HTTP 403: Forbidden\./);
+  assert.match(t, /Through gaudium-server's proxy it answered with code 403: Forbidden\./);
   assert.match(connectFailureText({ url: 'http://x/', origin: 'http://y', proxyEnabled: true, viaProxy: true }), /could not reach gaudium-server's proxy/);
 });

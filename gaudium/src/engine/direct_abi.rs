@@ -9,7 +9,7 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, StagedKernel},
     tpc::{
         Authenticated, Cache, Element, IndexSpace, KernelSpec, KernelWindow, Launch, Operand,
-        Tensor, WindowPacking,
+        Tensor, U32Slice, WindowPacking,
     },
 };
 use std::{collections::BTreeMap, path::Path};
@@ -296,6 +296,15 @@ pub(crate) struct Pinned {
 pub(crate) type Build = (&'static str, &'static str, [u8; 48]);
 
 impl Pinned {
+    fn authenticate(self, blob: &[u8], words: Option<U32Slice>) -> Result<Authenticated<'_>> {
+        let kernel = Kernel::elf(blob, ".text")?;
+        match words {
+            Some(words) => self.spec.authenticate_u32_slice(kernel, words),
+            None => self.spec.authenticate(kernel),
+        }
+        .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+    }
+
     /// The program with its object replaced by the build `builds` has for it, if any.
     // TODO(rusty-bends-overhaul): a build replaces the file and its digest together, never the
     // operands, scalars, index space or validation.
@@ -387,6 +396,8 @@ pub(crate) struct Texts {
     pub(crate) programs: Vec<Program>,
     pub(crate) files: BTreeMap<&'static str, Vec<u8>>,
     slots: BTreeMap<(&'static str, usize), Slot>,
+    /// Launches whose scalars change from call to call, by [`Texts::load_pinned`].
+    pub(crate) pinned: Vec<(Pinned, Option<U32Slice>)>,
     packed: PackedWindows,
     /// Take the programs without reading their objects: a lowering to compare or to count, never
     /// to stage.
@@ -397,6 +408,7 @@ pub(crate) struct Bound<'k> {
     code: Vec<Authenticated<'k>>,
     handles: Vec<StagedKernel>,
     pub(crate) programs: &'k [Program],
+    pinned: Vec<(Authenticated<'k>, StagedKernel, IndexSpace)>,
 }
 
 impl Texts {
@@ -405,6 +417,7 @@ impl Texts {
             programs: vec![],
             files: BTreeMap::new(),
             slots: BTreeMap::new(),
+            pinned: vec![],
             packed: PackedWindows::default(),
             unread: false,
         }
@@ -424,22 +437,45 @@ impl Texts {
             self.slots.insert(key, self.programs.len() - 1);
             return Ok(self.programs.len() - 1);
         }
-        let file = match self.files.entry(p.file) {
+        p.authenticate(self.object(p.file, path)?)?;
+        let slot = self.programs.len();
+        self.programs.push(p);
+        self.slots.insert(key, slot);
+        Ok(slot)
+    }
+
+    fn object(&mut self, file: &'static str, path: &Path) -> Result<&[u8]> {
+        Ok(match self.files.entry(file) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let b = std::fs::read(path.join(p.file))
-                    .map_err(|e| format!("load {}: {e}", path.join(p.file).display()))?;
+                let b = std::fs::read(path.join(file))
+                    .map_err(|e| format!("load {}: {e}", path.join(file).display()))?;
                 if b.is_empty() || b.len() > 2 << 20 {
                     return Err("invalid kernel size".into());
                 }
                 e.insert(b)
             }
+        })
+    }
+
+    /// The slot of a pinned launch, whose calls bring their own scalars. `words`: the slot words it
+    /// writes, for a program that publishes routes.
+    // TODO(rusty-bends-overhaul): two launches share a slot only with one text, one check, one
+    // index space and one published extent.
+    pub(crate) fn load_pinned(&mut self, p: Pinned, words: Option<U32Slice>, path: &Path) -> Result<Slot> {
+        let same = |(q, w): &(Pinned, Option<U32Slice>)| {
+            (q.file, q.spec.text_sha384, q.spec.operands, q.spec.scalar_words, q.space, *w)
+                == (p.file, p.spec.text_sha384, p.spec.operands, p.spec.scalar_words, p.space, words)
+                && std::ptr::fn_addr_eq(q.spec.validate, p.spec.validate)
         };
-        p.authenticate(file)?;
-        let slot = self.programs.len();
-        self.programs.push(p);
-        self.slots.insert(key, slot);
-        Ok(slot)
+        if let Some(slot) = self.pinned.iter().position(same) {
+            return Ok(slot);
+        }
+        if !self.unread {
+            p.authenticate(self.object(p.file, path)?, words)?;
+        }
+        self.pinned.push((p, words));
+        Ok(self.pinned.len() - 1)
     }
 
     /// Pack distinct authenticated kernel texts into shared 32/64 KiB TPC
@@ -515,6 +551,9 @@ impl Texts {
     /// `session`, sharing one staged handle per packed window and deduplicating
     /// repeated ELF binaries across slots.
     pub(crate) fn stage_packed(&self, session: &mut DagSession) -> Result<Bound<'_>> {
+        if !self.pinned.is_empty() {
+            return Err("pinned launches are staged by text".into());
+        }
         let mut window_handles: BTreeMap<usize, StagedKernel> = BTreeMap::new();
         let mut single_handles: BTreeMap<[u8; 48], StagedKernel> = BTreeMap::new();
         let mut code = Vec::with_capacity(self.programs.len());
@@ -553,6 +592,7 @@ impl Texts {
             code,
             handles,
             programs: &self.programs,
+            pinned: vec![],
         })
     }
 
@@ -564,7 +604,7 @@ impl Texts {
     pub(crate) fn stage<'a>(
         &'a self,
         mut register: impl FnMut(
-            Program,
+            [u8; 48],
             Authenticated<'a>,
         ) -> Result<(StagedKernel, Authenticated<'a>)>,
     ) -> Result<Bound<'a>> {
@@ -572,14 +612,20 @@ impl Texts {
         let mut handles = vec![];
         for &p in &self.programs {
             let k = p.authenticate(&self.files[p.file])?;
-            let (h, k) = register(p, k)?;
+            let (h, k) = register(p.spec.text_sha384, k)?;
             code.push(k);
             handles.push(h);
         }
+        let pinned = self.pinned.iter().map(|&(p, words)| {
+            let (h, k) = register(p.spec.text_sha384, p.authenticate(&self.files[p.file], words)?)?;
+            Ok((k, h, p.space))
+        });
+        let pinned = pinned.collect::<Result<_>>()?;
         Ok(Bound {
             code,
             handles,
             programs: &self.programs,
+            pinned,
         })
     }
 }
@@ -591,6 +637,12 @@ impl Bound<'_> {
             .get(i)
             .ok_or_else(|| Error::from("missing program"))?;
         self.launch_with_scalars(b, i, args, p.sig.scalars)
+    }
+
+    /// A call of a pinned launch (see [`Texts::load_pinned`]).
+    pub(crate) fn launch_pinned(&self, b: &DagBinder<'_>, i: Slot, args: &[Tensor], scalars: &[u32]) -> Result<Launch> {
+        let (k, h, space) = self.pinned.get(i).ok_or("missing pinned program")?;
+        Ok(b.tpc_launch(*h, k, args, scalars, *space, Cache::Prefetch)?)
     }
 
     pub(crate) fn launch_with_scalars(

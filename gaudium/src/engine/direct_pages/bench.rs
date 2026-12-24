@@ -134,6 +134,7 @@ pub(crate) fn run(session: &mut DagSession, kernels_dir: &std::path::Path) -> Re
             "lc2" => lc2(session, &kernels, kernels_dir, &s)?,
             "rows" => rows(session, &s)?,
             "dense" => dense(session)?,
+            "numbers" => numbers(session, kernels_dir)?,
             "trace" => trace(session, &kernels, &s),
             "overlap" => overlap(session, &kernels, &s),
             other => return Err(format!("unknown GAUDIUM_PAGES_BENCH part {other:?}").into()),
@@ -157,6 +158,160 @@ struct Scratch {
     sram_slots: Vec<Span>,
     cursor: Span,
     origin: Span,
+}
+
+/// Compares the queries-as-rows attention of [`super::row_pipe`] with the CPU, stage by stage: two K/V heads over a page and
+/// over a window's ring, with BF16 and with FP8 weights and values. Prints the rms error of each stage relative to its rms.
+fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error> {
+    use super::row_pipe::{self, RowMask, RowPageTexts, RowPipeline, RowUnit};
+    const D: usize = DIM as usize;
+    let half = |x: f32| ((x.to_bits() + 0x7fff + ((x.to_bits() >> 16) & 1)) >> 16) as u16;
+    let bf16 = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|x| f32::from_bits(u32::from(u16::from_le_bytes(*x)) << 16)).collect() };
+    let f32s = |b: &[u8]| -> Vec<f32> { b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect() };
+    let e4m3 = |c: u8| {
+        let (e, m) = (i32::from((c >> 3) & 15), f32::from(c & 7));
+        let v = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+        if c & 0x80 != 0 { -v } else { v }
+    };
+    let codes: Vec<(f32, u8)> = (0..=0x77u8).map(|c| (e4m3(c), c)).collect();
+    let fp8 = |x: f32| {
+        let i = codes.partition_point(|c| c.0 < x.abs()).min(codes.len() - 1);
+        let c = if i > 0 && x.abs() - codes[i - 1].0 < codes[i].0 - x.abs() { codes[i - 1].1 } else { codes[i].1 };
+        c | if x < 0.0 { 0x80 } else { 0 }
+    };
+    let place = |k: usize| (k & !255) | ((k & 127) << 1) | ((k >> 7) & 1);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut normal = || {
+        // (a sum of uniforms is normal enough)
+        (0..12).map(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        }).sum::<f32>() - 6.0
+    };
+    let hbm = session.alloc_hbm_aligned(160 << 20, 4096)?;
+    let texts = RowPageTexts::load(dir)?;
+    let base = hbm.span();
+    let err = |got: &[f32], want: &[f32]| {
+        let (d, n) = got.iter().zip(want).fold((0f64, 0f64), |(d, n), (&g, &w)| (d + f64::from(g - w).powi(2), n + f64::from(w).powi(2)));
+        (d / n.max(1e-300)).sqrt()
+    };
+    for (rows, block) in [(1024usize, 64usize), (16, 1)] {
+        for (keys, cur, ring) in [(4096usize, 9000usize, false), (4096, 700, false), (2560, 700, true), (2560, 9000, true)] {
+            // K unit rms, Q the same times Glimmer's score scale in 1/512 octaves, V as wide as Glimmer's
+            let unit = |scale: f32, n: usize, rnd: &mut dyn FnMut() -> f32| -> Vec<f32> {
+                (0..n).flat_map(|_| {
+                    let v: Vec<f32> = (0..D).map(|_| rnd()).collect();
+                    let s = scale / (v.iter().map(|x| x * x).sum::<f32>() / D as f32).sqrt();
+                    v.into_iter().map(|x| f32::from_bits(u32::from(half(x * s)) << 16)).collect::<Vec<_>>()
+                }).collect()
+            };
+            let q = unit(252.0, 2 * rows, &mut normal);
+            let k = unit(1.0, 2 * keys, &mut normal);
+            let v: Vec<f32> = (0..keys * 2 * D).map(|_| f32::from_bits(u32::from(half(0.6 * normal())) << 16)).collect();
+            let bytes = |x: &[f32]| x.iter().flat_map(|&x| half(x).to_le_bytes()).collect::<Vec<u8>>();
+            for eight in [false, true] {
+                let kernels = texts.stage(session)?.with_fp8_values(eight);
+                let mut h = Pool { span: base, used: 0 };
+                let (qs, ks) = (h.take((2 * rows * D * 2) as u64)?, h.take((2 * keys * D * 2) as u64)?);
+                let el = if eight { 1 } else { 2 };
+                let vs = h.take((keys * 2 * D * el) as u64)?;
+                let line = h.take(4096)?;
+                let scores = [h.take(SLOT)?, h.take(SLOT)?];
+                let probs = [h.take(SLOT)?, h.take(SLOT)?];
+                let (pu, su) = ((rows * 2 * D * 4) as u64, (rows * 128 * 4) as u64);
+                let (part, stats, out) = (h.take(2 * pu)?, h.take(2 * su)?, h.take((2 * rows * D * 4) as u64)?);
+                let at = |s: Span| s.address() - base.address();
+                let stored = if eight {
+                    let mut b = vec![0u8; keys * 2 * D];
+                    for key in 0..keys {
+                        for c in 0..2 * D {
+                            b[place(key) * 2 * D + c] = fp8(0.5 * v[key * 2 * D + c]);
+                        }
+                    }
+                    b
+                } else {
+                    bytes(&v)
+                };
+                let mut word = vec![0u8; 4096];
+                word[..4].copy_from_slice(&(cur as u32).to_le_bytes());
+                for (s, b) in [(qs, bytes(&q)), (ks, bytes(&k)), (vs, stored.clone()), (line, word)] {
+                    session.upload_range(hbm, at(s), &b)?;
+                }
+                let dag = session.prepare_tiled_windows_reusing(&[], |b| {
+                    let mut nodes = Vec::new();
+                    let mut pipe = RowPipeline::new(&kernels, rows as u32, DIM, scores, probs)?;
+                    let cursor = line.subspan(0, 4)?;
+                    let mask = if ring {
+                        RowMask::Ring { cursor, block_t: block as u32, t0: 0, window: 2048, ring: keys as u32 }
+                    } else {
+                        RowMask::Causal { cursor, block_t: block as u32, coff: 0, pbase: 0 }
+                    };
+                    for g in 0..2u64 {
+                        pipe.unit(b, &mut nodes, &RowUnit {
+                            queries: qs.subspan(g * (rows * D * 2) as u64, (rows * D * 2) as u64)?,
+                            keys: ks.subspan(g * (keys * D * 2) as u64, (keys * D * 2) as u64)?,
+                            key_rows: keys as u32,
+                            values_pair: vs.subspan(0, (keys * 2 * D * el) as u64)?,
+                            partial: part.subspan(g * pu, pu)?,
+                            stats: stats.subspan(g * su, su)?,
+                            mask,
+                        }, None, None)?;
+                    }
+                    pipe.finish(&mut nodes);
+                    let whole = |s: Span, n: u64| s.subspan(0, n);
+                    nodes.push(Node {
+                        op: row_pipe::combine_vp(b, &kernels, rows as u32, 2, 1, whole(part, 2 * pu)?, whole(stats, 2 * su)?, whole(out, (2 * rows * D * 4) as u64)?)?,
+                        after: vec![],
+                    });
+                    Ok(b.with_tiled_reuse(nodes, &[])?)
+                }).map_err(|e| format!("prepare numbers: {e}"))?;
+                session.run_streamed(&dag)?;
+                session.release(dag)?;
+                let mut line = format!("[numbers] rows={rows} keys={keys} cursor={cur} {} {}:", if ring { "ring" } else { "page" }, if eight { "fp8" } else { "bf16" });
+                for g in 0..2usize {
+                    let sc = bf16(&session.download_range(hbm, at(scores[g]), (rows * keys * 2) as u64)?);
+                    let raw = session.download_range(hbm, at(probs[g]), (rows * keys * el) as u64)?;
+                    let st = f32s(&session.download_range(hbm, at(stats) + g as u64 * su, su)?);
+                    let pa = f32s(&session.download_range(hbm, at(part) + g as u64 * pu, pu)?);
+                    let ou = f32s(&session.download_range(hbm, at(out) + (g * rows * D * 4) as u64, (rows * D * 4) as u64)?);
+                    let p = if eight { raw.iter().map(|&c| e4m3(c)).collect() } else { bf16(&raw) };
+                    let [mut ws, mut wp, mut wsum, mut wpart, mut wout] = [(); 5].map(|()| Vec::new());
+                    let [mut gs, mut gp, mut gsum, mut gpart, mut gout] = [(); 5].map(|()| Vec::new());
+                    for r in (0..rows).step_by(rows.div_ceil(48)) {
+                        let pos = (cur + r % block) as i64;
+                        let sees = |key: usize| if ring { let back = (pos - key as i64).rem_euclid(keys as i64); back < 2048 && back <= pos } else { key as i64 <= pos };
+                        let x: Vec<f32> = (0..keys).map(|key| (0..D).map(|c| q[(g * rows + r) * D + c] * k[(g * keys + key) * D + c]).sum()).collect();
+                        let top = (0..keys).filter(|&key| sees(key)).map(|key| x[key]).fold(f32::MIN, f32::max);
+                        let w: Vec<f32> = (0..keys).map(|key| if sees(key) { ((x[key] - top) / 512.0).exp2() } else { 0.0 }).collect();
+                        let total: f32 = w.iter().sum();
+                        let row = &p[r * keys..][..keys];
+                        let mine: f32 = row.iter().sum();
+                        for key in 0..keys {
+                            ws.push(x[key]);
+                            gs.push(sc[r * keys + key]);
+                            wp.push(w[key] / total);
+                            gp.push(row[if eight { place(key) } else { key }] / mine);
+                        }
+                        wsum.push(if eight { 0.5 * mine } else { mine });
+                        gsum.push(st[r * 128 + 64]);
+                        for c in 0..2 * D {
+                            // the product of what the card stored, and the output of an exact softmax
+                            let stored = |row: usize| if eight { e4m3(stored[row * 2 * D + c]) } else { v[row * 2 * D + c] };
+                            wpart.push((0..keys).map(|n| row[n] * stored(n)).sum());
+                            gpart.push(pa[r * 2 * D + c]);
+                            if c / D == g {
+                                wout.push((0..keys).map(|key| w[key] * v[key * 2 * D + c]).sum::<f32>() / total);
+                                gout.push(ou[r * D + c % D]);
+                            }
+                        }
+                    }
+                    line += &format!(" head {g}: scores {:.4} weights {:.4} sums {:.4} products {:.4} output {:.4};", err(&gs, &ws), err(&gp, &wp), err(&gsum, &wsum), err(&gpart, &wpart), err(&gout, &wout));
+                }
+                eprintln!("{line}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The two products with the queries as rows: `S = Q K^T` and `O = P V`, whose large

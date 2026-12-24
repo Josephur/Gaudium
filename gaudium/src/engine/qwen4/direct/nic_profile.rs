@@ -10,15 +10,18 @@ use crate::{
     synapse::scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
-    firmware::{Base, MmeImage, Overrides, Plan, Role},
+    firmware::{Base, Deployment, MmeImage, Overrides, Plan, Role},
     runtime::{
-        custom,
-        dag::{DagConfig, DagSession},
+        custom::{self, NicBinding},
+        dag::{DagCandidate, DagConfig, DagSession},
     },
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use g2cf_proto::crypto::sha256;
 use std::{cell::Cell, fs::File, io::Read, path::Path};
+
+/// The check of one NIC core while a session opens.
+type Confirm<'a> = dyn Fn(NicBinding<'_>) -> Result<()> + 'a;
 
 fn read(path: &Path, size: usize) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -93,6 +96,21 @@ impl Profile {
         lease: &Lease,
         verified: &VerifiedArcs,
     ) -> Result<DagSession> {
+        self.open_with(root, lease, verified, |deployed, confirm| {
+            // SAFETY: as [`Self::open_with`] says.
+            unsafe { custom::open_dag(deployed, config, segment, confirm) }
+        })
+    }
+
+    /// Opens the deployment at `root` through `open`, which hands every NIC core it finds to the
+    /// check given to it.
+    fn open_with(
+        &self,
+        root: &Path,
+        lease: &Lease,
+        verified: &VerifiedArcs,
+        open: impl FnOnce(&Deployment<'_>, &Confirm<'_>) -> Result<DagSession>,
+    ) -> Result<DagSession> {
         let deployed = self.active(root)?;
         lease.verify()?;
         let count = Cell::new(0);
@@ -101,17 +119,15 @@ impl Profile {
         // deployment. All admitted NIC releases poll their own mailbox until
         // commanded. Discovery reads only the prefix. The session owner
         // retires any opted-in taps before close, including on unwind.
-        let session = unsafe {
-            custom::open_dag(&deployed, config, segment, |entry| {
-                if entry.image.sha256() != self.nic.hash()? {
-                    return Err("NIC image changed during discovery".into());
-                }
-                verified.confirmed(&entry)?;
-                count.set(count.get() + 1);
-                active.set(active.get() + u32::from(entry.second[8] != fw::ROLE_IDLE));
-                Ok(())
-            })?
-        };
+        let session = open(&deployed, &|entry| {
+            if entry.image.sha256() != self.nic.hash()? {
+                return Err("NIC image changed during discovery".into());
+            }
+            verified.confirmed(&entry)?;
+            count.set(count.get() + 1);
+            active.set(active.get() + u32::from(entry.second[8] != fw::ROLE_IDLE));
+            Ok(())
+        })?;
         eprintln!("[gaudium] Direct-SCAL NIC {:?} with {:?} MME, verified {} scale-up ARCs ({} assigned roles), read-only discovery, stock scale-out",
             self.nic, self.mme, count.get(), active.get());
         Ok(session)
@@ -131,11 +147,29 @@ fn check_reader(reader: Reader, mme: MmeImage) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_reports(root: &Path) -> Result<()> {
+/// Whether the profile at `root` holds the Reports MME image and a pinned NIC image, for an owner
+/// that routes experts.
+pub(crate) fn check_reports(root: &Path) -> Result<()> {
     let profile = Profile::from_dir(root)?;
     check_reader(Reader::G2r1Reports, profile.mme)?;
     profile.plan.check_deployment(root, Path::new(STOCK_DIR))?;
     Ok(())
+}
+
+/// Whether the profile at `root` holds a NIC image beside its MME image.
+pub(crate) fn holds_nic(root: &Path) -> bool {
+    root.join("images").join(NAME).exists()
+}
+
+/// Whether the profile at `root` holds the images an owner that routes experts runs: the Reports
+/// MME image, alone or beside a pinned NIC image.
+// TODO(rusty-bends-overhaul): an owner that routes experts is never started on another MME image.
+pub(crate) fn check_routed(root: &Path) -> Result<()> {
+    if holds_nic(root) {
+        return check_reports(root);
+    }
+    let image = mme_file()?;
+    Ok(image.check(&read(&root.join("images").join(image.filename()), image.size())?)?)
 }
 
 pub(super) fn open(
@@ -149,6 +183,18 @@ pub(super) fn open(
     check_reader(reader, profile.mme)?;
     crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
     profile.open(root, config, None, lease, verified)
+}
+
+/// [`open`] on the Reports image with the first of `sizes` the card has room for.
+// TODO(rusty-bends-overhaul): the images are verified before the first size is tried, and every
+// size is one the image takes.
+pub(crate) fn open_choosing(root: &Path, sizes: &[DagCandidate], lease: &Lease, verified: &VerifiedArcs) -> Result<DagSession> {
+    let profile = Profile::from_dir(root)?;
+    check_reader(Reader::G2r1Reports, profile.mme)?;
+    profile.open_with(root, lease, verified, |deployed, confirm| {
+        // SAFETY: as [`Profile::open_with`] says.
+        unsafe { custom::open_dag_choosing(deployed, sizes, confirm) }.map(|(session, ..)| session)
+    })
 }
 
 const SEGMENT: u64 = 8 << 20;

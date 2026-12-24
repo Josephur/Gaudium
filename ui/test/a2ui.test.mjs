@@ -128,7 +128,8 @@ test('what is wrong with a block is reported with a path', () => {
     { id: 'x', component: 'Sparkle' }, { component: 'Text', text: 'no id' }, { id: 'nt', component: 'Text' }])]));
   const text = codes(r);
   for (const want of [/"root" refers to "ghost"/, /holds a component object/, /Button "btn" needs "action"/, /Unknown component type "Sparkle"/, /needs a string "id"/, /Text "nt" needs "text"/, /contains itself/]) assert.match(text, want);
-  assert.ok(r.errors.every((e) => e.code === 'VALIDATION_FAILED' && e.surfaceId === 's'));
+  assert.ok(r.errors.every((e) => e.surfaceId === 's'));
+  assert.deepEqual([...new Set(r.errors.map((e) => e.code))].sort(), ['INTEGRITY_ERROR', 'RECURSION_LIMIT_EXCEEDED', 'VALIDATION_FAILED']);
   r = rt.applyBlock('d', JSON.stringify([create('s', [{ id: 'root', component: 'Divider' }])]));
   assert.match(codes(r), /already exists/);
   r = rt.applyBlock('e', JSON.stringify([create('noroot', [{ id: 'a', component: 'Divider' }])]));
@@ -201,7 +202,7 @@ test('a pressed button becomes a message for the model', () => {
   assert.equal(A.actionLabel({ action: { name: 'place_orderNow' } }), 'Place order now');
   // the whole data model rides along when the surface asks for it
   s.sendDataModel = true;
-  assert.deepEqual(A.actionMessage(s, s.components.get('root'), { data: s.data, scope: '' }).action.metadata, { extensions: { gaudium_data_model: { size: ['large'] } } });
+  assert.deepEqual(A.actionMessage(s, s.components.get('root'), { data: s.data, scope: '' }).action.metadata, { extensions: { gaudium_data_model: { version: '1.0', surfaces: { order: { size: ['large'] } } } } });
   // a local action: only links of a safe scheme
   const link = (url) => A.localAction({ action: { functionCall: { '@call': 'openUrl', args: { url } } } }, { data: { u: 'https://example.com/a' }, scope: '' });
   assert.deepEqual(link({ '@path': '/u' }), { openUrl: 'https://example.com/a' });
@@ -290,4 +291,132 @@ test('an interface sent as a tool call moves into the reply text', () => {
   // the same surface sent both ways: the call updates the surface the block just created, it does not create it twice
   const twice = A.adoptCalls(want, [{ id: 'c1', name: 'render_a2ui', arguments: JSON.stringify({ surfaceId: 's1', components: comps }) }]);
   assert.equal(twice.content, `${want}\n\n${block([{ version: '1.0', updateComponents: { surfaceId: 's1', components: comps } }])}`);
+});
+
+// ---------------------------------------------------------------------------------------- what a model can get wrong
+const one = (msgs) => { const rt = new A.A2uiRuntime(); const r = rt.applyBlock('k', JSON.stringify(msgs)); return { rt, r, s: rt.surfaces.get('s'), codes: r.errors.map((e) => e.code) }; };
+
+test('versions: an older or unknown one still draws, with a clear remark', () => {
+  const comps = [{ id: 'root', component: 'Button', child: 't', action: { event: { name: 'go', context: { a: { path: '/x' } } } } }, { id: 't', component: 'Text', text: { path: '/x' } }];
+  const body = { createSurface: { surfaceId: 's', catalogId: A.BASIC_CATALOG, components: comps, dataModel: { x: 5 } } };
+  const sent = (s) => A.actionMessage(s, s.components.get('root'), { data: s.data, scope: '' }).action.context;
+  for (const version of [undefined, '0.9', 'v0.9', '0.9.1']) {   // saved chats: bindings without the @ keep working everywhere
+    const { r, s } = one([{ version, ...body }]);
+    assert.deepEqual([r.errors, r.created], [[], ['s']], version);
+    assert.ok(r.notes.length);
+    assert.deepEqual(sent(s), { a: 5 });
+  }
+  const now = one([{ version: '1.0', ...body }]);
+  assert.deepEqual(sent(now.s), { a: { path: '/x' } });   // in 1.0 that is ordinary data
+  assert.equal(A.resolve(now.s.components.get('t').text, { data: now.s.data, scope: '' }), 5);
+  const later = one([{ version: '3.0', ...body }]);
+  assert.deepEqual(later.r.created, ['s']);
+  assert.match(later.r.errors[0].message, /"3\.0", which this client does not know/);
+  assert.match(one([{ version: '0.8', beginRendering: { surfaceId: 's', root: 'root' } }]).r.errors[0].message, /A2UI 0\.8/);
+  assert.match(one([{ version: '0.8', surfaceUpdate: { surfaceId: 's' } }]).r.errors[0].message, /createSurface/);
+});
+
+test('catalogs: another one is reported and drawn with the basic one', () => {
+  const make = (catalogId, c = {}) => one([{ version: '1.0', createSurface: { surfaceId: 's', catalogId, components: [{ id: 'root', component: 'Text', text: 'x', ...c }] } }]);
+  assert.deepEqual(make('https://example.com/mine.json').codes, ['CATALOG_NOT_FOUND']);
+  assert.equal(make('https://example.com/mine.json').s.components.size, 1);
+  for (const id of [undefined, 'https://a2ui.org/specification/v0_9/basic_catalog.json', 'https://a2ui.org/specification/v0_9_1/catalogs/basic/catalog.json']) { const { r } = make(id); assert.deepEqual([r.errors.length, r.notes.length], [0, 1], id); }
+  assert.deepEqual(make(A.BASIC_CATALOG, { '@catalogId': 'https://example.com/mine.json' }).codes, ['CATALOG_NOT_FOUND']);
+});
+
+test('names that reach an object prototype do nothing', () => {
+  const evil = '[{"version":"1.0","createSurface":{"surfaceId":"__proto__","catalogId":"x","components":[{"id":"root","component":"constructor","__proto__":{"text":"x"}},{"id":"__proto__","component":"Text","text":{"@call":"constructor","args":{"__proto__":1}}}],"dataModel":{"__proto__":{"polluted":1},"a":{"constructor":2}}}},'
+    + '{"version":"1.0","updateDataModel":{"surfaceId":"__proto__","path":"/__proto__/polluted","value":1}},{"version":"1.0","updateDataModel":{"surfaceId":"__proto__","path":"/a/constructor/prototype/polluted","value":1}}]';
+  const rt = new A.A2uiRuntime(); const r = rt.applyBlock('k', evil);
+  assert.equal(r.parseError, null);
+  assert.equal(r.errors.filter((e) => e.code === 'DATA_ERROR').length, 2);
+  assert.equal({}.polluted, undefined);
+  const s = rt.surfaces.get('__proto__');
+  assert.equal(A.getAt(s.data, '/__proto__/polluted'), undefined);
+  assert.equal(A.getAt({}, '/toString'), undefined);
+  assert.equal(A.getAt([1], '/length'), undefined);
+  const out = A.resolve(JSON.parse('{"__proto__":{"polluted":1},"a":1}'), { data: {}, scope: '' });
+  assert.deepEqual([out.polluted, out.a], [undefined, 1]);
+  for (const name of ['constructor', 'toString', '__proto__']) { assert.equal(A.COMPONENTS[name], undefined); assert.equal(A.callFunction(name, {}, { data: {}, scope: '' }), undefined); }
+  rt.setData('__proto__', '/__proto__/polluted', 1);   // an input bound there changes nothing
+  assert.equal({}.polluted, undefined);
+});
+
+test('an interface too large, too deep or inside itself is not drawn, and says so', () => {
+  const chain = (n) => [...Array(n)].map((_, i) => ({ id: i ? `c${i}` : 'root', component: 'Card', child: `c${i + 1}` })).concat([{ id: `c${n}`, component: 'Text', text: 'x' }]);
+  assert.equal(one([create('s', chain(50))]).s.fault, '');
+  const deep = one([create('s', chain(51))]);
+  assert.match(deep.s.fault, /more than 50 deep/); assert.deepEqual(deep.codes, ['RECURSION_LIMIT_EXCEEDED']);
+  const bomb = [...Array(12)].map((_, i) => ({ id: i ? `b${i}` : 'root', component: 'Column', children: Array(9).fill(`b${i + 1}`) })).concat([{ id: 'b12', component: 'Text', text: 'x' }]);
+  const t0 = Date.now(); const big = one([create('s', bomb)]);
+  assert.match(big.s.fault, /more than 10000 parts/); assert.ok(Date.now() - t0 < 1000);
+  // nested templates over long lists multiply too
+  const rows = Array(400).fill(0);
+  const grid = one([create('s', [{ id: 'root', component: 'List', children: { path: '/r', componentId: 'row' } }, { id: 'row', component: 'List', children: { path: '/r', componentId: 'cell' } }, { id: 'cell', component: 'Text', text: 'x' }], { r: rows })]);
+  assert.match(grid.s.fault, /parts/);
+  // an update that takes the loop out draws the surface again
+  const rt = new A.A2uiRuntime(); rt.applyBlock('a', JSON.stringify([create('s', [{ id: 'root', component: 'Card', child: 'root' }])]));
+  assert.match(rt.surfaces.get('s').fault, /contains itself/);
+  rt.applyBlock('b', JSON.stringify([{ version: '1.0', updateComponents: { surfaceId: 's', components: [{ id: 'root', component: 'Divider' }] } }]));
+  assert.equal(rt.surfaces.get('s').fault, '');
+});
+
+test('text templates and calls cannot run away', () => {
+  const data = { a: '${formatString(value: /a)}${formatString(value: /a)}', long: 'x'.repeat(150000) };
+  const t0 = Date.now();
+  A.formatString(data.a, { data, scope: '' });
+  assert.ok(A.formatString('${/long}${/long}${/long}', { data, scope: '' }).length <= 200000);
+  let v = 1; for (let i = 0; i < 5000; i++) v = [v];
+  A.resolve(v, { data: {}, scope: '' });
+  const rt = new A.A2uiRuntime(); const r = rt.applyBlock('k', `${'['.repeat(100000)}`);
+  assert.ok(r.parseError || r.errors.length);
+  assert.ok(Date.now() - t0 < 2000);
+});
+
+test('a check that cannot be evaluated is reported and does not lock the form', () => {
+  const check = (condition, more) => { const x = one([create('s', [{ id: 'root', component: 'TextField', label: 'l', value: { '@path': '/v' }, '@checks': [{ condition, message: 'no', ...more }] }], { v: 'abc', w: { valid: false, message: 'weak', severity: 'warning' }, e: { valid: false, message: 'its own' } })]); return { ...x, ck: A.runChecks(x.s.components.get('root'), { data: x.s.data, scope: '' }) }; };
+  const value = { '@path': '/v' };
+  for (const bad of [{ '@call': 'regex', args: { value, pattern: '(a+)+$' } }, { '@call': 'isPrime', args: { value } }, { '@call': 'and', args: { values: [true] } }]) { const x = check(bad); assert.equal(x.ck.valid, true); assert.ok(x.r.errors.length); }
+  assert.deepEqual(check({ '@call': 'email', args: { value } }).ck, { valid: false, messages: ['no'], failed: 1 });
+  assert.deepEqual(check({ '@path': '/e' }).ck.messages, ['its own']);
+  assert.deepEqual(check({ '@path': '/w' }).ck, { valid: true, messages: [], warnings: ['weak'] });
+  assert.match(A.runChecks({ '@checks': [{ condition: { '@call': 'required', args: { value: '' } } }] }, { data: {}, scope: '' }).messages[0], /required/);
+});
+
+test('patterns: what is accepted always ends quickly', () => {
+  const good = ['^[a-z]+@[a-z]+\\.com$', '\\w+\\s+\\w+', '^(?:foo|bar|baz){1,5}$', '^.*foo.*bar$', '(?:ab+)?c', '(a|b)*c', '^(?:a|ab){11,12}c$', '^a+a{1,65}b$', '^\\+?[\\d\\s().-]{7,}$', '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
+    '^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d).{8,}$', '^[a-z0-9]+(?:-[a-z0-9]+)*$', '^\\d{4}-\\d{2}-\\d{2}$', '^(?:\\d{1,3}\\.){3}\\d{1,3}$', '^\\d{5}(?:-\\d{4})?$', '^#?([a-f0-9]{6}|[a-f0-9]{3})$', '^https?:\\/\\/[^\\s]+$'];
+  const bad = ['(a+)+$', '(a?){1000}a{1000}', '(a{1,2})+', '(a{1,2}){30}', '(a|ab){13}', '^(?:a|ab|c){8}$', '^(?:a|ab){11,12}a$', '.*a.*b', '^.*a.*a.*a.*b$', '^a+a{0,65}b$', '(a*){2,5}', '(\\d|[0-5])+', '(?:(?:a{1000}){1000}){1000}', '(?=a(?=b))c', '(?i:a)', '\\cA', '^(\\w+\\s?)*$', '([a-zA-Z]+)*$'];
+  for (const p of good) assert.ok(A.safeRegex(p), p);
+  for (const p of bad) assert.equal(A.safeRegex(p), null, p);
+  const texts = ['a'.repeat(4096), 'ab'.repeat(2048), 'a1'.repeat(2048), `${'a.'.repeat(2047)}!`, '1'.repeat(4095) + 'x', 'a-'.repeat(2048), `a@${'b.'.repeat(2040)} `];
+  // patterns made at random: whatever the check lets through must stay quick on texts made to be slow
+  let seed = 7; const rnd = (n) => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % n; };
+  const atom = (d) => (d > 2 || rnd(3) ? ['a', '[ab]', '\\w', '.', 'b', '\\d', '-'][rnd(7)] : `(?:${seq(d + 1)}${rnd(2) ? `|${seq(d + 1)}` : ''})`);
+  const seq = (d) => [...Array(1 + rnd(4))].map(() => atom(d) + ['', '', '+', '*', '?', '{1,3}', '{2}'][rnd(7)]).join('');
+  let passed = 0;
+  for (const p of [...good, ...[...Array(1500)].map(() => `${rnd(2) ? '^' : ''}${seq(0)}${rnd(2) ? '$' : ''}`)]) {
+    const re = A.safeRegex(p);
+    if (!re) continue;
+    passed++;
+    for (const t of texts) { const t0 = Date.now(); A.regexTest(p, t.slice(0, 215)); A.regexTest(p, t); assert.ok(Date.now() - t0 < 1500, `${p} on ${t.slice(0, 8)}… took ${Date.now() - t0} ms`); }
+  }
+  assert.ok(passed > 200, `${passed}`);
+});
+
+test('the other messages of the protocol have an answer', () => {
+  const { r } = one([{ version: '1.0', callRendererFunction: { functionCallId: 'f1', callFunction: { '@call': 'openUrl', catalogId: A.BASIC_CATALOG, args: { url: 'https://example.com' } } } }, { version: '1.0', agentFunctionResponse: { functionCallId: 'z', value: 1 } }, { version: '1.0', deleteSurface: { surfaceId: 'gone' } }]);
+  assert.deepEqual([r.errors.length, r.notes.length, r.deleted], [1, 1, []]);
+  const back = A.errorMessage(r.errors[0]);
+  assert.deepEqual([back.rendererFunctionResponse.functionCallId, back.rendererFunctionResponse.error.code], ['f1', 'INVALID_FUNCTION_CALL']);
+  assert.deepEqual(A.readUserTurn(A.wrapMessage(back)), [back]);
+  assert.match(A.actionLabel(back), /problem/);
+});
+
+test('an unknown component keeps its children, and drafts\' spellings still work', () => {
+  const { r, s } = one([create('s', [{ id: 'root', component: 'Carousel', children: ['a', 'b'] }, { id: 'a', component: 'Text', text: 'x' }, { id: 'b', component: 'Button', child: 'a', action: { name: 'go', context: { k: 1 } }, checks: [{ condition: { call: 'required', args: { value: '' } }, message: 'm' }] }])]);
+  assert.deepEqual(r.errors.map((e) => e.message), ['Unknown component type "Carousel".']);
+  assert.deepEqual(A.childRefs(s.components.get('root')).map((x) => x.id), ['a', 'b']);
+  assert.equal(A.actionMessage(s, s.components.get('b'), { data: {}, scope: '' }).action.name, 'go');
+  assert.deepEqual(A.runChecks(s.components.get('b'), { data: {}, scope: '' }).messages, ['m']);
 });

@@ -19,9 +19,14 @@
 //! - **On disk** ([`Disk`], `--prompt-store`): the live state of a kept position and the rows below
 //!   it go to a file, and a later process copies them back and holds them like a prompt it read.
 //!
+//! - **In host memory** ([`HostSide`], `--cache-ram`): the same two, of as many conversations as
+//!   the budget holds, saved while the card is idle and brought back when that is faster than
+//!   reading the prompt again.
+//!
 //! What to keep, where to resume, which parked prompt to evict and when to copy one back are the
 //! shared planner's and the parking tier's decisions, the same as on the graph path; this file
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
+use super::direct_host::{SavedRows, HostSide};
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
 use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats};
 use g2cf_exec::{
@@ -309,7 +314,11 @@ pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: b
 pub(super) struct Snapshots {
     table: PrefixCache,
     slots: Vec<Slot>,
+    /// Where the slots lie, one after another, and their allocation when it is their own.
+    places: Vec<Span>,
+    pool: Option<ResidentBuffer>,
     park: Option<Parking>,
+    host: Option<HostSide>,
 }
 
 /// Rows an engine only ever appends (full-attention K/V). Each cache is `chunks` chunks of one
@@ -330,38 +339,47 @@ impl Rows {
         Ok(self.compact.ok_or("no allocation for compact row copies")?)
     }
 
-    /// Bytes of one chunk of one cache, and of one row of it.
+    /// Bytes of one chunk of each cache.
     // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size
     // that holds a whole number of bytes per row, and no two caches overlap.
-    pub(super) fn chunk_bytes(&self) -> Result<(u64, u64)> {
-        let first = self.caches.first().ok_or("no K/V rows")?;
-        let bytes = first.bytes().checked_div(self.chunks).unwrap_or(0);
-        let ok = |c: &Span| {
-            c.bytes() == first.bytes()
-                && c.address().is_multiple_of(CACHE_LINE)
-                && self.chunks.checked_mul(bytes) == Some(c.bytes())
-        };
-        if bytes == 0
-            || self.chunk_rows == 0
-            || !bytes.is_multiple_of(CACHE_LINE)
-            || !bytes.is_multiple_of(self.chunk_rows)
-            || !self.caches.iter().all(ok)
+    fn chunk_each(&self) -> Result<Vec<u64>> {
+        let each = chunk_sizes(self)?;
+        if each.iter().any(|n| !n.is_multiple_of(self.chunk_rows))
             || self.caches.iter().enumerate().any(|(i, a)| self.caches[..i].iter().any(|b| a.overlaps(*b)))
         {
+            return Err("K/V caches are not whole chunks of whole rows".into());
+        }
+        Ok(each)
+    }
+
+    /// Bytes of one chunk of one cache, and of one row of it, of caches of one size.
+    pub(super) fn chunk_bytes(&self) -> Result<(u64, u64)> {
+        let each = self.chunk_each()?;
+        if each.iter().any(|&n| n != each[0]) {
             return Err("K/V caches are not whole chunks of one size".into());
         }
-        Ok((bytes, bytes / self.chunk_rows))
+        Ok((each[0], each[0] / self.chunk_rows))
+    }
+
+    /// `(runs, bytes of a row of each)` of these caches in a parking slot: a run each when they
+    /// have one size, else one run whose rows are a row of every cache.
+    fn runs(&self) -> Result<(u64, u64)> {
+        let each = self.chunk_each()?;
+        Ok(match self.chunk_bytes() {
+            Ok((_, row)) => (each.len() as u64, row),
+            Err(_) => (1, each.iter().sum::<u64>() / self.chunk_rows),
+        })
     }
 
     /// The parking geometry of these rows and of `state_bytes` of live state, prefilled in tiles
-    /// of `tile` rows: every cache is one run of `row_bytes` rows.
+    /// of `tile` rows.
     pub(super) fn geometry(&self, tile: u64, state_bytes: u64) -> Result<park_tier::ParkGeometry> {
-        let (_, row_bytes) = self.chunk_bytes()?;
+        let (runs, row_bytes) = self.runs()?;
         if tile == 0 || !self.chunk_rows.is_multiple_of(tile) {
             return Err(format!("a K/V chunk of {} rows is no whole number of {tile}-row tiles", self.chunk_rows).into());
         }
         Ok(park_tier::ParkGeometry {
-            caches: self.caches.len() as u64,
+            caches: runs,
             heads: 1,
             row_bytes,
             uniform_rows: true,
@@ -465,27 +483,34 @@ const LARGEST_COPY: u64 = 32 << 20;
 
 /// `[from, to]` of the rows of chunk `c` of every cache in parking slot `slot` of the arena
 /// `arena` laid out by `at`, which holds `tiles_per_chunk` tiles of a chunk.
-// TODO(rusty-bends-overhaul): a chunk's rows of cache `r` go to the slot's place of run `r`'s
-// tiles `c * tiles_per_chunk ..`, which follow one another inside the slot's row area; no two
-// places overlap, and none overlaps a cache.
+// TODO(rusty-bends-overhaul): a chunk's rows of the caches of run `r` go one after another to the
+// slot's place of the run's tiles `c * tiles_per_chunk ..`, which follow one another inside the
+// slot's row area; no two places overlap, and none overlaps a cache.
 fn chunk_pieces(at: &SlotLayout, arena: Span, rows: &Rows, slot: usize, c: u64) -> Result<Vec<[Span; 2]>> {
-    let (bytes, _) = rows.chunk_bytes()?;
+    let ((runs, row_bytes), each) = (rows.runs()?, rows.chunk_each()?);
     let p = &at.plan;
     let tiles = rows.chunk_rows / p.tile.max(1);
-    if c >= rows.chunks || p.runs != rows.caches.len() as u64 || tiles == 0 || tiles.checked_mul(p.piece) != Some(bytes) {
+    if c >= rows.chunks || p.runs != runs || tiles == 0 || tiles.checked_mul(p.piece) != Some(row_bytes * rows.chunk_rows) {
         return Err(format!("chunk {c} has no place in a parking slot").into());
     }
+    let (first, last) = (c * tiles, c * tiles + tiles - 1);
+    // where the next cache of a run of several goes, behind the one before it
+    let mut inside = 0;
     rows.caches
         .iter()
+        .zip(each)
         .enumerate()
-        .map(|(r, &cache)| {
-            let first = c * tiles;
-            let last = first + tiles - 1;
-            let addr = at.piece_addr(slot, r as u64, first)?;
-            if at.piece_addr(slot, r as u64, last)? != addr + (tiles - 1) * p.piece {
+        .map(|(i, (&cache, bytes))| {
+            let run = if runs == 1 { 0 } else { i as u64 };
+            let addr = at.piece_addr(slot, run, first)?;
+            if at.piece_addr(slot, run, last)? != addr + (tiles - 1) * p.piece {
                 return Err("a chunk's tiles do not follow one another in a slot".into());
             }
-            let to = arena.subspan(addr.checked_sub(arena.address()).ok_or("slot below the arena")?, bytes)?;
+            let place = addr.checked_sub(arena.address()).ok_or("slot below the arena")? + inside;
+            if runs == 1 {
+                inside += bytes;
+            }
+            let to = arena.subspan(place, bytes)?;
             let from = cache.subspan(c * bytes, bytes)?;
             if to.overlaps(from) {
                 return Err("a parking slot overlaps the K/V caches".into());
@@ -576,7 +601,7 @@ impl Parking {
     /// The parking slots of `plan`, as many as the command space has room for (`None`: not one);
     /// the memory of all of them stays what was planned.
     fn prepare(session: &mut DagSession, rows: Rows, live: &dyn LiveState, plan: ParkPlan, guard: Guard) -> Result<Option<Self>> {
-        let (chunk_bytes, _) = rows.chunk_bytes()?;
+        let chunk_bytes = rows.chunk_each()?.iter().sum();
         let state_bytes = live.bytes();
         let tiles = rows.chunk_rows / plan.tile.max(1);
         if plan.slots == 0
@@ -625,6 +650,18 @@ impl Parking {
         let plan = ParkPlan { slots: slots.len() as u64, ..plan };
         let (chunks, state) = slots.into_iter().unzip();
         Ok(Some(Self { tier: ParkTier::new(arena.address(), plan, true, 0, false), rows, chunks, state, chunk_bytes, state_bytes }))
+    }
+
+    /// The tier, and the engine as the site of its copies.
+    fn site<'a>(
+        &'a mut self,
+        session: &'a mut DagSession,
+        table: &'a mut PrefixCache,
+        slots: &'a [Slot],
+        guard: Guard<'a>,
+    ) -> (&'a mut ParkTier, DirectSite<'a>) {
+        let Self { tier, rows, chunks, state, chunk_bytes, state_bytes } = self;
+        (tier, DirectSite { session, table, slots, chunks, state, rows, chunk_bytes: *chunk_bytes, state_bytes: *state_bytes, guard })
     }
 
     fn programs(&self) -> impl Iterator<Item = &PreparedDag> {
@@ -679,7 +716,7 @@ impl DirectSite<'_> {
                 run_checked(self.session, program, self.guard)?;
             }
         }
-        Ok(range.len() as u64 * self.chunk_bytes * self.rows.caches.len() as u64)
+        Ok(range.len() as u64 * self.chunk_bytes)
     }
 
     /// Runs one of the engine's slot copies (`save`: the live state into slot `i`).
@@ -877,12 +914,13 @@ pub(crate) fn fit_kept(
     }
     let Some(usable) = usable() else { return Ok(ask) };
     // (a plan whose programs leave the copies no command pages is one that does not fit)
-    let rest = plan(0);
+    let bare = || plan(0);
     let plan = |n: u64| plan(n).unwrap_or(u64::MAX);
     if plan(ask) <= usable {
         return Ok(ask);
     }
-    let rest = rest?;
+    // (a plan takes seconds: the one without positions is made only where the ask does not fit)
+    let rest = bare()?;
     if rest > usable {
         return Ok(ask);
     }
@@ -949,14 +987,10 @@ pub(super) struct Disk {
     due: Option<(usize, u64, Vec<i32>)>,
 }
 
-/// The state on its way to or from a file: the engine's own `host` bytes, then the next bytes of
-/// `spans`, in order.
+/// The state on its way to or from a file: the next bytes of `spans`, in order.
 struct Walk<'a, 'g> {
     session: &'a mut DagSession,
     areas: &'a [ResidentBuffer],
-    host: &'a mut [u8],
-    /// The bytes of `host` that have moved.
-    done: usize,
     spans: std::collections::VecDeque<Span>,
     guard: Guard<'g>,
 }
@@ -985,34 +1019,22 @@ fn area(areas: &[ResidentBuffer], s: Span) -> std::result::Result<(ResidentBuffe
     Ok((*a, s.address() - a.span().address()))
 }
 
-/// The part of the next `bytes` that lies in `host`, of which `done` bytes have moved.
-// TODO(rusty-bends-overhaul): successive calls cover every byte of `host` once, in order.
-fn own<'a>(host: &'a mut [u8], done: &mut usize, bytes: usize) -> &'a mut [u8] {
-    let at = *done;
-    *done += bytes.min(host.len() - at);
-    &mut host[at..*done]
-}
-
 impl Card for Walk<'_, '_> {
     fn read(&mut self, bytes: usize) -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(bytes);
-        out.extend_from_slice(own(self.host, &mut self.done, bytes));
-        for s in take(&mut self.spans, (bytes - out.len()) as u64)? {
+        for s in take(&mut self.spans, bytes as u64)? {
             (self.guard)()?;
             let (area, at) = area(self.areas, s)?;
-            let part = self.session.download_range(area, at, s.bytes()).map_err(|e| e.to_string())?;
-            if part.len() == bytes {
-                return Ok(part);
-            }
-            out.extend_from_slice(&part);
+            let keep = |piece: &[u8]| {
+                out.extend_from_slice(piece);
+                Ok(())
+            };
+            self.session.consume_range(area, at, s.bytes(), keep).map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
 
-    fn write(&mut self, data: &[u8]) -> std::result::Result<(), String> {
-        let own = own(self.host, &mut self.done, data.len());
-        let (host, mut data) = data.split_at(own.len());
-        own.copy_from_slice(host);
+    fn write(&mut self, mut data: &[u8]) -> std::result::Result<(), String> {
         for s in take(&mut self.spans, data.len() as u64)? {
             (self.guard)()?;
             let (now, rest) = data.split_at(s.bytes() as usize);
@@ -1041,8 +1063,7 @@ fn saved_spans(live: &[Span], rows: &Rows, upto: u64) -> Result<Vec<Span>> {
     Ok(out)
 }
 
-/// Bytes of one chunk of each cache of `rows`. Unlike parked rows, the caches of a saved prompt
-/// may differ in size.
+/// Bytes of one chunk of each cache of `rows`, which may differ in size.
 // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size.
 fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
     if rows.caches.is_empty() || rows.chunk_rows == 0 {
@@ -1162,22 +1183,21 @@ impl Disk {
         self.due.as_ref().map(|d| d.1)
     }
 
-    /// The live state is the one after `end` rows: save it when it is due there, behind the
-    /// engine's own `host` bytes, whole cache lines of the same number for every prompt (`None`:
-    /// no later request can go on from this state). A file that cannot be written is logged, and
-    /// the request goes on.
-    pub(super) fn save(&mut self, session: &mut DagSession, end: u64, host: Option<Vec<u8>>, guard: Guard) -> Result<()> {
+    /// The live state is the one after `end` rows: save it when it is due there.
+    /// `whole`: any later request can go on from this state. A file that cannot be written is
+    /// logged, and the request goes on.
+    pub(super) fn save(&mut self, session: &mut DagSession, end: u64, whole: bool, guard: Guard) -> Result<()> {
         let Some((form, row, ids)) = self.due.take_if(|d| d.1 <= end) else {
             return Ok(());
         };
-        let Some(mut host) = host.filter(|_| row == end) else {
+        if !whole || row != end {
             eprintln!("[gaudium] saved prompts: not saved: the prompt went past row {row} without a state to keep there");
             return Ok(());
-        };
+        }
         let t0 = Instant::now();
         let spans = saved_spans(&self.live, &self.rows, row)?;
-        let body = host.len() as u64 + slot_bytes(&spans);
-        let mut card = Walk { session, areas: &self.areas, host: &mut host, done: 0, spans: spans.into(), guard };
+        let body = slot_bytes(&spans);
+        let mut card = Walk { session, areas: &self.areas, spans: spans.into(), guard };
         match self.stores[form].write(&ids, body, &mut card) {
             Ok(path) => eprintln!("[gaudium] saved prompts: {}", moved("saved", row, body, t0, &path)),
             Err(Fault::File(why)) => eprintln!("[gaudium] saved prompts: not saved: {why}"),
@@ -1192,25 +1212,15 @@ fn moved(what: &str, rows: u64, bytes: u64, t0: Instant, path: &std::path::Path)
     format!("{what} {rows} rows ({gib:.2} GiB in {s:.1} s, {:.2} GiB/s) {} {}", gib / s, if what == "saved" { "to" } else { "from" }, path.display())
 }
 
-/// A prompt back from the disk.
-pub(super) struct Restored {
-    /// What [`PrefixCache::plan_from`] takes after a restore.
-    pub plan: (u64, u64),
-    /// The kept position its state went into (`None`: the table held one there already).
-    pub slot: Option<usize>,
-    /// The engine's own bytes ([`Disk::save`]).
-    pub host: Vec<u8>,
-}
-
 impl Snapshots {
     /// No reuse.
     pub(super) fn off() -> Self {
-        Self { table: PrefixCache::off(), slots: Vec::new(), park: None }
+        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, park: None, host: None }
     }
 
     #[cfg(test)]
     pub(super) fn of_table(table: PrefixCache) -> Self {
-        Self { table, slots: Vec::new(), park: None }
+        Self { table, ..Self::off() }
     }
 
     #[cfg(test)]
@@ -1226,7 +1236,7 @@ impl Snapshots {
         }
         guard()?;
         let pool = session.alloc_hbm(live.bytes() * count)?;
-        Self::prepare_in(session, table, live, pool.span(), guard)
+        Ok(Self { pool: Some(pool), ..Self::prepare_in(session, table, live, pool.span(), guard)? })
     }
 
     /// [`Self::prepare`] with the slots in `pool`, planned with the engine's own memory: one
@@ -1255,7 +1265,45 @@ impl Snapshots {
             note(fewer("prefix cache", "kept prompt position", slots.len(), count, full, session));
             table.keep_first(slots.len() as u64);
         }
-        Ok(Self { table, slots, park: None })
+        let places = (0..slots.len() as u64).map(|i| pool.subspan(i * bytes, bytes)).collect::<std::result::Result<_, _>>()?;
+        Ok(Self { table, slots, places, pool: None, park: None, host: None })
+    }
+
+    /// Add host memory behind the kept positions, within the budget the server gave this worker
+    /// (`--cache-ram`; without one, nothing changes): prompts the card has lost come back from it.
+    /// `parts`: the append-only rows, which with the slots lie in `areas` (a pool
+    /// [`Self::prepare`] allocated is added here). The engine calls [`Self::idle`] while no
+    /// request waits.
+    pub(super) fn with_host(mut self, session: &mut DagSession, parts: &[SavedRows], areas: &[ResidentBuffer], guard: Guard) -> Result<Self> {
+        if !self.slots.is_empty() {
+            let areas = areas.iter().copied().chain(self.pool).collect();
+            self.host = HostSide::open(session, parts, &self.places, self.table.tile(), areas, guard)?;
+        }
+        Ok(self)
+    }
+
+    /// While no request waits: copies what host memory lacks of the held prompt, until `stop`
+    /// says that one does. `may_save`: the state the last request left is one any later request
+    /// can take.
+    pub(super) fn idle(&mut self, session: &mut DagSession, may_save: bool, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
+        match self.host.as_mut().filter(|_| may_save) {
+            Some(host) => host.idle(session, &self.table, stop, guard),
+            None => Ok(()),
+        }
+    }
+
+    /// For an engine that plans its requests itself ([`Self::table_mut`]): the request reads its
+    /// prompt from row `resume` on, has read it up to `rows`, and has ended.
+    pub(super) fn host_started(&mut self, resume: u64) {
+        self.host.iter_mut().for_each(|h| h.started(resume));
+    }
+
+    pub(super) fn host_read(&mut self, rows: u64) {
+        self.host.iter_mut().for_each(|h| h.read(rows));
+    }
+
+    pub(super) fn host_ended(&mut self, ok: bool) {
+        self.host.iter_mut().for_each(|h| h.ended(ok));
     }
 
     /// Add prefix parking on an arena of `plan`, for the append-only `rows` beside the `live`
@@ -1291,7 +1339,7 @@ impl Snapshots {
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
-        self.table.enabled().then(|| self.table.stats())
+        self.table.enabled().then(|| PrefixStats { host: self.host.as_ref().map(HostSide::stats), ..self.table.stats() })
     }
 
     /// What parking did for the last request (`None`: this load parks nothing).
@@ -1341,31 +1389,37 @@ impl Snapshots {
         may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
-        let Some(p) = self.park.as_mut() else {
+        let Self { table, slots, park, host, .. } = self;
+        let mut offer = 0;
+        if let Some(p) = park.as_mut() {
+            if may_park {
+                let (tier, mut site) = p.site(session, table, slots, guard);
+                offer = tier.begin_request(&mut site, prompt, images, wanted, false)?;
+            } else {
+                p.tier.skip_park();
+            }
+        }
+        // (host memory still saves what the card holds, and brings back only what lies past the
+        // row a parked prompt resumes this one from)
+        if let Some(h) = host.as_mut() {
+            if let Some(shared) = h.begin(session, table, prompt, images, wanted, may_park, offer, guard)? {
+                return Ok(Some(shared));
+            }
+        }
+        let Some(p) = park.as_mut() else {
             return Ok(None);
         };
-        let mut site = DirectSite {
-            session,
-            table: &mut self.table,
-            slots: &self.slots,
-            chunks: &p.chunks,
-            state: &p.state,
-            rows: &p.rows,
-            chunk_bytes: p.chunk_bytes,
-            state_bytes: p.state_bytes,
-            guard,
-        };
-        if may_park {
-            p.tier.begin_request(&mut site, prompt, images, wanted, false)?;
-        } else {
-            p.tier.skip_park();
+        let (tier, mut site) = p.site(session, table, slots, guard);
+        let restored = tier.restore_request(&mut site, prompt, images, wanted, false);
+        if !matches!(restored, Ok(None)) {
+            host.iter_mut().for_each(HostSide::rows_replaced);
         }
-        Ok(p.tier.restore_request(&mut site, prompt, images, wanted, false)?)
+        Ok(restored?)
     }
 
     /// Before the plan: a saved prompt this one starts like comes back from the disk when it covers
-    /// more than the `own` rows the card holds of it. `host`: the engine's own bytes in a file.
-    /// The live state is scratch here. After a file that turned out to be damaged the table is
+    /// more than the `own` rows the card holds of it. Returns what [`PrefixCache::plan_from`] takes
+    /// after a restore. The live state is scratch here. After a file that turned out to be damaged the table is
     /// empty and the prompt is read as a whole.
     // TODO(rusty-bends-overhaul): the table holds a restored position only behind the last
     // block's checksum and the copy into its slot.
@@ -1377,9 +1431,8 @@ impl Snapshots {
         prompt: &[i32],
         images: &[ImageId],
         own: u64,
-        host: usize,
         guard: Guard,
-    ) -> Result<Option<Restored>> {
+    ) -> Result<Option<(u64, u64)>> {
         let tile = self.table.tile();
         let store = disk.stores.get(form).ok_or("no store for this form of positions")?;
         let Some(file) = store.find(prompt, own, tile) else {
@@ -1390,11 +1443,11 @@ impl Snapshots {
             return Ok(None);
         };
         let t0 = Instant::now();
-        let mut host = vec![0; host];
-        let body = host.len() as u64 + slot_bytes(&spans);
+        let body = slot_bytes(&spans);
+        self.host.iter_mut().for_each(HostSide::rows_replaced);
         let slot = self.table.adopt_restored(&prompt[..rows as usize], images, rows / tile, 0);
         let copied = (|| {
-            let mut card = Walk { session: &mut *session, areas: &disk.areas, host: &mut host, done: 0, spans: spans.into(), guard };
+            let mut card = Walk { session: &mut *session, areas: &disk.areas, spans: spans.into(), guard };
             let path = file.read(body, &mut card)?;
             if let Some(slot) = slot {
                 self.run(session, slot, true, guard).map_err(|e| Fault::Card(e.to_string()))?;
@@ -1408,7 +1461,7 @@ impl Snapshots {
                 if other_build {
                     eprintln!("[gaudium] saved prompts: ANOTHER BUILD of this program read that prompt: this run says nothing about how this build reads prompts");
                 }
-                Ok(Some(Restored { plan: (rows + 1, rows + 1), slot, host }))
+                Ok(Some((rows + 1, rows + 1)))
             }
             Err(e) => {
                 self.table.restore_done(0);
@@ -1444,8 +1497,7 @@ impl Snapshots {
 
     /// [`Self::begin`] of a load that may keep prompts on `disk`: a saved prompt comes back when it
     /// covers more than the card holds, and this one is planned to be saved. Prompts with images
-    /// do neither. `whole`: the request leaves a state any later one can go on from. `host`: the
-    /// engine's own bytes in a file ([`Disk::save`]). The plan's resume position is on the card
+    /// do neither. `whole`: the request leaves a state any later one can go on from. The plan's resume position is on the card
     /// again, but not yet saved where it is the one to save.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_with(
@@ -1456,26 +1508,24 @@ impl Snapshots {
         images: &[ImageId],
         wanted: bool,
         whole: bool,
-        host: usize,
         guard: Guard,
-    ) -> Result<(Plan, Option<Restored>)> {
+    ) -> Result<Plan> {
         let Some(disk) = disk else {
-            return Ok((self.begin(session, prompt, images, wanted, guard)?, None));
+            return self.begin(session, prompt, images, wanted, guard);
         };
         disk.forget();
         let parked = self.unpark(session, prompt, images, wanted, true, guard)?;
         if !wanted || !images.is_empty() {
-            return Ok((self.begin_from(session, prompt, images, wanted, parked, guard)?, None));
+            return self.begin_from(session, prompt, images, wanted, parked, guard);
         }
         let own = match parked {
             Some(_) => self.table.kept_rows(),
             None => self.table.peek(prompt, images, true, false).resume,
         };
-        let saved = self.restore_saved(session, disk, 0, prompt, images, own, host, guard)?;
-        let restored = saved.as_ref().map(|s| s.plan).or(parked);
+        let restored = self.restore_saved(session, disk, 0, prompt, images, own, guard)?.or(parked);
         let plan = self.begin_from(session, prompt, images, wanted, restored, guard)?;
         disk.plan(0, prompt, plan.resume, self.table.tile(), whole)?;
-        Ok((plan, saved))
+        Ok(plan)
     }
 
     /// [`Self::begin`] after what came back from a parking slot or the disk (`restored`).
@@ -1498,6 +1548,7 @@ impl Snapshots {
         if let Some(index) = plan.resume_slot {
             self.run(session, index, false, guard)?;
         }
+        self.host_started(plan.resume);
         Ok(plan)
     }
 
@@ -1556,6 +1607,7 @@ impl Snapshots {
             self.table.tiles_done(prompt, images, tiles);
         }
         self.table.request_end(true, rows);
+        self.host_ended(true);
         Ok(kept)
     }
 
@@ -1566,12 +1618,15 @@ impl Snapshots {
             self.table.tiles_done(prompt, images, rows / self.table.tile());
             self.table.prefill_end(prompt, images, rows);
             self.table.request_end(true, written);
+            self.host_read(rows);
+            self.host_ended(true);
         }
     }
 
     /// The request failed: its rows and slots may be partly written.
     pub(super) fn failed(&mut self) {
         self.table.request_end(false, 0);
+        self.host_ended(false);
     }
 }
 
@@ -1624,16 +1679,6 @@ mod tests {
             assert!(q.is_empty() && take(&mut q, 1).is_err());
             assert!(seen.iter().copied().eq(spans.iter().flat_map(|s| s.address()..s.address() + s.bytes())));
         }
-        // the engine's own bytes come first, whatever the block size
-        for block in [128, 256, 1000] {
-            let (mut host, mut done, mut seen) = ((0..=255).collect::<Vec<u8>>(), 0, Vec::new());
-            for _ in 0..4 {
-                let part = own(&mut host, &mut done, block);
-                assert!(part.len() <= block);
-                seen.extend_from_slice(part);
-            }
-            assert!(seen.iter().copied().eq(0..=255), "{block}");
-        }
         // caches of different sizes, as the indexer's beside K and V
         let mixed = Rows { caches: vec![at(8192, 4096), at(16384, 1024)], ..rows.clone() };
         assert_eq!(saved_spans(&live, &mixed, 9).unwrap()[2..], [at(8192, 2048), at(16384, 512)]);
@@ -1668,6 +1713,9 @@ mod tests {
         let card = |b: u64| move || Some(b);
         let fit = |ask, usable| fit_kept("test", ask, card(usable), plan).unwrap();
         assert_eq!(fit(8, 1000), 8, "a plan that fits keeps the ask");
+        let once = std::cell::Cell::new(0);
+        fit_kept("test", 8, card(1000), |n| { once.set(once.get() + 1); plan(n) }).unwrap();
+        assert_eq!(once.get(), 1, "and is made once");
         assert_eq!(fit(8, 160), 6, "it shrinks to what fits");
         assert_eq!(fit(8, 153), 4, "a padded count is checked whole");
         assert_eq!(fit(8, 105), 0, "down to none");
@@ -2532,6 +2580,34 @@ mod tests {
         assert!(Rows { chunk_rows: 1000, ..rows.clone() }.chunk_bytes().is_err());
         assert!(Rows { caches: vec![caches[0], caches[0]], ..rows.clone() }.chunk_bytes().is_err());
         assert!(rows.geometry(384, 0).is_err());
+    }
+
+    // Caches of several sizes (K and V beside an indexer's rows) park as one run: a chunk of the
+    // slot holds that chunk of every cache, one after another.
+    #[test]
+    fn caches_of_different_sizes_park_in_one_run() {
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap();
+        let chunk = [64 * 1024u64, 64 * 1024, 16 * 1024, 4 * 1024];
+        let caches: Vec<Span> = chunk.iter().map(|n| arena.persistent(4 * n, CACHE_LINE).unwrap()).collect();
+        let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
+        let ask = crate::prefix_park::Config { bytes: 1 << 20, rows: 1500, copy: Default::default() };
+        let plan = park_plan(&ask, &rows, 128, 4096, 4, 0, None).unwrap();
+        let all: u64 = chunk.iter().sum();
+        assert_eq!((plan.runs, plan.slot_rows(), plan.slot_bytes), (1, 2048, 2 * all + 4096));
+        let pool = arena.persistent(plan.bytes(), CACHE_LINE).unwrap();
+        let at = SlotLayout { base: pool.address(), plan };
+        for slot in 0..plan.slots as usize {
+            let mut next = at.slot_addr(slot).unwrap();
+            for c in 0..2 {
+                for (i, [from, to]) in chunk_pieces(&at, pool, &rows, slot, c).unwrap().into_iter().enumerate() {
+                    assert_eq!(from, caches[i].subspan(c * chunk[i], chunk[i]).unwrap());
+                    assert_eq!((to.address(), to.bytes()), (next, chunk[i]));
+                    next += chunk[i];
+                }
+            }
+            assert_eq!(next, at.slot_addr(slot).unwrap() + at.state_off());
+            assert!(chunk_pieces(&at, pool, &rows, slot, 2).is_err());
+        }
     }
 
     #[test]

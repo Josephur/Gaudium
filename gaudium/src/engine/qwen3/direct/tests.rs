@@ -44,6 +44,45 @@ pub(super) fn model_35b(fp8: bool) -> ModelSpec {
     ModelSpec { fp8_weights: fp8, ..crate::engine::moe::tests::qwen36_moe_spec() }
 }
 
+/// A block drafter of `[layers, hidden, inter, mask]` over the target's layers `taps`, at a context
+/// of `ctx` positions: two-sided attention over the last 2,048 positions.
+fn dflash2([layers, hidden, inter, mask]: [u64; 4], taps: &str, target: &ModelSpec, ctx: u64) -> Drafter {
+    let text = format!(
+        r#"{{"num_hidden_layers": {layers}, "hidden_size": {hidden}, "intermediate_size": {inter}, "vocab_size": 248320,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-06,
+        "rope_parameters": {{"rope_theta": 10000000}}, "sliding_window": 2048, "use_sliding_window": true, "is_causal": false,
+        "dflash_config": {{"block_size": 8, "mask_token_id": {mask}, "target_layer_ids": [{taps}],
+        "conv_group_size": 16, "conv_kernel_size": 2, "selector_rank": 256, "selector_top_k": 16}}}}"#
+    );
+    let mut d = Drafter::DFlash2(spec::dflash2::DFlash2Cfg::from_json(&text).unwrap());
+    d.plan(ctx).unwrap();
+    d.check_target(target).unwrap();
+    d
+}
+
+/// The mixture's: six layers over eight of the target's.
+pub(super) fn dflash2_35b(ctx: u64) -> Drafter {
+    dflash2([6, 2048, 6144, 248077], "1, 6, 11, 16, 22, 27, 32, 37", &model_35b(false), ctx)
+}
+
+/// The 27B's: five layers over five of the target's.
+pub(super) fn dflash2_27b(ctx: u64) -> Drafter {
+    dflash2([5, 5120, 17408, 248070], "5, 19, 33, 47, 61", &model(false).0, ctx)
+}
+
+/// The programs and the layout of a load of the mixture, with its drafter or without one.
+pub(super) fn load_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
+    let (s, program) = (model_35b(fp8), program_context(ctx));
+    if drafts {
+        let gs = drafter_graphs(&s, &dflash2_35b(ctx), program);
+        let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
+        return Ok((gs, l));
+    }
+    let gs = seed_graphs(&s, program);
+    let l = layout::Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+    Ok((gs, l))
+}
+
 #[test]
 fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     for fp8 in [false, true] {
@@ -58,6 +97,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             encoder: None,
             park: 0,
             lanes: None,
+            drafter: 0,
             counted: None,
         }
         .choices()
@@ -125,6 +165,7 @@ fn slab_owns_all_views_in_both_precisions() {
             encoder: None,
             park: 0,
             lanes: None,
+            drafter: 0,
             counted: None,
         }
         .choices()
@@ -168,12 +209,12 @@ fn slab_owns_all_views_in_both_precisions() {
             );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
-            assert!(parts.part_bytes("DSpine weights") > 0);
+            assert!(parts.part_bytes("drafter weights") > 0);
             assert!(parts.part_bytes("target KV") > 0);
             // the drafter's own layers are the drafter's, weights and K/V
             let own = |kv: bool| l.fields.iter().filter(|(n, f)| n.starts_with("D0_") && f.offset < l.state_end && (f.offset >= l.weight_bytes) == kv).map(|(_, f)| f.bytes).sum::<u64>();
-            assert!(own(false) > 0 && parts.part_bytes("DSpine weights") > 5 * own(false));
-            assert!(own(true) > 0 && parts.part_bytes("DSpine KV") >= 5 * own(true));
+            assert!(own(false) > 0 && parts.part_bytes("drafter weights") > 5 * own(false));
+            assert!(own(true) > 0 && parts.part_bytes("drafter KV") >= 5 * own(true));
             for category in 0..expected.len() {
                 let mut wrong = expected;
                 wrong[category] += 1;
@@ -790,19 +831,21 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     let dir: &std::path::Path = dir.as_ref();
     let mut short = vec![];
     // (`wide`: with the 512-row tiles a long BF16 load may leave out)
-    for (fp8, long, images, kv8, wide) in (0..32).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0)) {
-        if (kv8 && !long) || (!wide && (fp8 || !long)) {
+    for (fp8, long, images, kv8, wide, dflash2) in (0..64).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0)) {
+        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images {
             continue;
         }
         let (s, mut d) = model(fp8);
         if long {
             plan_context(&mut d, LONG)?;
         }
-        let mut gs = graphs(&s, &d);
+        let ctx = context(&d);
+        let mut gs = if dflash2 { drafter_graphs(&s, &dflash2_27b(ctx), program_context(ctx)) } else { graphs(&s, &d) };
+        let drafter = if dflash2 { commands::DFLASH2_WINDOWS } else { 0 };
         gs.retain(|(t, _)| wide || *t != 512);
-        let l = layout::Layout::plan_ctx(&gs, true, context(&d), kv8)?;
+        let l = layout::Layout::plan_ctx(&gs, true, ctx, kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, counted: None }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, drafter, counted: None }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -885,12 +928,12 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
-        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide}: {} of {billed} windows", windows.len());
+        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2}: {} of {billed} windows", windows.len());
         for w in &windows {
             eprintln!("  {}", w.join(" "));
         }
         if windows.len() > billed {
-            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images}: {billed} billed for {windows:#?}"));
+            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2}: {billed} billed for {windows:#?}"));
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));
@@ -922,7 +965,7 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, counted: None }
+            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: None }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
@@ -1194,6 +1237,41 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     assert!(engine::qualify(moe, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
 }
 
+/// The mixture runs alone, on one lane, in BF16 and FP8, and says what it cannot do yet.
+#[test]
+fn the_35b_is_admitted_for_text_without_a_drafter() {
+    use crate::engine::{fp8_graph::WeightPrecision, EngineConfig};
+    use crate::verified::IkMoeForm::{IkMoeDense, IkMoeRouted};
+    let asked = |change: &dyn Fn(&mut EngineConfig)| {
+        let mut cfg = seed_config(262_144, &[]);
+        (cfg.spec, cfg.precision) = (None, WeightPrecision::Bf16);
+        change(&mut cfg);
+        engine::qualify(model_35b(false), &cfg, "Qwen3").map(|m| m.fp8_weights)
+    };
+    assert_eq!(asked(&|_| ()), Ok(false));
+    assert_eq!(asked(&|c| (c.precision, c.moe_form) = (WeightPrecision::Fp8, IkMoeRouted)), Ok(true));
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 9] = [
+        (&|c| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8 weights"),
+        (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+        (&|c| c.lanes = 2, "several lanes"),
+        (&|c| c.vision_max_patches = 4096, "--no-vision"),
+        (&|c| c.embed_mode = true, "embeddings"),
+        (&|c| c.spec = seed_config(KV_CHUNK, &[7]).spec, "a drafter but DFlash2"),
+        (&|c| c.moe_form = IkMoeDense, "--moe-form dense"),
+        (&|c| c.moe_cache_mb = 1, "an expert cache"),
+        (&|c| c.moe_cache_host_mb = 1, "an expert cache"),
+    ];
+    for (change, why) in refused {
+        let e = asked(change).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    let mut other = model_35b(false);
+    other.n_experts = 128;
+    let mut cfg = seed_config(KV_CHUNK, &[]);
+    (cfg.spec, cfg.precision) = (None, WeightPrecision::Bf16);
+    assert!(engine::qualify(other, &cfg, "Qwen3").unwrap_err().contains("has no kernels for a model of"));
+}
+
 #[test]
 fn a_seed_request_is_the_loaded_width_or_true_k0() {
     use crate::dfusion::Tap;
@@ -1369,6 +1447,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         encoder: None,
                         park: 0,
                         lanes: None,
+                        drafter: 0,
                         counted: None,
                     };
                     for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
@@ -1380,7 +1459,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                             assert!(report.unclassified().is_empty());
                             assert_eq!(report.totals(), ledger);
                             assert_eq!(report.part_bytes("NIC readouts"), extra);
-                            for part in ["DSpine weights", "DSpine KV", "DSpine workspace"] {
+                            for part in ["drafter weights", "drafter KV", "drafter workspace"] {
                                 assert_eq!(report.part_bytes(part), 0, "{part}");
                             }
                             assert!(report.part_bytes("target weights") > 0);
@@ -1428,6 +1507,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         encoder: None,
         park: 0,
         lanes: None,
+        drafter: 0,
         counted: None,
     }
     .choices()
@@ -1595,7 +1675,7 @@ fn the_8b_reads_long_prompts_with_the_halved_attention() -> Result<()> {
 #[test]
 fn the_8b_plans_with_and_without_prompt_reuse() -> Result<()> {
     let (s, dc) = model_8b();
-    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+    for source in [engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) }, engine::Proposals::Plain] {
         let mut cfg = EngineConfig::new("model".into(), "kernels".into());
         (cfg.max_ctx, cfg.vision_max_patches) = (KV_CHUNK, 0);
         let mut plan = |slots: u64| -> Result<Vec<(u64, u64)>> {
@@ -1628,7 +1708,7 @@ fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
     let (s, mut dc) = model_8b();
     plan_context(&mut dc, ctx)?;
     let card = crate::engine::direct_hbm::limit()?;
-    for source in [engine::Proposals::DSpine { draft: "draft".into(), dc }, engine::Proposals::Plain] {
+    for source in [engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) }, engine::Proposals::Plain] {
         let plain = matches!(source, engine::Proposals::Plain);
         let (_, l) = source.layout(&s, ctx, true, true)?;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
@@ -1659,7 +1739,7 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     let (mut s, mut dc) = model(false);
     s.kv_dtype = crate::verified::KvDtype::KvFp8;
     plan_context(&mut dc, 4 * LONG)?;
-    let source = engine::Proposals::DSpine { draft: "draft".into(), dc };
+    let source = engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) };
     let mut cfg = EngineConfig::new("model".into(), "kernels".into());
     (cfg.max_ctx, cfg.vision_max_patches, cfg.prefix_slots, cfg.prefix_cache_asked) = (4 * LONG, 0, 1, true);
     cfg.park = Some(crate::prefix_park::Config { bytes: 15 << 30, rows: 100_000, copy: Default::default() });
@@ -1686,7 +1766,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
         s.kv_dtype = crate::verified::KvDtype::KvFp8;
     }
     plan_context(&mut dc, ctx)?;
-    let source = engine::Proposals::DSpine { draft: "draft".into(), dc };
+    let source = engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) };
     let mut cfg = EngineConfig::new("model".into(), "kernels".into());
     (cfg.max_ctx, cfg.prefix_slots, cfg.vision_max_patches) = (ctx, 1, 0);
     let made = std::cell::RefCell::new(std::collections::BTreeMap::new());
@@ -1766,7 +1846,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
 /// model with recurrent layers and one without, on one page of positions and on several.
 #[test]
 fn the_prompt_programs_leave_every_calibration_site() -> Result<()> {
-    for (s, _) in [model(false), model_8b()] {
+    for s in [model(false).0, model_8b().0, model_35b(false)] {
         for ctx in [KV_CHUNK, 2 * KV_CHUNK] {
             let gs = seed_graphs(&s, program_context(ctx));
             let l = layout::Layout::plan_seed_ctx(&gs, false, ctx, false)?;

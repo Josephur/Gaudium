@@ -33,7 +33,7 @@ export class McpClient {
       const r = await fetch(this.target(), { method: 'POST', headers: this.headers(), body: JSON.stringify(body), signal: ctl.signal });
       const sid = r.headers.get('Mcp-Session-Id'); if (sid) this.session = sid;
       if (notify) return null;
-      if (!r.ok) { const txt = await r.text().catch(() => ''); const e = new Error(`${this.s.name || this.s.url}: HTTP ${r.status}${txt ? ': ' + txt.slice(0, 200) : ''}`); e.status = r.status; e.body = txt; throw e; }
+      if (!r.ok) { const txt = await r.text().catch(() => ''); const e = new Error(`${this.s.name || this.s.url} ${answerText(r.status, txt)}`); e.status = r.status; e.body = txt; throw e; }
       const ct = r.headers.get('Content-Type') || '';
       let msg = null;
       if (ct.includes('text/event-stream')) {
@@ -85,12 +85,16 @@ export const isNetworkError = (e) => e instanceof TypeError || /Failed to fetch|
 export const isMixedContent = (pageOrigin, url) => /^https:/i.test(pageOrigin || '') && /^http:/i.test(url || '')
   && !/^http:\/\/(localhost|127(\.\d+){3}|\[::1\])(:\d+)?(\/|$)/i.test(url);
 
+// what a refused request says about the MCP server: a proxy's page in front of a server that is away is of no use to a reader
+export const answerText = (status, text) => ([502, 503, 504].includes(status) && !/^\s*\{/.test(text || '')
+  ? 'is not reachable: it is restarting or down.' : `answered with code ${status}${text ? ': ' + String(text).slice(0, 200) : ''}`);
+
 export function connectFailureText({ url, origin, proxyEnabled, viaProxy = false, probe = null }) {
   if (viaProxy) return `The page could not reach gaudium-server's proxy for ${url}. Check that gaudium-server is running.`;
   if (isMixedContent(origin, url)) {
     const lines = [`This page is open over HTTPS and ${url} is plain HTTP: a browser does not let an HTTPS page call a plain-HTTP address, whatever the MCP server allows.`];
     if (probe && probe.ok) lines.push('Through gaudium-server\'s proxy it answers.');
-    else if (probe && probe.status) lines.push(`Through gaudium-server's proxy it answers HTTP ${probe.status}${probe.message ? `: ${probe.message}` : ''}.`);
+    else if (probe && probe.status) lines.push(`Through gaudium-server's proxy it ${answerText(probe.status, probe.message).replace(/\.$/, '')}.`);
     else if (probe && probe.unreachable) lines.push(`gaudium-server's proxy cannot reach it${probe.message ? ` (${probe.message})` : ''}: check its address and that it is running.`);
     else if (probe && probe.proxyError) lines.push(`gaudium-server's proxy did not try it: ${probe.message}.`);
     lines.push(proxyEnabled ? 'Tick "Use the server proxy" for this server: gaudium-server then connects instead of the browser.'
@@ -102,7 +106,7 @@ export function connectFailureText({ url, origin, proxyEnabled, viaProxy = false
     '2. The server sends no CORS headers, so the browser hides its answer.',
     '3. The server cannot be reached from this browser (address, port, firewall).'];
   if (probe && probe.ok) lines.push('Through gaudium-server\'s proxy it answers, so it is up: cause 1 or 2. Allow the origin, or use the server proxy for it.');
-  else if (probe && probe.status) lines.push(`Through gaudium-server's proxy it answers HTTP ${probe.status}${probe.message ? `: ${probe.message}` : ''}.`);
+  else if (probe && probe.status) lines.push(`Through gaudium-server's proxy it ${answerText(probe.status, probe.message).replace(/\.$/, '')}.`);
   else if (probe && probe.unreachable) lines.push(`gaudium-server's proxy cannot reach it either${probe.message ? ` (${probe.message})` : ''}: cause 3 is likely.`);
   else if (probe && probe.proxyError) lines.push(`gaudium-server's proxy did not try it: ${probe.message}.`);
   lines.push(proxyEnabled ? 'Or tick "Use the server proxy" for this server: gaudium-server then connects instead of the browser.'

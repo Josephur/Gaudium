@@ -162,6 +162,8 @@ pub struct XferStats {
     pub copy_s: f64,
     /// Host time waiting for the link.
     pub wait_s: f64,
+    /// Thread time spent on checksums, summed over the threads that ran beside the transfers.
+    pub sum_s: f64,
 }
 
 impl XferStats {

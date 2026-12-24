@@ -59,7 +59,7 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::verified::{BackendState, CsState, ReqEvent};
-use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe};
+use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe, NEVER_GONE};
 use crate::vision::VisionSpec;
 
 mod a2ui;
@@ -86,6 +86,7 @@ mod weight_control;
 mod ghost;
 mod jinja;
 mod lane_launches;
+mod load_origin;
 mod lanes;
 pub mod loop_guard;
 mod mcp_client;
@@ -547,6 +548,8 @@ struct EngineSlot {
     /// or the switch ends (reported as `switching_to`; decides nothing).
     disabled_taps: std::collections::BTreeMap<usize, u8>,
     loaded_taps_off: u8,
+    /// The load that runs or ran last, and who asked for it (decides nothing).
+    loads: load_origin::Loads,
     switching_for: Option<usize>,
     last_warmup_s: Option<f64>,
     last_live_json: Option<String>,
@@ -1001,7 +1004,7 @@ impl AppState {
                 .join(","),
             jq_list(&selectable),
             facts.drafter.is_some(),
-            jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
+            jq(&format!("gaudium-rust {}", crate::version())),
             m.ctx_budget.total,
             m.ctx_budget.slots,
             m.max_ctx,
@@ -1043,7 +1046,7 @@ impl AppState {
             jq(&loaded),
             greedy_only.iter().map(|g| jq(g)).collect::<Vec<_>>().join(","),
             jq_list(&selectable),
-            jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
+            jq(&format!("gaudium-rust {}", crate::version())),
             jq(state_str),
         )
     }
@@ -1076,6 +1079,7 @@ impl AppState {
             _ => 0,
         };
         let admin_parked = s.admin_parked;
+        let load = s.loads.json(|i| self.models[i].id.clone());
         let switches = s.switches;
         let last_switch_s = s.last_switch_s;
         let last_warmup_s = s.last_warmup_s;
@@ -1193,7 +1197,7 @@ impl AppState {
              \"expected_ready_s\":{expected_ready},\"last_warmup_s\":{warmup_val},\"last_start_to_ready_s\":{warmup_val},\
              \"last_error\":{},\"info\":{info},\
              \"hold\":{hold},\"switch_hold_left_s\":{switch_hold_left_s},\"admin_parked\":{admin_parked},\"running\":{active_reqs},\"residency\":\"swap\",\"resident\":{},\
-             \"switching_to\":{},\"switches\":{switches},\"last_switch_s\":{},\"models\":{models_arr},\
+             \"switching_to\":{},\"load\":{load},\"switches\":{switches},\"last_switch_s\":{},\"models\":{models_arr},\
              \"card\":{{\"owner\":{owner},\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_jobs}}}{card_queue}}}",
             jq(state_str),
             jq(&detail),
@@ -1507,7 +1511,7 @@ impl AppState {
             self.cfg.ui_dir.is_some(),
             jq(m.chat.as_ref().map_or("", |t| t.token("bos_token"))),
             jq(m.chat.as_ref().map_or("<|im_end|>", |t| t.token("eos_token"))),
-            jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
+            jq(&format!("gaudium-rust {}", crate::version())),
             self.proxy.enabled(),
             a2ui::capabilities_json(self.cfg.a2ui, false),
             self.cfg.xray,
@@ -1551,8 +1555,17 @@ impl AppState {
                 crate::engine::option_support::LoadOption::CacheRam,
             )
             .is_ok();
-        let cache_ram = match self.host_cache.as_ref().filter(|_| takes_ram) {
-            Some(c) => {
+        // (a Direct worker's prompts are in its own store, within this server's budget)
+        let own = {
+            let s = self.slot.lock().unwrap();
+            s.prefix.filter(|_| matches!(&s.lifecycle, Lifecycle::Ready(r) if *r == idx)).and_then(|p| p.host)
+        };
+        let cache_ram = match (own, self.host_cache.as_ref().filter(|_| takes_ram)) {
+            (Some(own), _) => {
+                let (store, facts) = own.get();
+                readout::cache_ram_json(&store, Some(&facts))
+            }
+            (None, Some(c)) => {
                 let facts = {
                     let s = self.slot.lock().unwrap();
                     match (&s.lifecycle, s.host_tier) {
@@ -1562,7 +1575,7 @@ impl AppState {
                 };
                 readout::cache_ram_json(&c.stats(), facts.as_ref())
             }
-            None => "null".to_string(),
+            (None, None) => "null".to_string(),
         };
         out.push_str(&format!(",\"cache_ram\":{cache_ram}"));
         if include_router && self.models.len() > 1 {
@@ -1740,6 +1753,8 @@ impl AppState {
                 return Err("cannot switch resident model while a request is active".into());
             }
             need_drop_prev = s.engine.is_some();
+            let by = s.loads.begin(target_idx, force_unpark);
+            eprintln!("[server] loading model '{}', asked by {}", self.models[target_idx].id, by.words());
             if need_drop_prev {
                 s.lifecycle = Lifecycle::Stopping;
                 s.switching_for = Some(target_idx);
@@ -1811,6 +1826,7 @@ impl AppState {
             let mut s = self.slot.lock().unwrap();
             s.lifecycle = Lifecycle::Failed(e.clone());
             s.switching_for = None;
+            s.loads.end(&e);
             s.detail = format!("load refused: {e}");
             s.since = Instant::now();
             drop(s);
@@ -1916,6 +1932,7 @@ impl AppState {
         s.resident_idx = Some(target_idx);
         s.lifecycle = Lifecycle::Ready(target_idx);
         s.switching_for = None;
+        s.loads.end("");
         s.detail = format!("{} ready ({:.1}s init)", m.id, dt);
         s.since = Instant::now();
         s.last_activity = Instant::now();
@@ -1937,6 +1954,7 @@ impl AppState {
     }
 
     fn finish_failed_load(&self, e: String, td_err: Option<String>, context: &str) -> String {
+        eprintln!("[server] {context}: {e}");
         if let Some(td) = td_err {
             let full = format!("{context} ({e}): {td}");
             self.record_teardown_failure(&full);
@@ -1948,6 +1966,7 @@ impl AppState {
         s.facts = None;
         s.lifecycle = Lifecycle::Failed(e.clone());
         s.switching_for = None;
+        s.loads.end(&e);
         s.detail = format!("load failed: {e}");
         s.since = Instant::now();
         drop(s);
@@ -1968,6 +1987,7 @@ impl AppState {
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(full.to_string());
             s.switching_for = None;
+            s.loads.end(full);
             s.detail = format!("card teardown failed: {full}");
             s.since = Instant::now();
             s.hbm_bytes = None;
@@ -2291,6 +2311,9 @@ fn planned_drafter_of(
     match family {
         Some(ModelFamily::MuseGlimmer) => return Some((Some(dir.clone()), "dflash2", vec![15])),
         Some(ModelFamily::Qwen4Moe) => return Some((Some(dir.clone()), "dflash2", vec![7])),
+        Some(ModelFamily::Qwen35Dense) if crate::engine::qwen3::spec::dflash2::DFlash2Cfg::names_itself(dir) => {
+            return Some((Some(dir.clone()), "dflash2", vec![7]));
+        }
         Some(ModelFamily::Qwen35Dense) => {
             let widths = if cfg.draft_k.is_empty() { vec![7, 15] } else { cfg.draft_k.clone() };
             return Some((Some(dir.clone()), "dspine", widths));
@@ -2790,16 +2813,14 @@ fn vision_plan_of(
     if own_patches.is_none() && own_device.is_none() && !cfg.vision {
         return None;
     }
-    if let Ok(mt) = ModelText::open(dir) {
-        if let Ok(spec) = mt.spec() {
-            if embed_settings_of(cfg, id, &spec).is_ok_and(|(is_emb, _, _)| is_emb) {
-                return None;
-            }
-        }
+    // (only the Direct engine embeds images)
+    let embeds = ModelText::open(dir).and_then(|mt| mt.spec()).is_ok_and(|spec| embed_settings_of(cfg, id, &spec).is_ok_and(|(on, ..)| on));
+    if embeds && own.is_none_or(|o| o.direct_family.is_none()) {
+        return None;
     }
     // vision: a checkpoint with a tower, or a GGUF model with a projector file beside it
     let spec = crate::vision::model_with_tower(dir)?;
-    if !engine_runs_tower(spec.family) {
+    if !engine_runs_tower(spec.family) && !(embeds && spec.family == ModelFamily::Qwen3) {
         return None;
     }
     let drafter = planned_drafter_of(cfg, id).map(|(_, kind, _)| kind);
@@ -3137,6 +3158,12 @@ fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a Direct worker process serves `id` (`server/direct/aliases.rs`, `prepare`), never a graph engine.
+// TODO(rusty-bends-overhaul): an alias passes the V2 geometry check unchecked only if no graph engine can load it.
+fn is_direct_alias(cfg: &ServerConfig, id: &str) -> bool {
+    cfg.per_model.iter().any(|(own, o)| own == id && o.direct_family.is_some())
+}
+
 fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
     use crate::engine::mme_moe::{bucket_target_allowed, v2_model};
     if cfg.mock_engine.is_some() {
@@ -3145,7 +3172,8 @@ fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
     let mut ids = Vec::new();
     for m in &cfg.models {
         let spec = crate::engine::model_spec(&m.dir).map_err(|e| format!("model '{}': {e}", m.id))?;
-        if !bucket_target_allowed(&spec, serves_several_models(cfg)) {
+        // A Direct worker takes neither this flag nor the graph path's expert windows.
+        if !is_direct_alias(cfg, &m.id) && !bucket_target_allowed(&spec, serves_several_models(cfg)) {
             return Err(format!("model '{}': incompatible with --mme-buckets-v2", m.id));
         }
         if v2_model(&spec) {
@@ -3441,8 +3469,13 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
             }
         }
         let max_ctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
-        let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
+        let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
+        // the graph engine of Gemma 4 reads images only
+        let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
+        if let Some(v) = vision.as_mut().filter(|_| !direct && spec.family == ModelFamily::Gemma4) {
+            v.spec.video = None;
+        }
         if vision.is_none() && spec.has_vision && engine_runs_tower(spec.family) && cfg.vision {
             if let Some((_, kind, _)) =
 planned_drafter_of(&cfg, &entry.id).filter(|d| {
@@ -3477,7 +3510,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             );
         }
         let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
-        if is_embedding {
+        // (a Direct owner states the formats it embeds in itself)
+        if is_embedding && cfg.per_model.iter().all(|(id, own)| *id != entry.id || own.direct_family.is_none()) {
             let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
             crate::engine::fp8_graph::require_bf16(&plan, "embedding")
                 .map_err(|e| format!("model '{}': {e}", entry.id))?;
@@ -3621,6 +3655,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             last_switch_s: None,
             disabled_taps: Default::default(),
             loaded_taps_off: 0,
+            loads: Default::default(),
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -3714,7 +3749,10 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         thread::Builder::new()
             .name("gaudium-eager-load".into())
             .spawn(move || {
-                if let Err(e) = st.ensure_loaded(0, true) {
+                st.slot.lock().unwrap().loads.ask(0, load_origin::By::Start, None);
+                let loaded = st.ensure_loaded(0, true);
+                st.slot.lock().unwrap().loads.answered(0, &loaded);
+                if let Err(e) = loaded {
                     eprintln!("[server] initial model load failed: {e}");
                 }
                 let _ = trim_start.send(());
@@ -4822,6 +4860,11 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
         write_json(stream, 200, &setup::catalog(state));
         return;
     }
+    // a name this server does not have never loads another model in its place
+    if let Some(name) = model.filter(|m| !m.is_empty() && state.model_named(m).is_none()) {
+        write_error(stream, 400, "invalid_request_error", &format!("no model '{name}'"));
+        return;
+    }
     let idx = state.find_model(model);
     let selection = if let Some(value) = val.get("disabled_taps") {
         let Some(bits) = value.as_u64().filter(|&b| b <= 7 && action == "load"
@@ -4856,11 +4899,16 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
                     }
                     s.admin_parked = false;
                 }
+                let client = load_origin::client_tag(val.get("client").and_then(|v| v.as_str()));
+                let by = if client.is_some() { load_origin::By::Screen } else { load_origin::By::Program };
+                s.loads.ask(idx, by, client);
             }
             state.publish_engine_event();
             let st_clone = Arc::clone(state);
             thread::spawn(move || {
-                let _ = st_clone.switch_to(idx);
+                let loaded = st_clone.switch_to(idx);
+                st_clone.slot.lock().unwrap().loads.answered(idx, &loaded);
+                st_clone.publish_engine_event();
             });
             Ok(format!("loading {}", state.models[idx].id))
         }
@@ -5049,7 +5097,7 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         }
     };
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let pass = DecodePass::Routed(&state.media);
+    let pass = DecodePass::Routed(&state.media, NEVER_GONE);
     let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(pass)) {
         Ok(x) => x,
         Err(e) => {
@@ -5080,8 +5128,8 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
             c.images,
             c.videos,
             c.tokens,
-            clips.len(),
-            clips.iter().map(|c| c.tokens).sum::<usize>()
+            clips.heard().count(),
+            clips.heard().map(|c| c.tokens).sum::<usize>()
         ),
     );
 }
@@ -5888,31 +5936,52 @@ fn prepare_prompt(
 }
 
 fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, String> {
-    // a clip for a model that takes none is refused before its template sees the part
-    if m.audio.is_none() && chat::has_audio_parts(body) {
-        return Err(if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
-            "this model is served without audio input (--audio-max-tokens 0, or without its image path)".into()
-        } else {
-            "audio input is not supported by this model".into()
-        });
+    // an image, a video or a clip the model does not take is settled before its template sees the part
+    let without = chat::without_untaken(body, &untaken(m))?;
+    let (body, told) = without.as_ref().map_or((body, &[][..]), |(b, told)| (b, told));
+    let mut prompt = if m.qwen4_protocol {
+        chat::render_qwen4_chat(&m.format, body)?
+    } else {
+        // a marker someone typed is text: only the template's own are an attachment's place
+        typed_markers::Markers::of(m).render(body, |body| match &m.chat {
+            Some(t) => chat::render_chat(t, body),
+            None => render_builtin(m, body),
+        })?
+    };
+    prompt.ignored.extend_from_slice(told);
+    Ok(prompt)
+}
+
+/// The media the model does not take, and the refusal of each.
+fn untaken(m: &RegisteredModel) -> chat::Untaken {
+    if m.chat.is_none() && !m.qwen4_protocol {
+        let why = |what: &str| Some(format!("this model has no chat template, and the built-in text template takes no {what}"));
+        return chat::Untaken { visual: why("images or videos"), audio: why("audio") };
     }
-    if m.qwen4_protocol {
-        return chat::render_qwen4_chat(&m.format, body);
+    chat::Untaken {
+        visual: m.vision.is_none().then(|| no_vision(m)),
+        audio: m.audio.is_none().then(|| no_audio(m)),
     }
-    // a marker someone typed is text: only the template's own are an attachment's place
-    typed_markers::Markers::of(m).render(body, |body| match &m.chat {
-        Some(t) => chat::render_chat(t, body),
-        None => render_builtin(m, body),
-    })
+}
+
+fn no_vision(m: &RegisteredModel) -> String {
+    if m.spec.has_vision {
+        "this model is served without its vision tower (text only)".into()
+    } else {
+        "this model takes no images or videos (text only)".into()
+    }
+}
+
+fn no_audio(m: &RegisteredModel) -> String {
+    if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
+        "this model is served without audio input (--audio-max-tokens 0, or without its image path)".into()
+    } else {
+        "audio input is not supported by this model".into()
+    }
 }
 
 /// The prompt of a model without a chat template of its own.
 fn render_builtin(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, String> {
-    if chat::has_media_parts(body) {
-        return Err(
-            "this model has no chat template, and the built-in text template takes no images or videos".into(),
-        );
-    }
     let text = build_model_chat_prompt(m, body, m.spec.family == ModelFamily::Qwen35Dense)?;
     let reasoning_open = match (
         text.rfind(&m.format.think_open),
@@ -5953,7 +6022,7 @@ fn tokenize_prompt(
     m: &RegisteredModel,
     prompt: &ChatPrompt,
     with_pixels: bool,
-) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+) -> Result<(Vec<i32>, Option<RequestMedia>, audio_in::RequestClips), String> {
     tokenize_prompt_with_media(m, prompt, with_pixels, None)
 }
 
@@ -5962,22 +6031,18 @@ fn tokenize_prompt_with_media(
     prompt: &ChatPrompt,
     with_pixels: bool,
     media_rt: Option<DecodePass<'_>>,
-) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+) -> Result<(Vec<i32>, Option<RequestMedia>, audio_in::RequestClips), String> {
     // audio clips: decoded here (their features are small), their runs written into the text
-    let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
-    let visual: Vec<crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
+    let audio_refs: Vec<&crate::vision::media::MediaPart> = prompt.media.iter().filter(|r| r.is_audio()).collect();
+    let visual: Vec<crate::vision::media::MediaPart> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
     if let Some(segs) = &prompt.segments {
         return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
     }
     let (clips, text) = if audio_refs.is_empty() {
-        (Vec::new(), std::borrow::Cow::Borrowed(prompt.to_expand()))
+        (audio_in::RequestClips::default(), std::borrow::Cow::Borrowed(prompt.to_expand()))
     } else {
         let Some(serve) = &m.audio else {
-            return Err(if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
-                "this model is served without audio input (--audio-max-tokens 0, or without its image path)".to_string()
-            } else {
-                "audio input is not supported by this model".to_string()
-            });
+            return Err(no_audio(m));
         };
         let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
         let clips = audio_in::prepare_clips(&audio_refs, serve, &limits)?;
@@ -5988,11 +6053,7 @@ fn tokenize_prompt_with_media(
         return Ok((prompt.encode(&m.tokenizer, &text), None, clips));
     }
     let Some(serve) = &m.vision else {
-        return Err(if m.spec.has_vision {
-            "this model is served without its vision tower (text only)".to_string()
-        } else {
-            "this model takes no images or videos (text only)".to_string()
-        });
+        return Err(no_vision(m));
     };
     let media = RequestMedia::prepare_pass(&visual, serve, with_pixels, media_rt)?;
     let text = media.expand_text(&text)?;
@@ -6007,17 +6068,17 @@ fn tokenize_prompt_with_media(
 fn tokenize_segments(
     m: &RegisteredModel,
     segs: &[crate::model_text::qwen4_chat::Qwen4Segment],
-    audio_refs: &[&crate::vision::media::MediaRef],
-    visual: &[crate::vision::media::MediaRef],
+    audio_refs: &[&crate::vision::media::MediaPart],
+    visual: &[crate::vision::media::MediaPart],
     with_pixels: bool,
     media_rt: Option<DecodePass<'_>>,
-) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+) -> Result<(Vec<i32>, Option<RequestMedia>, audio_in::RequestClips), String> {
     let mut segs = segs.to_vec();
     let clips = if audio_refs.is_empty() {
-        Vec::new()
+        audio_in::RequestClips::default()
     } else {
         let Some(serve) = &m.audio else {
-            return Err("audio input is not supported by this model".to_string());
+            return Err(no_audio(m));
         };
         let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
         let clips = audio_in::prepare_clips(audio_refs, serve, &limits)?;
@@ -6031,11 +6092,7 @@ fn tokenize_segments(
         return Ok((encode(&segs), None, clips));
     }
     let Some(serve) = &m.vision else {
-        return Err(if m.spec.has_vision {
-            "this model is served without its vision tower (text only)".to_string()
-        } else {
-            "this model takes no images or videos (text only)".to_string()
-        });
+        return Err(no_vision(m));
     };
     let media = RequestMedia::prepare_pass(visual, serve, with_pixels, media_rt)?;
     expand_control_segments(&mut segs, |t| media.expand_text(t))?;
@@ -6072,15 +6129,21 @@ fn expand_control_segments(
 }
 
 /// Turns a request's binary documents into their text (`documents.rs`): Messages `document`
-/// blocks (`messages`) or chat `file` parts. A document `url` is fetched only through the MCP
+/// blocks, chat `file` parts or Responses `input_file` parts. An uploaded file (`file_id`) becomes
+/// inline data first (`files.rs`), so it is read like an inline one. A document `url` is fetched only through the MCP
 /// proxy's rules (`McpProxy::fetch`), and only when the proxy is on. Returns the fields accepted
-/// but not applied.
+/// but not applied, and the files of earlier messages left out because they cannot be read.
 fn expand_documents(
     state: &AppState,
     req: &HttpRequest,
     val: &mut JsonValue,
     shape: DocShape,
 ) -> Result<Vec<String>, String> {
+    let mut told = match shape {
+        DocShape::Messages => files::resolve_messages(state, req, val),
+        DocShape::Chat => files::resolve_chat(state, req, val),
+        DocShape::Responses => files::resolve_responses(state, req, val),
+    }?;
     // one verdict on the request's key, hosts and site decides a document fetch, as it decides
     // a page's request through the proxy and a request of the MCP connector: the proxy's gate
     // (`px_gate`, in `McpProxy::fetch`), which also refuses it when the proxy is off
@@ -6099,11 +6162,12 @@ fn expand_documents(
         fetch: Some(&fetch),
         page_images,
     };
-    match shape {
+    told.extend(match shape {
         DocShape::Messages => documents::expand_messages(val, &ctx),
-        DocShape::Chat => documents::expand_chat(val, &ctx).map(|()| Vec::new()),
-        DocShape::Responses => documents::expand_responses(val, &ctx).map(|()| Vec::new()),
-    }
+        DocShape::Chat => documents::expand_chat(val, &ctx),
+        DocShape::Responses => documents::expand_responses(val, &ctx),
+    }?);
+    Ok(told)
 }
 
 /// The API shape of a request whose documents are expanded (`expand_documents`).
@@ -6126,22 +6190,19 @@ fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mu
     };
     // fields this server does not apply: reported in the reply, or refused when ignoring them
     // would change the reply without a sign (`chat_fields`)
-    let ignored = match chat_fields::check(&val) {
+    let mut ignored = match chat_fields::check(&val) {
         Ok(ignored) => ignored,
         Err(r) => {
             write_param_error(stream, 400, "invalid_request_error", &r.field, &r.message);
             return;
         }
     };
-    // an uploaded file becomes inline file data first, so a PDF named by `file_id` is read as
-    // its text layer like an inline one
-    if let Err(e) = files::resolve_chat(state, req, &mut val) {
-        write_error(stream, 400, "invalid_request_error", &e);
-        return;
-    }
-    if let Err(e) = expand_documents(state, req, &mut val, DocShape::Chat) {
-        write_error(stream, 400, "invalid_request_error", &e);
-        return;
+    match expand_documents(state, req, &mut val, DocShape::Chat) {
+        Ok(told) => ignored.extend(told),
+        Err(e) => {
+            write_error(stream, 400, "invalid_request_error", &e);
+            return;
+        }
     }
     run_chat(state, &val, stream, Api::Chat, ignored, fusion_admission, None);
 }
@@ -6158,10 +6219,6 @@ fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) 
         api.error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
-    if let Err(e) = files::resolve_messages(state, req, &mut val) {
-        api.error(stream, 400, "invalid_request_error", &e);
-        return;
-    }
     let ignored = match expand_documents(state, req, &mut val, DocShape::Messages) {
         Ok(i) => i,
         Err(e) => {
@@ -6189,10 +6246,6 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
         api.error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
-    if let Err(e) = files::resolve_messages(state, req, &mut val) {
-        api.error(stream, 400, "invalid_request_error", &e);
-        return;
-    }
     let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
     let rendered = expand_documents(state, req, &mut val, DocShape::Messages)
         .and_then(|_| anthropic::translate(&val))
@@ -6208,7 +6261,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
                 )));
             }
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
-            Ok(tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
+            Ok(tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media, NEVER_GONE)))
                 .map(|(ids, _, _)| ids.len())?)
         });
     match rendered {
@@ -6227,14 +6280,14 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
         api.error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
-    // `input_file` parts: an uploaded file becomes inline file data first, then a PDF (or a
-    // text file) becomes its text, as in the other APIs; the response store keeps the text
-    let expanded = files::resolve_responses(state, req, &mut val)
-        .and_then(|()| expand_documents(state, req, &mut val, DocShape::Responses));
-    if let Err(e) = expanded {
-        api.error(stream, 400, "invalid_request_error", &e);
-        return;
-    }
+    // `input_file` parts become their text, as in the other APIs; the response store keeps the text
+    let told = match expand_documents(state, req, &mut val, DocShape::Responses) {
+        Ok(told) => told,
+        Err(e) => {
+            api.error(stream, 400, "invalid_request_error", &e);
+            return;
+        }
+    };
     let id = match responses::new_response_id() {
         Ok(id) => id,
         Err(e) => {
@@ -6243,7 +6296,7 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
         }
     };
     let store_on = state.responses.limits().entries > 0;
-    let t = match responses::translate(&val, &id, &|pid| state.responses.get(pid), store_on) {
+    let mut t = match responses::translate(&val, &id, &|pid| state.responses.get(pid), store_on) {
         Ok(t) => t,
         Err(r) => {
             write_json(
@@ -6254,6 +6307,7 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
             return;
         }
     };
+    t.ignored.extend(told);
     if let Err(e) = state.responses.begin(&id, t.head) {
         write_json(stream, 503, &responses::error_json(&e, "server_error", None));
         return;
@@ -6277,9 +6331,7 @@ fn handle_responses_count(state: &AppState, req: &HttpRequest, stream: &mut Conn
         api.error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
-    let expanded = files::resolve_responses(state, req, &mut val)
-        .and_then(|()| expand_documents(state, req, &mut val, DocShape::Responses));
-    if let Err(e) = expanded {
+    if let Err(e) = expand_documents(state, req, &mut val, DocShape::Responses) {
         api.error(stream, 400, "invalid_request_error", &e);
         return;
     }
@@ -6304,7 +6356,7 @@ fn handle_responses_count(state: &AppState, req: &HttpRequest, stream: &mut Conn
     }
     // image and video sizes come from the files' headers: no pixels are decoded for a count
     let counted = prepare_prompt(state.cfg.a2ui, m, &t.chat).and_then(|p| {
-        tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
+        tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media, NEVER_GONE)))
             .map(|(ids, _, _)| ids.len())
     });
     match counted {
@@ -6692,12 +6744,11 @@ fn run_chat(
     // CPU media can be prepared before admission. A hardware decoder must
     // borrow the resident context, so only probe sizes in that case. Never
     // supply an unbound decoder to a pixel-producing pass.
-    // A Direct worker has no resident decoder context in the parent.
-    let device_media = !state.is_direct(idx) && !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
-        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media)
+    let device_media = !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
+        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media, state.is_direct(idx))
     });
     let pass = if device_media {
-        DecodePass::Routed(&state.media)
+        DecodePass::Routed(&state.media, NEVER_GONE)
     } else {
         DecodePass::Cpu(&state.media)
     };
@@ -6709,9 +6760,8 @@ fn run_chat(
             return;
         }
     };
-    // an image that is too large is left out with a note to the model, not refused: a refusal
-    // would repeat on every later turn of the conversation
-    for l in media.iter().flat_map(RequestMedia::left_out) {
+    // a part that is left out has a note to the model in its place (`MediaPart::unusable`)
+    for l in media.iter().flat_map(RequestMedia::left_out).chain(audio.left_out()) {
         eprintln!("[server] {l}");
         ignored.push(l.to_string());
     }
@@ -6733,7 +6783,7 @@ fn run_chat(
             ids: prompt_ids,
             media,
             device_media,
-            audio,
+            audio: audio.into_heard(),
             req_max,
             ignored,
         },
@@ -7489,15 +7539,16 @@ fn run_prompt(
         }
         request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed)
     };
-    if let Err(e) = needs_turn
-        .then(|| -> Result<(), String> {
+    if let Err((status, e)) = needs_turn
+        .then(|| -> Result<(), (u16, String)> {
+            let busy = |e: String| (503, e);
             if turn.is_none() {
-                return Err("request lost its card turn".into());
+                return Err(busy("request lost its card turn".into()));
             }
-            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled)?;
+            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled).map_err(busy)?;
             if device_media && !request_cancelled() {
-                let sized = media.as_ref().ok_or("missing media sizes at admission")?;
-                let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized)?;
+                let sized = media.as_ref().ok_or_else(|| busy("missing media sizes at admission".into()))?;
+                let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized, &gave_up)?;
                 media_host_ms += pixels.host_ms;
                 media = Some(pixels);
             }
@@ -7523,9 +7574,9 @@ fn run_prompt(
             ),
         );
         if stream_mode {
-            stream_fail(&mut resp_start, 503, &e);
+            stream_fail(&mut resp_start, status, &e);
         } else {
-            api.error(stream, 503, "unavailable_error", &e);
+            api.error(stream, status, if status == 503 { "unavailable_error" } else { "invalid_request_error" }, &e);
         }
         return;
     }

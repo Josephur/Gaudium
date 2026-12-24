@@ -47,7 +47,7 @@ pub(super) const SLICE: U32Slice = U32Slice {
 /// The widths of a grouped pass above 64 rows.
 // TODO(rusty-bends-overhaul): a pass of any of these has at most the 1,024 slots of the wide
 // grouping program, with slots of 32 or 64 rows.
-pub(super) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
+pub(crate) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
 
 // TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
 // every wide width to the authenticated wide object.

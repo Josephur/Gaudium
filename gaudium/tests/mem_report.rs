@@ -717,14 +717,15 @@ fn every_live_engine_wires_mem_report_into_load() {
             "direct_batch_worker" => {
                 assert!(src.contains("proxy.ledger == mem_report.totals()"));
                 assert!(src.contains("S::open_with_parent("));
-                // The lanes of Qwen3 live in a one-lane load, which opens the card for them.
+                // The lanes of both live in a one-lane load, which opens the card for them.
                 for (family, opener, open, reports) in [
                     ("qwen3", "runtime.rs", "engine::serve_lanes(", ["LiveReporter::for_active_device(", "engine::publish(&report, &live)"]),
-                    ("qwen4", "multi/batch.rs", "Q4BatchLaneServer::open_with_parent", ["direct_owner::Owner::open("; 2]),
+                    ("qwen4", "multi/live/lanes.rs", "lanes::serve(", ["LiveReporter::for_active_device(", "setup.report.publish_live(&live)"]),
                 ] {
                     let dir = engine_dir.join(family).join("direct");
                     let adapter = fs::read_to_string(dir.join("batch_worker.rs")).unwrap();
-                    assert!(adapter.contains("direct_batch_worker::start_with_grant("));
+                    // (lanes that draft name their widths beside the grant)
+                    assert!(["start_with_grant(", "start_featured("].iter().any(|f| adapter.contains(&format!("direct_batch_worker::{f}"))));
                     assert!(adapter.contains(open));
                     let opener = fs::read_to_string(dir.join(opener)).unwrap();
                     assert!(reports.iter().all(|r| opener.contains(r)), "{family} must report in the opener");

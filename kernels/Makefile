@@ -5,7 +5,8 @@
 #   make -j"$(nproc)" qwen3   Build the minimal Qwen3-8B kernel subset + libgaudium_tpc.so
 #   make glue                 Build only the Synapse Graph Compiler glue plugins
 #   make clean                Remove built kernel artifacts in $(KDIR)
-#   make sim-run              Run kernels on the SDK's TPC simulator against host references (no card; docs/kernel-sim.md)
+#   make sim-run              Run kernels on the SDK's TPC simulator against host references (no card; docs/kernel-sim.md);
+#                             SIM_CASES="attn_vpair ..." runs only these cases
 
 SHELL      := /bin/bash
 ROOT       := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -58,11 +59,14 @@ HABANA_TOOLS ?= /usr/lib/habanatools
 $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
+# the objects of vit_clip, ga_audio, direct_shortlist and draft_fp8, read by name (sim_check says which one is missing)
+SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_gelu ga_gelu_clip vit_join_clip vit_join_wide_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
+  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_shortlist1 direct_shortlist2 df_conv dg_ungroup mg_rmsnorm)
 sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
          $(ATTN_COLS_OBJS) $(VIT_OBJS) \
-         $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o \
-         $(KDIR)/attn_softmax16_bf_gaudi2.o $(KDIR)/attn_softmax16_ring_gaudi2.o \
-         $(KDIR)/attn128_combine_vp_gaudi2.o $(KDIR)/attn128_combine_vp_acc_gaudi2.o \
+         $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o $(KDIR)/mg_attn_prep_v8_gaudi2.o \
+         $(KDIR)/attn_softmax16_bf_gaudi2.o $(KDIR)/attn_softmax16_ring_gaudi2.o $(KDIR)/attn_softmax8_gaudi2.o $(KDIR)/attn_softmax8_ring_gaudi2.o $(KDIR)/attn_softmax16poly_gaudi2.o \
+         $(KDIR)/attn128_combine_vp_gaudi2.o $(KDIR)/attn128_combine_vp_acc_gaudi2.o $(KDIR)/attn128_combine_vp_oct_gaudi2.o \
          $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o \
          $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o \
          $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o $(KDIR)/gdn_f32v_gaudi2.o $(KDIR)/gdn_f32b_gaudi2.o $(KDIR)/direct_gdn_f32bc_gaudi2.o \
@@ -80,8 +84,9 @@ sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_post
   $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
   $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o \
   $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so \
-  $(KDIR)/ik_deq_w4_gu_gaudi2.o $(KDIR)/ik_deq_w4_dn_gaudi2.o $(KDIR)/ik_deq_w8_gu_gaudi2.o $(KDIR)/ik_deq_w8_dn_gaudi2.o $(KDIR)/libgaudium_ik.so
-	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
+  $(foreach k,mix mixf norm mixn mixfn mgatef mgatefn save conva convas convm convms w4_comb kvprep kvpreps route_r route_rp w4_plan,$(KDIR)/ik_$(k)_gaudi2.o) \
+  $(KDIR)/ik_deq_w4_gu_gaudi2.o $(KDIR)/ik_deq_w4_dn_gaudi2.o $(KDIR)/ik_deq_w8_gu_gaudi2.o $(KDIR)/ik_deq_w8_dn_gaudi2.o $(KDIR)/libgaudium_ik.so $(SIM_NAMED_OBJS)
+	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR) $(SIM_CASES)
 
 clean:
 	rm -rf $(KDIR)

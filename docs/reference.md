@@ -180,6 +180,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
+  --load-threads <n>    Threads that read and convert the weights of a Direct model
+                        while they are uploaded, 1 to 256 (default: the cores this
+                        process may use less one, at most 32). Each takes up to 16 MiB of
+                        host memory. Sets GAUDIUM_LOAD_THREADS
   --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
@@ -288,6 +292,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         both images. V1 images and prefill keep V1 routing.
                         With --serve, applies only to Qwen4-35B-A3B models. At least
                         one must be configured. Other families keep their usual path.
+                        Models on Direct run in workers of their own and ignore it.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
                         Use one NIC ARC for all layers. Requires the observer image in each
@@ -455,13 +460,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for parking. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
-                        Gemma 4 Direct (whole 4,096-row chunks) and
+                        Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and
                         Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
-                        chunks, copied by eDMA programs prepared at load), and Qwen4
-                        Direct one row at a time (4,096 positions, a whole prompt in a
-                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
-                        block verifiers, which keep their prompt positions on the card
-                        only (see docs/prefix-park.md)
+                        chunks); the Direct engines copy by eDMA programs prepared
+                        at load (see docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -479,8 +481,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
                         the rest, in any later process. One lane of Direct Qwen3.8
-                        with a context above 4,096, of Direct Muse Glimmer, or of
-                        Direct Qwen4. A file is taken only
+                        with a context above 4,096, of Direct Muse Glimmer, of
+                        Direct Gemma 4, or of Direct Qwen4. A file is taken only
                         by a load of the same build, checkpoint, drafter, kernels,
                         weight and K/V formats, positions and prompt tiles, and only
                         when every checksum holds; otherwise the log says why and the
@@ -492,7 +494,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the engine can resume from, or at the last one up to row N.
                         Direct Qwen3.8: 32 KiB a row with FP8 K/V, 64 with BF16
                         (Qwen3-8B: 144).
-                        Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Without room the
+                        Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Direct Gemma 4
+                        12B, BF16 K/V: 16 KiB, and 640 MiB for its sliding windows.
+                        Without room the
                         prompt is read and not saved. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
   --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
@@ -582,11 +586,10 @@ Serve options:
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it).
-                        Qwen4 Direct aliases keep at most 16: 219 MiB each one row at
-                        a time, 881 MiB each on the block verifier, or 913 MiB with
-                        DFlash2, at 4,096 positions (the recurrent state with its
-                        replay copies and the drafter's context; the attention rows
-                        stay in place). On Qwen4,
+                        Qwen4 Direct aliases keep at most 16: 881 MiB each, or
+                        913 MiB with DFlash2, at 4,096 positions (the recurrent
+                        state with its replay copies and the drafter's context; the
+                        attention rows stay in place). On Qwen4,
                         Qwen3.8 and Muse Glimmer Direct the context comes first: the
                         count, given or default, shrinks to what fits beside the
                         context, down to 0 (logged with the numbers)
@@ -623,8 +626,9 @@ Serve options:
                         K = 0 or with batched MTP (--draft-model <id>=mtp). Other models
                         are served with one lane (the log says why). /props total_slots
                         and /slots show the lanes. With --cache-ram, models with a
-                        host-RAM tier (Qwen3/3.5/3.8) share one host-RAM store across
-                        lanes, while Inkling 2 reuses its on-card prefix rings
+                        host-RAM tier (Qwen3/3.5/3.8, and Direct Muse Glimmer) share
+                        one host-RAM store across lanes, while Inkling 2 reuses
+                        its on-card prefix rings
   --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at
                         most 64); a larger n is refused with a 400. A greedy request
                         runs once and returns that stream as every choice; sampled
@@ -665,7 +669,8 @@ Serve options:
                         buffers come on top, and 128 MiB for a moment at each load;
                         all of it is asked for against what the host has left at that
                         moment, and an engine that cannot have it serves without the
-                        cache. Needs
+                        cache. Direct models keep theirs in
+                        their worker, until the model is unloaded. Needs
                         --prefix-cache > 0; about 64 KiB per token and 0.15 GiB per
                         kept position for a 16-attention-layer, 48-DeltaNet-layer model
   --response-store <N>  Responses POST /v1/responses keeps in host memory for GET
@@ -785,7 +790,11 @@ Serve options:
                         the workspace of its recipes already in the recipe cache, is
                         larger than the card's HBM); the exact plan is checked at load
   --embeddings          Force embedding mode for checkpoints without auto-detected
-                        embedding metadata (POST /v1/embeddings and /embeddings)
+                        embedding metadata (POST /v1/embeddings and /embeddings).
+                        A model with a vision tower on a Direct engine also takes
+                        objects in "input" ({"text", "image", "video",
+                        "instruction"}), or one chat conversation in "messages"
+                        instead of "input"
   --embed-batch <N|id=N> Packed token batch budget for embedding models (default: 512;
                         64 to 4096, aligned up to 64; zero persistent KV cache when
                         --max-ctx <= --embed-batch; supports <id>=<N>)
@@ -837,7 +846,7 @@ Serve options:
                         DFlash2 drafter and MTP head (dense or mixture-of-experts),
                         Inkling 2's own drafter and Gemma 4's -assistant drafter; a
                         model with another drafter is served text only (Gemma 4 takes
-                        images, no video)
+                        video on Direct-SCAL only)
   --vision-max-patches <N>  Largest image the vision tower is planned for, in the
                         model's patches (default: 4096; 16x16 pixels for Qwen3.5 / 3.8:
                         1024x1024 pixels, larger images are resized down to it; 20x20
@@ -851,8 +860,8 @@ Serve options:
                         The oldest images beyond it are left out with a note in the
                         prompt
   --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio
-                        input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where
-                        the E sizes' processor cuts a clip; 0: no audio input). The E
+                        input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip,
+                        the longest the E sizes take; 0: no audio input). The E
                         sizes' encoder (about 0.6 GB of weights) and its buffers are
                         planned for the longest clip this allows; it needs the model's
                         image path
@@ -871,8 +880,9 @@ Serve options:
                         0 = automatic against available host/cgroup memory minus reserve;
                         images exceeding the budget are refused with HTTP 400)
   --vdec <mode>         Hardware media decoder routing: auto (default), cpu, or gaudi2
-                        (uses GAUDIUM_VDEC_LIB if set to override libhvldec.so path;
-                        falls back cleanly to CPU when hardware library is absent)
+                        (Direct models use the card's decoder cores without a library;
+                        other models need libhvldec.so, whose path GAUDIUM_VDEC_LIB
+                        overrides; without either, media is decoded on the CPU)
   --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
                         (e.g. 512M, 2G, 16G; default: 512M)
   --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
@@ -1115,6 +1125,7 @@ Engine environment variables:
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
+  GAUDIUM_LOAD_THREADS  The same as --load-threads
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
   GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may
                         take before the log says [pin] STALL with the host's memory
@@ -1141,6 +1152,15 @@ Engine environment variables:
                         and Muse Glimmer server workers alongside Qwen4.
                         Overrides the inherited SCAL patch and clears the private
                         image path in those children only.
+  GAUDIUM_DIRECT_ROUTED_PROFILE  Absolute directory with the config.json and
+                        images/ of the G2R1 Reports MME image, alone or beside
+                        the NIC image (a --q4-direct-nic profile), for the server
+                        workers of --q3-direct models that route experts. Unset:
+                        they inherit SCAL_CFG_OVERRIDE_PATH and
+                        HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
+  GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep
+                        prompts in. The server sets it for each worker it starts:
+                        what its other models have left of --cache-ram.
   GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels
                         (mg_*_gaudi2.o). Without it they come from --kernels
                         where it holds them, else from mg-kernels beside the
@@ -1161,13 +1181,24 @@ Engine environment variables:
                         matrix-engine operations or without the kernel launches. The
                         output is meaningless; a Muse Glimmer load uploads no weights
                         and ends after GAUDIUM_MG_PF_PROF.
+  GAUDIUM_DIRECT_OP_PROF  1 = at the load of a Muse Glimmer Direct model print the
+                        device time of each operation of its prompt programs run
+                        alone, beside the time the program order counts for it.
+  GAUDIUM_DIRECT_PROMPT_ROWS  <rows>[@<position>] = test run: at most this many prompt
+                        rows in one program of Muse Glimmer Direct from the position
+                        on (1, 16, 512, 1024). The reply must not depend on it.
   GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
                         Glimmer Direct decode submissions first..first+count (one-row
                         steps, block passes and drafter programs, counted together)
-                        and the host time of a draft cycle's parts between them.
-  GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct
+                        and the host time of a draft cycle's parts between them. On
+                        a one-lane --q3-direct model: the matrix-engine, kernel, joint
+                        and idle time of those steps by kind of program (a prompt tile
+                        that runs alone, its readout or a decode step; pairs of tiles
+                        are not counted). Several windows: first,count;first,count.
+  GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap,numbers = before a Muse Glimmer Direct
                         load, time the building blocks of paged prompt attention on
                         scratch memory, print them and stop without loading a model.
+                        numbers = compare each stage with the CPU instead.
   GAUDIUM_PAGES_BENCH_DENSE  KxN pairs, e.g. 6656x4096,6656x19968 = the projections
                         of the dense part (default: those of a 6,656-wide model).
   GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer
@@ -1182,8 +1213,8 @@ Engine environment variables:
   GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels
                         prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
-  GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` prints after the version (release
-                        builds set it; unset = the version alone)
+  GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
+                        version (release builds set it; unset = the version alone)
 SDK environment variables the engine reads and completes:
   GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries
                         already there and adds the SDK's TPC kernel library
@@ -1287,6 +1318,9 @@ Qwen prefill environment variables:
                         an FP8 copy of the attention V caches is kept, half their size
                         in HBM, and each tile converts only the pages it changed
                         (token-identical).
+                        Muse Glimmer with FP8 weights: 0 = BF16 attention
+                        probabilities and V caches. Default on: both are FP8 for prompt
+                        tiles, single tokens, drafted blocks and long-context lanes.
   GAUDIUM_DIRECT_VALUE_ROWS  0 = convert the whole page of each 512-row prompt tile
                         in the FP8 copy of the attention V caches. Default on (with
                         FP8_VALUES): each tile converts only its own rows, and a page's
@@ -1316,15 +1350,20 @@ Qwen prefill environment variables:
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
                         softmax runs (token-identical).
-  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for one-lane Qwen4 Direct only.
+  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct only.
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. Long prompts then read in tiles of
                         512 rows (256 or 128 where 512 do not fit). The default
                         is 0.
-                        On a routed server it applies to the one-lane block
-                        verifiers, with or without a drafter, at any context, and
-                        changes no other alias.
+                        On a routed server it applies to every Qwen4 Direct alias
+                        and no other, with or without a drafter, at any context.
+                        The lanes of --parallel always read prompts this way; there
+                        it only selects the block recurrence below.
+  GAUDIUM_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Direct Qwen3.6 prompt
+                        tiles one row at a time, as replies do. 1 (default) =
+                        four rows at a time, which is faster and rounds
+                        differently.
   GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct
                         prompt steps of 32 rows and more one row at a time.
                         1 = four rows at a time, which is faster and rounds
@@ -1340,6 +1379,12 @@ Qwen prefill environment variables:
                         everywhere. Otherwise a multiple of 4096 that fits. A
                         load whose command pages do not hold these programs
                         gathers everywhere and says so.
+  GAUDIUM_Q4_DIRECT_PROMPT_BLOCK  Rows of a prompt that one-lane Qwen4 Direct reads
+                        in one pass: several 512-row tiles whose routed experts
+                        see the rows of all of them at once. 1024 or 2048
+                        (default), 0 = single tiles. Same tokens either way. It
+                        needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1. A load without
+                        room for it reads single tiles and says so.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1379,11 +1424,12 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B and Qwen3-8B on Linux x86-64.
-                        Qwen3-8B runs in BF16 or, on one lane, with
-                        --precision fp8 and a table from --fp8-calibrate, with
-                        FP8 weights over BF16 KV. Its --parallel lanes run BF16 at
-                        K=0 and take the context one lane takes. With lanes, either
+  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3-8B on
+                        Linux x86-64.
+                        Qwen3-8B runs in BF16 or, with --precision fp8 and a
+                        table from --fp8-calibrate, with FP8 weights over BF16 KV.
+                        --parallel lanes run either format at K=0 and take
+                        the context one lane takes. With lanes, either
                         model reads a prompt in the tiles of one lane, with a decode
                         step of the other lanes after each, on caches of their own
                         beside the lanes'. A lane keeps the rows of its last prompt
@@ -1393,10 +1439,18 @@ Generate options:
                         three positions a lane for that, 0.15 GiB each, as many as
                         fit. A context that does not fit is refused with
                         the largest one that does. With --serve or --embed it
-                        also embeds texts, on one lane in BF16: an embedding
-                        checkpoint of this size, or --embeddings. Texts are packed
-                        into tiles of up to 512 tokens and a longer text is read
-                        alone, at every --embed-batch; NIC taps do not apply.
+                        also embeds texts, on one lane with BF16 or FP8 weights: an
+                        embedding checkpoint of this size, or --embeddings. Texts
+                        are packed into tiles of up to 512 tokens and a longer text
+                        is read alone, at every --embed-batch; NIC taps do not apply.
+                        Images and videos are embedded too where the checkpoint has
+                        a vision tower (--no-vision: text only).
+                        Qwen3.6-35B-A3B so far answers text on one lane, without a
+                        drafter or with its DFlash2 drafter in BF16 (--spec dflash2
+                        --draft-model DIR, seven drafts a step). It runs in BF16 or,
+                        with --precision fp8 and such a table, with FP8 weights over
+                        BF16 KV: any context that is a multiple of 4096 up to 262144.
+                        A server needs --no-vision or --model-vision <id>=off for it.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -1404,14 +1458,16 @@ Generate options:
                         with K/V caches sized to the context in 16384-row groups.
                         Images are encoded on
                         the card, or on the host with --vision-host.
-                        Supply a matching DSpine --draft-model, or omit it
-                        to run the target alone (K=0), or with
+                        Supply a matching DSpine --draft-model, or a DFlash2 one
+                        with --spec dflash2, or omit it to run the target alone
+                        (K=0), or with
                         --dfusion-file to learn a seed (K=7 or 15).
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
-  --q3-direct-model <id> With --serve, select a Direct Qwen3 or Qwen3.8 alias by
+  --q3-direct-model <id> With --serve, select a Direct Qwen3, 3.6 or 3.8 alias by
                         ID. Repeat for BF16 and FP8. Use --draft-model id=path
-                        for DSpine (none: K=0) and --model-vision id=<N>, host or off. A staged
+                        for DSpine or DFlash2, known by its config.json
+                        (none: K=0), and --model-vision id=<N>, host or off. A staged
                         --direct-nic profile is needed for NIC taps only.
   --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --direct-nic-profile preflight <dir>    Verify a staged profile offline.
@@ -1429,10 +1485,7 @@ Generate options:
                         One lane takes text and images (encoded on the card, or on
                         the host with --model-vision id=host) at any multiple of
                         4096 through 1048576, subject to HBM, with DFlash2, a
-                        DFusion seed or no drafter (K=0). These loads run the block
-                        verifier. BF16 text at 4096 without a drafter runs an engine
-                        that reads one row a step, whose K=0 step is faster. The load
-                        log names the engine and its memory plan.
+                        DFusion seed or no drafter (K=0).
                         With --dfusion-file, omit --draft-model to learn a seed.
                         It runs with --q4-direct-g2r1 reports and
                         --q4-direct-plan token, which are the defaults.
@@ -1445,10 +1498,10 @@ Generate options:
                         Another plan or reader, --q4-save-readout,
                         --q4-save-prefill, --q4-resume-prefill, --profile-steps and
                         --q4-direct-nic under --generate are diagnostics. They run
-                        the one-row engine: BF16 text at context 4096, no drafter.
+                        an engine that reads one row a step: text at context 4096,
+                        no drafter.
                         --generate without a drafter keeps no prompt positions
-                        unless --prefix-cache 1..16 is given (219 MiB each one row
-                        at a time, 881 MiB each on the block verifier).
+                        unless --prefix-cache 1..16 is given (881 MiB each).
                         Use cache_prompt=false for a fresh prefill. Run archive
                         and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
@@ -1463,11 +1516,18 @@ Generate options:
                         BF16 is the default. FP8's perplexity is 2.9 % above
                         BF16's (experts only: 0.7 %).
                         Use reports and token. Supply a staged --q4-direct-nic
-                        profile for NIC taps. On one lane, --draft-model id=dir
-                        selects adaptive DFlash2. With --dfusion-file and no
+                        profile for NIC taps. --draft-model id=dir selects
+                        adaptive DFlash2. With --dfusion-file, one lane and no
                         external drafter the seed uses K=7 by default.
                         Without either every request runs at K=0.
-                        Logprobs use K=0.
+                        Logprobs use K=0 on one lane. --parallel runs 2 to 64 BF16
+                        lanes of up to the native context. Without a drafter they
+                        share a step of one row each. With one they take turns,
+                        each with its own drafts. They read a prompt in the tiles of
+                        one lane, with a decode step of the other lanes after each,
+                        and keep up to three prompt positions a lane (--prefix-cache),
+                        as the lanes of --q3-direct-model do. A context that does not
+                        fit is refused with the largest one that does.
                         --q4-direct-worker is an internal socket entry point.
                         --mg-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
@@ -1505,6 +1565,9 @@ Generate options:
                         positions (at most 16, about 0.15 GiB each with a drafter,
                         less without) of its sliding-window K/V are copied. A follow-up
                         turn resumes at the last kept multiple of 1024 tokens.
+                        Lanes that read prompts in tiles do so too, each with positions
+                        of its own (0.1 GiB each, multiples of 512 tokens), as the
+                        lanes of --q3-direct-model do.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
                         (--generate first). One lane, BF16 K/V and readout, BF16
                         weights or, with --precision fp8, FP8 projections and MLP
@@ -1513,13 +1576,15 @@ Generate options:
                         drafter (--spec assistant --draft-model <dir>, --draft-k; in
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
-                        not hold is refused with the plan's byte counts. E2B and
-                        E4B run text only: their images and audio, and block
-                        drafters and FP8 K/V on every size, are refused for now.
-                        31B takes images through
-                        its vision tower (1.6 GiB of HBM; --no-vision leaves it
-                        out); 12B, which has no towers, takes images and audio
-                        clips. In --serve, a follow-up turn resumes at the
+                        not hold is refused with the plan's byte counts. Block drafters
+                        and FP8 K/V are refused for now on every size. E2B, E4B and
+                        31B take images through their vision tower (0.6 GiB of HBM on
+                        E2B and E4B, 1.6 GiB on 31B; --no-vision leaves it out), E2B
+                        and E4B audio clips through their audio encoder (0.75 GiB;
+                        --audio-max-tokens 0 leaves it out); 12B, which has no towers,
+                        takes images and audio clips. All of them take videos as images
+                        (32 frames of at most 70 tokens, without the sound). In
+                        --serve, a follow-up turn resumes at the
                         last kept multiple of 1024 tokens (--prefix-cache positions,
                         at most 16, as many as fit behind the context; each holds the
                         sliding-window K/V, 0.63 GiB on 12B, 1.56 GiB on 31B).
@@ -1552,10 +1617,11 @@ Generate options:
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
                         requests and --out <file> for JSONL results. Qwen3 needs at
-                        least 2 lanes (one runs with --q3-direct). Qwen4 also
+                        least 2 lanes (one runs with --q3-direct), and takes
+                        --precision, --fp8-act and --fp8-cache. Qwen4 also
                         accepts --input and --output as aliases. With --lanes 1, Qwen4
                         processes up to 64 prompt tokens per step, then one token
-                        per decode step. Larger lane counts advance independently.
+                        per decode step. More lanes run as with --q4-direct-model.
                         On Qwen4 with --lanes 1, add --q4-prompt-128 to process
                         128 real prompt rows at a time, or --q4-prompt-256 for
                         256 real prompt rows at a time (up to 49,152 context).
@@ -1578,12 +1644,19 @@ Generate options:
                         greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
                         --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
                         saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
-                        a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
+                        a multiple of 4096) and --hbm-gib <n> (default the card's
+                        HBM less SCAL's pools: the HBM the load
                         may reserve; a context that does not fit is refused with its
                         bytes). The prompt is read in prompt tiles; --step-prompt
                         runs it through the decode step one token at a time
                         instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
                         tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
+                        --profile <dir> writes every dispatch of the last step and
+                        prompt tile with its engine and times, and prints the time of
+                        that step; --profile-at <pos> takes the step at another
+                        position (its result is meaningless, its work is not).
+                        --score-last <n> scores the last n tokens of every prompt as
+                        its forced continuation and prints their mean NLL.
                         --plan-only prints the memory plan and packs every weight
                         against it without opening the card.
   --q3-direct-batch-worker, --q4-direct-batch-worker and --ik2-direct-worker are
@@ -1662,8 +1735,8 @@ Generate options:
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
                         0 = automatic against available host/cgroup memory minus reserve)
   --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file
-  --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;
-                        the 12B: frames of 640 samples, a clip past the budget refused),
+  --audio <wav>         Audio input (Gemma 4 E2B / E4B: up to 30 s; the 12B: up to
+                        --audio-max-tokens; a longer clip is refused),
                         repeatable, in prompt order, for the first request; a text
                         prompt gets one placeholder run per clip (where it writes
                         <|audio|>, else in front). The clips' soft tokens land in the
@@ -2034,6 +2107,10 @@ Generate options:
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
                         from the first prompt, then the token-ID ones, then the text ones
+  --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
+                        and the <n> likeliest tokens of its row (0 to 20) to stderr, to
+                        compare two runs along one stream row by row. Requests that
+                        generate freely print none and keep their speed
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
 FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines
@@ -2043,7 +2120,8 @@ and a `# texts:` line that says how the prompts were framed):
   --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)
   --prompt-file <path>  Calibration prompt as text (repeatable), read as a
                         conversation in the model's chat template: a user message,
-                        the model's answer and another user message
+                        the model's answer and another user message (an embedding
+                        model: as an embedding request carries it)
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
@@ -2052,8 +2130,9 @@ and a `# texts:` line that says how the prompts were framed):
                         16-row passes, every layer's operands read back (no recipes)
   --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine
                         (no recipes; the table serves both engines)
-  --q3-direct <H6>      Calibrate Qwen3.8-27B or Qwen3-8B on its Direct-SCAL engine: the
-                        ordinary BF16 prompt programs, the same operands read back
+  --q3-direct <H6>      Calibrate Qwen3.8-27B, Qwen3.6-35B-A3B or Qwen3-8B on its
+                        Direct-SCAL engine: the ordinary BF16 prompt programs, the
+                        same operands read back
   --check <table>       Measure only: how many values of the prompts each scale of this
                         table would clip. Fails when one clips or a site has no scale.
                         (Without it the table at --out, where there is one, is held
@@ -2131,8 +2210,13 @@ Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout
                         With --q3-direct texts are packed into tiles of up to 512
                         tokens, and a longer text is read alone.
   --q3-direct <H6>      Embed on Direct-SCAL: a Qwen3-8B embedding checkpoint (or a
-                        Qwen3-8B one, used for its last hidden state) in BF16, with
+                        Qwen3-8B one, used for its last hidden state), with
                         --max-ctx a multiple of 4096 up to 262144.
+  --precision <p>       Weights with --q3-direct: bf16, or fp8 with the activation
+                        table that --fp8-calibrate --q3-direct writes
+  --fp8-act <file>      That table (or GAUDIUM_FP8_ACT; default:
+                        <model_dir>-gaudium-pc/act_scales_lc.txt)
+  --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
   --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache
@@ -2192,6 +2276,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_G4V_MODEL` | `engine::gemma4::vision::tests::reference_pixel_rows_match_bit_for_bit` (`--ignored`) | The Gemma 4 model directory whose processor settings the check uses (with `GAUDIUM_G4V_REF_DIR`). |
 | `GAUDIUM_G4V_REF_DIR` | `engine::gemma4::vision::tests::reference_pixel_rows_match_bit_for_bit` (`--ignored`) | A directory of Gemma 4 image records (`tests/data/vision/gemma4/make_gemma4_refs.py`): the processor's pixel rows must match them bit for bit. |
 | `GAUDIUM_G4A_MODEL`, `GAUDIUM_G4A_CLIP`, `GAUDIUM_G4A_ROWS` | `engine::gemma4::direct::image::tests::a_clips_soft_tokens_match_a_reference` (`--ignored`) | A Gemma 4 12B model directory, a WAV clip of at most 30 s, and the clip's soft tokens written by `gaudium/tests/data/audio/make_raw_refs.py`: the host's part of the Direct audio input with the checkpoint's projection must reproduce them. |
+| `GAUDIUM_G4A_MODEL`, `GAUDIUM_G4A_REFS` | `engine::gemma4::direct::audio::tests::card_audio_matches_a_reference` (`--ignored`, needs the card) | A Gemma 4 E2B or E4B model directory, a directory of WAV clips `<name>.wav` with the soft tokens `gaudium/tests/data/audio/make_encoder_refs.py` wrote for them in `<name>.bf16`, the kernel directory and the H6 tables: the Direct audio encoder must reproduce the rows (mean cosine above 0.99), the same bits every time. It writes its own rows to `<name>.got`. |
 | `GAUDIUM_MARKER_MODELS` | `server::http_tests::typed_marker_tests::typed_markers_on_real_checkpoints` (`--ignored`) | Colon-separated model directories: with each one's own tokenizer and chat template, a control marker typed in message data must encode as its plain text, and a prompt without markers as before. |
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |

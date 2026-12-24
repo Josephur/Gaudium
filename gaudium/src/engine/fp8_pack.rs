@@ -53,45 +53,80 @@ use crate::safetensors::SafetensorsStore;
 /// Checkpoint block-scale granularity along both axes.
 const BLOCK: usize = 128;
 
-/// Round-to-nearest-even `f32 -> fp8_143` code, bit-identical to [`crate::fp8::f32_to_e4m3`]
-/// (integer mantissa rounding instead of float rounding calls: this runs once per weight).
+/// Round-to-nearest-even `f32 -> fp8_143` code, bit-identical to [`crate::fp8::f32_to_e4m3`].
+/// Without a branch: this runs once per weight, and [`encode`] does many at a time.
+// TODO(rusty-bends-overhaul): equal to `f32_to_e4m3` for every f32.
 #[inline(always)]
 pub fn e4m3_rne(x: f32) -> u8 {
     let u = x.to_bits();
-    let sign = ((u >> 24) & 0x80) as u8;
+    let sign = (u >> 24) & 0x80;
     let a = u & 0x7FFF_FFFF;
-    if a > 0x7F80_0000 {
-        return 0x7F | sign; // NaN
-    }
-    if a >= 0x4378_0000 {
-        return 0x77 | sign; // |x| >= 248 (and infinities) saturate to 240
-    }
-    let e = (a >> 23) as i32 - 127;
-    if e < -6 {
-        // below 2^-6: multiples of 2^-9; the product is exact (or far below half a step)
-        let v = f32::from_bits(a) * 512.0;
-        let iv = v as u32;
-        let fr = v - iv as f32;
-        let m = iv + u32::from(fr > 0.5 || (fr == 0.5 && (iv & 1) == 1));
-        if m >= 8 {
-            return sign | (1 << 3);
-        }
-        return sign | m as u8;
-    }
-    let frac = a & 0x007F_FFFF;
-    let q = frac >> 20;
-    let rem = frac & 0x000F_FFFF;
-    let mut mant = q + u32::from(rem > 0x8_0000 || (rem == 0x8_0000 && (q & 1) == 1));
-    let mut be = e + 7;
-    if mant == 8 {
-        mant = 0;
-        be += 1;
-    }
-    if be > 15 || (be == 15 && mant > 6) {
-        return 0x77 | sign;
-    }
-    sign | ((be as u8) << 3) | mant as u8
+    // exponent and three mantissa bits, a tie to the even code, the exponent bias from 127 to 7;
+    // everything from 248 on (and infinities) saturates to 240
+    let normal = ((a + 0x7_FFFF + ((a >> 20) & 1)) >> 20).wrapping_sub(120 << 3).min(0x77);
+    // below 2^-6: multiples of 2^-9, which the sum with 2^23 rounds (ties to even)
+    let small = (f32::from_bits(a) * 512.0 + 8_388_608.0).to_bits().wrapping_sub(0x4B00_0000);
+    let code = if a < 0x3C80_0000 { small } else { normal };
+    let code = if a > 0x7F80_0000 { 0x7F } else { code };
+    (sign | code) as u8
 }
+
+/// The codes of `src * scale`, and the largest magnitude of a row: loops the compiler turns into
+/// eight lanes on a host with AVX2.
+mod lanes {
+    use super::e4m3_rne;
+    use crate::fp8::bf16_to_f32;
+
+    macro_rules! wide {
+        ($(#[$doc:meta])* $name:ident($($arg:ident: $t:ty),*) $(-> $r:ty)? $body:block) => {
+            $(#[$doc])*
+            pub(crate) fn $name($($arg: $t),*) $(-> $r)? {
+                #[inline(always)]
+                fn plain($($arg: $t),*) $(-> $r)? $body
+                #[cfg(target_arch = "x86_64")]
+                {
+                    #[target_feature(enable = "avx2")]
+                    unsafe fn avx2($($arg: $t),*) $(-> $r)? { plain($($arg),*) }
+                    if std::is_x86_feature_detected!("avx2") {
+                        // SAFETY: the feature was detected at run time; the body is the plain loop.
+                        return unsafe { avx2($($arg),*) };
+                    }
+                }
+                plain($($arg),*)
+            }
+        };
+    }
+
+    wide! {
+        /// `out[i] = e4m3_rne(src[i] * scale)`.
+        encode(src: &[f32], scale: f32, out: &mut [u8]) {
+            for (o, &v) in out.iter_mut().zip(src) {
+                *o = e4m3_rne(v * scale);
+            }
+        }
+    }
+    wide! {
+        /// [`encode`] of BF16 values.
+        encode_bf16(src: &[[u8; 2]], scale: f32, out: &mut [u8]) {
+            for (o, &v) in out.iter_mut().zip(src) {
+                *o = e4m3_rne(bf16_to_f32(u16::from_le_bytes(v)) * scale);
+            }
+        }
+    }
+    wide! {
+        /// The largest magnitude; NaN when a value is one.
+        amax(src: &[f32]) -> f32 {
+            f32::from_bits(src.iter().fold(0, |m, v| m.max(v.to_bits() & 0x7FFF_FFFF)))
+        }
+    }
+    wide! {
+        /// [`amax`] of BF16 values.
+        amax_bf16(src: &[[u8; 2]]) -> f32 {
+            bf16_to_f32(src.iter().fold(0, |m, &v| m.max(u16::from_le_bytes(v) & 0x7FFF)))
+        }
+    }
+}
+pub(crate) use lanes::{amax, amax_bf16, encode, encode_bf16};
 
 fn decode_lut() -> [f32; 256] {
     let mut t = [0.0f32; 256];
@@ -252,6 +287,10 @@ pub struct ExtPacker<'a> {
     cache_dir: Option<PathBuf>,
     threads: usize,
     lut: [f32; 256],
+    /// The load's graphs read routed experts as FP8 codes with a scale a row, whatever the family
+    /// (`with_fp8_experts`). They are converted at each load: a cache of them would be as large as
+    /// the checkpoint.
+    fp8_experts: bool,
     /// per-channel scales of the matrix quantised last, for the `<W>_scale` request that follows
     memo: RefCell<Option<(String, Vec<f32>)>>,
     stats: RefCell<PackStats>,
@@ -408,11 +447,20 @@ impl<'a> ExtPacker<'a> {
             cache_dir,
             threads,
             lut: decode_lut(),
+            fp8_experts: false,
             memo: RefCell::new(None),
             stats: RefCell::new(PackStats::default()),
             maps: RefCell::new(Vec::new()),
             cache_used: RefCell::new(std::collections::BTreeSet::new()),
         }
+    }
+
+    /// For a load whose graphs read the routed experts in FP8 wherever the model's precision has
+    /// them so (`ModelSpec::has_fp8_moe`). The stock graphs do that for Qwen4 alone.
+    // TODO(rusty-bends-overhaul): a load packs its experts in the format its graphs read.
+    pub(crate) fn with_fp8_experts(mut self) -> Self {
+        self.fp8_experts = self.spec.moe_routed && self.spec.has_fp8_moe();
+        self
     }
 
     pub fn stats(&self) -> PackStats {
@@ -969,15 +1017,8 @@ impl<'a> ExtPacker<'a> {
         let lut = &self.lut;
         let ok = self.par_rows(plan, k, &mut w8, &mut scale, |row, dst, scratch| {
             let ok = plan.row_f32(row, lut, scratch);
-            let mut amax = 0.0f32;
-            for &v in scratch.iter() {
-                amax = amax.max(v.abs());
-            }
-            let s = rule.of(amax);
-            let inv = 1.0 / s;
-            for (d, &v) in dst.iter_mut().zip(scratch.iter()) {
-                *d = e4m3_rne(v * inv);
-            }
+            let s = rule.of(amax(scratch));
+            encode(scratch, 1.0 / s, dst);
             (s, ok)
         });
         if !ok {
@@ -1104,6 +1145,8 @@ impl<'a> ExtPacker<'a> {
         let kv8_rows = crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(
             self.spec,
         )) && name.ends_with("_W_v");
+        // TODO(rusty-bends-overhaul): such a load neither writes nor reads a cache of its experts.
+        let cache_dir = self.cache_dir.as_ref().filter(|_| !(self.fp8_experts && ["_EW12", "_EW3"].iter().any(|s| name.ends_with(s))));
         let entry = if shared_only {
             format!("{name}_shared")
         } else if kv8_rows {
@@ -1112,7 +1155,7 @@ impl<'a> ExtPacker<'a> {
             name.to_owned()
         };
         let name = entry.as_str();
-        if let Some(dir) = &self.cache_dir {
+        if let Some(dir) = cache_dir {
             match cache_map_fp8(dir, name, plan.n, plan.k) {
                 Ok(Some((map, scale))) => {
                     let mut st = self.stats.borrow_mut();
@@ -1133,7 +1176,7 @@ impl<'a> ExtPacker<'a> {
             }
         }
         let (w8, scale) = self.quantise(name, plan, rule)?;
-        if let Some(dir) = &self.cache_dir {
+        if let Some(dir) = cache_dir {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache entry {name} in {}: {e}", dir.display()))?;
             // the files a later load will find: this load and that one are the same engine
@@ -1304,7 +1347,7 @@ impl<'a> ExtPacker<'a> {
 
         // static activation cast scales of the FP8 graphs
         // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
-        let is_q4_fp8_routed = crate::verified::q4_moe_is_hf8(crate::verified::q4_routed_moe_mode(
+        let is_q4_fp8_routed = self.fp8_experts || crate::verified::q4_moe_is_hf8(crate::verified::q4_routed_moe_mode(
             m.moe_routed,
             m.has_fp8_moe(),
             false,
@@ -1925,6 +1968,23 @@ mod tests {
         let pr = ExtPacker::new(&sfu, &routed, BTreeMap::new(), None);
         assert_eq!(pr.pack("L0_W_gate", true).unwrap().unwrap().len(), sf * hid * 2);
         assert_eq!(pr.pack("L0_W_down", true).unwrap().unwrap().len(), hid * sf * 2);
+        // the experts in FP8 only where the load's graphs read them so
+        for fp8 in [false, true] {
+            let spec = ModelSpec { fp8_weights: fp8, ..routed.clone() };
+            let cache = _sfu_dir.join("experts-cache");
+            for own in [false, true] {
+                let p = ExtPacker::new(&sfu, &spec, BTreeMap::new(), Some(cache.clone()));
+                let p = if own { p.with_fp8_experts() } else { p };
+                let codes = fp8 && own;
+                for (name, rows, k) in [("L0_EW12", ne * 2 * ef, hid), ("L0_EW3", ne * hid, ef)] {
+                    let w = p.pack(name, true).unwrap().unwrap();
+                    assert_eq!(w.len(), rows * k * if codes { 1 } else { 2 }, "{name} fp8={fp8} own={own}");
+                    let scale = p.pack(&format!("{name}_scale"), true).map(|s| s.unwrap().len());
+                    assert_eq!(scale, codes.then_some(4 * rows), "{name} fp8={fp8} own={own}");
+                }
+            }
+            assert!(!cache.exists());
+        }
 
         // a fused tensor of the wrong shape is refused with the shape it has
         let mut bad = fused.clone();

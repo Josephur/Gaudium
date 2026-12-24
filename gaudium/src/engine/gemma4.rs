@@ -274,6 +274,12 @@ pub struct G4Dims {
     pub softcap: f32,
     /// Per-layer input width (0: the model has none).
     pub ple: u64,
+    /// The token a row without one of its own (of an image or a clip) stands for in the per-layer
+    /// inputs' table.
+    pub pad: u32,
+    /// Whether the rows of an image attend each other both ways in the sliding layers. Otherwise they
+    /// attend backwards only, like text.
+    pub image_blocks: bool,
     /// First layer without keys of its own (`n_layers` when every layer has keys).
     pub first_shared: usize,
     pub src_s: Option<usize>,
@@ -469,6 +475,8 @@ impl G4Dims {
             keqv: g4.k_eq_v,
             softcap: g4.softcap as f32,
             ple: g4.ple_dim,
+            pad: u32::try_from(g4.pad_id).unwrap_or(0),
+            image_blocks: g4.bidirectional_vision,
             first_shared,
             src_s,
             src_g,
@@ -3588,7 +3596,7 @@ impl Gemma4Engine {
     fn begin_media(&mut self, prompt_ids: &[i32]) -> Result<Vec<(MediaItem, u64)>, String> {
         let images = self.vision.as_mut().map(|v| v.take_pending()).unwrap_or_default();
         let clips = self.audio.as_mut().map(|a| a.take_pending()).unwrap_or_default();
-        let image_pad = self.vision.as_ref().map(|v| v.spec().image_token_id);
+        let image_pads = self.vision.as_ref().map_or([-1; 2], |v| v.spec().pads());
         let audio_pad = self
             .audio
             .as_ref()
@@ -3596,7 +3604,7 @@ impl Gemma4Engine {
             .map(|g| g.audio_token_id);
         let tokens = |n: &mut dyn Iterator<Item = usize>| n.map(|t| t as u64).collect::<Vec<u64>>();
         let sizes = (tokens(&mut images.iter().map(|i| i.n_tokens())), tokens(&mut clips.iter().map(|c| c.tokens)));
-        let runs = audio::paired_runs(prompt_ids, image_pad, audio_pad, &sizes.0, &sizes.1)?;
+        let runs = audio::paired_runs(prompt_ids, &image_pads, audio_pad, &sizes.0, &sizes.1)?;
         if runs.is_empty() {
             return Ok(Vec::new());
         }
@@ -5334,6 +5342,13 @@ pub(crate) mod tests {
         assert_eq!(d.kinds(), vec![G4LayerKind::Sliding, G4LayerKind::Global]);
         // a pass too wide for the ring kernel is refused with the numbers
         assert!(G4Dims::from_spec(&b, 4096, G4NormMode::Vendor).is_err());
+        // image rows attend both ways only where the checkpoint says so, and stand for its pad token
+        assert!(!d.image_blocks);
+        let mut b = b;
+        let g4 = b.gemma4.as_mut().unwrap();
+        (g4.bidirectional_vision, g4.pad_id) = (true, 3);
+        let d = G4Dims::from_spec(&b, 256, G4NormMode::Vendor).unwrap();
+        assert_eq!((d.image_blocks, d.pad), (true, 3));
     }
 
 

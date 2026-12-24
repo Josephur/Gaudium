@@ -49,7 +49,9 @@ impl Bound {
 #[derive(Debug)]
 pub struct Bindings<'a> {
     plan: &'a DraftPlan,
-    slab: Span,
+    weights: Span,
+    /// The caches and the block state behind the weights.
+    own: Span,
     scratch: Span,
     layout: Layout,
     external: BTreeMap<String, Span>,
@@ -69,7 +71,7 @@ impl DraftPlan {
     /// ([`super::Storage::bytes`]), `scratch` its activations in SRAM or HBM
     /// ([`DraftPlan::scratch_bytes`]). `external` names every buffer of
     /// [`DraftPlan::inputs`] and [`DraftPlan::shared`], nothing else.
-    // TODO(rusty-bends-overhaul): The slab, the scratch and every external buffer are exact, cache-line aligned and pairwise disjoint.
+    #[cfg(test)]
     pub fn bind(
         &self,
         slab: Span,
@@ -77,11 +79,31 @@ impl DraftPlan {
         layout: Layout,
         external: &BTreeMap<String, Span>,
     ) -> Result<Bindings<'_>> {
+        if slab.bytes() != self.storage.bytes() {
+            return Err(format!("the drafter's slab must be {} cache-line aligned bytes", self.storage.bytes()));
+        }
+        let weights = self.storage.weights;
+        self.bind_own(sub(slab, 0, weights)?, sub(slab, weights, slab.bytes() - weights)?, scratch, layout, external)
+    }
+
+    /// [`Self::bind`] with the weights and what is behind them (`own`) in two places: several lanes
+    /// draft with one copy of the weights.
+    // TODO(rusty-bends-overhaul): the weights, a lane's own part, the scratch and every external
+    // buffer are exact, cache-line aligned and pairwise disjoint.
+    pub fn bind_own(
+        &self,
+        weights: Span,
+        own: Span,
+        scratch: Span,
+        layout: Layout,
+        external: &BTreeMap<String, Span>,
+    ) -> Result<Bindings<'_>> {
         let aligned = |s: Span| s.address().is_multiple_of(CACHE_LINE);
-        if slab.bytes() != self.storage.bytes() || !aligned(slab) {
+        if [weights.bytes(), own.bytes()] != [self.storage.weights, self.storage.own()] || !aligned(weights) || !aligned(own) {
             return Err(format!(
-                "the drafter's slab must be {} cache-line aligned bytes",
-                self.storage.bytes()
+                "the drafter's slab must be {} and {} cache-line aligned bytes",
+                self.storage.weights,
+                self.storage.own()
             ));
         }
         if scratch.bytes() != self.scratch_bytes(layout) || !aligned(scratch) {
@@ -94,7 +116,7 @@ impl DraftPlan {
         if external.len() != self.inputs.len() + self.shared.len() {
             return Err("the drafter's external buffers do not match its plan".into());
         }
-        let mut spans = vec![slab, scratch];
+        let mut spans = vec![weights, own, scratch];
         for (name, &bytes) in wanted() {
             let span = *external
                 .get(name)
@@ -113,7 +135,8 @@ impl DraftPlan {
         }
         Ok(Bindings {
             plan: self,
-            slab,
+            weights,
+            own,
             scratch,
             layout,
             external: external.clone(),
@@ -148,7 +171,10 @@ impl Bindings<'_> {
         }
         let owner = plan.aliases.get(name).map_or(name, String::as_str);
         if let Some(r) = plan.storage.regions.get(owner) {
-            return sub(self.slab, r.offset, r.bytes);
+            return match r.offset.checked_sub(plan.storage.weights) {
+                Some(at) => sub(self.own, at, r.bytes),
+                None => sub(self.weights, r.offset, r.bytes),
+            };
         }
         self.external
             .get(name)

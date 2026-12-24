@@ -24,7 +24,8 @@ pub(super) use crate::engine::insight::direct::stock::open;
 /// checkpoint describes (layers, channels, attention layers, heads) against the firmware. A model
 /// that embeds has no decode step to observe, so it has none.
 pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
-    if model.is_embedding {
+    // (the profiles bind their taps to an owner that routes no experts)
+    if model.is_embedding || model.is_moe() {
         return Ok(None);
     }
     DirectPlan::new(tap_model(model, model.kv_dtype), max_ctx, 1, probes)
@@ -214,7 +215,7 @@ mod taps_tests {
         for ctx in [4096, 131_072] {
             let mut dc = tests::model_8b().1;
             plan_context(&mut dc, ctx)?;
-            for source in [Proposals::Plain, Proposals::DSpine { draft: "draft".into(), dc }] {
+            for source in [Proposals::Plain, Proposals::Drafter { draft: "draft".into(), block: crate::engine::qwen3::direct::Drafter::DSpine(dc) }] {
                 for observe in [false, true] {
                     let (_, l) = source.layout_observed(&s, ctx, true, false, observe)?;
                     // the reader takes row 0 of rows this far apart, so every step writes it
@@ -225,7 +226,7 @@ mod taps_tests {
         }
         for fp8 in [false, true] {
             let (s, dc) = tests::model(fp8);
-            let source = Proposals::DSpine { draft: "draft".into(), dc };
+            let source = Proposals::Drafter { draft: "draft".into(), block: crate::engine::qwen3::direct::Drafter::DSpine(dc) };
             let (_, l) = source.layout_observed(&s, 4096, true, false, true)?;
             assert!(l.split_k0);
             check(&s, &l, 4096, true)?;

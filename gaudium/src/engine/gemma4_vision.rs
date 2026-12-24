@@ -35,7 +35,7 @@ use crate::verified::{
     g4v_token_pixels, g4v_token_side, g4v_tokens, g4v_tower_ok, g4v_unified_ok, g4v_width_ok,
 };
 use crate::vision::preprocess::{resize_rgb, PreparedImage, RgbImage};
-use crate::vision::{ImageProcessor, VisionSpec};
+use crate::vision::{FrameSpread, ImageProcessor, VideoSpec, VisionSpec};
 
 #[path = "gemma4_vision_graphs.rs"]
 pub mod graphs;
@@ -291,6 +291,34 @@ fn token_text(tok: Option<&JsonValue>, key: &str, default: &str) -> String {
         .to_string()
 }
 
+/// The video part of `processor_config.json`. A video is a fixed number of its frames, each an image
+/// of its own (smaller) budget; one with fewer frames is shown whole.
+fn video_spec(vp: &JsonValue, d: &G4vDims) -> Result<VideoSpec, String> {
+    let num = |key: &str, default: u64| vp.get(key).and_then(JsonValue::as_u64).unwrap_or(default);
+    let flag = |key: &str| vp.get(key).and_then(JsonValue::as_bool);
+    for (key, model) in [("patch_size", d.patch), ("pooling_kernel_size", d.pool), ("resample", 3)] {
+        if num(key, model) != model {
+            return Err(format!("processor_config.json video_processor {key}={} is not supported ({model} is)", num(key, model)));
+        }
+    }
+    let same = |key: &str, v: f64| vp.get(key).and_then(JsonValue::as_array).is_none_or(|a| a.iter().all(|x| x.as_f64() == Some(v)));
+    if flag("do_sample_frames") == Some(false) || !same("image_mean", 0.0) || !same("image_std", 1.0) {
+        return Err("processor_config.json: a video_processor that keeps every frame or normalises is not supported".into());
+    }
+    let px = g4v_token_pixels(d.patch, d.pool).ok_or("vision_config: a soft token's square has more pixels than 64 bits hold")?;
+    let (frames, soft) = (num("num_frames", 32), num("max_soft_tokens", 70));
+    let max_pixels = frames.checked_mul(soft).and_then(|n| n.checked_mul(px)).filter(|&n| n > 0);
+    Ok(VideoSpec {
+        min_pixels: px,
+        max_pixels: max_pixels.ok_or("processor_config.json: num_frames and max_soft_tokens of the video_processor must be positive")?,
+        // (the model card's rate; the count is fixed, so it chooses nothing)
+        fps: 1.0,
+        min_frames: frames,
+        max_frames: frames,
+        spread: FrameSpread::PartStarts,
+    })
+}
+
 /// The vision settings of a Gemma 4 checkpoint: `config.json`, the image part of
 /// `processor_config.json` (the budget `max_soft_tokens`, sizes checked against the model), and
 /// the image token texts of `tokenizer_config.json`.
@@ -319,8 +347,12 @@ pub fn vision_spec(
         })
         .unwrap_or(280);
     let mut rescale = 1.0 / 255.0;
+    let mut video = None;
     if let Some(text) = processor_json {
         let p = parse_json(text).map_err(|e| format!("processor_config.json: {e}"))?;
+        if let Some(vp) = p.get("video_processor").filter(|_| root.get("video_token_id").is_some()) {
+            video = Some(video_spec(vp, &d)?);
+        }
         let ip = p.get("image_processor").unwrap_or(&p);
         if let Some(v) = ip.get("max_soft_tokens").and_then(JsonValue::as_u64) {
             max_soft = v;
@@ -373,12 +405,12 @@ pub fn vision_spec(
         temporal: 1,
         merge: d.pool,
         out_hidden: d.out,
+        deepstack: vec![],
         n_pos: d.npos,
         gelu_tanh: true,
         gelu_bf16: false,
         image_token_id: id("image_token_id")?,
-        // video input of this family is not implemented: the model takes none here
-        video_token_id: -1,
+        video_token_id: if video.is_some() { id("video_token_id")? } else { -1 },
         vision_start_id: id("boi_token_id")?,
         vision_end_id: id("eoi_token_id")?,
         mrope_section: [0; 3],
@@ -386,7 +418,7 @@ pub fn vision_spec(
         max_pixels: max_soft.saturating_mul(px),
         image_mean: [0.0; 3],
         image_std: [1.0; 3],
-        video: None,
+        video,
     };
     s.validate()?;
     Ok(s)
@@ -405,11 +437,15 @@ pub fn soft_budget(vs: &VisionSpec) -> u64 {
 /// size (its floating-point steps here, exactly as the reference evaluates them; the integer rule
 /// and the token bound in the verified core).
 pub fn target_size(width: usize, height: usize, vs: &VisionSpec) -> Result<(usize, usize), String> {
+    target_size_within(width, height, vs, soft_budget(vs))
+}
+
+/// [`target_size`] of an image that may take `max_soft` soft tokens.
+pub fn target_size_within(width: usize, height: usize, vs: &VisionSpec, max_soft: u64) -> Result<(usize, usize), String> {
     if width == 0 || height == 0 {
         return Err("image has zero size".into());
     }
     let side = vs.resize_factor();
-    let max_soft = soft_budget(vs);
     let target_px = max_soft * side * side;
     let (h, w) = (height as u64, width as u64);
     let factor = (target_px as f64 / (h * w) as f64).sqrt();
@@ -434,8 +470,19 @@ pub fn image_tokens(rh: usize, rw: usize, vs: &VisionSpec) -> u64 {
 
 /// The processor's value of pixel byte `v`: the byte times the rescale factor, in f32.
 #[inline]
-fn rescaled(v: u8, s: f32) -> f32 {
-    f32::from(v) * s
+fn rescaled(v: u8, vs: &VisionSpec, of: Source) -> f32 {
+    match of {
+        Source::Image => f32::from(v) * vs.rescale as f32,
+        Source::Video => f32::from(v) / (1.0 / vs.rescale) as f32,
+    }
+}
+
+/// Whose processor makes the rows. The video one divides where the image one multiplies, which
+/// changes the last bit of some values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Image,
+    Video,
 }
 
 /// The tower's input value of a processor value: `2 (x - 0.5)` in f32, rounded once to BF16.
@@ -486,8 +533,12 @@ fn resize_for(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, Vec<u8>)
 /// order of the merged grid (its `pool * patch` square, y, x, channel). Checked against stored
 /// reference dumps.
 pub fn pixel_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, Vec<f32>), String> {
+    source_rows_f32(img, vs, Source::Image)
+}
+
+/// The same for either processor.
+pub fn source_rows_f32(img: &RgbImage, vs: &VisionSpec, of: Source) -> Result<(usize, usize, Vec<f32>), String> {
     let (rh, rw, px) = resize_for(img, vs)?;
-    let s = vs.rescale as f32;
     let p = vs.patch as usize;
     let unit = match vs.processor {
         ImageProcessor::Gemma4 { merged: true } => vs.resize_factor() as usize,
@@ -497,7 +548,7 @@ pub fn pixel_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, 
     raster_patches(rh, rw, unit, |y, x| {
         let at = (y * rw + x) * 3;
         for c in 0..3 {
-            out.push(rescaled(px[at + c], s));
+            out.push(rescaled(px[at + c], vs, of));
         }
     });
     Ok((rh / p, rw / p, out))
@@ -508,7 +559,11 @@ pub fn pixel_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, 
 /// `bf16(x)` merged rows in raster order.
 pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, String> {
     let (rh, rw, px) = resize_for(img, vs)?;
-    let s = vs.rescale as f32;
+    Ok(prepare_resized(&px, rw, rh, (img.width, img.height), vs, Source::Image))
+}
+
+/// The input rows of an image or a video's frame that has its size already. `src` is what it had.
+pub fn prepare_resized(px: &[u8], rw: usize, rh: usize, src: (usize, usize), vs: &VisionSpec, of: Source) -> PreparedImage {
     let p = vs.patch as usize;
     let pool = vs.merge as usize;
     let (gh, gw) = (rh / p, rw / p);
@@ -517,7 +572,7 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
     // one value per byte: the BF16 input value of every byte (rounded once)
     let mut lut = [0u16; 256];
     for (v, slot) in lut.iter_mut().enumerate() {
-        let x = rescaled(v as u8, s);
+        let x = rescaled(v as u8, vs, of);
         *slot = if merged {
             f32_to_bf16_rne(x)
         } else {
@@ -543,9 +598,9 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
     }
     let row_len = vs.row_len();
     debug_assert!(row_len > 0 && pixels.len().is_multiple_of(row_len));
-    Ok(PreparedImage {
-        src_width: img.width,
-        src_height: img.height,
+    PreparedImage {
+        src_width: src.0,
+        src_height: src.1,
         width: rw,
         height: rh,
         grid_h: gh,
@@ -553,7 +608,7 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
         row_len,
         merge: pool,
         pixels,
-    })
+    }
 }
 
 /// Position rows of the tower's patches in pooling order: `bf16(column row + row row)` of the

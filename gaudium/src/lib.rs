@@ -15,6 +15,7 @@ pub mod verified {
 }
 
 pub mod audio;
+pub mod base64;
 pub mod cache_ram;
 pub mod circuit_breaker;
 pub mod core;
@@ -56,3 +57,26 @@ pub mod tokenizer;
 pub mod weight_compare;
 pub mod tree;
 pub mod vision;
+
+/// The crate version, then the commit the build was given in `GAUDIUM_BUILD_COMMIT`, if any: what
+/// `gaudium --version` prints and the web page shows.
+pub fn version() -> String {
+    version_of(option_env!("GAUDIUM_BUILD_COMMIT"))
+}
+
+fn version_of(commit: Option<&str>) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match commit.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(commit) => format!("{version} ({commit})"),
+        None => version.into(),
+    }
+}
+
+#[test]
+fn the_version_names_the_commit_of_a_build_that_was_given_one() {
+    let plain = env!("CARGO_PKG_VERSION");
+    assert_eq!(version_of(Some(" 0123abcd\n")), format!("{plain} (0123abcd)"));
+    for none in [None, Some(""), Some(" ")] {
+        assert_eq!(version_of(none), plain);
+    }
+}

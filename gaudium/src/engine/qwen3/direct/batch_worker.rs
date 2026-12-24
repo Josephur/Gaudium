@@ -9,11 +9,11 @@ use crate::engine::{
 use std::path::Path;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"Q3BDRAW2"),
+    version: u64::from_le_bytes(*b"Q3BDRAW3"),
     worker_arg: "--q3-direct-batch-worker",
     long_name: "Qwen3.8 Direct batch",
     short_name: "Q3",
-    dense_conversion: false,
+    dense_conversion: true,
     predicted_position: true,
     stock_environment: true,
 };
@@ -31,7 +31,8 @@ pub(crate) fn start_with_grant(
         let cfg = engine::kept_config(&EngineConfig { lanes, ..cfg.clone() }, false)?;
         let report = engine::serving_plans(&cfg, false, Some(false))?.pop().ok_or("missing Direct plan")?;
         let total = report.total_bytes();
-        Ok((crate::engine::model_spec(&cfg.model_dir)?, report, total))
+        // (the weights' format goes to the worker with it)
+        Ok((engine::proposals(&cfg)?.2, report, total))
     })
 }
 
@@ -41,9 +42,9 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn batch_wire_qwen3_profile_preserved() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q3BDRAW2"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q3BDRAW3"));
     assert_eq!(PROFILE.worker_arg, "--q3-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen3.8 Direct batch");
     assert_eq!(PROFILE.short_name, "Q3");
-    assert!(PROFILE.stock_environment);
+    assert!(PROFILE.stock_environment && PROFILE.dense_conversion);
 }

@@ -298,6 +298,7 @@ pub struct Request {
     docs: Budget,
     text: Budget,
     images: Budget,
+    full: bool,
     _heap: crate::heap_meter::Metered,
 }
 
@@ -313,6 +314,7 @@ impl Request {
                 "bytes",
                 INFLATE_FLAG,
             ),
+            full: false,
             _heap: crate::heap_meter::Metered::start(limits.max_heap),
         }
     }
@@ -320,21 +322,31 @@ impl Request {
     /// Charges one more document, before it is read: refused past the request's documents, or
     /// once the request holds more heap than it may.
     pub fn admit(&mut self) -> Result<(), Fail> {
-        self.heap()?;
-        self.docs.take(1).map_err(request_over)
+        let r = self.heap().and_then(|()| self.docs.take(1).map_err(request_over));
+        self.charged(r)
     }
 
     /// Charges `n` bytes of a document's text, before it is kept: refused past the request's
     /// text, or once the request holds more heap than it may.
     pub fn keep(&mut self, n: u64) -> Result<(), Fail> {
-        self.heap()?;
-        self.text.take(n).map_err(request_over)
+        let r = self.heap().and_then(|()| self.text.take(n).map_err(request_over));
+        self.charged(r)
     }
 
     /// Charges `n` bytes of page images to the request's image budget, before they are kept.
     pub fn keep_images(&mut self, n: u64) -> Result<(), Fail> {
-        self.heap()?;
-        self.images.take(n).map_err(request_over)
+        let r = self.heap().and_then(|()| self.images.take(n).map_err(request_over));
+        self.charged(r)
+    }
+
+    fn charged(&mut self, r: Result<(), Fail>) -> Result<(), Fail> {
+        self.full |= r.is_err();
+        r
+    }
+
+    /// Whether a charge was refused: the request takes no more documents.
+    pub fn is_full(&self) -> bool {
+        self.full
     }
 
     fn heap(&self) -> Result<(), Fail> {

@@ -228,6 +228,10 @@ export function stage(pick, notify) {
       scene.blocks = scene.faces;
     }
     updateLabels = annotate(scene);
+    // Place new labels now. draw() can skip frames while the GPU is busy,
+    // and until it runs they would all sit in the top left corner.
+    cam = camera(layout.w,layout.h,pose.yaw,pose.pitch,pose.zoom,chip);
+    updateLabels(cam);
     if (chip && scene.chipGoal) updateLabels.values?.(scene.chipGoal);
     invalidate();
   }
